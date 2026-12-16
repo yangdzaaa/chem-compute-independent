@@ -1,0 +1,131 @@
+import hashlib
+
+import pytest
+from chem_compute_md.project_engine import MdProjectEngine
+
+DECK = """units real
+atom_style atomic
+boundary p p p
+read_data input.data
+pair_style lj/cut 8
+pair_coeff 1 1 .01 3.4
+minimize 0 1e-8 100 200
+reset_timestep 0
+fix thermostat all nvt temp 300 300 100
+timestep 1
+dump frames all custom 10 trace.lammpstrj id type x y z
+dump_modify frames sort id
+thermo 10
+run 100
+write_restart final.restart
+"""
+
+
+def test_project_route_reuses_prepared_contract(tmp_path):
+    path = tmp_path / "input.in"
+    path.write_text(DECK)
+    data = tmp_path / "input.data"
+    data.write_text("test input")
+    args = {
+        "parameters": {"lammps_protocol": {}},
+        "project_root": str(tmp_path),
+        "input_file": "input.in",
+        "input_paths": ["input.data"],
+        "backend": "remote",
+        "resources": {
+            "nodes": 1,
+            "ntasks": 1,
+            "partition": "64cores",
+            "walltime": "00:05:00",
+            "mem": "1G",
+        },
+    }
+
+    class Runtime:
+        def prepare(self, arguments, sources, check):
+            assert set(sources) == {"input.in", "input.data"}
+            return check({k: v.read_bytes() for k, v in sources.items()}, arguments)
+
+        def submit(self, arguments, script, outputs):
+            assert "srun 'lmp' -in 'input.in' -log log.lammps" in script
+            assert outputs == ["log.lammps", "final.restart", "trace.lammpstrj", "stdout", "stderr"]
+            return {"status": "planned", "submit_executed": False}
+
+    engine = MdProjectEngine(Runtime())
+    checked = engine.call("prepare", args)
+    assert checked["can_submit"]
+    assert checked["lammps_observations"]["last_step"] == 100
+    assert checked["lammps_observations"]["native"] == dict(
+        engine="lammps_real", dt=1.0, step_interval=10, first_step=0
+    )
+    plan = {"engine_adapter_version": checked["engine_adapter_version"], "check": checked}
+    assert engine.call("submit", args | dict(_project_preparation_plan=plan))["status"] == "planned"
+    edited = args | dict(_project_preparation_plan=plan, module="LAMMPS/other")
+    assert engine.call("submit", edited)["blockers"] == ["submission_script_changed_check_stale"]
+
+
+@pytest.mark.parametrize(
+    "deck,first,last",
+    [
+        (DECK, 0, 100),
+        (
+            DECK.replace("read_data input.data", "read_restart previous.restart").replace(
+                "minimize 0 1e-8 100 200\nreset_timestep 0\n", ""
+            ),
+            100,
+            200,
+        ),
+    ],
+)
+def test_lammps_step_axis(deck, first, last):
+    from chem_compute_md.lammps_project import inspect_deck
+
+    result = inspect_deck(deck, ["input.data", "previous.restart"], first)
+    assert result["last_step"] == last
+    assert result["deck_sha256"] == hashlib.sha256(deck.encode()).hexdigest()
+    assert result["native"]["first_step"] == first
+    with pytest.raises(ValueError, match="dependency"):
+        inspect_deck(deck, [], first)
+    with pytest.raises(ValueError, match="overlap"):
+        inspect_deck(deck, ["input.data", "previous.restart", "final.restart"], first)
+
+
+def test_lammps_source_stdio(tmp_path):
+    import asyncio
+    import os
+    import sys
+    from pathlib import Path
+
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    root = Path(__file__).resolve().parents[3]
+
+    async def invoke():
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[str(root / "tools/mcp/chem_mcp_server.py")],
+            env={
+                "PYTHONPATH": os.pathsep.join(map(str, (root / "packages").glob("*/src"))),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            },
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-engine", detail="full", tool="md_engine_lammps_protocol_preview"),
+            )
+            assert schema.structuredContent["tool_count"] == 1
+            result = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-engine",
+                    tool="md_engine_lammps_protocol_preview",
+                    arguments={"deck": DECK, "input_names": ["input.in", "input.data"]},
+                ),
+            )
+            assert result.structuredContent["result"]["protocol"]["last_step"] == 100
+
+    asyncio.run(invoke())

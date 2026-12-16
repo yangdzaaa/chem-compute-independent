@@ -250,6 +250,19 @@ def tools() -> list[ToolSpec]:
             handler=md_engine_lammps_remote_smoke,
         ),
         ToolSpec(
+            name="md_engine_lammps_protocol_preview",
+            description="Validate a linear LAMMPS project deck with staged inputs, unit style, trajectory cadence and restart outputs. Returns the contract used by project preparation.",
+            input_schema=object_schema(
+                {
+                    "deck": {"type": "string", "minLength": 1, "maxLength": 262144},
+                    "input_names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "first_step": {"type": "integer", "minimum": 0},
+                },
+                required=["deck", "input_names"],
+            ),
+            handler=md_engine_lammps_protocol_preview,
+        ),
+        ToolSpec(
             name="md_engine_cp2k_remote_smoke",
             description="Run short remote CP2K module/executable smoke.",
             input_schema=remote_schema("CP2K/8.2-toolchain", "cp2k"),
@@ -310,6 +323,20 @@ print(json.dumps({"openmm": getattr(openmm, "__version__", "unknown")}))
     )
     return md_engine_boundary_payload(
         result, evidence_ceiling="developer_tool_md_import_probe_only"
+    )
+
+
+def md_engine_lammps_protocol_preview(arguments: JsonDict) -> JsonDict:
+    from chem_compute_md.lammps_project import inspect_deck
+
+    try:
+        observations = inspect_deck(arguments["deck"], arguments["input_names"], arguments.get("first_step", 0))
+    except ValueError as exc:
+        return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["invalid_lammps_deck"], "diagnostic": str(exc)})
+    return md_engine_boundary_payload(
+        {"status": "planned", "protocol": observations,
+         "qualification_boundary": "Deck and staged file roles only. Native validation requires the authorized project route."},
+        evidence_ceiling="developer_tool_md_lammps_protocol_preview",
     )
 
 

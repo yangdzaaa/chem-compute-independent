@@ -141,3 +141,28 @@ def test_pipeline_collect_propagates_partial_replica(tmp_path, monkeypatch):
     assert not result["collection_performed"]
     assert result["replica_results"] == [{"seed": 7, "exit_code": 0}, {"seed": 9, "exit_code": 70}]
     assert "gromacs_pipeline_not_complete" in result["blockers"]
+
+
+def test_project_preparation_binds_protocol_parameters(tmp_path):
+    from chem_compute_md.project_engine import MdProjectEngine
+
+    args = request(tmp_path, tmp_path / "run")
+    args["project_root"] = str(tmp_path)
+    args["parameters"] = {"gromacs_pipeline": args.pop("pipeline")}
+    args["resources"].update(nodes=1, ntasks=1, mem="256M")
+
+    class Runtime:
+        def prepare(self, arguments, sources, check):
+            return check({name: path.read_bytes() for name, path in sources.items()}, arguments)
+
+        def check_prepared(self, arguments):
+            return None, {"preparation_plan": {"check": checked}}
+
+    for name in ("input.gro", "system.top"):
+        (tmp_path / name).write_text("sample inputs")
+    project = MdProjectEngine(Runtime())
+    checked = project.call("prepare", args)
+    assert checked["can_submit"]
+    assert checked["analysis_inputs"]["expected_last_step"] == 100
+    args["parameters"]["gromacs_pipeline"]["seeds"] = [15]
+    assert project.call("submit", args)["blockers"] == ["gromacs_pipeline_changed_check_stale"]

@@ -1,11 +1,9 @@
-"""Prepared GROMACS task adapter for the ordinary project service.
-
-This intentionally accepts an already built ``.tpr``. It does not pretend to
-be a system builder; source ``.mdp/.gro/.top/.itp`` changes require a new TPR.
-"""
+"""Ordinary project preparation and submission for supported MD workflows."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -13,6 +11,21 @@ from chem_compute_core.project_engine import NativeProjectEngine, project_source
 from chem_compute_core.project_runtime_ports import project_runtime_scope
 
 from chem_compute_md import gromacs_runtime
+from chem_compute_md.stage_chain import stage_plan
+
+
+def _pipeline(arguments):
+    source = (arguments.get("parameters") or {}).get("gromacs_pipeline")
+    if source is None:
+        return None
+    return {
+        **source,
+        **{key: Path(source[key]).name for key in ("coordinate", "topology")},
+    }
+
+
+def _pipeline_digest(pipeline):
+    return hashlib.sha256(json.dumps(pipeline, sort_keys=True).encode()).hexdigest()
 
 
 class MdProjectEngine(NativeProjectEngine):
@@ -21,13 +34,25 @@ class MdProjectEngine(NativeProjectEngine):
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "already_prepared_tpr",
         "supported_task_families": ["gromacs_prepared_run", "existing_energy_msd_rdf_analysis"],
-        "limitations": ["Does not build a system or recompile MDP/topology changes into a TPR.",
+        "limitations": [
+            "Does not build a system or recompile MDP/topology changes into a TPR.",
             "Uses the existing bounded GROMACS project route; statistical qualification remains separate.",
-            "The selected remote GROMACS module/executable must be configured and probed."],
+            "The selected remote GROMACS module/executable must be configured and probed.",
+        ],
     }
 
     def sources(self, arguments: Any) -> Any:
-        selected = arguments.get("tpr_path") or arguments.get("input_file") or arguments.get("input_path")
+        if _pipeline(arguments):
+            source = arguments["parameters"]["gromacs_pipeline"]
+            files = [source[key] for key in ("coordinate", "topology")]
+            files.extend(arguments.get("input_paths") or [])
+            paths = [project_source(arguments, value) for value in files]
+            if len({path.name for path in paths}) != len(paths):
+                raise ValueError("gromacs_pipeline_input_basename_conflict")
+            return {path.name: path for path in paths}
+        selected = (
+            arguments.get("tpr_path") or arguments.get("input_file") or arguments.get("input_path")
+        )
         if not selected:
             raise ValueError("gromacs_tpr_path_required")
         path = project_source(arguments, selected)
@@ -36,20 +61,66 @@ class MdProjectEngine(NativeProjectEngine):
         return {path.name: path}
 
     def check(self, contents: Any, arguments: Any) -> Any:
+        pipeline = _pipeline(arguments)
+        if pipeline:
+            coordinate, topology = pipeline["coordinate"], pipeline["topology"]
+            if not all(contents.get(name) for name in (coordinate, topology)):
+                raise ValueError("gromacs_pipeline_coordinates_or_topology_missing")
+            workflow = stage_plan(
+                {
+                    key: value
+                    for key, value in pipeline.items()
+                    if key not in {"coordinate", "topology"}
+                },
+                coordinate,
+                topology,
+            )
+            blockers = resource_blockers(arguments)
+            return {
+                "blockers": [],
+                "configuration_blockers": blockers,
+                "can_submit": not blockers,
+                "engine_adapter_version": self.adapter_version,
+                "input_file": coordinate,
+                "pipeline_sha256": _pipeline_digest(pipeline),
+                "analysis_inputs": workflow["interface_inputs"],
+            }
         names = list(contents)
-        blockers = [] if len(names) == 1 and names[0].lower().endswith(".tpr") else ["gromacs_prepared_tpr_required"]
+        blockers = (
+            []
+            if len(names) == 1 and names[0].lower().endswith(".tpr")
+            else ["gromacs_prepared_tpr_required"]
+        )
         resources = resource_blockers(arguments)
-        return {"blockers": blockers, "warnings": [
-            "prepared TPR is an input identity; this adapter does not build a GROMACS system"
-        ], "can_submit": not blockers and not resources, "configuration_blockers": resources,
-        "input_file": names[0] if names else None, "engine_adapter_version": self.adapter_version,
-        "requires_recompile_on_source_change": True}
+        return {
+            "blockers": blockers,
+            "warnings": [
+                "prepared TPR is an input identity; this adapter does not build a GROMACS system"
+            ],
+            "can_submit": not blockers and not resources,
+            "configuration_blockers": resources,
+            "input_file": names[0] if names else None,
+            "engine_adapter_version": self.adapter_version,
+            "requires_recompile_on_source_change": True,
+        }
 
     def call(self, action: Any, arguments: Any) -> Any:
+        if "lammps_protocol" in (arguments.get("parameters") or {}):
+            from chem_compute_md.lammps_project import LammpsProjectEngine
+
+            return LammpsProjectEngine(self.runtime).call(action, arguments)
         if action not in {"submit", "analyze"}:
             return super().call(action, arguments)
-        args = {**arguments, "engine": self.engine_id, "operation": action, "project_operation": action,
-                "tpr_path": Path(arguments.get("input_file") or arguments.get("tpr_path") or "md.tpr").name}
+        args = {
+            **arguments,
+            "engine": self.engine_id,
+            "operation": action,
+            "project_operation": action,
+            "tpr_path": Path(
+                arguments.get("input_file") or arguments.get("tpr_path") or "md.tpr"
+            ).name,
+        }
+        pipeline = _pipeline(arguments) if action == "submit" else None
         if action == "submit":
             blockers = resource_blockers(args)
             if blockers:
@@ -57,6 +128,16 @@ class MdProjectEngine(NativeProjectEngine):
             failure, record = self.runtime.check_prepared(args)
             if failure:
                 return failure
+            checked = (record.get("preparation_plan") or {}).get("check", {}).get("pipeline_sha256")
+            if checked != (_pipeline_digest(pipeline) if pipeline else None):
+                return {
+                    "status": "blocked",
+                    "blockers": ["gromacs_pipeline_changed_check_stale"],
+                    "can_submit": False,
+                }
+            if pipeline:
+                args.pop("tpr_path")
+                args["pipeline"] = pipeline
             if arguments.get("execute") is True:
                 staged = self.runtime.stage_prepared(args, prepared_record=record)
                 if staged.get("blockers"):
@@ -65,20 +146,43 @@ class MdProjectEngine(NativeProjectEngine):
         with project_runtime_scope(self.runtime):
             result = gromacs_runtime.md_engine_gromacs_run(args)
         if action == "submit" and result.get("job_id"):
-            result["scheduler_identity"] = self.runtime.capture_scheduler_identity(args, result["job_id"])
+            result["scheduler_identity"] = self.runtime.capture_scheduler_identity(
+                args, result["job_id"]
+            )
         return {**result, "submit_executed": result.get("submission_performed", False)}
 
     def script(self, arguments: Any) -> Any:
         raise ValueError("gromacs_uses_existing_engine_submit_handler")
 
     def output_names(self, arguments: Any) -> Any:
+        if pipeline := _pipeline(arguments):
+            plan, blockers = gromacs_runtime._gromacs_run_plan(
+                {
+                    **arguments,
+                    "operation": "preview",
+                    "pipeline": pipeline,
+                    "expected_input_identity": {
+                        pipeline[k]: {"sha256": "0" * 64} for k in ("coordinate", "topology")
+                    },
+                },
+                run_id="artifact_plan",
+            )
+            if blockers:
+                raise ValueError(", ".join(blockers))
+            return plan["artifact_names"]
         deffnm = str(arguments.get("deffnm") or Path(arguments.get("input_file") or "run.tpr").stem)
-        return [deffnm + suffix for suffix in (".log", ".edr", ".xtc", ".gro", ".cpt")] + ["stdout", "stderr"]
+        return [deffnm + suffix for suffix in (".log", ".edr", ".xtc", ".gro", ".cpt")] + [
+            "stdout",
+            "stderr",
+        ]
 
     def log_names(self, arguments: Any) -> Any:
         return [self.output_names(arguments)[0], "stdout", "stderr"]
 
     def progress(self, logs: Any, arguments: Any) -> Any:
-        return {"status": "observed", "percentage": None,
-                "source_files": [item.get("name") for item in logs],
-                "qualification": "md_progress_requires_explicit_step_observation"}
+        return {
+            "status": "observed",
+            "percentage": None,
+            "source_files": [item.get("name") for item in logs],
+            "qualification": "md_progress_requires_explicit_step_observation",
+        }
