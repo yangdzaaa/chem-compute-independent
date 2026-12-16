@@ -136,6 +136,21 @@ def test_neb_and_md_need_their_own_qualification(tmp_path):
     assert "task_family_requires_separate_qualification" in result["blockers"]
 
 
+def test_zero_ediffg_does_not_certify_relaxation_at_step_limit(tmp_path):
+    # VASP Wiki EDIFFG, revision 32794. NSW alone provides no force or energy test.
+    write_run(tmp_path)
+    (tmp_path / "INCAR").write_text("EDIFF=1e-5\nEDIFFG=0\nIBRION=2\nNSW=1\n")
+    (tmp_path / "OUTCAR").write_text(
+        OUTCAR.replace("reached required accuracy - stopping structural energy minimisation\n", "")
+    )
+    evidence = _read_convergence(str(tmp_path), [])
+    assert evidence["normal_termination"]
+    assert evidence["electronic"]["last_cycle_converged"]
+    result = assess_monitor_convergence(evidence)
+    assert result["status"] == "unknown"
+    assert "explicit_nonzero_ediffg_required" in result["blockers"]
+
+
 def test_positive_ediffg_needs_adjacent_ionic_summaries(tmp_path):
     write_run(tmp_path)
     (tmp_path / "INCAR").write_text("EDIFF=1e-5\nEDIFFG=0.001\nIBRION=2\nNSW=100\n")
