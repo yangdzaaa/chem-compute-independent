@@ -43,7 +43,7 @@ def image_review_cache(reuse: bool) -> tuple[Path, str] | None:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError:
         return None
-    return None if folder.is_symlink() else (folder, "neb-image-review.v1")
+    return None if folder.is_symlink() else (folder, "neb-image-review.v2")
 
 
 def review_image(directory: Path, *, cache: tuple[Path, str] | None) -> dict[str, Any]:
@@ -79,16 +79,23 @@ def _measure_image(directory: Path, hashes: dict[str, str]) -> dict[str, Any]:
     poscar = directory / "POSCAR"
     consume_outcar, take_summary = outcar_collector(poscar, capture_relaxation_step=True, history_limit=1)
     line_number = cycle_start = last_toten = terminal = 0
+    settings = {}
 
     def consume(text: str) -> None:
         nonlocal line_number, cycle_start, last_toten, terminal
         consume_outcar(text)
         for line in text.splitlines():
             line_number += 1
-            if re.match(r"^\s*vasp\.\d", line) or (
+            run_header = re.match(r"^\s*vasp\.\d", line)
+            if run_header:
+                settings.clear()
+            if run_header or (
                 (step := ElectronicCycleTracker.ITERATION.search(line)) and int(step[2]) == 1
             ):
                 cycle_start = line_number
+            settings.update(re.findall(
+                r"\b(IMAGES|ISIF|IBRION|SPRING|LCLIMB|ENCUT|NELECT)\s*=\s*([^\s;]+)", line
+            ))
             if re.search(r"free\s+energy\s+TOTEN\s*=", line, re.I):
                 last_toten = line_number
             if re.search(r"general timing and accounting informations|voluntary context switches", line, re.I):
@@ -126,6 +133,7 @@ def _measure_image(directory: Path, hashes: dict[str, str]) -> dict[str, Any]:
         "final_toten_ev": summary["total_energy_ev"] if cycle_start < last_toten else None,
         "max_force_ev_per_ang": summary["max_force_ev_per_ang"] if step.get("force_table_is_final") else None,
         "verified_contcar_sha256": hashes.get("CONTCAR") if geometry_verified else None,
+        "effective_settings": settings,
     }
 
 

@@ -873,6 +873,22 @@ def check_neb(
         else:
             reviews = [review_image(path, cache=cache) for path in internal]
         for path, review in zip(internal, reviews, strict=True):
+            executed = review.get("effective_settings", {})
+            matching = {}
+            for key in sorted(executed.keys() & incar.keys()):
+                intended, observed_value = incar[key], executed[key]
+                try:
+                    matching[key] = math.isclose(float(intended), float(observed_value), rel_tol=1e-6, abs_tol=1e-8)
+                except ValueError:
+                    left, right = (part.strip(".").upper() for part in (intended, observed_value))
+                    flags = {"TRUE": "T", "FALSE": "F"}
+                    matching[key] = flags.get(left, left) == flags.get(right, right)
+            review["not_echoed"] = sorted(
+                ({"IMAGES", "ISIF", "IBRION", "SPRING", "LCLIMB", "ENCUT", "NELECT"} & incar.keys()) - executed.keys()
+            )
+            conflicts = ["executed_setting_mismatch:" + key for key, match in matching.items() if not match]
+            if conflicts:
+                review = {**review, "status": "needs_attention", "blockers": [*review["blockers"], *conflicts]}
             observed[path.name] = review
             if review["status"] != "ok":
                 retry.append(path.name)

@@ -368,6 +368,11 @@ def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
     assert damaged["image_observations"]["01"]["verified_contcar_sha256"] is None
     outcar.write_text(good)
     assert details()["converged_internal_images"] == ["01", "02"]
+    outcar.write_text(good.replace("Iteration 1", "LCLIMB = F\nIteration 1"))
+    wrong_method = details()
+    assert "executed_setting_mismatch:LCLIMB" in wrong_method["image_observations"]["01"]["blockers"]
+    assert wrong_method["image_observations"]["02"]["reused"]
+    outcar.write_text(good)
     (tmp_path / "02").rename(tmp_path / "02-offline")
     gap = details()
     assert gap["missing_image_dirs"] == ["02"] and gap["retry_internal_images"] == ["02"]
