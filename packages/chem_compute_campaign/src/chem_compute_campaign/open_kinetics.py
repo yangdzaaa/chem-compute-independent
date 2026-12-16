@@ -146,9 +146,16 @@ def _compile(net):
     return weights, external, left, right, rates
 
 
+class ActivityCoefficient(Input):
+    gamma: Positive
+    range_mol_L: list[Amount] = Field(min_length=2, max_length=2)
+    evidence: Name
+
+
 class LocalActivity(Input):
     exposure: Exposure | None = None
-    model: Literal["ideal_dilute"]
+    model: Literal["ideal_dilute", "constant_activity_coefficient"]
+    activity_coefficients: dict[Literal["C", "N"], ActivityCoefficient] | None = None
     standard_mol_L: Positive
     max_mol_L: Positive
     applicability: Name
@@ -159,11 +166,42 @@ class LocalActivity(Input):
     independent_blocks_ref: Name | None = None
     products: list[Name] = Field(min_length=2)
 
+    def checked(self):
+        if self.model == "ideal_dilute":
+            if self.activity_coefficients is not None:
+                raise ValueError("ideal_activity_cannot_supply_coefficients")
+        elif (
+            self.reference_state != "solution-1M"
+            or self.standard_mol_L != 1.0
+            or set(self.activity_coefficients or {}) != set(self.markers)
+            or any(
+                low >= high
+                for low, high in (row.range_mol_L for row in self.activity_coefficients.values())
+            )
+        ):
+            raise ValueError("nonideal_activity_requires_coefficients_ranges_and_solution_1M")
+        return self
+
+    def check_range(self, label, low, high):
+        if high > self.max_mol_L:
+            raise ValueError("outside_declared_dilute_range")
+        if self.activity_coefficients is not None:
+            lower, upper = self.activity_coefficients[label].range_mol_L
+            if low < lower or high > upper:
+                raise ValueError(f"outside_activity_coefficient_range:{label}")
+
+    def activity(self, label, concentration):
+        self.check_range(label, concentration, concentration)
+        gamma = (
+            1.0 if self.activity_coefficients is None else self.activity_coefficients[label].gamma
+        )
+        return gamma * concentration / self.standard_mol_L
+
 
 def _profile_transient(data):
     from .md_profile import checked_runs
 
-    cfg = LocalActivity.model_validate(data["local_activity"])
+    cfg = LocalActivity.model_validate(data["local_activity"]).checked()
     analysis = data["md_analysis"]
     streamed = "stream_request" in analysis
     if streamed:
@@ -201,13 +239,16 @@ def _profile_transient(data):
         ):
             raise ValueError(f"incompatible_marker_or_standard:{key}")
         if streamed:
+            for run in source["replicas"]:
+                cfg.check_range(label, *run["block_bounds_mol_L"][label])
             columns.append(values[:, ("C", "N").index(label)])
             continue
         samples = [
             np.asarray(getattr(run.result, label).block_means_mol_L)[:, bins[0]] for run in runs
         ]
-        if not cfg.exposure and any(row.max() > cfg.max_mol_L for row in samples):
-            raise ValueError("outside_declared_dilute_range")
+        if not cfg.exposure:
+            for row in samples:
+                cfg.check_range(label, row.min(), row.max())
         columns.append([row.mean() for row in samples] if multi else samples[0])
     blocks = np.column_stack(columns)
     if set(cfg.products) & set(cfg.markers.values()) or any(
@@ -227,8 +268,8 @@ def _profile_transient(data):
             if step is None:
                 raise ValueError("unknown_sensitivity_transition_state")
             step["forward_barrier_ev"] += shift
-        for key, c in zip(cfg.markers.values(), mean, strict=True):
-            request["species"][key]["activity"] = float(c) / cfg.standard_mol_L
+        for (label, key), concentration in zip(cfg.markers.items(), mean, strict=True):
+            request["species"][key]["activity"] = cfg.activity(label, float(concentration))
         out = open_transient(request)
         rates = {k: out["reservoir_production_per_site_s"][k] for k in cfg.products}
         total = sum(rates.values())

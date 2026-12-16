@@ -53,6 +53,30 @@ def snapshot(profile):
     return plan(dict(md_analysis=profile, center=91, cutoff_angstrom=2.0, target="dft"))
 
 
+def test_nonideal_local_activity(profile):
+    data = coupled(profile)
+    config = data["local_activity"]
+    config.update(
+        model="constant_activity_coefficient",
+        max_mol_L=1.0,
+        activity_coefficients={
+            "C": dict(gamma=2.0, range_mol_L=[0.0, 1.0], evidence="C-fit"),
+            "N": dict(gamma=0.5, range_mol_L=[0.0, 1.0], evidence="N-fit"),
+        },
+    )
+    out = plan(data, "microkinetics")
+    assert out["status"] == "ok", out.get("caveats")
+    result = out["required_followups"][0]
+    assert result["reservoir_activities"]["CO"] == pytest.approx(
+        2 * profile["result"]["C"]["mol_L"][0]
+    )
+    assert result["reservoir_activities"]["NH3"] == pytest.approx(
+        profile["result"]["N"]["mol_L"][0] / 2
+    )
+    config["activity_coefficients"]["C"]["range_mol_L"][1] = 0.39
+    assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
 def test_input_files(profile, tmp_path):
     import hashlib
 
