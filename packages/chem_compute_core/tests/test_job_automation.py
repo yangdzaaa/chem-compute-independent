@@ -763,8 +763,11 @@ def test_array_reconcile_and_cancel_bind_only_recorded_child(project):
         }
     )
     assert lease["status"] == "ok"
-    assert tools["cancel"]({**args, "execute": True})["status"] == "cancel_requested"
-    assert "job='999_1'" in shlex.split(calls[-1]["remote_command"])[2]
+    cancelled = tools["cancel"]({**args, "execute": True})
+    assert cancelled["status"] == "skipped"
+    assert cancelled["scheduler_terminal_confirmed"]
+    assert len(calls) == 1
+    assert "--jobs=999_1" in shlex.split(calls[-1]["remote_command"])[2]
     assert args["scheduler_workdir"] in calls[-1]["remote_command"]
 
 
