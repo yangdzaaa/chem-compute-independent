@@ -359,7 +359,15 @@ def _train(request, model, prepared, torch):
     return steps
 
 
-def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_holdouts=()):
+def fit_mlp(
+    request,
+    *,
+    initial_artifact=None,
+    initial_sha256=None,
+    protected_holdouts=(),
+    trained=None,
+    on_trained=None,
+):
     """Fit the versioned small CPU CHGNet or fine-tune an artifact of this architecture."""
     started = perf_counter()
     stage = "validate_input"
@@ -369,6 +377,16 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_ho
         canonical = [(frame, canonical_labels(frame)) for frame in spec.frames]
         train = [(frame, labels) for frame, labels in canonical if frame.split == "train"]
         held_out = [(frame, labels) for frame, labels in canonical if frame.split != "train"]
+        if trained is not None:
+            stage = "resume_evaluation"
+            artifact = PotentialArtifact.model_validate(trained["artifact"])
+            if (
+                artifact.dataset_sha256 != digest(spec.model_dump(mode="json"))
+                or artifact.previous_model_sha256 != initial_sha256
+                or not trained["training_completed"]
+            ):
+                raise MlpError("mlp_training_checkpoint_binding_mismatch")
+            return _finish_fit(trained, held_out, started)
         holdout_groups = {group for frame, _ in held_out for group in frame_groups(frame)}
         holdout_keys = {split_geometry_key(labels[0]) for _, labels in held_out}
         references = spec.atomic_reference_ev
@@ -435,7 +453,7 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_ho
             )
         stage = "train"
         losses = _train(spec, model.train(), prepared, torch)
-        stage = "reload_evaluate"
+        stage = "training_checkpoint"
         pad = spec.volume_padding_fraction
         distance_padding = spec.neighbor_distance_padding_angstrom
         distance_bounds = {
@@ -472,11 +490,7 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_ho
             weights_f32le_base64=_encode_weights(model),
         ).model_dump(mode="json")
         sha = digest(artifact)
-        calculator = load_mlp_calculator(artifact, sha)
-        validation = _evaluate(calculator, held_out)
-        return {
-            "status": validation["status"],
-            "stage": stage,
+        trained = {
             "artifact": artifact,
             "training_completed": True,
             "model_sha256": sha,
@@ -488,13 +502,28 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_ho
                 _label_audit(row, labels, _reference_energy(labels[0], references))
                 for row, labels in canonical
             ],
-            "validation": validation,
             "evidence_kinds": sorted(evidence_kinds),
             "scientific_qualification": "not_assessed",
-            "wall_seconds": perf_counter() - started,
+            "training_seconds": perf_counter() - started,
         }
+        if on_trained is not None:
+            on_trained(trained)
+        stage = "reload_evaluate"
+        return _finish_fit(trained, held_out, started)
     except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
         return _failure(exc, stage)
+
+
+def _finish_fit(trained, held_out, started):
+    calculator = load_mlp_calculator(trained["artifact"], trained["model_sha256"])
+    validation = _evaluate(calculator, held_out)
+    return {
+        **trained,
+        "status": validation["status"],
+        "stage": "reload_evaluate",
+        "validation": validation,
+        "wall_seconds": perf_counter() - started,
+    }
 
 
 def _lineage(payload):
@@ -793,6 +822,8 @@ def score_mlp_frames(artifact, expected_sha256, geometries):
         calculator = load_mlp_calculator(artifact, expected_sha256)
     except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
         return _failure(exc, "load")
+    import torch
+
     loaded = perf_counter()
     records = []
     for index, geometry in enumerate(geometries):
@@ -813,6 +844,7 @@ def score_mlp_frames(artifact, expected_sha256, geometries):
         "model_sha256": expected_sha256,
         "records": records,
         "loads": 1,
+        "torch_threads": torch.get_num_threads(),
         "load_seconds": loaded - started,
         "score_seconds": elapsed,
         "successful_frames_per_second": successful / elapsed if elapsed > 0 else None,
