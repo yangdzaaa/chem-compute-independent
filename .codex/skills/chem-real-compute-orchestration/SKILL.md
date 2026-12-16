@@ -831,6 +831,44 @@ For offline history use `efficiency.history` with `inputs`, `receipts` and optio
 
 Choose `history.group_by` from metal, facet, adsorbate, anchor, site, generator, model_version, weights_sha256, dft_settings_hash, environment and hardware. Populate these labels in the original manifest, or populate hardware on the corresponding allocation. Unknown labels retain their own group. Use `detail_ids` to trace selected jobs to original supplied records. Supply `group_limit` to bound the number of groups returned. Replay the same archived evidence and group selection with `group_cursor` set to the returned `next_group_cursor`. Totals always cover the supplied cohort. After an input correction, allocation change or review withdrawal, omit the old cursor to start a new traversal. For identity conflicts, check the exact job, root, submitted input hash and review artifact against their sources before submitting a corrected read request. If an accounting export contains multiple conflicting rows under the same job ID, reconcile the allocations before using a total.
 
+For repeated or large reads, publish the validated archive with `save_snapshot=true` using the existing private bridge snapshot store under an absolute `CHEM_COMPUTE_EVIDENCE_ROOT`. Use the returned `snapshot_ref`, `group_cursor`, `group_limit` and requested `detail_ids` on subsequent reads. The default returns 20 groups, with 0 for totals or original-row lookup and a maximum of 500 per page. Keep the project and reference fixed. Send revisions as `changes` containing `collection`, `id` and `action`, with a complete `row` for an upsert. Remove a review or allocation to withdraw that evidence. Send the updated observation timestamp or error in `snapshot_metadata` when the archived observation changes. Distinct revisions can share a parent and keep earlier references readable. Use `compare_to_ref` to identify changed or removed original records and pass `next_change_cursor` back as `change_cursor` with both references fixed. If a snapshot file is unavailable, resend its original archive, including its grouping. These receipts describe a historical observation.
+
+Supply `as_of_s` and `max_observation_age_s` together to assess snapshot age against the caller's time budget. The view reports `stale`, `within_age_budget` or `unknown` and retains any recorded refresh error. Replaying a snapshot leaves its observation time unchanged.
+
+For resized allocations, put independently evidenced resource intervals in `scheduler_receipt.allocation_segments` with `segment_id`, relative `start_s` and `end_s`, and segment-specific `AllocCPUS` and/or `AllocTRES`. Declare `allocation_segments_complete=true` only for continuous coverage of `ElapsedRaw`. Partial segments contribute observed lower bounds. Use individual array task IDs such as `123_4`, and bind requeues to distinct scheduler-proven `SLUID` values or normalized `allocation_epoch` identifiers. Charge monetary fees only from explicit fee evidence in its currency. Slurm Billing TRES is a site-defined weighted resource measure. [Slurm accounting](https://slurm.schedmd.com/accounting.html) · [Slurm sacct](https://slurm.schedmd.com/sacct.html)
+
+To retract scientific acceptance on an attempt, set `acceptance_withdrawn=true` and include `withdrawal_source_ref`. Resource use remains counted. Diagnostic precision and miss rates summarize paired predictions and reviews. The bounds cover unlabeled events conditional on a closed supplied event roster. Intervention seconds retain missing values and expose an observed lower bound in an open window.
+
+```json mcp=chem_compute_campaign_evidence_matrix case=allocation-resize
+{
+  "tasks": [{
+    "system_id": "static", "attempt": 1, "engine": "vasp", "job_id": "12_3",
+    "remote_workdir": "/offline-archive/run", "accepted": true, "result_id": "static-result",
+    "scheduler_receipt": {
+      "JobId": "12_3", "WorkDir": "/offline-archive/run", "JobState": "COMPLETED",
+      "ElapsedRaw": 1800, "allocation_segments_complete": true,
+      "allocation_segments": [
+        {"segment_id": "first", "start_s": 0, "end_s": 900, "AllocCPUS": 4, "AllocTRES": "gres/gpu=0"},
+        {"segment_id": "second", "start_s": 900, "end_s": 1800, "AllocCPUS": 8, "AllocTRES": "gres/gpu=2"}
+      ]
+    }
+  }],
+  "efficiency": {"closed": true}
+}
+```
+
+```json mcp=chem_compute_campaign_evidence_matrix case=historical-snapshot-read
+{
+  "efficiency": {
+    "history": {
+      "snapshot_ref": "replace-with-published-snapshot-ref",
+      "group_limit": 0,
+      "detail_ids": ["12"]
+    }
+  }
+}
+```
+
 Use the full expected candidate roster and preserve unverified rejections. Pair metrics at the independent parent level, keep rotations in their parent's split, and check a held-out metal separately. Ties within the predeclared energy tolerance belong in the recall target when there is a complete valid DFT reference. With selective verification, preserve each sampled probability and the rejected stratum sizes. The sampled false-elimination estimate covers the stated population and design. With incomplete reference labels report unknown recall and withhold causal savings. [AdsorbML benchmark and splits](https://arxiv.org/html/2211.16486v3) · [Verification bias](https://pubmed.ncbi.nlm.nih.gov/6871349/) · [Grouped holdout](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.LeaveOneGroupOut.html)
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=delivery-queue
