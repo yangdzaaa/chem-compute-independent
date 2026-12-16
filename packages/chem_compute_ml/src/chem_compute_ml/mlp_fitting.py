@@ -50,6 +50,15 @@ __all__ = [
 MODEL_VERSION = "chem_compute_mlp.chgnet_small.v1"
 CUTOFF_ANGSTROM = 4.5
 STRESS_GPA_PER_EV_ANGSTROM3 = 160.21766208  # CHGNet 0.4.2 internal factor
+TRAINING_RECOVERY = {
+    "optimizer_state_persisted": False,
+    "model_weights_persisted": True,
+    "numpy_rng_state_persisted": False,
+    "torch_rng_state_persisted": False,
+    "data_permutation_replayable": True,
+    "recovery_boundary": "completed_training_stage",
+    "interruption_before_boundary": "restart_full_optimization",
+}
 _MODEL_INITIALIZATION_LOCK = Lock()
 
 
@@ -534,6 +543,7 @@ def fit_mlp(
             ],
             "evidence_kinds": sorted(evidence_kinds),
             "scientific_qualification": "not_assessed",
+            "training_recovery": TRAINING_RECOVERY,
             "training_seconds": perf_counter() - started,
             "phase_seconds": {
                 "validate_input": prepared_started - started,

@@ -44,6 +44,7 @@ from chem_compute_ml.mlp_dynamics import (
 )
 from chem_compute_ml.mlp_fitting import (
     MODEL_VERSION,
+    TRAINING_RECOVERY,
     FitRequest,
     FitSettings,
     GenerationTolerance,
@@ -1377,6 +1378,7 @@ def _fit_with_checkpoint(
         }
         result["training_reused"] = trained is not None
         result["training_environment"] = training_environment
+        result.setdefault("training_recovery", TRAINING_RECOVERY)
         result["training_checkpoint_io"] = {
             "bytes": len(checkpoint_raw),
             "read_seconds": checkpoint_read_seconds,
