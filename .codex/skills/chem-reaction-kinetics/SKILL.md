@@ -41,9 +41,47 @@ For size sensitivity, set `options.size_study.larger` to successively larger per
 
 ## Fit and replay kinetic conditions
 
-Use the same direct tool with `task_family="microkinetics"` and `schema="fit_kinetics"` to discover the fit document. Set `handoff.model="fit_kinetics"` and budget forward solves. Keep validation conditions independent of training. Supply `observation_correlation` in the exact observation order for correlated errors within a condition, in the declared linear or log space. Require a symmetric positive definite matrix with unit diagonal. Check the observed units and source ordering if rejected.
+Discover the fit document by calling `chem_compute_campaign_plan_followups` directly with `{"task":{"task_family":"microkinetics","schema":"fit_kinetics"}}`. The following synthetic example fits one transition-state shift using two transient coverages with specified correlated errors. It uses a 1 bar standard state, a unit reservoir activity and one site per reference site. The supplied observation times are in seconds and the energy inputs are in eV.
 
-Resume paused fits with the returned checkpoint and unchanged physics. Inspect local rank, parameter bounds, alternative optima and held-out error before using a fitted condition in a forward run. A converged optimizer can leave parameters unidentified. If the model or data changed, refit and repeat validation.
+```json mcp=fit_kinetics_correlated_adsorption
+{
+  "task": {
+    "task_id": "synthetic-adsorption-fit", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "fit_kinetics", "max_forward_solves": 1,
+      "document": {
+        "parameters": [{"id":"barrier","kind":"transition_state_shift","targets":["ads"],"lower_ev":-0.04,"upper_ev":0.04,"initial_ev":0.01}],
+        "conditions": [{
+          "id":"unit-activity","group":"unit-activity","partition":"training",
+          "source":{"kind":"synthetic","ref":"two-state analytical adsorption"},
+          "network":{
+            "model":"open","pools":{"M":1.0},"initial":{"*":1.0,"X*":0.0},"time_s":1.0,"residual_tolerance_s_inv":1e-8,
+            "species":{
+              "*":{"formula":"","sites":{"M":1},"charge":0,"g_ev":0.0,"evidence":"synthetic vacancy","unit":"eV","temperature_k":300.0,"method_profile":"synthetic-TST","reference_state":"1 bar"},
+              "X*":{"formula":"CO","sites":{"M":1},"charge":0,"g_ev":0.0,"evidence":"synthetic adsorbate","unit":"eV","temperature_k":300.0,"method_profile":"synthetic-TST","reference_state":"1 bar"},
+              "CO":{"formula":"CO","sites":{},"activity":1.0,"charge":0,"g_ev":0.0,"evidence":"synthetic reservoir","unit":"eV","temperature_k":300.0,"method_profile":"synthetic-TST","reference_state":"1 bar"}
+            },
+            "steps":[{"ts":"ads","reactants":{"CO":1,"*":1},"products":{"X*":1},"forward_barrier_ev":0.77,"imaginary_modes":1,"connectivity_evidence":"synthetic channel","unit":"eV","temperature_k":300.0,"method_profile":"synthetic-TST","reference_state":"1 bar"}]
+          },
+          "observation_correlation":[[1.0,0.5],[0.5,1.0]],
+          "observations":[
+            {"id":"early","observable":{"kind":"coverage","species":"X*","unit":"amount_per_reference_site"},"time":{"mode":"instantaneous","end_s":0.25},"value":0.15208507929498472,"noise":{"model":"gaussian","sigma":0.005}},
+            {"id":"late","observable":{"kind":"coverage","species":"X*","unit":"amount_per_reference_site"},"time":{"mode":"instantaneous","end_s":1.0},"value":0.3827852665421718,"noise":{"model":"gaussian","sigma":0.005}}
+          ]
+        }],
+        "settings":{"starts":1,"holdout_intervals":true},
+        "output":{"detail":"full","include_checkpoint":true}
+      }
+    }
+  }
+}
+```
+
+On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.checkpoint` and a sufficient forward-solve budget for the next call. Keep the document and runtime identity matched. A completed checkpoint can be reopened with a different `output.detail`. On `BLOCK`, inspect `caveats` for invalid or missing input. A changed model, observation or incompatible checkpoint calls for a fresh fit and validation.
+
+For research provide independently sourced holdout groups, a consistent network and energy standard state, each condition's temperature and reservoir activity or pressure standard, and both potential references and pH for CHE. Keep the exact observation order in a symmetric positive definite `observation_correlation` with a unit diagonal. The matrix describes standardized errors in the declared linear or natural-log spaces within a condition. State the TOF denominator and sampling window. Check provenance, `independent_validation`, `sensitivity`, parameter bounds, and `profiles`. A lower objective found in a profile requires reconsidering the main fit before replay. Read pointwise coverage and complete-condition joint checks under `holdout_interval_check` as diagnostics under the declared error model. A training-only example leaves independent validation absent and scientific qualification `not_assessed`.
+
+For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. Check the returned condition identity, forward and reverse rates, and site balance. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 
 For an MD interface handoff, preserve the source selection and time grid. Check `temporal_weighting` when using `occupied_fraction`. If `elapsed_blocks_share_samples` is reported, retain the point estimate and withhold independent error bars. Do not convert exposure to activity without an explicit physical model.
 

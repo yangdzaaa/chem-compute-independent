@@ -20,7 +20,7 @@ from chem_compute_campaign.open_kinetics import Reaction, open_transient
 from scipy.constants import Boltzmann, Planck, elementary_charge
 from scipy.integrate import solve_ivp
 from scipy.optimize import least_squares
-from scipy.stats import norm
+from scipy.stats import chi2, norm
 from test_kinetic_conditions import redox
 
 from chem_compute_campaign import kinetics_inference_forward as forward
@@ -250,6 +250,65 @@ def test_fit_mcp_resume(problem):
     finally:
         process.kill()
         process.wait()
+
+
+def test_kinetic_skill_correlated_fit_example_replays_without_reintegration():
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_campaign_plan_followups"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        found = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            {
+                "server": "chem-compute",
+                "tool": tool,
+                "detail": "full",
+            },
+            2,
+        )
+        assert found["tools"][0]["inputSchema"]["required"] == ["task"]
+        schema = call_mcp_tool(
+            process,
+            tool,
+            {
+                "task": {"task_family": "microkinetics", "schema": "fit_kinetics"},
+            },
+            3,
+        )
+        assert "observation_correlation" in schema["schema"]["$defs"]["FitCondition"]["properties"]
+        arguments = skill_example("chem-reaction-kinetics", "fit_kinetics_correlated_adsorption")
+        first = call_mcp_tool(process, tool, arguments, 4)
+        assert first["status"] == "partial", first
+        partial = first["required_followups"][0]
+        assert partial["forward_solves"] == 1
+        handoff = arguments["task"]["handoff"]
+        handoff.update(checkpoint=partial["checkpoint"], max_forward_solves=250)
+        completed = call_mcp_tool(process, tool, arguments, 5)
+        assert completed["status"] == "ok" and not completed["can_promote_to_success"]
+        fit = completed["required_followups"][0]
+        assert fit["parameter_values_ev"]["barrier"] == pytest.approx(0.0, abs=1e-8)
+        assert fit["sensitivity"]["rank"] == 1
+        assert fit["training"]["metrics"]["weighted_rmse"] < 1e-6
+        assert fit["independent_validation"] is None
+        assert fit["scientific_qualification"] == "not_assessed"
+        handoff.update(checkpoint=fit["checkpoint"], max_forward_solves=1)
+        handoff["document"]["output"].update(detail="summary", include_checkpoint=False)
+        warm = call_mcp_tool(process, tool, arguments, 6)["required_followups"][0]
+        assert warm["forward_solves"] == 0 and warm["problem_sha256"] == fit["problem_sha256"]
+        assert warm["training"]["metrics"] == fit["training"]["metrics"]
+        handoff["document"]["conditions"][0]["observation_correlation"] = [[1.0, 1.0], [1.0, 1.0]]
+        invalid = call_mcp_tool(process, tool, arguments, 7)
+        assert invalid["status"] == "BLOCK"
+        assert "observation_correlation_requires_positive_definite_matrix" in str(
+            invalid["caveats"]
+        )
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_closed_form_and_fit_across_reversible_conditions(problem):
@@ -1047,6 +1106,23 @@ def test_correlated_gls_matches_independent_closed_form_scipy_fit(problem):
         standardized @ np.linalg.solve(holdout["observation_correlation"], standardized)
     )
     assert fit["holdout_intervals"]["status"] == "estimated"
+    intervals = fit["holdout_intervals"]["conditions"]["withheld"]["observations"]
+    gradients = np.asarray(
+        [
+            np.asarray(intervals[row["id"]]["gradient_in_error_space_per_ev"])
+            / row["effective_sigma"]
+            for row in validation["observations"]
+        ]
+    )
+    joint_covariance = (
+        np.asarray(holdout["observation_correlation"]) + gradients @ covariance @ gradients.T
+    )
+    joint = fit["holdout_interval_check"]["joint_condition_checks"]["withheld"]
+    assert joint["mahalanobis_squared"] == pytest.approx(
+        standardized @ np.linalg.solve(joint_covariance, standardized), rel=3e-5
+    )
+    assert joint["nominal_threshold"] == pytest.approx(chi2.ppf(0.95, len(standardized)))
+    assert joint["within_nominal_region"]
 
     independent = deepcopy(problem)
     for condition in independent["conditions"]:
@@ -1076,6 +1152,95 @@ def test_invalid_observation_correlation_fails_before_integrating(problem, monke
     result = fit_kinetics(problem)
     assert result["status"] == "invalid_input"
     assert "observation_correlation" in result["error"]["message"]
+
+
+def test_correlated_holdout_can_fail_joint_check_inside_marginal_intervals(problem):
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    for condition in problem["conditions"][:2]:
+        for row in condition["observations"]:
+            row["noise"]["sigma"] *= 0.05
+    holdout = problem["conditions"][-1]
+    holdout["observation_correlation"] = [[1.0, 0.98], [0.98, 1.0]]
+    holdout["observations"] = holdout["observations"][:2]
+    coverage, flux = holdout["observations"]
+    coverage["value"] += coverage["noise"]["sigma"]
+    flux["value"] *= math.exp(-flux["noise"]["sigma"])
+    fit = fit_kinetics(problem)
+    assert fit["status"] == "converged", fit
+    assert fit["parameter_values_ev"] == pytest.approx(TRUTH, abs=1e-8)
+    validation = fit["holdout_interval_check"]
+    assert validation["covered"] == validation["eligible"] == 2
+    assert validation["observed_coverage"] == 1.0
+    block = validation["joint_condition_checks"]["withheld"]
+    assert block["status"] == "estimated"
+    assert block["mahalanobis_squared"] > block["nominal_threshold"]
+    assert block["within_nominal_region"] is False
+
+
+def test_forward_cache_is_invalidated_only_for_the_changed_condition(problem):
+    from chem_compute_campaign.kinetics_inference import _Budget
+
+    ids = ["low", "high", "withheld"]
+    budget = _Budget(30, None)
+    offsets = np.array(list(TRUTH.values()))
+
+    def predict_conditions():
+        spec, digest = bind_inference_document(problem)
+        prepared = forward.prepare(spec)
+        return {
+            name: forward.predict(prepared[name], spec.parameters, offsets, budget.solve)
+            for name in ids
+        }, digest
+
+    original, original_digest = predict_conditions()
+    assert budget.used == 4
+    problem["conditions"][1]["network"]["species"]["A"]["pressure_bar"] = 1.6
+    revised, revised_digest = predict_conditions()
+    assert budget.used == 5 and budget.reused == 3
+    assert original_digest != revised_digest
+    assert revised["low"] == original["low"] and revised["withheld"] == original["withheld"]
+    assert revised["high"] != original["high"]
+
+
+def test_holdout_resume_reuses_completed_condition_interval_blocks(problem):
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    problem["conditions"].append(make_condition("new-holdout", 1.2, 323.0, "holdout"))
+    checkpoints = []
+    direct = fit_kinetics(problem, on_checkpoint=checkpoints.append)
+    assert direct["status"] == "converged" and direct["holdout_intervals"]["status"] == "estimated"
+    completed = next(
+        checkpoint
+        for checkpoint in checkpoints
+        if checkpoint["records"][-1]["id"] == "holdout_intervals/0"
+    )
+    solved = sum(record["forward_solves"] for record in completed["records"])
+    paused = fit_kinetics(problem, max_forward_solves=solved + 1)
+    assert paused["status"] == "paused"
+    assert paused["checkpoint"]["records"] == completed["records"]
+    assert paused["checkpoint"]["active"]["id"] == "holdout_intervals/1"
+    assert len(paused["checkpoint"]["active"]["solves"]) == 1
+    resumed = fit_kinetics(problem, checkpoint=json.loads(json.dumps(paused["checkpoint"])))
+    assert resumed["forward_solves"] + paused["forward_solves"] == direct["forward_solves"]
+    assert resumed["holdout_intervals"] == direct["holdout_intervals"]
+    assert resumed["holdout_interval_check"] == direct["holdout_interval_check"]
+
+
+def test_profile_lower_objective_withholds_local_prediction_intervals(problem, monkeypatch):
+    from chem_compute_campaign import kinetics_inference
+
+    problem["settings"].update(starts=1, cross_validate=False, holdout_intervals=True)
+    # Inject a profile result that is materially better than the selected fit.
+    monkeypatch.setattr(
+        kinetics_inference,
+        "_profiles",
+        lambda *args: [{"parameter": "exit_ts", "status": "lower_objective_found"}],
+    )
+    result = fit_kinetics(problem)
+    assert result["status"] == "profile_found_lower_objective"
+    assert result["sensitivity"]["rank"] == 2
+    assert result["local_parameter_uncertainty"]["status"] == "profile_found_lower_objective"
+    assert result["holdout_intervals"]["status"] == "profile_found_lower_objective"
+    assert result["holdout_interval_check"] is None
 
 
 def test_correlated_scoring_marginalizes_rejected_steady_rows(problem):
