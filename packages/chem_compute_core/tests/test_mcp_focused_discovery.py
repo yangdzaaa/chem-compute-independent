@@ -110,6 +110,9 @@ def test_skill_grouped_schema_and_client_versions_over_two_stdio_processes(tmp_p
         jsonschema.validate(request, registration["inputSchema"])
         partial = call_mcp_tool(second_process, "chem_compute_list_tools", request, 4)
         jsonschema.validate(partial, registration["outputSchema"])
+        assert partial["invalidated_tools"] == [
+            dict(server="vasp", name="vasp_validate_input_set", reason="version_mismatch")
+        ]
         assert partial["schema_cache_hits"] == 2 and partial["tool_count"] == 1
         assert [row["position"] for row in partial["reused_tools"]] == [0, 2]
         retained = {
@@ -122,6 +125,21 @@ def test_skill_grouped_schema_and_client_versions_over_two_stdio_processes(tmp_p
             )
         full = call_mcp_tool(second_process, "chem_compute_list_tools", edited, 5)
         assert full["tools"] == merged and full["schema_version"] == partial["schema_version"]
+        alias_request = dict(
+            request,
+            selections={
+                "chem-vasp": ["mcp__chem_vasp__vasp_kpoints_plan"],
+                "chem-compute": [direct],
+            },
+        )
+        aliased = call_mcp_tool(second_process, "chem_compute_list_tools", alias_request, 11)
+        assert aliased["tool_count"] == 0 and aliased["schema_cache_hits"] == 2
+        assert [
+            (row["server"], row["name"], row["position"]) for row in aliased["reused_tools"]
+        ] == [
+            ("vasp", "vasp_kpoints_plan", 0),
+            ("compute", direct, 1),
+        ]
         conditional = call_mcp_tool(
             second_process,
             "chem_compute_list_tools",
@@ -165,6 +183,79 @@ def test_skill_grouped_schema_and_client_versions_over_two_stdio_processes(tmp_p
             second_process, "chem_compute_list_tools", dict(request, refresh=True), 10
         )
         assert rebuilt["tools"] == merged and rebuilt["reused_tools"] == []
+
+
+def test_skill_catalog_pages_exact_recovery_and_detail_binding(tmp_path):
+    request = skill_example(
+        "chem-real-compute-orchestration", "chem_compute_list_tools", case="paged-capability-search"
+    )
+    environment = dict(
+        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path)
+    )
+    with ExitStack() as stack:
+
+        def call_from(root):
+            process = stack.enter_context(
+                start_mcp_server(
+                    "compute",
+                    env_overrides=environment
+                    | {
+                        "CHEM_COMPUTE_EVIDENCE_ROOT": str(root),
+                    },
+                )
+            )
+            stack.callback(process.terminate)
+            initialize_mcp(process)
+            ids = iter(range(2, 100))
+            assert (
+                "vasp"
+                in call_mcp_tool(
+                    process, "chem_compute_list_servers", {"compact": True}, next(ids)
+                )["servers"]
+            )
+            return lambda args: call_mcp_tool(process, "chem_compute_list_tools", args, next(ids))
+
+        call = call_from(tmp_path)
+        first = call(request)
+        assert first["tool_count"] == 2 and first["match_count"] > 2
+        assert all("inputSchema" not in row for row in first["tools"])
+        pages = first["tools"].copy()
+        next_call = first["next_call"]
+        while next_call:
+            page = call(next_call["arguments"])
+            assert page["catalog_version"] == first["catalog_version"]
+            pages.extend(page["tools"])
+            next_call = page.get("next_call")
+        expected = []
+        for server in ("compute", "vasp"):
+            index = call(dict(server=server, stage="prepare", detail="index"))
+            expected.extend((server, row["name"]) for row in index["tools"])
+        assert [(row["server"], row["name"]) for row in pages] == expected
+        row = pages[0]
+        exact = dict(server=row["server"], tool=row["name"], detail="full")
+        summary = call(dict(exact, detail="summary"))["tools"][0]
+        inputs = call(dict(exact, detail="input"))["tools"][0]
+        for partial in (row, summary, inputs):
+            known = {row["server"]: {row["name"]: partial["schema_version"]}}
+            changed = call(dict(exact, known_tool_versions=known))
+            assert changed["invalidated_tools"][0]["reason"] == "version_mismatch"
+            assert changed["tools"][0]["inputSchema"] == inputs["inputSchema"]
+            assert "outputSchema" in changed["tools"][0] and changed["reused_tools"] == []
+        full = changed["tools"][0]
+        isolated = call_from(tmp_path / "other")
+        pin = {row["server"]: {row["name"]: full["schema_version"]}}
+        updated = isolated(dict(exact, known_tool_versions=pin))
+        assert updated["reused_tools"] == [] and "schema_cache_hits" not in updated
+        assert updated["tools"][0]["inputSchema"] == full["inputSchema"]
+        restart = isolated(first["next_call"]["arguments"])
+        assert restart["error"]["code"] == "catalog_version_mismatch"
+        assert isolated(restart["next_call"]["arguments"])["offset"] == 0
+        bad = call(
+            dict(search_servers=["chem-compute", "vasp"], query="chem_compute_project_statuus")
+        )
+        assert bad["empty_reason"] == "query_matches_no_tools"
+        corrected = call(bad["next_call"]["arguments"])
+        assert corrected["tools"][0]["name"] == "chem_compute_project_status"
 
 
 def test_cross_process_cache_recovery_and_project_scope(tmp_path):
@@ -382,6 +473,14 @@ def test_schema_versions_detect_defaults_names_and_stage_changes(monkeypatch, tm
     assert [row["name"] for row in delta["tools"]] == ["first"]
     assert delta["tools"][0]["defaults"]["threshold"] == 2
     assert [row["name"] for row in delta["reused_tools"]] == ["second"]
+    versions["vasp"]["legacy"] = "0" * 64
+    removed = discover(dict(args, tools=["second", "legacy"], known_tool_versions=versions))
+    assert removed["invalidated_tools"] == [
+        dict(server="vasp", name="legacy", reason="unavailable")
+    ]
+    assert removed["error"]["details"]["missing_tools"][0]["canonical_tool"] == "legacy"
+    recovered = discover(removed["next_call"]["arguments"])
+    assert recovered["reused_tools"][0]["name"] == "second" and not recovered["tools"]
     assert discover({"server": "vasp", "tool": "legacy"})["error"]["code"] == "unknown_tool"
     assert discover({"server": "vasp", "tool": "new_name"})["tool_count"] == 1
     before = discover(dict(args, stage="prepare"))
@@ -410,3 +509,32 @@ def test_discovery_without_posix_ownership_uses_memory_only(monkeypatch, tmp_pat
     )
     assert result["tools"][0]["inputSchema"]
     assert not (tmp_path / "mcp-schemas").exists()
+
+
+def test_schema_cache_capacity_and_record_size(tmp_path, monkeypatch):
+    module = load_mcp_module("mcp_discovery")
+    first = dict(
+        server="vasp",
+        name="vasp_kpoints_plan",
+        mode=module.ExecutionMode.ASSIST,
+        detail="full",
+        scope="first",
+    )
+    second = dict(first, name="vasp_validate_input_set", scope="second")
+    monkeypatch.setattr(module, "_SCHEMA_SLOT_COUNT", 1)
+    first_slot = module._schema_slot(tmp_path, **first)
+    second_slot = module._schema_slot(tmp_path, **second)
+    assert first_slot[0] == second_slot[0] and first_slot[1] != second_slot[1]
+    for slot, name in ((first_slot, first["name"]), (second_slot, second["name"])):
+        item = module._NamedTool(name, (name,), json.dumps({"name": name}), "1" * 64)
+        module._save_schemas(*slot, item)
+        assert module._read_schemas(*slot).name == name
+    assert module._read_schemas(*first_slot) is None
+    monkeypatch.setattr(module, "_MAX_SCHEMA_BYTES", second_slot[0].stat().st_size + 16)
+    item = module._NamedTool(
+        first["name"], (first["name"],), '{"padding":"' + "x" * 300 + '"}', "2" * 64
+    )
+    module._save_schemas(*first_slot, item)
+    assert module._read_schemas(*first_slot) is None
+    assert module._read_schemas(*second_slot).name == second["name"]
+    assert len(list(tmp_path.iterdir())) == 1

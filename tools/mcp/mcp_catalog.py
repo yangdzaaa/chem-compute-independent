@@ -216,6 +216,17 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "server": {"type": "string"},
+                    "search_servers": {
+                        "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Search these domains in order. Combine with query and stage. Omit server and named selections.",
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 32,
+                              "description": "Bound a catalog page. A paged search defaults to 16 results."},
+                    "offset": {"type": "integer", "minimum": 0,
+                               "description": "Catalog page offset. Continue with next_call."},
+                    "catalog_version": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                        "description": "Pin ordered search membership across pages."},
                     "query": {
                         "type": "string", "minLength": 1, "maxLength": 128,
                         "description": "Match all words in tool name and description. Omit tool and tools.",
