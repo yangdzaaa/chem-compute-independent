@@ -811,11 +811,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.region_transport import ensemble as combine_transport
 
             extra["transport"] = combine_transport(runs)
-        if "elapsed" in runs[0].get("hydrogen_network", {}):
+        networks = [
+            row["hydrogen_network"]["elapsed"]
+            for row in runs
+            if "elapsed" in row.get("hydrogen_network", {})
+        ]
+        if networks:
             from chem_compute_md.hbond_dynamics import _summary
 
             extra["hydrogen_network_elapsed"] = {
-                key: _summary([run["hydrogen_network"]["elapsed"][key] for run in runs])
+                key: _summary([network[key] for network in networks])
                 for key in ("mean_edges", "mean_largest_component")
             }
         if "resume_state" in runs[0]:

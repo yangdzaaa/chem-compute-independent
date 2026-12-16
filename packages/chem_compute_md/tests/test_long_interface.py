@@ -485,6 +485,12 @@ def test_growth(series, tmp_path, suffix):
     )
     a = analyze_segments([str(path)], **opts)
     assert a["frames"] == 6 and a["pending_bytes"] == 12
+    sampled = opts | dict(stride=2, discard_ps=0.25)
+    page = analyze_segments([str(path)], extract=[2, 0], **sampled)
+    assert [row["source_frame"] for row in page["indexed_snapshots"]] == [5, 1]
+    assert page["recovery"]["indexed_frames_decoded"] == 6
+    with pytest.raises(ValueError, match="invalid frame index"):
+        analyze_segments([str(path)], extract=[3], resume_state=page["resume_state"], **sampled)
     with path.open("ab") as f:
         f.write(raw[path.stat().st_size :])
     b = analyze_segments([str(path)], resume_state=a["resume_state"], **opts)

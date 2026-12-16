@@ -210,9 +210,8 @@ def test_router(tmp_path):
                 )
             )
             assert continued["hydrogen_residence"][0]["time_occupancy"] == pytest.approx(0.8)
-            assert (
-                continued["hydrogen_network"]["elapsed"]["mean_edges"]
-                == pytest.approx(documented["hydrogen_network"]["elapsed"]["mean_edges"])
+            assert continued["hydrogen_network"]["elapsed"]["mean_edges"] == pytest.approx(
+                documented["hydrogen_network"]["elapsed"]["mean_edges"]
             )
             assert continued["shell_residence"]["elapsed_mean_coordination"] == pytest.approx(
                 full_shell["shell"]["elapsed_mean_coordination"]
@@ -340,6 +339,25 @@ def test_router(tmp_path):
             ]
             assert expanded["path_contrast"] == full_windows["path_contrast"]
             assert expanded["probability_mass"] == full_windows["probability_mass"]
+            damaged_histograms = expanded["colvar_segment_state"] | dict(
+                histograms_sha256="corrupt"
+            )
+            rebuilt_histograms = (
+                await run_cached(window_added | dict(colvar_segment_state=damaged_histograms))
+            )["result"]
+            assert [s["reused_segments"] for s in rebuilt_histograms["sources"]] == [2, 1, 2]
+            assert [s["histograms_reused"] for s in rebuilt_histograms["sources"]] == [0, 0, 0]
+            assert rebuilt_histograms["path_contrast"] == full_windows["path_contrast"]
+            rebound = (
+                await run_cached(
+                    window_added
+                    | dict(
+                        colvar_segment_state=expanded["colvar_segment_state"],
+                        edges=[-180, -45, 180],
+                    )
+                )
+            )["result"]
+            assert [s["histograms_reused"] for s in rebound["sources"]] == [0, 0, 0]
             assert pmf["path_contrast"]["barrier_kj_mol"] == pytest.approx(0)
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])

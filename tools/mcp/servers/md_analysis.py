@@ -53,7 +53,7 @@ def tools() -> list[ToolSpec]:
                 },required=["path","cv","time_unit","center","k"])},
                 "colvar_segment_state": {
                     "type": "object",
-                    "description": "Opt-in closed COLVAR window segment reuse. Pass {} initially, then the returned state when extending windows or the time interval.",
+                    "description": "Opt-in reuse of closed COLVAR segments and compatible window histograms. Pass {} initially, then the returned state when updating windows or the time interval.",
                 },
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},

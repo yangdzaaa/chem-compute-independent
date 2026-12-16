@@ -319,15 +319,45 @@ def _charge_page(page, state, describe):
     )
 
 
-def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride):
-    """Use the validated frame map to reopen only the requested segments."""
+def _read_indices(path, indices, atoms, pending, counters):
+    if pending:
+        # MDTraj may refuse to index a file with a torn final record.
+        from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
+
+        reader = XTCFile if Path(path).suffix.lower() == ".xtc" else TRRFile
+        with reader(path) as stream:
+            current = -1
+            try:
+                for index in indices:
+                    while current < index:
+                        frame = stream.read()
+                        current += 1
+                        counters["indexed_frames_decoded"] += 1
+                    yield frame.x, frame.time, frame.step, frame.box
+            except (EOFError, OSError, StopIteration) as exc:
+                raise ValueError(
+                    "indexed frame is no longer readable in the growing segment"
+                ) from exc
+        return
+
     import mdtraj as md
 
+    with md.open(path, "r") as stream:
+        for index in indices:
+            stream.seek(index)
+            xyz, time, step, box = _read(stream, 1, atoms)
+            counters["indexed_frames_decoded"] += 1
+            yield xyz[0], time[0], step[0], box[0]
+
+
+def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride, pending):
+    """Use the validated frame map to reopen only the requested segments."""
     if len(frames) * atoms > 50000 or any(not 0 <= i < selected for i in frames):
         raise ValueError("invalid frame index or extract exceeds 50000 atom positions")
     ends = np.cumsum([row[2] for row in history])
     reads = {}
     result = [None] * len(frames)
+    counters = {"indexed_frames_decoded": 0}
     for position, frame in enumerate(frames):
         joined = discard_count + frame * stride
         segment = int(np.searchsorted(ends, joined, side="right"))
@@ -335,29 +365,38 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
         reads.setdefault(segment, []).append((position, frame, joined, local))
     for segment, requests in reads.items():
         path = history[segment][0]
-        with md.open(path, "r") as stream:
-            for position, frame, joined, local in sorted(requests, key=lambda row: row[-1]):
-                stream.seek(local)
-                xyz, time, step, box = _read(stream, 1, atoms)
-                if (
-                    not np.isfinite(xyz).all()
-                    or not np.isfinite(box).all()
-                    or np.linalg.det(box[0]) <= 0
-                ):
-                    raise ValueError("invalid coordinate or cell in indexed frame")
-                result[position] = dict(
-                    frame=frame,
-                    joined_frame=joined,
-                    source_segment=segment,
-                    source_frame=local,
-                    source_path=path,
-                    topology=str(topology),
-                    time_ps=float(time[0]),
-                    step=int(step[0]),
-                    xyz_nm=xyz[0].tolist(),
-                    cell_nm=box[0].tolist(),
-                )
-    return result
+        ordered = sorted(requests, key=lambda row: row[-1])
+        source = _read_indices(
+            path,
+            (row[-1] for row in ordered),
+            atoms,
+            pending and segment == len(history) - 1,
+            counters,
+        )
+        for (position, frame, joined, local), (xyz, time, step, box) in zip(
+            ordered, source, strict=True
+        ):
+            if (
+                not np.isfinite(time)
+                or xyz.shape != (atoms, 3)
+                or not np.isfinite(xyz).all()
+                or not np.isfinite(box).all()
+                or np.linalg.det(box) <= 0
+            ):
+                raise ValueError("invalid coordinate or cell in indexed frame")
+            result[position] = dict(
+                frame=frame,
+                joined_frame=joined,
+                source_segment=segment,
+                source_frame=local,
+                source_path=path,
+                topology=str(topology),
+                time_ps=float(time),
+                step=int(step),
+                xyz_nm=xyz.tolist(),
+                cell_nm=box.tolist(),
+            )
+    return result, counters
 
 
 def density(paths, topology, atoms, discard, stride, seed, state, options, project):
@@ -747,9 +786,18 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                     charge_m2 += delta * (sample - charge_mean)
                     charge_pending.fill(0)
     indexed = (
-        _indexed_frames(history, extract, topology, atoms, selected, total - raw, stride)
+        _indexed_frames(
+            history,
+            extract,
+            topology,
+            atoms,
+            selected,
+            total - raw,
+            stride,
+            cursor.get("pending_bytes", 0),
+        )
         if extract is not None
-        else None
+        else (None, {})
     )
     if files != [_identity(p) for p in paths]:
         raise ValueError("segments changed during read")
@@ -791,9 +839,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         scientific_qualification_passed=False,
         limitations="Concentrations use complete blocks. RDF and orientation include pending frames. SEM assumes independent blocks.",
     )
-    if indexed is not None:
-        result["indexed_snapshots"] = indexed
-        result["recovery"]["indexed_frames_decoded"] = len(indexed)
+    snapshots, index_counters = indexed
+    if snapshots is not None:
+        result["indexed_snapshots"] = snapshots
+        result["recovery"].update(index_counters)
     for i, key in enumerate(("C", "N")):
         result[key] = dict(
             mol_L=mean[i].tolist(),
