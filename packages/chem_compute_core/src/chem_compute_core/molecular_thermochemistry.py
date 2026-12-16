@@ -5,11 +5,74 @@ from __future__ import annotations
 import math
 from collections import Counter
 
-from scipy.constants import Boltzmann, Planck, c, electron_volt, physical_constants
+import numpy as np
+from scipy.constants import (
+    Avogadro,
+    Boltzmann,
+    Planck,
+    R,
+    atomic_mass,
+    c,
+    electron_volt,
+    physical_constants,
+)
+from scipy.special import logsumexp
 
 from .molecular_analysis import finite
 
 EH = physical_constants["Hartree energy"][0]
+
+
+def classical_rotor(points, frequency_cm1, temperature_k, rotor):
+    """Replace the quantum RRHO mode (including ZPE) with a classical 1-D rotor."""
+    if (
+        not finite(rotor["moment_amu_angstrom2"])
+        or rotor["moment_amu_angstrom2"] <= 0
+        or type(rotor["symmetry_number"]) is not int
+        or rotor["symmetry_number"] <= 0
+    ):
+        raise ValueError("rotor_requires_positive_inertia_and_symmetry")
+    if rotor.get("separate_conformer_wells") is not False:
+        raise ValueError("rotor_wells_must_not_be_counted_as_separate_conformers")
+    if "replacement_minus_rrho_kj_mol" in rotor:
+        raise ValueError("rotor_external_and_integrated_corrections_are_exclusive")
+
+    angles, energies = points.T
+    widths = np.diff(angles)
+    closure = abs(energies[-1] - energies[0])
+    reference_offset = energies[0] - energies.min()
+    # The first scan geometry must be the reference well. These bounds are part of v1.
+    if widths.max() > 30 or closure > 0.5 or reference_offset > 0.5:
+        raise ValueError("rotor_scan_spacing_closure_or_reference_out_of_range")
+
+    rt_kj_mol = R * temperature_k / 1000
+    potentials = (energies - energies[0]) / rt_kj_mol
+    low = np.minimum(potentials[:-1], potentials[1:])
+    steps = np.abs(np.diff(potentials))
+    # Integrate each piecewise-linear interval analytically, including flat intervals.
+    interval_average = np.ones_like(steps)
+    np.divide(-np.expm1(-steps), steps, out=interval_average, where=steps > 0)
+    log_angle_average = logsumexp(np.log(widths / 360) + np.log(interval_average) - low)
+    log_inertia = math.log(rotor["moment_amu_angstrom2"]) + math.log(atomic_mass * 1e-20)
+    log_rotor = (
+        0.5 * (math.log(8 * math.pi**3 * Boltzmann * temperature_k) + log_inertia)
+        - math.log(Planck)
+        - math.log(rotor["symmetry_number"])
+        + float(log_angle_average)
+    )
+    x = Planck * c * 100 * frequency_cm1 / (Boltzmann * temperature_k)
+    log_rrho = -0.5 * x - math.log(-math.expm1(-x))
+    correction = -rt_kj_mol * (log_rotor - log_rrho)
+    if not finite(correction):
+        raise ValueError("finite_rotor_correction_required")
+    return dict(
+        model="classical_1d_v1",
+        log_q_rotor=log_rotor,
+        log_q_rrho=log_rrho,
+        reference_offset_kj_mol=float(reference_offset),
+        replacement_minus_rrho_kj_mol=correction,
+        replacement_minus_rrho_hartree=correction * 1000 / (EH * Avogadro),
+    )
 
 
 def entropy_floor(data, cutoff, confirmed):

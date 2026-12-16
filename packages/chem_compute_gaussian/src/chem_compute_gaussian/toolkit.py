@@ -153,6 +153,9 @@ def route_for_kind(kind: str, arguments: JsonDict) -> str:
 
 
 def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
+    if kind in {"checkpoint_restart", "checkpoint_freq", "checkpoint_population"}:
+        return render_checkpoint_input(kind, arguments)
+
     if "raw_text" in arguments and _optional_string(arguments.get("raw_text")):
         text = str(arguments["raw_text"])
         return RenderedInput(text=text if text.endswith("\n") else text + "\n", route="", title="")
@@ -210,6 +213,68 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     for extra in extras:
         lines.extend(["", extra.strip(), ""])
     return RenderedInput(text="\n".join(lines).rstrip() + "\n\n", route=route, title=title)
+
+
+def checkpoint_geometry_mode(route: str) -> str | None:
+    match = re.search(r"\bgeom\s*=\s*\(?\s*(allcheck|check)\b", route, re.I)
+    return match[1].lower() if match else None
+
+
+def checkpoint_basename(name: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.chk", name, re.I))
+
+
+def render_checkpoint_input(kind: str, arguments: JsonDict) -> RenderedInput:
+    if any(arguments.get(key) for key in (
+        "raw_text", "sections", "coordinates", "basis_block", "ecp_block", "extra_route",
+        "modredundant", "basis_suffix", "oniom_layers", "nbo_block",
+    )):
+        raise ValueError("checkpoint_renderer_supports_one_route_and_checkpoint_geometry")
+    previous = _optional_string(arguments.get("old_checkpoint"))
+    checkpoint = _optional_string(arguments.get("checkpoint"))
+    if not (
+        previous and checkpoint and checkpoint_basename(previous) and checkpoint_basename(checkpoint)
+    ):
+        raise ValueError("distinct_task_local_old_checkpoint_and_checkpoint_required")
+    if previous.casefold() == checkpoint.casefold():
+        raise ValueError("checkpoint_must_differ_from_old_checkpoint")
+
+    route = _optional_string(arguments.get("route"))
+    if not route:
+        if kind == "checkpoint_restart":
+            route = "#p Opt=Restart Geom=AllCheck Guess=Read"
+        else:
+            method = _optional_string(arguments.get("method"))
+            basis = _optional_string(arguments.get("basis"))
+            if not method or not basis:
+                raise ValueError("explicit_checkpoint_method_and_basis_or_route_required")
+            keyword = "Freq" if kind == "checkpoint_freq" else "Pop=Full"
+            route = f"#p {method}/{basis} {keyword} Geom=AllCheck Guess=Read"
+    mode = checkpoint_geometry_mode(route)
+    if not mode or not route.startswith("#") or "\n" in route or "\r" in route:
+        raise ValueError("single_gaussian_checkpoint_route_required")
+
+    lines = [f"%oldchk={previous}", f"%chk={checkpoint}"]
+    if memory := _optional_string(arguments.get("memory")):
+        if not re.fullmatch(r"[1-9]\d*[KMGT]B", memory, re.I):
+            raise ValueError("gaussian_memory_requires_byte_unit")
+        lines.append(f"%mem={memory}")
+    if nproc := arguments.get("nprocshared"):
+        lines.append(f"%nprocshared={nproc}")
+    lines.extend([route, ""])
+
+    title = ""
+    if mode == "check":
+        charge, multiplicity = arguments.get("charge"), arguments.get("multiplicity")
+        if type(charge) is not int or type(multiplicity) is not int or multiplicity < 1:
+            raise ValueError("geom_check_requires_explicit_charge_and_multiplicity")
+        title = _optional_string(arguments.get("title")) or "Chem Compute checkpoint continuation"
+        if "\n" in title or "\r" in title:
+            raise ValueError("single_gaussian_checkpoint_title_required")
+        lines.extend([title, "", f"{charge} {multiplicity}", ""])
+    elif arguments.get("charge") is not None or arguments.get("multiplicity") is not None:
+        raise ValueError("geom_allcheck_inherits_charge_and_multiplicity")
+    return RenderedInput(text="\n".join(lines) + "\n", route=route, title=title)
 
 
 def write_gaussian_input(kind: str, arguments: JsonDict) -> JsonDict:
@@ -278,7 +343,7 @@ def audit_input_text(arguments: JsonDict) -> JsonDict:
     blockers: list[str] = []
     route_lines = [line.strip() for line in text.splitlines() if line.strip().startswith("#")]
     checkpoint_geometry = uses_checkpoint_geometry(lower)
-    checkpoint_charge_multiplicity = checkpoint_geometry and "guess=read" in lower
+    checkpoint_charge_multiplicity = checkpoint_geometry_mode(" ".join(route_lines)) == "allcheck"
     if not route_lines:
         blockers.append("route_missing")
     if not checkpoint_charge_multiplicity and not re.search(

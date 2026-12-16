@@ -110,6 +110,7 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
     bounds: list[float] | None = None, normalize: bool = False, scale_factor: float = 1,
     laser_wavelength_nm: float | None = None, temperature_k: float | None = None,
     activity_convention: str | None = None, activity_laser_wavelength_nm: float | None = None,
+    wavelength_density: bool = False,
 ) -> dict[str, Any]:
     if kind not in {"uv_vis", "raman","ir","nmr","epr"} or peak_shape not in {"gaussian", "lorentzian"}:
         raise ValueError("unsupported_spectrum_kind_or_peak_shape")
@@ -117,6 +118,10 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
         raise ValueError("positive_spectrum_width_and_scale_required")
     if type(samples) is not int or not 2 <= samples <= 100001:
         raise ValueError("spectrum_samples_out_of_range")
+    if type(wavelength_density) is not bool or (
+        wavelength_density and (kind != "uv_vis" or axis != "nm")
+    ):
+        raise ValueError("wavelength_density_requires_uv_vis_nm")
     data, sticks, omitted = document["data"], [], []
     if kind in {"nmr","epr"}:
         x_unit="ppm" if kind=="nmr" else "mT"
@@ -184,16 +189,26 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
             if peak_shape == "gaussian" else 2 / (math.pi * fwhm) / (1 + 4 * delta**2))
         y += row["weight"] * kernel
         row["x"] = EV_NM / center if kind == "uv_vis" and axis == "nm" else center
+    wavelength_view = None
+    if kind == "uv_vis" and axis == "nm":
+        if wavelength_density:
+            y *= evaluated / x  # |dE/dλ| with E = hc/λ
+            unit = "f/nm"
+            wavelength_view = "oscillator strength density per nm"
+        else:
+            wavelength_view = "energy-domain ordinate evaluated at hc/lambda; no density Jacobian"
     divisor = float(y.max()) if normalize and y.max() > 0 else 1.0
     y /= divisor
     parameters = {"kind": kind, "axis": x_unit, "fwhm": fwhm, "peak_shape": peak_shape,
         "samples": samples, "bounds": [low, high], "normalize": normalize, "scale_factor": scale_factor,
         "laser_wavelength_nm": laser_wavelength_nm, "temperature_k": temperature_k,
         "activity_convention": activity_convention, "activity_laser_wavelength_nm": activity_laser_wavelength_nm}
+    if wavelength_density:
+        parameters["wavelength_density"] = True
     return {"status": "available", "points": [{"x": float(a), "y": float(b)} for a, b in zip(x, y, strict=True)],
         "sticks": sticks, "omitted": omitted, "x_unit": x_unit, "y_unit": "relative" if normalize else unit,
         "fwhm_unit": "eV" if kind == "uv_vis" else x_unit, "normalization_divisor": divisor,
-        "wavelength_view": "energy-domain ordinate evaluated at hc/lambda; no density Jacobian" if axis == "nm" else None,
+        "wavelength_view": wavelength_view,
         "parameters": parameters, "analysis_id":document["analysis_id"], "processing_id": identity([VERSION, document["analysis_id"], parameters])}
 
 

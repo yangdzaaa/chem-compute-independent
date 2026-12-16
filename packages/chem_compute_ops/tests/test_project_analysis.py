@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from chem_compute_core.molecular_analysis import result_document
@@ -107,3 +108,62 @@ def test_native_analysis_reuses_content_and_backend_identity(application, monkey
     backend["binary_sha256"] = "changed"
     service.execute(request)
     assert len(calls) == 2
+
+
+def test_native_reference_content_invalidates_cache_in_fresh_service(application, monkeypatch):
+    from chem_compute_core import multiwfn_backend
+
+    app, _, root, evidence = application
+    (root / "source.fchk").write_text("wavefunction")
+    attachment = root / "reference.cube"
+    attachment.write_text("first reference")
+    monkeypatch.setattr(multiwfn_backend, "backend_identity", lambda: {"configured": True})
+
+    def run(request, **kwargs):
+        reference = request["analysis_parameters"]["reference"]
+        return {
+            "status": "analyzed",
+            "analysis_id": "analysis.mock",
+            "result": {"value": Path(reference["path"]).read_text()},
+        }
+
+    monkeypatch.setattr(multiwfn_backend, "run", run)
+    request = {
+        "operation": "multiwfn",
+        "source_path": "source.fchk",
+        "family": "surface",
+        "native_operation": "distribution",
+        "analysis_parameters": {"reference": {"project_path": "reference.cube"}},
+    }
+
+    def execute():
+        files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+        return ProjectAnalysisService(files).execute(request)
+
+    assert execute()["result"]["result"]["value"] == "first reference"
+    assert execute()["analysis_reused"]
+    attachment.write_text("replacement")
+    changed = execute()
+    assert not changed["result"]["analysis_reused"]
+    assert changed["result"]["result"]["value"] == "replacement"
+    assert execute()["analysis_reused"]
+
+
+@pytest.mark.parametrize("other, reused", [(b"same", True), (b"different", False)])
+def test_concurrent_binary_export_requires_identical_content(application, monkeypatch, other, reused):
+    app, _, root, evidence = application
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    service = ProjectAnalysisService(files)
+    save = files.save
+
+    def competing_save(path, model):
+        (root / path).write_bytes(other)
+        return save(path, model)
+
+    monkeypatch.setattr(files, "save", competing_save)
+    if reused:
+        assert service._binary("field.cube", b"same")["reused"]
+    else:
+        with pytest.raises(ProjectFileError, match="file_revision_conflict"):
+            service._binary("field.cube", b"same")
+    assert (root / "field.cube").read_bytes() == other

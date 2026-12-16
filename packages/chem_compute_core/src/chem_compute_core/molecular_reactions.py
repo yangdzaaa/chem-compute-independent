@@ -14,7 +14,13 @@ from scipy.special import logsumexp
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
 from .molecular_irc import _rmsd, assess_paths, check_spin
-from .molecular_thermochemistry import EH, entropy_floor, relative_exchange, reservoir_exchange
+from .molecular_thermochemistry import (
+    EH,
+    classical_rotor,
+    entropy_floor,
+    relative_exchange,
+    reservoir_exchange,
+)
 
 KJ = EH * Avogadro / 1000
 ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError)
@@ -440,11 +446,24 @@ def reaction_batch(engine, version, p, source, reader):
                         raise ValueError("rotor_full_scan_required")
                     row["scan_max_step_deg"] = float(np.diff(points[:, 0]).max())
                     row["scan_closure_kj_mol"] = float(points[-1, 1] - points[0, 1])
-                    delta = rotor["replacement_minus_rrho_kj_mol"]
-                    if not finite(delta):
-                        raise ValueError("finite_rotor_correction_required")
-                    row["external_rotor"] = rotor
-                    row["g_hartree"] += delta / KJ
+                    model = rotor.get("model", "external")
+                    if model == "external":
+                        delta = rotor["replacement_minus_rrho_kj_mol"]
+                        if not finite(delta):
+                            raise ValueError("finite_rotor_correction_required")
+                        row["external_rotor"] = rotor
+                        row["g_hartree"] += delta / KJ
+                    elif model == "classical_1d_v1":
+                        if any(
+                            rotor[field].casefold() != p[field].casefold()
+                            for field in ("method", "basis", "environment")
+                        ):
+                            raise ValueError("rotor_scan_level_mismatch")
+                        resolved = classical_rotor(points, modes[index], temperature, rotor)
+                        row["integrated_rotor"] = {**rotor, **resolved}
+                        row["g_hartree"] += resolved["replacement_minus_rrho_hartree"]
+                    else:
+                        raise ValueError("unknown_rotor_model")
                 if "single_point_model" in p or "single_point" in conf:
                     if "fragments" in conf or row["energy_scope"] != "molecular":
                         raise ValueError("composite_requires_uncorrected_molecular_reference")

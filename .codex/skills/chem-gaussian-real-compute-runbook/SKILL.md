@@ -214,4 +214,10 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。NMR 的 experimental 数组每项给 source、value、unit=ppm、零基 atom_index、element、reference_name。核对 Sticks 中主值均值和各向同性屏蔽值。QST2/3 的 coordinates 给反应物，sections 给产物及可选猜测，atom_maps 每段按目标顺序列出零基源行。xTB 的 export_molden=true 绑定 CREST 前的 xtbopt.xyz。 residual 为计算值减参照值。
 
-在 `reaction_free_energies` 使用外部受阻转子修正需确认 `rrho_confirmed=true`，禁与准谐叠加。构象 rotor 给 stationary_sha256、segment_index、temperature_k、零基 mode_index、frequency_cm1、scan_path、scan_sha256、method、replacement_minus_rrho_kj_mol。扫描 CSV 表头为 `degree,kj_mol`，角度递增且含整圈两端。检查最大步长及闭合差，程序不代做积分。
+在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
+
+用 `gaussian_freq_from_chk` 生成续算输入，提供项目内新 `output_path`、`old_checkpoint`、`checkpoint`、`method`、`basis`、`memory` 和 `nprocshared`。源检查点放在输入旁，新检查点使用输入主名。默认 `Geom=AllCheck` 继承标题和电荷自旋。自定义 `Geom=Check` 时明确填 `charge` 和 `multiplicity`。用 `chem_compute_project_prepare` 检查来源摘要，实际电子态与新方法用输出复核。
+
+用 `conformer_inputs` 传候选 XYZ 和已定立体构型的 SMILES。若要保留批次中正常构象，设 `parameters.skip_invalid_frames=true`，逐帧读 `reason`、`duplicate_of` 与输入文件摘要。UV-Vis 如需每纳米振子强度密度，设 `spectra_batch` 单项的 `options={"axis":"nm","wavelength_density":true}`。比较时核对 XLSX 的 `wavelength_view` 和 `y_unit`。展宽仍在 eV 域。
+
+Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `parameters={"function":{"route":"main5","function":9},"grid":{"mode":"dimensions","dimensions":[20,20,20]}}`。读取返回的 `ELF.cub` 并核对摘要。使用附件时给项目相对 `project_path`，可带 `sourceRevision` 核对期望摘要。

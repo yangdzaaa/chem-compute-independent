@@ -1,9 +1,12 @@
+import hashlib
 import importlib
+import math
 
 import pytest
 from chem_compute_ops.project_analysis import ProjectAnalysisService
 from chem_compute_ops.project_file_store import ProjectFileStore
 from packages.chem_compute_ops.tests.test_molecular_irc import request, witness
+from scipy.constants import Boltzmann, Planck, R, atomic_mass, c
 
 pytest_plugins = ("packages.chem_compute_ops.tests.test_project_application",)
 
@@ -126,8 +129,6 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
-    import hashlib
-
     scan = root / "torsion.csv"
     scan.write_text("degree,kj_mol\n0,0\n90,2\n180,4\n270,2\n360,0\n")
     params = args["parameters"]
@@ -150,6 +151,34 @@ def test_molecular_batch(application, engine):
     scan.write_text("changed")
     assert service.execute(args)["result"]["status"] == "blocked"
     member["rotor"]["scan_sha256"] = hashlib.sha256(scan.read_bytes()).hexdigest()
+    assert service.execute(args)["result"]["status"] == "blocked"
+    scan.write_text("degree,kj_mol\n" + "".join(f"{angle},42\n" for angle in range(0, 361, 15)))
+    rotor = member["rotor"]
+    rotor.pop("replacement_minus_rrho_kj_mol")
+    rotor.update(
+        model="classical_1d_v1",
+        method="HF",
+        basis="def2-SVP",
+        environment="gas",
+        scan_sha256=hashlib.sha256(scan.read_bytes()).hexdigest(),
+        moment_amu_angstrom2=12.0,
+        symmetry_number=2,
+        separate_conformer_wells=False,
+    )
+    integrated = service.execute(args)["result"]
+    t = params["temperature_k"]
+    x = Planck * c * 100 * rotor["frequency_cm1"] / (Boltzmann * t)
+    q_vibration = math.exp(-x / 2) / (1 - math.exp(-x))
+    q_free = math.sqrt(8 * math.pi**3 * Boltzmann * t * 12.0 * atomic_mass * 1e-20) / (2 * Planck)
+    correction = -(R * t / 1000) * math.log(q_free / q_vibration)
+    assert integrated["reactions"][0]["delta_g_kj_mol"] == pytest.approx(
+        result["reactions"][0]["delta_g_kj_mol"] + correction
+    )
+    rotor["method"] = "MP2"
+    assert service.execute(args)["result"]["status"] == "blocked"
+    rotor["method"] = "HF"
+    scan.write_text(scan.read_text().replace("360,42", "360,45"))
+    rotor["scan_sha256"] = hashlib.sha256(scan.read_bytes()).hexdigest()
     assert service.execute(args)["result"]["status"] == "blocked"
     member.pop("rotor")
     params.pop("rrho_confirmed")
