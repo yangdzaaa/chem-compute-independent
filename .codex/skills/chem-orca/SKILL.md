@@ -65,7 +65,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `export_data` 导出完整摘要到 XLSX，可在 Geometry 和 Vibrations 页按 `output` 行号回查坐标、频率与 IR 强度。振动行号相对于所选段，频率和末帧分别取各自最后可读的记录。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
-用 `io.read_bytes` 和 `io.final_review_bytes` 区分源读取与审查重读。大文件冷读后按块审查隔离临时副本，`io.review_spool_bytes` 是临时副本的回读量。正常结束后出现新能量而无作业边界时，确认是否拼接了另一份输出再重查。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
+用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新能量而无作业边界时，确认是否拼接了另一份输出再重查。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
 
 `evidence.thermochemistry` 保留当段打印的 K、atm 及 Eh。温度、压力、焓或 Gibbs 自由能缺项时检查 `partial`。出现多套热化学块或同一字段有冲突时检查 `ambiguous_printed_thermochemistry`。扫描只在进度中显示已收敛点，整段 FINAL 仍需独立能量的证据。
 

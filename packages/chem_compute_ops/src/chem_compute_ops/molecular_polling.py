@@ -4,10 +4,9 @@ import hashlib
 import json
 import os
 from bisect import bisect_right
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
-from tempfile import TemporaryFile
 
 from chem_compute_core.molecular_analysis import identity
 
@@ -16,6 +15,53 @@ from .project_field_store import ProjectFieldStore
 REVIEW_BUFFER_LIMIT = 24 * 1024 * 1024
 PENDING_REVIEW_LIMIT = 16 * 1024
 REVISION_BLOCK_BYTES = 1024 * 1024
+
+
+class SegmentReview:
+    """Collect a review from verified blocks while progress locates the segment."""
+
+    def __init__(self, reader, path, spec, metrics):
+        self.reader = reader
+        self.path = path
+        self.level = spec["level"]
+        self.evidence = spec.get("include_evidence", False)
+        self.selected = spec.get("segment_index")
+        self.metrics = metrics
+        self.start = self.stop = None
+
+    def consume(self, offset, data, starts):
+        index = len(starts) - 1 if self.selected is None else self.selected
+        if type(index) is not int or not 0 <= index < len(starts):
+            return
+        start = starts[index]
+        stop = offset + len(data)
+        if index + 1 < len(starts):
+            stop = min(stop, starts[index + 1])
+        if stop <= max(start, offset):
+            return
+        if self.start != start:
+            self.start = self.stop = start
+            self.digest = hashlib.sha256()
+            self.reader_state = self.reader(
+                self.path, b"", summary_level=self.level, summary_evidence=self.evidence, review_stream=True,
+            )
+            self.error = None
+        if self.stop != max(start, offset):
+            return
+        block = data[self.stop - offset:stop - offset]
+        self.stop = stop
+        self.digest.update(block)
+        self.metrics["inline_review_bytes"] = self.metrics.get("inline_review_bytes", 0) + len(block)
+        if self.error is None:
+            try:
+                self.reader_state.consume(block)
+            except (ValueError, IndexError, OverflowError) as exc:
+                self.error = exc
+
+    def result(self):
+        if self.error is not None:
+            raise self.error
+        return self.reader_state.result(), self.digest.hexdigest()
 
 
 class RevisionBlocks:
@@ -133,12 +179,13 @@ def opened(files, spec):
             yield stream
 
 
-def review_blocks(read, length):
+def review_blocks(read, length, metrics):
     pending = b""
     while length:
         block = read(min(length, 262144))
         if not block:
             raise ValueError("source_changed_during_analysis_read")
+        metrics["final_review_bytes"] += len(block)
         length -= len(block)
         data = pending + block
         cut = data.rfind(b"\n") + 1
@@ -165,7 +212,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
             spec.get("include_evidence", False),
-            "poll.v10",
+            "poll.v11",
         ]
     )
     target = cache / (key + ".json")
@@ -181,7 +228,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             pass
         except (ValueError, KeyError, TypeError, RecursionError):
             mode = "damaged_cache"
-    with opened(files, spec) as stream, ExitStack() as temporary:
+    with opened(files, spec) as stream:
         before = stamp(stream)
         size = before[2]
         io = dict(
@@ -190,8 +237,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
         )
         buffer_start = max(0, size - REVIEW_BUFFER_LIMIT)
         review_buffer = bytearray()
-        spool = None
-        spool_start = 0
+        review = SegmentReview(reader, path, spec, io) if size > REVIEW_BUFFER_LIMIT else None
         fingerprints = None if isinstance(stream, Parts) else RevisionBlocks()
         revision_blocks = None
 
@@ -202,22 +248,11 @@ def snapshot(files, cache, reader, version, spec, refresh):
             io["read_bytes"] += len(block)
             return block
 
-        def read_for_progress(length, *, capture_from=0):
-            nonlocal spool, spool_start
+        def read_for_progress(length):
             offset = stream.tell()
             block = read_block(length)
             if fingerprints is not None:
                 fingerprints.consume(block)
-            if (
-                size > REVIEW_BUFFER_LIMIT and spool is None and capture_from is not None
-                and stream.tell() > capture_from
-            ):
-                spool = temporary.enter_context(TemporaryFile(dir=cache))
-                spool_start = max(offset, capture_from)
-            if spool is not None:
-                captured = block[max(0, spool_start - offset):]
-                spool.write(captured)
-                io["spooled_source_bytes"] = io.get("spooled_source_bytes", 0) + len(captured)
             if stream.tell() > buffer_start:
                 review_buffer.extend(block[max(0, buffer_start - offset):])
             return block
@@ -256,19 +291,24 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     mode = "same_size_recheck"
                 else:
                     remaining = previous[2]
-                    # A verified restart prefix needs no temporary copy outside the segment.
-                    capture_from = old["state"].get("start", 0)
-                    if old["row"]["progress"]["termination"] == "normal":
-                        capture_from = None
-                    elif spec.get("segment_index") is not None:
-                        capture_from = 0
+                    prior_state = old["state"]
+                    capture_prefix = review is not None and old["row"]["progress"]["termination"] != "normal"
+                    prefix_pending = b""
                     while remaining:
-                        block = read_for_progress(
-                            min(remaining, 1024 * 1024), capture_from=capture_from,
-                        )
+                        offset = stream.tell()
+                        block = read_for_progress(min(remaining, 1024 * 1024))
                         if not block:
                             raise ValueError("source_changed_during_analysis_read")
                         h.update(block)
+                        if capture_prefix:
+                            data = prefix_pending + block
+                            cut = data.rfind(b"\n") + 1
+                            if cut:
+                                review.consume(offset - len(prefix_pending), data[:cut], prior_state.get("starts", [0]))
+                            prefix_pending = data[cut:]
+                            if len(prefix_pending) > 4194304:
+                                # The changed prefix will be checked on the cold replay.
+                                capture_prefix = False
                         remaining -= len(block)
                     if h.hexdigest() == old["row"]["sha256"]:
                         state = old["state"]
@@ -278,10 +318,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         h = hashlib.sha256()
                         fingerprints = RevisionBlocks()
                         review_buffer.clear()
-                        if spool is not None:
-                            spool.seek(0)
-                            spool.truncate()
-                            spool_start = 0
+                        if review is not None:
+                            review = SegmentReview(reader, path, spec, io)
                         stream.seek(0)
             pending = bytes.fromhex(state.pop("partial", ""))
             saved_review = state.pop("pending_review_bytes", "")
@@ -298,7 +336,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         "state": {**deepcopy(state), "partial": pending.hex()},
                     }
                 stop = checkpoint_offset if offset < checkpoint_offset else size
-                block = read_for_progress(min(stop - offset, 262144), capture_from=offset)
+                block = read_for_progress(min(stop - offset, 262144))
                 if not block:
                     raise ValueError("source_changed_during_analysis_read")
                 h.update(block)
@@ -308,10 +346,15 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 if len(pending) > 4194304:
                     raise ValueError("oversized_unterminated_line")
                 if cut:
-                    state = reader(path, data[:cut], progress_state=state)
+                    complete = data[:cut]
+                    state = reader(path, complete, progress_state=state)
+                    if review is not None:
+                        review.consume(stream.tell() - len(data), complete, state.get("starts", [0]))
                     io["parsed_bytes"] += cut
                     io["progress_chunks"] += 1
             state["partial"] = pending.hex()
+            if review is not None and pending:
+                review.consume(size - len(pending), pending, state.get("starts", [0]))
             if mode == "same_size_recheck" and h.hexdigest() != old["row"]["sha256"]:
                 mode = "prefix_changed"
             if fingerprints is not None:
@@ -377,43 +420,30 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     options = {"summary_evidence": True} if spec.get("include_evidence") else {}
                     io["review_passes"] += 1
                     io["review_scanned_bytes"] += stop - start
-                    digest = hashlib.sha256()
-                    if stop - start > REVIEW_BUFFER_LIMIT:
-                        if spool is not None and start >= spool_start:
-                            spool.seek(start - spool_start)
-                            read = spool.read
-                            io["review_spool_bytes"] = stop - start
-                        else:
-                            read = read_block
-                            io["final_review_bytes"] = stop - start
+                    if start >= buffer_start and stop - start <= REVIEW_BUFFER_LIMIT:
+                        raw = bytes(review_buffer[start - buffer_start : stop - buffer_start])
+                        io["buffered_review_bytes"] = len(raw)
+                        if len(raw) != stop - start:
+                            raise ValueError("source_changed_during_analysis_read")
+                        segment_digest = hashlib.sha256(raw).hexdigest()
+                        result = reader(path, raw, summary_level=spec["level"], scoped_segment=True, **options)
+                    elif review is not None and [review.start, review.stop] == window:
+                        result, segment_digest = review.result()
+                    else:
+                        digest = hashlib.sha256()
 
                         def blocks():
-                            for block in review_blocks(read, stop - start):
+                            for block in review_blocks(read_block, stop - start, io):
                                 digest.update(block)
                                 yield block
 
                         result = reader(path, b"", summary_level=spec["level"], review_blocks=blocks(), **options)
-                    elif start >= buffer_start:
-                        raw = bytes(review_buffer[start - buffer_start : stop - buffer_start])
-                        io["buffered_review_bytes"] = len(raw)
-                    else:
-                        if spool is not None and start >= spool_start:
-                            spool.seek(start - spool_start)
-                            raw = spool.read(stop - start)
-                            io["review_spool_bytes"] = len(raw)
-                        else:
-                            raw = read_block(stop - start)
-                            io["final_review_bytes"] = len(raw)
-                    if stop - start <= REVIEW_BUFFER_LIMIT:
-                        if len(raw) != stop - start:
-                            raise ValueError("source_changed_during_analysis_read")
-                        digest.update(raw)
-                        result = reader(path, raw, summary_level=spec["level"], scoped_segment=True, **options)
+                        segment_digest = digest.hexdigest()
                     result["segment"] = p["segment"] if selected is None else selected
                     result["reviewed_segment"] = {
                         "start_byte": start,
                         "end_byte_exclusive": stop,
-                        "sha256": digest.hexdigest(),
+                        "sha256": segment_digest,
                     }
                     state.update(review_window=window, review=result)
                 row.update(result, status="available")

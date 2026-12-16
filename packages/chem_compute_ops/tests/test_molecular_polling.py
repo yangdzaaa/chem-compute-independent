@@ -308,7 +308,8 @@ def test_cold_read_keeps_recent_review_bytes_for_a_short_restart(poll, monkeypat
     assert result["reviewed_segment"]["sha256"] == hashlib.sha256(restart).hexdigest()
     historic = run(segment_index=0, refresh=True)
     assert historic["io"]["final_review_bytes"] == 0
-    assert historic["io"]["review_spool_bytes"] == len(prefix)
+    assert historic["io"]["inline_review_bytes"] == len(prefix)
+    assert "spooled_source_bytes" not in historic["io"]
     assert historic["energy_hartree"] == -1
 
 
@@ -339,6 +340,32 @@ def test_streamed_review_matches_full_segment_with_geometry_and_thermal_records(
     assert streamed["io"]["final_review_bytes"] == 0
     for key in ordinary.keys() - {"io"}:
         assert ordinary[key] == streamed[key], key
+
+
+def test_changed_prefix_discards_inline_evidence_across_split_restart(poll, monkeypatch):
+    from chem_compute_ops import molecular_polling
+
+    monkeypatch.setattr(molecular_polling, "REVIEW_BUFFER_LIMIT", 512)
+    path, run, _ = poll
+    first = b"SCF Done: E(RHF) = -1\nNormal termination of Gaussian\n"
+    prefix = first + b" filler\n" * 32766
+    prefix += b" " * (262141 - len(prefix)) + b"\n"
+    second = b"--Link1--\n SCF Done: E(RHF) = -2\n"
+    path.write_bytes(prefix + second + b" filler\n" * 300)
+    assert run()["status"] == "blocked"
+    with path.open("r+b") as stream:
+        stream.seek(len(prefix) + second.index(b"-2") + 1)
+        stream.write(b"3")
+        stream.seek(0, 2)
+        stream.write(b"Normal termination of Gaussian\n")
+    current = run()
+    cold = run(refresh=True)
+    assert current["io"]["mode"] == "prefix_changed"
+    assert current["energy_hartree"] == -3
+    assert cold["io"]["final_review_bytes"] == 0
+    for key in ("energy_hartree", "progress", "reviewed_segment", "sha256"):
+        assert current[key] == cold[key]
+    assert run(segment_index=0, refresh=True)["energy_hartree"] == -1
 
 
 def test_orca_restart_banner_without_second_version(poll):

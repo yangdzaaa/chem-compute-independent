@@ -501,6 +501,20 @@ class GaussianLogScanner:
             offset += len(line)
         self._consume_part(text[start:])
 
+    def consume_scoped(self, text: str) -> None:
+        """Consume a segment already delimited by the progress reader."""
+        lines = text.splitlines(keepends=True)
+        self.boundary.line_number += len(lines)
+        if self.electronic.section or any(
+            marker in text for marker in (
+                "SCF Done:", "MP2", "CCSD", "Summary of Natural Population Analysis",
+                "Wiberg bond index matrix",
+            )
+        ):
+            for line in lines:
+                self.electronic.consume(line)
+        self._consume_part(text)
+
     def _consume_part(self, text: str) -> None:
         if not text:
             return

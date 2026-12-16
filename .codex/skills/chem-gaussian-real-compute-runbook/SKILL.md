@@ -238,7 +238,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 完整摘要可经 `export_data` 导出 XLSX，Geometry 和 Vibrations 页用 `output` 对应 Outputs 的行号。振动行号以所选段为起点；需要断定该结构对应驻点频率时，继续用驻点分析检查。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
-`io.read_bytes` 记录读取的源字节。大文件冷读时从证据目录的临时副本分块审查，写入量和回读量分别见 `spooled_source_bytes`、`review_spool_bytes`。普通文件增长仍核对完整前缀。
+`io.read_bytes` 记录读取的源字节。`inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。证据需要额外从源文件回读时，`final_review_bytes` 给出这部分读量。普通文件增长仍核对完整前缀。正在写入的文件出现 `source_changed_during_analysis_read` 时，待本次写入结束后单独重试。
 
 ```json mcp=visualization_molecular_analysis case=poll_page
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","workers":2,"page":{"limit":2},"sources":[{"engine":"gaussian","path":"poll.log","level":"SCF"},{"engine":"orca","path":"poll.out","level":"FINAL"},{"engine":"gaussian","path":"broken.log","level":"SCF"}]}}}
