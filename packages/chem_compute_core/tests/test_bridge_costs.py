@@ -117,6 +117,16 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         recovered = call_mcp_tool(process, lifecycle, recovery, 8)
         assert recovered["status"] == "ok" and recovered["solver_invocations"] == 2
         assert recovered["details"]["dependent"]["required_followups"][0]["energy_sigma0_ev"] == -2
+        view = skill_example(skill, lifecycle, case="retry-page")
+        assert call_mcp_tool(process, lifecycle, view, 9)["status"] == "BLOCK"
+        view["task"]["since_token"] = recovered["snapshot_token"]
+        page = call_mcp_tool(process, lifecycle, view, 10)
+        assert page["view"] == "recorded_snapshot" and page["solver_invocations"] == 0
+        assert page["rows"][0]["task_id"] == page["next_after"] == "dependent"
+        assert page["details"] == recovered["details"]
+        view["task"]["snapshot_page"]["after"] = page["next_after"]
+        final_page = call_mcp_tool(process, lifecycle, view, 11)
+        assert final_page["rows"][0]["task_id"] == "parent" and final_page["next_after"] is None
     finally:
         process.terminate()
         process.communicate(timeout=10)
