@@ -438,6 +438,10 @@ def dataset_schema():
                 },
                 ["features", "seed", "folds"],
             ),
+            "paired_groups": {
+                "type": "boolean",
+                "description": "Group pairs by method, reference and available features. With detail=true return a CSV for each group.",
+            },
             "cell_dos_normalization": {
                 "type": "string", "enum": ["per_cell", "per_area"],
                 "description": "Normalize paired total DOS state counts by the a-b area when set to per_area.",
