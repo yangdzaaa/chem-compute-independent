@@ -147,7 +147,7 @@ def site_properties(component, path, source, spec, sites, details=None):
                 v - q for v, q in zip(spec["valence_e"], data["basin_electrons"], strict=True)
             ]
     else:
-        arrays = {"moment": moments(path, source)}
+        arrays = {"moment": moments(path, source, spec.get("outcar_sha256"))}
         if details is not None:
             details["moments_mu_b"] = arrays["moment"]
     return {
@@ -157,29 +157,15 @@ def site_properties(component, path, source, spec, sites, details=None):
     }
 
 
-def moments(path, source):
-    import re
+def moments(path, source, expected_sha256=None):
+    from chem_compute_vasp.electronic_moments import final_collinear_moments
 
-    from pymatgen.io.vasp.outputs import Outcar
-
-    text = path.read_text(errors="replace")
-    if source["method"]["ISPIN"] != 2 or re.search(r"magnetization \([yz]\)", text):
+    if source["method"]["ISPIN"] != 2:
         raise ValueError("collinear_spin_required")
-    run = Outcar(path)
-    if (
-        run.efermi is None
-        or not math.isfinite(run.efermi)
-        or abs(run.efermi - source["fermi_ev"]) > 1e-3
-    ):
+    coords, fermi, values = final_collinear_moments(path, len(source["symbols"]), expected_sha256)
+    if abs(fermi - source["fermi_ev"]) > 1e-3:
         raise ValueError("fermi_mismatch")
-    if "POSITION" not in text or "magnetization (x)" not in text:
-        raise ValueError("final_frame_required")
-    block = text.rsplit("POSITION", 1)[1].splitlines()
-    coords = [list(map(float, line.split()[:3])) for line in block[2 : 2 + len(source["symbols"])]]
     match_positions(source, coords)
-    values = [float(r["tot"]) for r in run.magnetization]
-    if len(values) != len(coords) or not all(map(math.isfinite, values)):
-        raise ValueError("incomplete_moment_table")
     return values
 
 
@@ -590,7 +576,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 "study" in config or pairing or clean_run or "charge_tolerance_e" in config
                 or strict_static or has_static
             ),
-            "survey": spectral or (bool(config.get("dos_windows")) and not clean_run),
+            "survey": spectral or bool(config.get("dos_windows")),
         },
         reuse=reused,
         cache=cache,
@@ -742,6 +728,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     item = {k: prov[k] for k in ("id", "path", "source_sha256")}
                     if "band_projection" in spec:
                         item["projection"] = spec["band_projection"]
+                    if "band_scf" in spec:
+                        item["scf"] = spec["band_scf"]
                     result = band_batch(
                         root,
                         {
@@ -752,7 +740,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         cache=cache,
                     )
                     if not result["records"]:
-                        raise ValueError("bands_unavailable")
+                        raise ValueError(result["errors"][0]["reason"] if result["errors"] else "bands_unavailable")
                     edges = result["records"][0]["edges"]
                     if spectral:
                         record["_bands"] = result["records"][0]
@@ -827,6 +815,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 }.get(component, ())
                 params = config if component in ("locpot", "chgdiff") else spec
                 subset = {k: params[k] for k in inputs if k in params}
+                if component == "moments":
+                    subset["outcar_sha256"] = before["OUTCAR"]
                 if component == "chgdiff" and "density_parts" in spec:
                     subset["density_parts"] = spec["density_parts"]
                 if component in ("cohp", "coop"):
@@ -876,7 +866,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v7", component, before, context], compute)
+                    cache.get(["companion.v8", component, before, context], compute)
                     if cache
                     else compute()
                 )
@@ -959,8 +949,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             blockers.append("incompatible_static_references")
     survey = None
     spectrum = finish() if spectral else None
-    if not clean_run and (
-        spectral or "dos_windows" in config or any("context" in f for f in config["files"].values())
+    if (
+        "dos_windows" in config
+        or (not clean_run and (spectral or any("context" in f for f in config["files"].values())))
     ):
         from servers.electronic_survey import survey_windows
 
@@ -1043,8 +1034,10 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             units,
             feature_source,
             material_dataset,
+            survey,
         )
         summary["pairs"] = paired["summary"]
+        summary["disk_hits"] = cache.hits if cache else 0
         extra["paired_changes"] = paired
         if paired["summary"]["incomplete"] and status == "ok":
             status = "partial"
@@ -1055,6 +1048,18 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         summary["study"] = analysis["summary"]
         extra["adsorption_study"] = analysis
         if analysis["summary"]["blockers"] and status == "ok":
+            status = "partial"
+        if pairing and "paired_training" in config:
+            from servers.electronic_pairs import training_handoff
+
+            handoff = training_handoff(paired, analysis, config["paired_training"], config, batch)
+            paired["training_handoff"] = handoff
+            summary["paired_training"] = {k: handoff[k] for k in ("status", "blockers")}
+            if handoff["blockers"] and status == "ok":
+                status = "partial"
+    if "paired_training" in config and not (pairing and "study" in config):
+        summary["paired_training"] = {"status": "blocked", "blockers": ["pair_and_study_required"]}
+        if status == "ok":
             status = "partial"
     if not config.get("detail"):
         return {"status": status, "dataset_summary": summary}
