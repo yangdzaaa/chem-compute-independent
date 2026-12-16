@@ -70,10 +70,14 @@ def test_source_stdio_pipeline(tmp_path):
     import sys
     from pathlib import Path
 
+    import numpy as np
+    import pytest
     from mcp.client.stdio import stdio_client
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 
     from mcp import ClientSession, StdioServerParameters
 
+    md = pytest.importorskip("mdtraj")
     root = Path(__file__).resolve().parents[3]
 
     async def invoke():
@@ -88,6 +92,7 @@ def test_source_stdio_pipeline(tmp_path):
         )
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(
@@ -129,6 +134,80 @@ def test_source_stdio_pipeline(tmp_path):
                 summary["plan"]["pipeline"]["interface_inputs"]
                 == result["plan"]["pipeline"]["interface_inputs"]
             )
+            example = skill_example(
+                "chem-md-real-compute-runbook", "md_system_preflight", case="gromacs_contiguous_trr"
+            )
+            discovered = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-engine", detail="full", tool="md_system_preflight"),
+            )
+            assert discovered.structuredContent["tools"][0]["inputSchema"]
+
+            async def preflight():
+                return (
+                    await session.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-engine", tool="md_system_preflight", arguments=example),
+                    )
+                ).structuredContent["result"]
+
+            mdps = example["parameters"]["gromacs_pipeline"]["mdp"]
+            original = mdps["production"]
+            mdps["production"] = original.replace("init-step=200", "init-step=190")
+            broken = await preflight()
+            assert broken["status"] == "BLOCK" and "must continue npt" in broken["diagnostic"]
+            mdps["production"] = original.replace("nstxout=10", "nstxout=0")
+            subset = await preflight()
+            assert subset["status"] == "BLOCK" and "full-system" in subset["diagnostic"]
+            mdps["production"] = original
+            checked = await preflight()
+            assert checked["status"] == "PASS"
+            follow = checked["pipeline"]["interface_inputs"]
+            assert follow["expected_last_step"] == 303
+            assert follow["max_interval_ps"] == 0.02 and follow["sampling_tick_ps"] == 0.002
+            assert "step_interval" not in follow
+            assert follow["paths"] == ["r17_production.trr"]
+            assert "test -s r17_production.trr" in checked["pipeline"]["replicas"][0]["bash"]
+            topology = tmp_path / follow["topology"]
+            topology.write_text(
+                "fixture\n3\n    1ELE     AU    1   0.000   0.000   0.000\n"
+                "    2MOL      C    2   0.100   0.100   0.100\n"
+                "    3MOL      N    3   0.200   0.100   0.100\n 2 2 2\n"
+            )
+            trajectory = str(tmp_path / follow["paths"][0])
+            steps = np.r_[np.arange(200, 301, 10), 303].astype(np.int32)
+            with md.open(trajectory, "w") as sink:
+                sink.write(
+                    np.tile([[0, 0, 0], [0.1, 0.1, 0.1], [0.2, 0.1, 0.1]], (len(steps), 1, 1)),
+                    time=steps * 0.002,
+                    step=steps,
+                    box=np.tile(2 * np.eye(3), (len(steps), 1, 1)),
+                )
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", detail="full", tool="md_analysis_interface"),
+            )
+            assert schema.structuredContent["tools"][0]["inputSchema"]
+            checked = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_interface",
+                    arguments=follow
+                    | dict(
+                        paths=[trajectory],
+                        topology=str(topology),
+                        surface=[0],
+                        carbon=[1],
+                        nitrogen=[2],
+                        discard_ps=0,
+                        stride=1,
+                        edges_nm=[0, 0.5],
+                        block_frames=2,
+                    ),
+                ),
+            )
+            assert checked.structuredContent["result"]["time_ps"][-1] == pytest.approx(0.606)
 
     asyncio.run(invoke())
 

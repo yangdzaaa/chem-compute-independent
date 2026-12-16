@@ -38,6 +38,16 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 - Call `md_engine_gromacs_run(operation="submit", execute=true)` for an authorized TPR or structured `pipeline`. A pipeline requires staged GRO/TOP basenames, four MDP texts, independent seeds and `expected_input_identity` SHA-256 values for all staged inputs. The scheduler script verifies inputs, runs `grompp` on the compute node and reports each seed's exit code. Use a new `deffnm` for a deliberate continuation after reconciling the previous launch. A seed mapped to `complete` must pass the saved stage and trajectory hash checks. Use `operation="collect"` with the pipeline and launch name to collect the per-seed results and artifact hashes.
 - Local `md_engine_openmm_run` accepts GRO/TOP and an explicit protocol. Call with `execute=true` and an isolated output directory under `CHEM_COMPUTE_EVIDENCE_ROOT` to run the Reference platform. Reuse the same protocol and output directory for continuation. Each committed production segment contains a TRR, thermo table and binary checkpoint with verified hashes. The implemented nonbonded method is CutoffPeriodic, and the barostat remains active during production.
 - `md_engine_lammps_protocol_preview` checks the limited linear deck format used by the project adapter. For project preparation use `parameters.lammps_protocol`, an `input_file` deck and explicit `input_paths` for data or restart inputs. A restart declares its first step. Use the resulting native time-grid contract with the collected thermo log and trajectory. The remote module probes check executable availability.
+
+`md_engine_lammps_protocol_preview` 可传同一份 `read_data` 文件的 `data_text`，核对声明的 `atom_style`、可解析原子数、晶胞、净电荷和输入 SHA-256。含长程库仑的输入须有带电原子样式及 `kspace_style`，在 `read_data` 读取系数段前应声明相应力场样式。专用项目准备使用已登记输入文件执行同一检查。原生重启的拓扑仍需从引擎日志和回收产物核实。[LAMMPS read_data](https://docs.lammps.org/read_data.html)
+
+```json mcp=md_engine_lammps_protocol_preview case=charged_data
+{
+  "input_names": ["input.data"],
+  "deck": "units real\natom_style charge\nboundary p p p\nread_data input.data\npair_style lj/cut/coul/long 8\npair_coeff * * 0.1 3.4\nkspace_style pppm 1e-4\nfix integrate all nve\ntimestep 1\ndump frames all custom 10 trace.lammpstrj id type x y z\nrun 100\nwrite_restart final.restart",
+  "data_text": "Two-ion fixture\n\n2 atoms\n2 atom types\n\n0 20 xlo xhi\n0 20 ylo yhi\n0 20 zlo zhi\n\nMasses\n\n1 22.99\n2 35.45\n\nAtoms # charge\n\n1 1 1 1 1 1\n2 2 -1 6 6 6\n"
+}
+```
 - Read-only status and local analysis do not need a write ticket. A project-facade collection with `execute=false` is a preview; explicit `execute=true` collection is a side effect and must use the applicable existing project authorization scope.
 - Other ordinary remote writes or calculations reuse an existing project authorization scope; the router derives operation tickets where required. Do not ask the user to recreate the same permission for each step.
 - Validate actual system/force-field compatibility, ensemble, integrator, timestep, thermostat/barostat, seed, run length, resource/storage limits, path boundaries, and stop conditions. Keep overwrite, cleanup, and cancellation controls.
@@ -345,6 +355,31 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 - `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
+
+GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt` 衔接。全拓扑分析要求全体系 XTC 或 TRR。若压缩组只含部分原子，设置全体系压缩组或开启全坐标 TRR。TRR 在常规步长之外额外保存末步时，沿用 `interface_inputs` 给出的真实时间网格和末步检查。回收后还要核验源文件；预检只核对输入约定。[GROMACS 2022 MDP 选项](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
+
+```json mcp=md_system_preflight case=gromacs_contiguous_trr
+{
+  "system_asset_ref": "periodic fixture",
+  "topology_ref": "input.top",
+  "coordinate_ref": "input.gro",
+  "force_field_ref": "fixture",
+  "backend_profile_ref": "gromacs",
+  "box_ref": "periodic fixture",
+  "parameters": {
+    "gromacs_pipeline": {
+      "seeds": [17],
+      "require_contiguous_time": true,
+      "mdp": {
+        "em": "integrator=steep\nnsteps=30\nemtol=100",
+        "nvt": "integrator=md\nnsteps=100\ndt=0.002\ntcoupl=v-rescale\ngen-vel=yes",
+        "npt": "integrator=md\nnsteps=100\ndt=0.002\ninit-step=100\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes",
+        "production": "integrator=md\nnsteps=103\ndt=0.002\ninit-step=200\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes\nnstxout-compressed=10\ncompressed-x-grps=Solvent\nnstxout=10"
+      }
+    }
+  }
+}
+```
 - `md_analysis_interface` 使用 `stride=1` 和 `species` 统计离子或分子。每项给出 name 和 sites，每分子一个位点。水用氧位点和逐一对应的氢对 tips，方向由氧指向最近镜像氢的中点。joint_exposure 表示每层同时出现 C 和 N 的帧比例。用 `layer_rdf_edges_nm` 配合 `layer_geometry=slab` 做边界截断修正，默认 lateral 为面内投影。非均匀轨迹显式声明 `sampling_tick_ps` 与 `max_interval_ps`，按实际可见端点计算，不使用等间隔自相关诊断。
 - 超过 1024 帧且无快照时默认省略逐帧大数组。桥接使用 `detail=full`、`response_detail=full`。独立副本读取失败可用 `isolate_failures=true` 保留成功种子的状态。恢复时传回完整 JSON，已关闭分段更换可用 `rebuild_changed=true` 重算对应副本。增长中的文件若前缀变更，先核实来源再弃用该副本旧状态。
 - 周期反应坐标声明 `period` 和 `cv_unit`，网格恰好覆盖一周期，核对首末窗重叠。COLVAR 续段放入 `colvar.continuations`，重复区间的时间、CV 和 rbias 必须一致。参考箱差值和最小值归零的 PMF 分别查看。

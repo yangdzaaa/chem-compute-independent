@@ -3,6 +3,7 @@
 import math
 import re
 import shlex
+from itertools import pairwise
 
 STAGES = ("em", "nvt", "npt", "production")
 
@@ -17,7 +18,7 @@ def _settings(name, text):
             continue
         key, sep, value = entry.partition("=")
         key = key.strip().lower().replace("_", "-")
-        if not sep or key in kv or not value.strip():
+        if not sep or not key or key in kv:
             raise ValueError(f"{name}: invalid or duplicate {key}")
         kv[key] = value.strip().lower()
     if int(kv.get("nsteps", "0")) <= 0:
@@ -51,11 +52,56 @@ def _settings(name, text):
         raise ValueError(f"{name}: continue velocities from checkpoint")
     if name == "npt" and kv.get("pcoupl", "no") == "no":
         raise ValueError("npt: pressure coupling required")
-    if name == "production" and not any(
-        0 < int(kv.get(key, "0")) <= int(kv["nsteps"]) for key in ("nstxout", "nstxout-compressed")
-    ):
-        raise ValueError("production: enable coordinate output within nsteps")
     return kv
+
+
+def _timing(settings):
+    timing = {}
+    for stage in STAGES[1:]:
+        mdp = settings[stage]
+        start = int(mdp.get("init-step", 0))
+        end = start + int(mdp["nsteps"])
+        dt = float(mdp["dt"])
+        tinit = float(mdp.get("tinit", 0))
+        times = [tinit + step * dt for step in (start, end)]
+        if start < 0 or not all(math.isfinite(time) for time in times):
+            raise ValueError(f"{stage}: invalid stage step or time origin")
+        timing[stage] = dict(
+            start_step=start, end_step=end, start_ps=times[0], end_ps=times[1], dt_ps=dt
+        )
+    return timing
+
+
+def _trajectory(mdp, timing):
+    steps = timing["end_step"] - timing["start_step"]
+    xtc = int(mdp.get("nstxout-compressed", "0"))
+    trr = int(mdp.get("nstxout", "0"))
+    compressed_groups = mdp.get("compressed-x-grps", "")
+    if 0 < xtc <= steps and compressed_groups in ("", "system"):
+        suffix, interval = "xtc", xtc
+    elif 0 < trr <= steps:
+        suffix, interval = "trr", trr
+        if any(int(mdp.get(key, "0")) % trr for key in ("nstvout", "nstfout")):
+            raise ValueError(
+                "production: TRR velocities and forces must align with coordinate output"
+            )
+    else:
+        raise ValueError(
+            "production: enable full-system XTC or TRR coordinate output within nsteps"
+        )
+    final = timing["end_step"]
+    step_remainder = final % interval
+    dt = timing["dt_ps"]
+    if suffix == "trr" and step_remainder:
+        # GROMACS also writes the final TRR coordinates beyond the regular cadence.
+        contract = dict(
+            expected_last_step=final,
+            sampling_tick_ps=math.gcd(interval, step_remainder) * dt,
+            max_interval_ps=interval * dt,
+        )
+    else:
+        contract = dict(step_interval=interval, expected_last_step=final - step_remainder)
+    return suffix, interval, contract
 
 
 def _checks(base, checks):
@@ -97,6 +143,7 @@ def stage_plan(options, coordinate, topology):
         "seeds",
         "equilibration",
         "plumed",
+        "require_contiguous_time",
     }:
         raise ValueError("expected mdp, seeds and optional resume")
     mdp = options.get("mdp")
@@ -133,6 +180,20 @@ def stage_plan(options, coordinate, topology):
         ):
             raise ValueError(f"expected local {suffix} basename")
     settings = {name: _settings(name, mdp[name]) for name in STAGES}
+    timing = _timing(settings)
+    continuous = options.get("require_contiguous_time", False)
+    if type(continuous) is not bool:
+        raise ValueError("require_contiguous_time must be boolean")
+    if continuous:
+        for earlier, later in pairwise(STAGES[1:]):
+            before, after = timing[earlier], timing[later]
+            if before["end_step"] != after["start_step"] or not math.isclose(
+                before["end_ps"], after["start_ps"], rel_tol=0, abs_tol=1e-8
+            ):
+                raise ValueError(
+                    f"{later}: init-step and tinit must continue {earlier} step and time"
+                )
+    suffix, interval, contract = _trajectory(settings["production"], timing["production"])
     plumed = options.get("plumed")
     plumed_file = None
     plumed_outputs = []
@@ -229,12 +290,7 @@ def stage_plan(options, coordinate, topology):
                 )
             else:
                 lines.append(f"test -s {base}.cpt")
-                target = int(settings[name].get("init-step", 0)) + int(settings[name]["nsteps"])
-                end_time = float(settings[name].get("tinit", 0)) + target * float(
-                    settings[name]["dt"]
-                )
-                if not math.isfinite(end_time):
-                    raise ValueError("invalid stage final time")
+                target, end_time = timing[name]["end_step"], timing[name]["end_ps"]
                 lines.append(
                     f"awk -v target={target} -v end_ps={end_time} "
                     r"""'$1=="Step" && $2=="Time" {getline; last=$1; ps=$2} END {exit !(last ~ /^[0-9]+$/ && last+0==target && ps ~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][+-]?[0-9]+)?$/ && (ps-end_ps)^2<=1e-10)}' """
@@ -244,39 +300,32 @@ def stage_plan(options, coordinate, topology):
                 lines.extend(_checks(base, checks.get(name, {})))
             lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
             previous = base
-        compressed = int(settings["production"].get("nstxout-compressed", "0"))
-        ext = "xtc" if 0 < compressed <= int(settings["production"]["nsteps"]) else "trr"
         production_base = prefix + "production"
         if restart == "complete":
             lines.append(f"grep -qx 'production:checks_passed' {prefix}stages.log")
             lines.append(f"sha256sum -c {production_base}.trajectory.sha256")
         else:
-            lines.append(f"test -s {production_base}.{ext}")
+            lines.append(f"test -s {production_base}.{suffix}")
             lines.extend(f"test -s {output} && test ! -L {output}" for output in plumed_outputs)
-            artifacts = " ".join([f"{production_base}.{ext}", *plumed_outputs])
+            artifacts = " ".join([f"{production_base}.{suffix}", *plumed_outputs])
             lines.append(f"sha256sum {artifacts} > {production_base}.trajectory.sha256")
         replicas.append(
             dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=production_base)
         )
     production = settings["production"]
-    interval = int(production.get("nstxout-compressed", "0"))
-    suffix = "xtc"
-    if not 0 < interval <= int(production["nsteps"]):
-        interval = int(production["nstxout"])
-        suffix = "trr"
-    final = int(production.get("init-step", "0")) + int(production["nsteps"])
     groups = [dict(paths=[r["production_prefix"] + "." + suffix], seed=r["seed"]) for r in replicas]
     inputs = dict(
         **groups[0],
         topology=coordinate,
-        step_interval=interval,
-        expected_last_step=final - final % interval,
+        **contract,
     )
     if len(groups) > 1:
         inputs["replicas"] = groups[1:]
     return dict(
         interface_inputs=inputs,
         frame_interval_ps=interval * float(production["dt"]),
+        stage_timing=timing,
+        requested_contiguous_time=continuous,
         replicas=replicas,
         resume=resume,
         equilibration_checks=checks,
