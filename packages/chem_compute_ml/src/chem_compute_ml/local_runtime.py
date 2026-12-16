@@ -250,6 +250,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         frames = [frames]
     policy = arguments.get("adsorption")
     scan = arguments.get("height_scan")
+    scan_origin = frames[0].copy() if scan else None
     limit = arguments.get("max_new_frames")
     if limit is not None and (
         relax or not arguments.get("checkpoint") or type(limit) is not int or not 0 <= limit <= 128
@@ -530,6 +531,16 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints):
             from chem_compute_ml.aligned_validation import digest
 
+            if np.any(mask != mask[:, :1]):
+                from chem_compute_ml.dft_validation import _project_direct
+
+                row["optimizer_active_force_max_ev_per_angstrom"] = float(
+                    np.linalg.norm(active_forces, axis=1).max()
+                )
+                active_forces, = _project_direct(mask, atoms.cell.array, np.asarray(forces, float))
+                row["active_projection"] = "orthogonal_cartesian_displacement_subspace"
+                if policy is not None:
+                    row["force_metrics"]["active"] = force_metrics(atoms, policy, active_forces)["raw"]
             row["active_mask"] = mask.tolist()
             row["mask_basis"] = "direct"
             row["initial_hash"] = digest(
@@ -556,6 +567,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         )
     if scan:
         from chem_compute_ml.adsorption_scan import evaluate_scan
+        from chem_compute_ml.aligned_validation import digest
 
         scan_rows = rows
         if scan.get("adaptive"):
@@ -564,7 +576,21 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 r for i, r in enumerate(rows) if i not in offsets
             ]
             scan = {**scan, "offsets_A": [offsets[i] for i in order]}
-        result["height_scan"] = evaluate_scan(scan_rows, scan)
+        reviewed = evaluate_scan(scan_rows, scan)
+        if scan_origin is not None and all("active_mask" in row for row in scan_rows):
+            origin_geometry = dict(
+                species=symbols,
+                cell_angstrom=scan_origin.cell.tolist(),
+                positions_angstrom=scan_origin.positions.tolist(),
+                pbc=pbc,
+            )
+            reviewed.update(
+                origin_sha256=digest(dict(geometry=origin_geometry, active_mask=rows[0]["active_mask"])),
+                recipe_sha256=digest([policy, arguments["height_scan"]]),
+                weight_ref=recipe["weight_ref"],
+                weights_sha256=identity["weights_sha256"],
+            )
+        result["height_scan"] = reviewed
     if relax and "initial_equivalence" in result:
         result["final_equivalence"] = equivalence(frames, policy)
         if result["initial_equivalence"]["status"] == result["final_equivalence"]["status"] == "ok":

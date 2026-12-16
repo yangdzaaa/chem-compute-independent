@@ -29,6 +29,18 @@ def _indices(ids, n):
     return np.array(ids)
 
 
+def reference_energy_convention(rows):
+    conventions = {(row.get("energy_kind"), row.get("energy_reference")) for row in rows}
+    if len(conventions) > 1:
+        raise ValueError("mixed_dft_energy_conventions")
+    kind, reference = next(iter(conventions), (None, None))
+    if (kind is not None or reference is not None) and not all(
+        isinstance(value, str) and value.strip() for value in (kind, reference)
+    ):
+        raise ValueError("incomplete_dft_energy_convention")
+    return kind, reference
+
+
 def compare_frame(row):
     """atom_map[i] is the zero-based ML atom matching DFT atom i."""
     ml, dft = row["ml"], row["dft"]
@@ -155,6 +167,10 @@ def compare_frame(row):
         for basis, x, y in (("raw", mapped, b), ("active", active_ml, active_dft)):
             lhs, rhs = [force_metrics(atoms, policy, f)["raw"] for f in (x, y)]
             result["rigid"][basis] = dict(
+                ml=dict(normal_ev_per_angstrom=lhs["normal"], lateral_ev_per_angstrom=lhs["parallel"],
+                        torque_ev=lhs["torque_eV"], internal_max_ev_per_angstrom=lhs["internal_max"]),
+                dft=dict(normal_ev_per_angstrom=rhs["normal"], lateral_ev_per_angstrom=rhs["parallel"],
+                         torque_ev=rhs["torque_eV"], internal_max_ev_per_angstrom=rhs["internal_max"]),
                 torque_error_ev=float(
                     np.linalg.norm(np.subtract(lhs["torque_eV"], rhs["torque_eV"]))
                 ),
@@ -267,6 +283,15 @@ def _finite_interval(totals):
     )
 
 
+def top_k_with_ties(energies, k, tolerance):
+    """Retain the k lowest energies and everything within tolerance of the kth."""
+    if not energies:
+        return set()
+    values = sorted(energies.values())
+    bound = values[min(k, len(values)) - 1] + tolerance
+    return {key for key, energy in energies.items() if energy <= bound}
+
+
 def _partial_recall_bounds(rows, k, tolerance):
     known = sorted(
         [
@@ -357,6 +382,9 @@ def screening(data):
             "draw",
         )
     }
+    if "energy_kind" in data or "energy_reference" in data:
+        reference_energy_convention([data])
+        design.update(energy_kind=data["energy_kind"], energy_reference=data["energy_reference"])
     design["pool"] = sorted(
         [
             {k: r.get(k) for k in ("candidate_id", "source_sha256", "kept", "stratum", "ml_ev")}
@@ -470,8 +498,8 @@ def screening(data):
         )
         if all(r.get("dft_ev") is not None and isfinite(r["dft_ev"]) for r in valid):
             if len(valid) >= k:
-                bound = sorted(r["dft_ev"] for r in valid)[k - 1] + tol
-                target = [r for r in valid if r["dft_ev"] <= bound]
+                ids = top_k_with_ties({r["candidate_id"]: r["dft_ev"] for r in valid}, k, tol)
+                target = [r for r in valid if r["candidate_id"] in ids]
                 result.update(
                     target_ids=[r["candidate_id"] for r in target],
                     missed_ids=[r["candidate_id"] for r in target if not r["kept"]],

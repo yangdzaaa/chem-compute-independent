@@ -35,6 +35,8 @@ def _invalid_ranking_option(arguments: JsonDict) -> str | None:
 
 
 def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
+    from chem_compute_ml.dft_validation import top_k_with_ties
+
     if issue := _invalid_ranking_option(arguments):
         return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
     audits = {}
@@ -226,9 +228,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                     "weight_ref": available[candidate]["weight_ref"],
                 }
             top_k_union[model] = sorted(
-                candidate
-                for candidate, values in model_results[model].items()
-                if values["rank_min"] <= top_k
+                top_k_with_ties(relative, top_k, float(tie_tolerance))
             )
         candidate_ids = sorted(candidates)
         consensus_values: dict[str, float] = {}
@@ -385,10 +385,13 @@ def _parent_strata(refs, errors, force_errors):
 def _check_reference(comparison, candidates, rows, tolerance):
     import numpy as np
 
+    from chem_compute_ml.dft_validation import reference_energy_convention, top_k_with_ties
+
     refs = {str(row.get("candidate_id", "")): row for row in rows}
     if len(refs) != len(rows) or refs.keys() != candidates.keys():
         raise ValueError("dft_candidate_coverage_mismatch")
     settings = rows[0].get("settings_hash")
+    kind, reference = reference_energy_convention(rows)
     energies = {}
     for key, ref in refs.items():
         energy = ref.get("energy_ev")
@@ -405,8 +408,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
         energies[key] = energy
     minimum = min(energies.values())
     relative = {k: v - minimum for k, v in energies.items()}
-    ranks = _tie_aware_ranks(relative, tolerance)
-    best = {k for k, r in ranks.items() if r["rank_min"] <= comparison["top_k"]}
+    best = top_k_with_ties(relative, comparison["top_k"], tolerance)
     models = {}
     predictions = comparison["model_comparisons"]
     for model, data in predictions.items():
@@ -466,6 +468,8 @@ def _check_reference(comparison, candidates, rows, tolerance):
     return dict(
         status="compared",
         settings_hash=settings,
+        energy_kind=kind,
+        energy_reference=reference,
         models=models,
         dft_relative_ev=relative,
         dft_top_k=sorted(best),
@@ -576,6 +580,27 @@ def _agreement(rows, arguments):
             data["advice"] = "retain_alternatives_for_dft"
         else:
             flags["net_normal_sign"] = True if len(signs) == len(rows) else None
+        metrics = [row.get("force_metrics") for row in rows]
+        if all(part is not None for part in metrics):
+            rigid = {}
+            for basis in ("raw", "active"):
+                parts = [metric[basis] for metric in metrics]
+                values = [part["normal"] for part in parts]
+                opposite = min(values) < -floor and max(values) > floor
+                rigid[basis] = dict(
+                    opposite_normal_signs=opposite,
+                    near_zero_models=[row["model"] for row, v in zip(rows, values, strict=True)
+                                      if abs(v) <= floor],
+                    values=[
+                        dict(model=row["model"], normal_ev_per_angstrom=part["normal"],
+                             torque_ev=part["torque_eV"], lateral_ev_per_angstrom=part["parallel"],
+                             internal_max_ev_per_angstrom=part["internal_max"])
+                        for row, part in zip(rows, parts, strict=True)
+                    ],
+                )
+                if opposite:
+                    data["advice"] = "retain_alternatives_for_dft"
+            data["rigid"] = rigid
     pairs = []
     for i, j in combinations(range(len(rows)), 2):
         norms = np.linalg.norm(f[[i, j]], axis=2)
@@ -687,6 +712,7 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
         r["candidate_id"]
         for r in report["physical_agreement"]
         if r.get("agreement", {}).get("net_normal_sign") is False
+        or r.get("rigid", {}).get("active", {}).get("opposite_normal_signs") is True
     }
     report["opposite_normal_ids"] = sorted(conflicts)
     conflicting_geometries = {
