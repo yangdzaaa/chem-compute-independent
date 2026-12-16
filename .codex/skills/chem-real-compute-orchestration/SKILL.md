@@ -443,6 +443,22 @@ This is execution evidence for the stated MCP or SSH/operator path only. It does
 
 Do not keep a fixed list of supposedly missing tools in this skill. Recheck the live router catalog and operation schema for each task. A registered audit tool may report a gate without being wired into submission; distinguish an explicit audit result from an enforced prepare/submit blocker. If a needed operation is genuinely absent, record the concrete gap and continue through an already authorized direct execution path for ordinary work when possible. Keep `controlled` workflow gates intact.
 
+For known tools on multiple servers, request their complete schemas in one discovery call. The example checks a direct project tool and a routed VASP tool together.
+
+```json mcp=chem_compute_list_tools case=grouped-schema-reuse
+{
+  "selections": {
+    "compute": ["chem_compute_project_status"],
+    "vasp": ["vasp_kpoints_plan"]
+  },
+  "detail": "full"
+}
+```
+
+- For the identical request, pass its top-level `schema_version` as `if_schema_version` when you still hold its complete response. A `not_modified` response confirms that response can be reused.
+- For a changed selection, pass `known_tool_versions` as a map of server to canonical tool name to per-tool `schema_version`. Declare only rows you still hold and use the original detail and mode. `tools` contains complete rows for entries that need to be read again. Insert the locally held rows listed in `reused_tools` at their zero-based `position` values. Keep the returned routing metadata and check all inputs before invoking a tool. Use one of the two version parameters per request.
+- When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` to rebuild the selected definitions and return them in full. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
+
 ## Reconcile interrupted work and count costs
 
 When a worker exits, check its heartbeat, the recorded job and the scheduler separately. Resume monitoring through the existing monitor. Reconcile unknown dispatches against the recorded work directory, input hashes and job ID before dispatching any remaining batch items. Preserve accepted receipts on local record failures and never replay uncertain mutations.
