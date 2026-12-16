@@ -1411,7 +1411,78 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             description="Inspect task gates, observed costs, same-frame MLIP vs DFT errors and paired A/B/C outcomes.",
             input_schema=object_schema({
                 "tasks": {"type": "array", "items": {"type": "object"}},
-                "efficiency": {"type": "object", "description": "Attempts keyed by system_id and attempt in tasks. Optional analysis_receipt with matching task_id, scheduler_receipt with matching job_id and remote_workdir. Options: closed, group_by, events, repairs, reuse, intervals. Repairs use fault_id and attempt, per-attempt core_hours, accepted, recurred, followup_complete and optional followup_until_s with observed_s."},
+                "efficiency": {
+                    "type": "object",
+                    "description": (
+                        "Attempts keyed by system_id and attempt in tasks with optional "
+                        "analysis_receipt (matching task_id) and scheduler_receipt (matching job_id "
+                        "and remote_workdir). Queue episodes use episode_id, queued_s and one of "
+                        "started_s, cancelled_s or observed_s."
+                    ),
+                    "properties": {
+                        "closed": {"type": "boolean"},
+                        "group_by": {"type": "array", "items": {"type": "string"}},
+                        "events": {"type": "array", "items": {"type": "object"}},
+                        "repairs": {
+                            "type": "array", "items": {"type": "object"},
+                            "description": (
+                                "fault_id, attempt, core_hours, accepted, recurred, "
+                                "followup_complete and optional followup_until_s and observed_s."
+                            ),
+                        },
+                        "reuse": {"type": "array", "items": {"type": "object"}},
+                        "intervals": {"type": "array", "items": {"type": "object"}},
+                        "workflows": {
+                            "type": "array", "items": {"type": "object"},
+                            "description": (
+                                "id, stages, currency, optional window_complete, report_execution "
+                                "and evidence-backed upper_bounds."
+                            ),
+                        },
+                        "focus_system_ids": {
+                            "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+                        },
+                        "history": {
+                            "type": "object",
+                            "description": "Read-only archive replay using caller-supplied records.",
+                            "required": ["inputs", "receipts"],
+                            "properties": {
+                                "inputs": {
+                                    "type": "array", "items": {"type": "object", "required": ["rel"]},
+                                    "description": "Relative path, optional hashes, observed_hashes and strata.",
+                                },
+                                "receipts": {
+                                    "type": "array", "items": {
+                                        "type": "object", "required": ["job_id", "workdir"],
+                                    },
+                                },
+                                "remote_root": {"type": ["string", "null"]},
+                                "snapshot": {"type": "array", "items": {"type": "object"}},
+                                "snapshot_observed_s": {"type": ["number", "null"], "minimum": 0},
+                                "snapshot_error": {"type": ["string", "null"]},
+                                "allocations": {"type": "array", "items": {"type": "object"}},
+                                "reviews": {
+                                    "type": "array", "items": {"type": "object"},
+                                    "description": (
+                                        "job_id, workdir, status, poscar_sha256 and source_ref. "
+                                        "Resolved reviews also include artifact_sha256."
+                                    ),
+                                },
+                                "detail_ids": {
+                                    "type": "array", "items": {"type": ["string", "integer"]},
+                                },
+                                "group_by": {
+                                    "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+                                },
+                                "group_limit": {"type": ["integer", "null"], "minimum": 1},
+                                "group_cursor": {
+                                    "type": ["string", "null"],
+                                    "description": "Returned next_group_cursor for unchanged evidence.",
+                                },
+                            },
+                        },
+                    },
+                },
                 "validation": {"type": "object", "description": "frames: candidate_id, ml, dft, zero-based atom_map, geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom, groups. calibration: edges, holdout_metals, group, optional rule_id, max_component_rmse and min_parents. screens: composition, model_version, dft_settings_hash, k, degeneracy_ev, validity_rule, candidates. For stratified_srswor sampling, optional draw: seed, rejected_per_stratum."},
                 "paired": {"type": "object", "description": "origins, holdout_metals, optional per_stratum and seed, matched runs A/B/C, limits. Runs accept project analysis_receipt and scheduler_receipt as in efficiency. Supply result_id for accepted runs to compare cost per unique result. See MCP_USAGE."},
             }),

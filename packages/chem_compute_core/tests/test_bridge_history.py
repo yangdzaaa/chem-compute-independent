@@ -1,7 +1,32 @@
+import csv
+import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 from test_bridge_replay import matrix
+
+TOOL = "chem_compute_campaign_evidence_matrix"
+SKILL = "chem-real-compute-orchestration"
+
+
+def _discover_history(process, *additional):
+    initialize_mcp(process)
+    assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+    schema = call_mcp_tool(
+        process,
+        "chem_compute_list_tools",
+        dict(server="chem-compute", tools=[TOOL, *additional], detail="full"),
+        2,
+    )
+    assert {row["name"] for row in schema["tools"]} == {TOOL, *additional}
+    assert all(row["inputSchema"] for row in schema["tools"])
+    matrix_schema = next(row["inputSchema"] for row in schema["tools"] if row["name"] == TOOL)
+    history = matrix_schema["properties"]["efficiency"]["properties"]["history"]
+    assert history["required"] == ["inputs", "receipts"]
+    assert history["properties"]["group_limit"]["minimum"] == 1
 
 
 def test_history():
@@ -29,46 +54,77 @@ def test_history():
 
 
 @pytest.mark.skipif(not os.getenv("CHEM_RECEIPT_REPLAY"), reason="optional read-only archive")
-def test_local_no3rr_campaign_replay_stdio():
-    import csv
-    import json
-    from pathlib import Path
-
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
-
+def test_local_no3rr_campaign_replay_stdio(tmp_path, monkeypatch):
     root = Path(os.environ["CHEM_RECEIPT_REPLAY"])
-    name = "chem_compute_campaign_evidence_matrix"
+    project = root.parents[1]
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     process = start_mcp_server("compute")
     try:
-        initialize_mcp(process)
-        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
-        schema = call_mcp_tool(
-            process,
-            "chem_compute_list_tools",
-            dict(server="chem-compute", tool=name, detail="full"),
-            2,
-        )
-        assert schema["tools"][0]["inputSchema"]
+        hash_tool = "chem_compute_campaign_hash_manifest"
+        _discover_history(process, hash_tool)
         manifest = json.loads((root / "verify.json").read_text())
+        original = json.loads((root / "inputs.json").read_text())["inputs"]
+        assert {row["rel"] for row in original} == set(manifest)
         with (root / "sbatch_receipts.tsv").open() as stream:
             receipts = list(csv.DictReader(stream, delimiter="\t"))
         with (root / "slurm_check.tsv").open() as stream:
             snapshot = list(csv.DictReader(stream, delimiter="\t"))
+        assert len({r["job_id"] for r in receipts}) == len(receipts)
+        assert len({r["workdir"] for r in receipts}) == len(receipts)
+        assert {r["job_id"] for r in snapshot} == {r["job_id"] for r in receipts}
+        assert all(not r["dependency"] for r in snapshot)
+        batch = project / "03_计算/NO3RR221_20261215"
+        paths = {
+            str(batch / rel / name): (rel, name)
+            for rel in manifest
+            for name in ("POSCAR", "INCAR", "KPOINTS")
+        }
+        checked = call_mcp_tool(
+            process,
+            hash_tool,
+            dict(source_root=str(batch), paths=list(paths)),
+            3,
+        )
+        observed = {rel: {} for rel in manifest}
+        assert len(checked["files"]) == len(paths)
+        for item in checked["files"]:
+            assert item["status"] == "ok"
+            rel, name = paths[item["path"]]
+            observed[rel][name] = item["sha256"]
+        entries = [
+            dict(
+                row,
+                hashes=manifest[row["rel"]],
+                observed_hashes=observed[row["rel"]],
+                generator=row["basis"],
+            )
+            for row in original
+        ]
         args = dict(
             efficiency=dict(
                 history=dict(
-                    inputs=[dict(rel=key, hashes=hashes) for key, hashes in manifest.items()],
+                    inputs=entries,
                     receipts=receipts,
                     snapshot=snapshot,
+                    detail_ids=["571040"],
                 )
             )
         )
-        report = call_mcp_tool(process, name, args, 3)["efficiency"]["history"]
+        report = call_mcp_tool(process, TOOL, args, 4)["efficiency"]["history"]
         assert (
             report["manifest_inputs"] == 1162
             and report["mapped_inputs"] == report["receipts"] == 1079
         )
         assert report["unmapped_inputs"] == 83
+        assert (
+            report["reference_inputs"] == 83 and report["adsorption_inputs_without_receipts"] == 0
+        )
+        assert report["additional_submission_receipts"] == 0
+        assert report["input_identity"] == {"partial_hash_match": 1162}
+        assert len({group["metal"] for group in report["groups"]}) == 28
+        assert len({(group["metal"], group["facet"]) for group in report["groups"]}) == 83
+        assert len({group["adsorbate"] for group in report["groups"]}) == 13
         assert report["dft_core_hours"] == dict(n=0, unknown=1079, sum=None, mean=None)
         assert (
             report["current_status"]
@@ -79,12 +135,210 @@ def test_local_no3rr_campaign_replay_stdio():
         assert report["historical_states"] == {"PENDING": 1079}
         assert sum(group["receipts"] for group in report["groups"]) == 1079
         assert all(group["dft_core_hours"]["sum"] is None for group in report["groups"])
+        assert report["details"]["571040"]["manifest"]["site"]
         print(
             f"NO3RR archived replay: {len(report['groups'])} strata, {report['receipts']} attempts"
         )
+        html = (project / "05_成果/项目导航.html").read_text()
+        cached = json.JSONDecoder().raw_decode(html.split("const snapshot=", 1)[1])[0]
+        assert set(cached["jobs"]) == {r["job_id"] for r in receipts}
+        known_paths = {r["job_id"]: r["workdir"] for r in snapshot}
+        assert all(known_paths[job].endswith("/" + rel) for job, (rel, _) in cached["jobs"].items())
+        args["efficiency"]["history"].update(
+            snapshot=[
+                dict(job_id=job, workdir=known_paths[job], state=state)
+                for job, (_, state) in cached["jobs"].items()
+            ],
+            snapshot_observed_s=cached["updated"],
+            snapshot_error=cached.get("error"),
+            group_by=["metal", "site", "generator", "hardware"],
+            group_limit=5,
+        )
+        latest = call_mcp_tool(process, TOOL, args, 5)["efficiency"]["history"]
+        assert latest["current_status"] is latest["scientific_acceptance"] is None
+        assert latest["scientific_evidence"] == {"missing_review": 1079}
+        assert latest["historical_states"] == cached["counts"]
+        assert latest["snapshot_observed_s"] == cached["updated"]
+        assert latest["gpu_hours"]["unknown"] == 1079
+        assert len(latest["groups"]) == 5 and latest["group_count"] > 5
+        assert latest["next_group_cursor"]
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def test_historical_pagination_skill_stdio(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    args = skill_example(SKILL, TOOL, case="historical-pagination")
+    history = args["efficiency"]["history"]
+    process = start_mcp_server("compute")
+    try:
+        _discover_history(process)
+        first = call_mcp_tool(process, TOOL, args, 3)["efficiency"]["history"]
+        assert [row["metal"] for row in first["groups"]] == ["Ag"]
+        assert first["current_status"] is None and first["snapshot_observed_s"] == 100
+        assert first["snapshot_error"] == "latest import unavailable"
+        assert first["reference_inputs"] == 1 and first["receipts"] == 2
+        assert first["dft_core_hours"] == dict(n=1, unknown=1, sum=1, mean=1)
+        assert first["gpu_hours"] == dict(n=1, unknown=1, sum=0, mean=0)
+        assert first["scientific_evidence"] == {"accepted": 1, "missing_review": 1}
+        assert first["scientific_acceptance"]["bounds"] == [0.5, 1]
+        assert first["details"]["12"]["review"]["source_ref"] == "independent-review-12"
+        history["group_cursor"] = first["next_group_cursor"]
+        history["inputs"].reverse()
+        second = call_mcp_tool(process, TOOL, args, 4)["efficiency"]["history"]
+        assert [row["metal"] for row in second["groups"]] == ["Cu"]
+        assert second["next_group_cursor"] is None
+        assert [row["dft_core_hours"]["sum"] for row in second["groups"]] == [1]
+        review = history["reviews"].pop()
+        stale = call_mcp_tool(process, TOOL, args, 5)
+        assert stale["status"] == "BLOCK" and stale["reason"] == "historical_group_cursor_changed"
+        del history["group_cursor"]
+        recovered = call_mcp_tool(process, TOOL, args, 6)["efficiency"]["history"]
+        assert recovered["scientific_acceptance"] is None
+        assert recovered["scientific_evidence"] == {"missing_review": 2}
+        assert recovered["next_group_cursor"] != first["next_group_cursor"]
+        review["poscar_sha256"] = "c" * 64
+        history["reviews"].append(review)
+        assert (
+            call_mcp_tool(process, TOOL, args, 7)["reason"] == "historical_review_identity_mismatch"
+        )
+        review["poscar_sha256"] = "a" * 64
+        assert call_mcp_tool(process, TOOL, args, 8)["efficiency"]["history"] == first
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_history_conflicts_retries_and_cost_coverage():
+    rel = "Cu_FCC111/01_NO3"
+    abs_path = "/archive/" + rel
+    history = dict(
+        inputs=[
+            dict(rel=rel, hashes={"POSCAR": "a" * 64}),
+            dict(rel="Cu_FCC111/00_clean"),
+            dict(rel="Cu_FCC111/02_NO2"),
+        ],
+        receipts=[dict(workdir=rel, job_id=i) for i in ("1", 1, "2", "3")],
+        snapshot=[dict(job_id="1", workdir=abs_path, state="FAILED")],
+        allocations=[
+            dict(
+                JobId="1",
+                WorkDir=abs_path,
+                JobState="NODE_FAIL",
+                AllocCPUS=8,
+                ElapsedRaw=900,
+                AllocTRES="gres/gpu=0",
+            ),
+            dict(
+                JobId="2",
+                WorkDir=abs_path,
+                JobState="RUNNING",
+                AllocCPUS=4,
+                ElapsedRaw=1800,
+                AllocTRES="gres/gpu=1",
+            ),
+        ],
+        detail_ids=["1", "4"],
+    )
+    history["receipts"].append(dict(workdir="Cu_FCC111/00_clean", job_id="4"))
+
+    def run():
+        return matrix(efficiency=dict(history=history))
+
+    observed = run()["efficiency"]["history"]
+    assert observed["additional_submission_receipts"] == 2
+    assert (
+        observed["excluded_reference_receipts"]
+        == observed["adsorption_inputs_without_receipts"]
+        == 1
+    )
+    assert observed["details"]["4"]["excluded_reference"]
+    assert observed["allocation_states"] == {"NODE_FAIL": 1, "RUNNING": 1, "missing": 1}
+    assert observed["scientific_evidence"] == {"missing_review": 3}
+    assert observed["dft_core_hours"] == dict(n=1, sum=2, mean=2, unknown=2)
+    assert observed["dft_core_hours_bounds"] == [4, None]
+    assert observed["gpu_hours_bounds"] == [0.5, None]
+    history["allocations"][1]["WorkDir"] = "/wrong/" + rel
+    assert run()["reason"] == "scheduler_receipt_mismatch"
+    history["allocations"][1]["WorkDir"] = abs_path
+    history["inputs"][0]["observed_hashes"] = {"POSCAR": "b" * 64}
+    assert run()["reason"] == "historical_input_hash_mismatch"
+    history["inputs"][0]["observed_hashes"]["POSCAR"] = "a" * 64
+    history["receipts"].append(dict(workdir="Cu_FCC111/02_NO2", job_id="1"))
+    assert run()["reason"].startswith("conflicting_receipts")
+
+
+def test_history_10000_stdio_parallel_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    inputs, receipts, allocations = [], [], []
+    for i in range(10_000):
+        rel = f"Cu_FCC111/{i:05d}_NO3"
+        inputs.append(dict(rel=rel, site=f"site-{i:05d}"))
+        receipts.append(dict(job_id=str(i + 1), workdir=rel))
+        allocations.append(
+            dict(
+                JobId=str(i + 1),
+                WorkDir=f"/archive/{rel}",
+                JobState="COMPLETED",
+                ElapsedRaw=1800,
+                AllocCPUS=2,
+            )
+        )
+    spec = dict(
+        inputs=inputs,
+        receipts=receipts,
+        allocations=allocations,
+        remote_root="/archive",
+        group_by=["site"],
+        group_limit=4,
+    )
+
+    def replay(history):
+        process = start_mcp_server("compute")
+        try:
+            _discover_history(process)
+            return call_mcp_tool(process, TOOL, dict(efficiency=dict(history=history)), 3)
+        finally:
+            process.terminate()
+            process.communicate(timeout=10)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, full = pool.map(replay, [spec, dict(spec, group_limit=None)])
+    old = first["efficiency"]["history"]
+    census = full["efficiency"]["history"]
+    assert old["dft_core_hours"]["sum"] == old["group_count"] == 10_000
+    assert old["groups"] == census["groups"][:4]
+    assert old["gpu_hours"]["unknown"] == 10_000
+    assert [row["site"] for row in old["groups"]] == [f"site-{i:05d}" for i in range(4)]
+    assert len(json.dumps(old)) < len(json.dumps(census)) / 500
+    small = dict(
+        spec, inputs=inputs[:1079], receipts=receipts[:1079], allocations=allocations[:1079]
+    )
+    initial = replay(small)["efficiency"]["history"]
+    assert old["dft_core_hours"]["sum"] - initial["dft_core_hours"]["sum"] == 8921
+    assert initial["groups"] == old["groups"]
+    following = dict(spec, group_cursor=old["next_group_cursor"])
+    allocations[731]["ElapsedRaw"] = 3600
+    assert replay(following)["reason"] == "historical_group_cursor_changed"
+    updated = replay(spec)["efficiency"]["history"]
+    assert updated["dft_core_hours"]["sum"] == 10_001
+    assert updated["groups"] == old["groups"]
+    allocations[731]["ElapsedRaw"] = 1800
+    cache = tmp_path / "mcp-schemas"
+    for cached in cache.glob("*.json"):
+        cached.write_text("corrupted test schema")
+    next_page = replay(following)["efficiency"]["history"]
+    assert next_page["groups"] == census["groups"][4:8]
+    assert next_page["dft_core_hours"] == old["dft_core_hours"]
+    allocations.pop(731)
+    withdrawn = replay(spec)["efficiency"]["history"]
+    assert withdrawn["dft_core_hours"] == dict(n=9999, unknown=1, sum=9999, mean=1)
+    assert withdrawn["dft_core_hours_bounds"] == [9999, None]
+    assert withdrawn["groups"] == old["groups"]
+    assert {p.name for p in tmp_path.iterdir()} <= {"mcp-schemas"}
 
 
 def test_final_geometry_cost():

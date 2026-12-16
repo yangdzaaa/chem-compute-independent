@@ -769,11 +769,80 @@ When a worker exits, check its heartbeat, the recorded job and the scheduler sep
 
 Use `chem_compute_campaign_evidence_matrix` for read-only evaluation. Supply matching project and allocation receipts, one row per attempt, with distinct result IDs for physically distinct accepted results. Report pending outcomes and bounds. Keep ML CPU, GPU, DFT, queuing, transfer and delivery times separate. To test an intervention, match A/B/C runs by original geometry, method, acceptance rule and environment, reserve metals and parent groups, and retain failures. Check recall, false exclusions and identity before interpreting cost per accepted result.
 
-Declare `window_complete=false` for an incomplete workflow accounting window. Each bound is a pair of an observed lower bound and a supported upper bound. A null upper value indicates missing evidence. Supply `upper_bounds` inside the workflow only for documented ceilings that cover the full accounting scope. The supported fields are `elapsed_s`, `fee` in the workflow currency, `dft_core_hours` and `gpu_hours`. Give `value` and `source_ref` for each ceiling. A cap below known observations blocks the request. The exact total stays unknown in an open window. Count measured resources from cancelled and retried attempts. For accepted reuse, record a separate verified replacement and its incremental costs. Supply an explicit zero only when the accounting evidence confirms zero consumption.
+Declare `window_complete=false` for an incomplete workflow accounting window. Each bound gives a supported lower and upper value. A null upper value indicates missing evidence. Supply `upper_bounds` inside the workflow only for documented ceilings that cover the full accounting scope. The supported fields are `elapsed_s`, `fee` in the workflow currency, `dft_core_hours`, `mlip_cpu_hours` and `gpu_hours`. Give `value` and `source_ref` for each ceiling. A cap below known observations blocks the request. A complete accounting window can establish measured resource costs even when all attempts failed or scientific review is pending. Count measured resources from cancelled and retried attempts. For accepted reuse, record a separate verified replacement and its incremental costs. Supply an explicit zero when the accounting evidence confirms zero consumption. Report delivery from first preparation through the first scientific acceptance of each required stage, including elapsed time spent on earlier attempts. Successive jobs still contribute costs if they run after an accepted result. [Nextflow execution trace](https://docs.seqera.io/nextflow/reports)
 
-For Slurm allocation receipts, GPU hours use the explicit aggregate `gres/gpu` in `AllocTRES` multiplied by `ElapsedRaw` in seconds and divided by 3600. An absent aggregate leaves GPU hours unknown unless the caller supplies trusted allocation or consumption evidence.
+Use stable result IDs across duplicate accepted outcomes. With `closed=true` and a contiguous attempt history, `unique_valid_bounds` counts identified results at the lower end and allows at most one new result per unknown outcome or accepted attempt without an identifier. These are bounds conditional on the supplied cohort. If the cohort is open or an attempt is missing, the upper end is unknown. A cost per valid result requires a complete cost denominator and resolved outcomes. `queue_s` is the recorded subtotal of closed episodes. Supply each episode with `queued_s` and `started_s` or `cancelled_s`. For an open episode use `observed_s` so its wait contributes only to the lower end of `queue_s_bounds`. Record requeues as separate episodes from the original timestamps. Slurm's `Submit` can reset on requeue. [Slurm sacct fields](https://slurm.schedmd.com/sacct.html)
+
+For `focus_system_ids`, `missing_receipts` means no supplied attempt matched the ID and `missing_costs` means attempts matched but all displayed costs were unknown. The attempt-level `reuse` fraction describes verified replacement flags. Check `verified_reuse_with_result_id` and the workflow's `reused` stages for replacements that carry a result identity.
+
+For Slurm allocation receipts, CPU core-hours use the `AllocCPUS` count and GPU hours use the explicit aggregate `gres/gpu` in `AllocTRES`. Multiply each count by `ElapsedRaw` in seconds and divide by 3600. These metrics measure allocated resource time. Keep `TotalCPU` and scheduler-step times separate. An absent aggregate leaves GPU hours unknown unless the caller supplies trusted allocation or consumption evidence. [Slurm accounting examples](https://jhpce.jhu.edu/slurm/tips-sacct/)
 
 Set `report_execution=true` on a workflow to distinguish the union of the observed execution intervals from the delivery span. Supply `execution_started_s` and `execution_stopped_s` in the same clock as `prepared_s`. An ongoing attempt uses `observed_s` as a lower-bound endpoint. Use `execution_skipped=true` only with verified evidence that an attempt never ran. Hardware groups keep physical CPU and GPU consumption identifiable. Paired screening compares measured execution-union wall time only where both arms have fully evidenced windows on a comparable hardware basis.
+
+For offline history use `efficiency.history` with `inputs`, `receipts` and optional saved `snapshot`, `allocations` and independent `reviews`. The archive contains relative input and submission paths. Match the absolute snapshot and allocation directory under the same `remote_root`. Supply `snapshot_observed_s` as Unix seconds and preserve any `snapshot_error`. Add local `observed_hashes` to an input only after reading those files. The archive reports local hash coverage and excludes `00_clean` references from adsorption counts. A review names the job, absolute workdir, manifest `poscar_sha256`, review `source_ref` and status `accepted`, `rejected` or `pending_review`. A resolved review also requires the `artifact_sha256` for its checked output. An archived queue label or a local input match alone leaves scientific review missing.
+
+Choose `history.group_by` from metal, facet, adsorbate, anchor, site, generator, model_version, weights_sha256, dft_settings_hash, environment and hardware. Populate these labels in the original manifest, or populate hardware on the corresponding allocation. Unknown labels retain their own group. Use `detail_ids` to trace selected jobs to original supplied records. Supply `group_limit` to bound the number of groups returned. Replay the same archived evidence and group selection with `group_cursor` set to the returned `next_group_cursor`. Totals always cover the supplied cohort. After an input correction, allocation change or review withdrawal, omit the old cursor to start a new traversal. For identity conflicts, check the exact job, root, submitted input hash and review artifact against their sources before submitting a corrected read request. If an accounting export contains multiple conflicting rows under the same job ID, reconcile the allocations before using a total.
+
+Use the full expected candidate roster and preserve unverified rejections. Pair metrics at the independent parent level, keep rotations in their parent's split, and check a held-out metal separately. Ties within the predeclared energy tolerance belong in the recall target when there is a complete valid DFT reference. With selective verification, preserve each sampled probability and the rejected stratum sizes. The sampled false-elimination estimate covers the stated population and design. With incomplete reference labels report unknown recall and withhold causal savings. [AdsorbML benchmark and splits](https://arxiv.org/html/2211.16486v3) · [Verification bias](https://pubmed.ncbi.nlm.nih.gov/6871349/) · [Grouped holdout](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.LeaveOneGroupOut.html)
+
+```json mcp=chem_compute_campaign_evidence_matrix case=delivery-queue
+{
+  "tasks": [
+    {"system_id": "dft", "attempt": 1, "state": "CANCELLED", "prepared_s": 0,
+      "submitted": true, "scheduler_accepted": true, "dft_core_hours": 0,
+      "queue_episodes": [{"episode_id": "first", "queued_s": 0, "cancelled_s": 4}]},
+    {"system_id": "dft", "attempt": 2, "state": "COMPLETED", "prepared_s": 7,
+      "accepted_s": 24, "accepted": true, "result_id": "stable-result",
+      "dft_core_hours": 3, "submitted": true,
+      "queue_episodes": [{"episode_id": "retry", "queued_s": 7, "started_s": 10}]}
+  ],
+  "efficiency": {
+    "closed": true,
+    "workflows": [{"id": "delivery", "stages": ["dft"], "currency": "CNY"}]
+  }
+}
+```
+
+```json mcp=chem_compute_campaign_evidence_matrix case=historical-pagination
+{
+  "efficiency": {
+    "history": {
+      "remote_root": "/offline-archive",
+      "snapshot_observed_s": 100,
+      "snapshot_error": "latest import unavailable",
+      "group_by": ["metal", "site"],
+      "group_limit": 1,
+      "detail_ids": ["12"],
+      "inputs": [
+        {"rel": "Cu_FCC111/00_clean"},
+        {"rel": "Cu_FCC111/01_NO3", "site": "bridge", "hashes": {
+          "POSCAR": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }, "observed_hashes": {
+          "POSCAR": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }},
+        {"rel": "Ag_FCC111/01_NO3", "site": "top"}
+      ],
+      "receipts": [
+        {"workdir": "Cu_FCC111/01_NO3", "job_id": "12"},
+        {"workdir": "Ag_FCC111/01_NO3", "job_id": "13"}
+      ],
+      "snapshot": [
+        {"workdir": "/offline-archive/Cu_FCC111/01_NO3", "job_id": "12", "state": "PENDING"}
+      ],
+      "allocations": [
+        {"WorkDir": "/offline-archive/Cu_FCC111/01_NO3", "JobId": "12",
+          "JobState": "COMPLETED", "AllocCPUS": 4, "ElapsedRaw": 900, "AllocTRES": "gres/gpu=0"}
+      ],
+      "reviews": [
+        {"workdir": "/offline-archive/Cu_FCC111/01_NO3", "job_id": "12",
+          "poscar_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifact_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "source_ref": "independent-review-12", "status": "accepted"}
+      ]
+    }
+  }
+}
+```
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=execution-overlap
 {
