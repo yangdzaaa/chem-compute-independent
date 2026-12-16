@@ -171,6 +171,7 @@ def analyze_frames(
     molecules=None,
     transport_fit_ps=None,
     sampling_diagnostics=False,
+    joint_blocks=False,
     shell=None,
     thermo=None,
     sampling_tick_ps=None,
@@ -347,6 +348,12 @@ def analyze_frames(
                 )
             result[label].update(survival_all_origins=survival, occupied_origins=origins)
             result[label]["lateral_msd_nm2"] = msd
+    if joint_blocks:
+        from chem_compute_md.joint_blocks import exposure_blocks
+
+        if stride != 1:
+            raise ValueError("joint_blocks requires stride=1")
+        result["joint_blocks"] = exposure_blocks(t, z, edges, area, carbon, nitrogen, block_frames)
     if species:
         from chem_compute_md.double_layer import observables
 
@@ -711,6 +718,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         return aimd_frames(
             paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames
         )
+    from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
+
+    sources = observe_block_sources(topology, paths) if options.get("joint_blocks") else None
     top = md.load_topology(str(topology))
     from chem_compute_md.trajectory_stream import blocks
 
@@ -767,6 +777,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             )
             result["precision"][label] = {"within_limits": ok.tolist(), "limits": precision}
     crop = result.get("shell", {}).get("representative")
+    if sources is not None:
+        bind_block_sources(result, sources, steps, seed)
     for snapshot in [*result.get("snapshots", []), *([crop] if crop else [])]:
         index = start + snapshot["frame"] * stride
         local = index

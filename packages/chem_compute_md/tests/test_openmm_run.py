@@ -103,10 +103,19 @@ def test_openmm_engine_stdio(tmp_path):
                         stride=1,
                         step_interval=2,
                         expected_last_step=24,
+                        joint_blocks=True,
                     ),
                 ),
             )
             observed = analysis.structuredContent["result"]
+            evidence = observed["replicas"][0]["joint_blocks"]
+            assert evidence["seed"] == 11
+            assert evidence["blocks"][1]["first_step"] == 18
+            assert evidence["blocks"][1]["last_step"] == 24
+            assert evidence["blocks"][1]["C_mean_mol_L"] == pytest.approx(
+                observed["replicas"][0]["C"]["block_means_mol_L"][1]
+            )
+            assert len(evidence["segments"][0]["sha256"]) == 64
             assert observed is not None, str(analysis.structuredContent)
             assert observed["replicas"][0]["time_ps"] == pytest.approx(
                 [0.010, 0.012, 0.014, 0.016, 0.018, 0.020, 0.022, 0.024]

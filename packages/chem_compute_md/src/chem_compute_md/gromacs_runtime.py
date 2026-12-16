@@ -114,7 +114,10 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 def tools() -> list[ToolSpec]:
     from chem_compute_md.openmm_run import OpenMMProtocol
+    from chem_compute_md.plumed_input import PlumedProtocol
 
+    plumed_schema = PlumedProtocol.model_json_schema()
+    plumed_definitions = plumed_schema.pop("$defs")
     return [
         ToolSpec(
             name="md_engine_profile",
@@ -129,6 +132,15 @@ def tools() -> list[ToolSpec]:
                 {"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}}
             ),
             handler=md_engine_openmm_probe,
+        ),
+        ToolSpec(
+            name="md_engine_plumed_plan",
+            description="Render PLUMED distance or torsion restraint windows or well-tempered metadynamics and matching md_analysis_bias arguments.",
+            input_schema={
+                **object_schema({"protocol": plumed_schema}, required=["protocol"]),
+                "$defs": plumed_definitions,
+            },
+            handler=md_engine_plumed_plan,
         ),
         ToolSpec(
             name="md_engine_openmm_run",
@@ -337,6 +349,20 @@ def md_engine_lammps_protocol_preview(arguments: JsonDict) -> JsonDict:
         {"status": "planned", "protocol": observations,
          "qualification_boundary": "Deck and staged file roles only. Native validation requires the authorized project route."},
         evidence_ceiling="developer_tool_md_lammps_protocol_preview",
+    )
+
+
+def md_engine_plumed_plan(arguments: JsonDict) -> JsonDict:
+    from chem_compute_md.plumed_input import PlumedProtocol, render_plumed
+
+    try:
+        plan = render_plumed(PlumedProtocol.model_validate(arguments["protocol"]))
+    except ValueError as exc:
+        return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["invalid_plumed_protocol"], "diagnostic": str(exc)})
+    return md_engine_boundary_payload(
+        {"status": "planned", **plan, "execution_performed": False,
+         "qualification_boundary": "PLUMED input rendering and analysis handoff only"},
+        evidence_ceiling="developer_tool_md_plumed_plan",
     )
 
 
