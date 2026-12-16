@@ -113,6 +113,8 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
+    from chem_compute_md.openmm_run import OpenMMProtocol
+
     return [
         ToolSpec(
             name="md_engine_profile",
@@ -127,6 +129,23 @@ def tools() -> list[ToolSpec]:
                 {"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}}
             ),
             handler=md_engine_openmm_probe,
+        ),
+        ToolSpec(
+            name="md_engine_openmm_run",
+            description="Run or resume a bounded local OpenMM EM/NVT/NPT/production protocol from GRO/TOP. Preview checks the topology. Execute commits seed-specific TRR, thermo and checkpoint segments below CHEM_COMPUTE_EVIDENCE_ROOT.",
+            input_schema=object_schema(
+                {
+                    "coordinate": {"type": "string"},
+                    "topology": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "seeds": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer"}},
+                    "protocol": OpenMMProtocol.model_json_schema(),
+                    "max_segments": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "execute": {"type": "boolean"},
+                },
+                required=["coordinate", "topology", "output_dir", "seeds", "protocol"],
+            ),
+            handler=md_engine_openmm_run,
         ),
         ToolSpec(
             name="md_system_preflight",
@@ -292,6 +311,18 @@ print(json.dumps({"openmm": getattr(openmm, "__version__", "unknown")}))
     return md_engine_boundary_payload(
         result, evidence_ceiling="developer_tool_md_import_probe_only"
     )
+
+
+def md_engine_openmm_run(arguments: JsonDict) -> JsonDict:
+    from chem_compute_md.openmm_run import run_openmm
+
+    if arguments.get("execute") and _gromacs_execution_mode(arguments) == ExecutionMode.CONTROLLED:
+        return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["openmm_local_controlled_route_unavailable"]})
+    try:
+        result = run_openmm(arguments)
+    except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
+        result = {"status": "BLOCK", "blockers": ["openmm_local_run_blocked"], "diagnostic": str(exc)}
+    return md_engine_boundary_payload(result, evidence_ceiling="developer_tool_md_openmm_local_run")
 
 
 def md_system_preflight(arguments: JsonDict) -> JsonDict:
