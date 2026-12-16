@@ -281,7 +281,7 @@ def _family_cache(request):
     import os
     from importlib.metadata import version
 
-    from chem_compute_vasp import daily_science, text_output
+    from chem_compute_vasp import calculation_analysis, text_output
 
     if not request.get("reuse_observations") or not os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT"):
         return None
@@ -296,7 +296,7 @@ def _family_cache(request):
         if folder.is_symlink():
             return None
         digest = hashlib.sha256()
-        for source in (Path(__file__), Path(daily_science.__file__), Path(text_output.__file__),
+        for source in (Path(__file__), Path(calculation_analysis.__file__), Path(text_output.__file__),
                        *(Path(__file__).with_name(name) for name in (
                            "vasp_output_routes.py", "vasp_convergence.py", "vasp_input_checks.py",
                            "vasp_incar_profiles.py", "vasp_input_contracts.py"))):
