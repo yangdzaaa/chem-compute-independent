@@ -237,6 +237,21 @@ def dataset_schema():
         {
             "directory": {"type": "string"},
             "valence_e": {"type": "array", "items": {"type": "number"}},
+            "static_evidence": object_schema(
+                {
+                    "receipts": {
+                        "type": "object",
+                        "additionalProperties": source_schema(),
+                        "description": "Local artifact receipts by basename, including vasprun.xml. VASP outputs share its run_ref. Derived metadata carries parent_xml_sha256. Bader/DDEC receipts also carry input_sha256 keyed by density basename.",
+                    },
+                    "charge_reference": {
+                        "type": "string", "enum": ["valence", "paw_all_electron"],
+                    },
+                    "electron_tolerance_e": {"type": "number", "exclusiveMinimum": 0},
+                    "ddec_expected_charge_e": {"type": "number"},
+                },
+                ["receipts", "electron_tolerance_e"],
+            ),
             "sha256": {
                 "type": "object",
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
@@ -394,6 +409,14 @@ def dataset_schema():
                 }
             ),
             "grid_policy": {"type": "string", "enum": ["exact", "periodic_fourier"]},
+            "grid_profiles": {
+                "type": "boolean",
+                "description": "Include the exact planar charge difference profile in detailed sources.",
+            },
+            "require_static_evidence": {
+                "type": "boolean",
+                "description": "Require verified inputs, static convergence and local artifact receipts for every sample.",
+            },
             "local_potential": {
                 "type": "boolean",
                 "description": "Include trilinear mean LOCPOT minus XML Fermi at each projected site.",
@@ -502,7 +525,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="critic2_run_and_parse",
-            description="Run critic2 with an optional input script on stdin, parse an existing log, or use parse_only observation for DDEC6, CHGDIFF, ELFCAR or LOCPOT. Supply Fermi level and a half-open fractional c vacuum window for work function.",
+            description="Run critic2 or use parse_only observation for DDEC6, CHGCAR, AECCAR0/2, CHGDIFF, ELFCAR or LOCPOT. Supply Fermi level and a half-open fractional c vacuum window for work function.",
             input_schema=object_schema(
                 {
                     "observation": object_schema(
