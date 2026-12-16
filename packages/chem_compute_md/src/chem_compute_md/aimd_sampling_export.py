@@ -21,7 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .aimd_models import EXPORT_SCHEMA, SamplingOptions, SelectionOptions
 from .aimd_sampling import _analyze, frame_observables
-from .aimd_sampling_events import collect_pair_events, event_at, pair_geometry
+from .aimd_sampling_events import (
+    collect_interface_events,
+    collect_pair_events,
+    event_at,
+    pair_geometry,
+)
 from .aimd_sampling_interface import InterfaceAnalysis, _distances, _indices
 from .aimd_trajectory import (
     _json,
@@ -62,6 +67,10 @@ def _feedback_state(connection, metadata, feedback):
         or training.get("feedback_trajectory_id") != mother
         or training.get("feedback_split") != split
         or lineage["trajectory_splits"].get(mother, split) != split
+        or any(
+            lineage.get("trajectory_artifact_splits", {}).get(digest, split) != split
+            for digest in _trajectory_artifacts(segments)
+        )
     ):
         raise ValueError(
             "feedback split disagrees with the mother trajectory in the training manifest"
@@ -98,29 +107,42 @@ def _feedback_state(connection, metadata, feedback):
     )
 
 
+def _trajectory_artifacts(segments):
+    return {segment["artifacts"]["path"]["sha256"] for segment in segments}
+
+
 def _selection(connection, metadata, request, feedback):
     varying = (
         request.observable == "volume_angstrom3"
         or request.interface is not None
         or request.local_environment is not None
         or request.pair_event is not None
+        or request.interface_event is not None
     )
-    fields = "step, time_fs, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
+    fields = "step, time_fs, segment, native_step, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
     if varying:
         fields += ", structure"
     query = f"SELECT {fields} FROM frames WHERE step BETWEEN ? AND ? ORDER BY step"
-    event = request.pair_event
-    events = (
-        collect_pair_events(
+    event = request.pair_event or request.interface_event
+    if request.pair_event:
+        events = collect_pair_events(
             connection.execute(query, request.sql_args()),
             event,
             metadata["symbols"],
             metadata["pbc"],
             request.converged_only,
         )
-        if event is not None
-        else []
-    )
+    elif request.interface_event:
+        events = collect_interface_events(
+            connection.execute(query, request.sql_args()),
+            event,
+            request.interface,
+            metadata["symbols"],
+            metadata["pbc"],
+            request.converged_only,
+        )
+    else:
+        events = []
     event_times = [item["time_fs"] for item in events]
     event_block = 0
     sampling = None
@@ -230,7 +252,11 @@ def _selection(connection, metadata, request, feedback):
             )
         reset_interface = False
         if event is not None and event_context is None:
-            omitted["outside_pair_event_window"] += 1
+            omitted[
+                "outside_pair_event_window"
+                if request.pair_event
+                else "outside_interface_event_window"
+            ] += 1
             continue
         retry = feedback is not None and step in feedback["retries"]
         if feedback and (
@@ -281,12 +307,20 @@ def _selection(connection, metadata, request, feedback):
             continue
         previous_time = time
         sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
-        if event_context is not None:
+        if event_context is not None and request.pair_event:
             distance, image = pair_geometry(structure, event.atoms, metadata["pbc"])
             sample["pair_event"] = {
                 **event_context,
                 "selected_distance_angstrom": distance,
                 "selected_second_atom_image_shift": image,
+                "relative_time_fs": time - event_context["time_fs"],
+            }
+        elif event_context is not None:
+            sample["interface_event"] = {
+                **event_context,
+                "selected_source": dict(
+                    step=step, time_fs=time, segment=row["segment"], native_step=row["native_step"]
+                ),
                 "relative_time_fs": time - event_context["time_fs"],
             }
         if descriptor_species:
@@ -345,7 +379,8 @@ def _selection(connection, metadata, request, feedback):
         spacing_basis="conditional_autocorrelation" if sampling else "caller_declared",
         sampling=sampling,
         selected=selected,
-        pair_event_count=len(events) if event is not None else None,
+        pair_event_count=len(events) if request.pair_event is not None else None,
+        interface_event_count=len(events) if request.interface_event is not None else None,
         environment_descriptor_species=descriptor_species or None,
         omitted=dict(omitted),
         strata=[
@@ -656,6 +691,7 @@ def bind_aimd_dft_labels(
             mlp_split,
             mlp_energy_reference,
             previous_mlp_lineage,
+            _trajectory_artifacts(manifest.get("source_segments", [])),
         )
         mlp_data.update(
             feedback_trajectory_id=manifest.get("trajectory_id"),
@@ -691,7 +727,7 @@ def bind_aimd_dft_labels(
     return result
 
 
-def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous):
+def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous, artifacts):
     kind = {"electronic_free_energy_ev": "free_energy", "potential_ev": "total_energy"}.get(energy)
     if kind is None or split not in {"train", "validation", "test"} or not reference:
         raise ValueError("MLP handoff requires a valid split and energy reference")
@@ -699,6 +735,7 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
     if previous is not None and previous.get("contract") != contract:
         raise ValueError("MLP reference or method differs from previous iteration")
     groups = dict(previous["trajectory_splits"]) if previous else {}
+    artifact_splits = dict(previous.get("trajectory_artifact_splits", {})) if previous else {}
     geometry_splits = dict(previous["geometry_splits"]) if previous else {}
     frame_ids = set(previous["frame_ids"]) if previous else set()
     trajectory_steps = {
@@ -709,6 +746,7 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
     for record in accepted:
         frame, label = record["frame"], record["label"]
         identity = frame["source"].get("trajectory_id")
+        source_hashes = artifacts | {frame["source"]["artifacts"]["path"]["sha256"]}
         geometry = frame["geometry"]
         cell = np.asarray(geometry["cell_angstrom"])
         reason = None
@@ -716,6 +754,10 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
             reason = "MLP handoff requires a declared mother trajectory ID"
         elif identity in groups and groups[identity] != split:
             reason = "mother trajectory already belongs to a different MLP split"
+        elif any(artifact_splits.get(digest, split) != split for digest in source_hashes):
+            reason = (
+                "mother trajectory coordinate artifact already belongs to a different MLP split"
+            )
         elif frame["frame_id"] in frame_ids or frame["step"] in trajectory_steps.get(identity, ()):
             reason = "frame already belongs to a previous MLP iteration"
         elif (
@@ -739,6 +781,7 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
             rejected.append(dict(frame_id=frame["frame_id"], reason=reason))
             continue
         groups[identity] = split
+        artifact_splits.update(dict.fromkeys(source_hashes, split))
         geometry_splits[key] = split
         frame_ids.add(frame["frame_id"])
         trajectory_steps.setdefault(identity, set()).add(frame["step"])
@@ -763,6 +806,7 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
         mlp_lineage=dict(
             contract=contract,
             trajectory_splits=groups,
+            trajectory_artifact_splits=artifact_splits,
             geometry_splits=geometry_splits,
             frame_ids=sorted(frame_ids),
             trajectory_steps={

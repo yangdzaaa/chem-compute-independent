@@ -140,6 +140,90 @@ def test_periodic_pair_neighborhoods_match_cp2k_and_vasp_and_stop_at_gaps(tmp_pa
     assert results[0]["trajectory_id"] != results[1]["trajectory_id"]
 
 
+@pytest.mark.parametrize("kind", ["coadsorption", "hydrogen_bond", "proton_transfer"])
+def test_interface_event_persistence_debounce_and_source_brackets(tmp_path, kind):
+    # One-frame approach at 1, first persistent approach at 3-4, and a return
+    # inside the refractory interval. The last restart has an unresolved gap.
+    active = [False, True, False, True, True, False, False, True, True, False, True, True]
+    steps = [*range(9), 11, 13, 14]
+    geometries = []
+    for inside in active:
+        if kind == "proton_transfer":
+            points = [
+                ("Pt", [0, 1, 0]),
+                ("O", [0, 0, 0]),
+                ("O", [2.6, 0, 0]),
+                ("H", [1.65 if inside else 0.95, 0, 0]),
+            ]
+        else:
+            # H remains on the donor side, while the second adsorbate crosses PBC.
+            near = inside if kind == "coadsorption" else not inside
+            points = [("O", [0.3, 0, 0]), ("H", [4.4, 0, 0]), ("O", [2.4 if near else 3.0, 0, 0])]
+        geometries.append(points)
+    store = _store(tmp_path, geometries, steps=steps, trajectory_id="water")
+    config = dict(
+        kind=kind, before_fs=3, after_fs=1, persistence_frames=2, minimum_event_separation_fs=7
+    )
+    if kind != "proton_transfer":
+        config.update(atoms=[0, 1, 2], enter_angstrom=2.31, leave_angstrom=2.5)
+    if kind == "coadsorption":
+        config.update(enter_angstrom=2.15, leave_angstrom=2.25)
+    options = dict(minimum_spacing_fs=1, per_stratum=20, interface_event=config)
+    if kind == "proton_transfer":
+        options["interface"] = dict(
+            surface_atoms=[0],
+            oxygen_atoms=[1, 2],
+            hydrogen_atoms=[3],
+            coordination_cutoff_angstrom=2.0,
+        )
+    result = export_aimd_frames(store, options)
+    xdatcar, oszicar = tmp_path / "XDATCAR", tmp_path / "OSZICAR"
+    symbols = [symbol for symbol, _ in geometries[0]]
+    with xdatcar.open("w") as positions, oszicar.open("w") as energies:
+        positions.write("interface\n1\n")
+        positions.writelines(" ".join(map(str, vector)) + "\n" for vector in CELL)
+        positions.write(" ".join(symbols) + "\n" + " ".join(["1"] * len(symbols)) + "\n")
+        for step, geometry in zip(steps, geometries, strict=True):
+            positions.write(f"Direct configuration= {step}\n")
+            fractions = np.linalg.solve(np.asarray(CELL).T, np.array([p for _, p in geometry]).T)
+            positions.writelines(" ".join(map(str, coords)) + "\n" for coords in fractions.T)
+            energies.write(f"{step} T=300 E=-54 F=-54 EK=0\n")
+    replay_store = tmp_path / "interface-vasp.db"
+    ingested = ingest_aimd_trajectory(
+        replay_store,
+        [
+            dict(format="vasp_xdatcar", path=xdatcar, thermo_path=oszicar, timestep_fs=1),
+        ],
+    )
+    assert ingested["status"] == "ok", ingested
+    replay = export_aimd_frames(replay_store, options)
+    assert replay["interface_event_count"] == result["interface_event_count"]
+    for expected, observed in zip(result["frames"], replay["frames"], strict=True):
+        for field in (
+            "atom_indices",
+            "images",
+            "entry_source",
+            "before_source",
+            "confirmation_source",
+        ):
+            assert expected["interface_event"][field] == observed["interface_event"][field]
+    if kind == "proton_transfer":
+        # The first two observations do not establish a persistent donor.
+        assert result["interface_event_count"] == 1
+        event = next(frame["interface_event"] for frame in result["frames"])
+        assert event["atom_indices"] == [2, 3, 1]
+        assert event["before_source"]["step"] == 4
+        assert event["confirmation_source"]["step"] == 6
+    else:
+        assert result["interface_event_count"] == 1
+        event = next(frame["interface_event"] for frame in result["frames"])
+        assert event["before_source"]["step"] == 2
+        assert event["entry_source"]["step"] == 3
+        assert event["confirmation_source"]["step"] == 4
+        assert event["images"][0] == ([-1, 0, 0] if kind == "coadsorption" else [1, 0, 0])
+    assert all(frame["step"] < 11 for frame in result["frames"])
+
+
 def test_physical_drift_uses_velocity_kinetic_energy_and_scf_breaks_blocks(tmp_path):
     xyz, trajectory, velocities = (tmp_path / name for name in ("vasprun.xml", "outcar", "vel.xyz"))
     chunks = []

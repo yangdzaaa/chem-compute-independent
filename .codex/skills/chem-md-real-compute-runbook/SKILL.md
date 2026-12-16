@@ -181,6 +181,39 @@ With `analyze`, use the equilibrated window and the ensemble actually run. The f
 
 Velocity-derived temperature uses Cartesian lab-frame velocities and the declared DOF. Provide isotope mass overrides and account for constrained atoms and removed center-of-mass motion in the source velocities and DOF. For NVE, select reported kinetic energy or velocities as a consistent basis. For NVT or NPT, set `extended_energy_applicable` only when the reported extended conserved term matches the integrator and coupling terms. Known failed or ambiguous SCF frames break the statistics. Use `scf_policy="converged_only"` when convergence must be documented. Pressure targets require thermodynamic pressure evidence, and density uses total mass over the periodic cell volume. Effective sample size is conditional on the observed uniform cadence and selected window.
 
+Use `vibrations` to compare reported and coordinate-derived velocity series in separate calls. A VASP CONTCAR can provide one raw Cartesian snapshot with `velocity_contcar_path`, its native step and segment-local time. Ingest checks cell, positions and atom order. For coordinate differences, declare a physical displacement bound below half the shortest periodic lattice vector. The centered stencil uses actual neighbor times, and `remove_cell_affine` uses fractional differences and the midpoint cell under cell motion. A missing observation, rejected SCF step, unsafe interval or unavailable velocity breaks the series. Compare the reported frame evidence before interpreting derivative amplitudes near Nyquist.
+
+```json mcp=md_analysis_aimd case=vasp-snapshot-velocity
+{
+  "project_root": "/absolute/project",
+  "execute": true,
+  "request": {
+    "operation": "ingest", "store_path": "vasp-velocity.db",
+    "segments": [{
+      "format": "vasp_xdatcar", "path": "XDATCAR", "timestep_fs": 1,
+      "first_native_step": 0, "expected_last_step": 1,
+      "velocity_contcar_path": "CONTCAR",
+      "velocity_contcar_native_step": 1, "velocity_contcar_time_fs": 1
+    }]
+  }
+}
+```
+
+```json mcp=md_analysis_aimd case=velocity-spectrum
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "vibrations", "store_path": "oscillator.db",
+    "options": {
+      "velocity_source": "coordinate_difference", "displacement_bound_angstrom": 0.1,
+      "sampling_interval_fs": 1, "block_frames": 64, "window": "hann", "sample_limit": 2
+    }
+  }
+}
+```
+
+VACF uses rectangular contiguous blocks and normalizes by the zero lag. The spectrum uses the declared taper and a one-sided periodogram, normalized by the discrete integral over THz. Check the number of completed blocks, discarded samples, Nyquist and frequency-bin width. A different observed cadence starts a fresh block and shorter blocks remain unused. Use the velocity preview to inspect irregular time grids, then choose a verified sampling interval or a contiguous window. Declare frozen atoms, isotope masses and kinetic degrees of freedom where applicable. General constraints and center-of-mass removal require the corresponding source coordinates or velocities and a justified DOF. Spectral assignment and convergence require separate evidence.
+
 This example previews a second batch after binding the first. Replace the project path and both hashes with the verified artifacts returned by the preceding `select` and `bind` calls.
 
 ```json mcp=md_analysis_aimd case=feedback
@@ -221,9 +254,49 @@ Use `pair_event` with two zero-based atom indices, entry and exit distance thres
 }
 ```
 
-Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
+Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bond or persistent proton reassignment. Coadsorption measures both listed adsorbates against the same site. The hydrogen-bond filter uses the donor–acceptor distance and D–H–A angle in one periodic image arrangement. Transfer detection uses the declared interface oxygen and hydrogen sets. Supply a minimum time between events and inspect the before, entry, confirmation and selected source references.
 
-With `inspect.check_integrity=true`, a damaged SQLite structure or index returns an explicit failed integrity check. Reingest the verified ordered sources into a new store path and check the new index and source receipts before switching to it.
+```json mcp=md_analysis_aimd case=hydrogen-bond-neighborhood
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "hbond.db",
+    "options": {
+      "minimum_spacing_fs": 1, "per_stratum": 5, "max_frames": 5,
+      "interface_event": {
+        "kind": "hydrogen_bond", "atoms": [0, 1, 2],
+        "enter_angstrom": 2.31, "leave_angstrom": 2.5,
+        "persistence_frames": 2, "minimum_event_separation_fs": 7,
+        "before_fs": 2, "after_fs": 1
+      }
+    }
+  }
+}
+```
+
+Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Shared coordinate artifact hashes also prevent identical trajectory files from entering different splits under aliases. Use stable mother IDs for separately exported or re-encoded windows. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
+
+With `inspect.check_integrity=true`, a damaged SQLite structure or index returns an explicit failed integrity check. Reingest the verified ordered sources into a new store path and check the new index and source receipts before switching to it. For intentional corrections to readable source files, `replace_changed_suffix` replays from the first changed segment in a complete sealed suffix. Declare the last native step for every replayed segment. The operation retains the verified prefix and returns `recomputed_source_frames`, including overlap frames read from source. An alignment or truncation failure rolls back the replacement. If a changed suffix could undo a historical gap fill, replay from segment zero.
+
+```json mcp=md_analysis_aimd case=sealed-suffix-recovery
+{
+  "project_root": "/absolute/project",
+  "execute": true,
+  "request": {
+    "operation": "ingest", "store_path": "long.db",
+    "replace_changed_suffix": true, "start_segment": 2,
+    "segments": [{
+      "format": "cp2k_xyz", "path": "tail.xyz",
+      "first_native_step": 0, "expected_last_step": 3,
+      "step_offset": 99999, "time_offset_fs": 99999,
+      "fixed_cell_angstrom": [[6, 0, 0], [1.5, 5, 0], [0, 0, 6]],
+      "pressure_path": "tail-pressure.csv", "pressure_kind": "thermodynamic",
+      "pressure_unit": "bar", "source_kind": "synthetic",
+      "task_ref": "aimd-task", "method_ref": "cp2k-pbe-v1"
+    }]
+  }
+}
+```
 
 For large growing trajectories use `md_analysis_interface` with `detail="density"` and `growing=true` when applicable. Inspect each replica's `new_frames`. With nonuniform times, use the elapsed-time exposure from the downstream handoff. Shared block endpoints can prevent a valid independent uncertainty estimate. For `md_analysis_bias`, check window overlap, duplicate segments, units and convergence. If WHAM fails, inspect sampling and periodic boundaries before retrying. Do not interpret a partial profile.
 

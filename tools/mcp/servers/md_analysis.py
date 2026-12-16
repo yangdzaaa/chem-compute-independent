@@ -242,14 +242,16 @@ def _aimd_tool() -> ToolSpec:
         name="md_analysis_aimd",
         description=(
             "Read local VASP and CP2K AIMD outputs into a project-local resumable cache. "
-            "Operations: ingest, inspect, frame, analyze, select, label, bind. "
+            "Operations: ingest, inspect, frame, analyze, vibrations, select, label, bind. "
             "Use execute=true to ingest segments or publish a new bundle. "
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
+            "Sealed suffix replacement replays from the first changed segment in one transaction. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "Step-indexed velocity companions use declared units and frames return Å/fs. "
-            "Analyze declared thermodynamic ensembles and select image-resolved pair-event neighborhoods. "
+            "Vibrations uses reported or coordinate-derived velocities for block VACF and VDOS. "
+            "Select image-resolved pair or persistent interface event neighborhoods. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
             "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."
