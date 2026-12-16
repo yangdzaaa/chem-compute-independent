@@ -140,6 +140,9 @@ For native final-geometry recovery, an identical request reuses the recorded chi
 after verifying the parent artifact, lineage, and child input hashes. Inspect the
 child task card for current progress. If the inputs or requested INCAR settings
 change, use a fresh child task and review its recovery report before submitting.
+For VASPKIT 402 on a relaxation geometry with a recognized CONTCAR ionic velocity
+block, use a geometry-only POSCAR in a separate preparation directory. Verify the
+derived constraint mask against that copy and retain the complete parent CONTCAR.
 
 `00_项目概览.md` is a rebuildable projection. Read any new human instructions there and save
 a sourced user revision before refreshing it; preserve all human prose outside the machine block.

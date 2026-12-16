@@ -436,9 +436,7 @@ class _ProjectTaskActions:
             from chem_compute_ops.project_task_tracking import release_undispatched_submission
 
             directory, _ = task_directory(arguments)
-            if recovered := release_undispatched_submission(
-                arguments, record, directory / "submit-reservation",
-            ):
+            if recovered := release_undispatched_submission(arguments, directory / "submit-reservation"):
                 return recovered
         if not record:
             return self.missing_task(arguments, action="reconcile")

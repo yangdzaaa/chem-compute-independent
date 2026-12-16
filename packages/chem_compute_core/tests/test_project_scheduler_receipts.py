@@ -4,6 +4,7 @@ import json
 import os
 import re
 import resource
+import shlex
 import subprocess
 import sys
 import time
@@ -359,6 +360,59 @@ raise SystemExit(chem_mcp_server.main([]))
         process.wait(timeout=10)
 
 
+def test_reconciliation_executes_generated_slurm_probe_against_loopback(project, tmp_path):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, args, _ = project
+    root = (tmp_path / "site").resolve()
+    path = root / "metal" / "01_adsorbed"
+    path.mkdir(parents=True)
+    args = {**args, "remote_root": str(root), "remote_workdir": str(path), "execute": True}
+    owner = subprocess.check_output(["id", "-un"], text=True).strip()
+    submit_time = "2026-12-01T08:30:01"
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "123",
+        "scheduler_identity": {"owner": owner, "job_id": "123", "submit_time": submit_time},
+    })
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    for name in ("squeue", "sacct"):
+        executable = mock_bin / name
+        executable.write_text(
+            "#!/bin/sh\ncase \" $* \" in (*' --local '*) ;; (*) exit 66;; esac\n"
+            'test ! -f "$0.unavailable" || exit 1\n'
+            'cat "$0.rows"\n',
+        )
+        executable.chmod(0o700)
+        (mock_bin / f"{name}.rows").touch()
+    (mock_bin / "sacct.rows").write_text(
+        f"123|COMPLETED|0:0|{owner}|{path}|{submit_time}\n"
+    )
+    (mock_bin / "squeue.rows").write_text(f"123|{path}|2026-12-15T09:30:01\n")
+
+    def loopback(**request):
+        assert request["side_effect_level"] == "P3_remote_probe"
+        shell = shlex.split(request["remote_command"])
+        assert shell[:2] == ["bash", "-lc"]
+        finished = subprocess.run(
+            ["bash", "-c", shell[2]], env={**os.environ, "PATH": str(mock_bin) + os.pathsep + os.environ["PATH"]},
+            text=True, capture_output=True, timeout=10, check=True,
+        )
+        return {"status": "completed", "stdout": finished.stdout, "stderr": finished.stderr}
+
+    reconcile = tool("reconcile", loopback)
+    assert reconcile(args)["allocation_conflict_job_ids"] == ["123"]
+    (mock_bin / "squeue.rows").write_text(f"123|{path}|{submit_time}\n")
+    (mock_bin / "sacct.unavailable").touch()
+    active = reconcile(args)
+    assert active["matching_active_job_ids"] == ["123"] and active["accounting_unavailable"]
+    assert not active["scheduler_terminal_confirmed"]
+    (mock_bin / "squeue.rows").write_text("")
+    (mock_bin / "sacct.unavailable").unlink()
+    terminal = reconcile(args)
+    assert terminal["scheduler_terminal_confirmed"] and terminal["persistence_status"] == "saved"
+
+
 def test_unbound_lock_job_without_matching_observation_remains_unknown(project):
     from chem_compute_ops import project_task_store as tasks
 
@@ -692,7 +746,8 @@ def test_batch_avoids_same_launcher_after_environment_failure(project):
     assert result["tasks"][1]["submission_attempted"] is False
 
 
-def test_process_exit_during_nested_batch_reconciles_then_resumes(project, tmp_path):
+@pytest.mark.parametrize("dependency", [None, "afterok:101"])
+def test_process_exit_during_nested_batch_reconciles_then_resumes(project, tmp_path, dependency):
     from chem_compute_ops.project_task_store import latest_task, project_task_call
 
     _, args, _ = project
@@ -703,6 +758,8 @@ def test_process_exit_during_nested_batch_reconciles_then_resumes(project, tmp_p
         (local / "INCAR").write_text("NSW = 30\n")
         rows.append({"task_id": key, "remote_workdir": args["remote_root"] + "/" + key + "/01_NO3",
                      "local_bundle_dir": str(local)})
+    if dependency:
+        rows[-1]["scheduler_dependency"] = dependency
     request = {**args, "execute": True, "tasks": rows, "failure_policy": "stop", "background_monitor": False}
     repo = Path(__file__).resolve().parents[3]
     env = dict(os.environ)
@@ -736,6 +793,7 @@ print(handler.batch(json.load(sys.stdin)))
     @project_task_call
     def mock_submit(values):
         calls.append(values["task_id"])
+        assert values.get("scheduler_dependency") == dependency
         return {"status": "submitted", "job_id": "103"}
 
     batch = tool("batch", None, facade={"prepare": lambda _: {"status": "prepared"}, "submit": mock_submit})
@@ -752,6 +810,7 @@ print(handler.batch(json.load(sys.stdin)))
     assert resumed["status"] == "completed", resumed
     assert resumed["progress"]["reused_task_ids"] == ["Cu", "Ag"]
     assert calls == ["Sn"]
+    assert latest_task({**args, "task_id": "Sn"})["context"].get("scheduler_dependency") == dependency
     (Path(rows[1]["local_bundle_dir"]) / "INCAR").write_text("NSW = 99\n")
     assert batch(request)["status"] == "blocked"
     assert calls == ["Sn"]

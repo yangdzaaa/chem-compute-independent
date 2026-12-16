@@ -331,7 +331,7 @@ def _reserve_submission(hydrated: Any, record: Any, mode: Any) -> Any:
 
 
 def release_undispatched_submission(
-    arguments: JsonDict, record: JsonDict | None, reservation: Path,
+    arguments: JsonDict, reservation: Path,
 ) -> JsonDict | None:
     if reservation.is_symlink() or not reservation.is_file():
         return None
@@ -344,6 +344,7 @@ def release_undispatched_submission(
             with reservation.open("rb") as stream:
                 if stream.read(len(SUBMIT_NOT_DISPATCHED) + 1) != SUBMIT_NOT_DISPATCHED:
                     return None
+            record = tasks.latest_task(arguments)
             if record and record.get("job_ids"):
                 return None
             if record and record.get("submission_uncertain"):
