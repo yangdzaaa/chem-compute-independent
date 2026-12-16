@@ -429,6 +429,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             initial.positions[:] = geometry["positions_angstrom"]
         row["constraints_sha256"] = hashlib.sha256(constraints(atoms).encode()).hexdigest()
         row["weight_ref"] = recipe["weight_ref"]
+        row["weights_sha256"] = identity["weights_sha256"]
         row["model"] = recipe["model_id"]
         row["status"] = "ok"
         cast(Any, atoms.set_positions)(geometry["positions_angstrom"], apply_constraint=False)
