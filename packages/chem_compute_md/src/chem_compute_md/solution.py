@@ -202,6 +202,11 @@ def packing(spec, coordinate):
 
 
 def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
+    observed, _, _ = _inspect_topology(coordinate, topology, recipe, cutoff_nm)
+    return observed
+
+
+def _inspect_topology(coordinate, topology, recipe=None, cutoff_nm=None):
     import hashlib
 
     import numpy as np
@@ -328,7 +333,7 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
         "2": "arithmetic_sigma_geometric_epsilon",
         "3": "geometric_sigma_epsilon",
     }
-    return dict(
+    observed = dict(
         coordinate_sha256=digest(coordinate),
         topology_sha256=digest(topology),
         force_terms=terms,
@@ -350,3 +355,4 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
         forces=[type(f).__name__ for f in system.getForces()],
         energy_evaluated=False,
     )
+    return observed, gro, top

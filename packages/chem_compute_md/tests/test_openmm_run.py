@@ -337,6 +337,13 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             assert resumed["status"] == "ok", resumed
             a, b = [row["interface_inputs"] for row in resumed["replicas"]]
             assert [r["reused_segments"] for r in resumed["replicas"]] == [2, 2]
+            for replica in resumed["replicas"]:
+                warmup = replica["equilibration"]
+                assert warmup["thermalization_status"] == "unassessed_from_endpoints"
+                for phase, step in (("NVT", 4), ("NPT", 8)):
+                    evidence = warmup["endpoint_evidence"][phase]
+                    assert evidence["step"] == step
+                    assert evidence["temperature_k"] > 0 and evidence["volume_nm3"] > 0
             current_checkpoint = Path(resumed["replicas"][0]["segments"][-1]["checkpoint_path"])
             saved_checkpoint = current_checkpoint.read_bytes()
             current_checkpoint.write_bytes(saved_checkpoint[: len(saved_checkpoint) // 2])
