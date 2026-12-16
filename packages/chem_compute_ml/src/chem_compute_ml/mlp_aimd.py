@@ -28,7 +28,7 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 AIMD_SCHEMA = "chem.compute.md.aimd-relabel.v1"
-DISAGREEMENT_VERSION = 2
+DISAGREEMENT_VERSION = 3
 FORCE_SCORING_CONVENTION = "raw_cartesian_ev_per_angstrom_in_input_atom_order"
 ENERGY_KINDS = {
     "potential_ev": "total_energy",
@@ -676,6 +676,7 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring):
     reused = Counter()
     diagnostics.update(
         reused_model_frame_predictions=0,
+        invalid_cached_predictions=0,
         load_seconds=0.0,
         inference_seconds=0.0,
     )
@@ -689,9 +690,15 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring):
             if key not in entries:
                 pending.append(key)
                 continue
-            forces = entries[key]
+            prediction = entries[key]
+            forces = (
+                prediction.get("forces_ev_per_angstrom") if isinstance(prediction, dict) else None
+            )
+            energy = prediction.get("energy_ev") if isinstance(prediction, dict) else None
             if (
-                not isinstance(forces, list)
+                type(energy) not in {int, float}
+                or not math.isfinite(energy)
+                or not isinstance(forces, list)
                 or len(forces) != len(geometry.species)
                 or any(
                     not isinstance(vector, list)
@@ -703,8 +710,10 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring):
                     for vector in forces
                 )
             ):
-                raise MlpError("mlp_relabel_cached_force_invalid", f"{sha}/{key}")
-            current[key] = forces
+                diagnostics["invalid_cached_predictions"] += 1
+                pending.append(key)
+                continue
+            current[key] = prediction
             reused[key] += 1
         diagnostics["reused_model_frame_predictions"] += len(current)
         if pending:
@@ -712,12 +721,16 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring):
             if "records" not in result:
                 raise MlpError(result.get("code", "relabel_model_load_failed"), sha)
             diagnostics["model_loads"] += result["loads"]
+            diagnostics["torch_threads"] = result["torch_threads"]
             diagnostics["load_seconds"] += result["load_seconds"]
             diagnostics["inference_seconds"] += result["score_seconds"]
             diagnostics["predictions_attempted"] += len(pending)
             for key, entry in zip(pending, result["records"], strict=True):
                 if entry["status"] == "ok":
-                    current[key] = entry["forces_ev_per_angstrom"]
+                    current[key] = {
+                        "forces_ev_per_angstrom": entry["forces_ev_per_angstrom"],
+                        "energy_ev": entry["energy_ev"],
+                    }
                     diagnostics["predictions_evaluated"] += 1
                 else:
                     code = entry["code"]
@@ -730,7 +743,7 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring):
     for row in pool:
         key = row["geometry_sha256"]
         if all(key in batch for batch in ordered_batches):
-            forces = np.asarray([batch[key] for batch in ordered_batches])
+            forces = np.asarray([batch[key]["forces_ev_per_angstrom"] for batch in ordered_batches])
             scores[key] = float(np.sqrt(np.mean(np.var(forces, axis=0))))
     return scores, batches
 

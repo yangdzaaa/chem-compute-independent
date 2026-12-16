@@ -55,10 +55,12 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 8
+OPERATION_REVISION = 9
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
 FORCE_PAGE_LIMIT = 16
+FORCE_PAGE_BYTES = 200_000
+FORCE_INDEX_VERSION = "chem.compute.ml.mlp-force-index.v1"
 
 
 class FileRef(MlpInput):
@@ -228,6 +230,7 @@ class MlpWorkflowRequest(MlpInput):
     artifact_read_root: Name | None = None
     output_dir: Name
     compact: bool = True
+    publish_scoring_pages: bool = False
     request: Operation
 
 
@@ -235,6 +238,7 @@ class MlpReadRequest(MlpInput):
     project_root: Name
     artifact_read_root: Name | None = None
     cold_read: bool = False
+    scoring_index: FileRef | None = None
     request: InspectOperation
 
 
@@ -342,6 +346,106 @@ def _plan_force_table(manifest):
     return scoring
 
 
+def _force_rows(manifest):
+    return [
+        {"model_sha256": model, "geometry_sha256": geometry, **prediction}
+        for model, entries in sorted(_plan_force_table(manifest).items())
+        for geometry, prediction in sorted(entries.items())
+    ]
+
+
+def _publish_scoring_index(directory, manifest, receipt_sha, request_sha):
+    from itertools import batched
+
+    written = False
+
+    def publish(name, data, max_bytes):
+        nonlocal written
+        try:
+            existing, _ = directory.read_bytes(name, max_bytes=max_bytes)
+        except FileNotFoundError:
+            publish_new_bytes(Path(name), data, parent_fd=directory.fd)
+            written = True
+        else:
+            if existing != data:
+                raise MlpError("mlp_scoring_page_output_conflict", name)
+
+    rows = _force_rows(manifest)
+    blocks = []
+    for batch in batched(rows, FORCE_PAGE_LIMIT):
+        raw = json_bytes(list(batch))
+        if len(raw) > FORCE_PAGE_BYTES:
+            raise MlpError("mlp_scoring_page_size_exceeded")
+        sha = _file_sha(raw)
+        publish(f"mlp-force-page-{sha}.json", raw, FORCE_PAGE_BYTES)
+        blocks.append(sha)
+    index = json_bytes(
+        dict(
+            version=FORCE_INDEX_VERSION,
+            receipt_sha256=receipt_sha,
+            request_sha256=request_sha,
+            total=len(rows),
+            blocks=blocks,
+        )
+    )
+    sha = _file_sha(index)
+    name = f"mlp-force-index-{sha}.json"
+    publish(name, index, 4096)
+    return {"path": str(directory.path / name), "sha256": sha}, written
+
+
+def _read_scoring_index(spec, project, scope):
+    ref, request = spec.scoring_index, spec.request
+    raw = _read_ref(project, scope, ref, max_bytes=4096)
+    index = _decode(raw)
+    total, blocks = index["total"], index["blocks"]
+    if (
+        index["version"] != FORCE_INDEX_VERSION
+        or index["receipt_sha256"] != request.receipt.sha256
+        or type(total) is not int
+        or not 0 <= total <= 256
+        or not isinstance(blocks, list)
+        or len(blocks) != (total + FORCE_PAGE_LIMIT - 1) // FORCE_PAGE_LIMIT
+        or any(
+            not isinstance(sha, str)
+            or len(sha) != 64
+            or any(c not in "0123456789abcdef" for c in sha)
+            for sha in blocks
+        )
+    ):
+        raise MlpError("mlp_scoring_index_binding_mismatch")
+    stop = min(total, request.offset + min(request.limit, FORCE_PAGE_LIMIT))
+    selected = []
+    if stop > request.offset:
+        first = request.offset // FORCE_PAGE_LIMIT
+        last = (stop - 1) // FORCE_PAGE_LIMIT
+        path = worker_local_input(ref.path, project_root=project, artifact_read_root=scope)
+        with PinnedOutputDirectory(path.parent) as directory:
+            for i in range(first, last + 1):
+                sha = blocks[i]
+                try:
+                    payload, _ = directory.read_bytes(
+                        f"mlp-force-page-{sha}.json", max_bytes=FORCE_PAGE_BYTES
+                    )
+                except FileNotFoundError:
+                    return None
+                if _file_sha(payload) != sha:
+                    return None
+                selected.extend(_decode(payload))
+        start = request.offset % FORCE_PAGE_LIMIT
+        selected = selected[start : start + stop - request.offset]
+    return (
+        {
+            "items": selected,
+            "offset": request.offset,
+            "total": total,
+            "next_offset": stop if stop < total else None,
+            "force_convention": FORCE_SCORING_CONVENTION,
+        },
+        index["request_sha256"],
+    )
+
+
 def _frames(source, receipts):
     frames = {}
 
@@ -390,7 +494,7 @@ def _score_trajectory_frame(reference, receipts, artifact, model_sha, electronic
     return scored
 
 
-def _perform(operation, receipts, *, runtime=None):
+def _perform(operation, receipts, *, runtime=None, trained=None, on_trained=None):
     match operation:
         case AimdOperation():
             manifest = None
@@ -433,6 +537,8 @@ def _perform(operation, receipts, *, runtime=None):
                 initial_artifact=initial[0],
                 initial_sha256=initial[1],
                 protected_holdouts=holdouts,
+                trained=trained,
+                on_trained=on_trained,
             )
         case EvaluateOperation():
             artifact, sha = _model(operation.model, receipts)
@@ -618,6 +724,10 @@ def run_mlp_workflow(arguments, *, project: Path):
         )
         operation = spec.request
         name = operation.operation
+        if spec.publish_scoring_pages and (
+            not isinstance(operation, PlanOperation) or not operation.comparison_models
+        ):
+            raise MlpError("mlp_scoring_pages_require_comparison_plan")
         sources = _read_sources(project, scope, operation)
         source_read_seconds = perf_counter() - started
         runtime = _runtime(operation)
@@ -634,7 +744,12 @@ def run_mlp_workflow(arguments, *, project: Path):
             if raw is None:
                 reused = False
                 decoded = {ref: _decode(source) for ref, source in sources.items()}
-                result = _perform(operation, decoded, runtime=runtime)
+                if isinstance(operation, FitOperation):
+                    result = _fit_with_checkpoint(
+                        directory, operation, decoded, runtime, request_sha
+                    )
+                else:
+                    result = _perform(operation, decoded, runtime=runtime)
                 if (
                     result["status"] in {"blocked", "failed"}
                     and not {"artifact", "holdout_identity", "records"} & result.keys()
@@ -657,6 +772,12 @@ def run_mlp_workflow(arguments, *, project: Path):
             else:
                 reused = True
                 result = _result_envelope(_decode(raw), name, request_sha)
+            receipt_sha = _file_sha(raw)
+            scoring_index, pages_written = None, False
+            if spec.publish_scoring_pages:
+                scoring_index, pages_written = _publish_scoring_index(
+                    directory, result["manifest"], receipt_sha, request_sha
+                )
         comparison = result.get("manifest", {}).get("comparison", {})
         requested = name in {"fit", "score", "validate", "dynamics"} or bool(
             isinstance(operation, PlanOperation) and operation.comparison_models
@@ -673,8 +794,9 @@ def run_mlp_workflow(arguments, *, project: Path):
             **response,
             "operation": name,
             "request_sha256": request_sha,
-            "receipt": {"path": str(output / filename), "sha256": _file_sha(raw)},
-            "files_written": not reused,
+            "receipt": {"path": str(output / filename), "sha256": receipt_sha},
+            **({"scoring_index": scoring_index} if scoring_index else {}),
+            "files_written": not reused or pages_written,
             "reused": reused,
             "source_read_seconds": source_read_seconds,
             "source_mode": "real.local" if performed else "mcp.handler",
@@ -686,7 +808,7 @@ def run_mlp_workflow(arguments, *, project: Path):
             "output_collected": True,
             "output_parsed": True,
             "integrity_passed": True,
-            "output_hash": _file_sha(raw),
+            "output_hash": receipt_sha,
             "input_hash": request_sha,
             "publication_ready": False,
         }
@@ -714,6 +836,49 @@ def _page(rows, request, *, max_limit=128):
     }
 
 
+def _fit_with_checkpoint(directory, operation, decoded, runtime, request_sha):
+    filename = f"mlp-training-{request_sha}.json"
+    checkpoint_raw = None
+    trained = None
+
+    def publish(result):
+        nonlocal checkpoint_raw
+        payload = json_bytes(
+            {
+                "version": VERSION,
+                "operation": "fit_training",
+                "request_sha256": request_sha,
+                "runtime_versions": runtime,
+                "result_sha256": digest(result),
+                "result": result,
+            }
+        )
+        if len(payload) > MAX_ARTIFACT_BYTES:
+            raise MlpError("mlp_result_byte_budget_exceeded")
+        directory.verify()
+        publish_new_bytes(Path(filename), payload, parent_fd=directory.fd)
+        directory.verify()
+        checkpoint_raw = payload
+
+    try:
+        checkpoint_raw, _ = directory.read_bytes(filename, max_bytes=MAX_ARTIFACT_BYTES)
+    except FileNotFoundError:
+        pass
+    else:
+        envelope = _decode(checkpoint_raw)
+        trained = _result_envelope(envelope, "fit_training", request_sha)
+        if envelope.get("runtime_versions") != runtime:
+            raise MlpError("mlp_training_checkpoint_binding_mismatch")
+    result = _perform(operation, decoded, trained=trained, on_trained=publish, runtime=runtime)
+    if checkpoint_raw is not None:
+        result["training_receipt"] = {
+            "path": str(directory.path / filename),
+            "sha256": _file_sha(checkpoint_raw),
+        }
+        result["training_reused"] = trained is not None
+    return result
+
+
 def inspect_mlp_workflow(arguments, *, project: Path):
     try:
         started = perf_counter()
@@ -724,6 +889,22 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             else None
         )
         request = spec.request
+        if spec.scoring_index is not None:
+            if request.section != "scoring_forces":
+                raise MlpError("mlp_scoring_index_requires_force_page")
+            indexed = _read_scoring_index(spec, project, scope)
+            if indexed is not None:
+                value, request_sha = indexed
+                return {
+                    "status": "ok",
+                    "section": request.section,
+                    "value": value,
+                    "receipt": request.receipt.model_dump(mode="json"),
+                    "operation": "plan_relabel",
+                    "request_sha256": request_sha,
+                    "integrity_scope": "indexed_blocks",
+                    "source_read_seconds": perf_counter() - started,
+                }
         raw = _read_ref(project, scope, request.receipt)
         source_read_seconds = perf_counter() - started
         cached = not spec.cold_read and len(raw) <= MAX_CACHED_INSPECTION_BYTES
@@ -754,16 +935,7 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             manifest = result.get("manifest", {})
             if "scoring" not in manifest:
                 raise MlpError("mlp_detail_unavailable", section)
-            scoring = _plan_force_table(manifest)
-            rows = [
-                {
-                    "model_sha256": model,
-                    "geometry_sha256": geometry,
-                    "forces_ev_per_angstrom": forces,
-                }
-                for model, entries in sorted(scoring.items())
-                for geometry, forces in sorted(entries.items())
-            ]
+            rows = _force_rows(manifest)
             value = {
                 **_page(rows, request, max_limit=FORCE_PAGE_LIMIT),
                 "force_convention": FORCE_SCORING_CONVENTION,
@@ -793,6 +965,7 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             "status": "ok",
             "section": section,
             "value": deepcopy(value) if cached else value,
+            "integrity_scope": "receipt_fallback" if spec.scoring_index else "receipt",
             "source_read_seconds": source_read_seconds,
             "receipt": request.receipt.model_dump(mode="json"),
             "operation": envelope["operation"],
