@@ -195,39 +195,12 @@ def cube_handler(kind: str):
 
 
 def gaussian_restart_from_chk(arguments: JsonDict) -> JsonDict:
-    args = dict(arguments)
-    args["route"] = optional_string(args.get("route")) or "# opt restart geom=check guess=read"
-    args["raw_text"] = "\n".join(
-        [
-            str(args["route"]),
-            "",
-            optional_string(args.get("title")) or "Chem Compute Gaussian restart from checkpoint",
-            "",
-            "",
-        ]
-    )
-    return toolkit.write_gaussian_input("input", args)
+    return toolkit.write_gaussian_input("checkpoint_restart", arguments)
 
 
 def _checkpoint_render(arguments: JsonDict, job_keyword: str) -> JsonDict:
-    args = dict(arguments)
-    method = optional_string(args.get("method")) or "B3LYP"
-    basis = optional_string(args.get("basis")) or "6-31G(d)"
-    args["route"] = (
-        optional_string(args.get("route"))
-        or f"# {job_keyword} {method}/{basis} geom=check guess=read"
-    )
-    args["raw_text"] = "\n".join(
-        [
-            str(args["route"]),
-            "",
-            optional_string(args.get("title"))
-            or f"Chem Compute Gaussian {job_keyword} from checkpoint",
-            "",
-            "",
-        ]
-    )
-    return toolkit.write_gaussian_input("input", args)
+    kind = "checkpoint_freq" if job_keyword == "freq" else "checkpoint_population"
+    return toolkit.write_gaussian_input(kind, arguments)
 
 
 def _gaussian_file_utility(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, ClassVar
@@ -27,11 +28,12 @@ class GaussianProjectEngine(NativeProjectEngine):
     analysis_version = "gaussian.toolkit.native.v3"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
-        "input_mode": "existing_explicit_cartesian_gjf_com",
+        "input_mode": "existing_cartesian_or_checkpoint_gjf_com",
         "supported_task_families": ["single_point", "optimization", "frequency", "opt_freq"],
         "recovery_modes": ["original", "final_geometry"],
         "limitations": ["The existing project audit requires explicit Cartesian geometry and matching Link0 resources.",
-            "Link1, checkpoint geometry, external/restart inputs use their existing specialized route.",
+            "Single-job restart requires explicit task-local old and new checkpoint names.",
+            "Multi-job Link1 and external inputs need their specialized route.",
             "Registration does not confirm a configured Gaussian executable or scientific qualification."],
     }
 
@@ -43,12 +45,24 @@ class GaussianProjectEngine(NativeProjectEngine):
         if path.suffix.lower() not in {".gjf", ".com"}:
             raise ValueError("gaussian_input_gjf_or_com_required")
         sources = {path.name: path}
+        old = self._old_checkpoint(path.read_text(encoding="utf-8"))
+        if old:
+            previous = project_source(arguments, str(path.parent / old))
+            if previous.is_file():
+                sources[old] = previous
         for value in arguments.get("input_paths") or []:
             child = project_source(arguments, value)
             if child.name in sources and child != sources[child.name]:
                 raise ValueError("input_basename_conflict")
             sources[child.name] = child
         return sources
+
+    @staticmethod
+    def _old_checkpoint(text: str) -> str | None:
+        names = re.findall(r"^[ \t]*%oldchk\s*=\s*([^\r\n]+)", text, re.I | re.M)
+        if len(names) != 1 or not toolkit.checkpoint_basename(names[0].strip()):
+            return None
+        return names[0].strip()
 
     def check(self, contents: Any, arguments: Any) -> Any:
         names = [name for name in contents if Path(name).suffix.lower() in {".gjf", ".com"}]
@@ -60,11 +74,28 @@ class GaussianProjectEngine(NativeProjectEngine):
         audit = toolkit.audit_input_text({"text": text})
         blockers = list(audit.get("blockers") or [])
         if not resources:
-            audit, native_blockers, _ = _input_checks(text, arguments["resources"])
+            audit, native_blockers, checkpoints = _input_checks(
+                text, arguments["resources"], allow_checkpoint_input=True
+            )
             blockers.extend(native_blockers)
+            old = self._old_checkpoint(text)
+            if old:
+                audit["checkpoint_source"] = old
+                if not contents.get(old):
+                    blockers.append("gaussian_old_checkpoint_missing_or_empty:" + old)
+                else:
+                    audit["checkpoint_source_sha256"] = hashlib.sha256(contents[old]).hexdigest()
+                if checkpoints != [Path(name).stem + ".chk"]:
+                    blockers.append("gaussian_new_checkpoint_must_match_input_stem")
+                if any(checkpoint in contents for checkpoint in checkpoints):
+                    blockers.append("gaussian_new_checkpoint_conflicts_with_staged_file")
         if arguments.get("resources", {}).get("nodes", 1) != 1:
             resources.append("gaussian_requires_one_explicit_node")
-        script = self.script({**arguments, "input_file": name}) if not resources else None
+        script = (
+            self.script({**arguments, "input_file": name})
+            if not resources and arguments.get("remote_workdir")
+            else None
+        )
         return {"blockers": list(dict.fromkeys(blockers)), "warnings": audit.get("warnings", []),
                 "can_submit": not blockers and not resources, "configuration_blockers": resources,
                 "input_file": name, "input_audit": audit, "engine_adapter_version": self.adapter_version,

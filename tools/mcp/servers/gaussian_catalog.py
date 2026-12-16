@@ -539,20 +539,20 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_restart_from_chk",
-                description="Render Gaussian restart input using geom=check and guess=read.",
-                input_schema=render_schema({"checkpoint": {"type": "string"}}),
+                description="Render Gaussian continuation with distinct read and write checkpoints.",
+                input_schema=render_schema({"old_checkpoint": {"type": "string"}}),
                 handler=gaussian_restart_from_chk,
             ),
             ToolSpec(
                 name="gaussian_freq_from_chk",
                 description="Render frequency-from-checkpoint Gaussian input.",
-                input_schema=render_schema({"checkpoint": {"type": "string"}}),
+                input_schema=render_schema({"old_checkpoint": {"type": "string"}}),
                 handler=lambda arguments: _checkpoint_render(arguments, "freq"),
             ),
             ToolSpec(
                 name="gaussian_pop_from_chk",
                 description="Render population-analysis-from-checkpoint Gaussian input.",
-                input_schema=render_schema({"checkpoint": {"type": "string"}}),
+                input_schema=render_schema({"old_checkpoint": {"type": "string"}}),
                 handler=lambda arguments: _checkpoint_render(arguments, "pop=full"),
             ),
         ]

@@ -18,7 +18,9 @@ def _memory_mb(value: str) -> int:
         else 0
     )
 
-def _input_checks(text: str, resources: JsonDict) -> tuple[JsonDict, list[str], list[str]]:
+def _input_checks(
+    text: str, resources: JsonDict, *, allow_checkpoint_input: bool = False
+) -> tuple[JsonDict, list[str], list[str]]:
     audit = toolkit.audit_input_text({"text": text})
     blockers = list(audit.get("blockers") or [])
     directives: dict[str, str] = {}
@@ -29,7 +31,10 @@ def _input_checks(text: str, resources: JsonDict) -> tuple[JsonDict, list[str], 
                 blockers.append("invalid_or_duplicate_link0")
             else:
                 directives[match[1].lower()] = match[2]
-    if set(directives) - {"nprocshared", "mem", "chk"}:
+    supported = {"nprocshared", "mem", "chk"}
+    if allow_checkpoint_input:
+        supported.add("oldchk")
+    if set(directives) - supported:
         blockers.append("project_unsupported_link0_use_specialized_path")
     if directives.get("nprocshared") != str(resources["ntasks"]):
         blockers.append("link0_cpu_mismatch")
@@ -42,21 +47,45 @@ def _input_checks(text: str, resources: JsonDict) -> tuple[JsonDict, list[str], 
     checkpoint = directives.get("chk")
     if checkpoint and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.chk", checkpoint, re.I):
         blockers.append("checkpoint_must_be_task_local_basename")
-    if re.search(
-        r"--link1--|\bexternal\s*=|\b(?:geom|guess)\s*=\s*(?:\(\s*)?(?:check|allcheck|read)",
-        text,
-        re.I,
-    ) or any(line.strip().startswith("@") for line in text.splitlines()):
-        blockers.append("project_external_or_restart_input_requires_specialized_path")
     lines = text.splitlines()
     route: list[str] = []
-    for line in lines:
+    end = len(lines)
+    for index, line in enumerate(lines):
         if line.strip().startswith("#") or route:
             if not line.strip():
+                end = index
                 break
             route.append(line)
-    if re.search(r"\boutput\b", " ".join(route), re.I):
+    route_text = " ".join(route)
+    inherited_geometry = toolkit.checkpoint_geometry_mode(route_text)
+    guess_read = bool(re.search(r"\bguess\s*=\s*\(?\s*read\b", route_text, re.I))
+    if (
+        re.search(r"--link1--|\bexternal\s*=", text, re.I)
+        or any(line.strip().startswith("@") for line in lines)
+        or ((inherited_geometry or guess_read) and not allow_checkpoint_input)
+    ):
+        blockers.append("project_external_or_restart_input_requires_specialized_path")
+    if re.search(r"\boutput\b", route_text, re.I):
         blockers.append("project_explicit_output_requires_specialized_path")
+    if allow_checkpoint_input and "oldchk" in directives and not (inherited_geometry or guess_read):
+        blockers.append("gaussian_oldchk_without_explicit_checkpoint_inheritance")
+    if allow_checkpoint_input and (inherited_geometry or guess_read):
+        old = directives.get("oldchk")
+        if not old or not toolkit.checkpoint_basename(old):
+            blockers.append("gaussian_checkpoint_input_requires_task_local_oldchk")
+        if not checkpoint or not toolkit.checkpoint_basename(checkpoint):
+            blockers.append("gaussian_checkpoint_input_requires_task_local_chk")
+        if old and checkpoint and old.casefold() == checkpoint.casefold():
+            blockers.append("checkpoint_must_differ_from_old_checkpoint")
+        audit["checkpoint_state_evidence"] = "requires_output_verification"
+        if inherited_geometry:
+            payload = "\n".join(lines[end:]).strip()
+            if inherited_geometry == "allcheck":
+                if payload:
+                    blockers.append("geom_allcheck_requires_empty_molecule_section")
+            elif not re.fullmatch(r".+?\n[ \t]*\n[ \t]*-?\d+[ \t]+[1-9]\d*", payload, re.S):
+                blockers.append("geom_check_requires_title_charge_and_multiplicity")
+            return audit, blockers, [checkpoint] if checkpoint else []
     charge_index = next(
         (index for index, line in enumerate(lines) if re.fullmatch(r"\s*-?\d+\s+\d+\s*", line)),
         None,
