@@ -2556,7 +2556,9 @@ def test_xml_and_outcar_resume_across_replaced_partial_records(tmp_path):
     fixture = _vasp(project)
     template = (project / fixture["path"]).read_text().replace("-1</i>", "0</i>", 1)
     header, child = template.split("<calculation>", 1)
-    record = "<calculation>" + child.split("</calculation>", 1)[0] + "</calculation >"
+    record = ("<calculation>" + child.split("</calculation>", 1)[0] + "</calculation >").replace(
+        "</energy>", '<i name="kinetic">0.25</i></energy>', 1
+    )
     xml, log = project / "vasprun.xml", project / "OUTCAR"
     xml.write_text(header + record * 2 + "<calculation><str")
 
@@ -2601,6 +2603,7 @@ def test_xml_and_outcar_resume_across_replaced_partial_records(tmp_path):
             second = await submit(right)
             assert second["status"] == "partial" and second["result"]["frame_count"] == 2
             assert second["result"]["pending_tail"]["path"] == str(log)
+            assert second["result"]["source_bytes_hashed"] == xml.stat().st_size
             log.write_text("".join(ionic(i) for i in range(1, 5)))
             spec["allow_partial_tail"] = False
             responses = [_ok(reply) for reply in await asyncio.gather(submit(left), submit(right))]
@@ -2628,6 +2631,8 @@ def test_xml_and_outcar_resume_across_replaced_partial_records(tmp_path):
                 )
                 assert resumed == dict(complete, store_path=resumed["store_path"])
                 assert resumed["scf"] == "converged"
+                assert resumed["force_source"] == "vasprun_xml"
+                assert resumed["thermo"]["kinetic_ev"] == 0.25
 
     asyncio.run(run())
 
