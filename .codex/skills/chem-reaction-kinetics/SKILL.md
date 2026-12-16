@@ -37,9 +37,39 @@ After `ok`, check `windows.production.event_exposure`. The example observes adso
 
 For tracked rules, `first_passage.checkpoints` reports the empirical chance of a first event by each quarter of a complete physical window. The exact intervals are pointwise and apply across independent replicas. `median_wait_s` is available when half the full ensemble hit. Use `options.detail="replicas"` to see the first wait in seconds from each window or block start, elapsed observation for right-censored replicas and absorption before a hit. A budget-truncated window has incomplete observations and withholds the ensemble probability. Resume with the v4 checkpoint to continue the same first-event history.
 
+Use `options.diagnostics.competition` for mutually exclusive first outcomes. Name each channel and give its rule ID and direction. With `origin="trajectory"`, earlier hits leave the risk set when reporting later windows or blocks. Use `origin="window"` to restart the first-hit question at each window boundary. At a complete horizon, cumulative incidence divides first hits of each cause by all replicas in the window's initial risk set. Absorptions without a hit stay in that denominator. Budget stops with unequal elapsed times withhold incidence until the requested horizon is sampled. When the budget stops a trajectory before the window and its eligibility is unresolved, `risk_set_at_start` is null and `risk_set_unknown_replica_count` counts the unresolved replicas. The following synthetic example uses one irreversible forward branch and one irreversible reverse branch.
+
+```json mcp=chem_compute_campaign_plan_followups case=spatial_competition
+{
+  "task": {
+    "task_id": "synthetic-competition", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "lattice_kmc",
+      "document": {
+        "lattice": {"mode":"explicit","source":"synthetic competing exits","sites":[{"id":"s","site_type":"A","initial":"*"}]},
+        "site_types": {"A":["*","P","Q"]},
+        "rules": [
+          {"id":"p","roles":[{"site_type":"A","before":"*","after":"P"}],"rate":{"mode":"supplied","forward_s_inv":2,"reverse_s_inv":0,"unit":"s^-1","source":"analytic","evidence_kind":"synthetic"}},
+          {"id":"q","roles":[{"site_type":"A","before":"Q","after":"*"}],"rate":{"mode":"supplied","forward_s_inv":0,"reverse_s_inv":1,"unit":"s^-1","source":"analytic","evidence_kind":"synthetic"}}
+        ],
+        "seeds":[1,3], "equilibration_s":0, "end_time_s":4, "production_blocks":4
+      },
+      "options":{"event_budget":1,"stop_time_s":0.05,"detail":"replicas",
+        "diagnostics":{"competition":{"channels":{"P":{"rule_id":"p","direction":"forward"},"Q":{"rule_id":"q","direction":"reverse"}}}}}
+    }
+  }
+}
+```
+
+Continue with the returned checkpoint, remove the short `stop_time_s`, and preserve the diagnostic options. Check each channel's direction and sum the final cumulative incidences. First-hit estimates apply to the declared initial occupancy and rate model. A finite upper interval with zero hits describes sampling uncertainty for an enabled channel.
+
 For selectivity supply `handoff.options.selectivity` with named reservoir products and positive weights in `products`, a `basis` of `gross_production` or `net_production`, and the `source` of the weighting. Inspect `mean_flux_molecules_per_s`, the weight and the fraction for each product in `windows.production.selectivity`. The ratio uses ensemble fluxes. Use gross production when reporting all formation events, and net production for signed reservoir exchange with nonnegative production for every selected species. Zero total product flux or net consumption leaves fractions undefined. Inspect the defined block count and lag-1 correlation before using block errors.
 
 Check `paired_flux_uncertainty` for the approximate Fieller interval and paired standard error. Compare `standard_error_ignoring_product_covariance` to quantify the effect of shared fluctuations between products. If the total weighted flux cannot be distinguished from zero, the bounded interval is withheld. `paired_block_flux_uncertainty` uses contemporaneous product fluxes and assumes weak correlation between the blocks. For independent size ensembles, add `options.size_study.tolerance.selectivity` to compare like-for-like fractions.
+
+Use `options.diagnostics.local_flux` to count an event direction when at least one external neighboring site matches a declared site type, occupation and edge kind immediately before the event. Read the matched count and signed reservoir flux alongside residence-time coverage, block errors and the descriptive correlation across paired blocks. Predicates may overlap. With `detail="replicas"`, `replica_blocks` gives the matched counts and neighbor-state coverage in production-block order. A product contribution fraction requires at least two independent replicas, a positive product flux resolved by an approximate 95% t interval, and a bounded overall Fieller interval. Constant positive product flux across replicas satisfies the product-level check.
+
+Use `options.rate_study` for a coverage comparison across supplied fitted or sampled open networks for the same mapped condition. Bind every sample to its source and keep activities, temperature, stoichiometry and site mapping fixed. For `seed_design="common"`, preserve replica seed order across samples and inspect the paired trajectory differences and correlations. For `"independent"`, supply disjoint seeds on every sample. The report subtracts estimated trajectory noise from the variance of equally weighted sample means. Interpret that estimate in light of how the upstream samples were obtained. A partial study withholds the comparison and returns a study checkpoint.
 
 For size sensitivity, set `options.size_study.larger` to successively larger periodic shapes with disjoint replica seeds and `size_study.tolerance` to the physical tolerances for coverage, pair probability and TOF. Inspect `finite_size.adjacent_comparisons`. Each observable family reports the largest point difference and separate uncertainty evidence from approximate Welch intervals with a Bonferroni adjustment within that family. Sparse replicas, zero estimated variance and intervals crossing the tolerance boundary can leave the comparison unresolved. Adjacent comparisons share ensembles. Resume a partial size study by passing the entire returned checkpoint and the same study definition. The event budget applies to each replica on each call, and `stop_time_s` is an absolute time. Once any replica has passed a proposed stop time, use a later stop time.
 

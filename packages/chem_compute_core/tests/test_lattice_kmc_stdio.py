@@ -156,6 +156,29 @@ def test_mkm_network_to_lattice_via_mcp_mass_and_rate_provenance():
         }
         assert kmc["chemical_balance"]["status"] == "checked"
         assert kmc["windows"]["production"]["event_exposure"][0]["observed_events"] > 0
+        sampled_network = json.loads(json.dumps(network))
+        sampled_network["species"]["C"]["g_ev"] = 0.04
+        handoff["options"]["rate_study"] = {
+            "seed_design": "common",
+            "site_type": "A",
+            "state": "C",
+            "samples": {
+                "reference": {"network": network, "source": "condition reference"},
+                "sample": {"network": sampled_network, "source": "sampled free energy"},
+            },
+        }
+        request = {"task": task}
+        sampled = call_mcp_tool(process, "chem_compute_campaign_plan_followups", request, 3)
+        assert sampled["status"] == "ok"
+        variation = sampled["required_followups"][0]["rate_study"]["variation"]
+        assert variation["sample_means"]["reference"] == pytest.approx(c_coverage["mean"])
+        assert variation["sample_means"]["sample"] < variation["sample_means"]["reference"]
+        assert variation["estimated_parameter_variance"] > 0
+        sampled_network["species"]["C(g)"]["activity"] = 0.49
+        invalid = call_mcp_tool(process, "chem_compute_campaign_plan_followups", request, 4)
+        assert invalid["status"] == "BLOCK"
+        assert "rate_sample_condition_or_network_mismatch:sample" in invalid["caveats"][0]
+        handoff["options"].pop("rate_study")
         doc["rules"][0]["roles"][0]["after"] = "*"
         blocked = call_mcp_tool(process, "chem_compute_campaign_plan_followups", {"task": batch}, 2)
         assert blocked["details"]["space"]["status"] == "BLOCK"
