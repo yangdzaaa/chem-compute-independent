@@ -199,6 +199,66 @@ def test_router(tmp_path):
             assert pmf["replica_uncertainty"]["relative_sem_kj_mol"] == [0, 0]
             assert pmf["replica_uncertainty"]["replicas"][0]["time_blocks"]["count"] == 2
             assert pmf["scientific_qualification_passed"] is False
+            cached_example = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_bias", case="periodic_colvar_cache"
+            )
+
+            async def run_cached(arguments, expected="ok"):
+                answer = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_bias", arguments=arguments),
+                )
+                assert answer.structuredContent["status"] == expected, answer.structuredContent
+                return answer.structuredContent
+
+            header = "#! FIELDS time phi\n"
+            for i, row in enumerate(cached_example["colvar_windows"]):
+                path = tmp_path / row["path"]
+                values = [-90] * (10 + i) + [90] * (16 - 10 - i)
+                path.write_text(header + "".join(f"{t} {values[t % 16]}\n" for t in range(32)))
+                row["path"] = str(path)
+                continuation = path.with_suffix(".next")
+                continuation.write_text(
+                    header
+                    + "".join(
+                        f"{t} {values[t % 16] + (360 if t == 31 else 0)}\n" for t in range(31, 64)
+                    )
+                )
+            first_pmf = (await run_cached(cached_example))["result"]
+            warmed = cached_example | dict(
+                time_range_ps=[0, 63],
+                colvar_segment_state=first_pmf["colvar_segment_state"],
+                blocks=2,
+                reference_bin=0,
+                contrast_path_bins=[0, 1],
+            )
+            incomplete = await run_cached(warmed, expected="error")
+            assert "outside requested time range" in str(incomplete["error"])
+            warmed["colvar_windows"] = [
+                row | dict(continuations=[str(Path(row["path"]).with_suffix(".next"))])
+                for row in warmed["colvar_windows"]
+            ]
+            added = (await run_cached(warmed))["result"]
+            rebuilt = (await run_cached(warmed | dict(colvar_segment_state={"sha256": "damaged"})))[
+                "result"
+            ]
+            assert [s["reused_segments"] for s in added["sources"]] == [1, 1]
+            assert [s["reused_segments"] for s in rebuilt["sources"]] == [0, 0]
+            assert [s["duplicates_removed"] for s in added["sources"]] == [1, 1]
+            assert all(0 < s["effective_samples"] < 64 for s in added["sources"])
+            assert added["probability_mass"] == rebuilt["probability_mass"]
+            assert added["path_contrast"] == rebuilt["path_contrast"]
+            modified = Path(warmed["colvar_windows"][0]["continuations"][0])
+            modified.write_text(modified.read_text().replace("54 -90", "54 90"))
+            updated_window = warmed | dict(colvar_segment_state=added["colvar_segment_state"])
+            changed_pmf = (await run_cached(updated_window))["result"]
+            assert [s["reused_segments"] for s in changed_pmf["sources"]] == [1, 2]
+            assert changed_pmf["probability_mass"] != added["probability_mass"]
+            uncached = (
+                await run_cached({k: v for k, v in warmed.items() if k != "colvar_segment_state"})
+            )["result"]
+            assert changed_pmf["probability_mass"] == uncached["probability_mass"]
+            assert changed_pmf["path_contrast"] == uncached["path_contrast"]
             assert pmf["path_contrast"]["barrier_kj_mol"] == pytest.approx(0)
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])

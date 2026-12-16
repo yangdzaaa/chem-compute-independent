@@ -233,19 +233,35 @@ def profile(
     cv_unit=None,
     colvar_windows=None,
     contrast_path_bins=None,
+    colvar_segment_state=None,
 ):
+    if colvar_segment_state is not None and colvar_windows is None:
+        raise ValueError("colvar_segment_state requires COLVAR restraint windows")
     if period is not None and (not np.isfinite(period) or period <= 0):
         raise ValueError("period must be finite and positive")
     if colvar_windows is not None:
-        from chem_compute_md.trajectory_sources import colvar_restraint_windows
+        from chem_compute_md.trajectory_sources import (
+            colvar_restraint_windows,
+            colvar_segment_cache,
+            export_colvar_segment_cache,
+        )
 
         if any(v is not None for v in (colvar, windows, metadynamics, trajectory_windows)):
             raise ValueError("supply exactly one data source")
         _check_windows(colvar_windows, temperature_k, cv_unit)
-        rows, sources = colvar_restraint_windows(colvar_windows, time_range_ps, cv_unit, period)
+        cache = (
+            colvar_segment_cache(colvar_segment_state) if colvar_segment_state is not None else None
+        )
+        rows, sources = colvar_restraint_windows(
+            colvar_windows, time_range_ps, cv_unit, period, cache
+        )
+        carry = (
+            {} if cache is None else {"colvar_segment_state": export_colvar_segment_cache(cache)}
+        )
         return {
             "sources": sources,
             "input_kind": "PLUMED_RESTRAINT_WINDOWS",
+            **carry,
             **profile(
                 edges,
                 temperature_k,

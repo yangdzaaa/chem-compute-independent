@@ -156,6 +156,23 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 `contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
 
+在文件伞窗的首轮请求传 `colvar_segment_state={}` 开启分段复用。闭合文件的新增续段放入各窗的 `continuations`。将前次输出的 `colvar_segment_state` 连同完整的窗列表传回，查看每窗的 `reused_segments`、`duplicates_removed` 和 `effective_samples`。延长共同时间区间前核查每窗覆盖。更新后重新评估自相关并求解 WHAM。状态损坏或超过样本预算时可从源文件重读。
+
+```json mcp=md_analysis_bias case=periodic_colvar_cache
+{
+  "edges": [-180, 0, 180],
+  "cv_unit": "deg",
+  "period": 360,
+  "temperature_k": 300,
+  "time_range_ps": [0, 31],
+  "colvar_segment_state": {},
+  "colvar_windows": [
+    {"path": "left.colvar", "center": -90, "k": 0.0001, "cv": "phi", "time_unit": "ps"},
+    {"path": "right.colvar", "center": 90, "k": 0.0001, "cv": "phi", "time_unit": "ps"}
+  ]
+}
+```
+
 ### 界面复验和恢复
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
