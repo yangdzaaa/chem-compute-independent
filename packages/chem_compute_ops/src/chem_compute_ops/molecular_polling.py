@@ -5,6 +5,7 @@ import json
 import os
 from bisect import bisect_right
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 from chem_compute_core.molecular_analysis import identity
@@ -101,7 +102,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec["level"],
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
-            "poll.v4",
+            "poll.v5",
         ]
     )
     target = cache / (key + ".json")
@@ -128,6 +129,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
         else:
             h = hashlib.sha256()
             state = {}
+            checkpoint = None
             previous = old.get("stamp")
             if previous:
                 if isinstance(stream, Parts) and previous[:2] == before[:2]:
@@ -138,6 +140,12 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         io["verified_prefix_bytes"] = previous[2]
                     else:
                         mode = "parts_changed"
+                        saved = old.get("checkpoint")
+                        if saved and stream.rows[:saved["part_count"]] == previous[3][:saved["part_count"]]:
+                            state = saved["state"]
+                            stream.seek(saved["offset"])
+                            mode = "parts_resume"
+                            io["verified_prefix_bytes"] = saved["offset"]
                 elif previous[:2] != before[:2]:
                     mode = "replacement"
                 elif previous[2] > size:
@@ -163,12 +171,20 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         h = hashlib.sha256()
                         stream.seek(0)
             pending = bytes.fromhex(state.pop("partial", ""))
+            checkpoint_offset = stream.starts[-1] if isinstance(stream, Parts) else 0
             # A short final segment can follow a long completed job in the same read.
             buffer_start = max(stream.tell(), size - REVIEW_BUFFER_LIMIT)
             review_buffer = bytearray()
             while stream.tell() < size:
                 offset = stream.tell()
-                block = stream.read(min(size - offset, 262144))
+                if checkpoint_offset and offset == checkpoint_offset:
+                    checkpoint = {
+                        "part_count": len(stream.rows) - 1,
+                        "offset": offset,
+                        "state": {**deepcopy(state), "partial": pending.hex()},
+                    }
+                stop = checkpoint_offset if offset < checkpoint_offset else size
+                block = stream.read(min(stop - offset, 262144))
                 if not block:
                     raise ValueError("source_changed_during_analysis_read")
                 h.update(block)
@@ -257,6 +273,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 raise ValueError("source_changed_during_analysis_read")
     if mode != "unchanged":
         payload = dict(stamp=before, state=state, row=row)
+        if checkpoint is not None:
+            payload["checkpoint"] = checkpoint
         ProjectFieldStore._write_cache(
             target, dict(key=key, payload=payload, checksum=identity(payload))
         )
