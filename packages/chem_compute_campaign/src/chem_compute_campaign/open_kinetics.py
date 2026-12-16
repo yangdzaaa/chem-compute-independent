@@ -262,6 +262,7 @@ class LocalActivity(Input):
     weighting: Literal["sampled_frames", "elapsed_time"] = "sampled_frames"
     support_window: MDSupportWindow | None = None
     verify_marker_molecules: bool = False
+    retain_paired_replays: bool = False
     products: list[Name] = Field(min_length=2)
     activity_scenarios: dict[Name, dict[Literal["C", "N"], ActivityCoefficient]] = Field(
         default_factory=dict, max_length=8
@@ -273,6 +274,8 @@ class LocalActivity(Input):
             or not self.support_window.time_ps[0] < self.support_window.time_ps[1]
         ):
             raise ValueError("MD_support_window_requires_ordered_elapsed_time")
+        if self.retain_paired_replays and (self.support_window is None or self.exposure):
+            raise ValueError("paired_MD_replays_require_static_common_window")
         if self.activity_scenarios and (
             self.exposure or self.reference_state != "solution-1M" or self.standard_mol_L != 1.0
         ):
@@ -444,6 +447,8 @@ def _profile_transient(data):
     ):
         raise ValueError("MD_marker_verification_requires_full_bound_coordinates")
     groups = _replica_groups(source, cfg, multi)
+    if cfg.retain_paired_replays and not multi:
+        raise ValueError("paired_MD_replays_require_multiple_replicas")
     raw = {
         k: v
         for k, v in data.items()
@@ -583,7 +588,7 @@ def _profile_transient(data):
             result["sensitivity"][ts] = entry
     result.update(
         md_source=source,
-        local_activity=cfg.model_dump(),
+        local_activity=cfg.model_dump(exclude={"retain_paired_replays"}),
         selectivity_basis="molar_net_production_of_listed_products",
     )
     if marker_identity:
@@ -630,7 +635,11 @@ def _profile_transient(data):
                             mean_density_e_nm3=float(aligned[i]["charge"].item()),
                         )
                         if "charge" in aligned[i]
-                        else observation["charge"],
+                        else dict(
+                            status="unavailable_for_aligned_window",
+                            source_status=observation["charge"]["status"],
+                            source_ref=observation["charge"].get("source_ref"),
+                        ),
                     )
         result["joint_exposure_observation"] = dict(
             bin_nm=cfg.bin_nm,
@@ -799,6 +808,15 @@ def _profile_transient(data):
             covariance_fields=fields,
             covariance=(np.cov(paired.T, ddof=0) * (n - 1)).tolist(),
         )
+        if cfg.retain_paired_replays:
+            seeds = [run.result.seed for run in runs]
+            info["paired_leave_one_out"] = dict(
+                fields=fields,
+                omitted_seeds=cfg.replica_groups
+                if groups is not None
+                else [[seed] for seed in seeds],
+                estimates=paired.tolist(),
+            )
 
     info.update(
         status=f"paired_delete_one_{unit}",

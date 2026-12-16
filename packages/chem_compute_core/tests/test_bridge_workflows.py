@@ -737,6 +737,192 @@ def test_common_window_classical_md_and_delayed_aimd(tmp_path, monkeypatch):
         process.communicate(timeout=10)
 
 
+def test_paired_cross_source_md_uncertainty_uses_group_cross_terms(tmp_path, monkeypatch):
+    from ase import Atoms
+    from ase.io import write
+    from test_md_profile_handoff import coupled
+
+    mdtraj = pytest.importorskip("mdtraj")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    campaign = "chem_compute_campaign_plan_followups"
+    domain = dict(server="md-analysis", tool="md_analysis_interface")
+    process = start_mcp_server("compute")
+    charge = dict(charges_e=[0, 1, -1], source_ref="signed analytical charges")
+    time_md = np.array([0, 1, 3, 4, 6, 8], np.float32)
+    time_aimd = np.arange(2, 8)
+    carbon = np.array([[0, 1, 0, 0, 1, 1], [1, 0, 1, 1, 0, 1], [0, 1, 1, 1, 0, 0]])
+    nitrogen = np.array([[1, 1, 1, 0, 1, 0], [0, 1, 0, 1, 0, 1], [1, 1, 0, 0, 1, 1]])
+
+    def source(name, base, is_aimd):
+        specs, concentrations = [], []
+        for i, (c, n) in enumerate(zip(carbon, nitrogen, strict=True)):
+            coords = np.zeros((6, 3, 3), np.float32)
+            masks = np.vstack((np.roll(c, 1) if is_aimd else c, n)).T
+            coords[:, 1:, 2] = np.where(masks, 0.1, 0.4)
+            coords[:, 1:, 0] = [0.1, 0.2]
+            boxes = np.repeat((5 * np.eye(3, dtype=np.float32))[None], 6, axis=0)
+            boxes[2, 0, 0] = 4.0
+            path = tmp_path / f"{name}-{i}.{'extxyz' if is_aimd else 'xtc'}"
+            if is_aimd:
+                write(
+                    path,
+                    [
+                        Atoms("PtCN", positions=xyz * 10, cell=box * 10, pbc=True)
+                        for xyz, box in zip(coords, boxes, strict=True)
+                    ],
+                )
+                grid, window = time_aimd, [2, 6]
+            else:
+                with mdtraj.open(str(path), "w") as stream:
+                    stream.write(coords, time=time_md, step=np.arange(6, dtype=np.int32), box=boxes)
+                grid, window = time_md, [1, 5]
+            durations = np.maximum(
+                0, np.minimum(grid[1:], window[1]) - np.maximum(grid[:-1], window[0])
+            )
+            concentration = (durations / (4 * 0.25 * boxes[:-1, 0, 0] * 5)) @ masks[:-1]
+            concentrations.append(concentration)
+            specs.append(dict(seed=base + i, paths=[str(path)]))
+        topology = specs[0]["paths"][0] if is_aimd else str(tmp_path / "top.gro")
+        args = dict(
+            specs[0],
+            topology=topology,
+            replicas=specs[1:],
+            discard_ps=0,
+            stride=1,
+            block_frames=2,
+            extract=list(range(6)),
+            surface=[0],
+            carbon=[1],
+            nitrogen=[2],
+            edges_nm=[0, 0.25, 0.5],
+            joint_blocks=True,
+            sampling_tick_ps=1.0,
+            max_interval_ps=2.0,
+            charge_profile=charge,
+        )
+        if is_aimd:
+            args["aimd"] = dict(
+                first_step=0, step_interval=1, first_time_ps=2, frame_interval_fs=1000
+            )
+        response = call_mcp_tool(
+            process, "chem_compute_call_tool", dict(domain, arguments=args), 4 + base
+        )
+        assert response["result"]["status"] == "ok", response
+        profile = dict(
+            result=response["result"],
+            paths=specs[0]["paths"],
+            topology=topology,
+            replica_paths=[spec["paths"] for spec in specs],
+            independent_replicas_ref="fixture independence",
+            sampling_ref="fixture traces",
+            temperature_k=300,
+            symbols=["Pt", "C", "N"],
+            particle_ids=[1, 2, 3],
+            surface=[0],
+            carbon=[1],
+            nitrogen=[2],
+            charge_mapping=charge,
+        )
+        network = coupled(profile)
+        network["local_activity"].update(
+            weighting="elapsed_time",
+            retain_paired_replays=True,
+            support_window=dict(
+                time_ps=[1, 5],
+                max_sample_gap_ps=2,
+                evidence="fixture time origin",
+                clock_offsets=[
+                    dict(seed=spec["seed"], native_minus_common_ps=int(is_aimd), evidence="fixture")
+                    for spec in specs
+                ],
+            ),
+        )
+        return task(name, network, system_ref="paired-interface"), np.asarray(concentrations)
+
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        listing = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                detail="full",
+                selections={"chem-compute": [campaign], "md-analysis": [domain["tool"]]},
+            ),
+            3,
+        )
+        assert all(row["inputSchema"] for row in listing["tools"])
+        _md_receipt(process, tmp_path)
+        reference, c = source("classical", 1, False)
+        comparison, a = source("aimd", 11, True)
+        reducer = skill_example("chem-reaction-kinetics", campaign, case="paired-md-aimd")["task"]
+        batch = dict(
+            task_family="bridge_batch",
+            changes_only=True,
+            project_id="pair-fixture",
+            source_ref="local",
+            batch_ref="paired",
+            detail_ids=["compare"],
+        )
+        first = call_mcp_tool(
+            process, campaign, dict(task=dict(batch, items=[reference, comparison, reducer])), 20
+        )
+        out = first["details"]["compare"]["required_followups"][0]
+        paired = out["difference_uncertainty"]
+        assert paired["status"] == "paired_delete_one_trajectory_pair"
+        selectivity = paired["fields"].index("selectivity:COout")
+        density = paired["fields"].index("charge_density_e_nm3")
+
+        def independent_omissions(values):
+            omitted = (values.sum(0) - values) / 2
+            return np.column_stack((omitted[:, 0] / omitted.sum(1), omitted[:, 0] - omitted[:, 1]))
+
+        left, right = map(independent_omissions, (c, a))
+        indices = np.ix_([selectivity, density], [selectivity, density])
+        assert np.asarray(paired["covariance"])[indices] == pytest.approx(
+            np.cov((right - left).T, ddof=0) * 2
+        )
+        expected_cross = (left - left.mean(0)).T @ (right - right.mean(0)) * 2 / 3
+        assert np.asarray(paired["reference_comparison_cross_covariance"])[
+            indices
+        ] == pytest.approx(expected_cross)
+        assert abs(expected_cross[0, 0]) > 1e-5
+        original = deepcopy(reducer)
+        bad_spec = reducer["md_condition_comparison"]["pairing"]["pairs"]
+        bad_spec[2]["comparison_seeds"] = bad_spec[1]["comparison_seeds"]
+        invalid = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(batch, since_token=first["snapshot_token"], changes=[reducer])),
+            21,
+        )
+        assert invalid["details"]["compare"]["caveats"] == [
+            "paired_MD_requires_complete_unique_seed_partition"
+        ]
+        restored = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(batch, since_token=invalid["snapshot_token"], changes=[original])),
+            22,
+        )
+        assert restored["snapshot_token"] == first["snapshot_token"]
+        comparison["handoff"]["local_activity"]["retain_paired_replays"] = False
+        missing = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(batch, since_token=restored["snapshot_token"], changes=[comparison])),
+            23,
+        )
+        missing_uncertainty = missing["details"]["compare"]["required_followups"][0][
+            "difference_uncertainty"
+        ]
+        assert missing_uncertainty["status"] == "paired_MD_leave_one_out_unavailable"
+        assert missing_uncertainty["covariance"] is None
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def test_revised_md_condition_snapshot_inspection_and_cost(tmp_path, monkeypatch):
     import os
     from contextlib import contextmanager

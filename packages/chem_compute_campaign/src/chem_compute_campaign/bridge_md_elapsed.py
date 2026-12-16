@@ -3,6 +3,19 @@
 import math
 
 import numpy as np
+from pydantic import Field
+
+from .kinetic_handoff import Input, Name
+
+
+class MDReplicaPair(Input):
+    reference_seeds: list[int] = Field(min_length=1, max_length=64)
+    comparison_seeds: list[int] = Field(min_length=1, max_length=64)
+
+
+class MDReplicaPairing(Input):
+    independent_pairs_ref: Name
+    pairs: list[MDReplicaPair] = Field(min_length=3, max_length=64)
 
 
 def matching_values(supplied, expected, reason):
@@ -292,18 +305,23 @@ def compare_md_conditions(item, results, items):
     spec = item["md_condition_comparison"]
     if (
         not isinstance(spec, dict)
-        or set(spec) != {"reference", "comparison"}
-        or not all(isinstance(value, str) for value in spec.values())
-        or len(set(spec.values())) != 2
-        or set(spec.values()) != set(item.get("depends_on", []))
+        or not {"reference", "comparison"} <= spec.keys()
+        or spec.keys() - {"reference", "comparison", "pairing"}
         or item["task_family"] != "microkinetics"
         or item.get("gate_status") != "PASS"
         or item["handoff"] != {"model": "open"}
         or not item.get("system_ref")
-        or any(items[key].get("system_ref") != item["system_ref"] for key in spec.values())
     ):
         raise ValueError("MD_comparison_requires_two_declared_passing_conditions_and_system")
     roles = ("reference", "comparison")
+    ids = [spec[name] for name in roles]
+    if (
+        not all(isinstance(key, str) for key in ids)
+        or len(set(ids)) != 2
+        or set(ids) != set(item.get("depends_on", []))
+        or any(items[key].get("system_ref") != item["system_ref"] for key in ids)
+    ):
+        raise ValueError("MD_comparison_requires_two_declared_passing_conditions_and_system")
     outputs = [results[spec[name]]["required_followups"][0] for name in roles]
     contexts, descriptions = [], {}
     trajectories = {}
@@ -381,6 +399,13 @@ def compare_md_conditions(item, results, items):
     before, after = (descriptions[name] for name in roles)
     if trajectories["reference"] == trajectories["comparison"]:
         raise ValueError("MD_comparison_requires_distinct_source_evidence")
+    uncertainty = dict(
+        status="joint_covariance_unavailable",
+        covariance=None,
+        shared_trajectory_digests=sorted(trajectories["reference"] & trajectories["comparison"]),
+    )
+    if "pairing" in spec:
+        uncertainty.update(_paired_md_difference(spec["pairing"], before, after))
     return dict(
         kind="prediction",
         type="MD_condition_comparison",
@@ -393,9 +418,54 @@ def compare_md_conditions(item, results, items):
             else None
             for key in ("activities", "production_per_site_s", "selectivity")
         },
-        difference_uncertainty=dict(
-            status="joint_covariance_unavailable",
-            covariance=None,
-            shared_trajectory_digests=sorted(trajectories["reference"] & trajectories["comparison"]),
-        ),
+        difference_uncertainty=uncertainty,
+    )
+
+
+def _paired_md_difference(pairing, before, after):
+    """Join explicit replica groups and apply the paired delete-one covariance."""
+    plan = MDReplicaPairing.model_validate(pairing)
+    sides = (before, after)
+    partitions = [
+        [tuple(sorted(getattr(pair, field))) for pair in plan.pairs]
+        for field in ("reference_seeds", "comparison_seeds")
+    ]
+    digest_pair = {}
+    for side, groups in zip(sides, partitions, strict=True):
+        rows = {r["seed"]: r for r in side["native_trajectory_windows"]}
+        if sorted(seed for group in groups for seed in group) != sorted(rows):
+            raise ValueError("paired_MD_requires_complete_unique_seed_partition")
+        for i, group in enumerate(groups):
+            for seed in group:
+                for digest in rows[seed]["trajectory_sha256"].values():
+                    if digest_pair.setdefault(digest, i) != i:
+                        raise ValueError("paired_MD_reuses_trajectory_across_independent_pairs")
+    replays = [side["sampling_uncertainty"].get("paired_leave_one_out") for side in sides]
+    if any(row is None for row in replays):
+        return dict(status="paired_MD_leave_one_out_unavailable")
+    fields = [field for field in replays[0]["fields"] if field in replays[1]["fields"]]
+    matrices = []
+    for row, groups in zip(replays, partitions, strict=True):
+        positions = {tuple(sorted(seeds)): i for i, seeds in enumerate(row["omitted_seeds"])}
+        if positions.keys() != set(groups):
+            raise ValueError("paired_MD_plan_must_match_retained_independent_groups")
+        matrices.append(
+            np.asarray(row["estimates"])[
+                np.ix_(
+                    [positions[group] for group in groups], [row["fields"].index(f) for f in fields]
+                )
+            ]
+        )
+    left, right = matrices
+    difference = right - left
+    n = len(plan.pairs)
+    cross = (left - left.mean(0)).T @ (right - right.mean(0)) * ((n - 1) / n)
+    return dict(
+        status="paired_delete_one_trajectory_pair",
+        independent_pairs_ref=plan.independent_pairs_ref,
+        pair_count=n,
+        fields=fields,
+        covariance=(np.cov(difference.T, ddof=0) * (n - 1)).tolist(),
+        reference_comparison_cross_covariance=cross.tolist(),
+        scope="sampling_given_fixed_activity_and_kinetic_models",
     )

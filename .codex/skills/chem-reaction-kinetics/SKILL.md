@@ -190,7 +190,30 @@ To compare unequal-duration replicas over common support, add this fragment to a
 
 For delayed or differently indexed observations, optionally supply one clock offset per seed, with evidence for each origin. The native time is the requested common time plus the offset, in ps. The bridge checks each translated window against its own native coverage and reports both windows. A translated endpoint within floating-point roundoff of a sample time uses that sample time. A boundary entry counts as observed when the preceding sample supports the transition within the gap bound. Episodes already underway at the window start are left-censored.
 
-To compare distinct classical MD and AIMD sources, evaluate each with the same `local_activity.support_window`, physical network and activity model. Give the open conditions and comparison item the same explicit `system_ref`. The comparison returns activity, net flux and selectivity differences with their original per-source uncertainties. Check `native_trajectory_windows` for the native ranges, seeds and digests. The difference reports shared trajectory digests and withholds the joint covariance. A withdrawn or blocked condition withholds the comparison.
+To compare distinct classical MD and AIMD sources, evaluate each with the same `local_activity.support_window`, physical network and activity model. Give the open conditions and comparison item the same explicit `system_ref`. The comparison returns activity, net flux and selectivity differences with their original per-source uncertainties. Check `native_trajectory_windows` for the native ranges, seeds and digests. The difference reports shared trajectory digests and requires paired replay evidence for joint covariance. A withdrawn or blocked condition withholds the comparison.
+
+For paired source estimates, set `local_activity.retain_paired_replays=true` on both conditions. Supply a complete cross-source correspondence between their evaluated independent groups and evidence for independence between pairs. The bridge reports the covariance of comparison minus reference and the cross-covariance under the named field order. Each pair drops one group from each source and keeps any dependence within that pair. Require at least three pairs. Shared trajectory data assigned to different independent pairs blocks the estimate. If one method has too few eligible groups or lacks valid omission estimates, the point comparison survives with the covariance withheld. Charge from the full trajectory stays outside an aligned-window result when the window charge cannot be reproduced.
+
+```json mcp=chem_compute_campaign_plan_followups case=paired-md-aimd
+{
+  "task": {
+    "task_id": "compare", "system_ref": "paired-interface",
+    "task_family": "microkinetics", "gate_status": "PASS",
+    "depends_on": ["classical", "aimd"], "handoff": {"model": "open"},
+    "md_condition_comparison": {
+      "reference": "classical", "comparison": "aimd",
+      "pairing": {
+        "independent_pairs_ref": "independent matched preparation groups",
+        "pairs": [
+          {"reference_seeds": [1], "comparison_seeds": [11]},
+          {"reference_seeds": [2], "comparison_seeds": [12]},
+          {"reference_seeds": [3], "comparison_seeds": [13]}
+        ]
+      }
+    }
+  }
+}
+```
 
 ```json mcp=chem_compute_campaign_plan_followups case=compare-md-aimd
 {
