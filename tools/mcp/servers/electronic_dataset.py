@@ -425,6 +425,44 @@ def check_static_evidence(root, directory, source, evidence, components, increme
     }, stamps
 
 
+CHARGE_DIPOLE = "charge_difference.dipole_normal"
+
+
+def charge_dipole(profile, structure, surface, limit, neutral):
+    """First moment of physical charge difference on a declared slab branch."""
+    import numpy as np
+
+    lattice = structure.lattice.matrix
+    normal = np.cross(*lattice[:2])
+    normal /= np.linalg.norm(normal)
+    if normal @ lattice[2] < 0:
+        normal = -normal
+    height = float(normal @ lattice[2])
+    origin, sign = surface["origin_c"], surface["axis_sign"]
+    n = len(profile)
+    position = ((np.arange(n) / n - origin) * sign) % 1
+    cut_density = float(np.max(np.abs(profile[[position.argmin(), position.argmax()]])) / structure.volume)
+    ion_height = ((structure.frac_coords[:, 2] - origin) * sign) % 1
+    clearance = float(min(ion_height.min(), 1 - ion_height.max()) * height)
+    reason = None
+    if neutral is not True:
+        reason = "dipole_requires_neutral_charge_difference"
+    elif n < 3:
+        reason = "dipole_grid_too_coarse"
+    elif clearance < surface["clearance_angstrom"] - 1e-8 or cut_density > limit:
+        reason = "dipole_cut_not_in_vacuum"
+    return {
+        "value": None if reason else -float(np.mean(profile * position)) * height,
+        "unit": "e*angstrom",
+        "reason": reason,
+        "normal": (normal * sign).tolist(),
+        "origin_c": origin,
+        "cut_density_e_per_angstrom3": cut_density,
+        "ion_clearance_angstrom": clearance,
+        "convention": "negative first moment of VASP electron population difference",
+    }
+
+
 def site_grid(path, src, sites, component, tolerance=None, spec=None):
     from contextlib import ExitStack
 
@@ -433,7 +471,8 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
 
     from servers.electronic_survey import validate_fragment, validate_partition
 
-    if not sites:
+    dipole = (spec or {}).get("charge_dipole") if component == "chgdiff" else None
+    if not sites and dipole is None:
         raise ValueError("site_selection_required")
     parts = (spec or {}).get("density_parts", [])
     with ExitStack() as stack:
@@ -454,7 +493,8 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
                 raise ValueError("grid_shape_mismatch")
             streams.append(stream)
         reduced = reduce_grid(
-            streams, shape, src["fractional"], difference=component == "chgdiff", elf=component == "elf"
+            streams, shape, src["fractional"] if sites else (),
+            difference=component == "chgdiff", elf=component == "elf",
         )
     counts = reduced["component_counts"]
     if component == "elf" and counts != [1]:
@@ -462,6 +502,7 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
     profile = reduced["profile"]
     samples = reduced["sites"]
     meta = {"grid": list(shape), "sampling": "periodic trilinear site mean", "reader": "streaming"}
+    extra_values = {}
     if component == "chgdiff":
         integral = float(profile.mean())
         neutral = None if tolerance is None else abs(integral) <= tolerance
@@ -476,13 +517,19 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
         )
         if (spec or {}).get("grid_profiles"):
             meta["planar_average_e_per_angstrom3"] = (profile / structure.volume).tolist()
+        if dipole is not None:
+            meta["dipole"] = charge_dipole(
+                profile, structure, spec["surface"], dipole["cut_density_max_e_per_angstrom3"], neutral
+            )
+            extra_values[CHARGE_DIPOLE] = meta["dipole"]["value"]
         if neutral is False:
-            return {site + ".chgdiff": None for site in sites}, meta
+            return {**extra_values, **{site + ".chgdiff": None for site in sites}}, meta
         samples = samples / structure.volume
-    return {
+    extra_values.update({
         site + "." + component: float(samples[np.asarray(ids) - 1].mean())
         for site, ids in sites.items()
-    }, meta
+    })
+    return extra_values, meta
 
 
 def resampled_site_grid(path, src, sites, component, tolerance, spec):
@@ -492,7 +539,7 @@ def resampled_site_grid(path, src, sites, component, tolerance, spec):
 
     obj = (Elfcar if component == "elf" else Chgcar).from_file(str(path))
     if (
-        not sites
+        (not sites and not (spec or {}).get("charge_dipole"))
         or [s.specie.symbol for s in obj.structure] != src["symbols"]
         or not np.allclose(obj.structure.lattice.matrix, src["lattice_angstrom"], atol=1e-5, rtol=0)
     ):
@@ -513,6 +560,7 @@ def resampled_site_grid(path, src, sites, component, tolerance, spec):
     if component == "elf" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
         raise ValueError("elf_outside_unit_interval")
     meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean", "reader": "periodic_fourier"}
+    extra_values = {}
     if component == "chgdiff":
         meta.update(
             integral_e=float(data.mean()),
@@ -523,18 +571,25 @@ def resampled_site_grid(path, src, sites, component, tolerance, spec):
         )
         meta["neutrality_tolerance_e"] = tolerance
         meta["neutral"] = None if tolerance is None else abs(meta["integral_e"]) <= tolerance
+        if dipole := spec.get("charge_dipole"):
+            meta["dipole"] = charge_dipole(
+                data.mean(axis=(0, 1)), obj.structure, spec["surface"],
+                dipole["cut_density_max_e_per_angstrom3"], meta["neutral"],
+            )
+            extra_values[CHARGE_DIPOLE] = meta["dipole"]["value"]
         if meta["neutral"] is False:
-            return {site + ".chgdiff": None for site in sites}, meta
+            return {**extra_values, **{site + ".chgdiff": None for site in sites}}, meta
         data = data / obj.structure.volume
         if spec.get("grid_profiles"):
             meta["planar_average_e_per_angstrom3"] = data.mean(axis=(0, 1)).tolist()
     samples = map_coordinates(
         data, (np.asarray(src["fractional"]) * data.shape).T, order=1, mode="grid-wrap"
     )
-    return {
+    extra_values.update({
         site + "." + component: float(samples[np.array(ids) - 1].mean())
         for site, ids in sites.items()
-    }, meta
+    })
+    return extra_values, meta
 
 
 @lru_cache(maxsize=160)
@@ -627,6 +682,15 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
 
     if "bands" in components:
         register("sampled_gap", "bands", "eV")
+    if "charge_dipole" in config:
+        if (
+            "chgdiff" not in components or "surface" not in config
+            or "neutrality_tolerance_e" not in config
+            or not math.isfinite(config["neutrality_tolerance_e"])
+            or not math.isfinite(config["charge_dipole"]["cut_density_max_e_per_angstrom3"])
+        ):
+            raise ValueError("charge_dipole_requires_grid_surface_and_neutrality_tolerance")
+        register(CHARGE_DIPOLE, "chgdiff", "e*angstrom")
     if "locpot" in components:
         for side in ("lower", "upper"):
             register("work_function." + side, "locpot", "eV")
@@ -849,13 +913,15 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         raise ValueError("lobster_companion_run_mismatch")
                 inputs = {
                     "locpot": ("windows", "max_range_ev", "surface", "local_potential"),
-                    "chgdiff": ("neutrality_tolerance_e", "grid_policy", "grid_profiles"),
+                    "chgdiff": ("neutrality_tolerance_e", "grid_policy", "grid_profiles", "charge_dipole"),
                     "bader": ("valence_e",),
                     "cohp": ("bond_label",),
                     "coop": ("bond_label",),
                 }.get(component, ())
                 params = config if component in ("locpot", "chgdiff") else spec
                 subset = {k: params[k] for k in inputs if k in params}
+                if component == "chgdiff" and "charge_dipole" in subset:
+                    subset["surface"] = config["surface"]
                 if component == "moments":
                     subset["outcar_sha256"] = before["OUTCAR"]
                 if component == "chgdiff" and "density_parts" in spec:
@@ -939,7 +1005,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     record["vacuum_issues"] = {
                         side: p["reason"] for side, p in extra["platforms"].items() if p["reason"]
                     }
-                elif any(v is None for v in values.values()):
+                elif extra.get("chgdiff", {}).get("neutral") is False:
                     record["issues"][component] = "charge_residual_exceeds_tolerance"
                 row.update(values)
             except Exception as exc:
@@ -1015,6 +1081,10 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         for feature in units:
             if row.setdefault(feature, None) is None:
                 blockers.append("missing_features")
+                if feature == CHARGE_DIPOLE:
+                    dipole_reason = audit[key].get("chgdiff", {}).get("dipole", {}).get("reason")
+                    if dipole_reason:
+                        cells[feature] = dipole_reason
                 cells.setdefault(
                     feature,
                     audit[key].get("vacuum_issues", {}).get(
@@ -1065,7 +1135,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         summary["survey"] = survey["summary"]
         extra["survey"] = survey
     if pairing:
-        from servers.electronic_pairs import compare, grouped_exports
+        from servers.electronic_pairs import compare, grouped_exports, pair_columns
 
         paired = compare(
             root,
@@ -1088,6 +1158,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         if config.get("paired_groups"):
             groups, excluded = grouped_exports(paired["records"], config, batch)
             paired["groups"] = groups
+            if config.get("detail"):
+                paired["columns"] = pair_columns(paired["records"])
             summary["pairs"]["groups"] = [
                 {key: group[key] for key in ("recipe_sha256", "samples", "materials")}
                 for group in groups

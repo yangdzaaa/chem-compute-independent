@@ -66,6 +66,19 @@ def test_reordered_equivalent_sites():
     choice = dict(clean_to_adsorbed=[3, 1], max_shift_angstrom=0.1, allow_rigid_rotation=True)
     rotated = dict(ads, lattice_angstrom=np.asarray(lattice) @ [[0, 1, 0], [-1, 0, 0], [0, 0, 1]])
     assert pair.mapping(rotated, clean, [2], choice) == (shifts, images)
+    stretched = dict(ads, fractional=[[0.25, 0, 0], [0, 0, 0.25], [0.75, 0, 0]])
+    flat_clean = dict(clean, fractional=[[0, 0, 0], [0.5, 0, 0]])
+    choice.update(max_shift_angstrom=1, mapping_analysis=dict(
+        ambiguity_angstrom=0.01, neighbor_cutoff_angstrom=1.4,
+    ))
+    moved, _ = pair.mapping(stretched, flat_clean, [2], choice)
+    analysis = pair.mapping_analysis(stretched, flat_clean, [3, 1], [1], moved, choice, None)
+    assert analysis["equivalence_classes"] == [{"clean_atoms": [1, 2], "adsorbed_atoms": [1, 3]}]
+    assert analysis["alternatives_by_clean_atom"] == {"1": [1, 3], "2": [1, 3]}
+    assert analysis["site_membership_invariant"] is False
+    assert pair.mapping_analysis(stretched, flat_clean, [3, 1], [1, 2], moved, choice, None)[
+        "site_membership_invariant"
+    ]
     mirrored = dict(ads, lattice_angstrom=np.asarray(lattice) @ np.diag([-1, 1, 1]))
     with pytest.raises(ValueError, match="improper_cell_rotation"):
         pair.mapping(mirrored, clean, [2], choice)
@@ -511,6 +524,24 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         altered = copy.deepcopy(request)
         altered["features"][0]["unit"] = "eV"
         assert "receipt" not in ml(dict(explain, regression=altered))
+        candidate = dict(
+            explain,
+            scope="training",
+            replay_model=True,
+            expected_artifact_sha256=receipt["artifact_sha256"],
+            candidate_explanation={"candidates": [
+                {"sample_id": "unlabelled-candidate", "values": [0.7, -1]},
+            ]},
+        )
+        evaluated = ml(candidate)
+        assert "receipt" in evaluated, repr(evaluated)
+        (case,) = evaluated["receipt"]["portable_replay"]["candidates"]["records"]
+        assert case["sample_id"] == "unlabelled-candidate"
+        assert case["baseline"] + sum(case["contributions"].values()) == pytest.approx(
+            case["prediction"]
+        )
+        candidate["candidate_explanation"] = {"candidates": [candidates[0]]}
+        assert "receipt" not in ml(candidate)
 
         config["paired_training"]["features"] = [signal, vacuum_feature]
         compatible = run()["paired_changes"]["training_handoff"]
@@ -546,6 +577,10 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         assert duplicate["regression"] is None
         near_copy.write_bytes(original_acf)
         assert run()["paired_changes"] == paired
+        config["paired_training"]["leave_out_by"] = "element"
+        wrong_groups = run()["paired_changes"]["training_handoff"]
+        assert "leave_element_out_requires_verified_metals_and_two_groups_per_element" in wrong_groups["blockers"]
+        config["paired_training"]["leave_out_by"] = "material_id"
     finally:
         server.kill()
         server.wait()
@@ -565,6 +600,223 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         assert bad["records"]["1"] == paired["records"]["1"]
         poscar.write_bytes(original)
         assert run()["paired_changes"] == paired
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_paired_leave_element_out_through_mcp(tmp_path):
+    from copy import deepcopy
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from test_electronic_adsorption import xml
+
+    args = paired_inputs(tmp_path)
+    config = args["dataset"]
+    config["components"] = ["occupied"]
+    config["study"].update(metal_site="metal", near_degenerate_ev=0.2)
+    signal = "dos.cell.total.unpolarized.states"
+    config["paired_training"] = dict(features=[signal], folds=3, seed=11, leave_out_by="element")
+    for n, template in enumerate(args["dos_batch"]["samples"][2:4], 5):
+        key = str(n)
+        spec = deepcopy(config["files"][template["id"]])
+        metal = spec["energy"]["material_id"]
+        sample = deepcopy(template)
+        sample.update(id=key, task_id="task" + key, path=key + ".xml")
+        sample["evidence"]["structure"]["path"] = key + ".pos"
+        path = tmp_path / sample["path"]
+        path.write_text(xml([metal, "H"], -12 - n, n).replace(
+            "</dos>", '<partial><array><field>energy</field><field>s</field><set>'
+            + '<set><set comment="spin 1"><r>-1 1</r><r>0 1</r><r>1 1</r></set></set>' * 2
+            + '</set></array></partial></dos>'
+        ))
+        (tmp_path / (key + ".pos")).write_bytes((tmp_path / (template["id"] + ".pos")).read_bytes())
+        spec["energy"].update(
+            material_id=f"{metal}-{key}", configuration_id="top" + key, rotation_group="rot" + key,
+        )
+        spec["adsorption"].update(parent_id=f"{metal}-{key}", substrate_id=f"{metal}-{key}")
+        clean = spec["energy"]["clean"]
+        duplicate = tmp_path / clean["path"]
+        clean.update(id=f"clean-{key}", path=f"clean-{key}.xml")
+        (tmp_path / clean["path"]).write_bytes(duplicate.read_bytes())
+        spec["pair"]["directory"] = "clean-" + key
+        (tmp_path / spec["pair"]["directory"]).mkdir()
+        args["dos_batch"]["samples"].append(sample)
+        config["files"][key] = spec
+    for sample, metal in zip(args["dos_batch"]["samples"], ("Fe", "Fe", "Ni", "Ni", "Pd", "Pd"), strict=True):
+        key = sample["id"]
+        spec = config["files"][key]
+        original_metal = spec["energy"]["material_id"].split("-")[0]
+        for ref in (sample, spec["energy"]["clean"]):
+            path = tmp_path / ref["path"]
+            content = path.read_text().replace(original_metal, metal).replace(
+                "<modeling>", f"<modeling><!-- {key} -->"
+            )
+            path.write_text(content)
+            ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        ads_structure = tmp_path / sample["evidence"]["structure"]["path"]
+        ads_structure.write_text(ads_structure.read_text().replace(original_metal, metal))
+        pos = tmp_path / spec["pair"]["directory"] / "POSCAR"
+        pos.write_text(f"clean\n1\n4 0 0\n0 4 0\n0 0 4\n{metal}\n1\nDirect\n0 0 0\n")
+        spec["pair"]["structure"] = {
+            "path": str(pos.relative_to(tmp_path)), "sha256": hashlib.sha256(pos.read_bytes()).hexdigest()
+        }
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        assert "ml-train" in call_mcp_tool(
+            server, "chem_compute_list_servers", {"compact": True}, 2
+        )["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "selections": {
+                "electronic-post": ["sumo_band_dos_render"],
+                "ml-train": ["ml_train_evaluate_predictions"],
+            }, "detail": "full",
+        }, 3)
+        assert schema["tool_count"] == 2
+        reply = call_mcp_tool(server, "chem_compute_call_tool", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+        }, 4)
+        assert reply["handler_executed"]
+        handoff = reply["result"]["paired_changes"]["training_handoff"]
+        assert handoff["status"] == "ready", handoff["blockers"]
+        train = call_mcp_tool(server, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": "ml_train_evaluate_predictions", "arguments": {
+                "project_root": str(tmp_path), "request": handoff["regression"],
+            },
+        }, 5)
+        assert train["handler_executed"]
+        assert "receipt" in train["result"], repr(train["result"])
+        predictions = train["result"]["receipt"]["predictions"]
+        assert [row["held_out"] for row in predictions].count("Fe") == 2
+        assert [row["held_out"] for row in predictions].count("Ni") == 2
+        assert [row["held_out"] for row in predictions].count("Pd") == 2
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_reconstructed_site_and_projected_shells_through_mcp(tmp_path):
+    from xml.etree import ElementTree as ET
+
+    import numpy as np
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from scipy.integrate import quad
+    from test_electronic_adsorption import xml
+
+    args = paired_inputs(tmp_path)
+    args["dataset"].pop("study")
+    args["dataset"].update(
+        skill_example(
+            "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="paired_descriptors"
+        )["dataset"]
+    )
+    config = args["dataset"]
+    config["components"] = ["occupied"]
+    config["dos_windows"].append({"reference": "fermi", "window_ev": [-2, 0.8]})
+    spec = config["files"]["1"]
+    config["files"] = {"1": spec}
+    spec["adsorption"]["atoms"] = [3]
+    spec["pair"].update(
+        clean_to_adsorbed=[1, 2], max_shift_angstrom=1.05,
+        mapping_analysis={"ambiguity_angstrom": 0.01, "neighbor_cutoff_angstrom": 2.5},
+    )
+    args["dos_batch"]["samples"] = [sample := args["dos_batch"]["samples"][0]]
+    sample.pop("evidence")
+    selections = [
+        {"site": "cell", "orbital": "total"},
+        {"site": "metal", "orbital": "p", "atoms": [1]},
+        {"site": "metal", "orbital": "d", "atoms": [1]},
+    ]
+    args["dos_batch"]["selections"] = selections
+    sources = (
+        (spec["energy"]["clean"], ["Fe", "Fe"], [0, 0.5], 1.0, [-1, -0.3, 0.1, 1], [2, 3, 4, 2]),
+        (sample, ["Fe", "Fe", "H"], [0.25, 0.75], 2.0, [-1, -0.2, 0.4, 1], [1, 5, 2, 3]),
+    )
+    for ref, symbols, coords, fermi, x, y in sources:
+        root = ET.fromstring(xml(symbols, -10, 1))
+        positions = [f"{c} 0 0" for c in coords] + (["0.25 0 0.25"] if len(symbols) == 3 else [])
+        for array in root.findall(".//varray[@name='positions']"):
+            for element, position in zip(array, positions, strict=True):
+                element.text = position
+        dos = root.find(".//dos")
+        dos.find("i[@name='efermi']").text = str(fermi)
+        total = dos.find("total/array/set/set")
+        del total[:]
+        partial = ET.SubElement(ET.SubElement(dos, "partial"), "array")
+        for orbital in ("energy", "s", "py", "pz", "px", "dxy", "dyz", "dz2", "dxz", "dx2"):
+            ET.SubElement(partial, "field").text = orbital
+        projected = ET.SubElement(partial, "set")
+        for energy in x:
+            ET.SubElement(total, "r").text = f"{energy + fermi} 1 0"
+        for _ in symbols:
+            spin = ET.SubElement(ET.SubElement(projected, "set"), "set", {"comment": "spin 1"})
+            for energy, density in zip(x, y, strict=True):
+                ET.SubElement(spin, "r").text = f"{energy + fermi} " + " ".join([str(density)] * 9)
+        path = tmp_path / ref["path"]
+        path.write_bytes(ET.tostring(root))
+        ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        routes = call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "electronic-post" in routes["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        assert "mapping_analysis" in str(schema["tools"][0]["inputSchema"])
+
+        def read(request_id):
+            replay = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, request_id)
+            assert replay["handler_executed"], replay.get("error")
+            result = replay["result"]
+            pairs = result["paired_changes"]
+            assert not pairs["errors"], pairs["errors"]
+            return pairs["records"]["1"], result
+
+        record, _ = read(4)
+        assert record["mapping_analysis"]["alternatives_by_clean_atom"] == {"1": [1, 2], "2": [1, 2]}
+        assert record["changes"]["pdos_window.1.metal.p.unpolarized.states"]["reason"] == "ambiguous_site_membership"
+        assert record["changes"]["pdos_window.1.cell.total.unpolarized.states"]["delta"] == pytest.approx(0)
+        for selection in selections[1:]:
+            selection["atoms"] = [1, 2]
+        record, result = read(5)
+        assert record["mapping_analysis"]["site_membership_invariant"]
+        shell = record["mapping_analysis"]["coordination"]["adsorbed"][0]
+        assert shell["element"] == "Fe" and shell["neighbor_counts"]["H"] == 1
+        changes = record["changes"]
+        for orbital, degeneracy in (("p", 3), ("d", 5)):
+            moments = []
+            for _, _, _, _, x, y in sources:
+                def integral(lo, hi, exponent, x=x, y=y):
+                    return quad(
+                        lambda energy: energy**exponent * np.interp(energy, x, y),
+                        lo, hi, points=x,
+                    )[0]
+                area, first, second = (integral(-0.5, 0.5, k) for k in range(3))
+                moments.append([
+                    2 * degeneracy * area, first / area,
+                    (second / area - (first / area)**2)**0.5,
+                    2 * degeneracy * integral(-0.5, 0, 0),
+                    2 * degeneracy * integral(-0.25, 0.25, 0),
+                ])
+            for feature, delta in zip(
+                ("states", "center_ev", "width_ev", "occupied_states", "near_fermi_states"),
+                np.subtract(*moments[::-1]), strict=True,
+            ):
+                assert changes[f"pdos_window.1.metal.{orbital}.unpolarized.{feature}"]["delta"] == pytest.approx(delta)
+            assert changes[f"pdos_window.2.metal.{orbital}.unpolarized.states"]["reason"] == "window_outside_grid"
+        diagnostics = result["survey"]["records"]["1"]["moments"]
+        projected = next(item for item in diagnostics if item["orbital"] == "d" and item["states"] is not None)
+        assert projected["grid_sensitivity"]["points"] == 4
+        assert projected["grid_sensitivity"]["full_minus_coarse"][0] != 0
+        spec["pair"]["clean_to_adsorbed"] = [2, 1]
+        reassigned, _ = read(6)
+        assert reassigned["mapping_analysis"]["site_membership_invariant"]
+        assert reassigned["changes"] == changes
     finally:
         server.kill()
         server.wait()
@@ -649,6 +901,12 @@ def test_pair_group_skill_example_stdio(tmp_path):
         assert sample3["work_function.lower"]["reason"] == "nonflat_vacuum_window"
         assert sample3["work_function.upper"]["delta"] == pytest.approx(-1)
         assert sample3[vacuum]["delta"] == pytest.approx(-0.6)
+        assert pairs["columns"][vacuum]["family"] == "density_of_states"
+        assert pairs["columns"][vacuum]["unavailable"]["4"] == "pair_potential_definition_mismatch"
+        occ = pairs["records"]["1"]["changes"]["pdos_window.2.metal.s.unpolarized.occupied_states"]
+        assert occ["integration_windows_ev"][0] is None
+        assert occ["integration_windows_ev"][1] == pytest.approx([-5.8, -5.2])
+        assert occ["delta"] == pytest.approx(0.6)
         assert (
             pairs["records"]["4"]["changes"][vacuum]["reason"]
             == "pair_potential_definition_mismatch"
@@ -722,6 +980,42 @@ def test_pair_group_skill_example_stdio(tmp_path):
         site_potential = dipole["paired_changes"]["records"]["1"]["changes"]["metal.potential_minus_ef"]
         assert site_potential["delta"] == pytest.approx(0)
         assert dipole["dataset"]["sources"]["1"]["platforms"]["upper"]["dipole_correction"]["IDIPOL"] == 3
+        from gzip import compress
+
+        config.update(skill_example(
+            "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="charge_dipole"
+        )["dataset"])
+        raw_outputs = []
+        for folder, structure, amplitude in (
+            ("Fe", "check\n1\n4 0 0\n0 4 0\n0 0 4\nFe\n1\nDirect\n0 0 0\n", 2),
+            ("1", (tmp_path / "1.pos").read_text(), 4),
+        ):
+            path = tmp_path / folder / "CHGDIFF"
+            path.unlink(missing_ok=True)
+            path = path.with_suffix(".gz")
+            payload = compress(
+                (structure + f"\n1 1 8\n0 {-amplitude} 0 {amplitude} 0 0 0 0\n").encode()
+            )
+            path.write_bytes(payload)
+            raw_outputs.append((path, payload))
+        dipole_name = "charge_difference.dipole_normal"
+        charge = run(11)
+        delta = charge["paired_changes"]["records"]["1"]["changes"][dipole_name]
+        assert delta["unit"] == "e*angstrom"
+        assert (delta["clean"], delta["adsorbed"], delta["delta"]) == pytest.approx((-0.25, -0.5, -0.25))
+        q = charge["dataset"]["sources"]["1"]["chgdiff"]
+        assert q["accumulation_e"] == pytest.approx(0.5)
+        assert q["depletion_e"] == pytest.approx(-0.5)
+        assert q["dipole"]["normal"] == [0, 0, 1]
+        broken, payload = raw_outputs[1]
+        broken.write_bytes(payload[:-3])
+        unavailable = run(12)["paired_changes"]["records"]["1"]["changes"][dipole_name]
+        assert unavailable["reason"] == "compressed_grid_corrupt_or_truncated"
+        broken.write_bytes(payload)
+        assert run(13)["paired_changes"] == charge["paired_changes"]
+        config["surface"]["axis_sign"] = -1
+        reversed_normal = run(14)["paired_changes"]["records"]["1"]["changes"][dipole_name]
+        assert reversed_normal["delta"] == pytest.approx(0.25)
     finally:
         server.kill()
         server.wait()

@@ -275,6 +275,13 @@ def dataset_schema():
                         "minItems": 1,
                     },
                     "max_shift_angstrom": {"type": "number", "minimum": 0},
+                    "mapping_analysis": object_schema(
+                        {
+                            "ambiguity_angstrom": {"type": "number", "minimum": 0},
+                            "neighbor_cutoff_angstrom": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+                        },
+                        ["ambiguity_angstrom", "neighbor_cutoff_angstrom"],
+                    ),
                     "allow_rigid_rotation": {
                         "type": "boolean",
                         "description": "Accept a proper rigid rotation of the cell with the same fractional basis.",
@@ -382,6 +389,10 @@ def dataset_schema():
                     ["reference", "window_ev"],
                 ),
             },
+            "dos_window_diagnostics": {
+                "type": "boolean",
+                "description": "Include occupied and near-Fermi portions of each DOS window, with decimation sensitivity for the primary moments.",
+            },
             "surface": object_schema(
                 {
                     "origin_c": {"type": "number", "minimum": 0, "maximum": 1},
@@ -429,12 +440,18 @@ def dataset_schema():
                 "type": "boolean",
                 "description": "Include the exact planar charge difference profile in detailed sources.",
             },
+            "charge_dipole": object_schema(
+                {
+                    "cut_density_max_e_per_angstrom3": {"type": "number", "minimum": 0},
+                },
+                ["cut_density_max_e_per_angstrom3"],
+            ),
             "paired_training": object_schema(
                 {
                     "features": {"type": "array", "items": identity, "minItems": 1, "maxItems": 32, "uniqueItems": True},
                     "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
                     "folds": {"type": "integer", "minimum": 2},
-                    "leave_out_by": {"type": "string", "enum": ["material_id"]},
+                    "leave_out_by": {"type": "string", "enum": ["material_id", "element"]},
                 },
                 ["features", "seed", "folds"],
             ),

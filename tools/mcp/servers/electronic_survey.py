@@ -218,8 +218,41 @@ def survey_windows(root, config, batch, base, sources, audit, files):
                     reason = row["missing"][0]
                 if not all(map(math.isfinite, window)) or window[0] >= window[1]:
                     reason = "invalid_window"
+                diagnostics = {}
+                if config.get("dos_window_diagnostics"):
+                    metric_windows = {"occupied_states": None, "near_fermi_states": None}
+                    metric_values = dict.fromkeys(metric_windows)
+                    diagnostics = dict(
+                        **metric_values, metric_windows_ev=metric_windows,
+                        grid_sensitivity=None,
+                    )
                 if not reason:
-                    area, center, width = moments(x - (zero - fermi), density, window)
+                    origin = fermi - zero
+                    axis = x + origin
+                    area, center, width = moments(axis, density, window)
+                    if diagnostics and area is not None:
+                        radius = batch["near_fermi_ev"]
+                        for metric, bounds in (
+                            ("occupied_states", [window[0], min(window[1], origin)]),
+                            ("near_fermi_states", [
+                                max(window[0], origin - radius), min(window[1], origin + radius)
+                            ]),
+                        ):
+                            if bounds[0] < bounds[1]:
+                                metric_windows[metric] = bounds
+                                diagnostics[metric] = moments(axis, density, bounds)[0]
+                            else:
+                                diagnostics[metric] = 0.0
+                        indices = np.unique(np.r_[np.arange(0, len(axis), 2), len(axis) - 1])
+                        coarse = moments(axis[indices], density[indices], window)
+                        diagnostics["grid_sensitivity"] = {
+                            "points": len(axis),
+                            "coarse_points": len(indices),
+                            "full_minus_coarse": [
+                                None if a is None or b is None or len(indices) == len(axis) else a - b
+                                for a, b in zip((area, center, width), coarse, strict=True)
+                            ],
+                        }
                     if area is None:
                         reason = "window_outside_grid"
                     elif center is None:
@@ -238,6 +271,7 @@ def survey_windows(root, config, batch, base, sources, audit, files):
                         center_ev=center,
                         width_ev=width,
                         reason=reason,
+                        **diagnostics,
                     )
                 )
             if not batch.get("curves"):
