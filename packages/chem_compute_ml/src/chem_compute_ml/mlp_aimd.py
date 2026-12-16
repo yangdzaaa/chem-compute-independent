@@ -56,6 +56,7 @@ class AimdFrameBinding(MlpInput):
     electronic_state: MlpElectronicState
     label_frame_index: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)] = 0
     stress: AimdStressLabel | None = None
+    sample_weight: Annotated[FiniteFloat, Field(gt=0, le=100)] = 1.0
 
 
 class RelabelBudget(MlpInput):
@@ -65,6 +66,13 @@ class RelabelBudget(MlpInput):
     cost_unit: Name
     minimum_spacing_fs: Annotated[FiniteFloat, Field(ge=0)] = 0
     max_scored_candidates: Annotated[int, Field(strict=True, ge=1, le=64)] = 32
+
+
+class LocalRelabel(MlpInput):
+    force_disagreement_ev_per_angstrom: Annotated[FiniteFloat, Field(ge=0)]
+    window_steps: Annotated[int, Field(strict=True, ge=0, le=32)] = 1
+    include_support_boundary: bool = True
+    minimum_geometry_rmsd_angstrom: Annotated[FiniteFloat, Field(ge=0, le=1)] = 0
 
 
 def _geometry(raw):
@@ -200,6 +208,7 @@ def import_aimd_labels(
             forces=forces,
             force_unit="eV/angstrom",
             force_basis="raw",
+            sample_weight=binding.sample_weight,
             **stress_options,
         )
         canonical_labels(resolved)
@@ -260,9 +269,11 @@ def plan_relabel_candidates(
     known_frames=(),
     protected_models=(),
     comparison_models=(),
+    local=None,
 ):
     """Use chronological spacing and the exact simulation geometry for AIMD label binding."""
     candidates = {}
+    boundaries = {}
     for segment in segments:
         if digest(segment["relabel_candidates"]) != segment["relabel_candidates_sha256"]:
             raise MlpError("segment_candidate_digest_mismatch")
@@ -279,6 +290,32 @@ def plan_relabel_candidates(
             if key in candidates and candidates[key][1] != candidate:
                 raise MlpError("conflicting_mlp_candidate", candidate["candidate_id"])
             candidates[key] = row
+    if local and local.include_support_boundary:
+        for segment in segments:
+            if segment.get("boundary") is None:
+                continue
+            run = segment["run_sha256"]
+            for reason, snapshot in (
+                ("before_support_exit", segment["last_good"]),
+                ("rejected_support_exit", segment["boundary"]),
+            ):
+                step = snapshot["step"]
+                key = (run, step)
+                candidate = {
+                    **snapshot,
+                    "parent_id": segment["parent_id"],
+                    "trajectory_id": segment["trajectory_id"],
+                    "candidate_ref": f"mlp-md.{run[:20]}.{step}",
+                }
+                if key in boundaries and boundaries[key] != reason:
+                    raise MlpError("conflicting_mlp_boundary", candidate["candidate_ref"])
+                if (
+                    key in candidates
+                    and candidates[key][1]["geometry_sha256"] != candidate["geometry_sha256"]
+                ):
+                    raise MlpError("conflicting_mlp_boundary", candidate["candidate_ref"])
+                boundaries[key] = reason
+                candidates[key] = (segment, candidate)
     cost = Decimal(str(budget.cost_per_label))
     limit = min(budget.max_candidates, int(Decimal(str(budget.budget)) // cost))
     frames, eligible, seen, previous = [], [], set(), {}
@@ -305,8 +342,8 @@ def plan_relabel_candidates(
             previous_times.setdefault(frame["source"]["task_ref"], []).append(frame["time_fs"])
     excluded_previous = 0
     excluded_holdout = 0
-    for (run, _), (segment, candidate) in sorted(
-        candidates.items(), key=lambda item: (item[0][1], item[0][0])
+    for (run, step), (segment, candidate) in sorted(
+        candidates.items(), key=lambda item: (item[0] not in boundaries, item[0][1], item[0][0])
     ):
         if not comparison_models and len(frames) == limit:
             break
@@ -362,6 +399,8 @@ def plan_relabel_candidates(
             "filename": f"{frame_id}.extxyz",
             "import_status": "needs_dft_label",
         }
+        if (run, step) in boundaries:
+            proposal["selection_reason"] = boundaries[(run, step)]
         if comparison_models:
             eligible.append(proposal)
         else:
@@ -370,7 +409,9 @@ def plan_relabel_candidates(
         previous[run] = candidate["time_fs"]
     comparison = None
     if comparison_models:
-        frames, comparison = _select_by_disagreement(eligible, comparison_models, budget, limit)
+        frames, comparison = _select_by_disagreement(
+            eligible, comparison_models, budget, limit, local
+        )
     return {
         "status": "ok" if frames else "empty",
         "schema_version": AIMD_SCHEMA,
@@ -396,13 +437,13 @@ def _coverage_order(rows):
     groups = Counter()
     ranked = []
     for row in rows:
-        trajectory = row["trajectory_id"]
+        trajectory = (row["parent_id"], row["trajectory_id"])
         ranked.append((groups[trajectory], row))
         groups[trajectory] += 1
     return [row for _, row in sorted(ranked, key=lambda item: item[0])]
 
 
-def _select_by_disagreement(eligible, models, budget, limit):
+def _select_by_disagreement(eligible, models, budget, limit, local=None):
     import numpy as np
 
     from chem_compute_ml.mlp_fitting import score_mlp_frames
@@ -413,7 +454,9 @@ def _select_by_disagreement(eligible, models, budget, limit):
         raise MlpError("relabel_comparison_models_must_be_distinct_and_match_state")
     if not states[0] or any(row["electronic_state"] != states[0] for row in eligible):
         raise MlpError("relabel_comparison_state_mismatch")
-    pool = _coverage_order(eligible)[: budget.max_scored_candidates] if limit else []
+    boundary = [row for row in eligible if row.get("selection_reason")]
+    scoreable = [row for row in eligible if row.get("selection_reason") != "rejected_support_exit"]
+    pool = _coverage_order(scoreable)[: budget.max_scored_candidates] if limit else []
     diagnostics = {
         "model_sha256": shas,
         "eligible": len(eligible),
@@ -423,9 +466,12 @@ def _select_by_disagreement(eligible, models, budget, limit):
         "predictions_evaluated": 0,
         "candidates_with_full_comparison": 0,
         "failures": {},
+        "support_boundary_frames": len(boundary),
+        "excluded_near_duplicates": 0,
+        "uncertainty_calibration": "not_assessed",
     }
     if not pool:
-        return [], diagnostics
+        return boundary[:limit], diagnostics
     geometries = [_geometry(row["geometry"]) for row in pool]
     by_model = []
     for model, sha in models:
@@ -447,22 +493,68 @@ def _select_by_disagreement(eligible, models, budget, limit):
         disagreement = float(np.sqrt(np.mean(np.var(forces, axis=0))))
         ranked.append({**row, "force_disagreement_ev_per_angstrom": disagreement})
     diagnostics["candidates_with_full_comparison"] = len(ranked)
+    if local is not None:
+        anchors = defaultdict(list)
+        for row in ranked:
+            if (
+                row["force_disagreement_ev_per_angstrom"]
+                >= local.force_disagreement_ev_per_angstrom
+            ):
+                anchors[row["source"]["task_ref"]].append(row["step"])
+        diagnostics["disagreement_trigger_steps"] = sum(map(len, anchors.values()))
+        selected_ids = {row["frame_id"] for row in boundary}
+        ranked = [
+            {**row, "selection_reason": "disagreement_window"}
+            for row in ranked
+            if row["frame_id"] not in selected_ids
+            and any(
+                abs(row["step"] - step) <= local.window_steps
+                for step in anchors[row["source"]["task_ref"]]
+            )
+        ]
     ordered = _coverage_order(
         sorted(ranked, key=lambda row: -row["force_disagreement_ev_per_angstrom"])
     )
     selected = []
     times = defaultdict(list)
-    for row in ordered:
+    selected_geometries = defaultdict(list)
+    for row in [*boundary, *ordered]:
         run = row["source"]["task_ref"]
         time = row["time_fs"]
-        if any(abs(time - old) < budget.minimum_spacing_fs for old in times[run]):
+        if row.get("selection_reason") not in {
+            "before_support_exit",
+            "rejected_support_exit",
+        } and any(abs(time - old) < budget.minimum_spacing_fs for old in times[run]):
             continue
+        if local and local.minimum_geometry_rmsd_angstrom:
+            key = (row["parent_id"], row["trajectory_id"])
+            geometry = _geometry(row["geometry"]).to_ase()
+            if any(
+                _same_trajectory_geometry(old, geometry, local.minimum_geometry_rmsd_angstrom)
+                for old in selected_geometries[key]
+            ):
+                diagnostics["excluded_near_duplicates"] += 1
+                continue
+            selected_geometries[key].append(geometry)
         selected.append(row)
         times[run].append(time)
         if len(selected) == limit:
             break
-    diagnostics["uncertainty_calibration"] = "not_assessed"
     return selected, diagnostics
+
+
+def _same_trajectory_geometry(first, second, threshold):
+    """Compare centered, atom-aligned periodic displacements within a fixed cell."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    if not np.array_equal(first.numbers, second.numbers) or not np.allclose(
+        first.cell, second.cell, rtol=0, atol=1e-8
+    ):
+        return False
+    displacement, _ = find_mic(second.positions - first.positions, first.cell, first.pbc)
+    centered = displacement - displacement.mean(axis=0)
+    return float(np.sqrt(np.mean(np.sum(centered * centered, axis=1)))) < threshold
 
 
 def relabel_extxyz(frames):

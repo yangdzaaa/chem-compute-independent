@@ -368,8 +368,14 @@ async def _wire_flow(project, evidence, import_req):
         assert scored["status"] == "ok", scored
         assert scored["records_count"] == scored["loads"] == 1
 
-        for ensemble in ("nve", "nvt"):
+        for ensemble, seed in (("nve", 17), ("nve", 42), ("nvt", 17), ("nvt", 42)):
             request = _dynamics(model, ensemble)
+            request["settings"].update(
+                seed=seed,
+                initial_momenta_ase=None,
+                initial_temperature_k=120,
+                record_stress=True,
+            )
             first = await call(request)
             continued = await call({**request, "previous": first["receipt"]})
             whole = await call({**request, "steps": 10})
@@ -386,6 +392,10 @@ async def _wire_flow(project, evidence, import_req):
                 "used_for_thermostat": ensemble == "nvt",
             }
             assert first["random_state"]["restored"] is False
+            assert continued["momenta_restored"] and not first["momenta_restored"]
+            assert continued["expected_sampled_frames"] == continued["frames_count"] == 5
+            if ensemble == "nve":
+                assert continued["max_nve_abs_drift_ev_per_mobile_atom"] < 0.001
             page = await call(
                 {
                     "operation": "inspect",
@@ -401,6 +411,9 @@ async def _wire_flow(project, evidence, import_req):
                 a.info["md_step"]
                 for a in read(io.StringIO(page["value"]["extxyz"]), ":", format="extxyz")
             ] == [7, 8]
+        # Match the original restart identity for the rest of the fixture.
+        first = await call(_dynamics(model, "nvt"))
+        continued = await call({**_dynamics(model, "nvt"), "previous": first["receipt"]})
 
         helper = runpy.run_path(str(ROOT / "packages/chem_compute_core/tests/_mcp_test_helpers.py"))
         example = helper["skill_example"](
@@ -497,6 +510,7 @@ async def _wire_flow(project, evidence, import_req):
             feedback=plan["receipt"],
             base_index=52,
         )
+        second_batch["bindings"][0]["sample_weight"] = 2.5
         combined = await call({**second_batch, "previous_import": labels["receipt"]})
         assert combined["status"] == "ok" and combined["frames_count"] == 2
         assert (await call({**second_batch, "previous_import": labels["receipt"]}))["reused"]
@@ -594,6 +608,34 @@ async def _wire_flow(project, evidence, import_req):
         assert round_two["training_frames"] == 4
         assert round_two["model_sha256"] != model["model_sha256"]
         descendant = {"receipt": round_two["receipt"], "model_sha256": round_two["model_sha256"]}
+        paired = await call(
+            {
+                "operation": "validate",
+                "model": descendant,
+                "frames": {"imports": [external["receipt"]]},
+                "previous_evaluation": independent["receipt"],
+            }
+        )
+        assert paired["status"] == "partial", paired
+        details = await call(
+            {
+                "operation": "inspect",
+                "receipt": paired["receipt"],
+                "section": "generation_comparison",
+            },
+            inspect=True,
+        )
+        assert details["value"]["status_counts"] == {"ok_to_ok": 1, "blocked_to_blocked": 1}
+        assert details["value"]["frames"]["items"][0]["label_sha256"]
+        audit = await call(
+            {
+                "operation": "inspect",
+                "receipt": round_two["receipt"],
+                "section": "label_audit",
+            },
+            inspect=True,
+        )
+        assert sum(item["sample_weight"] == 2.5 for item in audit["value"]["items"]) == 1
         exploration = _dynamics(descendant, "nvt")
         exploration["settings"].update(trajectory_id="disagreement-coverage", seed=11)
         exploration = await call(exploration)
@@ -636,6 +678,29 @@ async def _wire_flow(project, evidence, import_req):
         }
         assert all(row["force_disagreement_ev_per_angstrom"] >= 0 for row in selected_frames)
         assert (await call(plan_example["request"]))["reused"]
+        high_threshold = await call(
+            {
+                **plan_example["request"],
+                "local": {
+                    **plan_example["request"]["local"],
+                    "force_disagreement_ev_per_angstrom": 1e6,
+                },
+            }
+        )
+        assert high_threshold["status"] == "empty"
+        assert high_threshold["manifest"]["comparison"]["disagreement_trigger_steps"] == 0
+        dense = await call(
+            {
+                **plan_example["request"],
+                "segments": [exploration["receipt"]],
+                "local": {
+                    **plan_example["request"]["local"],
+                    "minimum_geometry_rmsd_angstrom": 0.1,
+                },
+            }
+        )
+        assert dense["manifest"]["frames_count"] == 1
+        assert dense["manifest"]["comparison"]["excluded_near_duplicates"] > 0
         failed_label = _label(selected_frames[0], 122)
         failed_label["scf_status"] = "failed"
         selection_manifest = {"schema_version": AIMD_SCHEMA, "frames": selected_frames}
@@ -669,6 +734,23 @@ async def _wire_flow(project, evidence, import_req):
         assert {row["frame_id"] for row in replacement_page["value"]["items"]}.isdisjoint(
             row["frame_id"] for row in selected_frames
         )
+        chosen = max(selected_frames, key=lambda row: row["force_disagreement_ev_per_angstrom"])
+        labeled_disagreement = _import(
+            project,
+            {"schema_version": AIMD_SCHEMA, "frames": [chosen]},
+            ["train"],
+            filename="weighted-disagreement.json",
+            feedback=diversified["receipt"],
+            base_index=124,
+        )
+        labeled_disagreement["bindings"][0]["sample_weight"] = 3
+        bad_electronic_state = deepcopy(labeled_disagreement)
+        bad_electronic_state["bindings"][0]["electronic_state"] = {"charge": 1, "multiplicity": 2}
+        assert (await call(bad_electronic_state))["code"] == (
+            "aimd_feedback_identity_or_training_split_mismatch"
+        )
+        weighted = await call(labeled_disagreement)
+        assert weighted["status"] == "partial" and weighted["frames_count"] == 1
         invalid_models = {**plan_example["request"], "comparison_models": [model, model]}
         assert (await call(invalid_models))[
             "code"
@@ -722,6 +804,7 @@ async def _wire_flow(project, evidence, import_req):
         denied = await call(third)
         assert denied["code"] == "fine_tune_overlaps_prior_holdout"
         third["frames"]["imports"][0] = combined["receipt"]
+        third["frames"]["imports"].append(weighted["receipt"])
         changed_zero = {
             **third,
             "settings": {**third["settings"], "atomic_reference_ev": {"Na": -1, "Cl": -1}},
@@ -731,6 +814,18 @@ async def _wire_flow(project, evidence, import_req):
         assert (
             fitted_third["status"] == "ok"
             and fitted_third["model_sha256"] != descendant["model_sha256"]
+        )
+        audit_third = await call(
+            {
+                "operation": "inspect",
+                "receipt": fitted_third["receipt"],
+                "section": "label_audit",
+            },
+            inspect=True,
+        )
+        assert any(
+            row["frame_id"] == chosen["frame_id"] and row["sample_weight"] == 3
+            for row in audit_third["value"]["items"]
         )
         third_model = {
             "receipt": fitted_third["receipt"],
@@ -757,6 +852,45 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert failure["code"] == "invalid_weight_encoding"
         assert "receipt" not in failure
+        fallback = await call(replay_request)
+        assert fallback["reused"] and fallback["model_sha256"] == model["model_sha256"]
+
+        boundary_request = _dynamics(model, "nvt")
+        boundary_request["settings"]["geometry"]["positions_angstrom"][1][0] = 3.12995
+        boundary_request["settings"].update(
+            capture_boundary=True,
+            candidate_stride=None,
+            record_stress=True,
+            timestep_fs=0.3,
+            trajectory_id="support-exit",
+            initial_momenta_ase=[[0, 0, 0], [2.5, 0, 0]],
+        )
+        stopped = await call(boundary_request)
+        assert stopped["status"] == "stopped", stopped
+        assert stopped["stop"]["code"] == "neighbor_distance_outside_training_domain"
+        boundary_plan = {
+            **plan_example["request"],
+            "segments": [stopped["receipt"]],
+            "comparison_models": [model, descendant],
+            "local": plan_example["request"]["local"],
+        }
+        after_exit = await call(boundary_plan)
+        assert after_exit["manifest"]["comparison"]["support_boundary_frames"] == 2
+        boundary_page = await call(
+            {
+                "operation": "inspect",
+                "receipt": after_exit["receipt"],
+                "section": "manifest_frames",
+            },
+            inspect=True,
+        )
+        assert [row["selection_reason"] for row in boundary_page["value"]["items"]] == [
+            "before_support_exit",
+            "rejected_support_exit",
+        ]
+        points = boundary_page["value"]["items"]
+        assert points[0]["step"] == stopped["end_step"]
+        assert points[1]["step"] == stopped["stop"]["rejected_step"]
         trajectory_request = _dynamics(third_model, "nvt")
         trajectory_request["settings"].update(timestep_fs=0.02, candidate_stride=None)
         large = await call({**trajectory_request, "steps": 500})
@@ -787,10 +921,14 @@ async def _wire_flow(project, evidence, import_req):
             **plan_example["request"],
             "segments": [modified_segment["receipt"], exploration["receipt"]],
         }
-        return large["receipt"], cross_process_plan
+        tail_request = {**_dynamics(model, "nvt"), "previous": first["receipt"], "steps": 3}
+        tail = await call(tail_request)
+        assert tail["end_step"] == 8 and tail["momenta_restored"]
+        Path(tail["receipt"]["path"]).unlink()
+        return large["receipt"], cross_process_plan, tail_request, tail
 
 
-async def _read_large_trajectory(project, evidence, receipt, plan):
+async def _read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail):
     from mcp.client.stdio import stdio_client
 
     from mcp import ClientSession, StdioServerParameters
@@ -818,6 +956,7 @@ async def _read_large_trajectory(project, evidence, receipt, plan):
         assert schema.structuredContent["tools"][0]["annotations"]["readOnlyHint"]
         ready = perf_counter()
         offset, steps = 0, []
+        response_bytes = []
         while offset is not None:
             reply = await client.call_tool(
                 "chem_compute_call_tool",
@@ -838,13 +977,16 @@ async def _read_large_trajectory(project, evidence, receipt, plan):
                 },
             )
             page = reply.structuredContent["result"]["value"]
+            response_bytes.append(len(json.dumps(page)))
             assert page["total"] == 501 and len(page["items"]) <= 128
             steps.extend(row["step"] for row in page["items"])
             offset = page["next_offset"]
         assert steps == list(range(501))
+        assert max(response_bytes) < 256_000
         print(
             f"MLP reader fresh process and discovery {ready - started:.3f}s; "
-            f"501 frames in four pages {perf_counter() - ready:.3f}s"
+            f"501 frames in four pages {perf_counter() - ready:.3f}s, "
+            f"largest page {max(response_bytes)} bytes"
         )
         async with (
             stdio_client(server) as (reader2, writer2),
@@ -892,6 +1034,19 @@ async def _read_large_trajectory(project, evidence, receipt, plan):
                 f"MLP cross-process changed segment {cold:.3f}s, reuse {perf_counter() - started:.3f}s; "
                 f"{counts['model_loads']} model loads and {counts['predictions_attempted']} prediction attempts"
             )
+            recovery = {
+                **tool_request,
+                "arguments": {**tool_request["arguments"], "request": tail_request},
+            }
+            recovered_reply = await other.call_tool("chem_compute_call_tool", recovery)
+            recovered = recovered_reply.structuredContent["result"]
+            assert recovered["status"] == "ok" and not recovered["reused"]
+            assert recovered["segment_start_step"] == 5 and recovered["completed_steps"] == 3
+            assert recovered["checkpoint_sha256"] == lost_tail["checkpoint_sha256"]
+            assert recovered["frames_sha256"] == lost_tail["frames_sha256"]
+            replay_reply = await client.call_tool("chem_compute_call_tool", recovery)
+            assert replay_reply.structuredContent["result"]["receipt"] == recovered["receipt"]
+            assert replay_reply.structuredContent["result"]["reused"]
 
 
 def test_source_stdio_mlp_full_workflow(tmp_path):
@@ -906,8 +1061,8 @@ def test_source_stdio_mlp_full_workflow(tmp_path):
         filename="labels.json",
         stress=True,
     )
-    receipt, plan = asyncio.run(_wire_flow(project, evidence, request))
-    asyncio.run(_read_large_trajectory(project, evidence, receipt, plan))
+    receipt, plan, tail_request, lost_tail = asyncio.run(_wire_flow(project, evidence, request))
+    asyncio.run(_read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail))
 
 
 def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):

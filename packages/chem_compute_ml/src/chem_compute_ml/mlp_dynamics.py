@@ -46,6 +46,8 @@ class DynamicsRequest(MlpInput):
     friction_per_fs: Annotated[FiniteFloat, Field(gt=0, le=0.5)] | None = None
     sample_stride: Stride = 1
     candidate_stride: Stride | None = None
+    capture_boundary: bool = Field(default=False, exclude_if=lambda value: not value)
+    record_stress: bool = Field(default=False, exclude_if=lambda value: not value)
     max_active_force_ev_per_angstrom: Positive
     max_step_displacement_angstrom: Positive
     max_temperature_k: Positive
@@ -200,12 +202,31 @@ def _observation(atoms, spec, step, initial_energy=None):
 
 
 def _sample(atoms, observation, spec):
-    return {
+    result = {
         **observation,
         "geometry": MlpGeometry.from_ase(atoms).model_dump(mode="json"),
         "geometry_sha256": geometry_key(atoms),
         "momenta_ase": atoms.get_momenta().tolist(),
         "fixed_indices": list(spec.fixed_indices),
+    }
+    if spec.record_stress:
+        import numpy as np
+
+        stress = atoms.get_stress(voigt=True, apply_constraint=False, include_ideal_gas=False)
+        if not np.isfinite(stress).all():
+            raise MlpError("nonfinite_dynamics_stress")
+        result["stress_tensile_ev_per_angstrom3"] = stress.tolist()
+    return result
+
+
+def _boundary_geometry(atoms, step, spec):
+    geometry = MlpGeometry.from_ase(atoms)
+    geometry.to_ase()
+    return {
+        "step": step,
+        "time_fs": step * spec.timestep_fs,
+        "geometry": geometry.model_dump(mode="json"),
+        "geometry_sha256": geometry_key(atoms),
     }
 
 
@@ -313,6 +334,7 @@ def _run_segment(
     saved_rng = Pcg64State.from_rng(rng)
     integrator = _integrator(atoms, spec, rng)
     stop = None
+    boundary = None
     max_drift = observation["nve_abs_drift_ev_per_mobile_atom"]
     for step in range(step_start + 1, step_start + segment_steps + 1):
         try:
@@ -328,8 +350,20 @@ def _run_segment(
                     max_displacement if math.isfinite(max_displacement) else None,
                 )
             observation = _observation(atoms, spec, step, initial_energy)
+            sample_frame = step % spec.sample_stride == 0
+            sample_candidate = (
+                spec.candidate_stride is not None and step % spec.candidate_stride == 0
+            )
+            snapshot = (
+                _sample(atoms, observation, spec) if sample_frame or sample_candidate else None
+            )
         except (ValueError, RuntimeError, OverflowError, FloatingPointError) as exc:
             stop = {**_failure(exc, "integrate"), "rejected_step": step}
+            if spec.capture_boundary and stop["code"].endswith("_outside_training_domain"):
+                try:
+                    boundary = _boundary_geometry(atoms, step, spec)
+                except ValueError:
+                    stop["boundary_geometry_unavailable"] = True
             break
         accepted_positions = atoms.get_positions()
         accepted_momenta = atoms.get_momenta()
@@ -337,14 +371,10 @@ def _run_segment(
         saved_rng = Pcg64State.from_rng(rng)
         if max_drift is not None:
             max_drift = max(max_drift, observation["nve_abs_drift_ev_per_mobile_atom"])
-        sample_frame = step % spec.sample_stride == 0
-        sample_candidate = spec.candidate_stride is not None and step % spec.candidate_stride == 0
-        if sample_frame or sample_candidate:
-            snapshot = _sample(atoms, observation, spec)
-            if sample_frame:
-                frames.append(snapshot)
-            if sample_candidate:
-                candidates.append(_label_candidate(snapshot, spec, run_sha, model_sha))
+        if sample_frame:
+            frames.append(snapshot)
+        if sample_candidate:
+            candidates.append(_label_candidate(snapshot, spec, run_sha, model_sha))
     if stop is not None:
         atoms.set_positions(accepted_positions, apply_constraint=False)
         atoms.set_momenta(accepted_momenta, apply_constraint=False)
@@ -359,6 +389,12 @@ def _run_segment(
         rng_state=saved_rng,
     ).model_dump(mode="json")
     completed = new_checkpoint["step"] - step_start
+    expected_frames = (
+        new_checkpoint["step"] // spec.sample_stride - step_start // spec.sample_stride
+    )
+    expected_frames += int(step_start == 0)
+    if len(frames) != expected_frames:
+        raise MlpError("mlp_dynamics_sample_count_mismatch")
     elapsed = perf_counter() - started
     return {
         "status": "stopped" if stop else "ok",
@@ -374,6 +410,9 @@ def _run_segment(
         "segment_start_step": step_start,
         "end_step": new_checkpoint["step"],
         "completed_steps": completed,
+        "sample_stride": spec.sample_stride,
+        "expected_sampled_frames": expected_frames,
+        "boundary": boundary,
         "frames": frames,
         "frames_sha256": digest(frames),
         "relabel_candidates": candidates,
@@ -385,6 +424,7 @@ def _run_segment(
             "restored": step_start > 0 or checkpoint is not None,
             "used_for_thermostat": spec.ensemble == "nvt",
         },
+        "momenta_restored": checkpoint is not None,
         "last_good": last_good,
         "max_nve_abs_drift_ev_per_mobile_atom": max_drift,
         "runtime_versions": versions,

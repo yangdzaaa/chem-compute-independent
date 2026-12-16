@@ -261,6 +261,8 @@ def _label_audit(row, labels, reference_ev):
         "canonical_force_sha256": digest(forces.tolist()),
         "label_to_geometry": row.label_to_geometry,
         "input_stress_sign": row.stress_sign,
+        "input_force_unit": row.force_unit,
+        "sample_weight": row.sample_weight,
         "input_stress_unit": row.stress_unit,
         "stress_tensile_ev_per_angstrom3": None
         if stress is None
@@ -336,7 +338,7 @@ def _train(request, model, prepared, torch):
     for _ in range(request.epochs):
         loss_sum = 0.0
         for index in rng.permutation(len(prepared)):
-            graph, target_e, forces, stress = prepared[index]
+            graph, target_e, forces, stress, sample_weight = prepared[index]
             optimizer.zero_grad(set_to_none=True)
             predicted = model([graph], task="efs" if request.stress_weight else "ef")
             loss = (predicted["e"][0] - target_e).square()
@@ -344,6 +346,7 @@ def _train(request, model, prepared, torch):
             if request.stress_weight:
                 predicted_stress = predicted["s"][0] / STRESS_GPA_PER_EV_ANGSTROM3
                 loss = loss + request.stress_weight * (predicted_stress - stress).square().mean()
+            loss = loss * sample_weight
             if not torch.isfinite(loss):
                 raise MlpError("nonfinite_training_loss")
             loss.backward()
@@ -413,7 +416,7 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_ho
             model = _new_model(torch, chgnet, spec.seed)
         prepared, compositions, volumes = [], [], []
         pair_samples = defaultdict(lambda: defaultdict(list))
-        for _, (atoms, energy, forces, stress) in train:
+        for row, (atoms, energy, forces, stress) in train:
             pairs = _check_structure(atoms, spec.min_distance_angstrom)
             structures = composition(atoms)
             for pair, distance in pairs.items():
@@ -427,6 +430,7 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_ho
                     (energy - _reference_energy(atoms, references)) / len(atoms),
                     torch.tensor(forces, dtype=torch.float32),
                     None if stress is None else torch.tensor(stress, dtype=torch.float32),
+                    row.sample_weight,
                 )
             )
         stage = "train"
@@ -509,7 +513,7 @@ def _check_independence(payload, frames):
             raise MlpError("evaluation_overlaps_prior_dataset", frame.frame_id)
 
 
-def validate_mlp(artifact, expected_sha256, frames):
+def validate_mlp(artifact, expected_sha256, frames, *, previous=None):
     """Evaluate a saved model against separately provided independent labeled frames."""
     try:
         if not 1 <= len(frames) <= 128:
@@ -521,13 +525,32 @@ def validate_mlp(artifact, expected_sha256, frames):
         payload = PotentialArtifact.model_validate(artifact)
         if lineage != _lineage(payload):
             raise MlpError("evaluation_reference_mismatch")
-        _check_independence(payload, rows)
+        evaluation_sha = digest([row.model_dump(mode="json") for row in rows])
+        if previous is not None and previous.get("evaluation_sha256") != evaluation_sha:
+            raise MlpError("mlp_generation_evaluation_dataset_mismatch")
+        if previous is not None and previous.get("model_sha256") != payload.previous_model_sha256:
+            raise MlpError("mlp_evaluation_not_previous_generation")
+        protected_keys = set(payload.held_out_geometry_sha256)
+        protected_groups = set(payload.held_out_groups)
+        # A pinned ancestor evaluation can be repeated on explicitly protected holdouts.
+        _check_independence(
+            payload,
+            [
+                row
+                for row in rows
+                if previous is None
+                or not set(frame_groups(row)) <= protected_groups
+                or split_geometry_key(row.geometry.to_ase()) not in protected_keys
+            ],
+        )
         calculator = load_mlp_calculator(artifact, expected_sha256)
         result = _evaluate(calculator, [(row, canonical_labels(row)) for row in rows])
+        if previous is not None:
+            result["generation_comparison"] = _compare_generations(result["records"], previous)
         return {
             **result,
             "model_sha256": expected_sha256,
-            "evaluation_sha256": digest([row.model_dump(mode="json") for row in rows]),
+            "evaluation_sha256": evaluation_sha,
             "holdout_identity": {
                 "groups": sorted(groups),
                 "geometry_sha256": sorted(geometries),
@@ -535,6 +558,45 @@ def validate_mlp(artifact, expected_sha256, frames):
         }
     except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
         return _failure(exc, "independent_evaluation")
+
+
+def _compare_generations(records, previous):
+    old_records = {row["frame_id"]: row for row in previous["records"]}
+    compared = []
+    metrics = (
+        "energy_error_ev_per_atom",
+        "force_rmse_ev_per_angstrom",
+        "stress_rmse_ev_per_angstrom3",
+    )
+    if len(old_records) != len(records) or len(old_records) != len(previous["records"]):
+        raise MlpError("mlp_generation_evaluation_dataset_mismatch")
+    for row in records:
+        old = old_records.get(row["frame_id"])
+        if old is None or old.get("label_sha256") != row["label_sha256"]:
+            raise MlpError("mlp_generation_evaluation_dataset_mismatch", row["frame_id"])
+        delta = {
+            key: abs(row[key]) - abs(old[key])
+            for key in metrics
+            if row.get(key) is not None and old.get(key) is not None
+        }
+        compared.append(
+            {
+                "frame_id": row["frame_id"],
+                "label_sha256": row["label_sha256"],
+                "previous_status": old["status"],
+                "current_status": row["status"],
+                "previous_code": old.get("code"),
+                "current_code": row.get("code"),
+                "absolute_error_delta": delta,
+            }
+        )
+    return {
+        "previous_model_sha256": previous["model_sha256"],
+        "status_counts": dict(
+            Counter(f"{row['previous_status']}_to_{row['current_status']}" for row in compared)
+        ),
+        "frames": compared,
+    }
 
 
 def _prediction(atoms, calculator):
@@ -562,6 +624,7 @@ def _evaluate(calculator, rows):
             "parent_id": row.parent_id,
             "trajectory_id": row.trajectory_id,
             "evidence_kind": row.source.evidence_kind,
+            "label_sha256": digest(row.model_dump(mode="json")),
         }
         strata = [
             ("overall", None),
@@ -612,6 +675,10 @@ def _evaluate(calculator, rows):
                 "status": "ok",
                 "support": "within_support",
                 "energy_error_ev_per_atom": e,
+                "force_rmse_ev_per_angstrom": float(np.sqrt(np.mean(f * f))),
+                "stress_rmse_ev_per_angstrom3": None
+                if s is None
+                else float(np.sqrt(np.mean(s * s))),
             }
         )
     summaries = {}
