@@ -101,6 +101,42 @@ def test_coverage_barrier_preserves_detailed_balance(competition):
     assert plan(competition, "microkinetics")["status"] == "BLOCK"
 
 
+def test_potential_interpolation(competition):
+    from copy import deepcopy
+
+    first = dict(
+        potential_v=0.0,
+        surface_ev={key: 0.0 for key in competition["initial"]},
+        transition_ev={step["ts"]: step["forward_barrier_ev"] for step in competition["steps"]},
+        evidence="grand energy at zero",
+    )
+    second = deepcopy(first)
+    second.update(potential_v=1.0, evidence="grand energy at one volt")
+    second["surface_ev"]["CO*"] = 0.08
+    second["transition_ev"]["tsC"] = 0.86
+    config = dict(
+        model="linear_grand_free_energy_interpolation",
+        potential_v=0.5,
+        reference_potential_v=0.0,
+        potential_scale="SHE",
+        temperature_k=300.0,
+        method_profile="test",
+        reference_state="fixture-1bar",
+        points=[first, second],
+    )
+    competition["potential_response"] = config
+    out = run(competition)
+    ratio = 2 * math.exp(-0.04 / (8.617333262e-5 * 300))
+    assert out["coverage"]["CO*"] == pytest.approx(ratio / (2 + ratio))
+    assert out["rates"][0]["forward_barrier_ev"] == pytest.approx(0.81)
+    assert out["rates"][0]["reverse_barrier_ev"] == pytest.approx(0.77)
+    config["potential_v"] = 1.1
+    assert plan(competition, "microkinetics")["status"] == "BLOCK"
+    config["potential_v"] = 0.5
+    first["transition_ev"]["tsC"] += 0.01
+    assert plan(competition, "microkinetics")["status"] == "BLOCK"
+
+
 def test_two_pools(competition):
     competition["pools"]["X"] = 0.2
     competition["initial"]["X"] = 0.2

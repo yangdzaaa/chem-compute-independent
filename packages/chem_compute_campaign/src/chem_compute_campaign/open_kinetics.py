@@ -350,6 +350,15 @@ def open_transient(data, *, integrate_flux=False):
         return dict(
             open_transient(request, integrate_flux=integrate_flux), molecular_thermal=evidence
         )
+    if "potential_response" in data:
+        from .kinetic_conditions import potential_response
+
+        if "che" in data or any("neb" in s for s in data.get("steps", [])):
+            raise ValueError("potential_energy_grid_cannot_reapply_CHE_or_NEB")
+        request, evidence = potential_response(data)
+        return dict(
+            open_transient(request, integrate_flux=integrate_flux), potential_response=evidence
+        )
     if "che" in data:
         from .kinetic_conditions import condition
 
