@@ -136,6 +136,8 @@ def test_cross_process_readback(tmp_path, monkeypatch):
     import csv
     import io
     import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
     from test_electronic_survey import optical_inputs
@@ -144,16 +146,32 @@ def test_cross_process_readback(tmp_path, monkeypatch):
     args = optical_inputs(tmp_path)
     args["dos_batch"]["persistent_cache"] = True
 
-    def read():
-        server = start_mcp_server("electronic-post")
+    def read(barrier=None):
+        server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
         try:
             initialize_mcp(server)
-            return call_mcp_tool(server, "sumo_band_dos_render", args, 4)
+            assert "electronic-post" in call_mcp_tool(
+                server, "chem_compute_list_servers", {"compact": True}, 2
+            )["servers"]
+            schema = call_mcp_tool(server, "chem_compute_list_tools", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+            }, 3)
+            assert "persistent_cache" in schema["tools"][0]["inputSchema"]["properties"]["dos_batch"]["properties"]
+            if barrier:
+                barrier.wait(timeout=20)
+            call = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, 4)
+            assert call["handler_executed"], call["error"]
+            return call["result"]
         finally:
             server.kill()
             server.wait()
 
-    first = read()
+    barrier = Barrier(2)
+    with ThreadPoolExecutor(2) as executor:
+        p1, p2 = [executor.submit(read, barrier) for _ in range(2)]
+        first, second = p1.result(timeout=45), p2.result(timeout=45)
     ds = first["dataset"]
     cols = ds["feature_columns"]
     assert len(cols) == 23
@@ -175,6 +193,8 @@ def test_cross_process_readback(tmp_path, monkeypatch):
     hot = read()
     assert hot["dataset"] == ds
     hits = hot["dataset_summary"]["disk_hits"]
+    assert second["dataset"] == ds
+    assert sum(reply["dataset_summary"]["disk_hits"] for reply in (first, second)) == hits
     path = tmp_path / "2" / "slab"
     original = path.read_bytes()
     stat = path.stat()
@@ -205,6 +225,43 @@ def test_cross_process_readback(tmp_path, monkeypatch):
     restored = read()
     assert restored["dataset"] == ds
     assert restored["dataset_summary"]["disk_hits"] == hits
+
+
+def test_persistent_cache_recovers_interrupted_writer(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    cache = load_mcp_module("servers.electronic_cache").ElectronicCache()
+    script = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from servers.electronic_cache import ElectronicCache
+def interrupted():
+    print("locked", flush=True)
+    time.sleep(30)
+    raise RuntimeError("interruption injection failed")
+ElectronicCache().get(["interrupted"], interrupted)
+"""
+    router = Path(__file__).resolve().parents[3] / "tools" / "mcp"
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(router)],
+        stdout=subprocess.PIPE, env=os.environ,
+    ) as proc:
+        try:
+            assert proc.stdout.readline().strip() == b"locked"
+            assert not list(cache.directory.glob("*.json"))
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+    value = '{"recovered": true}'
+    assert cache.get(["interrupted"], lambda: value) == value
+    (entry,) = cache.directory.glob("*.json")
+    entry.write_text('{"json":')
+    assert cache.get(["interrupted"], lambda: value) == value
+    assert cache.get(["interrupted"], lambda: pytest.fail("valid entry was recomputed")) == value
 
 
 def test_nonuniform_cross_fermi():
