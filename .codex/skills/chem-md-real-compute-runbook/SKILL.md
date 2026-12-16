@@ -195,6 +195,22 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 同一 CV、时间窗、分箱和分块设置下，`sources[].histograms_reused` 标记已复用的窗直方图。未变化时间序列的自相关诊断可通过 `sampling_reused` 确认。改变数据的窗重新分箱并估计有效样本数。在窗口中声明实际温度和 CV 单位，有差异的数据用独立分析。若低于 `min_overlap`，按回执中的窗中心及实测重叠定位缺口。断开时回执给出各连通组的窗中心。补齐采样后带完整窗列表重试。
 
+补窗前可用 `overlap_only=true` 在各副本分别查看连通组和弱重叠。周期缝单独标记，`candidate_center` 是用于检查覆盖的几何中点，新增后仍须检验采样及力常数。`pmf_computed=false` 表明仅完成了重叠检查。[GROMACS WHAM 手册](https://manual.gromacs.org/current/onlinehelp/gmx-wham.html)
+
+PLUMED 良调谐元动力学读取已经生成的 `rbias=V-c(t)`。使用 `colvar_segment_state` 复用已关闭的 COLVAR 段。窗口延长后按新区间重新归一化权重，带入周期缝等价的重复 CV。读 `weight_ess` 检查权重退化，再结合 `source.effective_samples` 查时间相关性。[PLUMED REWEIGHT_METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_e_w_e_i_g_h_t__m_e_t_a_d.html)
+
+```json mcp=md_analysis_bias case=periodic_reweight_resume
+{
+  "edges": [-180, 0, 180],
+  "period": 360,
+  "cv_unit": "deg",
+  "temperature_k": 300,
+  "time_range_ps": [0, 1],
+  "colvar_segment_state": {},
+  "colvar": {"path": "meta.colvar", "cv": "phi", "bias": "metad.rbias", "time_unit": "ps", "cv_unit": "deg", "energy_unit": "kJ/mol"}
+}
+```
+
 ### 界面复验和恢复
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。

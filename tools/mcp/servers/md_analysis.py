@@ -44,6 +44,10 @@ def tools() -> list[ToolSpec]:
                 "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
                 "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
                 "min_overlap":{"type":"number","minimum":0,"maximum":1},
+                "overlap_only": {
+                    "type": "boolean",
+                    "description": "Harmonic WHAM preflight. Return per-replica overlap gaps and candidate window centers without solving a PMF.",
+                },
                 "trajectory_windows":{"type":"array","minItems":2,"maxItems":128,"description":"One XTC/TRR path per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps.","items":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},"step_interval":{"type":"integer","minimum":1},"expected_last_step":{"type":"integer"},"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"}},required=["path","center","k"])},
                 "colvar":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"},"description":"Ordered restart files with matching time, CV and rbias over any overlap."},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
                 "colvar_windows":{"type":"array","minItems":2,"maxItems":64,"items":object_schema({
@@ -55,7 +59,7 @@ def tools() -> list[ToolSpec]:
                 },required=["path","cv","time_unit","center","k"])},
                 "colvar_segment_state": {
                     "type": "object",
-                    "description": "Opt-in reuse of closed COLVAR segments and compatible window histograms. Pass {} initially, then the returned state when updating windows or the time interval.",
+                    "description": "Opt-in reuse of closed COLVAR segments, sampling diagnostics and compatible WHAM histograms. Pass {} initially.",
                 },
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},

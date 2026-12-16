@@ -489,6 +489,42 @@ def test_router(tmp_path):
             )
             assert "overlap" in str(strict_overlap["error"])
             assert "centers" in str(strict_overlap["error"])
+            preview = (
+                await run_cached(
+                    window_added
+                    | dict(
+                        colvar_segment_state=expanded["colvar_segment_state"],
+                        min_overlap=1,
+                        overlap_only=True,
+                    )
+                )
+            )["result"]
+            assert preview["pmf_computed"] is False
+            assert "pmf_kj_mol" not in preview
+            overlap = preview["overlap_diagnostics"][0]
+            assert overlap["status"] == "weak_neighbor_support"
+            assert any(
+                row["seam"] and row["candidate_center"] == -180 for row in overlap["weak_pairs"]
+            )
+            disconnected = (
+                await run_cached(
+                    dict(
+                        edges=[-180, 0, 180],
+                        period=360,
+                        cv_unit="deg",
+                        temperature_k=300,
+                        overlap_only=True,
+                        windows=[
+                            dict(center=-90, k=1, samples=[-90] * 3),
+                            dict(center=90, k=1, samples=[90] * 3),
+                        ],
+                    )
+                )
+            )["result"]
+            assert disconnected["overlap_diagnostics"][0]["connected_center_groups"] == [
+                [-90.0],
+                [90.0],
+            ]
             full_windows = (await run_cached(window_added | dict(colvar_segment_state={})))[
                 "result"
             ]
@@ -530,6 +566,31 @@ def test_router(tmp_path):
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])
             )
+            meta = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_bias", case="periodic_reweight_resume"
+            )
+            initial_meta = tmp_path / meta["colvar"]["path"]
+            continued_meta = tmp_path / "next-meta.colvar"
+            header = "#! FIELDS time phi metad.rbias\n"
+            rbias = float(300 * 0.00831446261815324 * np.log(3))
+            initial_meta.write_text(f"{header}0 -90 0\n1 90 {rbias}\n")
+            continued_meta.write_text(f"{header}1 450 {rbias}\n2 -90 0\n3 90 {rbias}\n")
+            meta["colvar"]["path"] = str(initial_meta)
+            warm_meta = (await run_cached(meta))["result"]
+            longer = meta | dict(
+                time_range_ps=[0, 3],
+                colvar_segment_state=warm_meta["colvar_segment_state"],
+                colvar=dict(meta["colvar"], continuations=[str(continued_meta)]),
+            )
+            refreshed = (await run_cached(longer))["result"]
+            assert refreshed["source"]["duplicates_removed"] == 1
+            assert refreshed["source"]["reused_segments"] == 1
+            assert refreshed["probability_mass"] == pytest.approx([0.25, 0.75])
+            assert refreshed["weight_ess"] == pytest.approx(3.2)
+            continued_meta.write_text(
+                continued_meta.read_text().replace(f"1 450 {rbias}", "1 450 0")
+            )
+            assert "conflicting" in str((await run_cached(longer, expected="error"))["error"])
 
             thermo = dict(
                 time_ps=[1, 2, 3, 4, 5],

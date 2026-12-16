@@ -46,11 +46,13 @@ def _time_limits(request, first, last, name, dtype):
         )
 
 
-def colvar_data(spec, time_range_ps=None, period=None):
+def colvar_data(spec, time_range_ps=None, period=None, cache=None):
     if spec["bias"].split(".")[-1] != "rbias":
         raise ValueError("need rbias = V-c(t), not instantaneous bias")
-    data, identity = _colvar_series(spec, time_range_ps, bias=spec["bias"], period=period)
-    identity.update(_colvar_sampling(data[:, 0], data[:, 1], identity["sha256"], period))
+    data, identity = _colvar_series(
+        spec, time_range_ps, bias=spec["bias"], period=period, cache=cache
+    )
+    _attach_colvar_sampling(data, identity, period, cache)
     w = data[:, 2] * {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
     return dict(samples=data[:, 1].tolist(), rbias_kj_mol=w.tolist()), identity
 
@@ -201,20 +203,22 @@ def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None, cache=N
         if seen.intersection(source["segment_sha256"]):
             raise ValueError("reused COLVAR segment across umbrella windows")
         seen.update(source["segment_sha256"])
-        key = json.dumps(
-            [source[k] for k in ("sha256", "time_range_ps", "cv", "time_unit")] + [period]
-        )
-        diagnostic = cache["previous_sampling"].get(key) if cache is not None else None
-        if cache is not None:
-            source["sampling_reused"] = diagnostic is not None
-        if diagnostic is None:
-            diagnostic = _colvar_sampling(data[:, 0], data[:, 1], source["sha256"], period)
-        if cache is not None:
-            cache["sampling"][key] = diagnostic
-        source.update(diagnostic)
+        _attach_colvar_sampling(data, source, period, cache)
         rows.append({"center": spec["center"], "k": spec["k"], "samples": data[:, 1].tolist()})
         sources.append({**source, "path": spec["path"], "cv_unit": cv_unit})
     return rows, sources
+
+
+def _attach_colvar_sampling(data, source, period, cache):
+    key = json.dumps([source[k] for k in ("sha256", "time_range_ps", "cv", "time_unit")] + [period])
+    diagnostic = cache["previous_sampling"].get(key) if cache is not None else None
+    if cache is not None:
+        source["sampling_reused"] = diagnostic is not None
+    if diagnostic is None:
+        diagnostic = _colvar_sampling(data[:, 0], data[:, 1], source["sha256"], period)
+    if cache is not None:
+        cache["sampling"][key] = diagnostic
+    source.update(diagnostic)
 
 
 def colvar_segment_cache(state):
