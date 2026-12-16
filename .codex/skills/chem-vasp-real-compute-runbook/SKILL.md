@@ -29,6 +29,20 @@ For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary
 
 Keep `observation_version` per path. Supply it as `if_observation_version` on the next call and reuse the preceding metrics when `not_modified=true`. Local router batches accept up to 100 items per call, each with its own path and version. `persistent_cursor=true` reuses parser state under `CHEM_COMPUTE_EVIDENCE_ROOT` across local processes. Check `cursor_restored`, `bytes_read` and `source_modified_at_unix_ns` for resume status, log I/O and freshness. A missing or unusable cursor falls back to parsing the current file. Inspect `first_force_block`, `force_history`, `executed_optimization_settings` and `electronic_cycles` within the reported segment. A partial final line or force block remains pending until it is complete. Use `parse_timeout_seconds` to bound each item's parsing time at chunk boundaries. For a missing log, resolve the collection path through the bound task, then retry the affected item.
 
+Set `prefix_verification="full"` when a writer may modify earlier parsed records while appending. Growth reads and hashes the complete parsed prefix before resuming the parser. If the hash differs, the observer reparses the file. `parsed_prefix_sha256` covers bytes through `complete_line_offset`, excluding a pending line. The default sampled check uses less I/O. `incar_modified_at_unix_ns` tracks the local input file, while `executed_optimization_settings` comes from OUTCAR. In a batch, set `changes_only=true` to omit transport and detail fields for unchanged complete items. Keep the caller's item IDs and versions. Retry missing files individually after collection.
+
+Use the active force from the last complete frame. With mixed selective-dynamics flags the observer projects forces along the frame's lattice directions, using POSCAR until OUTCAR prints the cell. Review `last_electronic_iteration` and `electronic_cycles` for the newest SCF. The total moment is the last value printed in OUTCAR in μB. An OSZICAR ionic row carries its own moment when VASP prints `mag=`.
+
+```json mcp=vasp_parse_outcar_summary case=verified_progress
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true,"persistent_cursor":true,"prefix_verification":"full","changes_only":true}}
+```
+
+Use `ionic_steps=[]` on `vasp_parse_vasprun` for the last closed ionic frame or list up to 20 one-based frame numbers to retain earlier frames. Forces are in eV/Å and positions are fractional. For a complete local directory, enable `compare_local_outputs` to check the last XML frame against OUTCAR, OSZICAR, POSCAR and CONTCAR. Check `output_crosscheck.issues` for source disagreements. If XML is half-written, its last closed calculation remains available for review while final acceptance stays blocked.
+
+```json mcp=vasp_parse_vasprun case=ionic_frames
+{"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true}}
+```
+
 For a single input check call `vasp_validate_input_set` with `compact=true` and the planned `expected_kpoints` including mesh, centering and shift. Read `input_settings` for INCAR, geometry constraints, observed mesh and POTCAR evidence. The remote check requests only four inputs and uses a POTCAR symbol proxy. Verify actual running parameters separately in OUTCAR.
 
 Use `chem_compute_project_*` or the applicable domain tool first for every VASP operation, including read-only probes. For an unfamiliar domain tool, inspect its live schema through `chem_compute_list_tools` and invoke it through `chem_compute_call_tool`. Refresh discovery on schema errors or profile changes. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.

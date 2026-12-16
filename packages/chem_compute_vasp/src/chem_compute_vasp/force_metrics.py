@@ -120,18 +120,19 @@ class ForceMetrics:
     def result(self) -> dict[str, Any]:
         # Never accept an unterminated table at EOF as a complete ionic step.
         values = [math.hypot(*row) for row in self.last or []]
-        active = self._active_norms(self.last or [])
+        final = self.history[-1] if self.history else {}
+        active = final.get("active_max_force_ev_per_ang")
         return {
             "max_force_ev_per_ang": max(values) if values else self.summary_force,
-            "active_max_force_ev_per_ang": max(active) if active else None,
+            "active_max_force_ev_per_ang": active,
             "max_force_atom_1based": values.index(max(values)) + 1 if values else None,
-            "active_max_force_atom_1based": active.index(max(active)) + 1 if active else None,
+            "active_max_force_atom_1based": final.get("active_max_force_atom_1based"),
             "historical_max_force_ev_per_ang": self.peak,
             "complete_force_blocks": self.steps,
             "force_row_count": len(self.last or []),
             "latest_force_block_complete": self.latest_complete,
             "force_scope": "final_complete_block",
-            "active_force_available": bool(active),
+            "active_force_available": active is not None,
             "active_atom_count": sum(any(row) for row in self.mask) if self.mask is not None else None,
             "active_degrees_of_freedom": sum(sum(row) for row in self.mask) if self.mask is not None else None,
             "force_history_schema_version": "chem.compute.vasp.outcar-force-history.v1",
