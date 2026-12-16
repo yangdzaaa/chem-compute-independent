@@ -612,7 +612,32 @@ Declare `window_complete=false` for an incomplete workflow accounting window. Ea
 
 For Slurm allocation receipts, GPU hours use the explicit aggregate `gres/gpu` in `AllocTRES` multiplied by `ElapsedRaw` in seconds and divided by 3600. An absent aggregate leaves GPU hours unknown unless the caller supplies trusted allocation or consumption evidence.
 
-```json mcp=chem_compute_campaign_evidence_matrix
+Set `report_execution=true` on a workflow to distinguish the union of the observed execution intervals from the delivery span. Supply `execution_started_s` and `execution_stopped_s` in the same clock as `prepared_s`. An ongoing attempt uses `observed_s` as a lower-bound endpoint. Use `execution_skipped=true` only with verified evidence that an attempt never ran. Hardware groups keep physical CPU and GPU consumption identifiable. Paired screening compares measured execution-union wall time only where both arms have fully evidenced windows on a comparable hardware basis.
+
+```json mcp=chem_compute_campaign_evidence_matrix case=execution-overlap
+{
+  "tasks": [
+    {
+      "system_id": "static", "attempt": 1, "state": "CANCELLED",
+      "prepared_s": 10, "execution_started_s": 11, "execution_stopped_s": 21,
+      "hardware": "cpu-a", "dft_core_hours": 1
+    },
+    {
+      "system_id": "static", "attempt": 2, "state": "RUNNING",
+      "prepared_s": 14, "execution_started_s": 15, "observed_s": 25,
+      "hardware": "cpu-b", "dft_core_hours": 2
+    }
+  ],
+  "efficiency": {
+    "workflows": [{
+      "id": "static-review", "stages": ["static"], "currency": "CNY",
+      "report_execution": true, "window_complete": false
+    }]
+  }
+}
+```
+
+```json mcp=chem_compute_campaign_evidence_matrix case=allocation-bounds
 {
   "tasks": [
     {

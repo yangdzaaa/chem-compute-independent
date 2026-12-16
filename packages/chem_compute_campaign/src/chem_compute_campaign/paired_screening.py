@@ -7,7 +7,15 @@ from math import isfinite
 from random import Random
 from statistics import mean
 
-from .result_cost import _decision, _outcomes, _stats, _unique, observed_attempt
+from .result_cost import (
+    _decision,
+    _outcomes,
+    _stats,
+    _unique,
+    check_distinct_allocations,
+    execution_wall_time,
+    observed_attempt,
+)
 
 MATCH = (
     "initial_hash",
@@ -39,6 +47,8 @@ def _paired_delta(pairs, field):
     groups = defaultdict(list)
     for a, b in pairs:
         x, y = a.get(field), b.get(field)
+        if field == "wall_s" and a.get("wall_s_basis") != b.get("wall_s_basis"):
+            continue
         if x is None or y is None:
             continue
         if field in ("accepted", "identity_retained") and (
@@ -98,6 +108,7 @@ def _join_tasks(plan, tasks):
         [observed_attempt(r) for r in tasks if not r.get("preview") and r.get("pair_id")],
         ("system_id", "attempt"),
     )
+    check_distinct_allocations(attempts)
     for row in attempts:
         groups[row["pair_id"], row["arm"]].append(row)
     merged = []
@@ -127,6 +138,13 @@ def _join_tasks(plan, tasks):
             if field == "dft_core_hours" and (values["unknown"] or result["accepted"] is None):
                 result["observed_core_hours"] = values["sum"]
                 result.pop(field)
+        if any(
+            {"execution_started_s", "execution_stopped_s", "execution_skipped"} & row.keys()
+            for row in group
+        ):
+            bounds = execution_wall_time(group, window_complete=plan["closed"])
+            result["wall_s"] = bounds["busy_union_s_bounds"][1]
+            result["wall_s_basis"] = "observed_execution_union"
         merged.append(result)
     return merged + list(metadata.values())
 
@@ -141,7 +159,8 @@ def evaluate_pairs(plan, tasks=()):
             raise ValueError("paired_export_hash_mismatch")
         plan = {**exported, **{k: plan[k] for k in ("from_tasks", "limits", "closed") if k in plan}}
     if plan.get("from_tasks"):
-        plan = dict(plan, runs=_join_tasks(plan, tasks), closed=plan.get("closed") is True)
+        plan = dict(plan, closed=plan.get("closed") is True)
+        plan["runs"] = _join_tasks(plan, tasks)
     if any(not 0 <= v <= 1 for v in plan.get("limits", {}).values()):
         raise ValueError("invalid_reliability_limits")
     held = set(plan["holdout_metals"])
