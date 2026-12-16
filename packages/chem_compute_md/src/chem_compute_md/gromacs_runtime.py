@@ -114,10 +114,12 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
-    from chem_compute_md.openmm_run import OpenMMProtocol
-    from chem_compute_md.plumed_input import PlumedProtocol
+    from pydantic import TypeAdapter
 
-    plumed_schema = PlumedProtocol.model_json_schema()
+    from chem_compute_md.openmm_run import OpenMMProtocol
+    from chem_compute_md.plumed_input import PlumedProtocol, PlumedSurfaceProtocol
+
+    plumed_schema = TypeAdapter(PlumedProtocol | PlumedSurfaceProtocol).json_schema()
     plumed_definitions = plumed_schema.pop("$defs")
     return [
         ToolSpec(
@@ -136,7 +138,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_engine_plumed_plan",
-            description="Render PLUMED distance or torsion restraint windows or well-tempered metadynamics and matching md_analysis_bias arguments.",
+            description="Render PLUMED one- or two-CV restraint windows or well-tempered metadynamics and matching md_analysis_bias arguments. For two-CV METAD, optionally check a restart against the original protocol and HILLS history.",
             input_schema={
                 **object_schema({"protocol": plumed_schema}, required=["protocol"]),
                 "$defs": plumed_definitions,
@@ -397,10 +399,19 @@ def md_engine_lammps_protocol_preview(arguments: JsonDict) -> JsonDict:
 
 
 def md_engine_plumed_plan(arguments: JsonDict) -> JsonDict:
-    from chem_compute_md.plumed_input import PlumedProtocol, render_plumed
+    from chem_compute_md.plumed_input import (
+        PlumedProtocol,
+        PlumedSurfaceProtocol,
+        render_plumed,
+        render_plumed_surface,
+    )
 
     try:
-        plan = render_plumed(PlumedProtocol.model_validate(arguments["protocol"]))
+        protocol = arguments["protocol"]
+        if "axes" in protocol:
+            plan = render_plumed_surface(PlumedSurfaceProtocol.model_validate(protocol))
+        else:
+            plan = render_plumed(PlumedProtocol.model_validate(protocol))
     except ValueError as exc:
         return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["invalid_plumed_protocol"], "diagnostic": str(exc)})
     return md_engine_boundary_payload(

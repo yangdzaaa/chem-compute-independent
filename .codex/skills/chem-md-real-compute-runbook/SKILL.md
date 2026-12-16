@@ -39,7 +39,7 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 - Local `md_engine_openmm_run` accepts GRO/TOP and an explicit protocol. Call with `execute=true` and an isolated output directory under `CHEM_COMPUTE_EVIDENCE_ROOT` to run the Reference platform. Reuse the same protocol and output directory for continuation. Each committed production segment contains a TRR, thermo table and binary checkpoint with verified hashes. Check `checkpoint_chain` and `parent_checkpoint_sha256` for the preceding checkpoint of each segment. `unrecorded_parents` gives the step numbers whose incoming links lack evidence. If equilibration is missing with existing production, restore the original `equilibrated` directory before retrying. On a parent mismatch, check the two source segments and restore the matching pair. The implemented nonbonded method is CutoffPeriodic, and the barostat remains active during production. Binary checkpoints require the same OpenMM version, platform, system and compatible hardware. [OpenMM Simulation API](https://docs.openmm.org/latest/api-python/generated/openmm.app.simulation.Simulation.html)
 - `md_engine_lammps_protocol_preview` checks the limited linear deck format used by the project adapter. For project preparation use `parameters.lammps_protocol`, an `input_file` deck and explicit `input_paths` for data or restart inputs. A restart declares its first step. Use the resulting native time-grid contract with the collected thermo log and trajectory. The remote module probes check executable availability.
 
-`md_engine_lammps_protocol_preview` 可传同一份 `read_data` 文件的 `data_text`，核对声明的 `atom_style`、可解析原子数、晶胞、净电荷和输入 SHA-256。含长程库仑的输入须有带电原子样式及 `kspace_style`，在 `read_data` 读取系数段前应声明相应力场样式。专用项目准备使用已登记输入文件执行同一检查。原生重启的拓扑仍需从引擎日志和回收产物核实。[LAMMPS read_data](https://docs.lammps.org/read_data.html)
+`md_engine_lammps_protocol_preview` 可传同一份 `read_data` 文件的 `data_text`，核对声明的 `atom_style`、可解析原子数、晶胞、净电荷和输入 SHA-256。含长程库仑的输入须有带电原子样式及 `kspace_style`，在 `read_data` 读取系数段前应声明相应力场样式。每段 `run` 前须已有积分步长和时间积分 fix。Langevin 控温还需积分 fix，切换系综先 `unfix` 旧积分器。查看 `dynamics_stages` 的步号和积分组，以及 `state_outputs` 的产物步号，末步须写出结构或检查点。多个部分积分组的成员关系需要用原生输入与日志确认。专用项目准备使用已登记输入文件执行同一检查。原生重启的拓扑和单位仍需从引擎日志和回收产物核实。[LAMMPS read_data](https://docs.lammps.org/read_data.html) · [LAMMPS read_restart](https://docs.lammps.org/read_restart.html)
 
 ```json mcp=md_engine_lammps_protocol_preview case=charged_data
 {
@@ -458,7 +458,21 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 - `md_analysis_interface` 使用 `stride=1` 和 `species` 统计离子或分子。每项给出 name 和 sites，每分子一个位点。水用氧位点和逐一对应的氢对 tips，方向由氧指向最近镜像氢的中点。joint_exposure 表示每层同时出现 C 和 N 的帧比例。用 `layer_rdf_edges_nm` 配合 `layer_geometry=slab` 做边界截断修正，默认 lateral 为面内投影。非均匀轨迹显式声明 `sampling_tick_ps` 与 `max_interval_ps`，按实际可见端点计算，不使用等间隔自相关诊断。
 - 超过 1024 帧且无快照时默认省略逐帧大数组。桥接使用 `detail=full`、`response_detail=full`。独立副本读取失败可用 `isolate_failures=true` 保留成功种子的状态。恢复时传回完整 JSON，已关闭分段更换可用 `rebuild_changed=true` 重算对应副本。增长中的文件若前缀变更，先核实来源再弃用该副本旧状态。
 - 周期反应坐标声明 `period` 和 `cv_unit`，网格恰好覆盖一周期，核对首末窗重叠。COLVAR 续段放入 `colvar.continuations`，重复区间的时间、CV 和 rbias 必须一致。参考箱差值和最小值归零的 PMF 分别查看。
-- `md_engine_plumed_plan` 可渲染距离或扭转角的伞窗和良调谐元动力学输入。使用返回的 `analysis_inputs`，补齐输出文件的实际路径以及伞窗的公共平衡后时间范围，再调用 `md_analysis_bias`。
+- `md_engine_plumed_plan` 可渲染距离或扭转角的伞窗和良调谐元动力学输入。使用返回的 `analysis_inputs`，补齐输出文件的实际路径以及公共平衡后时间范围，再调用 `md_analysis_bias`。两轴使用 `protocol.axes`，PLUMED 原子编号从 1 开始转换，距离使用 nm、扭转角使用 rad。良调谐两轴续算时传原 `protocol_sha256`、经确认的完整 `hills_text` 及 `hills_sha256`，并用引擎检查点的 `checkpoint_step`、原偏置的 `bias_start_step`、积分 `dt_ps` 和 `origin_ps`（默认 0）核对末次沉积。仅当 HILLS 的时间、核宽度与偏置因子相符才渲染 `RESTART`。这一步检查文本和调用契约；实际执行前仍须核对原生检查点、HILLS 实际文件及 COLVAR 的追加边界。[PLUMED 2.9 METAD](https://www.plumed.org/doc-v2.9/user-doc/html/_m_e_t_a_d.html)
+
+```json mcp=md_engine_plumed_plan case=two_cv_metadynamics
+{
+  "protocol": {
+    "axes": [
+      {"name": "phi", "cv": "torsion", "atoms": [0, 1, 2, 3], "edges": [-3.141592653589793, 0, 3.141592653589793]},
+      {"name": "dist", "cv": "distance", "atoms": [0, 4], "edges": [0, 0.5, 1.0]}
+    ],
+    "temperature_k": 300,
+    "print_stride": 10,
+    "metadynamics": {"sigma": [0.2, 0.05], "height_kj_mol": 1.2, "pace_steps": 20, "bias_factor": 8, "grid_bins": [32, 24]}
+  }
+}
+```
 - `joint_blocks=true` 配合完整分析和 `stride=1` 返回逐副本连续分块。每块含积分步、ps 时间区间、C/N 浓度均值、同帧浓度乘积均值和联合占据帧数，同时提供拓扑及轨迹 SHA-256。下游可由同一块的三个矩计算浓度协方差，独立性仍需结合采样诊断判断。
 
 ## Recover trajectories and hand off labels

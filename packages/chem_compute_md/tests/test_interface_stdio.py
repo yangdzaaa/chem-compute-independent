@@ -1,6 +1,7 @@
 """Invoke the source router, including overlap removal and replica handoff."""
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -135,6 +136,68 @@ def test_two_cv_surface_stdio(tmp_path):
             assert "conflicting" in await call(options, "error")
             rest.write_text(header + "2 180 0.2 0\n3 120 1.5 0.4\n")
             assert (await call(options))["probability_mass"] == weights["probability_mass"]
+
+            plan_tool = "md_engine_plumed_plan"
+            plan_schema = await session.call_tool(
+                "chem_compute_list_tools", dict(server="md-engine", tool=plan_tool, detail="full")
+            )
+            assert (
+                "PlumedSurfaceProtocol"
+                in plan_schema.structuredContent["tools"][0]["inputSchema"]["$defs"]
+            )
+            skill_plan = skill_example(
+                "chem-md-real-compute-runbook", plan_tool, case="two_cv_metadynamics"
+            )
+            protocol = skill_plan["protocol"]
+
+            async def plan(params):
+                response = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-engine", tool=plan_tool, arguments=dict(protocol=params)),
+                )
+                return response.structuredContent["result"]
+
+            first = await plan(protocol)
+            assert first["status"] == "planned" and not first["execution_performed"]
+            text = first["plumed_dat"]
+            assert "phi: TORSION ATOMS=1,2,3,4" in text
+            assert "dist: DISTANCE ATOMS=1,5" in text
+            assert "GRID_BIN=32,24 FILE=HILLS CALC_RCT" in text
+            assert "RESTART" not in text
+            hills = (
+                "#! FIELDS time phi dist sigma_phi sigma_dist height biasf\n"
+                "0.04 -1 0.1 0.2 0.05 1.2 8\n0.08 1 0.7 0.2 0.05 1.0 8\n"
+                "0.12 -2 0.2 0.2 0.05 0.8 8\n"
+            )
+
+            def history(value):
+                return dict(
+                    protocol_sha256=first["protocol_sha256"],
+                    hills_text=value,
+                    hills_sha256=hashlib.sha256(value.encode()).hexdigest(),
+                    checkpoint_step=70,
+                    bias_start_step=0,
+                    dt_ps=0.002,
+                )
+
+            bad = await plan(protocol | dict(restart=history(hills.replace("0.08", "0.1"))))
+            assert bad["status"] == "BLOCK" and "cadence" in bad["diagnostic"]
+            later = await plan(protocol | dict(restart=history(hills) | dict(checkpoint_step=50)))
+            assert later["status"] == "BLOCK" and "final deposition" in later["diagnostic"]
+            changed = await plan(protocol | dict(temperature_k=310, restart=history(hills)))
+            assert changed["status"] == "BLOCK" and "same protocol" in changed["diagnostic"]
+            resumed = await plan(protocol | dict(restart=history(hills)))
+            assert resumed["status"] == "planned" and resumed["plumed_dat"].startswith("RESTART\n")
+            assert resumed["bias_restart"]["checked_hills"] == 3
+            assert resumed["bias_restart"]["last_deposition_step"] == 60
+            follow = resumed["analysis_inputs"]
+            trace = tmp_path / "plan.colvar"
+            trace.write_text("#! FIELDS time phi dist metad.rbias\n0 -1 0.2 0\n1 1 0.7 0\n")
+            follow["surface"]["reweight"]["colvar"]["path"] = str(trace)
+            assert (await call(follow | dict(time_range_ps=[0, 1])))["probability_mass"] == [
+                [0.5, 0],
+                [0, 0.5],
+            ]
 
     asyncio.run(invoke())
 
