@@ -250,6 +250,18 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "type": "string",
                         "description": "Reuse the cached response for this exact query if its version matches.",
                     },
+                    "known_tool_versions": {
+                        "type": "object", "minProperties": 1, "maxProperties": 32,
+                        "additionalProperties": {
+                            "type": "object", "minProperties": 1, "maxProperties": 32,
+                            "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                        },
+                        "description": (
+                            "Map server and canonical tool names to retained per-tool schema_version values "
+                            "(32 total). Use with tool, tools or selections and the same detail and mode. "
+                            "Matching items appear in reused_tools. Omit if_schema_version."
+                        ),
+                    },
                     "refresh": {
                         "type": "boolean",
                         "default": False,
