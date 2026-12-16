@@ -341,6 +341,8 @@ def test_cp2k_energy_force_log_labels_the_matching_single_point(tmp_path):
         " *** SCF run converged in 8 steps ***\n"
         " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n"
         " ATOMIC FORCES in [a.u.]\n 1 1 H 0.01 0 0\n SUM OF ATOMIC FORCES\n"
+        " STRESS| Analytical stress tensor [GPa]\n"
+        " STRESS| x 1 2 3\n STRESS| y 2 4 5\n STRESS| z 3 5 6\n"
     )
     spec = _cp2k(source, last=0, log_path=str(log))
     store = tmp_path / "single-point.db"
@@ -349,6 +351,90 @@ def test_cp2k_energy_force_log_labels_the_matching_single_point(tmp_path):
     assert label["source_calculation_mode"] == "single_point"
     assert label["scf"] == "converged"
     assert label["forces_ev_per_angstrom"][0][0] == pytest.approx(0.01 * units.Hartree / units.Bohr)
+    assert label["stress_ev_per_angstrom3"] == pytest.approx(
+        -units.GPa * np.array([1, 4, 6, 5, 3, 2])
+    )
     log.write_text(log.read_text().replace("[hartree] -2", "[hartree] -3"))
     rejected = ingest_aimd_trajectory(tmp_path / "mismatched.db", [spec])
     assert "aligned energy" in rejected["error"]["message"]
+
+
+def test_vasp_variable_time_and_indexed_stress(tmp_path):
+    source, times, stress = (tmp_path / name for name in ("XDATCAR", "time.csv", "stress.csv"))
+    source.write_text(
+        "AIMD\n1\n3 0 0\n0 3 0\n0 0 3\nH\n1\nDirect configuration= 1\n0.5 0 0\n"
+        "Direct configuration= 2\n0.4 0 0\nDirect configuration= 3\n0.3 0 0\n"
+    )
+    times.write_text("step,time_fs\n1,0.2\n2,0.7\n3,1.5\n")
+    table = (
+        "step,time_fs,xx,yy,zz,yz,xz,xy\n1,0.2,1,2,3,4,5,6\n2,0.7,1,2,3,4,5,6\n3,1.5,1,2,3,4,5,6\n"
+    )
+    stress.write_text(table)
+    spec = dict(
+        path=str(source),
+        format="vasp_xdatcar",
+        time_path=str(times),
+        stress_path=str(stress),
+        stress_unit="kbar",
+        stress_sign="pressure_positive",
+        time_offset_fs=6,
+        step_offset=10,
+    )
+    store = tmp_path / "variable.db"
+    valid = ingest_aimd_trajectory(store, [spec])
+    assert valid["status"] == "ok" and valid["discontinuities"] == 0
+    assert get_aimd_frame(store, 13)["time_fs"] == 7.5
+    assert get_aimd_frame(store, 12)["stress_ev_per_angstrom3"] == pytest.approx(
+        -0.1 * units.GPa * np.arange(1, 7)
+    )
+    stress.write_text(table.replace("2,0.7,1", "2,0.9,1"))
+    rejected = ingest_aimd_trajectory(tmp_path / "mismatch.db", [spec])
+    assert "companion time differs" in rejected["error"]["message"]
+    stress.write_text(table.replace("3,1.5,1", "2,1.5,1"))
+    conflict = ingest_aimd_trajectory(tmp_path / "conflict.db", [spec])
+    assert conflict["error"]["code"] == "companion_step_reset"
+
+
+def test_suffix_window_replacement_preserves_prefix_across_processes(tmp_path, monkeypatch):
+    source, tail, replacement = (
+        tmp_path / name for name in ("first.xyz", "tail.xyz", "replacement.xyz")
+    )
+    atoms = [("H", [1, 0, 0])]
+    _positions(source, [(0, 0, -2, atoms), (1, 1, -2, atoms)])
+    _positions(tail, [(0, 0, -2, atoms), (1, 1, -2, atoms)])
+    with tail.open("a") as handle:
+        handle.write("1\ni=2, time=2, E=-2\n")
+    initial = _cp2k(source, last=1)
+    open_tail = _cp2k(tail, last=2, step_offset=1, time_offset_fs=1, allow_partial_tail=True)
+    store = tmp_path / "window.sqlite"
+    assert ingest_aimd_trajectory(store, [initial, open_tail])["frame_count"] == 3
+    corrected = dict(open_tail, path=str(replacement), allow_partial_tail=False)
+    _positions(replacement, [(0, 0, -2, atoms), (1, 1, -3, atoms), (2, 2, -2, atoms)])
+    bad = ingest_aimd_trajectory(store, [corrected], start_segment=1, replace_open_tail_paths=True)
+    assert bad["error"]["code"] == "tail_prefix_changed"
+    assert get_aimd_frame(store, 2)["thermo"]["potential_ev"] == -2 * units.Hartree
+    _positions(replacement, [(0, 0, -2, atoms), (1, 1, -2, atoms), (2, 2, -2, atoms)])
+    program = (
+        "import json,sys\n"
+        "from chem_compute_md.aimd_trajectory import ingest_aimd_trajectory\n"
+        "print(json.dumps(ingest_aimd_trajectory(sys.argv[1], [json.loads(sys.argv[2])], "
+        "start_segment=1, replace_open_tail_paths=True)))\n"
+    )
+    children = [
+        subprocess.Popen(
+            [sys.executable, "-c", program, str(store), json.dumps(corrected)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    reports = [json.loads(child.communicate(timeout=30)[0]) for child in children]
+    assert all(child.returncode == 0 for child in children)
+    assert sorted(report["committed_segments_updated"] for report in reports) == [0, 1]
+    assert all(
+        report["prefix_segments_skipped"] == 1 and report["frame_count"] == 4 for report in reports
+    )
+    assert get_aimd_frame(store, 3)["source"]["path"] == str(replacement)
+    source.write_text("changed")
+    with pytest.raises(ValueError, match="cached source bytes have changed"):
+        get_aimd_frame(store, 3, check_source=lambda path: path)
