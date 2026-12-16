@@ -190,6 +190,12 @@ def test_fit_replay_blocks_poor_holdout_hidden_by_pooled_score(problem, tmp_path
     bad["observations"] = bad["observations"][:1]
     bad["observations"][0]["value"] += 5 * bad["observations"][0]["noise"]["sigma"]
     problem["conditions"].append(bad)
+    settings = skill_example(
+        "chem-reaction-kinetics",
+        "chem_compute_campaign_plan_followups",
+        case="fit-bootstrap-holdout",
+    )["task"]["handoff"]["document"]["settings"]
+    problem["settings"].update(settings)
     problem["output"] = {"detail": "summary"}
     fit = task("fit", dict(document=problem, model="fit_kinetics", max_forward_solves=5000))
     forward = task(
@@ -230,6 +236,9 @@ def test_fit_replay_blocks_poor_holdout_hidden_by_pooled_score(problem, tmp_path
         assert result["details"]["forward"]["caveats"] == [
             "fit_replay_requires_each_holdout_condition_to_pass"
         ]
+        assert result["details"]["fit"]["required_followups"][0]["sample_replay"]["status"] == (
+            "independent_validation_or_local_fit_unresolved"
+        )
         # Revised held-out evidence leaves the training estimate unchanged.
         bad["observations"][0]["value"] -= 5 * bad["observations"][0]["noise"]["sigma"]
         fixed = call_mcp_tool(
@@ -239,6 +248,9 @@ def test_fit_replay_blocks_poor_holdout_hidden_by_pooled_score(problem, tmp_path
             5,
         )
         assert fixed["status"] == "ok", fixed
+        assert (
+            fixed["details"]["fit"]["required_followups"][0]["sample_replay"]["status"] == "sampled"
+        )
         accepted = fixed["details"]["forward"]["required_followups"][0]["fit_evidence"]
         assert accepted["scientific_qualification"] == "not_assessed"
         assert accepted["data_origin_verified"] is False

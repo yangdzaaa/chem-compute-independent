@@ -1193,7 +1193,7 @@ def _training_identity(specification):
     return digest(
         dict(
             parameters=[p.model_dump(mode="json") for p in specification.parameters],
-            settings=specification.settings.model_dump(mode="json"),
+            settings=specification.settings.model_dump(mode="json", exclude={"sample_replay"}),
             training=[
                 c.model_dump(mode="json")
                 for c in specification.conditions
@@ -1680,10 +1680,16 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
     if config is None:
         return dict(status="not_requested")
     metrics = (validation or {}).get("metrics") or {}
+    condition_metrics = (validation or {}).get("condition_metrics") or {}
     if (
         local["status"] != "available"
         or (validation or {}).get("status") != "complete"
         or metrics.get("weighted_rmse", math.inf) > config.max_holdout_weighted_rmse
+        or not condition_metrics
+        or any(
+            (row or {}).get("weighted_rmse", math.inf) > config.max_holdout_weighted_rmse
+            for row in condition_metrics.values()
+        )
     ):
         return dict(status="independent_validation_or_local_fit_unresolved")
     usable = [r for r in replicates if r["estimate"]["status"] == "converged"]
@@ -1696,6 +1702,29 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
     mappings = {mapping.condition_id: mapping for mapping in config.lattice_mappings}
     for identifier in config.condition_ids:
         entry = prepared[identifier]
+        applicability = extrapolation(entry, train)
+        if config.require_training_marginal_support and (
+            applicability["status"] != "within_marginal_training_ranges"
+        ):
+            conditions[identifier] = dict(
+                status="withheld_outside_or_unassessed_training_support",
+                extrapolation=applicability,
+                sample_count=0,
+                samples=[],
+            )
+            continue
+        mapping = mappings.get(identifier)
+        spatial_applicability = (
+            extrapolation(entry, train, observation_end_s=mapping.document.end_time_s)
+            if mapping is not None
+            else None
+        )
+        withhold_spatial = (
+            config.require_training_marginal_support
+            and spatial_applicability is not None
+            and spatial_applicability["status"] != "within_marginal_training_ranges"
+        )
+        mapping_identity = digest(mapping.model_dump(mode="json")) if mapping is not None else None
         condition_dependency = _condition_dependency(entry, include_values=False)
         rows = []
         evaluated = {}
@@ -1712,7 +1741,7 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
                     specification.parameters,
                     values,
                     budget,
-                    dependency=condition_dependency,
+                    dependency=digest([condition_dependency, values.tolist()]),
                 )
             forward = evaluated[key]
             row = dict(
@@ -1722,35 +1751,40 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
                 ),
                 forward=forward,
             )
-            mapping = mappings.get(identifier)
-            if (
+            if withhold_spatial:
+                row["lattice"] = dict(status="withheld_outside_or_unassessed_training_support")
+            elif (
                 mapping is not None
                 and forward["status"] == "evaluated"
                 and not forward["unresolved_steady_observations"]
             ):
                 network_key = forward["network_sha256"]
-                if network_key not in lattice_evaluated:
-                    lattice_evaluated[network_key] = units.run(
+                lattice_key = (network_key, index if mapping.independent_sample_streams else None)
+                if lattice_key not in lattice_evaluated:
+                    lattice_evaluated[lattice_key] = units.run(
                         f"sample_lattice/{identifier}/{index}",
                         lattice_sample,
                         mapping,
                         forward,
                         index,
-                        dependency=network_key,
+                        dependency=digest([network_key, mapping_identity, index]),
                     )
-                row["lattice"] = lattice_evaluated[network_key]
+                row["lattice"] = lattice_evaluated[lattice_key]
             elif mapping is not None:
                 row["lattice"] = dict(status="forward_prediction_unresolved")
             rows.append(row)
         conditions[identifier] = dict(
             sample_count=len(rows),
             distinct_parameter_vectors=len(evaluated),
-            extrapolation=extrapolation(entry, train),
+            extrapolation=applicability,
+            **({"lattice_extrapolation": spatial_applicability} if mapping is not None else {}),
             samples=rows,
             **summarize_samples(rows, settings.interval_level),
         )
     return dict(
-        status="sampled",
+        status="sampled"
+        if any(row["sample_count"] for row in conditions.values())
+        else "training_marginal_support_unresolved",
         bootstrap_method=settings.bootstrap_method,
         eligible=len(usable),
         level=settings.interval_level,
