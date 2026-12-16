@@ -17,7 +17,13 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v16"
+VERSION = "orca.scientific-reader.v17"
+
+_NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
+_POST_END_RESULT = re.compile(
+    r"(?im)^[ \t]*(?:FINAL SINGLE POINT ENERGY|VIBRATIONAL FREQUENCIES|IR SPECTRUM|RAMAN SPECTRUM|"
+    r"ABSORPTION SPECTRUM|CHEMICAL SHIELDING SUMMARY|ELECTRONIC G-MATRIX|g\(tot\))"
+)
 
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),
@@ -176,8 +182,11 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     else:
         segment, source = current_segment(text, segment_index)
     if spectral:
-        if "ORCA TERMINATED NORMALLY" not in segment or re.search(r"error termination|SCF NOT CONVERGED",segment,re.I):
+        ending = _NORMAL_END.search(segment)
+        if ending is None or re.search(r"error termination|SCF NOT CONVERGED", segment, re.I):
             raise ValueError("complete_orca_output_required")
+        if _POST_END_RESULT.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
+            raise ValueError("orca_spectral_data_after_termination")
         return segment, source, printed_vibrations(segment)
     if summary_level is not None:
         original_segment = segment

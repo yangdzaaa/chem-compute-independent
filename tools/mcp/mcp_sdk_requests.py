@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections import ChainMap
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 import anyio
@@ -13,6 +14,7 @@ from mcp_discovery import _digest, _schema_scope
 from mcp_discovery import normalize_compute_server_name as normalize_compute_server_name
 from mcp_identity import runtime_server_version as runtime_server_version
 from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
+from mcp_operation_values import local_read_check_cancelled
 from mcp_operation_values import optional_string as optional_string
 from mcp_profiles import _DIRECT_SLURM_SUBMIT_TOOLS as _DIRECT_SLURM_SUBMIT_TOOLS
 from mcp_profiles import _REQUEST_CONTEXT_BINDING_TOOLS as _REQUEST_CONTEXT_BINDING_TOOLS
@@ -63,7 +65,7 @@ def _local_read_requests(
             or payload.get("canonical_tool") not in LOCAL_BATCH_TOOLS.get(payload.get("server"), ())
             or payload.get("execution_mode") not in {"assist", "reproducible"}
             or execution_binding is not None or "decision_context" in arguments
-            or not payload.get("handler_executed")):
+            or payload.get("call_status") != "ok"):
         return None
     stage = payload.get("stage_response") or {}
     if any(stage.get(key) for key in ("files_written", "scheduler_accepted", "claim_release_allowed")):
@@ -280,6 +282,8 @@ async def _handle_sdk_call_tool(
     tools: dict[str, ToolSpec],
     name: str,
     arguments: dict[str, Any] | None,
+    *,
+    local_batch_limiter: anyio.CapacityLimiter | None = None,
 ) -> mcp_types.CallToolResult | JsonDict:
     call_arguments = dict(arguments or {})
     execution_binding = call_arguments.pop("execution_binding", None)
@@ -373,20 +377,27 @@ async def _handle_sdk_call_tool(
         nested_arguments["codex_thread_id"] = thread_id
         call_arguments["arguments"] = nested_arguments
 
-    def invoke() -> JsonDict:
-        with sdk_monitor_thread_binding(thread_id or None):
-            return invoke_mcp_tool(
-                server,
-                name,
-                tools,
-                call_arguments,
-                execution_mode=execution_mode,
-                execution_binding=execution_binding
-                if isinstance(execution_binding, dict)
-                else None,
-            )
+    local_batch = server == "compute" and canonical_tool == "chem_compute_call_tool" and "batch" in call_arguments
 
-    outcome = await anyio.to_thread.run_sync(invoke)
+    def invoke() -> JsonDict:
+        token = local_read_check_cancelled.set(anyio.from_thread.check_cancelled) if local_batch else None
+        try:
+            with sdk_monitor_thread_binding(thread_id or None):
+                return invoke_mcp_tool(
+                    server,
+                    name,
+                    tools,
+                    call_arguments,
+                    execution_mode=execution_mode,
+                    execution_binding=execution_binding
+                    if isinstance(execution_binding, dict)
+                    else None,
+                )
+        finally:
+            if token is not None:
+                local_read_check_cancelled.reset(token)
+
+    outcome = await anyio.to_thread.run_sync(invoke, limiter=local_batch_limiter if local_batch else None)
     if binding_tool in _DIRECT_SLURM_SUBMIT_TOOLS and outcome.get("call_status") == "ok":
         payload = outcome.get("payload")
         if isinstance(payload, dict):
@@ -433,4 +444,5 @@ async def _handle_sdk_call_tool(
 
 async def run_sdk_mcp_server(server: str) -> None:
     tools = dispatch_tools(server, build_tools)
-    await serve_sdk_mcp(server, tools, _handle_sdk_call_tool, runtime_server_version())
+    handler = partial(_handle_sdk_call_tool, local_batch_limiter=anyio.CapacityLimiter(4))
+    await serve_sdk_mcp(server, tools, handler, runtime_server_version())

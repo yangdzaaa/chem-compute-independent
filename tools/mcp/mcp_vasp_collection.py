@@ -1,4 +1,5 @@
 """Collect VASP artifacts through existing transfer ports and verify original byte identities."""
+
 from __future__ import annotations
 
 import posixpath
@@ -226,13 +227,34 @@ def _project_facade_collect_vasp_outputs(
     return collection, sorted(set(blockers))
 
 
-def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, project_root: Path, local_dir: Path, remote_workdir: str, expected_artifacts: list[str], checksum_tool, download, resolve_source) -> JsonDict:
+def _project_facade_collect_vasp_read_only_outputs(
+    *,
+    arguments: JsonDict,
+    project_root: Path,
+    local_dir: Path,
+    remote_workdir: str,
+    expected_artifacts: list[str],
+    checksum_tool,
+    download,
+    resolve_source,
+) -> JsonDict:
     """Read declared VASP outputs one file at a time without remote writes."""
 
     target = optional_string(arguments.get("target"))
     timeout_seconds = int(arguments.get("timeout_seconds") or 600)
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("vasp_collection_deadline_exceeded")
+        return left
+
     remote_root = optional_string(arguments.get("remote_root"))
-    if remote_root and (blocker := remote_read_path_blocker(remote_workdir, remote_root=remote_root)):
+    if remote_root and (
+        blocker := remote_read_path_blocker(remote_workdir, remote_root=remote_root)
+    ):
         return {
             "status": "blocked",
             "result": {"status": "blocked", "blockers": [blocker]},
@@ -245,6 +267,7 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
         timeout_seconds=timeout_seconds,
         remote_root=remote_root,
         scan_descendants=False,
+        remaining=remaining,
     )
     if resolved_workdir_result.get("status") != "completed" or not resolved_workdir_result.get(
         "path"
@@ -264,15 +287,20 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
     artifacts: list[JsonDict] = []
     blockers: list[str] = []
     transfer_results: list[JsonDict] = []
-    started = time.monotonic()
+    deferred = []
 
-    for name in expected_artifacts:
+    for index, name in enumerate(expected_artifacts):
+        if time.monotonic() >= deadline:
+            deferred = expected_artifacts[index:]
+            blockers.append("vasp_collection_deadline_exceeded")
+            break
         remote_path = posixpath.join(remote_workdir, name)
         resolved_result = resolve_source(
             target,
             remote_path,
             timeout_seconds=timeout_seconds,
             remote_root=remote_root,
+            remaining=remaining,
         )
         if resolved_result.get("status") != "completed" or not resolved_result.get("path"):
             blockers.append(f"remote_artifact_resolution_failed:{name}")
@@ -291,18 +319,39 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
             continue
         if local_path.exists() or local_path.is_symlink():
             try:
-                artifacts.append(_project_reuse_collected_file(arguments, local_path, resolved_remote_path, name, checksum_tool=checksum_tool))
+                artifacts.append(
+                    _project_reuse_collected_file(
+                        {**arguments, "_deadline": deadline},
+                        local_path,
+                        resolved_remote_path,
+                        name,
+                        checksum_tool=checksum_tool,
+                        remaining=remaining,
+                    )
+                )
             except (OSError, ValueError) as exc:
                 blockers.append(str(exc))
             continue
 
         resume = {}
-        if name in {"vasprun.xml","OUTCAR"}:
-            before = checksum_tool({"location": "remote", "remote_root": remote_root,
-                                    "target": target, "path": resolved_remote_path,
-                                    "algorithm": "sha256", "timeout_seconds": timeout_seconds})
+        if name in {"vasprun.xml", "OUTCAR"}:
+            before = checksum_tool(
+                {
+                    "location": "remote",
+                    "remote_root": remote_root,
+                    "target": target,
+                    "path": resolved_remote_path,
+                    "algorithm": "sha256",
+                    "timeout_seconds": timeout_seconds,
+                    "_deadline": deadline,
+                }
+            )
             digest = str(before.get("stdout") or "").split()
-            if before.get("status") not in {"completed", "ok"} or not digest or not re.fullmatch(r"[a-f0-9]{64}", digest[0]):
+            if (
+                before.get("status") not in {"completed", "ok"}
+                or not digest
+                or not re.fullmatch(r"[a-f0-9]{64}", digest[0])
+            ):
                 blockers.append(f"vasp_artifact_hash_read_failed:{name}")
                 continue
             resume["expected_sha256"] = digest[0]
@@ -322,6 +371,7 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
                 "_preserve_vasp_runtime_name": True,
                 "create_parents": True,
                 "timeout_seconds": timeout_seconds,
+                "_deadline": deadline,
                 **(
                     {"max_bytes": arguments["_observation_max_bytes"]}
                     if "_observation_max_bytes" in arguments
@@ -349,11 +399,16 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
         verified = _verified_download_for_collection(transfer, local_path)
         if verified is not None:
             byte_size, digest = verified
-            artifacts.append({
-                "name": name, "path": str(local_path), "local_sha256": digest,
-                "remote_sha256": digest, "size": byte_size,
-                "transfer_status": transfer.get("transfer_status", transfer_status),
-            })
+            artifacts.append(
+                {
+                    "name": name,
+                    "path": str(local_path),
+                    "local_sha256": digest,
+                    "remote_sha256": digest,
+                    "size": byte_size,
+                    "transfer_status": transfer.get("transfer_status", transfer_status),
+                }
+            )
             continue
 
         checksum = checksum_tool(
@@ -364,6 +419,7 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
                 "path": resolved_remote_path,
                 "algorithm": "sha256",
                 "timeout_seconds": timeout_seconds,
+                "_deadline": deadline,
             }
         )
         checksum_parts = str(checksum.get("stdout") or "").strip().split()
@@ -381,7 +437,9 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
         try:
             # The guarded readback checks file identity around the stream and
             # computes both facts. A second plain hash would reread the same bytes.
-            byte_size, readback_sha256 = _project_facade_readback_file_facts(local_path)
+            byte_size, readback_sha256 = _project_facade_readback_file_facts(
+                local_path, remaining=remaining
+            )
         except (OSError, ValueError):
             blockers.append(f"vasp_artifact_readback_failed:{name}")
             continue
@@ -425,11 +483,14 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
             "artifacts": artifacts,
             "blockers": sorted(set(blockers)),
             "transfers": transfer_results,
+            "deferred": deferred,
             "collection_strategy": "per_file_remote_transfer",
             "remote_archive_strategy": None,
-            "transfer_summary": {**_project_collection_transfer_summary(artifacts),
-                                 "elapsed_seconds": time.monotonic() - started,
-                                 "transfer_seconds": sum(t["transfer_seconds"] for t in transfer_results)},
+            "transfer_summary": {
+                **_project_collection_transfer_summary(artifacts),
+                "elapsed_seconds": time.monotonic() - started,
+                "transfer_seconds": sum(t["transfer_seconds"] for t in transfer_results),
+            },
         },
         "side_effects_executed": bool(transfer_results),
         "mutating_side_effects_executed": False,

@@ -226,8 +226,13 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
     def safe_parent(path: Path) -> bool:
         return path.resolve(strict=True) == path
 
+    files = manifest["files"]
+    # Current launchers verify the complete inventory after we verify their own bytes.
+    # Legacy launchers still use the full independent manager check.
+    guarded = manifest.get("runtime_guard") == "sqlite-shared-v1"
+    candidates = [("launch.py", files["launch.py"])] if guarded else files.items()
     failures = []
-    for relative, expected in manifest["files"].items():
+    for relative, expected in candidates:
         if not isinstance(relative, str) or not relative or not isinstance(expected, dict):
             return _error_payload(
                 "diagnose",
@@ -332,29 +337,46 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
     launcher_integrity = probe_payload.get("installed_integrity_verified")
+    binding_ok = not guarded or (
+        probe_payload.get("release_id") == manifest.get("release_id")
+        and probe_payload.get("verified_files") == len(files)
+        and probe_payload.get("source_commit") == manifest["source_commit"]
+        and probe_payload.get("source_tree_dirty") == manifest["source_tree_dirty"]
+    )
     successful = (
         probe.returncode == 0 and probe_payload.get("status") == "ok"
-        and launcher_integrity is not False
+        and launcher_integrity is not False and binding_ok
     )
+    error_code = probe_payload.get("error_code") or (
+        "release_verification_failed" if probe.returncode else "release_verification_identity_mismatch"
+    )
+    if successful:
+        repair_hint = None
+    elif error_code in {"installed_file_integrity_failed", "installed_file_not_in_manifest",
+                        "manifest_launcher_release_mismatch", "release_verification_identity_mismatch"}:
+        repair_hint = "从可信源创建新的发行目录并验证。检查 affected_file 或 probe_output。"
+    else:
+        repair_hint = "检查发行目录、运行依赖和升级状态。用 portable_install_smoke.py 验证 MCP 握手。"
     return {
         "schema_version": "chem.compute.portable_manager_diagnose.v1",
         "status": "ok" if successful else "invalid",
-        "error_code": None if successful else "release_verification_failed",
-        "repair_hint": None
-        if successful
-        else "检查安装副本中的运行依赖; runtime handshake 需通过 portable_install_smoke.py 单独验证.",
+        "error_code": None if successful else error_code,
+        "repair_hint": repair_hint,
+        **({"affected_file": probe_payload["affected_file"]} if probe_payload.get("affected_file") else {}),
         "release": str(release),
         "python": str(python),
         "source_commit": manifest["source_commit"],
         "source_tree_dirty": manifest["source_tree_dirty"],
-        "verified_files": len(manifest["files"]),
+        "verified_files": probe_payload.get("verified_files", 0) if guarded else len(files),
         "probe_exit_code": probe.returncode,
         "probe_output": probe_payload,
         "probe_error": None if successful else "release verification process failed",
         "source_integrity_verified": False,
         "source_integrity_status": "not_checked",
         "manifest_integrity_verified": probe_payload.get("manifest_integrity_verified", True) is True,
-        "installed_integrity_verified": launcher_integrity is not False,
+        "installed_integrity_verified": (
+            launcher_integrity is True if guarded else launcher_integrity is not False
+        ),
         "runtime_handshake_verified": False,
         "runtime_handshake_status": "not_checked",
     }

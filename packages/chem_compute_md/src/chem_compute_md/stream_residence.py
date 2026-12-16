@@ -3,7 +3,7 @@
 import numpy as np
 
 from chem_compute_md.double_layer import _bins, condition_values, water_cosines
-from chem_compute_md.hbond_dynamics import bond_present, network_counts
+from chem_compute_md.hbond_dynamics import bond_present, geometry, network_counts
 from chem_compute_md.time_statistics import survival_from_follow_up
 
 COS_EDGES = np.linspace(-1, 1, 5)
@@ -107,7 +107,7 @@ def read_event_page(trace, selection, offset, limit):
     )
 
 
-def _report(trace):
+def _report(trace, horizon=None):
     last = trace["last"]
     right = {}
     for key, start in zip(last["labels"], last["starts"], strict=True):
@@ -117,14 +117,17 @@ def _report(trace):
         current = right.get(key, [])
         exits = [float(value) for value in row["exits"]]
         counts = list(row["exits"].values())
+        follow_up = [duration for duration in current if duration is not None]
         result = dict(
             site_time_ps=row["time"],
             left_censored=row["left"],
             right_censored=len(current),
-            residence_survival=survival_from_follow_up(
-                exits, [duration for duration in current if duration is not None], counts
-            ),
+            residence_survival=survival_from_follow_up(exits, follow_up, counts),
         )
+        if horizon is not None:
+            result["residence_at_horizon"] = survival_from_follow_up(
+                exits, follow_up, counts, horizon_ps=horizon
+            )
         if "entry_gaps" in last:
             complete = sum(counts)
             result.update(_resolved_dwell(complete, exits, counts, row.get("duration_bounds_ps")))
@@ -143,13 +146,18 @@ def _resolved_dwell(complete=0, durations=(), counts=(), bounds=None):
     )
 
 
-def _empty_residence(resolution=False):
+def _empty_residence(resolution=False, horizon=None):
     return dict(
         site_time_ps=0.0,
         left_censored=0,
         right_censored=0,
         residence_survival=survival_from_follow_up([], []),
         **(_resolved_dwell() if resolution else {}),
+        **(
+            {"residence_at_horizon": survival_from_follow_up([], [], horizon_ps=horizon)}
+            if horizon is not None
+            else {}
+        ),
     )
 
 
@@ -160,10 +168,10 @@ def observe_joint_residence(trace, occupied, times, *, resolution=False):
     _observe(trace, labels, times, resolution=resolution)
 
 
-def report_joint_residence(trace, layers):
-    entries = {int(key): result for key, _, result in _report(trace)}
+def report_joint_residence(trace, layers, horizon=None):
+    entries = {int(key): result for key, _, result in _report(trace, horizon)}
     resolution = "entry_gaps" in trace["last"]
-    return [entries.get(layer) or _empty_residence(resolution) for layer in range(layers)]
+    return [entries.get(layer) or _empty_residence(resolution, horizon) for layer in range(layers)]
 
 
 def _observe_shell_exchange(exchange, membership, times, composition, last):
@@ -312,11 +320,11 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
             _observe(trace, labels, times, np.clip(cosine, -1, 1))
 
 
-def report_solvent(state, options, result):
+def report_solvent(state, options, result, horizon=None):
     if "shell" in state:
         groups = options["_shell_groups"]
         trace = state["shell"]
-        residence = report_joint_residence(trace, len(groups))
+        residence = report_joint_residence(trace, len(groups), horizon)
         for group, row in zip(groups, residence, strict=True):
             row["atom_indices"] = group
         duration = result["observed_duration_ps"]
@@ -348,9 +356,9 @@ def report_solvent(state, options, result):
         for triple in options["hbonds"]["triples"]:
             key = ",".join(map(str, triple))
             trace = state["hydrogen"][key]
-            row = next((entry for _, _, entry in _report(trace)), None)
+            row = next((entry for _, _, entry in _report(trace, horizon)), None)
             if row is None:
-                row = _empty_residence(resolution=True)
+                row = _empty_residence(resolution=True, horizon=horizon)
             row["triple"] = triple
             duration = result["observed_duration_ps"]
             row["time_occupancy"] = row["site_time_ps"] / duration if duration else None
@@ -363,6 +371,7 @@ def report_solvent(state, options, result):
         result["hydrogen_network"] = dict(
             mean_edges=float(mean_edges),
             mean_largest_component=float(mean_largest),
+            geometry=geometry(options["hbonds"]),
             definition="Undirected donor-acceptor atom graph over supplied triples; excludes isolated atoms",
         )
         duration = result["observed_duration_ps"]
@@ -379,7 +388,7 @@ def report_solvent(state, options, result):
     for spec in options["species"]:
         layers = [[] for _ in range(len(result["edges_nm"]) - 1)]
         trace = state["species"][spec["name"]]
-        for key, observations, row in _report(trace):
+        for key, observations, row in _report(trace, horizon):
             layer, coord, bonded = map(int, key.split(","))
             time = row["site_time_ps"]
             row.update(

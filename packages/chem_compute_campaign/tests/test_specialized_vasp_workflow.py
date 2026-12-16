@@ -625,6 +625,13 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
                                                     expected_settings={"ENCUT": 400, "mesh": [1, 1, 1]}))
         assert tightened["status"] == "ok" and tightened["replay"]["hits"] == len(volumes)
         assert tightened["replay"]["artifact_hash_bytes_read"] == 0
+        spacing = review("acceptance", reuse_observations=True,
+                         analysis_parameters=dict(params, maximum_reciprocal_spacing_inv_angstrom=[1.19, None, None]))
+        assert spacing["details"]["reciprocal_spacing_mismatches"] == {"point-000": [1], "point-001": [1]}
+        assert spacing["replay"]["hits"] == len(volumes)
+        spacing_ok = review("acceptance", reuse_observations=True,
+                            analysis_parameters=dict(params, maximum_reciprocal_spacing_inv_angstrom=[1.3, None, None]))
+        assert spacing_ok["details"] == hot["details"]
         wrong_settings = review("acceptance", reuse_observations=True,
                                 analysis_parameters=dict(params, expected_settings={"ENCUT": 500}))
         assert wrong_settings["status"] == "needs_attention"

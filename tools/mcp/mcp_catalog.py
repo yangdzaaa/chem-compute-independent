@@ -341,6 +341,10 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "type": "boolean", "default": False,
                         "description": "Return content versions for successful items in an eligible local read batch.",
                     },
+                    "reuse_execution": {
+                        "type": "boolean", "default": False,
+                        "description": "With batch, opt into execution reuse for definitions advertising execution_reuse_available. Each item is validated again. Row execution_reused indicates a cache hit.",
+                    },
                     "known_result_versions": {
                         "type": "object", "maxProperties": 100,
                         "propertyNames": {"minLength": 1, "maxLength": 128},
@@ -640,6 +644,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "offset": {"type":"integer","minimum":0,"default":0},
                     "page_token": {"type":"string","pattern":"^[a-f0-9]{64}$",
                         "description":"With next_offset, read a page from exactly the same overview without contacting Slurm. Repeat the original selectors."},
+                    "page_cursor": {"type":"string","pattern":r"^[a-f0-9]{64}\.[a-f0-9]{64}\.[1-9][0-9]{0,9}$",
+                        "description":"Use next_page_cursor with project_root and the original execution_mode if needed. Retains the original snapshot, view and offset."},
                     "limit": {"type":"integer","minimum":1,"maximum":1000,"default":50,
                         "description":"Overview page size. receipt_detail=full also lists unchanged pending jobs."},
                     "include_intermediate": {"type": "boolean", "default": False,
@@ -1427,7 +1433,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         "Attempts keyed by system_id and attempt in tasks with optional "
                         "analysis_receipt (matching task_id) and scheduler_receipt (matching job_id "
                         "and remote_workdir). Queue episodes use episode_id, queued_s and one of "
-                        "started_s, cancelled_s or observed_s."
+                        "started_s, cancelled_s or observed_s. Resized allocations use "
+                        "scheduler_receipt.allocation_segments and allocation_segments_complete. "
+                        "Withdraw a review with acceptance_withdrawn and withdrawal_source_ref."
                     ),
                     "properties": {
                         "closed": {"type": "boolean"},
@@ -1454,9 +1462,31 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         },
                         "history": {
                             "type": "object",
-                            "description": "Read-only archive replay using caller-supplied records.",
-                            "required": ["inputs", "receipts"],
+                            "description": (
+                                "Offline archive replay. Supply inputs and receipts, or read or "
+                                "revise an immutable saved snapshot by snapshot_ref."
+                            ),
+                            "anyOf": [{"required": ["inputs", "receipts"]}, {"required": ["snapshot_ref"]}],
                             "properties": {
+                                "save_snapshot": {"type": "boolean"},
+                                "snapshot_ref": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                "compare_to_ref": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                "change_limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                                "change_cursor": {"type": "string"},
+                                "snapshot_metadata": {"type": "object"},
+                                "changes": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["collection", "id", "action"],
+                                        "properties": {
+                                            "collection": {"enum": ["inputs", "receipts", "snapshot", "allocations", "reviews"]},
+                                            "id": {"type": ["string", "integer"]},
+                                            "action": {"enum": ["upsert", "remove"]},
+                                            "row": {"type": "object"},
+                                        },
+                                    },
+                                },
                                 "inputs": {
                                     "type": "array", "items": {"type": "object", "required": ["rel"]},
                                     "description": "Relative path, optional hashes, observed_hashes and strata.",
@@ -1470,6 +1500,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                                 "snapshot": {"type": "array", "items": {"type": "object"}},
                                 "snapshot_observed_s": {"type": ["number", "null"], "minimum": 0},
                                 "snapshot_error": {"type": ["string", "null"]},
+                                "as_of_s": {"type": "number", "minimum": 0},
+                                "max_observation_age_s": {"type": "number", "minimum": 0},
                                 "allocations": {"type": "array", "items": {"type": "object"}},
                                 "reviews": {
                                     "type": "array", "items": {"type": "object"},
@@ -1484,7 +1516,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                                 "group_by": {
                                     "type": "array", "items": {"type": "string"}, "uniqueItems": True,
                                 },
-                                "group_limit": {"type": ["integer", "null"], "minimum": 1},
+                                "group_limit": {
+                                    "type": ["integer", "null"], "minimum": 0,
+                                    "description": "Saved snapshots default to 20, allow 0 for summary only and cap each page at 500.",
+                                },
                                 "group_cursor": {
                                     "type": ["string", "null"],
                                     "description": "Returned next_group_cursor for unchanged evidence.",

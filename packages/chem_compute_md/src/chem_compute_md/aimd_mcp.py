@@ -112,6 +112,14 @@ class Displacement(EvidenceRequest):
     detail: WireDetail = "summary"
 
 
+class ExportWindow(Request):
+    operation: Literal["export_window"]
+    first_step: Step
+    last_step: Step
+    destination: PathText
+    max_export_bytes: int | None = Field(default=None, ge=1)
+
+
 class EventPage(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     offset: int = Field(default=0, ge=0)
@@ -159,6 +167,10 @@ class Select(EvidenceRequest):
     event_page: EventPage | None = Field(
         default=None,
         description="Read event windows without sampling or publishing representative frames.",
+    )
+    frame_page: EventPage | None = Field(
+        default=None,
+        description="Return a page of representative frames from a pinned read-only selection.",
     )
     destination: PathText | None = Field(
         default=None, description="New project-local bundle directory."
@@ -219,6 +231,11 @@ class MlpBackfill(BaseModel):
         max_length=128,
         description="Reuse accepted EXTXYZ artifacts recorded by the pinned previous bundle, including inherited artifacts.",
     )
+    retract_frame_ids: list[Digest] = Field(
+        default_factory=list,
+        max_length=128,
+        description="Withdraw accepted labels from the pinned lineage within its existing split.",
+    )
 
 
 class Bind(Request):
@@ -239,14 +256,26 @@ class Bind(Request):
 
     @model_validator(mode="after")
     def check_label_batch(self) -> Bind:
-        if not self.labels and not (self.mlp_backfill and self.mlp_backfill.reuse_frame_ids):
-            raise ValueError("bind requires new labels or reusable frame IDs")
+        if not self.labels and not (
+            self.mlp_backfill
+            and (self.mlp_backfill.reuse_frame_ids or self.mlp_backfill.retract_frame_ids)
+        ):
+            raise ValueError("bind requires new labels, reusable frame IDs or retractions")
         return self
 
 
 REQUEST = TypeAdapter(
     Annotated[
-        Ingest | Inspect | Frame | Analyze | Vibrations | Displacement | Select | Label | Bind,
+        Ingest
+        | Inspect
+        | Frame
+        | Analyze
+        | Vibrations
+        | Displacement
+        | ExportWindow
+        | Select
+        | Label
+        | Bind,
         Field(discriminator="operation"),
     ]
 )
@@ -381,6 +410,8 @@ def _bind(paths, store, request, destination):
         manifest["source_segments"] = segments
         if manifest.get("trajectory_id") != segments[0]["source"].get("trajectory_id"):
             raise ValueError("selection_manifest_mother_trajectory_does_not_match_store")
+        if backfill is not None and backfill.retract_frame_ids:
+            previous = _retract_labels(manifest, backfill, previous_bundle)
         if previous is not None:
             pinned = previous.get("trajectory_frame_ids", {}).get(manifest["trajectory_id"], {})
             for step, frame_id in pinned.items():
@@ -431,6 +462,46 @@ def _bind(paths, store, request, destination):
         selection_manifest_sha256=request.selection_manifest_sha256,
         reused_labels=reused,
         label_stores_read=len(groups),
+        retracted_labels=backfill.retract_frame_ids if backfill else (),
+    )
+
+
+def _retract_labels(selection, backfill, bundle):
+    """Remove active labels while retaining source, geometry and split assignments."""
+    retract = set(backfill.retract_frame_ids)
+    if bundle is None or len(retract) != len(backfill.retract_frame_ids):
+        raise ValueError("retractions require distinct frame IDs and a pinned previous MLP bundle")
+    if retract.intersection(backfill.reuse_frame_ids):
+        raise ValueError("a label cannot be reused and retracted in one iteration")
+    lineage = bundle["mlp_lineage"]
+    mother = selection.get("trajectory_id")
+    if lineage["trajectory_splits"].get(mother) != backfill.split:
+        raise ValueError("retractions must keep the mother trajectory split")
+    pinned = lineage["trajectory_frame_ids"].get(mother, {})
+    steps = {step for step, frame_id in pinned.items() if frame_id in retract}
+    bindings = {item["frame_id"]: item for item in bundle["mlp_bindings"].values()}
+    bindings.update({item["frame_id"]: item["binding"] for item in bundle["reused_labels"]})
+    active_tasks = lineage.get("frame_label_tasks", {}).copy()
+    for frame_id in retract:
+        if frame_id not in active_tasks and frame_id in bindings:
+            active_tasks[frame_id] = bindings[frame_id]["source"]["source_ref"]
+    if len(steps) != len(retract) or not retract <= active_tasks.keys():
+        raise ValueError("retractions require accepted labels with known original DFT tasks")
+    withdrawn = {
+        key: list(tasks) for key, tasks in lineage.get("retracted_label_tasks", {}).items()
+    }
+    for frame_id in retract:
+        withdrawn.setdefault(frame_id, []).append(active_tasks.pop(frame_id))
+    return lineage | dict(
+        frame_ids=sorted(set(lineage["frame_ids"]) - retract),
+        trajectory_steps=lineage["trajectory_steps"]
+        | {
+            mother: [step for step in lineage["trajectory_steps"][mother] if str(step) not in steps]
+        },
+        trajectory_frame_ids=lineage["trajectory_frame_ids"]
+        | {mother: {step: frame_id for step, frame_id in pinned.items() if step not in steps}},
+        frame_label_tasks=active_tasks,
+        retracted_label_tasks=withdrawn,
     )
 
 
@@ -559,7 +630,7 @@ def _response_summary(request, result):
         summary.pop("proposal_source_by_step", None)
         summary["proposal_history_count"] = len(history)
         frames = summary.pop("frames")
-        summary["selected_frame_count"] = len(frames)
+        summary.setdefault("selected_frame_count", len(frames))
         summary["frames"] = [
             {
                 key: item[key]
@@ -659,7 +730,7 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
     """Run one validated operation inside the project-local file boundary."""
     try:
         operation = REQUEST.validate_python(arguments["request"])
-        writes = isinstance(operation, Ingest) or (
+        writes = isinstance(operation, (Ingest, ExportWindow)) or (
             isinstance(operation, (Select, Bind)) and operation.destination is not None
         )
         if writes != (arguments.get("execute") is True):
@@ -667,7 +738,9 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
         store = paths.store(operation.store_path, create=isinstance(operation, Ingest))
         result = _execute(operation, paths, store)
         if isinstance(operation, EvidenceRequest) and (
-            not isinstance(operation, Select) or operation.event_page is not None
+            not isinstance(operation, Select)
+            or operation.event_page is not None
+            or operation.frame_page is not None
         ):
             options = operation.options.model_dump(
                 mode="json",
@@ -680,6 +753,11 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
                     "spectral_block_limit",
                 },
             )
+            if isinstance(operation, Select):
+                options["page_kind"] = "events" if operation.event_page is not None else "frames"
+                options["feedback"] = (
+                    operation.feedback.model_dump(mode="json") if operation.feedback else None
+                )
             sources = [(seg["source"], seg["artifacts"]) for seg in result["source_segments"]]
             payload = json.dumps(
                 [operation.operation, result.get("schema_version"), options, sources],
@@ -727,7 +805,11 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
 
 def _execute(operation, paths, store):
     from .aimd_sampling import analyze_aimd_trajectory
-    from .aimd_sampling_export import aimd_dft_label_from_store, export_aimd_frames
+    from .aimd_sampling_export import (
+        aimd_dft_label_from_store,
+        export_aimd_frames,
+        export_aimd_window,
+    )
     from .aimd_trajectory import (
         get_aimd_frame,
         ingest_aimd_trajectory,
@@ -811,6 +893,16 @@ def _execute(operation, paths, store):
         return analyze_aimd_displacement(
             store, operation.options.model_dump(), check_source=paths.file
         )
+    if isinstance(operation, ExportWindow):
+        return export_aimd_window(
+            store,
+            operation.first_step,
+            operation.last_step,
+            paths.destination(operation.destination),
+            check_source=paths.file,
+            max_atoms=MAX_SELECTION_ATOMS,
+            max_bytes=operation.max_export_bytes,
+        )
     if isinstance(operation, Vibrations):
         from .aimd_vibrations import analyze_aimd_vibrations
 
@@ -823,8 +915,13 @@ def _execute(operation, paths, store):
         )
     if isinstance(operation, Select):
         page = operation.event_page
-        if page is None and operation.expected_evidence_sha256 is not None:
-            raise ValueError("expected_evidence_sha256 requires event_page for select")
+        frame_page = operation.frame_page
+        if page is None and frame_page is None and operation.expected_evidence_sha256 is not None:
+            raise ValueError(
+                "expected_evidence_sha256 requires event_page or frame_page for select"
+            )
+        if frame_page is not None and (page is not None or operation.destination is not None):
+            raise ValueError("frame_page requires a read-only selection without event_page")
         if page is not None and (
             operation.destination is not None
             or operation.feedback is not None
@@ -859,6 +956,7 @@ def _execute(operation, paths, store):
             feedback=feedback,
             retry_disagreement=retry_disagreement,
             event_page=(page.offset, page.limit) if page is not None else None,
+            frame_page=(frame_page.offset, frame_page.limit) if frame_page is not None else None,
         )
     if isinstance(operation, Label):
         return aimd_dft_label_from_store(

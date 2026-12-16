@@ -14,6 +14,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from _mcp_router_helpers import load_mcp_module
@@ -58,6 +59,108 @@ def test_read_retry_budget_and_permissions(monkeypatch):
     calls.clear()
     assert retry.attempt_read(transient, remaining, retry_timeouts=True)["status"] == "timeout"
     assert not calls
+
+
+def test_project_vasp_budget_keeps_verified_files_and_defers_unstarted(monkeypatch, tmp_path):
+    collection = load_mcp_module("mcp_vasp_collection")
+    root = tmp_path.resolve()
+    local = root / "collection"
+    target = "/authorized/project"
+    files = ["INCAR", "slow.txt", "unstarted.txt"]
+    calls = []
+    clock = [100.0]
+    monkeypatch.setattr(collection, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    data = b"fixture recovered"
+    digest = hashlib.sha256(data).hexdigest()
+
+    def resolve(_target, path, *, remaining, **_):
+        assert 0 < remaining() <= 1
+        calls.append(path)
+        clock[0] += 0.1
+        return {"status": "completed", "path": path}
+
+    def download(arguments):
+        dest = Path(arguments["local_path"])
+        assert arguments["_deadline"] == 101
+        if dest.name == "slow.txt":
+            clock[0] = arguments["_deadline"]
+            return {"status": "timeout"}
+        dest.write_bytes(data)
+        return {"status": "completed", "artifacts": [{"size": len(data)}]}
+
+    def checksum(arguments):
+        assert arguments["_deadline"] == 101
+        return {"status": "completed", "stdout": digest}
+
+    result = collection._project_facade_collect_vasp_read_only_outputs(
+        arguments={"timeout_seconds": 1, "remote_root": target},
+        project_root=root,
+        local_dir=local,
+        remote_workdir=target,
+        expected_artifacts=files,
+        checksum_tool=checksum,
+        download=download,
+        resolve_source=resolve,
+    )["result"]
+    assert [row["name"] for row in result["artifacts"]] == ["INCAR"]
+    assert result["artifacts"][0]["local_sha256"] == digest
+    assert result["deferred"] == ["unstarted.txt"]
+    assert calls == [target, f"{target}/INCAR", f"{target}/slow.txt"]
+    assert "vasp_artifact_transfer_timeout:slow.txt" in result["blockers"]
+    assert result["transfer_summary"]["elapsed_seconds"] == pytest.approx(1)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local read-only transfer fixture")
+def test_conditional_collection_page_rebuilds_from_verified_bytes(transfer_stdio_fixture):
+    remote, local, _, env = transfer_stdio_fixture
+    (remote / "OSZICAR").write_bytes(b"source bytes")
+    request = skill_example(
+        "chem-real-compute-orchestration", "remote_transfer_get", case="conditional_collection_page"
+    )
+    arguments = request["arguments"]
+    arguments.update(
+        remote_root=str(remote), remote_path=str(remote), allowed_local_root=str(local)
+    )
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            {
+                "detail": "full",
+                "server": "remote-transfer",
+                "tool": "remote_transfer_get",
+            },
+        )["tools"][0]["inputSchema"]
+        assert "if_page_sha256" in schema["properties"]
+        invoke = "chem_compute_call_tool"
+        first = call_mcp_tool(process, invoke, request, 2)["result"]
+        assert first["status"] == "completed" and not first["not_modified"]
+        assert first["parser_inputs"][0]["logical_name"] == "OSZICAR"
+        assert first["file_page"]["next_offset"] == 1
+        arguments["if_page_sha256"] = first["page_sha256"]
+        unchanged = call_mcp_tool(process, invoke, request, 3)["result"]
+        assert unchanged["not_modified"] and not unchanged["parser_inputs"]
+        source = remote / "OSZICAR"
+        stamp = source.stat()
+        source.write_bytes(b"edited bytes")
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        conflict = call_mcp_tool(process, invoke, request, 4)["result"]
+        assert conflict["status"] == "partial" and not conflict["not_modified"]
+        assert conflict["failures"][0]["failure_class"] == "destination_conflict"
+        arguments["if_page_sha256"] = conflict["page_sha256"]
+        repeated = call_mcp_tool(process, invoke, request, 5)["result"]
+        assert repeated["status"] == "partial" and repeated["not_modified"]
+        assert repeated["failures"] == []
+        assert (local / "OSZICAR").read_bytes() == b"source bytes"
+        (local / "OSZICAR").unlink()
+        again = call_mcp_tool(process, invoke, request, 6)["result"]
+        assert again["status"] == "completed" and not again["not_modified"]
+        assert again["parser_inputs"][0]["sha256"] == hashlib.sha256(b"edited bytes").hexdigest()
+    finally:
+        process.kill()
+        process.wait()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="local Bash source guard")
@@ -119,7 +222,10 @@ def test_truncated_batch_frame_and_source_change_isolate_files(monkeypatch, tmp_
 
 
 @pytest.mark.skipif(os.name != "posix", reason="local Bash and pinned publication")
-@pytest.mark.parametrize("source_edit", ["unchanged", "replace", "truncate", "range_disconnect"])
+@pytest.mark.parametrize(
+    "source_edit",
+    ["unchanged", "replace", "truncate", "range_disconnect", "range_permission", "range_enospc"],
+)
 def test_batched_file_recovery_skill_repairs_only_damaged_block(
     transfer_stdio_fixture, tmp_path, source_edit
 ):
@@ -178,6 +284,21 @@ def test_batched_file_recovery_skill_repairs_only_damaged_block(
                 stream.truncate(len(expected))
         if source_edit == "range_disconnect":
             (tmp_path / "fail-range").touch()
+        if source_edit in {"range_permission", "range_enospc"}:
+            failure = (
+                "permission" if source_edit == "range_permission" else "local_storage_exhausted"
+            )
+            injected = tmp_path / (
+                "deny-range" if source_edit == "range_permission" else "full-range"
+            )
+            injected.touch()
+            denied = call_mcp_tool(second, calls, request, 2)["result"]
+            assert denied["status"] == "partial"
+            assert denied["failures"][0]["failure_class"] == failure
+            assert denied["transfer_summary"]["transport_attempts"] == 0
+            assert not (local / "vasprun.xml").exists()
+            assert stage.stat().st_size == len(original)
+            injected.unlink()
         recovered = call_mcp_tool(second, calls, request, 1)["result"]
         assert recovered["status"] == "completed", recovered.get("failures")
         summary = recovered["transfer_summary"]
@@ -297,6 +418,10 @@ def transfer_stdio_fixture(tmp_path):
         "        program = shlex.split(command[-1])\n"
         "        if (home / 'fail-range').exists() and len(program) > 4 and 'def _emit_range' in program[4]:\n"
         "            sys.stderr.write('Connection reset by fixture peer port 22\\n'); sys.exit(255)\n"
+        "        if (home / 'deny-range').exists() and len(program) > 4 and 'def _emit_range' in program[4]:\n"
+        "            sys.stderr.write('Permission denied\\n'); sys.exit(1)\n"
+        "        if (home / 'full-range').exists() and len(program) > 4 and 'def _emit_range' in program[4]:\n"
+        "            sys.stderr.write('No space left on device\\n'); sys.exit(1)\n"
         "        if program[:4] == ['exec', 'python3', '-I', '-c'] and (home / 'stall-inline-port').exists():\n"
         "            import json, socket\n"
         "            if 'shared.log' in json.loads(program[-1]):\n"
@@ -568,6 +693,32 @@ def test_multifile_skill_transfer_isolates_and_resumes_middle_member(
         assert project_receipt["status"] == "collected", project_receipt.get("blockers")
         [observed] = project_receipt["vasp_collection"]["collection_observation"]["artifacts"]
         assert observed["local_sha256"] == parser_input["sha256"]
+        sibling = remote / "sibling"
+        sibling.mkdir()
+        (sibling / "OSZICAR").write_bytes(b"different task")
+        collision = call_mcp_tool(
+            second,
+            "chem_compute_project_collect",
+            {
+                "project_root": str(local),
+                "task_id": "fixture-transfer-other-source",
+                "engine": "vasp",
+                "backend": "remote",
+                "target": "fixture",
+                "remote_root": str(remote),
+                "remote_workdir": str(sibling),
+                "local_dir": "04_分析/run-results",
+                "artifact_names": ["OSZICAR"],
+                "execute": True,
+            },
+            12,
+        )
+        assert collision["status"] == "blocked"
+        assert "collection_existing_content_conflict:OSZICAR" in collision["blockers"]
+        assert (
+            hashlib.sha256(Path(parser_input["path"]).read_bytes()).hexdigest()
+            == parser_input["sha256"]
+        )
         source = remote / "OSZICAR"
         stamp = source.stat()
         source.write_bytes(source.read_bytes().replace(b"12345", b"12346"))
@@ -616,8 +767,6 @@ def test_multifile_skill_transfer_isolates_and_resumes_middle_member(
 def test_transfer_plan_shared_budget_defers_later_files(
     tmp_path, monkeypatch, file_budget, disconnect
 ):
-    from types import SimpleNamespace
-
     plan = load_mcp_module("mcp_transfer_plan")
     transfer = load_mcp_module("mcp_transfer")
     retry = load_mcp_module("mcp_transfer_retry")
@@ -1077,7 +1226,10 @@ def test_verified_plan_handoff_to_xml_trajectory_and_gaussian(transfer_stdio_fix
         Path(__file__).resolve().parents[2]
         / "chem_compute_vasp/tests/fixtures/vasprun_minimal_converged.xml"
     )
-    shutil.copyfile(xml, remote / "vasprun.xml")
+    header, remainder = xml.read_bytes().split(b"\n", 1)
+    (remote / "vasprun.xml").write_bytes(
+        header + b"\n<!--" + b"x" * (5 << 20) + b"-->\n" + remainder
+    )
     request = skill_example(
         "chem-real-compute-orchestration",
         "remote_transfer_get",
@@ -1244,6 +1396,121 @@ def test_verified_plan_recovers_one_neb_image_and_preserves_parser_identity(
             [-255.97992669, -255.65472488, -255.98097765]
         )
         assert analysis["scientific_qualification_passed"] is False
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local read-only transfer fixture")
+def test_verified_plan_resumes_xtc_compressed_gaussian_and_orca(transfer_stdio_fixture, tmp_path):
+    md = pytest.importorskip("mdtraj")
+    np = pytest.importorskip("numpy")
+    from chem_compute_orca.results import parse_output
+
+    remote, local, _, env = transfer_stdio_fixture
+    (remote / "top.gro").write_text(
+        "sample\n3\n    1ELE     AU    1   0.000   0.000   0.000\n"
+        "    2MOL      C    2   0.100   0.100   0.100\n"
+        "    2MOL      N    3   0.200   0.100   0.100\n 2 2 2\n"
+    )
+    with md.open(str(remote / "paths.xtc"), "w") as output:
+        output.write(
+            np.array([[[0, 0, 0], [0.1, 0.1, 0.1], [0.2, 0.1, 0.1]]] * 3, dtype=np.float32),
+            time=np.arange(3, dtype=np.float32),
+            step=100 * np.arange(3, dtype=np.int32),
+            box=np.broadcast_to(2 * np.eye(3, dtype=np.float32), (3, 3, 3)).copy(),
+        )
+    gaussian = (
+        b" SCF Done: E(RHF) = -12.34 A.U. after 5 cycles\n Normal termination of Gaussian 16\n"
+    )
+    (remote / "gaussian.log.gz").write_bytes(gzip.compress(gaussian, mtime=0))
+    (remote / "orca.out").write_text(
+        "Program Version 6.1.0\nFINAL SINGLE POINT ENERGY -75.123456\n"
+        "****ORCA TERMINATED NORMALLY****\n"
+    )
+    request = skill_example(
+        "chem-real-compute-orchestration", "remote_transfer_get", case="resumable_file_plan"
+    )
+    request["arguments"].update(
+        remote_root=str(remote),
+        remote_path=str(remote),
+        allowed_local_root=str(local),
+        local_path=".",
+        files=["top.gro", "paths.xtc", "gaussian.log.gz", "orca.out"],
+        file_page={"limit": 4},
+    )
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        invoke = "chem_compute_call_tool"
+        assert (
+            call_mcp_tool(
+                process,
+                "chem_compute_list_tools",
+                {
+                    "detail": "full",
+                    "selections": {
+                        "remote-transfer": ["remote_transfer_get"],
+                        "gaussian": ["gaussian_parse_log_summary"],
+                        "md-analysis": ["md_analysis_interface"],
+                    },
+                },
+            )["status"]
+            == "ok"
+        )
+        first = call_mcp_tool(process, invoke, request, 2)["result"]
+        assert first["status"] == "partial" and first["parser_inputs"] == []
+        assert [failure["bytes_present"] for failure in first["failures"]] == [7] * 4
+        (tmp_path / "plan").touch()
+        recovery = call_mcp_tool(process, invoke, request, 3)["result"]
+        assert recovery["status"] == "completed"
+        outputs = {row["logical_name"]: row for row in recovery["parser_inputs"]}
+        paths = {name: row["path"] for name, row in outputs.items()}
+        assert recovery["transfer_summary"]["bytes_received"] == (
+            sum(row["byte_size"] for row in outputs.values()) - 28
+        )
+        xtc_response = call_mcp_tool(
+            process,
+            invoke,
+            {
+                "server": "md-analysis",
+                "tool": "md_analysis_interface",
+                "arguments": {
+                    "paths": [paths["paths.xtc"]],
+                    "topology": paths["top.gro"],
+                    "seed": 1,
+                    "surface": [0],
+                    "carbon": [1],
+                    "nitrogen": [2],
+                    "edges_nm": [0, 0.5],
+                    "step_interval": 100,
+                    "discard_ps": 0,
+                    "stride": 1,
+                    "block_frames": 1,
+                },
+            },
+            4,
+        )
+        assert xtc_response["result"] is not None, json.dumps(xtc_response, default=str)
+        xtc = xtc_response["result"]
+        assert xtc["frames"] == 3, xtc
+        decoded = local / "gaussian.log"
+        decoded.write_bytes(gzip.decompress(Path(paths["gaussian.log.gz"]).read_bytes()))
+        log = call_mcp_tool(
+            process,
+            invoke,
+            {
+                "server": "gaussian",
+                "tool": "gaussian_parse_log_summary",
+                "arguments": {"path": str(decoded), "use_cclib": False},
+            },
+            5,
+        )["result"]["parsed"]
+        assert log["normal_termination"] and log["last_scf_energy_hartree"] == pytest.approx(-12.34)
+        orca = parse_output(Path(paths["orca.out"]), use_cclib=False)
+        assert orca["normal_termination"] and orca["last_scf_energy_hartree"] == pytest.approx(
+            -75.123456
+        )
     finally:
         process.kill()
         process.wait()

@@ -130,6 +130,33 @@ def test_activation_rename_failure_preserves_previous_pointer(monkeypatch, tmp_p
     assert manager.activate(root, second, Path(sys.executable))["previous"]["release"] == str(first)
 
 
+def test_guarded_manager_reports_corrupt_path_and_release_id(tmp_path):
+    load_chem_mcp_server()
+    installer = importlib.import_module("install_portable_mcp")
+    manager = importlib.import_module("manage_portable_mcp")
+    release = installer.install(tmp_path / "guarded")
+    python = Path(sys.executable)
+    assert manager.diagnose(release, python)["status"] == "ok"
+
+    relative = "skills/chem-real-compute-orchestration/SKILL.md"
+    skill = release / relative
+    before = skill.read_bytes()
+    skill.write_bytes(b"!" + before[1:])
+    corrupt = manager.diagnose(release, python)
+    assert corrupt["error_code"] == "installed_file_integrity_failed"
+    assert corrupt["affected_file"] == relative
+    assert corrupt["manifest_integrity_verified"] and not corrupt["installed_integrity_verified"]
+    skill.write_bytes(before)
+
+    manifest_path = release / "install-manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["release_id"] = "0" * 32
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    mismatch = manager.diagnose(release, python)
+    assert mismatch["error_code"] == "manifest_launcher_release_mismatch"
+    assert not mismatch["installed_integrity_verified"] and mismatch["repair_hint"]
+
+
 def test_manager_cli_returns_json_for_missing_release_without_traceback(tmp_path):
     missing = tmp_path / "private-name" / "absent-release"
     result = _manager_cli("diagnose", "--release", str(missing))

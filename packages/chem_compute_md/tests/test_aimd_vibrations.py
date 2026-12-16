@@ -12,6 +12,34 @@ from chem_compute_md.aimd_trajectory import get_aimd_frame, ingest_aimd_trajecto
 from chem_compute_md.aimd_vibrations import _SpectralBlocks, analyze_aimd_vibrations
 
 
+def test_spectral_standard_error_matches_independent_residuals_and_bin_page():
+    options = VibrationOptions(
+        velocity_source="reported",
+        sampling_interval_fs=1,
+        block_frames=16,
+        window="boxcar",
+        spectral_uncertainty=True,
+    )
+    spectral = _SpectralBlocks(options, 1, [])
+    time = np.arange(16)
+    powers = []
+    for block, (a, b) in enumerate(((1, 2), (3, 1), (2, 4), (1, 1))):
+        samples = a * np.cos(2 * np.pi * time / 16) + b * np.cos(4 * np.pi * time / 16)
+        powers.append(np.array([a**2, b**2]) / 2)
+        for index, value in enumerate(samples):
+            spectral.add(block * 16 + index, block, np.array([[value, 0, 0]]), None)
+    powers = np.asarray(powers)
+    totals = powers.sum(axis=1)
+    density = powers.mean(axis=0) / totals.mean()
+    residuals = powers - totals[:, None] * density
+    expected = residuals.std(axis=0, ddof=1) / (2 * totals.mean() * (1000 / 16))
+    report = spectral.result((1, 2))
+    assert report["complete_blocks"] == 4
+    assert report["uncertainty"]["density_standard_error_per_thz"]["items"] == pytest.approx(
+        expected
+    )
+
+
 def test_spectral_grid_rejects_small_absolute_jitter_and_loss_of_timestamp_resolution():
     request = VibrationOptions(
         velocity_source="reported", sampling_interval_fs=0.001, block_frames=8

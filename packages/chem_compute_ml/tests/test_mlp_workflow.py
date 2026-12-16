@@ -340,7 +340,7 @@ async def _wire_flow(project, evidence, import_req):
         ] == [False, True]
         assert all("$defs" in tool["inputSchema"] for tool in tools.structuredContent["tools"])
 
-        async def call(request, *, inspect=False):
+        async def call(request, *, inspect=False, connection=client):
             name = "mlp_read_receipt" if inspect else "ml_train_mlp"
             arguments = {
                 "project_root": str(project),
@@ -349,7 +349,7 @@ async def _wire_flow(project, evidence, import_req):
             }
             if not inspect:
                 arguments["output_dir"] = str(evidence)
-            routed = await client.call_tool(
+            routed = await connection.call_tool(
                 "chem_compute_call_tool",
                 {"server": "ml-train", "tool": name, "arguments": arguments},
             )
@@ -381,6 +381,14 @@ async def _wire_flow(project, evidence, import_req):
         assert shard_path.read_bytes() == shard[:-1]
         shard_path.write_bytes(shard)
         assert not (await call(revision))["files_written"]
+        old_identity = next(iter(stored["identities"].values()))
+        old_index_file = evidence / f"mlp-dataset-shard-{old_identity['sha256']}.json"
+        old_index = old_index_file.read_bytes()
+        old_index_file.unlink()
+        recovered_index = await call(revision)
+        assert recovered_index["receipt"] == dataset["receipt"]
+        assert recovered_index["dataset_shard_bytes_restored"] == len(old_index)
+        assert old_index_file.read_bytes() == old_index
         duplicate = await call({**revision, "previous": dataset["receipt"]})
         assert duplicate["checked_labels"] == 0 and duplicate["duplicate_labels"] == 3
         assert duplicate["shard_bytes_written"] == 0
@@ -402,8 +410,72 @@ async def _wire_flow(project, evidence, import_req):
         }
         assert (await call(bad_removal))["code"] == "mlp_dataset_label_pin_mismatch"
         bad_removal["expected_labels"][edit["frame_id"]] = edit["label_sha256"]
-        removed = await call(bad_removal)
+        async with (
+            stdio_client(server) as (peer_read, peer_write),
+            ClientSession(peer_read, peer_write) as peer,
+        ):
+            await peer.initialize()
+            inventory = await peer.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "ml-train" in inventory.structuredContent["servers"]
+            discovered = await peer.call_tool(
+                "chem_compute_list_tools",
+                {"server": "ml-train", "tool": "ml_train_mlp", "detail": "full"},
+            )
+            assert discovered.structuredContent["tools"][0]["inputSchema"]["required"]
+            removed, repeated_removal = await asyncio.gather(
+                call(bad_removal), call(bad_removal, connection=peer)
+            )
+        assert removed["receipt"] == repeated_removal["receipt"]
+        assert sorted((removed["reused"], repeated_removal["reused"])) == [False, True]
         assert removed["frame_count"] == 2 and removed["removed_labels"] == 1
+        assert not (await call(revision))["files_written"]
+        diff = helper["skill_example"](
+            "chem-ml-real-compute-runbook", "mlp_read_receipt", case="dataset_diff"
+        )["request"]
+        diff.update(
+            receipt=removed["receipt"],
+            compare_dataset=dataset["receipt"],
+            dataset_split=edit["split"],
+        )
+        changes = (await call(diff, inspect=True))["value"]
+        assert changes["total"] == 1 and changes["items"] == [{
+            "frame_id": edit["frame_id"],
+            "split": edit["split"],
+            "before_label_sha256": edit["label_sha256"],
+            "after_label_sha256": None,
+            "change": "removed",
+        }]
+        diff["compare_dataset"] = {**dataset["receipt"], "sha256": "0" * 64}
+        assert (await call(diff, inspect=True))["code"] == "mlp_source_digest_mismatch"
+        diff["compare_dataset"] = dataset["receipt"]
+        assert (await call(diff, inspect=True))["value"] == changes
+        unchanged = (await call({**diff, "receipt": dataset["receipt"]}, inspect=True))["value"]
+        assert unchanged["total"] == unchanged["shard_bytes_read"] == 0
+        imported_page = await call(
+            {"operation": "inspect", "receipt": imported["receipt"], "section": "frames"},
+            inspect=True,
+        )
+        earlier_label = next(
+            row for row in imported_page["value"]["items"] if row["frame_id"] == edit["frame_id"]
+        )
+        different_split = "test" if edit["split"] == "train" else "train"
+        branch_revision = await call({
+            "operation": "revise_dataset",
+            "frames": {"inline": [{**earlier_label, "split": different_split}]},
+        })
+        cross_branch = await call({**diff, "receipt": branch_revision["receipt"]}, inspect=True)
+        assert any(
+            row["frame_id"] == edit["frame_id"] and row["change"] == "removed"
+            for row in cross_branch["value"]["items"]
+        )
+        current = (await call({
+            "operation": "inspect", "receipt": dataset["receipt"],
+            "section": "dataset_export", "dataset_split": "test",
+        }, inspect=True))["value"]
+        assert current["total"] == 1
+        label = current["items"][0]
+        assert label["frame"]["force_unit"] == "eV/angstrom"
+        assert mlp_workflow.digest(label["frame"]) == label["label_sha256"]
         assert imported["status"] == "ok", imported
         assert imported["frames_count"] == 3 and "frames" not in imported
         fit_request = {
@@ -471,6 +543,15 @@ async def _wire_flow(project, evidence, import_req):
             f"CHGNet stdio fit {cold:.3f}s, receipt reuse {warm:.3f}s, compact {len(json.dumps(reused))} bytes"
         )
         model = {"receipt": fit["receipt"], "model_sha256": fit["model_sha256"]}
+        killed_fit_request = {
+            **fit_request, "settings": {**fit_request["settings"], "seed": 404},
+        }
+        await _kill_after_weight_publication(server, project, evidence, killed_fit_request)
+        recovered_fit = await call(killed_fit_request)
+        assert recovered_fit["status"] == "ok" and recovered_fit["training_reused"]
+        assert recovered_fit["training_checkpoint_io"]["write_seconds"] is None
+        assert recovered_fit["training_checkpoint_io"]["bytes"] > 0
+        assert recovered_fit["phase_seconds"]["reload"] >= 0
 
         validation_input = _import(
             project,
@@ -509,6 +590,7 @@ async def _wire_flow(project, evidence, import_req):
         assert calibrated["force_calibration"]["test_groups"] == 2
         assert calibrated["force_calibration"]["evidence_kinds"] == ["synthetic"]
         assert calibrated["force_calibration"]["test_coverage_95pct_interval"] is not None
+        assert "stratum_coverage" not in calibrated["force_calibration"]
         quantity_coverage = calibrated["force_calibration"]["coverage_by_quantity"]
         assert quantity_coverage["energy_ev_per_atom"]["calibration_groups"] == 1
         assert quantity_coverage["energy_ev_per_atom"]["error_bound"] is not None
@@ -516,6 +598,18 @@ async def _wire_flow(project, evidence, import_req):
             "validation": 1,
             "test": 2,
         }
+        strata = await call(
+            {"operation": "inspect", "receipt": calibrated["receipt"],
+             "section": "calibration_stratum_coverage"},
+            inspect=True,
+        )
+        composition_rows = [
+            row for row in strata["value"]["items"]
+            if row["category"] == "composition" and row["quantity"] == "force_ev_per_angstrom"
+        ]
+        assert composition_rows and all(
+            "out_of_calibration_stratum" in row for row in composition_rows
+        )
         independent = await call(
             {"operation": "validate", "frames": {"imports": [external["receipt"]]}, "model": model}
         )
@@ -585,6 +679,7 @@ async def _wire_flow(project, evidence, import_req):
             assert first["random_state"]["restored"] is False
             assert continued["momenta_restored"] and not first["momenta_restored"]
             assert continued["expected_sampled_frames"] == continued["frames_count"] == 5
+            assert continued["sampled_temperature"]["sample_count"] == 5
             if ensemble == "nve":
                 assert continued["max_nve_abs_drift_ev_per_mobile_atom"] < 0.001
             replayed_step = await call(
@@ -1026,6 +1121,24 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert same_metal["manifest"]["excluded_protected_holdout"] >= 3
         assert same_metal["manifest"]["comparison"]["selected_event_frames"] == 0
+        holdout_segment = await call(
+            {
+                **_dynamics(model, "nvt"),
+                "settings": {
+                    **_dynamics(model, "nvt")["settings"],
+                    "metal_group": "held-metal",
+                },
+            }
+        )
+        assert holdout_segment["status"] == "ok"
+        broad_plan = await call({
+            "operation": "plan_relabel",
+            "segments": [holdout_segment["receipt"]],
+            "comparison_models": [model, descendant],
+            "budget": event_request["budget"],
+        })
+        assert broad_plan["status"] == "empty"
+        assert broad_plan["manifest"]["excluded_protected_holdout"] > 0
         calibration_revision = await call(
             {**revision, "frames": {"imports": [calibration_labels["receipt"]]}}
         )
@@ -1051,7 +1164,9 @@ async def _wire_flow(project, evidence, import_req):
             feedback=merged["receipt"],
         )
         report = json.loads(Path(partial["report"]["path"]).read_text())
-        removed = report["accepted"].pop()
+        missing_id = merging[1]["frame_id"]
+        removed = next(row for row in report["accepted"] if row["frame_id"] == missing_id)
+        report["accepted"] = [row for row in report["accepted"] if row["frame_id"] != missing_id]
         report["status"] = "partial"
         report["missing_frame_ids"] = [removed["frame_id"]]
         partial["bindings"] = [
@@ -1070,6 +1185,13 @@ async def _wire_flow(project, evidence, import_req):
             }
         )
         assert retry_plan["status"] == "ok" and retry_plan["manifest"]["retried_frames"] == 1
+        assert retry_plan["manifest"]["retry_feedback_counts"] == {
+            "accepted_in_prior_round": 1,
+            "missing_in_prior_round": 1,
+            "rejected_in_prior_round": 0,
+            "selected_from_missing": 1,
+            "selected_from_rejected": 0,
+        }
         assert retry_plan["manifest"]["comparison"]["predictions_attempted"] == 0
         retry_page = await call(
             {
@@ -1080,6 +1202,23 @@ async def _wire_flow(project, evidence, import_req):
             inspect=True,
         )
         assert [row["frame_id"] for row in retry_page["value"]["items"]] == [removed["frame_id"]]
+        stale_plan = await call({
+            "operation": "plan_relabel",
+            "segments": event_request["segments"],
+            "budget": {**event_request["budget"], "budget": 1},
+            "previous_plans": [merged["receipt"]],
+            "retry_feedback": pending["receipt"],
+        })
+        stale_page = await call(
+            {"operation": "inspect", "receipt": stale_plan["receipt"], "section": "manifest_frames"},
+            inspect=True,
+        )
+        stale = stale_page["value"]["items"][0]
+        assert stale["frame_id"] == removed["frame_id"]
+        assert "force_disagreement_ev_per_angstrom" not in stale
+        assert stale["prior_disagreement"]["model_sha256"] == sorted([
+            model["model_sha256"], descendant["model_sha256"],
+        ])
         retry = {
             **partial,
             "previous_import": pending["receipt"],
@@ -1108,6 +1247,18 @@ async def _wire_flow(project, evidence, import_req):
             {**retry, "report": _source(project / "event-wrong-source.json", wrong_source)}
         )
         assert denied_source["code"] == "aimd_label_source_digest_mismatch"
+        stress = {
+            "artifact_sha256": removed["label"]["artifact_sha256"],
+            "stress": [0.0] * 6,
+            "stress_unit": "kbar",
+            "stress_sign": "pressure_positive",
+            "label_frame_index": 1,
+        }
+        bad_stress = {**retry, "bindings": [{**retry["bindings"][0], "stress": stress}]}
+        assert (await call(bad_stress))["code"] == "aimd_stress_source_frame_mismatch"
+        stress["label_frame_index"] = 0
+        corrected_feedback = await call(bad_stress)
+        assert corrected_feedback["status"] == "ok" and corrected_feedback["frames_count"] == 2
         recovered_label = await call(
             _import(
                 project,
@@ -1119,6 +1270,17 @@ async def _wire_flow(project, evidence, import_req):
             )
         )
         assert recovered_label["status"] == "ok" and recovered_label["frames_count"] == 1
+        stale_binding = await call(
+            _import(
+                project,
+                {"schema_version": AIMD_SCHEMA, "frames": [stale]},
+                ["train"],
+                filename="retry-prior-disagreement.json",
+                feedback=stale_plan["receipt"],
+                base_index=702,
+            )
+        )
+        assert stale_binding["status"] == "ok", stale_binding
         appended = await call(
             {
                 **revision,
@@ -1696,6 +1858,60 @@ async def _check_force_reuse(client, call, project, evidence, request, baseline,
     assert denied["code"] == "relabel_comparison_models_must_be_distinct_and_match_state"
 
 
+async def _kill_after_weight_publication(server, project, evidence, request):
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    # Kill only this fixture's server after its immutable checkpoint has been linked.
+    injected = """
+import os, runpy, signal, sys
+from pathlib import Path
+from chem_compute_ml import mlp_workflow
+original = mlp_workflow.publish_new_bytes
+def publish(path, payload, **kwargs):
+    written = original(path, payload, **kwargs)
+    if path.name.startswith("mlp-training-"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return written
+mlp_workflow.publish_new_bytes = publish
+del sys.argv[0]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    fault = StdioServerParameters(
+        command=server.command, args=["-c", injected, *server.args], cwd=server.cwd, env=server.env
+    )
+    before = set(evidence.glob("mlp-training-*.json"))
+    async with stdio_client(fault) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        available = await client.call_tool("chem_compute_list_servers", {"compact": True})
+        assert "ml-train" in available.structuredContent["servers"]
+        discovered = await client.call_tool(
+            "chem_compute_list_tools",
+            {"server": "ml-train", "tool": "ml_train_mlp", "detail": "full"},
+        )
+        assert discovered.structuredContent["tools"][0]["inputSchema"]["required"]
+        from mcp.shared.exceptions import McpError
+
+        with pytest.raises(McpError, match="Connection closed"):
+            await client.call_tool(
+                "chem_compute_call_tool",
+                {
+                    "server": "ml-train", "tool": "ml_train_mlp",
+                    "arguments": {
+                        "project_root": str(project), "output_dir": str(evidence),
+                        "artifact_read_root": str(evidence), "request": request,
+                    },
+                },
+            )
+    new_checkpoints = set(evidence.glob("mlp-training-*.json")) - before
+    assert len(new_checkpoints) == 1
+    checkpoint = new_checkpoints.pop()
+    assert json.loads(checkpoint.read_bytes())["result"]["training_completed"]
+    assert not (evidence / checkpoint.name.replace("mlp-training-", "mlp-fit-")).exists()
+
+
 async def _read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail, fit):
     from mcp.client.stdio import stdio_client
 
@@ -1945,42 +2161,46 @@ def test_source_stdio_mlp_full_workflow(tmp_path):
     asyncio.run(_read_large_trajectory(project, evidence, *artifacts))
 
 
+def _dataset_frame(i):
+    geometry = _geom(2 + i * 0.00001)
+    geometry["species"] = geometry.pop("symbols")
+    return {
+        "frame_id": f"frame-{i}",
+        "parent_id": f"parent-{i}",
+        "trajectory_id": f"trajectory-{i}",
+        "split": "train",
+        "geometry": geometry,
+        "source": {
+            "evidence_kind": "synthetic",
+            "source_ref": f"source-{i}",
+            "source_sha256": mlp_workflow.digest(i),
+            "source_frame_index": 0,
+            "source_version": "analytic.v1",
+            "method_ref": "harmonic",
+            "energy_reference": "fixed",
+            "energy_kind": "total_energy",
+            "electronic_converged": True,
+            "electronic_state": STATE,
+        },
+        "energy": 0.1,
+        "energy_unit": "eV",
+        "forces": [[0.2, 0, 0], [-0.2, 0, 0]],
+        "force_unit": "eV/angstrom",
+        "force_basis": "raw",
+    }
+
+
 def test_dataset_revision_large_single_label_change_and_leakage(tmp_path):
     from chem_compute_ml.mlp_dataset import (
         dataset_bucket,
         publish_dataset_shards,
         read_dataset_shards,
         revise_dataset,
+        revise_published_dataset,
     )
     from chem_compute_ml.mlp_fitting_data import MlpError
 
-    def frame(i):
-        geometry = _geom(2 + i * 0.0001)
-        geometry["species"] = geometry.pop("symbols")
-        return {
-            "frame_id": f"frame-{i}",
-            "parent_id": f"parent-{i}",
-            "trajectory_id": f"trajectory-{i}",
-            "split": "train",
-            "geometry": geometry,
-            "source": {
-                "evidence_kind": "synthetic",
-                "source_ref": f"source-{i}",
-                "source_sha256": mlp_workflow.digest(i),
-                "source_frame_index": 0,
-                "source_version": "analytic.v1",
-                "method_ref": "harmonic",
-                "energy_reference": "fixed",
-                "energy_kind": "total_energy",
-                "electronic_converged": True,
-                "electronic_state": STATE,
-            },
-            "energy": 0.1,
-            "energy_unit": "eV",
-            "forces": [[0.2, 0, 0], [-0.2, 0, 0]],
-            "force_unit": "eV/angstrom",
-            "force_basis": "raw",
-        }
+    frame = _dataset_frame
 
     for size in (1000, 10000):
         frames = [frame(i) for i in range(size)]
@@ -2113,6 +2333,114 @@ def test_dataset_revision_large_single_label_change_and_leakage(tmp_path):
     same_geometry["geometry"]["positions_angstrom"].reverse()
     with pytest.raises(MlpError, match="mlp_dataset_duplicate_periodic_geometry"):
         revise_dataset([same_geometry], version, {}, ())
+    with mlp_workflow.PinnedOutputDirectory(tmp_path) as directory:
+        legacy_refs, _ = publish_dataset_shards(version, directory, None, version["entries"])
+        legacy = {
+            "dataset_version": "chem.compute.ml.labeled-dataset.v2",
+            "dataset_sha256": version["dataset_sha256"],
+            "shards": {
+                bucket: {key: value for key, value in ref.items() if key != "splits"}
+                for bucket, ref in legacy_refs.items()
+            },
+        }
+        upgraded, legacy_read, _ = revise_published_dataset(
+            [], legacy, {}, (), directory, mlp_workflow._decode
+        )
+        assert upgraded["parent_dataset_sha256"] == legacy["dataset_sha256"]
+        assert upgraded["identity_index_bytes_written"] > 0
+        assert legacy_read == sum(ref["bytes"] for ref in legacy_refs.values())
+        assert not upgraded["changed_shards"]
+        with pytest.raises(MlpError, match="cross_split_metal_leakage"):
+            revise_published_dataset(
+                [{**frame(3), "metal_group": "reserved"}], upgraded, {}, (),
+                directory, mlp_workflow._decode,
+            )
+        revision, _, _ = revise_published_dataset(
+            frames, None, {}, (), directory, mlp_workflow._decode
+        )
+        damaged_id = next(
+            row["frame_id"] for row in frames if dataset_bucket(row["frame_id"]) != dataset_bucket(frame_id)
+        )
+        damaged_ref = revision["shards"][dataset_bucket(damaged_id)]["sha256"]
+        damaged_file = tmp_path / f"mlp-dataset-shard-{damaged_ref}.json"
+        old_bytes = damaged_file.read_bytes()
+        damaged_file.write_bytes(old_bytes[:-1])
+        changed = {**candidate, "energy": 0.25}
+        changed_pin = mlp_workflow.digest(candidate)
+        next_revision, read, index_read = revise_published_dataset(
+            [changed], revision, {frame_id: changed_pin}, (), directory, mlp_workflow._decode
+        )
+        assert read == revision["shards"][dataset_bucket(frame_id)]["bytes"]
+        assert index_read == next_revision["identity_index_bytes_written"] == 0
+        assert next_revision["changed_shards"] == [dataset_bucket(frame_id)]
+        assert next_revision["shards"][dataset_bucket(damaged_id)] == revision["shards"][dataset_bucket(damaged_id)]
+        with pytest.raises(MlpError, match="mlp_dataset_shard_digest_mismatch"):
+            read_dataset_shards(next_revision, directory, mlp_workflow._decode, frame_ids=[damaged_id])
+        damaged_file.write_bytes(old_bytes)
+        original, _ = read_dataset_shards(revision, directory, mlp_workflow._decode, frame_ids=[frame_id])
+        updated, _ = read_dataset_shards(next_revision, directory, mlp_workflow._decode, frame_ids=[frame_id])
+        assert original["entries"][frame_id]["frame"] == candidate
+        assert updated["entries"][frame_id]["frame"] == changed
+        wrong_source = {**frame(20_001), "source": frames[4]["source"]}
+        with pytest.raises(MlpError, match="duplicate_source_frame"):
+            revise_published_dataset(
+                [wrong_source], next_revision, {}, (), directory, mlp_workflow._decode
+            )
+        corrected = deepcopy(changed)
+        corrected["source"]["source_sha256"] = "f" * 64
+        recorrected, _, _ = revise_published_dataset(
+            [corrected], next_revision, {frame_id: mlp_workflow.digest(changed)}, (),
+            directory, mlp_workflow._decode,
+        )
+        misplaced = {**frame(20_001), "source": changed["source"]}
+        with pytest.raises(MlpError, match="duplicate_source_frame"):
+            revise_published_dataset(
+                [misplaced], recorrected, {}, (), directory, mlp_workflow._decode
+            )
+        print(
+            f"Indexed MLP edit read {read} of {sum(ref['bytes'] for ref in revision['shards'].values())} label bytes, "
+            f"wrote {next_revision['shard_bytes_written']} label bytes"
+        )
+
+
+def test_indexed_revision_at_100000_frames(tmp_path):
+    from chem_compute_ml.mlp_dataset import read_dataset_shards, revise_published_dataset
+
+    size = 100_000
+    original = _dataset_frame(size // 2)
+    candidate = {**original, "energy": 0.25}
+    frame_id = candidate["frame_id"]
+    decode = mlp_workflow._decode
+    with mlp_workflow.PinnedOutputDirectory(tmp_path) as directory:
+        started = perf_counter()
+        initial, _, _ = revise_published_dataset(
+            [_dataset_frame(i) for i in range(size)], None, {}, (), directory, decode
+        )
+        initialized = perf_counter()
+        revised, read, identities = revise_published_dataset(
+            [candidate], initial, {frame_id: mlp_workflow.digest(original)}, (), directory, decode
+        )
+        revised_at = perf_counter()
+        selected, _ = read_dataset_shards(revised, directory, decode, frame_ids=[frame_id])
+        assert selected["entries"][frame_id]["frame"] == candidate
+        assert revised["frame_count"] == initial["frame_count"] == size
+        assert revised["parent_dataset_sha256"] == initial["dataset_sha256"]
+        assert len(revised["changed_shards"]) == 1
+        assert read < initial["shard_bytes_written"] / 100 and identities == 0
+        del selected
+        baseline_started = perf_counter()
+        full, full_bytes = read_dataset_shards(initial, directory, decode)
+        baseline_result = mlp_workflow.digest(full["entries"][frame_id]["frame"])
+        full_seconds = perf_counter() - baseline_started
+        assert baseline_result == mlp_workflow.digest(original)
+        assert full_bytes == initial["shard_bytes_written"]
+        del full
+        print(
+            f"MLP {size} frames initial {(initialized - started):.3f}s, "
+            f"label {initial['shard_bytes_written']} B, index {initial['identity_index_bytes_written']} B. "
+            f"Correction {(revised_at - initialized):.4f}s, read {read} B, "
+            f"write {revised['shard_bytes_written']} B. Previous full read {full_seconds:.3f}s."
+        )
 
 
 def test_calibration_group_coverage_detects_directional_noise():
@@ -2173,6 +2501,18 @@ def test_calibration_group_coverage_detects_directional_noise():
         if (row["split"], row["category"], row["key"]) == ("test", "element", "Na")
     )
     assert sodium["direction_atoms"] == 0 and sodium["near_zero_reference_atoms"] == 2
+    repeated = rows[1][0].model_copy(update={"geometry": rows[0][0].geometry})
+    dependent = [rows[0], (repeated, canonical_labels(repeated)), *rows[2:]]
+    one_geometry = summarize_force_calibration(dependent, exact, options)
+    assert one_geometry["calibration_groups"] == 1
+    assert one_geometry["test_groups"] == 2
+    with pytest.raises(ValueError, match="mlp_calibration_cross_split_dependency"):
+        changed_split = repeated.model_copy(update={"split": "test"})
+        summarize_force_calibration(
+            [rows[0], (changed_split, canonical_labels(changed_split)), *rows[2:]],
+            exact,
+            options,
+        )
 
 
 def test_force_page_cache_is_bounded_and_cold_reads_leave_it_untouched(tmp_path):
@@ -2460,6 +2800,13 @@ def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeyp
         a, b = [future.result() for future in futures]
     assert a["receipt"] == b["receipt"] and len(calls) == 2
     assert sorted([a["execution_performed"], b["execution_performed"]]) == [False, True]
+    if lost_stage == "training":
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", "2")
+        environment_changed = mlp_workflow.run_mlp_workflow(fit, project=tmp_path)
+        assert environment_changed["status"] == "ok" and not environment_changed["training_reused"]
+        assert environment_changed["receipt"] != replay["receipt"] and len(calls) == 3
+        assert environment_changed["training_environment"]["device"] == "cpu"
+        assert environment_changed["training_environment"]["threads"]["OPENBLAS_NUM_THREADS"] == "2"
 
 
 @pytest.mark.parametrize(
@@ -2469,6 +2816,7 @@ def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeyp
         ("wrong_force", "aimd_label_mapped_forces_mismatch"),
         ("wrong_geometry", "aimd_label_geometry_changed"),
         ("wrong_stress_hash", "aimd_stress_source_digest_mismatch"),
+        ("wrong_stress_step", "aimd_stress_source_frame_mismatch"),
         ("wrong_spin", "invalid_charge_multiplicity_for_composition"),
         ("magnetic_order", "resolved_magnetic_order_unsupported"),
         ("unknown_evidence", "aimd_label_source_unknown"),
@@ -2515,9 +2863,12 @@ def test_label_contract_failures(tmp_path, monkeypatch, fault, code):
             accepted["mapped_forces_ev_per_angstrom"][0][0] += 0.1
         case "wrong_geometry":
             label["positions_angstrom"][1][1] += 0.1
-        case "wrong_stress_hash":
+        case "wrong_stress_hash" | "wrong_stress_step":
             binding["stress"] = {
-                "artifact_sha256": "0" * 64,
+                "artifact_sha256": (
+                    "0" * 64 if fault == "wrong_stress_hash" else label["artifact_sha256"]
+                ),
+                "label_frame_index": 1,
                 "stress": [0] * 6,
                 "stress_unit": "GPa",
                 "stress_sign": "tensile_positive",

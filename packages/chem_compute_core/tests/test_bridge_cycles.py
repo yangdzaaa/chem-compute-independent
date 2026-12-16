@@ -377,10 +377,14 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         assert restored["snapshot_token"] == first["snapshot_token"]
         enriched = deepcopy(args)
         enriched["harmonic_correction"]["fixed_cell_enthalpy"] = dict(
-            pressure_gpa=0.0001, reference_state="fixture-1bar",
+            pressure_gpa=0.0001,
+            reference_state="fixture-1bar",
         )
         produced = call_mcp_tool(
-            process, "chem_compute_call_tool", dict(domain, arguments=enriched), 14,
+            process,
+            "chem_compute_call_tool",
+            dict(domain, arguments=enriched),
+            14,
         )["result"]
         assert produced["harmonic_barriers"]["enthalpy_evidence"]
         source_bound = network(produced) | {"model": "open"}
@@ -420,9 +424,289 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         assert call_mcp_tool(process, campaign, call, 8)["caveats"] == [
             "neb_temperature_grid_thermal_closure_failed"
         ]
+        enriched["harmonic_correction"]["fixed_cell_enthalpy"]["reference_state"] = "solution-1M"
+        _check_actual_sources_to_spatial(process, campaign, domain, enriched, tmp_path)
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def _check_actual_sources_to_spatial(process, campaign, periodic_domain, periodic_args, project):
+    import math
+
+    import numpy as np
+    from _mcp_test_helpers import call_mcp_tool, skill_example
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Boltzmann, elementary_charge, physical_constants
+    from scipy.linalg import expm
+    from test_bridge_snapshots import item as static_item
+
+    project = project / "molecular-project"
+    project.mkdir()
+    tool = "visualization_molecular_analysis"
+    molecular_domain = dict(server="visualization", tool=tool)
+    listing = call_mcp_tool(
+        process,
+        "chem_compute_list_tools",
+        dict(molecular_domain, detail="full"),
+        24,
+    )
+    assert listing["tools"][0]["inputSchema"]
+    molecular_args = dict(batch(project, "gaussian"), project_root=str(project))
+    molecular_args["parameters"].update(
+        temperature_k=300.0,
+        include_enthalpy_evidence=True,
+        rrho_confirmed=True,
+    )
+    for label, h in (
+        ("reactant", -112.43),
+        ("second", -112.42),
+        ("product", -112.41),
+        ("ts", -112.38),
+    ):
+        path = project / f"{label}.out"
+        path.write_text(
+            path.read_text()
+            .replace("Temperature 298.15 Kelvin.", "Temperature 300.00 Kelvin.")
+            .replace(
+                "Normal termination",
+                f"Sum of electronic and thermal Enthalpies= {h}\nNormal termination",
+            )
+        )
+    molecular_args = dict(
+        project_root=str(project),
+        operation="reaction_free_energies",
+        parameters={
+            "cases": [
+                {"id": "ambient", "engine": "gaussian", "parameters": molecular_args["parameters"]}
+            ]
+        },
+    )
+    molecular_reply = call_mcp_tool(
+        process,
+        "chem_compute_call_tool",
+        dict(molecular_domain, arguments=molecular_args),
+        25,
+    )
+    assert molecular_reply["status"] == "ok", repr(molecular_reply)
+    assert "result" in molecular_reply["result"], molecular_reply["result"]
+    molecular = molecular_reply["result"]["result"]
+    molecular_case = molecular["runs"][0]
+    periodic = call_mcp_tool(
+        process,
+        "chem_compute_call_tool",
+        dict(periodic_domain, arguments=periodic_args),
+        26,
+    )["result"]
+    assert molecular_case["enthalpy_evidence_status"] == "complete"
+    assert periodic["harmonic_barriers"]["enthalpy_evidence"]
+    system = "controlled-CHO-competition"
+    envelop = skill_example("chem-real-compute-orchestration", campaign, case="neb-channel-parent")[
+        "task"
+    ]
+    saddle, kinetic, control = envelop.pop("items")
+    saddle["handoff"].update(system_ref=system, neb_qualification=periodic)
+    saddle["system_ref"] = kinetic["system_ref"] = system
+    data = network(periodic)
+    del data["species"]["N2"], data["species"]["N2*"], data["initial"]["N2*"]
+    data["steps"].pop(1)
+    for row in [*data["species"].values(), *data["steps"]]:
+        row["reference_state"] = "solution-1M"
+    hydrogen_context = dict(data["species"]["H"])
+    del hydrogen_context["pressure_bar"], hydrogen_context["standard_pressure_bar"]
+    data["species"]["H"] = dict(hydrogen_context, activity=0.65)
+    data["species"]["CO"] = dict(hydrogen_context, formula="CO", activity=0.85)
+    data["species"]["product"] = dict(hydrogen_context, formula="CHO", activity=0.01)
+    del data["species"]["product"]["g_ev"]
+    data["species"]["alternative"] = dict(hydrogen_context, formula="CHO", activity=0, g_ev=-0.15)
+    for surface, product, rate in (("H_top", "product", 0.76), ("H_bridge", "alternative", 0.63)):
+        data["steps"].append(
+            dict(
+                data["steps"][0],
+                ts=product,
+                reactants={surface: 1, "CO": 1},
+                products={"*": 1, product: 1},
+                forward_barrier_ev=rate,
+                connectivity_evidence=product,
+            )
+        )
+    hop = data["steps"][1]
+    hop.pop("connectivity_evidence")
+    hop["neb"].pop("report")
+    hop["neb"].pop("method_version")
+    hop["neb"]["reference_state"] = "solution-1M"
+    conformer = next(row for row in molecular_case["conformers"] if row["species"] == "product")
+    data["molecular_thermal"] = dict(
+        species="product",
+        sha256=conformer["sha256"],
+        required_environment="gas",
+        method_profile=hydrogen_context["method_profile"],
+        formula="CHO",
+        aligned_electronic_ev=-2.0,
+        alignment_ref="synthetic shared state zero",
+    )
+    data.update(time_s=8.0, sample_times_s=[1.0])
+    kinetic["handoff"] = data
+    kinetic["molecular_from_task_id"] = "molecule"
+    kinetic["depends_on"].append("molecule")
+    molecular_parent = dict(
+        task_id="molecule",
+        task_family="microkinetics",
+        gate_status="PASS",
+        system_ref=system,
+        handoff=dict(
+            molecular=molecular,
+            case_id="ambient",
+            time_s=0.25,
+            initial=dict(reactant=1.0, product=0.0),
+        ),
+    )
+    spatial = skill_example(
+        "chem-reaction-kinetics",
+        campaign,
+        case="synthetic-sites-from-mkm",
+    )["task"]
+    spatial["system_ref"] = system
+    spatial["handoff"]["document"].update(
+        site_types={"A": ["*", "H_top", "H_bridge"]},
+        rules=[
+            dict(
+                id=step["ts"],
+                roles=[
+                    dict(
+                        site_type="A",
+                        before=next(iter(step["reactants"].keys() & data["initial"].keys())),
+                        after=next(iter(step["products"].keys() & data["initial"].keys())),
+                    )
+                ],
+                rate=dict(
+                    mode="open_network",
+                    ts=step["ts"],
+                    factor_per_assignment=1.0,
+                    mapping_source="one site per assignment",
+                ),
+            )
+            for step in data["steps"]
+        ],
+    )
+    controls = [control, *(static_item(f"unrelated-{i}") for i in range(1078))]
+    envelop.update(detail_ids=["mkm", "geometry"], summary_limit=8)
+    first = call_mcp_tool(
+        process,
+        campaign,
+        dict(task=dict(envelop, items=[spatial, kinetic, molecular_parent, saddle, *controls])),
+        27,
+    )
+    assert first["status"] == "ok", first["details"]
+    fitted = first["details"]["mkm"]["required_followups"][0]
+    lattice = first["details"]["geometry"]["required_followups"][0]
+    compared = lattice["mean_field_comparison"]
+    assert lattice["chemical_balance"]["status"] == "checked"
+    assert compared["geometry_basis"] == "caller_synthetic_sites"
+    assert compared["molecular_source"]["sha256"] == conformer["sha256"]
+    assert compared["neb_qualifications"] == {"diffusion": periodic["qualification_id"]}
+    hartree_ev = physical_constants["Hartree energy in eV"][0]
+    expected_g = -2.0 + (conformer["g_hartree"] - conformer["electronic_hartree"]) * hartree_ev
+    assert fitted["species"]["product"]["g_ev"] == pytest.approx(expected_g, abs=1e-8)
+    rates = {row["ts"]: row for row in fitted["rates"]}
+    surface = list(data["initial"])
+    outputs = ["product", "alternative"]
+    state_count = len(surface)
+    transition = np.zeros((state_count + len(outputs),) * 2)
+    for row in lattice["rates"]:
+        rate = rates[row["rule_id"]]
+        reactant, product = (
+            surface.index(next(iter(rate[side].keys() & data["initial"].keys())))
+            for side in ("reactants", "products")
+        )
+        exchanged = [rate["products"].get(k, 0) - rate["reactants"].get(k, 0) for k in outputs]
+        for direction, side in (("forward", "reactants"), ("reverse", "products")):
+            activity = math.prod(
+                fitted["reservoir_activities"][name] ** coefficient
+                for name, coefficient in rate[side].items()
+                if name in fitted["reservoir_activities"]
+            )
+            assert row[direction + "_s_inv"] == pytest.approx(rate[direction + "_s_inv"] * activity)
+        forward, reverse = row["forward_s_inv"], row["reverse_s_inv"]
+        transition[reactant, reactant] -= forward
+        transition[product, reactant] += forward
+        transition[product, product] -= reverse
+        transition[reactant, product] += reverse
+        transition[state_count:, reactant] += forward * np.asarray(exchanged)
+        transition[state_count:, product] -= reverse * np.asarray(exchanged)
+        delta = rate["reaction_ev"]
+        assert rate["forward_s_inv"] / rate["reverse_s_inv"] == pytest.approx(
+            math.exp(-delta * elementary_charge / (Boltzmann * 300))
+        )
+    start = np.r_[list(data["initial"].values()), [0.0] * len(outputs)]
+    production = ((expm(8 * transition) - expm(transition)) @ start)[state_count:] / 7
+    assert [compared["mean_field_flux_per_site_s"][key] for key in outputs] == pytest.approx(
+        production
+    )
+    selectivity = compared["mean_field_window_selectivity"]
+    assert [selectivity["values"][key] for key in outputs] == pytest.approx(
+        production / production.sum()
+    )
+    wrong = dict(molecular_parent, system_ref="unrelated", task_id="molecule")
+    blocked = call_mcp_tool(
+        process,
+        campaign,
+        dict(
+            task=dict(
+                envelop,
+                since_token=first["snapshot_token"],
+                changes=[wrong],
+            )
+        ),
+        28,
+    )
+    assert blocked["details"]["mkm"]["caveats"] == ["molecular_dependency_system_mismatch"]
+    assert blocked["details"]["geometry"]["caveats"] == ["dependency_failed_or_missing:['mkm']"]
+    assert blocked["recomputed"] == 3 and blocked["solver_invocations"] == 1
+    repaired = call_mcp_tool(
+        process,
+        campaign,
+        dict(
+            task=dict(
+                envelop,
+                since_token=blocked["snapshot_token"],
+                changes=[molecular_parent],
+            )
+        ),
+        29,
+    )
+    assert repaired["snapshot_token"] == first["snapshot_token"]
+    assert repaired["solver_invocations"] == 3 and repaired["reused"] == 1080
+    assert repaired["details"] == first["details"]
+    withdrawn = call_mcp_tool(
+        process,
+        campaign,
+        dict(
+            task=dict(
+                envelop,
+                since_token=repaired["snapshot_token"],
+                changes=[],
+                removed_ids=["saddle"],
+            )
+        ),
+        30,
+    )
+    assert withdrawn["removed_ids"] == ["saddle"] and withdrawn["solver_invocations"] == 0
+    assert {row["task_id"] for row in withdrawn["rows"]} == {"mkm", "geometry"}
+    recovered = call_mcp_tool(
+        process,
+        campaign,
+        dict(
+            task=dict(
+                envelop,
+                since_token=withdrawn["snapshot_token"],
+                changes=[saddle],
+            )
+        ),
+        31,
+    )
+    assert recovered["snapshot_token"] == first["snapshot_token"]
+    assert recovered["details"] == first["details"]
 
 
 def test_no_repeated_correction():

@@ -117,6 +117,7 @@ def compare_methods(samples, sources, errors, rows):
     tasks = defaultdict(list)
     hashes = defaultdict(list)
     by_field = defaultdict(dict)
+    atom_counts = {source["id"]: len(source["symbols"]) for source in sources}
     for item in samples:
         key = item["id"]
         task = item.get("task_id", "").strip()
@@ -148,7 +149,7 @@ def compare_methods(samples, sources, errors, rows):
             count = (
                 len(row["atoms"])
                 if row["orbital"] != "total"
-                else len(next(src["symbols"] for src in sources if src["id"] == row["id"]))
+                else atom_counts[row["id"]]
             )
             by_field["atom_count." + json.dumps([row["site"], row["orbital"]])][row["id"]] = count
     mismatches = {

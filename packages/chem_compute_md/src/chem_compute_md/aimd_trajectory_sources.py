@@ -45,10 +45,14 @@ class SourceFrame:
     stress_source: str | None = None
     velocities: np.ndarray | None = None
     velocity_source: str | None = None
+    force_source: str | None = None
 
 
 def _number(text: str) -> float:
-    value = float(text.replace("D", "E").replace("d", "e"))
+    try:
+        value = float(text)
+    except ValueError:
+        value = float(text.replace("D", "E").replace("d", "e"))
     if not math.isfinite(value):
         raise ValueError("nonfinite number in source")
     return value
@@ -249,20 +253,26 @@ def _vasp_xml_frame(node, symbols, step, count, nelm, ediff, pstress) -> SourceF
         else None
     )
     thermo = {}
-    free = node.findtext("energy/i[@name='e_fr_energy']")
+    energy = node.find("energy")
+    free = energy.findtext("i[@name='e_fr_energy']") if energy is not None else None
     if free is not None:
         # Correct the external PV term using the convention of ASE's VASP XML reader.
         thermo["vasp_xml_free_energy_ev"] = _number(free)
-        thermo["electronic_free_energy_ev"] = thermo[
-            "vasp_xml_free_energy_ev"
-        ] - pstress * 0.1 * units.GPa * np.linalg.det(cell)
-    native_scf_energy = node.findtext("scstep[last()]/energy/i[@name='e_fr_energy']")
+        correction = pstress * 0.1 * units.GPa * np.linalg.det(cell) if pstress else 0.0
+        thermo["electronic_free_energy_ev"] = thermo["vasp_xml_free_energy_ev"] - correction
+    kinetic = energy.findtext("i[@name='kinetic']") if energy is not None else None
+    if kinetic is not None:
+        thermo["kinetic_ev"] = _number(kinetic)
+        if thermo["kinetic_ev"] < 0:
+            raise ValueError("VASP XML ionic kinetic energy is negative")
+    scf = node.findall("scstep")
+    native_scf_energy = scf[-1].findtext("energy/i[@name='e_fr_energy']") if scf else None
     if native_scf_energy is not None:
         thermo["vasp_scf_free_energy_ev"] = _number(native_scf_energy)
-    scf = node.findall("scstep")
     status = "unknown"
     if len(scf) >= 2 and ediff is not None and ediff > 0:
-        previous, last = (record.findtext("energy/i[@name='e_fr_energy']") for record in scf[-2:])
+        previous = scf[-2].findtext("energy/i[@name='e_fr_energy']")
+        last = native_scf_energy
         # XML does not expose the band-structure energy change used in the EDIFF test.
         if (
             previous is not None
@@ -281,6 +291,7 @@ def _vasp_xml_frame(node, symbols, step, count, nelm, ediff, pstress) -> SourceF
         positions,
         cell,
         forces=forces,
+        force_source="vasprun_xml" if forces is not None else None,
         thermo=thermo,
         scf_status=status,
         stress=stress,
@@ -364,6 +375,7 @@ def _attach_indexed_evidence(frame, segment, companions):
                 raise ValueError("VASP force companion disagrees with native forces")
             if frame.forces is None:
                 frame.forces = vectors
+                frame.force_source = "indexed_xyz"
     row = _companion_at(companions, segment, "velocity", step, required=True)
     if row is not None:
         _, symbols, vectors, metadata = row
@@ -704,7 +716,7 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
         force_row = _companion_at(
             companions, segment, "force", step, required=segment.pause_on_companion_conflict
         )
-        forces = None
+        forces = force_source = None
         if force_row is not None:
             _, force_symbols, components, force_metadata = force_row
             if force_symbols != symbols:
@@ -716,6 +728,7 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
                     thermo.get("potential_ev"), _number(force_metadata["e"]) * units.Hartree, 3e-6
                 )
             forces = components * force_scale
+            force_source = "indexed_xyz"
         status = "unknown"
         stress = None
         calculation_mode = "md" if energy_row is not None else "unknown"
@@ -742,6 +755,7 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
                         raise ValueError(f"CP2K native force artifacts disagree at step {step}")
                     if forces is None:
                         forces = log_forces
+                        force_source = "cp2k_log"
         yield SourceFrame(
             step,
             index,
@@ -755,6 +769,7 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
             calculation_mode,
             stress,
             "cp2k_log" if stress is not None else None,
+            force_source=force_source,
         )
 
 
@@ -781,6 +796,7 @@ def _vasp_log_alignment(frame, log, segment):
             raise ValueError("OUTCAR and trajectory forces disagree")
         if frame.forces is None:
             frame.forces = rows[:, 3:]
+            frame.force_source = "vasp_outcar"
         if log["stress_kbar"] is not None:
             stress = -0.1 * units.GPa * np.asarray(log["stress_kbar"])
             if frame.stress is not None and not np.allclose(
@@ -975,6 +991,9 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                             )
                         if free_energy is not None:
                             row["vasp_oszicar_f_ev"] = free_energy
+                        kinetic = frame.thermo.get("kinetic_ev")
+                        if kinetic is not None:
+                            _check_energy(kinetic, row.pop("kinetic_ev", None), 0.002)
                     frame.thermo.update(row)
                     if segment.format == "vasp_xdatcar":
                         frame.calculation_mode = "md"

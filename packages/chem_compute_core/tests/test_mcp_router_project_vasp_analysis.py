@@ -604,16 +604,16 @@ def test_project_collection_readback_blocks_path_replacement_before_open(
     replacement = tmp_path / "replacement"
     source.write_bytes(b"original content")
     replacement.write_bytes(b"replacement content")
-    original_open = Path.open
+    original_open = os.open
 
     def replace_before_open(path: Path, *args, **kwargs):
         if path == source:
             os.replace(replacement, source)
         return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", replace_before_open)
+    monkeypatch.setattr(os, "open", replace_before_open)
 
-    with pytest.raises(ValueError, match="changed during readback"):
+    with pytest.raises(ValueError, match="changed before readback"):
         load_mcp_module('mcp_collection_files')._project_facade_readback_file_facts(source)
 
 
@@ -637,7 +637,8 @@ def test_compute_router_project_vasp_assist_analyze_reads_declared_outputs_per_f
     def fail_ticket(*args, **kwargs):
         pytest.fail("assist VASP analysis must not issue an authorization ticket")
 
-    def fake_resolve(target, path, *, timeout_seconds=120, scan_descendants=True, remote_root=None):
+    def fake_resolve(target, path, *, timeout_seconds=120, scan_descendants=True, remote_root=None, remaining):
+        assert 0 < remaining() <= timeout_seconds
         resolved_paths.append(path)
         return {"status": "completed", "path": path}
 
@@ -773,13 +774,13 @@ def test_compute_router_project_vasp_readback_drift_blocks_observation_and_parse
     )
     read_file_facts = load_mcp_module('mcp_collection_files')._project_facade_readback_file_facts
 
-    def mutate_before_final_collection_check(path: Path) -> tuple[int, str]:
+    def mutate_before_final_collection_check(path: Path, **kwargs):
         nonlocal readback_calls
         if path.name == "OUTCAR":
             readback_calls += 1
             if readback_calls == 2:
                 path.write_bytes(b"changed after collection validation")
-        return read_file_facts(path)
+        return read_file_facts(path, **kwargs)
 
     monkeypatch.setattr(
         __import__("mcp_vasp_collection"),
@@ -885,7 +886,8 @@ def test_compute_router_project_vasp_assist_blocks_resolved_remote_escape(
     project_root.mkdir()
     remote_workdir = "/home/gengzi/yzw/vasp/assist-read"
 
-    def fake_resolve(target, path, *, timeout_seconds=120, scan_descendants=True, remote_root=None):
+    def fake_resolve(target, path, *, timeout_seconds=120, scan_descendants=True, remote_root=None, remaining):
+        assert 0 < remaining() <= timeout_seconds
         if path == remote_workdir:
             return {"status": "completed", "path": remote_workdir}
         return {

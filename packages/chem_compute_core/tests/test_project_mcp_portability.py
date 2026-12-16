@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from threading import Timer
 from typing import Any
 
 import pytest
@@ -135,11 +136,12 @@ def test_install_retries_after_disk_full_without_publishing_partial_copy(tmp_pat
 
 def test_overwrite_preserves_local_config_and_recovers_swap_failures(tmp_path, monkeypatch):
     installer = importlib.import_module("install_portable_mcp")
-    root = installer.install(tmp_path / "update")
+    root = installer.install(tmp_path / "覆盖 更新")
     launcher = root / "launch.py"
     original = launcher.read_bytes()
     config = root / "mcp-config.json"
     config.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    config.chmod(0o444)
     user_file = root / "user-data.txt"
     user_file.write_text("must stay")
     with pytest.raises(ValueError, match=r"install_root_unmanaged_resource:user-data\.txt"):
@@ -174,8 +176,12 @@ def test_overwrite_preserves_local_config_and_recovers_swap_failures(tmp_path, m
             installer.install_overwrite(root)
     assert launcher.read_bytes() == original
     assert not list(tmp_path.glob(".*.backup-*"))
-    installer.install_overwrite(root)
-    assert config.read_text() == '{"mcpServers": {}}\n'
+    try:
+        installer.install_overwrite(root)
+        assert config.read_text() == '{"mcpServers": {}}\n'
+        assert config.stat().st_mode & 0o200 == 0
+    finally:
+        config.chmod(0o644)
 
 
 def test_managed_installer_lock_rejects_another_process_and_allows_retry(tmp_path):
@@ -252,8 +258,119 @@ def test_install_recovers_from_interrupted_exchange_without_replacing_backup(tmp
     with pytest.raises(ValueError, match="install_recovery_required"):
         installer.install(root)
     assert not root.exists() and (backup / "launch.py").is_file()
-    backup.rename(root)
+    assert installer.recover_interrupted_install(root, backup) == root
+    assert not backup.exists()
     assert installer.install_overwrite(root) == root
+
+
+def test_recover_cli_targets_only_selected_backup(tmp_path):
+    installer = importlib.import_module("install_portable_mcp")
+    root = installer.install(tmp_path / "恢复 目标")
+    backup = root.with_name(f".{root.name}.backup-known")
+    unrelated = root.with_name(f".{root.name}.backup-user-resource")
+    unrelated.mkdir()
+    (unrelated / "notes.txt").write_text("keep")
+    root.rename(backup)
+    command = [sys.executable, "-I", str(ROOT / "tools/codex_install.py")]
+    blocked = subprocess.run(
+        [*command, "install", "--install-root", str(root), "--overwrite", "--json"],
+        capture_output=True, text=True, timeout=15,
+    )
+    notice = json.loads(blocked.stdout)
+    assert blocked.returncode == 2 and notice["error_code"] == "install_recovery_required"
+    assert set(map(Path, notice["recovery_candidates"])) == {backup, unrelated}
+    restored = subprocess.run(
+        [*command, "recover", "--install-root", str(root), "--backup", str(backup), "--json"],
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    assert json.loads(restored.stdout)["status"] == "recovered"
+    assert (root / "launch.py").is_file() and not backup.exists()
+    assert (unrelated / "notes.txt").read_text() == "keep"
+
+
+def test_published_install_remains_successful_when_backup_cleanup_fails(tmp_path, monkeypatch):
+    from tools import codex_install
+
+    root = Path(codex_install.install_project(tmp_path / "install")["install_root"])
+    old_launcher = (root / "launch.py").read_bytes()
+    monkeypatch.setattr(codex_install, "_load_installer", lambda _source: installer)
+    installer = importlib.import_module("install_portable_mcp")
+    original_rmtree = installer.shutil.rmtree
+
+    def cleanup(path, **kwargs):
+        if Path(path).name.startswith(".install.backup-"):
+            raise PermissionError("fixture: backup locked")
+        original_rmtree(path, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(installer.shutil, "rmtree", cleanup)
+        result = codex_install.install_project(root, overwrite=True)
+    assert result["status"] == "installed"
+    assert (root / "launch.py").read_bytes() != old_launcher
+    [retained] = result["retained_backup_paths"]
+    assert (Path(retained) / "launch.py").read_bytes() == old_launcher
+
+
+@pytest.mark.parametrize("phase", ["staging", "renamed_old", "published_new"])
+def test_killed_writer_leaves_only_complete_releases(tmp_path, phase):
+    installer = importlib.import_module("install_portable_mcp")
+    root = installer.install(tmp_path / "断点 更新")
+    old_launcher = (root / "launch.py").read_bytes()
+    config = root / "mcp-config.json"
+    config.write_text('{"custom": true}', encoding="utf-8")
+    driver = r"""
+import os, sys
+from pathlib import Path
+from install_portable_mcp import install_overwrite
+root, phase = Path(sys.argv[2]), sys.argv[3]
+replace = os.replace
+def pause():
+    print("ready", flush=True)
+    sys.stdin.readline()
+def failpoint(source, target):
+    if source == root and phase == "staging":
+        pause()
+    replace(source, target)
+    if (source == root and phase == "renamed_old") or (target == root and phase == "published_new"):
+        pause()
+os.replace = failpoint
+install_overwrite(root)
+"""
+    driver = "import sys; sys.path.insert(0,sys.argv[1]);\n" + driver
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", driver, str(ROOT / "tools/mcp"), str(root), phase],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as writer:
+        timer = Timer(30, writer.kill)
+        timer.start()
+        try:
+            assert writer.stdout.readline().strip() == "ready"
+        finally:
+            timer.cancel()
+            writer.kill()
+            writer.communicate(timeout=10)
+
+    candidates = installer.recovery_candidates(root)
+    if phase == "renamed_old":
+        assert not root.exists() and len(candidates) == 1
+        with pytest.raises(ValueError, match="install_recovery_required"):
+            installer.install_overwrite(root)
+        assert installer.recover_interrupted_install(root, candidates[0]) == root
+        assert not installer.recovery_candidates(root)
+    else:
+        assert root.is_dir()
+        if phase == "published_new":
+            assert candidates[0].joinpath("launch.py").read_bytes() == old_launcher
+            with pytest.raises(ValueError, match="install_recovery_root_occupied"):
+                installer.recover_interrupted_install(root, candidates[0])
+    assert config.read_text(encoding="utf-8") == '{"custom": true}'
+    assert ((root / "launch.py").read_bytes() == old_launcher) == (phase != "published_new")
+    subprocess.run(
+        [sys.executable, "-I", str(root / "launch.py"), "--verify-install"], check=True,
+        capture_output=True, timeout=15,
+    )
+    installer.install_overwrite(root)
+    assert installer.recovery_candidates(root) == (candidates if phase == "published_new" else [])
 
 
 def test_install_discards_source_link_instead_of_copying_external_data(tmp_path, monkeypatch):

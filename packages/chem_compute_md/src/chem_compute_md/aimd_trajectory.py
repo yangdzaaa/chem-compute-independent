@@ -339,6 +339,8 @@ def _insert(connection, index: int, step: int, frame: SourceFrame, gap: bool) ->
     if frame.velocities is not None:
         structure["velocities_angstrom_per_fs"] = frame.velocities.tolist()
         structure["velocity_source"] = frame.velocity_source
+    if frame.force_source is not None:
+        structure["force_source"] = frame.force_source
     force_blob = (
         frame.forces.astype("<f8", copy=False).tobytes() if frame.forces is not None else None
     )
@@ -413,10 +415,12 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
         np.asarray(json.loads(previous_structure)["cell_angstrom"]) if previous_structure else None
     )
     cell_changed = False
-    last_known_time = connection.execute(
-        "SELECT time_fs FROM frames WHERE time_fs IS NOT NULL ORDER BY step DESC LIMIT 1"
-    ).fetchone()
-    last_known_time = last_known_time[0] if last_known_time else None
+    last_known_time = last_time
+    if last_step is not None and last_time is None:
+        earlier = connection.execute(
+            "SELECT time_fs FROM frames WHERE time_fs IS NOT NULL ORDER BY step DESC LIMIT 1"
+        ).fetchone()
+        last_known_time = earlier[0] if earlier else None
     prior = connection.execute("SELECT spec FROM segments WHERE idx=?", (last_segment,)).fetchone()
     prior_spec = json.loads(prior["spec"]) if prior else None
     if prior_spec and (
@@ -638,7 +642,7 @@ def _hash_prefix(path, length):
     return digest.hexdigest(), length - remaining
 
 
-def _record_conflicted_prefix(segment, audit, receipts, meter):
+def _record_conflicted_prefix(segment, audit, receipts, meter, *, verified_prefixes=None):
     conflict = audit["pending_tail"]
     cursor = audit["_resume_cursor"]
     if not cursor:
@@ -662,6 +666,10 @@ def _record_conflicted_prefix(segment, audit, receipts, meter):
             continue
         if offset == receipts[role]["bytes"]:
             audit.setdefault("_resume_prefixes", {})[role] = receipts[role]
+            continue
+        prior = (verified_prefixes or {}).get(role)
+        if prior is not None and prior["bytes"] == offset:
+            audit.setdefault("_resume_prefixes", {})[role] = prior
             continue
         digest, consumed = _hash_prefix(path, offset)
         meter["source_bytes_hashed"] += consumed
@@ -964,6 +972,7 @@ def ingest_aimd_trajectory(
                                 path=segment.path,
                             )
                     reused_frames = 0
+                    verified_prefixes = None
                     if previous is None:
                         audit = _append(connection, index, segment, meter=meter)
                     else:
@@ -979,10 +988,13 @@ def ingest_aimd_trajectory(
                                 resume = False
                             else:
                                 reused_frames = old_audit["source_frames"]
+                                verified_prefixes = old_audit.get("_resume_prefixes")
                         if not resume:
                             audit = _replace_open_segment(connection, index, segment, meter=meter)
                     audit["_file_fingerprints"] = stamps
-                    _record_conflicted_prefix(segment, audit, receipts, meter)
+                    _record_conflicted_prefix(
+                        segment, audit, receipts, meter, verified_prefixes=verified_prefixes
+                    )
                     if any(
                         _fingerprint(path) != stamps[role] for role, path in segment.paths().items()
                     ):

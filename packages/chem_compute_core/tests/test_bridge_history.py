@@ -25,8 +25,9 @@ def _discover_history(process, *additional):
     assert all(row["inputSchema"] for row in schema["tools"])
     matrix_schema = next(row["inputSchema"] for row in schema["tools"] if row["name"] == TOOL)
     history = matrix_schema["properties"]["efficiency"]["properties"]["history"]
-    assert history["required"] == ["inputs", "receipts"]
-    assert history["properties"]["group_limit"]["minimum"] == 1
+    assert {"required": ["inputs", "receipts"]} in history["anyOf"]
+    assert {"required": ["snapshot_ref"]} in history["anyOf"]
+    assert history["properties"]["group_limit"]["minimum"] == 0
 
 
 def test_history():
@@ -271,6 +272,8 @@ def test_history_conflicts_retries_and_cost_coverage():
 
 
 def test_history_10000_stdio_parallel_replay(tmp_path, monkeypatch):
+    from time import perf_counter
+
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
     inputs, receipts, allocations = [], [], []
@@ -339,6 +342,179 @@ def test_history_10000_stdio_parallel_replay(tmp_path, monkeypatch):
     assert withdrawn["dft_core_hours_bounds"] == [9999, None]
     assert withdrawn["groups"] == old["groups"]
     assert {p.name for p in tmp_path.iterdir()} <= {"mcp-schemas"}
+    allocations.insert(
+        731,
+        dict(
+            JobId="732",
+            WorkDir="/archive/Cu_FCC111/00731_NO3",
+            JobState="COMPLETED",
+            ElapsedRaw=1800,
+            AllocCPUS=2,
+        ),
+    )
+    start = perf_counter()
+    saved = replay(dict(spec, save_snapshot=True))["efficiency"]["history"]
+    publication_s = perf_counter() - start
+    short = dict(snapshot_ref=saved["snapshot_ref"], group_limit=4)
+    start = perf_counter()
+    page = replay(short)["efficiency"]["history"]
+    snapshot_s = perf_counter() - start
+    start = perf_counter()
+    inline = replay(spec)["efficiency"]["history"]
+    inline_s = perf_counter() - start
+    for key in census.keys() - {"groups", "next_group_cursor"}:
+        assert census[key] == page[key] == inline[key]
+    assert page["groups"] == census["groups"][:4]
+    assert page["snapshot_io"]["read_bytes"] < saved["snapshot_io"]["written_bytes"] / 5
+    assert page["snapshot_io"]["written_bytes"] == 0
+    assert len(json.dumps(short)) < len(json.dumps(spec)) / 10_000
+    revised = replay(
+        dict(
+            short,
+            compare_to_ref=saved["snapshot_ref"],
+            change_limit=1,
+            changes=[
+                dict(collection="allocations", id="732", action="remove"),
+                dict(
+                    collection="allocations",
+                    id="733",
+                    action="upsert",
+                    row=dict(allocations[732], ElapsedRaw=3600),
+                ),
+            ],
+        )
+    )["efficiency"]["history"]
+    assert revised["changed_record_count"] == 2
+    assert revised["removed_records"] == {"allocations": ["732"]}
+    assert revised["dft_core_hours"] == dict(n=9999, unknown=1, sum=10_000, mean=10_000 / 9999)
+    assert revised["snapshot_io"]["written_bytes"] < saved["snapshot_io"]["written_bytes"] / 5
+    next_change = replay(
+        dict(
+            snapshot_ref=revised["snapshot_ref"],
+            compare_to_ref=saved["snapshot_ref"],
+            group_limit=0,
+            change_limit=1,
+            change_cursor=revised["next_change_cursor"],
+        )
+    )["efficiency"]["history"]
+    assert next_change["changed_records"] == {"allocations": ["733"]}
+    assert next_change["next_change_cursor"] is None
+    print(
+        "history-10000",
+        {
+            "seconds_publish_page_inline": [
+                round(x, 3) for x in (publication_s, snapshot_s, inline_s)
+            ],
+            "request_bytes_inline_page": [len(json.dumps(x).encode()) for x in (spec, short)],
+            "result_bytes_full_page": [len(json.dumps(x).encode()) for x in (census, page)],
+            "storage_publish": saved["snapshot_io"],
+            "storage_page": page["snapshot_io"],
+            "storage_delta": revised["snapshot_io"],
+        },
+    )
+
+
+def test_saved_history_pages_delta_and_recovery(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    data = skill_example(SKILL, TOOL, case="historical-pagination")["efficiency"]["history"]
+
+    def run(spec, project=None):
+        env = {"CHEM_COMPUTE_PROJECT_ROOT": str(project)} if project else None
+        process = start_mcp_server("compute", env_overrides=env)
+        try:
+            _discover_history(process)
+            return call_mcp_tool(process, TOOL, dict(efficiency=dict(history=spec)), 3)
+        finally:
+            process.terminate()
+            process.communicate(timeout=10)
+
+    base = run(dict(data, save_snapshot=True))["efficiency"]["history"]
+    ref = base["snapshot_ref"]
+    assert base["groups"][0]["metal"] == "Ag"
+    assert base["snapshot_io"]["written_bytes"] > 0
+    tail = run(dict(snapshot_ref=ref, group_cursor=base["next_group_cursor"], group_limit=1))
+    assert tail["efficiency"]["history"]["groups"][0]["metal"] == "Cu"
+    lookup = skill_example(SKILL, TOOL, case="historical-snapshot-read")["efficiency"]["history"]
+    lookup["snapshot_ref"] = ref
+    evidence = run(lookup)["efficiency"]["history"]
+    assert evidence["groups"] == []
+    assert evidence["details"]["12"] == base["details"]["12"]
+    assert evidence["snapshot_io"]["written_bytes"] == 0
+    stale = run(dict(lookup, as_of_s=200, max_observation_age_s=40))["efficiency"]["history"]
+    assert stale["observation_age"] == {"age_s": 100, "max_age_s": 40, "status": "stale"}
+    assert stale["snapshot_ref"] == evidence["snapshot_ref"]
+    assert stale["current_status"] is None
+    assert run(dict(lookup, as_of_s=50, max_observation_age_s=40))["reason"] == (
+        "historical_observation_follows_as_of"
+    )
+    assert run(lookup, tmp_path / "different")["reason"] == "historical_snapshot_scope_mismatch"
+    revision = dict(
+        snapshot_ref=ref,
+        compare_to_ref=ref,
+        group_limit=0,
+        detail_ids=["12"],
+        changes=[dict(collection="reviews", id="12", action="remove")],
+    )
+    allocation = dict(data["allocations"][0], ElapsedRaw=1800)
+    sibling = dict(
+        revision,
+        changes=[dict(collection="allocations", id="12", action="upsert", row=allocation)],
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        withdrawn, raised = [r["efficiency"]["history"] for r in pool.map(run, [revision, sibling])]
+    assert withdrawn["scientific_acceptance"] is None
+    assert withdrawn["removed_records"] == {"reviews": ["12"]}
+    assert raised["changed_records"] == {"allocations": ["12"]}
+    assert raised["dft_core_hours"]["sum"] == 2
+    assert raised["snapshot_ref"] != withdrawn["snapshot_ref"] != ref
+    assert run(lookup)["efficiency"]["history"]["details"] == evidence["details"]
+    no_op = run(
+        dict(
+            snapshot_ref=ref,
+            group_limit=0,
+            changes=[
+                dict(
+                    collection="allocations",
+                    id="12",
+                    action="upsert",
+                    row=data["allocations"][0],
+                )
+            ],
+        )
+    )["efficiency"]["history"]
+    assert no_op["snapshot_ref"] == ref and no_op["snapshot_io"]["written_bytes"] == 0
+    stale = dict(snapshot_ref=withdrawn["snapshot_ref"], group_cursor=base["next_group_cursor"])
+    assert run(stale)["reason"] == "historical_group_cursor_changed"
+    reversed_time = dict(snapshot_ref=ref, snapshot_metadata={"snapshot_observed_s": 1})
+    assert run(reversed_time)["reason"] == "historical_snapshot_observation_reversed"
+    bad = dict(
+        sibling,
+        changes=[
+            dict(
+                collection="allocations",
+                id="12",
+                action="upsert",
+                row=dict(allocation, WorkDir="/wrong"),
+            )
+        ],
+    )
+    assert run(bad)["reason"] == "scheduler_receipt_mismatch"
+    (tmp_path / "bridge-snapshots" / (ref + ".json")).write_bytes(b"corrupt")
+    assert run(lookup)["reason"] == "historical_snapshot_unavailable_resend_full_history"
+    rebuilt = run(dict(data, save_snapshot=True))["efficiency"]["history"]
+    assert rebuilt["snapshot_ref"] == ref
+    assert run(lookup)["efficiency"]["history"]["details"] == evidence["details"]
+    stored = json.loads((tmp_path / "bridge-snapshots" / (ref + ".json")).read_bytes())
+    group_shard = tmp_path / "bridge-snapshots" / "indices" / (stored["groups"][0] + ".json")
+    group_shard.write_bytes(b"corrupt group")
+    assert (
+        run(dict(snapshot_ref=ref))["reason"]
+        == "historical_snapshot_unavailable_resend_full_history"
+    )
+    assert run(lookup)["efficiency"]["history"]["details"] == evidence["details"]
+    repaired = run(dict(data, save_snapshot=True))["efficiency"]["history"]
+    assert repaired["snapshot_ref"] == ref and repaired["groups"] == rebuilt["groups"]
 
 
 def test_final_geometry_cost():

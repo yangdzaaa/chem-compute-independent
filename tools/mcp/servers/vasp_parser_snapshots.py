@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import stat
+import zlib
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 
 from chem_compute_core.contracts import ArtifactReceipt
 from chem_compute_core.transport_observation import (
@@ -18,7 +23,7 @@ from chem_compute_core.transport_observation import (
     TransportPathStatus,
 )
 from chem_compute_vasp.dos import parse_vasp_dos
-from chem_compute_vasp.live_log import OszicarSteps, observe_log
+from chem_compute_vasp.live_log import OszicarSteps, current_outcar_version, observe_log
 from chem_compute_vasp.oszicar_electronic import (
     OSZICAR_ELECTRONIC_CONTRACT,
     parse_oszicar_electronic_history,
@@ -254,38 +259,131 @@ def live_parser_result(arguments: JsonDict, logical_name: str, *, project_receip
     )
 
 
+_PAGE_LIMIT_BYTES = 4 * 1024 * 1024
+
+
+def _page_file(reference: str) -> Path:
+    if not re.fullmatch("[0-9a-f]{64}", reference):
+        raise ValueError("observation_page_invalid_ref")
+    evidence_root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if not evidence_root:
+        raise ValueError("observation_page_evidence_root_required")
+    if not hasattr(os, "getuid") or not hasattr(os, "O_NOFOLLOW"):
+        raise ValueError("observation_page_private_posix_storage_required")
+    directory = Path(evidence_root).resolve() / "vasp-outcar-pages-v1"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("observation_page_requires_private_directory")
+    return directory / reference
+
+
+def _read_page(reference: str) -> tuple[JsonDict, int]:
+    path = _page_file(reference)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("observation_page_unreadable_ref")
+        raw = stream.read(_PAGE_LIMIT_BYTES + 1)
+    if len(raw) > _PAGE_LIMIT_BYTES or hashlib.sha256(raw).hexdigest() != reference:
+        raise ValueError("observation_page_corrupt_ref")
+    decoder = zlib.decompressobj()
+    data = decoder.decompress(raw, _PAGE_LIMIT_BYTES + 1)
+    if len(data) > _PAGE_LIMIT_BYTES or not decoder.eof or decoder.unused_data:
+        raise ValueError("observation_page_corrupt_ref")
+    return json.loads(data), len(raw)
+
+
+def _save_page(page: JsonDict) -> tuple[str, int]:
+    data = json.dumps(page, separators=(",", ":"), sort_keys=True).encode()
+    if len(data) > _PAGE_LIMIT_BYTES:
+        raise ValueError("observation_page_ref_too_large")
+    raw = zlib.compress(data, level=1)
+    reference = hashlib.sha256(raw).hexdigest()
+    path = _page_file(reference)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(raw)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return reference, len(raw)
+
+
 def live_observation_page(arguments: JsonDict) -> JsonDict:
     from mcp_operation_values import ordered_local_reads
 
     page = arguments["observation_page"]
-    entries = page["entries"]
     offset = page.get("offset", 0)
     limit = page.get("limit", 100)
     workers = page.get("workers", 1)
     common = {k: v for k, v in arguments.items() if k not in {"observation_page", "if_observation_version"}}
-    token = hashlib.sha256(json.dumps([entries, common], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    blocker = None
+    old_ref = page.get("page_ref")
+    retain = bool(page.get("retain") or old_ref)
+    prior_clean = set()
+    ref_bytes = 0
     if not arguments.get("incremental") or arguments.get("backend", "local") != "local":
-        blocker = "observation_page_requires_local_incremental"
-    elif len({entry["id"] for entry in entries}) != len(entries):
-        blocker = "observation_page_duplicate_ids"
-    elif offset >= len(entries) or (offset and page.get("page_token") != token):
-        blocker = "observation_page_expired_or_invalid_offset"
-    if blocker:
-        return {"status": "BLOCK", "blockers": [blocker], "can_promote_to_success": False}
+        return {"status": "BLOCK", "blockers": ["observation_page_requires_local_incremental"],
+                "can_promote_to_success": False}
+    try:
+        if retain and (not arguments.get("persistent_cursor") or offset or "page_token" in page):
+            raise ValueError("observation_page_ref_requires_single_persistent_page")
+        if old_ref:
+            saved, ref_bytes = _read_page(old_ref)
+            if saved["settings"] != common:
+                raise ValueError("observation_page_ref_settings_changed")
+            entries, prior_clean = saved["entries"], set(saved["clean_ids"])
+        else:
+            entries = page["entries"]
+        if retain and len(entries) > limit:
+            raise ValueError("observation_page_ref_requires_single_persistent_page")
+        if len({entry["id"] for entry in entries}) != len(entries):
+            raise ValueError("observation_page_duplicate_ids")
+        token = None if retain else hashlib.sha256(
+            json.dumps([entries, common], sort_keys=True, separators=(",", ":")).encode(),
+        ).hexdigest()
+        if offset >= len(entries) or (offset and page.get("page_token") != token):
+            raise ValueError("observation_page_expired_or_invalid_offset")
+    except (KeyError, OSError, ValueError, zlib.error) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("observation_page_") else (
+            "observation_page_ref_unavailable"
+        )
+        return {"status": "BLOCK", "blockers": [reason], "can_promote_to_success": False}
 
     def read(entry):
+        previous = entry.get("if_observation_version")
+        if previous is not None and entry["id"] in prior_clean:
+            try:
+                path, blocker = local_vasp_parser_input(entry["path"], logical_name="OUTCAR")
+                policy = common.get("prefix_verification", "sampled")
+                if blocker is None and path is not None and current_outcar_version(path, policy) == previous:
+                    return entry, {"status": "ok", "not_modified": True, "observation_version": previous}
+            except (OSError, ValueError, RuntimeError):
+                pass
         result = live_parser_result({
             **common, "path": entry["path"], "if_observation_version": entry.get("if_observation_version"),
         }, "OUTCAR", project_receipt=False)
-        return entry["id"], result
+        return entry, result
 
-    rows, failed = [], []
+    rows, failed, updated, clean_ids = [], [], [], []
     unchanged = source_bytes = cache_bytes = 0
-    for item_id, result in ordered_local_reads(read, entries[offset:offset + limit], workers):
+    for entry, result in ordered_local_reads(read, entries[offset:offset + limit], workers):
+        item_id = entry["id"]
         source_bytes += result.get("bytes_read", 0)
         cache_bytes += result.get("checkpoint_bytes_read", 0)
-        if result.get("status") == "ok" and result.get("not_modified") and not result.get("error_markers"):
+        clean = result.get("status") == "ok" and not result.get("error_markers")
+        if retain:
+            next_entry = {"id": item_id, "path": entry["path"]}
+            if version := result.get("observation_version"):
+                next_entry["if_observation_version"] = version
+                if clean:
+                    clean_ids.append(item_id)
+            updated.append(next_entry)
+        if clean and result.get("not_modified"):
             unchanged += 1
             continue
         if result.get("status") != "ok":
@@ -299,12 +397,21 @@ def live_observation_page(arguments: JsonDict) -> JsonDict:
         )
         rows.append({"id": item_id, **{name: result[name] for name in fields if name in result}})
     stop = min(offset + limit, len(entries))
+    replay = {}
+    if retain:
+        current = {"settings": common, "entries": updated, "clean_ids": clean_ids}
+        try:
+            reference, written = (old_ref, 0) if old_ref and saved == current else _save_page(current)
+            replay = {"page_ref": reference, "page_ref_bytes_read": ref_bytes, "page_ref_bytes_written": written}
+        except (OSError, ValueError) as exc:
+            replay = {"page_ref": None, "page_ref_error": str(exc), "page_ref_bytes_read": ref_bytes}
     return {
         "status": "partial" if failed else "ok", "changes": rows, "incomplete_ids": failed,
         "unchanged_count": unchanged, "total": len(entries), "offset": offset,
         "next_offset": stop if stop < len(entries) else None, "page_token": token,
         "source_bytes_read": source_bytes, "checkpoint_bytes_read": cache_bytes,
         "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
+        **replay,
     }
 
 

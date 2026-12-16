@@ -31,12 +31,15 @@ def tools() -> list[ToolSpec]:
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
     limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
-    thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"potential_kj_mol":edges,"potential_limits":limits,"temperature_limits":limits,"pressure_limits":limits},required=["time_ps","temperature_k","pressure_bar","temperature_limits","pressure_limits"])
+    thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"potential_kj_mol":edges,"potential_limits":limits,"temperature_limits":limits,"pressure_limits":limits,
+        "weighting":{"enum":["saved_frames","elapsed_time"],"description":"Default saved_frames. Elapsed time integrates left-held observations and compares equal-duration halves."},
+        "elapsed_blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Optional elapsed-time block count for thermodynamic SEM; assumes block independence."},
+    },required=["time_ps","temperature_k","pressure_bar","temperature_limits","pressure_limits"])
     return [
         _aimd_tool(),
         ToolSpec(
             name="md_analysis_bias",
-            description="1D PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
+            description="1D PMF from equilibrated samples. Supply harmonic umbrella windows (k in kJ/mol/CV²) for WHAM or MBAR, or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
                 **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
                 "period":{"type":"number","exclusiveMinimum":0,"description":"Wrap samples into one full period. Use shortest harmonic distances and check overlap across seam."},
@@ -44,6 +47,8 @@ def tools() -> list[ToolSpec]:
                 "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
                 "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
                 "min_overlap":{"type":"number","minimum":0,"maximum":1},
+                "estimator":{"enum":["wham","mbar"],"description":"Harmonic windows only for MBAR. WHAM is the default. Unbinned MBAR requires PyMBAR and up to two million reduced-energy entries per solve."},
+                "replica_pmf_tolerance_kj_mol":{"type":"number","minimum":0,"description":"Optional range tolerance across harmonic replicate PMFs aligned to the shared reference bin."},
                 "overlap_only": {
                     "type": "boolean",
                     "description": "Harmonic WHAM preflight. Return per-replica overlap gaps, zero-based input window indices and candidate centers without solving a PMF.",
@@ -87,12 +92,13 @@ def tools() -> list[ToolSpec]:
                     "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules and stride=1. Any atom within radius includes the whole molecule. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,
-                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids.",
+                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps.",
                         "items": object_schema(
                             {
                                 "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                                 "seed": {"type": "integer", "minimum": 1},
                                 "thermo": thermo,
+                                "expected_last_step": {"type": "integer", "description": "Override the requested final integrator step for this replica."},
                                 "time_grid": object_schema(
                                     {
                                         "sampling_tick_ps": {"type": "number", "exclusiveMinimum": 0},
@@ -114,20 +120,22 @@ def tools() -> list[ToolSpec]:
                     "topology": {"type": "string"},
                     "discard_ps": {"type": "number"},
                     "stride": {"type": "integer", "minimum": 1},
-                    "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Incomplete ensembles have no aggregate."},
-                    "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
+                    "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Keep earlier retry state separately marked for failed replicas; incomplete ensembles have no aggregate."},
+                    "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1. Distinct types with the same element retain their own identity."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
                     "sampling_diagnostics":{"type":"boolean","description":"Full mode only. Estimate per-bin autocorrelation, effective samples, correlated SEM and block-size sensitivity."},
                     "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Uses saved frames before stride."},
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
-                    "resume_state":{"type":"object","description":"For density only. Pass the prior state with the complete ordered path list. Multi-replica states are keyed by seed."},
+                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with the ordered paths, either unpacked or as the prior packed receipt."},
+                    "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
                     "joint_blocks": {"type": "boolean", "description": "Full with stride 1 returns C/N block moments and source identities. Density with a declared tick grid returns resumable elapsed joint moments."},
+                    "joint_contact_nm": {"type": "number", "exclusiveMinimum": 0, "description": "Same-layer C/N 3D minimum-image contact cutoff. Requires joint_blocks and an explicit time grid; reports contact-conditioned observables."},
                     "stream_joint_residence": {
                         "type": "boolean",
                         "description": "Density only. With joint_blocks and a tick grid, retain continuous jointly occupied spells across segments.",
@@ -169,6 +177,10 @@ def tools() -> list[ToolSpec]:
                         "type": "integer", "minimum": 1, "maximum": 64,
                         "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames.",
                     },
+                    "msd_directional": object_schema({
+                        "drift_atoms": {**indices, "description": "Optional disjoint reference atoms. Subtract their mean displacement over the same lag pair."},
+                        "fit_ps": {**edges, "maxItems": 2, "description": "Explicit lag window in ps for signed block slope and conditional uncertainty. Requires three or more sampled lags."},
+                    }) | {"description": "With block MSD, return parallel, normal and total motion using each origin interface plane. Includes lab and nonaffine values."},
                     "observable_segment_page": object_schema(
                         {
                             "offset": {"type": "integer", "minimum": 0},
@@ -186,6 +198,7 @@ def tools() -> list[ToolSpec]:
                         "required": ["kind", "index"],
                         "description": "Density residence transition selection. Index follows hydrogen triples, shell molecules, spatial bins, or conditioned species. For species, site_index selects within its sites array.",
                     },
+                    "residence_horizon_ps": {"type": "number", "exclusiveMinimum": 0, "description": "Density. Query observed-entry survival and restricted mean residence at a common horizon in ps without replaying the source."},
                     "residence_event_page": object_schema(
                         {
                             "offset": {"type": "integer", "minimum": 0},
@@ -212,11 +225,16 @@ def tools() -> list[ToolSpec]:
                                 "items": {**indices, "minItems": 3, "maxItems": 3},
                             },
                             "max_da_nm": {"type": "number", "exclusiveMinimum": 0},
+                            "max_ha_nm": {"type": "number", "exclusiveMinimum": 0, "description": "Optional H-A limit in nm; specify D-A, H-A or both."},
+                            "max_dh_nm": {"type": "number", "exclusiveMinimum": 0, "description": "Optional D-H integrity limit in nm for the supplied triples."},
                             "min_angle_deg": {"type": "number", "minimum": 0, "maximum": 180},
                             "dynamics_max_lag_frames": {"type":"integer","minimum":1,"description":"Opt in to continuous survival and intermittent correlations. With an explicit time grid, lags use time ticks. Density supports at most 128 ticks and 16384 triple-lags."},
                         },
-                        required=["triples", "max_da_nm", "min_angle_deg"],
-                    ) | {"description": "Hydrogen bond detection. Density detail reports complete-spell residence bounds from observed entry and exit intervals."},
+                        required=["triples", "min_angle_deg"],
+                    ) | {
+                        "anyOf": [{"required": ["max_da_nm"]}, {"required": ["max_ha_nm"]}],
+                        "description": "Hydrogen bond geometry with inclusive cutoffs. Density detail reports complete-spell residence bounds from observed entry and exit intervals.",
+                    },
                     **{
                         k: {"type": "string"}
                         for k in (
@@ -342,7 +360,7 @@ def _aimd_tool() -> ToolSpec:
         name="md_analysis_aimd",
         description=(
             "Read local VASP and CP2K AIMD outputs into a project-local resumable cache. "
-            "Operations: ingest, inspect, frame, analyze, vibrations, displacement, select, label, bind. "
+            "Operations: ingest, inspect, frame, analyze, vibrations, displacement, export_window, select, label, bind. "
             "Use execute=true to ingest segments or publish a new bundle. "
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Sealed suffix replacement replays from the first changed segment in one transaction. "
@@ -356,13 +374,17 @@ def _aimd_tool() -> ToolSpec:
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "Step-indexed velocity companions use declared units and frames return Å/fs. "
             "Vibrations provides block VACF and grouped VDOS from reported or derived velocities. "
+            "Optional spectral uncertainty reports per-bin standard errors across complete blocks. "
             "A frequency window preserves normalization over the full sampled band. "
             "Select image-resolved events with optional preceding witnesses and background strata, "
             "and export contiguous geometry clips. "
             "Displacement reports contiguous periodic elemental and molecular endpoint motion. "
             "Vibration, displacement and event evidence supports independent pages and snapshot pinning. "
+            "Read-only selection can page representative geometries against a pinned snapshot. "
+            "Export a verified uniform window for the MD interface reader. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
             "Bind can check tensor stress and carry forward previously accepted labels. "
+            "Bind can withdraw an accepted label in a new lineage manifest. "
             "Select can prepare static geometries and rank retries by supplied force disagreement. "
             "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."
@@ -424,7 +446,18 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
 
     options={k: v for k, v in arguments.items() if not k.endswith("_ref")}
     response=options.pop("response_detail","auto")
+    encoding = options.pop("resume_encoding", "json")
+    state = options.get("resume_state") or {}
+    if encoding != "json" or "encoding" in state:
+        from chem_compute_md.trajectory_state import ENCODING, pack_state, unpack_state
+
+        if options.get("detail") != "density" or encoding not in ("json", ENCODING):
+            raise ValueError("packed resume_state requires density detail")
+        if "encoding" in state:
+            options["resume_state"] = unpack_state(state)
     result = analyze_segments(**options)
+    if encoding != "json" and "resume_state" in result:
+        result["resume_state"] = pack_state(result["resume_state"])
     for run in result.get("replicas",[result]):
         if "time_ps" not in run or response=="full" or (
             response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))

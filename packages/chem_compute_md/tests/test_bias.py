@@ -251,6 +251,11 @@ def test_periodic_block_wham_matches_exact_two_state_weights_and_diagnoses_block
     weights = model.weights()[:, -1]
     reference_mass = weights[(samples + 180) % 360 - 180 == -135].sum()
     assert result["probability_mass"][0] == pytest.approx(reference_mass)
+    observed = profile(**options, windows=[left, right], estimator="mbar")["state_overlap"]
+    pymbar_overlap = model.compute_overlap()
+    assert observed["spectral_gap"] == pytest.approx(pymbar_overlap["scalar"].real)
+    symmetric_pair = np.sqrt(pymbar_overlap["matrix"][0, 1] * pymbar_overlap["matrix"][1, 0])
+    assert observed["neighbor_overlap"] == pytest.approx([symmetric_pair, symmetric_pair])
     first = result["replica_uncertainty"]["replicas"][0]["time_blocks"]
     assert first["relative_ci95_kj_mol"][-1] == pytest.approx([rt * math.log(3)] * 2)
     assert first["path_contrast"]["barrier"]["ci95_kj_mol"] == pytest.approx([rt * math.log(3)] * 2)

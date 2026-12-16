@@ -32,10 +32,10 @@ from chem_compute_ml.mlp_calibration import ForceCalibration
 from chem_compute_ml.mlp_dataset import (
     dataset_bucket,
     dataset_publication_missing,
-    publish_dataset_shards,
+    read_dataset_identities,
     read_dataset_shards,
     relabel_dataset_identity,
-    revise_dataset,
+    revise_published_dataset,
 )
 from chem_compute_ml.mlp_dynamics import (
     DynamicsRequest,
@@ -67,7 +67,7 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 11
+OPERATION_REVISION = 12
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
 FORCE_PAGE_LIMIT = 16
@@ -261,7 +261,10 @@ class InspectOperation(MlpInput):
         "generation_trajectories",
         "label_audit",
         "dataset_labels",
+        "dataset_diff",
+        "dataset_export",
         "force_calibration_strata",
+        "calibration_stratum_coverage",
         "manifest",
         "manifest_frames",
         "scoring_forces",
@@ -271,6 +274,18 @@ class InspectOperation(MlpInput):
     ] = "summary"
     offset: Annotated[int, Field(strict=True, ge=0)] = 0
     limit: Annotated[int, Field(strict=True, ge=1, le=128)] = 20
+    dataset_split: Literal["train", "validation", "test"] | None = None
+    compare_dataset: FileRef | None = None
+
+    @model_validator(mode="after")
+    def _dataset_options(self):
+        if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
+            raise ValueError("compare_dataset is required only for dataset_diff")
+        if self.dataset_split is not None and self.section not in {
+            "dataset_labels", "dataset_diff", "dataset_export"
+        }:
+            raise ValueError("dataset_split requires a dataset section")
+        return self
 
 
 Operation = Annotated[
@@ -592,6 +607,7 @@ def _perform(
     trained=None,
     on_trained=None,
     dataset_loader=None,
+    dataset_identities=None,
     selected_frames=None,
     dataset_holdout=None,
 ):
@@ -742,24 +758,16 @@ def _perform(
                             if current.setdefault(key, prediction) != prediction:
                                 raise MlpError("mlp_relabel_scoring_sources_conflict", key)
             protected = []
-            protected_refs = set(operation.protected_models)
-            if operation.local is not None:
-                protected_refs.update(comparison_refs)
-            verified_refs = (
-                protected_refs.union(comparison_refs) if scoring_refs else protected_refs
-            )
             for ref in refs:
-                if ref not in verified_refs:
-                    continue
                 artifact, sha = models[ref]
                 model = PotentialArtifact.model_validate(artifact)
                 if digest(model.model_dump(mode="json")) != sha:
                     raise MlpError("mlp_model_provenance_mismatch")
-                if ref in protected_refs:
-                    protected.append(model)
+                protected.append(model)
             priors = [prior_manifests[ref] for ref in dict.fromkeys(operation.previous_plans)]
             retry_frames = []
             retry_accepted = ()
+            retry_missing, retry_rejected = set(), set()
             if operation.retry_feedback is not None:
                 feedback = _result_envelope(receipts[operation.retry_feedback], "import_aimd")
                 prior = next(
@@ -772,11 +780,15 @@ def _perform(
                 )
                 if prior is None:
                     raise MlpError("aimd_previous_feedback_plan_mismatch")
-                retry_ids = set(feedback["missing_frame_ids"])
-                retry_ids.update(row["frame_id"] for row in feedback["rejected"])
+                retry_missing = set(feedback["missing_frame_ids"])
+                retry_rejected = {row["frame_id"] for row in feedback["rejected"]}
+                retry_ids = retry_missing | retry_rejected
+                prior_models = set(prior.get("comparison", {}).get("model_sha256", ()))
                 retry_frames = [row for row in prior["frames"] if row["frame_id"] in retry_ids]
                 if {row["frame_id"] for row in retry_frames} != retry_ids:
                     raise MlpError("mlp_retry_frames_missing_from_plan")
+                if active_models != prior_models:
+                    retry_frames = [_without_stale_disagreement(row, prior_models) for row in retry_frames]
                 retry_accepted = feedback["frames"]
             manifest = plan_relabel_candidates(
                 [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
@@ -799,12 +811,32 @@ def _perform(
                 isolate_model_failures=operation.isolate_model_failures,
                 retry_frames=retry_frames,
                 dataset_identities=[
-                    relabel_dataset_identity(dataset_loader(ref, None))
+                    dataset_identities(ref)
                     for ref in dict.fromkeys(operation.known_datasets)
                 ],
             )
+            if operation.retry_feedback is not None:
+                selected = {row["frame_id"] for row in manifest["frames"]}
+                manifest["retry_feedback_counts"] = {
+                    "accepted_in_prior_round": len(retry_accepted),
+                    "missing_in_prior_round": len(retry_missing),
+                    "rejected_in_prior_round": len(retry_rejected),
+                    "selected_from_missing": len(selected & retry_missing),
+                    "selected_from_rejected": len(selected & retry_rejected),
+                }
             return {"status": manifest["status"], "manifest": manifest}
     raise MlpError("unsupported_mlp_operation")
+
+
+def _without_stale_disagreement(row, prior_models):
+    row = row.copy()
+    score = row.pop("force_disagreement_ev_per_angstrom", None)
+    if score is not None:
+        row["prior_disagreement"] = {
+            "force_disagreement_ev_per_angstrom": score,
+            "model_sha256": sorted(prior_models),
+        }
+    return row
 
 
 def _runtime(operation):
@@ -832,6 +864,9 @@ def _summary(result):
         "boundary",
         "entries",
         "shards",
+        "identities",
+        "changed_shards",
+        "changed_identities",
     }
     summary = {name: value for name, value in result.items() if name not in hidden}
     for name in ("frames", "records", "relabel_candidates"):
@@ -856,7 +891,9 @@ def _summary(result):
         }
     if calibration := result.get("force_calibration"):
         summary["force_calibration"] = {
-            key: value for key, value in calibration.items() if key != "strata"
+            key: value
+            for key, value in calibration.items()
+            if key not in {"strata", "stratum_coverage"}
         }
     return summary
 
@@ -889,10 +926,11 @@ def _read_sources(project, scope, operation):
     return sources
 
 
-def _dataset_document(project, scope, ref, envelope, frame_ids=None, *, include_holdouts=False):
-    index = _result_envelope(envelope, "revise_dataset")
+def _read_dataset(project, scope, ref, index, frame_ids, *, identities_only=False, include_holdouts=False):
     path = worker_local_input(ref.path, project_root=project, artifact_read_root=scope)
     with PinnedOutputDirectory(path.parent) as directory:
+        if identities_only:
+            return read_dataset_identities(index, directory, _decode)
         buckets = None
         if include_holdouts:
             buckets = {dataset_bucket(frame_id) for frame_id in frame_ids}
@@ -900,18 +938,42 @@ def _dataset_document(project, scope, ref, envelope, frame_ids=None, *, include_
         return read_dataset_shards(index, directory, _decode, frame_ids=frame_ids, buckets=buckets)
 
 
-def _dataset_page(project, scope, request, revision):
-    page_end = request.offset + request.limit
+def _dataset_count(ref, split):
+    if split is None:
+        return ref["active"]
+    if "splits" not in ref:
+        raise MlpError("mlp_dataset_split_requires_indexed_revision")
+    return ref["splits"].get(split, 0)
+
+
+def _dataset_item(frame_id, entry):
+    return {
+        "frame_id": frame_id,
+        "label_sha256": entry["label_sha256"],
+        "split": entry["frame"]["split"],
+        "parent_id": entry["frame"]["parent_id"],
+    }
+
+
+def _dataset_rows(entries, split):
+    if split is None:
+        return entries
+    return {key: entry for key, entry in entries.items() if entry["frame"]["split"] == split}
+
+
+def _dataset_page(request, revision, directory):
+    export = request.section == "dataset_export"
+    limit = min(request.limit, 16) if export else request.limit
+    page_end = request.offset + limit
     preceding, slices = 0, {}
     for bucket, ref in sorted(revision["shards"].items()):
-        end = preceding + ref["active"]
-        if ref["active"] and request.offset < end and page_end > preceding:
+        count = _dataset_count(ref, request.dataset_split)
+        end = preceding + count
+        if count and request.offset < end and page_end > preceding:
             slices[bucket] = slice(max(0, request.offset - preceding), page_end - preceding)
         preceding = end
-    path = worker_local_input(request.receipt.path, project_root=project, artifact_read_root=scope)
-    with PinnedOutputDirectory(path.parent) as directory:
-        document, _ = read_dataset_shards(revision, directory, _decode, buckets=slices)
-    entries = document["entries"]
+    document, size = read_dataset_shards(revision, directory, _decode, buckets=slices)
+    entries = _dataset_rows(document["entries"], request.dataset_split)
     grouped = {}
     for frame_id in sorted(entries):
         grouped.setdefault(dataset_bucket(frame_id), []).append(frame_id)
@@ -922,16 +984,74 @@ def _dataset_page(project, scope, request, revision):
         "total": preceding,
         "offset": request.offset,
         "next_offset": page_end if page_end < preceding else None,
+        "shard_bytes_read": size,
+        "dataset_sha256": revision["dataset_sha256"],
         "items": [
             {
-                "frame_id": frame_id,
-                "label_sha256": entries[frame_id]["label_sha256"],
-                "split": entries[frame_id]["frame"]["split"],
-                "parent_id": entries[frame_id]["frame"]["parent_id"],
+                **_dataset_item(frame_id, entries[frame_id]),
+                **({"frame": entries[frame_id]["frame"]} if export else {}),
             }
             for frame_id in frame_ids
         ],
     }
+
+
+def _dataset_diff(request, before, after, old_directory, new_directory):
+    old, new = before["shards"], after["shards"]
+    total, size, items = 0, 0, []
+    for bucket in sorted(old.keys() | new.keys()):
+        if old.get(bucket, {}).get("sha256") == new.get(bucket, {}).get("sha256"):
+            continue
+        if request.dataset_split is not None and not any(
+            ref and ("splits" not in ref or _dataset_count(ref, request.dataset_split))
+            for ref in (old.get(bucket), new.get(bucket))
+        ):
+            continue
+        previous, old_bytes = read_dataset_shards(before, old_directory, _decode, buckets=[bucket])
+        current, new_bytes = read_dataset_shards(after, new_directory, _decode, buckets=[bucket])
+        size += old_bytes + new_bytes
+        left = _dataset_rows(previous["entries"], request.dataset_split)
+        right = _dataset_rows(current["entries"], request.dataset_split)
+        for frame_id in sorted(left.keys() | right.keys()):
+            old_entry, new_entry = left.get(frame_id), right.get(frame_id)
+            old_split = old_entry["frame"]["split"] if old_entry else None
+            new_split = new_entry["frame"]["split"] if new_entry else None
+            old_sha = old_entry["label_sha256"] if old_entry else None
+            new_sha = new_entry["label_sha256"] if new_entry else None
+            if old_sha == new_sha:
+                continue
+            if request.offset <= total < request.offset + request.limit:
+                items.append({
+                    "frame_id": frame_id,
+                    "split": new_split or old_split,
+                    **({"before_split": old_split} if old_split and new_split and old_split != new_split else {}),
+                    "before_label_sha256": old_sha,
+                    "after_label_sha256": new_sha,
+                    "change": "added" if old_sha is None else "removed" if new_sha is None else "changed",
+                })
+            total += 1
+    page_end = request.offset + request.limit
+    return {
+        "total": total,
+        "offset": request.offset,
+        "next_offset": page_end if page_end < total else None,
+        "shard_bytes_read": size,
+        "dataset_sha256": after["dataset_sha256"],
+        "previous_dataset_sha256": before["dataset_sha256"],
+        "items": items,
+    }
+
+
+def _dataset_detail(project, scope, request, revision):
+    path = worker_local_input(request.receipt.path, project_root=project, artifact_read_root=scope)
+    with PinnedOutputDirectory(path.parent) as directory:
+        if request.compare_dataset is None:
+            return _dataset_page(request, revision, directory)
+        ref = request.compare_dataset
+        before = _result_envelope(_decode(_read_ref(project, scope, ref)), "revise_dataset")
+        old_path = worker_local_input(ref.path, project_root=project, artifact_read_root=scope)
+        with PinnedOutputDirectory(old_path.parent) as old_directory:
+            return _dataset_diff(request, before, revision, old_directory, directory)
 
 
 def _revise_dataset(operation, receipts, dataset_loader, directory, project, scope, *, cached=None):
@@ -942,34 +1062,19 @@ def _revise_dataset(operation, receipts, dataset_loader, directory, project, sco
         )
         if path.parent != directory.path:
             raise MlpError("mlp_dataset_revision_requires_original_directory")
-        previous = dataset_loader(operation.previous, None)
+        previous = _result_envelope(receipts[operation.previous], "revise_dataset")
     rows = _frames(
         operation.frames, receipts, minimum=0, maximum=2048, dataset_loader=dataset_loader
     )
-    result = revise_dataset(rows, previous, operation.expected_labels, operation.remove)
-    old = previous["entries"] if previous else {}
-    touched = [
-        frame_id for frame_id, entry in result["entries"].items() if old.get(frame_id) is not entry
-    ]
-    refs, shard_bytes = publish_dataset_shards(
-        result,
-        directory,
+    return revise_published_dataset(
+        rows,
         previous,
-        (*touched, *operation.remove),
-        expected_refs=cached["shards"] if cached is not None else None,
+        operation.expected_labels,
+        operation.remove,
+        directory,
+        _decode,
+        cached=cached,
     )
-    result.pop("entries")
-    result.pop("retired")
-    previous_refs = previous["shards"] if previous else {}
-    return {
-        **result,
-        "shards": refs,
-        "changed_shards": sorted(
-            bucket for bucket, ref in refs.items() if previous_refs.get(bucket) != ref
-        ),
-        "shard_count": len(refs),
-        "shard_bytes_written": shard_bytes,
-    }
 
 
 def run_mlp_workflow(arguments, *, project: Path):
@@ -994,13 +1099,19 @@ def run_mlp_workflow(arguments, *, project: Path):
         sources = _read_sources(project, scope, operation)
         decoded = {}
         shard_bytes_read = 0
+        identity_bytes_read = 0
 
-        def dataset_loader(ref, frame_ids, *, include_holdouts=False):
+        datasets = {}
+
+        def dataset_loader(ref, frame_ids, *, identities_only=False, include_holdouts=False):
             nonlocal shard_bytes_read
-            if ref not in decoded:
-                decoded[ref] = _decode(sources[ref])
-            result, size = _dataset_document(
-                project, scope, ref, decoded[ref], frame_ids, include_holdouts=include_holdouts
+            if ref not in datasets:
+                if ref not in decoded:
+                    decoded[ref] = _decode(sources[ref])
+                datasets[ref] = _result_envelope(decoded[ref], "revise_dataset")
+            result, size = _read_dataset(
+                project, scope, ref, datasets[ref], frame_ids,
+                identities_only=identities_only, include_holdouts=include_holdouts,
             )
             shard_bytes_read += size
             return result
@@ -1020,7 +1131,7 @@ def run_mlp_workflow(arguments, *, project: Path):
                 "ordered_label_sha256": [digest(row) for row in selected_frames]
             }
             if isinstance(operation, FitOperation):
-                _, groups, keys = relabel_dataset_identity(document)
+                _, groups, keys = relabel_dataset_identity(document, include_known=False)
                 dataset_holdout = (groups, keys)
                 request_data["frames"]["holdout_sha256"] = digest([sorted(groups), sorted(keys)])
         source_read_seconds = perf_counter() - started
@@ -1030,9 +1141,13 @@ def run_mlp_workflow(arguments, *, project: Path):
                 "platform": sys.platform,
                 "machine": platform.machine(),
                 "python": platform.python_version(),
+                "device": "cpu",
                 "threads": {
                     key: os.environ[key]
-                    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+                    for key in (
+                        "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                        "VECLIB_MAXIMUM_THREADS",
+                    )
                     if key in os.environ
                 },
             }
@@ -1075,15 +1190,17 @@ def run_mlp_workflow(arguments, *, project: Path):
                         dataset_holdout=dataset_holdout,
                     )
                 elif isinstance(operation, ReviseDatasetOperation):
-                    result = _revise_dataset(
+                    result, revision_bytes, identity_bytes_read = _revise_dataset(
                         operation, decoded, dataset_loader, directory, project, scope
                     )
+                    shard_bytes_read += revision_bytes
                 else:
                     result = _perform(
                         operation,
                         decoded,
                         runtime=runtime,
                         dataset_loader=dataset_loader,
+                        dataset_identities=lambda ref: dataset_loader(ref, None, identities_only=True),
                         selected_frames=selected_frames,
                         dataset_holdout=dataset_holdout,
                     )
@@ -1107,10 +1224,13 @@ def run_mlp_workflow(arguments, *, project: Path):
                     result, directory
                 ):
                     decoded.update({ref: _decode(source) for ref, source in sources.items()})
-                    repaired = _revise_dataset(
+                    repaired, revision_bytes, identity_bytes_read = _revise_dataset(
                         operation, decoded, dataset_loader, directory, project, scope, cached=result
                     )
-                    shard_bytes_restored = repaired["shard_bytes_written"]
+                    shard_bytes_read += revision_bytes
+                    shard_bytes_restored = (
+                        repaired["shard_bytes_written"] + repaired["identity_index_bytes_written"]
+                    )
                 if (
                     spec.training_checkpoint_sha256 is not None
                     and result.get("training_receipt", {}).get("sha256")
@@ -1134,6 +1254,8 @@ def run_mlp_workflow(arguments, *, project: Path):
         response.pop("entries", None)
         response.pop("shards", None)
         response.pop("changed_shards", None)
+        response.pop("identities", None)
+        response.pop("changed_identities", None)
         if not spec.compact and comparison:
             response["manifest"] = {
                 key: value for key, value in result["manifest"].items() if key != "scoring"
@@ -1149,6 +1271,7 @@ def run_mlp_workflow(arguments, *, project: Path):
             "reused": reused,
             "source_read_seconds": source_read_seconds,
             **({"dataset_shard_bytes_read": shard_bytes_read} if shard_bytes_read else {}),
+            **({"dataset_identity_bytes_read": identity_bytes_read} if identity_bytes_read else {}),
             "source_mode": "real.local" if performed else "mcp.handler",
             "backend": "ml" if performed else "local.file",
             "execution_requested": requested,
@@ -1201,9 +1324,11 @@ def _fit_with_checkpoint(
     filename = f"mlp-training-{request_sha}.json"
     checkpoint_raw = None
     trained = None
+    checkpoint_write_seconds = None
 
     def publish(result):
-        nonlocal checkpoint_raw
+        nonlocal checkpoint_raw, checkpoint_write_seconds
+        started = perf_counter()
         payload = _receipt_bytes(
             result,
             operation="fit_training",
@@ -1217,7 +1342,9 @@ def _fit_with_checkpoint(
         publish_new_bytes(Path(filename), payload, parent_fd=directory.fd)
         directory.verify()
         checkpoint_raw = payload
+        checkpoint_write_seconds = perf_counter() - started
 
+    read_started = perf_counter()
     try:
         checkpoint_raw, _ = directory.read_bytes(filename, max_bytes=MAX_ARTIFACT_BYTES)
     except FileNotFoundError:
@@ -1233,6 +1360,7 @@ def _fit_with_checkpoint(
             or envelope.get("training_environment") != training_environment
         ):
             raise MlpError("mlp_training_checkpoint_binding_mismatch")
+    checkpoint_read_seconds = perf_counter() - read_started if trained is not None else None
     result = _perform(
         operation,
         decoded,
@@ -1249,6 +1377,11 @@ def _fit_with_checkpoint(
         }
         result["training_reused"] = trained is not None
         result["training_environment"] = training_environment
+        result["training_checkpoint_io"] = {
+            "bytes": len(checkpoint_raw),
+            "read_seconds": checkpoint_read_seconds,
+            "write_seconds": checkpoint_write_seconds,
+        }
     return result
 
 
@@ -1328,10 +1461,12 @@ def inspect_mlp_workflow(arguments, *, project: Path):
                 value = result.get("metrics", result.get("validation", {}).get("metrics"))
             elif section == "manifest_frames":
                 value = result.get("manifest", {}).get("frames")
-            elif section == "dataset_labels" and "shards" in result:
-                value = _dataset_page(project, scope, request, result)
+            elif section in {"dataset_labels", "dataset_diff", "dataset_export"} and "shards" in result:
+                value = _dataset_detail(project, scope, request, result)
             elif section == "force_calibration_strata":
                 value = result.get("force_calibration", {}).get("strata")
+            elif section == "calibration_stratum_coverage":
+                value = result.get("force_calibration", {}).get("stratum_coverage")
             elif section == "manifest" and value is not None:
                 value = {key: item for key, item in value.items() if key != "scoring"}
             if value is None:

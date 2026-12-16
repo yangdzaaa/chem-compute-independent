@@ -17,6 +17,19 @@ from servers.vasp_submission_materialization import tools as vasp_submission_mat
 from servers.vasp_submission_outputs import tools as vasp_submission_output_tools
 
 
+def _magnetic_axis_review_schema() -> JsonDict:
+    return {
+        "type": "object", "additionalProperties": False,
+        "description": "Compare same-method TOTEN by distinct SAXIS after checking final projected spinor moments.",
+        "properties": {
+            "minimum_moment_mu_b": {"type": "number", "exclusiveMinimum": 0},
+            "maximum_axis_deviation_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 45},
+            "maximum_relative_moment_difference": {"type": "number", "minimum": 0, "maximum": 1},
+        },
+        "required": ["minimum_moment_mu_b", "maximum_axis_deviation_deg", "maximum_relative_moment_difference"],
+    }
+
+
 def vasp_submit_chain_schema_properties(_handlers: dict[str, Any]) -> JsonDict:
     return {
         **adsorption_policy_schema_properties(),
@@ -249,8 +262,9 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "parse_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "Optional per-item deadline checked between local incremental read chunks."},
                     "max_bytes": {"type": "integer"},
                     "observation_page": {
-                        "type": "object", "additionalProperties": False, "required": ["entries"],
-                        "description": "Page a local list in input order. Only changed or incomplete observations are returned.",
+                        "type": "object", "additionalProperties": False,
+                        "oneOf": [{"required": ["entries"]}, {"required": ["page_ref"]}],
+                        "description": "Inspect a local ordered list or resume a retained single page with persistent_cursor=true.",
                         "properties": {
                             "entries": {
                                 "type": "array", "minItems": 1, "maxItems": 2000,
@@ -267,6 +281,9 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
                             "workers": {"type": "integer", "minimum": 1, "maximum": 4},
                             "page_token": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                            "retain": {"type": "boolean", "description": "Save one page in the private evidence root and return a page_ref. Up to 500 entries, offset zero."},
+                            "page_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                         "description": "Poll a saved page without resending entries. Reuse the original parser options."},
                         },
                     },
                     "backend": {"type": "string"},
@@ -292,7 +309,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "ionic_steps": {
                         "type": "array", "maxItems": 20, "uniqueItems": True,
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Read final ionic frame and these one-based closed calculation elements. Use [] for final frame only.",
+                        "description": "Read final ionic frame and these one-based closed calculation elements. Use [] for final frame, DFPT dielectric tensors and Fermi-Dirac smearing evidence where available.",
                     },
                     "compare_local_outputs": {
                         "type": "boolean",
@@ -413,22 +430,40 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 512},
                         "description": "Reviewed INCAR tag values. Compare the plan to collected INCAR in preflight and to executed OUTCAR echoes in acceptance.",
                     },
-                    "compare_magnetic_axes": {
-                        "type": "object", "additionalProperties": False,
-                        "description": "SOC series_directories. Compare same-method TOTEN by distinct SAXIS after verifying final spinor-frame net moments.",
-                        "properties": {
-                            "minimum_moment_mu_b": {"type": "number", "exclusiveMinimum": 0},
-                            "maximum_axis_deviation_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 45},
-                            "maximum_relative_moment_difference": {"type": "number", "minimum": 0, "maximum": 1},
-                        },
-                        "required": ["minimum_moment_mu_b", "maximum_axis_deviation_deg", "maximum_relative_moment_difference"],
-                    },
+                    "compare_magnetic_axes": _magnetic_axis_review_schema(),
                     "charge_scan": {
                         "type": "object", "additionalProperties": False,
                         "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",
                         "properties": {
                             "band_gap_ev": {"type": "number", "exclusiveMinimum": 0},
                             "band_edge_ref": {"type": "string", "minLength": 1},
+                            "band_edge_evidence": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Compare the reported VBM and fundamental gap with a reviewed pristine EIGENVAL and the linked pristine OUTCAR digest.",
+                                "properties": {
+                                    "eigenval_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                                    "pristine_outcar_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                                    "occupancy_cutoff": {"type": "number", "exclusiveMinimum": 0, "maximum": 2},
+                                    "tolerance_ev": {"type": "number", "exclusiveMinimum": 0},
+                                },
+                                "required": ["eigenval_sha256", "pristine_outcar_sha256", "occupancy_cutoff", "tolerance_ev"],
+                            },
+                            "dielectric_reference": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Check the dimensionless dielectric tensor declared for the external correction against a reviewed local DFPT XML.",
+                                "properties": {
+                                    "path": {"type": "string", "minLength": 1},
+                                    "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                                    "response": {"enum": ["ion_clamped", "electronic_plus_ionic"]},
+                                    "tensor_used": {
+                                        "type": "array", "minItems": 3, "maxItems": 3,
+                                        "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                  "items": {"type": "number"}},
+                                    },
+                                    "absolute_tolerance": {"type": "number", "minimum": 0},
+                                },
+                                "required": ["path", "source_sha256", "response", "tensor_used", "absolute_tolerance"],
+                            },
                             "phase_constraints": {
                                 "type": "array", "minItems": 1, "maxItems": 128,
                                 "description": "Each competing phase requires sum(coefficients * chemical potentials) <= upper_ev.",
@@ -552,6 +587,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "Optional expected_settings locks executed ENCUT, ISPIN, ISMEAR, SIGMA, LSOL, EFIELD, "
                             "mesh, scheme or shift; omit the scanned setting. For plateau scans, max_additional_values "
                             "bounds the budget in distinct values. Read details.refinement for the conditional minimum. "
+                            "Optional maximum_reciprocal_spacing_inv_angstrom sets three reciprocal spacing bounds for non-reference observations. "
+                            "Use null to leave a direction unrestricted. "
                             "For encut_kpoints add interaction_tolerance_ev_per_atom and use both tolerances. "
                             "Read executed_scan_settings on each successful point and differing_settings when methods split. "
                             "Optional surface_terminations identifies the two faces; give surface_reference_in_plane_matrix "
@@ -763,7 +800,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "direction": {
                                 "type": "object", "additionalProperties": False,
                                 "properties": {
-                                    "image_structures": {"type":"array","items":{"type":"string"},"minItems":3},
+                                    "image_structures": {"type":"array","items":{"type":"string","minLength":1},"minItems":1},
                                     "min_overlap": {"type":"number","exclusiveMinimum":0,"maximum":1},
                                     "displacement_angstrom": {"type":"number","exclusiveMinimum":0},
                                     "downhill": {
@@ -781,7 +818,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                                     },
                                 },
                                 "required": ["image_structures","min_overlap","displacement_angstrom"],
-                                "description": "Ordered observed geometry files. Orient the Cartesian imaginary mode toward the final image.",
+                                "description": "One local geometry file per ordered image. Orient the imaginary mode toward the final image. Missing or mismatched files return retry_images.",
                             },
                             "final_outcar": {"type": "string"},
                             "frequency_structures": {
@@ -878,10 +915,11 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "include_site_moments": {"type": "boolean"},
                     "anisotropy_directories": {
-                        "type": "array", "minItems": 2, "uniqueItems": True,
+                        "type": "array", "minItems": 2, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Static SOC subdirectories differing only in SAXIS. Supply one stable run per OUTCAR. Compare TOTEN in meV/cell. Final moment directions remain unverified.",
+                        "description": "Static SOC subdirectories differing only in SAXIS. Supply one stable run per OUTCAR. Add compare_magnetic_axes to verify final moment directions.",
                     },
+                    "compare_magnetic_axes": _magnetic_axis_review_schema(),
                     "spin_comparison": {
                         "type": "object",
                         "description": "Compare static collinear MAGMOM seeds at fixed geometry, retaining every solution.",
@@ -1228,6 +1266,28 @@ def output_tools(_handlers) -> list[ToolSpec]:
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "number", "minimum": 0},
                         "description": "Weighted phonopy mesh.yaml (THz), harmonic quantities per primitive cell.",
+                    },
+                    "configuration_statistics": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Boltzmann populations of declared configurations of the same cell and reference at one temperature. Include each state's full free energy and degeneracy.",
+                        "required": ["temperature_k", "reference_ref", "states"],
+                        "properties": {
+                            "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                            "reference_ref": {"type": "string", "minLength": 1},
+                            "states": {
+                                "type": "array", "minItems": 2, "maxItems": 128,
+                                "items": {
+                                    "type": "object", "additionalProperties": False,
+                                    "required": ["id", "source_ref", "free_energy_ev_per_cell", "degeneracy"],
+                                    "properties": {
+                                        "id": {"type": "string", "minLength": 1},
+                                        "source_ref": {"type": "string", "minLength": 1},
+                                        "free_energy_ev_per_cell": {"type": "number"},
+                                        "degeneracy": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+                                    },
+                                },
+                            },
+                        },
                     },
                     "frequency_outcar": {
                         "type": "string",

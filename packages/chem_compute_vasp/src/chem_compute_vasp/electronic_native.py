@@ -143,6 +143,7 @@ def _doscar_table(lines, options, structure):
     if "up" in channels:
         channels["sum"] = channels["up"] + channels["down"]
     return {
+        "ion_count": atoms,
         "fermi_ev": fermi,
         "energy_ev": (axis - fermi).tolist(),
         "density_states_per_ev": {name: values.tolist() for name, values in channels.items()},
@@ -259,6 +260,7 @@ def _procar_table(lines, options):
         names = ["up", "down"] if len(spins) == 2 else ["unpolarized"]
     return {
         "channels": dict(zip(names, spins, strict=True)),
+        "dimensions": {"kpoints": kpoints, "bands": bands, "ions": ions},
         "kpoints_fractional": [row[:3] for row in axes],
         "k_weights": [row[3] for row in axes],
         "kpoints_1based": selected_k,

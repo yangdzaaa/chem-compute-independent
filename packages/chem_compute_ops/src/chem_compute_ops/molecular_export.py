@@ -235,6 +235,7 @@ def molecular_sheets(book, document):
                     "initial_state",
                     "strength_evidence",
                     "energy_ev",
+                    "printed_wavenumber_cm1",
                     "wavelength_nm",
                     "symmetry",
                     "configuration",

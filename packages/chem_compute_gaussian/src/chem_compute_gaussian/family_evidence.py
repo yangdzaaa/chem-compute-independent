@@ -91,6 +91,7 @@ class FamilyEvidenceScanner:
         self._point: int | None = None
         self._expected: int | None = None
         self._completed: set[int] = set()
+        self._failed: set[int] = set()
         self._tail = ""
         self._tensor: set[str] | None = None
         self._tensor_invalid = False
@@ -180,6 +181,8 @@ class FamilyEvidenceScanner:
             return
         if line.startswith("optimization completed") and self._point is not None:
             self._completed.add(self._point)
+        if line.startswith(("optimization stopped", "number of steps exceeded")) and self._point is not None:
+            self._failed.add(self._point)
         if line.startswith(
             ("summary of optimized potential surface scan", "summary of the potential surface scan")
         ):
@@ -196,8 +199,9 @@ class FamilyEvidenceScanner:
             self._columns = []
             self._coordinate_rows = []
             self._point = self._expected = None
-            self._convergence = self._completed
+            self._convergence = self._completed - self._failed
             self._completed = set()
+            self._failed.clear()
             return
         table = self._table
         if table is None:
@@ -358,6 +362,7 @@ class FamilyEvidenceScanner:
             energies.extend(row["energy_hartree"] for row in rows)
         result.update(
             scan_summary=bool(self._segments),
+            scan_pending=self._point is not None,
             scan_energy_count=len(energies),
             scan_energy_preview_hartree=energies[-12:],
             scan_segments=self._segments,
@@ -393,7 +398,7 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
     elif kind == "scan":
         if not evidence.get("scan_summary") or evidence.get("scan_energy_count", 0) < 2:
             blockers.append("scan_point_energy_summary_missing")
-        if not evidence.get("scan_segments") or any(
+        if evidence.get("scan_pending") or not evidence.get("scan_segments") or any(
             not segment["complete"] for segment in evidence["scan_segments"]
         ):
             blockers.append("scan_table_incomplete")

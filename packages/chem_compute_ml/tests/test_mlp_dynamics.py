@@ -113,8 +113,13 @@ def test_nvt_thermostat_approaches_equipartition_and_restarts():
     assert [row["temperature_k"] for row in whole["frames"][401:]] == [
         row["temperature_k"] for row in resumed["frames"]
     ]
-    mean_temperature = np.mean([row["temperature_k"] for row in resumed["frames"]])
+    temperatures = [row["temperature_k"] for row in resumed["frames"]]
+    mean_temperature = np.mean(temperatures)
     assert mean_temperature == pytest.approx(200, rel=0.35)
+    assert resumed["sampled_temperature"]["mean_k"] == pytest.approx(mean_temperature)
+    assert resumed["sampled_temperature"]["lag_one_correlation"] == pytest.approx(
+        np.corrcoef(temperatures[:-1], temperatures[1:])[0, 1]
+    )
 
 
 def test_displacement_and_backend_failure_preserve_last_accepted_state():
@@ -143,6 +148,26 @@ def test_displacement_and_backend_failure_preserve_last_accepted_state():
     resumed = analytic_segment(request, 4, partial)
     uninterrupted = analytic_segment(request, 5)
     assert resumed["checkpoint"] == uninterrupted["checkpoint"]
+
+
+def test_requested_stress_rejects_unsampled_step_before_checkpoint():
+    class StressPair(HarmonicPair):
+        implemented_properties: ClassVar[list[str]] = ["energy", "forces", "stress"]
+
+        def calculate(self, *args, **kwargs):
+            super().calculate(*args, **kwargs)
+            distance = self.atoms.positions[1, 0]
+            self.results["stress"] = np.array(
+                [0, 0, 0, 0, 0, np.nan if 2.4997 < distance < 2.5 else 0]
+            )
+
+    request = settings(record_stress=True, sample_stride=4, candidate_stride=None)
+    whole = analytic_segment(request, 5, calculator=StressPair())
+    short = analytic_segment(request, 1, calculator=StressPair())
+    assert whole["stop"]["code"] == short["stop"]["code"] == "nonfinite_dynamics_stress"
+    assert whole["stop"]["rejected_step"] == short["stop"]["rejected_step"] == 1
+    assert whole["checkpoint_sha256"] == short["checkpoint_sha256"]
+    assert whole["last_good"]["stress_tensile_ev_per_angstrom3"] == [0] * 6
 
 
 @pytest.fixture(scope="module")
@@ -241,14 +266,21 @@ def test_checkpoint_and_request_tamper(silicon_model):
         request, *silicon_model, segment_steps=1, checkpoint=tampered, checkpoint_sha256=sha
     )
     assert rejected["code"] == "checkpoint_digest_mismatch"
-    rejected = run_mlp_dynamics(
-        {**request, "timestep_fs": 0.5},
-        *silicon_model,
-        segment_steps=1,
-        checkpoint=checkpoint,
-        checkpoint_sha256=sha,
+    changed_cell = deepcopy(request["geometry"])
+    changed_cell["cell_angstrom"][0][0] += 0.05
+    for change in ({"timestep_fs": 0.5}, {"geometry": changed_cell}):
+        rejected = run_mlp_dynamics(
+            {**request, **change},
+            *silicon_model,
+            segment_steps=1,
+            checkpoint=checkpoint,
+            checkpoint_sha256=sha,
+        )
+        assert rejected["code"] == "checkpoint_run_mismatch"
+    new_cell = run_mlp_dynamics(
+        {**request, "geometry": changed_cell}, *silicon_model, segment_steps=1
     )
-    assert rejected["code"] == "checkpoint_run_mismatch"
+    assert new_cell["status"] == "ok" and new_cell["run_sha256"] != first["run_sha256"]
     assert (
         run_mlp_dynamics(settings(fixed_indices=[0, 1]), *silicon_model, segment_steps=1)["code"]
         == "invalid_input"

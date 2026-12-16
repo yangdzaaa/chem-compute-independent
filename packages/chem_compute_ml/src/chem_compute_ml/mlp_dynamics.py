@@ -191,7 +191,7 @@ def _observation(atoms, spec, step, initial_energy=None):
         raise MlpError("temperature_limit_exceeded", temperature)
     if drift is not None and drift > spec.max_nve_drift_ev_per_mobile_atom:
         raise MlpError("nve_energy_drift_exceeded", drift)
-    return {
+    observation = {
         "step": step,
         "time_fs": step * spec.timestep_fs,
         "potential_energy_ev": potential,
@@ -201,24 +201,42 @@ def _observation(atoms, spec, step, initial_energy=None):
         "max_active_force_ev_per_angstrom": active_max,
         "nve_abs_drift_ev_per_mobile_atom": drift,
     }
+    if spec.record_stress:
+        stress = atoms.get_stress(voigt=True, apply_constraint=False, include_ideal_gas=False)
+        if not np.isfinite(stress).all():
+            raise MlpError("nonfinite_dynamics_stress")
+        observation["stress_tensile_ev_per_angstrom3"] = stress.tolist()
+    return observation
 
 
 def _sample(atoms, observation, spec):
-    result = {
+    return {
         **observation,
         "geometry": MlpGeometry.from_ase(atoms).model_dump(mode="json"),
         "geometry_sha256": geometry_key(atoms),
         "momenta_ase": atoms.get_momenta().tolist(),
         "fixed_indices": list(spec.fixed_indices),
     }
-    if spec.record_stress:
-        import numpy as np
 
-        stress = atoms.get_stress(voigt=True, apply_constraint=False, include_ideal_gas=False)
-        if not np.isfinite(stress).all():
-            raise MlpError("nonfinite_dynamics_stress")
-        result["stress_tensile_ev_per_angstrom3"] = stress.tolist()
-    return result
+
+def _temperature_summary(frames, spec):
+    import numpy as np
+
+    temperatures = np.asarray([frame["temperature_k"] for frame in frames])
+    lag = None
+    if len(temperatures) >= 3:
+        left = temperatures[:-1] - temperatures[:-1].mean()
+        right = temperatures[1:] - temperatures[1:].mean()
+        denominator = np.linalg.norm(left) * np.linalg.norm(right)
+        if denominator > 0:
+            lag = float(np.clip(left @ right / denominator, -1, 1))
+    return {
+        "sample_count": len(temperatures),
+        "sample_spacing_fs": spec.sample_stride * spec.timestep_fs,
+        "mean_k": float(temperatures.mean()) if temperatures.size else None,
+        "lag_one_correlation": lag,
+        "thermostat_target_k": spec.temperature_k,
+    }
 
 
 def _boundary_geometry(atoms, step, spec):
@@ -434,6 +452,7 @@ def _run_segment(
         "momenta_restored": checkpoint is not None,
         "last_good": last_good,
         "max_nve_abs_drift_ev_per_mobile_atom": max_drift,
+        "sampled_temperature": _temperature_summary(frames, spec),
         "runtime_versions": versions,
         "model_label_evidence_kinds": list(evidence_kinds),
         "scientific_qualification": "not_assessed",

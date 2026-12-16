@@ -1547,6 +1547,37 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
                 12,
             )["tools"][0]["inputSchema"]
             assert native.keys() <= schema["properties"].keys()
+            cursor_example = skill_example(
+                "chem-real-compute-orchestration", tool, case="project_cursor"
+            )
+            assert "page_cursor" in schema["properties"]
+            cursor_args = dict(
+                cursor_example,
+                project_root=str(project),
+                target="offline-fixture",
+                remote_root="/calc",
+                manifest_path=manifest.name,
+            )
+            write_case()
+            first_page = call_mcp_tool(first, tool, cursor_args, 28)
+            cursor = first_page["next_page_cursor"]
+            next_args = {"project_root": str(project), "page_cursor": cursor}
+            next_page = call_mcp_tool(second, tool, next_args, 29)
+            assert next_page["reads"] == 0
+            assert [job["job_id"] for job in next_page["jobs"]] == ["2", "3"]
+            other_project = tmp_path / "cursor-other"
+            other_project.mkdir()
+            bad_project = call_mcp_tool(second, tool, dict(next_args, project_root=str(other_project)), 30)
+            assert bad_project["blockers"] == ["overview_cursor_scope_mismatch"]
+            conflict = call_mcp_tool(second, tool, dict(next_args, anomalies_only=True), 31)
+            assert conflict["status"] == "blocked"
+            for request_id in (32, 33):
+                call_mcp_tool(first, tool, cursor_args, request_id)
+            expired = call_mcp_tool(second, tool, next_args, 34)
+            assert expired["blockers"] == ["overview_changed_restart_pagination"]
+            restarted = call_mcp_tool(second, tool, cursor_args, 35)
+            assert restarted["jobs"][0]["job_id"] == first_page["jobs"][0]["job_id"]
+            assert restarted["jobs"][0]["status"] == first_page["jobs"][0]["status"]
             write_case(native_partial=True)
             partial = call_mcp_tool(first, tool, native, 13)
             assert partial["reads"] == 2
@@ -1750,7 +1781,10 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
             )
             assert retry["source"] == "resumed" and retry["reads"] == 2
             assert retry["jobs"][0]["binding_change"] == "allocation_restarted"
-            assert retry["jobs"][0]["cleared_anomaly_reasons"] == ["progress_unavailable"]
+            assert retry["jobs"][0]["previous_allocation_anomaly_reasons"] == [
+                "progress_unavailable",
+                "engine_error",
+            ]
             assert retry["jobs"][0]["anomaly_reasons"] == ["engine_error"]
             assert "stdout" not in retry["jobs"][0]["engine_evidence"]
 

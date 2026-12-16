@@ -519,6 +519,10 @@ OPTIMIZATION HAS NOT CONVERGED
             append.write("Normal termination of Gaussian\n")
         invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 308)["result"]["result"]["rows"][0]
         assert invalid["reason"] == "incomplete_scan_summary"
+        log.write_text(head + scan + "\nOn scan point 1 out of 3\nNormal termination of Gaussian\n")
+        invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 309)["result"]["result"]["rows"][0]
+        assert invalid["reason"] == "incomplete_scan_summary"
+        assert invalid["progress"]["last_confirmed_scan_point"]["point"] == 2
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -674,6 +678,25 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
         assert run(10)["blockers"] == ["reverse_point_geometry_missing"]
         path.write_bytes(prior)
         assert run(11) == accepted
+        if engine == "gaussian":
+            forward = p["sources"]["forward"]
+            full_forward = (project / forward["path"]).read_text()
+            first_path = full_forward.split("SCF Done:", 1)[0]
+            combined = project / "combined.log"
+            combined.write_text(first_path + prior.decode())
+            for source in (forward, reverse):
+                source.update(path=combined.name, segment_index=0)
+                source.pop("expected_sha256", None)
+            selected = run(12)
+            assert selected["status"] == "matched", selected
+            assert selected["assignment"] == accepted["assignment"]
+            assert {selected["records"][d]["path_direction"] for d in ("forward", "reverse")} == {
+                "forward", "reverse",
+            }
+            combined.write_text(first_path + prior.decode().replace("Reaction path calculation complete.", ""))
+            assert run(13)["status"] == "blocked"
+            combined.write_text(first_path + prior.decode())
+            assert run(14) == selected
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -721,6 +744,7 @@ def test_gaussian_qst_skill_through_source_stdio(tmp_path):
 def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
     import copy
     import hashlib
+    import json
     import math
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -783,6 +807,16 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 assert stale["weighted"][0]["reason"] == "spectral_case_does_not_match_conformer_output"
                 path.write_text(raw)
                 assert call(arguments, 8)["result"]["analysis_id"] == report["analysis_id"]
+                binding = arguments["parameters"]["weighted"][0]
+                good_binding = binding.copy()
+                original_report = json.loads((project / binding["reaction_path"]).read_bytes())
+                for conf in original_report["conformers"][:2]:
+                    conf["weight"] = 0.5
+                forged = project / "tampered-populations.json"
+                forged.write_text(json.dumps(original_report))
+                binding.update(reaction_path=forged.name, reaction_sha256=hashlib.sha256(forged.read_bytes()).hexdigest())
+                assert call(arguments, 26)["result"]["weighted"][0]["reason"] == "spectral_temperature_population_mismatch"
+                binding.update(good_binding)
                 cache = list((tmp_path / "evidence").rglob("molecular-spectra/*/*.json"))
                 assert len(cache) == 3
                 for entry in cache:
@@ -934,6 +968,16 @@ def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
                 book = load_workbook(project / "five.xlsx", read_only=True)
                 header, *rows = book["Spectra"].values
                 assert [row[header.index("x_unit")] for row in rows] == ["cm^-1", "cm^-1", "eV", "ppm", "mT"]
+                header, *sticks = book["Sticks"].values
+                assert len(sticks) == sum(len(row["sticks"]) for row in report["rows"])
+                for values in sticks:
+                    row = dict(zip(header, values, strict=True))
+                    stick = report["rows"][row["case"]]["sticks"][row["index"]]
+                    for key in ("weight", "x", "frequency_cm1", "energy_ev", "printed_wavenumber_cm1", "shielding_ppm", "g_iso"):
+                        if stick.get(key) is not None:
+                            assert row[key] == pytest.approx(stick[key])
+                absorption = [row for row in sticks if row[0] == 2]
+                assert all(row[header.index("printed_wavenumber_cm1")] for row in absorption)
                 book.close()
                 magnetic = project / "magnetic.log"
                 before = magnetic.read_text()
@@ -943,6 +987,18 @@ def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
                 assert partial["rows"][3]["reason"] == "shielding_trace_mismatch"
                 magnetic.write_text(before)
                 assert run(7)["result"]["analysis_id"] == report["analysis_id"]
+                with magnetic.open("a") as stream:
+                    stream.write(" 2 H Isotropic = 23.0 Anisotropy = 0.2\n")
+                orca = project / "visible.out"
+                original = orca.read_text()
+                with orca.open("a") as stream:
+                    stream.write("FINAL SINGLE POINT ENERGY -5\n")
+                mixed = run(8)["result"]["rows"]
+                assert mixed[2]["reason"] == "orca_spectral_data_after_termination"
+                assert mixed[3]["reason"] == "gaussian_spectral_data_after_termination"
+                magnetic.write_text(before)
+                orca.write_text(original)
+                assert run(9)["result"]["analysis_id"] == report["analysis_id"]
         finally:
             process.terminate()
             process.wait(timeout=10)

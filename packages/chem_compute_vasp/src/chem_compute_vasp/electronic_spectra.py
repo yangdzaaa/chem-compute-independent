@@ -1,8 +1,13 @@
 """Optical response, GW observations and Wannier interpolation inputs."""
 
+import gzip
 import math
 import re
+import zlib
+from functools import lru_cache
 from xml.etree import ElementTree as ET
+
+GW_ALGORITHMS = {"g0w0", "gw0", "gw", "evgw0", "evgw", "qpgw0", "qpgw", "gw0r", "gwr", "g0w0r", "evgw0r"}
 
 
 class ResponseTarget:
@@ -12,6 +17,7 @@ class ResponseTarget:
         self.response = response
         self.transitions = transitions
         self.algorithm = None
+        self.controls = {}
         self.tensor = None
         self.builder = None
         self.depth = 0
@@ -32,7 +38,7 @@ class ResponseTarget:
                         if self.transitions
                         else "select_one_dielectric_response_by_comment"
                     )
-            elif tag != "i" or attrs.get("name") != "ALGO":
+            elif tag != "i" or attrs.get("name") not in {"ALGO", "LOPTICS", "LEPSILON", "LCALCEPS"}:
                 return
             self.builder = ET.TreeBuilder()
         if tag in {"v", "r"}:
@@ -54,23 +60,33 @@ class ResponseTarget:
                 node = self.builder.close()
                 self.builder = None
                 if tag == "i":
-                    self.algorithm = node.text.strip()
+                    value = (node.text or "").strip()
+                    flag = node.attrib["name"]
+                    if flag == "ALGO":
+                        if self.algorithm is not None and value.casefold() != self.algorithm.casefold():
+                            raise ValueError("conflicting_optical_algorithm")
+                        self.algorithm = value
+                    else:
+                        logical = value.lower().strip(".")
+                        if logical not in {"t", "f", "true", "false"}:
+                            raise ValueError("invalid_optical_flag:" + flag)
+                        enabled = logical.startswith("t")
+                        if flag in self.controls and self.controls[flag] != enabled:
+                            raise ValueError("conflicting_optical_flag:" + flag)
+                        self.controls[flag] = enabled
                 else:
                     self.tensor = node
 
 
-def optics(path, item):
+@lru_cache(maxsize=4)
+def dielectric_tables(path, stamp, response):
     import numpy as np
-    from scipy.constants import c, electron_volt, hbar
 
-    direction = np.asarray(item["polarization"], float)
-    if direction.shape != (3,) or not np.isfinite(direction).all() or not np.linalg.norm(direction):
-        raise ValueError("nonzero_polarization_required")
-    x, y, z = direction / np.linalg.norm(direction)
-    weights = np.array([x * x, y * y, z * z, 2 * x * y, 2 * y * z, 2 * z * x])
-    target = ResponseTarget(item.get("response"))
-    ET.parse(path, parser=ET.XMLParser(target=target))
-    algorithm = target.algorithm
+    from chem_compute_vasp.electronic_descriptors import unchanged
+
+    target = ResponseTarget(response)
+    read_response(path, target)
+    unchanged([(path, stamp)])
     node = target.tensor
     if node is None:
         raise ValueError("select_one_dielectric_response_by_comment")
@@ -88,10 +104,95 @@ def optics(path, item):
     energy = real[:, 0]
     if energy[0] < 0 or not np.all(np.diff(energy) > 0) or not np.array_equal(energy, imag[:, 0]):
         raise ValueError("dielectric_grid_mismatch")
+    return target.algorithm, label, target.controls, real, imag
+
+
+def read_response(path, target):
+    from chem_compute_vasp.electronic_field import MAX_EXPANDED_BYTES
+
+    compressed = path.suffix.lower() == ".gz"
+    parser = ET.XMLParser(target=target)
+    expanded = 0
+    try:
+        with (gzip.open(path, "rb") if compressed else path.open("rb")) as stream:
+            while block := stream.read(65536):
+                expanded += len(block)
+                if expanded > MAX_EXPANDED_BYTES:
+                    raise ValueError("expanded_xml_byte_limit")
+                parser.feed(block)
+        parser.close()
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError("compressed_xml_corrupt_or_truncated") from exc
+
+
+def optical_method(algorithm, controls):
+    algo = (algorithm or "").lower()
+    if algo == "bse":
+        return "bethe_salpeter"
+    if algo in {"tddft", "tdhf", "timeev"}:
+        return "time_dependent_response"
+    if algo in GW_ALGORITHMS:
+        return "gw_run_response_unspecified"
+    if algo in {"chi", "acfdt", "rpa", "acfdtr", "rpar", "crpa"}:
+        return "many_body_response_unspecified"
+    minimization = {
+        "normal", "fast", "veryfast", "exact", "subrot", "all", "conjugate", "damped", "eigenval", "none", "nothing",
+    }
+    if algo in minimization and controls.get("LOPTICS") and not (controls.get("LEPSILON") or controls.get("LCALCEPS")):
+        return "independent_particle"
+    return "unverified"
+
+
+def optics(path, item, *, cache=None):
+    import json
+
+    import numpy as np
+    from scipy.constants import c, electron_volt, hbar
+
+    from chem_compute_vasp.electronic_descriptors import file_stamp, unchanged
+
+    direction = np.asarray(item["polarization"], float)
+    scale = float(np.max(np.abs(direction))) if direction.shape == (3,) else 0
+    if not math.isfinite(scale) or not scale:
+        raise ValueError("nonzero_polarization_required")
+    direction = direction / scale
+    x, y, z = direction / np.linalg.norm(direction)
+    weights = np.array([x * x, y * y, z * z, 2 * x * y, 2 * y * z, 2 * z * x])
+    stamp = file_stamp(path)
+    response = item.get("response")
+    if cache is None:
+        algorithm, label, controls, real, imag = dielectric_tables(path, stamp, response)
+    else:
+        def read():
+            algorithm, label, controls, real, imag = dielectric_tables(path, stamp, response)
+            return json.dumps([algorithm, label, controls, real.tolist(), imag.tolist()], allow_nan=False)
+
+        key = ["dielectric_tables.v1", path.suffix.lower(), item["source_sha256"].lower(), response]
+        algorithm, label, controls, eps_real, eps_imag = json.loads(cache.get(key, read))
+        real, imag = np.asarray(eps_real), np.asarray(eps_imag)
+    unchanged([(path, stamp)])
+    energy = real[:, 0]
     epsilon = real[:, 1:] @ weights + 1j * (imag[:, 1:] @ weights)
+    window = item.get("photon_window_ev")
+    spectral_weight = None
+    if window is not None:
+        from scipy.integrate import trapezoid
+
+        lo, hi = window
+        if not energy[0] <= lo < hi <= energy[-1]:
+            raise ValueError("dielectric_window_outside_grid")
+        knots = np.r_[lo, energy[(energy > lo) & (energy < hi)], hi]
+        loss = np.interp(knots, energy, epsilon.imag)
+        spectral_weight = {
+            "window_ev": window, "loss_integral_ev": float(trapezoid(loss, knots)),
+            "has_negative_loss": bool((loss < 0).any()),
+        }
+        keep = (energy >= lo) & (energy <= hi)
+        energy, real, imag, epsilon = energy[keep], real[keep], imag[keep], epsilon[keep]
     alpha = 2 * energy * electron_volt * np.sqrt(epsilon).imag / (hbar * c * 100)
     return {
         "algorithm": algorithm,
+        "method_evidence": {"response_family": optical_method(algorithm, controls), "flags": controls},
         "response": label,
         "unit_vector": [x, y, z],
         "photon_ev": energy.tolist(),
@@ -105,6 +206,7 @@ def optics(path, item):
         ],
         "negative_loss_points": int((epsilon.imag < 0).sum()),
         "points": len(energy),
+        **({"spectral_weight": spectral_weight} if window is not None else {}),
         "assumptions": "bulk nonmagnetic medium, scalar e^T epsilon e; physical absorption for a transverse principal polarization only",
     }
 
@@ -112,7 +214,7 @@ def optics(path, item):
 def bse(path, item):
     """Read explicitly method-bound discrete excitations as printed by VASP."""
     target = ResponseTarget(None, transitions=True)
-    ET.parse(path, parser=ET.XMLParser(target=target))
+    read_response(path, target)
     if target.algorithm is None or target.algorithm.lower() not in {"bse", "tddft", "tdhf"}:
         raise ValueError("bse_or_time_dependent_algorithm_not_verified")
     if target.tensor is None:
@@ -138,59 +240,85 @@ def bse(path, item):
 
 
 def gw(path, item):
+    from chem_compute_vasp.electronic_field import open_grid
+    from chem_compute_vasp.electronic_native import MAX_LINE_BYTES, numbers
+
     points = []
     blocks = {}
-    k = spin = None
-    reading = False
-    with path.open(errors="replace") as stream:
-        for line in stream:
+    block_coordinates = {}
+    iteration_records = set()
+    k = spin = coordinates = header = active = algorithm = iteration = None
+    with open_grid(path) as stream:
+        while raw := stream.readline(MAX_LINE_BYTES + 1):
+            if len(raw) > MAX_LINE_BYTES:
+                raise ValueError("qp_line_byte_limit")
+            line = raw.decode(errors="replace")
+            if match := re.match(r"\s*ALGO\s*=\s*([a-zA-Z0-9]+)\b", line, re.I):
+                found = match[1]
+                if algorithm is not None and algorithm.lower() != found.lower():
+                    raise ValueError("conflicting_gw_algorithm")
+                algorithm = found
+            if match := re.match(r"\s*QP shifts .*?\biteration\s+(\d+)\b", line, re.I):
+                iteration = int(match[1])
             if match := re.search(r"spin component\s+(\d+)", line, re.I):
                 spin = int(match[1])
-                k = None
-                reading = False
-            if match := re.search(r"k-point\s+(\d+)\s*:", line, re.I):
+                k = active = None
+            if match := re.match(r"\s*k-point\s+(\d+)\s*:\s*(.*)", line, re.I):
                 k = int(match[1])
-                reading = False
-            if "KS-energies" in line and "QP-energies" in line:
-                if not k or line.index("KS-energies") > line.index("QP-energies"):
+                coordinates = match[2].split()[:3]
+                active = None
+            fields = line.split()
+            if fields[:2] == ["band", "No."] and "QP-energies" in fields:
+                if not k or fields[2:4] != ["KS-energies", "QP-energies"]:
                     raise ValueError("unsupported_qp_header")
                 if (spin, k) in blocks:
                     raise ValueError("repeated_qp_table_select_one_run")
-                blocks[spin, k] = []
-                reading = True
+                if header is not None and fields != header:
+                    raise ValueError("qp_header_mismatch")
+                header = fields
+                active = blocks[spin, k] = []
+                block_coordinates[spin, k] = numbers(coordinates) if len(coordinates) == 3 else None
+                if iteration is not None:
+                    iteration_records.add(iteration)
                 continue
-            fields = line.split()
-            if not reading or not fields:
+            if active is None or (not fields and not active):
                 continue
-            if not fields[0].isdigit():
-                reading = False
+            if not fields or not fields[0].isdigit():
+                active = None
                 continue
             band = int(fields[0])
-            observed = blocks[spin, k]
-            if band < 1 or (observed and band != observed[-1] + 1):
+            if band < 1 or (active and band != active[-1] + 1):
                 raise ValueError("qp_band_order_mismatch")
-            observed.append(band)
-            ks, qp = (float(value.replace("D", "E").replace("d", "e")) for value in fields[1:3])
-            if not math.isfinite(ks + qp) or len(points) >= 100000:
+            if len(fields) != len(header) - 1 or len(points) >= 100000:
                 raise ValueError("qp_table_invalid_or_large")
-            points.append(
-                {
-                    "spin": spin,
-                    "kpoint": k,
-                    "band": band,
-                    "ks_ev": ks,
-                    "qp_ev": qp,
-                    "correction_ev": qp - ks,
-                }
-            )
+            values = dict(zip(header[2:], numbers(fields[1:]), strict=True))
+            ks, qp = values["KS-energies"], values["QP-energies"]
+            active.append(band)
+            points.append({
+                "spin": spin, "kpoint": k, "band": band,
+                "ks_ev": ks, "qp_ev": qp, "correction_ev": qp - ks,
+                **({"renormalization_factor": values["Z"]} if "Z" in values else {}),
+                **({"occupation_as_stored": values["occupation"]} if "occupation" in values else {}),
+            })
     if not points:
         raise ValueError("qp_table_missing")
     if len({tuple(bands) for bands in blocks.values()}) != 1 or any(
         not block for block in blocks.values()
     ):
         raise ValueError("incomplete_qp_blocks")
+    if len(iteration_records) > 1:
+        raise ValueError("mixed_gw_iterations")
     return {
+        "method_evidence": {
+            "algorithm": algorithm,
+            "family": "gw" if (algorithm or "").lower() in GW_ALGORITHMS else "unverified",
+            "iteration": next(iter(iteration_records), None),
+        },
         "quasiparticles": points,
+        "kpoint_blocks": [
+            {"spin": spin, "kpoint": k, "coordinate_as_stored": coords}
+            for (spin, k), coords in block_coordinates.items()
+        ],
         "points": len(points),
         "reference": "OUTCAR as stored",
         "gap_ev": None,

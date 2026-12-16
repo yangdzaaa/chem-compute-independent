@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import re
 from pathlib import Path
@@ -48,6 +49,7 @@ _PLAIN_COMMANDS = frozenset(
 )
 _PAIR_STYLES = {"lj/cut", "lj/cut/coul/cut", "lj/cut/coul/long", "coul/long", "coul/cut", "zero"}
 _FIX_STYLES = {"nve", "nvt", "npt", "nph", "shake", "rigid", "setforce", "langevin"}
+_ASE_DATA_STYLES = {"atomic", "charge", "full", "angle", "bond", "molecular"}
 
 
 def _filename(value):
@@ -76,6 +78,12 @@ def inspect_deck(deck, input_names, first_step=0):
     stride = None
     timestep = None
     units = None
+    atom_style = None
+    pair_style = None
+    kspace_style = None
+    styles_at_input = set()
+    declared_styles = set()
+    boundary = None
     steps = 0
     minimized = False
     dump_start = None
@@ -92,10 +100,11 @@ def inspect_deck(deck, input_names, first_step=0):
             if source not in input_names:
                 raise ValueError(f"LAMMPS dependency was not staged: {source}")
             restart_source = key == "read_restart"
+            styles_at_input = declared_styles.copy()
         elif key in {"write_restart", "write_data"} and len(args) == 1:
             outputs.add(_filename(args[0]))
         elif key == "dump" and len(args) >= 10 and args[1:3] == ["all", "custom"]:
-            if trajectory is not None:
+            if source is None or trajectory is not None:
                 raise ValueError("provide one LAMMPS trajectory")
             stride = int(args[3])
             trajectory = _filename(args[4])
@@ -107,6 +116,8 @@ def inspect_deck(deck, input_names, first_step=0):
         elif key == "dump_modify" and len(args) == 3 and args[1:] == ["sort", "id"]:
             continue
         elif key == "pair_style" and args and args[0] in _PAIR_STYLES:
+            pair_style = args[0]
+            declared_styles.add(key)
             for value in args[1:]:
                 _number(value)
         elif key == "pair_coeff" and len(args) >= 3:
@@ -119,6 +130,35 @@ def inspect_deck(deck, input_names, first_step=0):
         elif key == "reset_timestep" and args == [str(first_step)] and not steps and not trajectory:
             minimized = False
         elif key in _PLAIN_COMMANDS:
+            if key in ("atom_style", "units", "boundary") and source is not None:
+                raise ValueError(f"{key} must be declared before LAMMPS data or restart input")
+            if key == "atom_style":
+                if atom_style is not None or not args:
+                    raise ValueError("declare at most one LAMMPS atom_style before reading atoms")
+                atom_style = " ".join(args)
+            if key == "boundary":
+                if len(args) != 3:
+                    raise ValueError("LAMMPS boundary requires three dimensions")
+                boundary = args
+            if key == "kspace_style":
+                kspace_style = args[0] if args else None
+            if key in ("bond_style", "angle_style", "dihedral_style", "improper_style"):
+                declared_styles.add(key)
+            if key in ("run", "minimize"):
+                if source is None:
+                    raise ValueError("read LAMMPS inputs before minimizing or running")
+                chosen_style = atom_style or "atomic"
+                if (
+                    not restart_source
+                    and pair_style
+                    and "coul/" in pair_style
+                    and chosen_style in _ASE_DATA_STYLES - {"charge", "full"}
+                ):
+                    raise ValueError("LAMMPS Coulomb pair style requires per-atom charges")
+                if pair_style and "coul/long" in pair_style and kspace_style in (None, "none"):
+                    raise ValueError(
+                        "LAMMPS long-range Coulomb requires kspace_style before dynamics"
+                    )
             if key == "run":
                 if len(args) != 1 or not args[0].isdigit() or not int(args[0]):
                     raise ValueError("LAMMPS run requires positive literal steps")
@@ -159,6 +199,11 @@ def inspect_deck(deck, input_names, first_step=0):
         "deck_sha256": fingerprint,
         "source": source,
         "restart_input": restart_source,
+        "atom_style": atom_style or (None if restart_source else "atomic"),
+        "native_trajectory_compatible": ((boundary or ["p"] * 3) == ["p"] * 3)
+        if not restart_source or boundary is not None
+        else None,
+        "pre_read_force_styles": sorted(styles_at_input),
         "last_step": last_step,
         "initial_step": first_step,
         "trajectory": trajectory,
@@ -170,6 +215,79 @@ def inspect_deck(deck, input_names, first_step=0):
             "first_step": dump_start,
         },
     }
+
+
+def inspect_lammps_data(content, protocol):
+    """Validate the declared LAMMPS data form using the ASE structured reader."""
+    import numpy as np
+    from ase.io.lammpsdata import read_lammps_data
+
+    style = protocol["atom_style"]
+    if protocol["restart_input"]:
+        raise ValueError("LAMMPS read_restart requires binary restart evidence, not data text")
+    if style not in _ASE_DATA_STYLES:
+        return dict(status="unassessed", reason="atom_style outside the local data reader")
+    text = content.decode()
+    body = text.partition("\n")[2]
+    required = re.search(r"^\s*(\d+)\s+atoms\s*(?:#.*)?$", body, re.M)
+    declared = re.search(r"^\s*(\d+)\s+atom types\s*(?:#.*)?$", body, re.M)
+    if not required or not declared or not 1 <= int(required[1]) <= body.count("\n") + 1:
+        raise ValueError("LAMMPS data atom count or declared types missing or truncated")
+    for section, style_command in (
+        ("Pair(?:IJ)?", "pair_style"),
+        ("Bond", "bond_style"),
+        ("Angle", "angle_style"),
+        ("Dihedral", "dihedral_style"),
+        ("Improper", "improper_style"),
+    ):
+        if (
+            re.search(rf"^\s*{section} Coeffs\s*(?:#.*)?$", body, re.M)
+            and style_command not in protocol["pre_read_force_styles"]
+        ):
+            raise ValueError(
+                f"LAMMPS data has {section.replace('(?:IJ)?', '')} Coeffs before {style_command}"
+            )
+    try:
+        atoms = read_lammps_data(
+            io.StringIO(text),
+            atom_style=style,
+            read_image_flags=False,
+            units=protocol["native"]["engine"].removeprefix("lammps_"),
+        )
+    except (AttributeError, IndexError, KeyError, RuntimeError, StopIteration, ValueError) as exc:
+        raise ValueError(
+            f"LAMMPS data does not match the declared {style} topology: {exc}"
+        ) from exc
+    ids, types = atoms.arrays["id"], atoms.arrays["type"]
+    if len(ids) != int(required[1]) or np.any(ids <= 0) or len(np.unique(ids)) != len(ids):
+        raise ValueError("LAMMPS data has invalid or duplicate atom IDs")
+    if np.any(types < 0) or types.max(initial=0) > int(declared[1]):
+        raise ValueError("LAMMPS data references an undeclared atom type")
+    if (
+        not np.isfinite(atoms.positions).all()
+        or not np.isfinite(atoms.cell).all()
+        or atoms.cell.volume <= 0
+    ):
+        raise ValueError("LAMMPS data contains nonfinite positions or invalid box")
+    charges = atoms.arrays.get("initial_charges")
+    if charges is not None and not np.isfinite(charges).all():
+        raise ValueError("LAMMPS data contains nonfinite atom charges")
+    if "masses" in atoms.arrays and (
+        not np.isfinite(atoms.arrays["masses"]).all() or np.any(atoms.arrays["masses"] <= 0)
+    ):
+        raise ValueError("LAMMPS data contains invalid masses")
+    return dict(
+        status="parsed",
+        sha256=hashlib.sha256(content).hexdigest(),
+        atoms=len(ids),
+        distinct_types=len(np.unique(types)) if np.all(types > 0) else None,
+        declared_atom_types=int(declared[1]),
+        cell_nm=(np.asarray(atoms.cell) / 10).tolist(),
+        net_charge_e=math.fsum(charges) if charges is not None else None,
+        bond_records=sum(
+            len(row.split(",")) for row in atoms.arrays.get("bonds", []) if row != "_"
+        ),
+    )
 
 
 class LammpsProjectEngine(NativeProjectEngine):
@@ -203,6 +321,11 @@ class LammpsProjectEngine(NativeProjectEngine):
         name = Path(arguments.get("input_file") or arguments["input_path"]).name
         options = arguments["parameters"]["lammps_protocol"]
         observations = inspect_deck(contents[name].decode(), contents, options.get("first_step", 0))
+        observations["input_data"] = (
+            dict(status="unassessed", reason="binary restart not parsed")
+            if observations["restart_input"]
+            else inspect_lammps_data(contents[observations["source"]], observations)
+        )
         blockers = resource_blockers(arguments)
         return {
             "blockers": [],

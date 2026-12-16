@@ -1,6 +1,8 @@
 """Invoke the source router, including overlap removal and replica handoff."""
 
 import asyncio
+import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
@@ -189,6 +191,21 @@ def test_router(tmp_path):
             prefix = await stream(online_example | dict(paths=online_example["paths"][:1]))
             continued = await stream(online_example | dict(resume_state=prefix["resume_state"]))
             assert continued["new_frames"] == continued["duplicates_removed"] == 2
+            packed = await stream(online_example | dict(resume_encoding="gzip_base64"))
+            receipt = packed["resume_state"]
+            assert receipt["encoding"] == "gzip_base64"
+            assert len(receipt["payload"]) < len(json.dumps(continued["resume_state"])) / 2
+            replay = await stream(online_example | dict(resume_state=receipt))
+            assert replay["recovery"]["decoded_frames"] == 0
+            assert replay["joint_elapsed"] == packed["joint_elapsed"]
+            damaged = receipt | dict(sha256="0" * 64)
+            await stream(online_example | dict(resume_state=damaged), expected="error")
+            await stream(
+                online_example | dict(resume_state=receipt | dict(bytes_uncompressed=1)),
+                expected="error",
+            )
+            retry = await stream(online_example | dict(resume_state=receipt))
+            assert retry["joint_elapsed"] == replay["joint_elapsed"]
             assert [row["step"] for row in continued["indexed_snapshots"]] == [0, 300]
             assert continued["charge_segment_page"]["next_offset"] == 1
             assert continued["charge_segment_page"]["segments"][0]["frames"] == 4
@@ -254,6 +271,102 @@ def test_router(tmp_path):
             radial = radial_windows["elapsed_windows"]["windows"][0]["elapsed_rdf"]
             assert radial == radial_windows["elapsed_rdf"]
             assert radial["coordination"][1] == pytest.approx(1)
+            contact_example = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="joint_contact"
+            )
+            contact_example["topology"] = str(top)
+            contact_example["paths"] = [str(tmp_path / name) for name in contact_example["paths"]]
+            contact_times = np.array([0, 1, 3, 4, 6, 7, 9, 10], dtype=np.float32)
+            boxes = np.tile([[2, 0, 0], [0.2, 2, 0], [0.1, 0.2, 2]], (8, 1, 1))
+            boxes[4:, 0, 0] = 2.4
+            contact_xyz = np.zeros((8, 3, 3))
+            contact_xyz[:, 1, 0] = boxes[:, 0, 0] - 0.1
+            contact_xyz[:, 2, 0] = [0.02, 0.04, 0.16, 0.03, 0.35, 0.08, 0.14, 0.12]
+            contact_xyz[:, 1:, 2] = np.array([-0.2, -0.2, 0.2, 0.2, -0.2, 0.2, 0.2, -0.2])[:, None]
+            for path, part in zip(
+                contact_example["paths"], [slice(0, 4), slice(3, None)], strict=True
+            ):
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        contact_xyz[part],
+                        time=contact_times[part],
+                        step=contact_times[part].astype(np.int32),
+                        box=boxes[part],
+                    )
+            observed_contact = (await stream(contact_example))["joint_blocks"]["elapsed"]
+            thermo = dict(
+                time_ps=contact_times.tolist(),
+                temperature_k=[300, 310, 300, 300, 300, 300, 300, 600],
+                pressure_bar=[1] * 8,
+                temperature_limits=[295, 310, 5],
+                pressure_limits=[0, 2, 1],
+            )
+            frame_check = (await stream(contact_example | dict(thermo=thermo)))["equilibration"]
+            assert not frame_check["within_limits"]
+            elapsed_thermo = thermo | dict(weighting="elapsed_time", elapsed_blocks=4)
+            time_check = (await stream(contact_example | dict(thermo=elapsed_thermo)))[
+                "equilibration"
+            ]
+            assert time_check["within_limits"] and not time_check["sufficient_samples"]
+            assert time_check["temperature_k"]["mean"] == pytest.approx(302)
+            assert time_check["temperature_k"]["half_drift"] == pytest.approx(-4)
+            assert time_check["temperature_k"]["block_sem"] == pytest.approx(np.sqrt(2))
+            await stream(
+                contact_example | dict(thermo=elapsed_thermo | dict(time_ps=list(range(8)))),
+                expected="error",
+            )
+            detail_contact = observed_contact["contact"]
+            assert detail_contact["contact_time_ps"] == [3, 0, 4]
+            assert detail_contact["coexposure_time_ps"] == [4, 0, 6]
+            assert detail_contact["coordination_during_contact"] == [1, None, 1]
+            assert detail_contact["contact_given_coexposure"] == pytest.approx([0.75, None, 2 / 3])
+            assert (
+                sum(row["contact"]["contact_time_ps"][2] for row in observed_contact["blocks"]) == 4
+            )
+            assert detail_contact["charge_density_during_contact_e_nm3"] == pytest.approx(
+                [0.5 / (4 * 0.45), None, 0.5 * (2 / 4 + 2 / 4.8) / (4 * 0.45)]
+            )
+            streamed_contact = contact_example | dict(detail="density", chunk_frames=2)
+            contact_prefix = await stream(
+                streamed_contact | dict(paths=contact_example["paths"][:1])
+            )
+            contact_result = await stream(
+                streamed_contact
+                | dict(
+                    resume_state=contact_prefix["resume_state"],
+                    elapsed_window_ps=[2.5, 7.5],
+                )
+            )
+            for key, value in contact_result["joint_elapsed"]["contact"].items():
+                if isinstance(value, list):
+                    assert value == pytest.approx(detail_contact[key])
+                else:
+                    assert value == detail_contact[key]
+            window_contact = contact_result["elapsed_window"]["contact"]
+            assert window_contact["contact_time_ps"] == pytest.approx([0.5, 0, 2.5])
+            await stream(contact_example | dict(joint_contact_nm=1.1), expected="error")
+            lammps = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="lammps_atom_types"
+            )
+            path = tmp_path / lammps["paths"][0]
+            lammps.update(paths=[str(path)], topology=str(top))
+            dump = "".join(
+                f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n3\n"
+                "ITEM: BOX BOUNDS pp pp pp\n0 20\n0 20\n0 20\n"
+                "ITEM: ATOMS id type x y z\n3 3 2 0 0\n2 2 1 0 0\n1 1 0 0 0\n"
+                for step in (0, 10, 20, 30)
+            )
+            path.write_text(dump)
+            lmp = await stream(lammps)
+            assert lmp["lammps_ids"] == [1, 2, 3]
+            assert lmp["lammps_type_evidence"]["status"] == "validated_constant"
+            assert lmp["lammps_type_evidence"]["typed_frames"] == 4
+            assert lmp["time_ps"] == [0, 0.01, 0.02, 0.03]
+            head, last_frame = dump.rsplit("ITEM: TIMESTEP", 1)
+            path.write_text(head + "ITEM: TIMESTEP" + last_frame.replace("2 2 1", "2 4 1"))
+            await stream(lammps, expected="error")
+            path.write_text(dump)
+            assert (await stream(lammps))["lammps_type_evidence"] == lmp["lammps_type_evidence"]
             event_args = online_example | dict(
                 residence_events={"kind": "hydrogen", "index": 0},
                 residence_event_page={"offset": 0, "limit": 1},
@@ -284,6 +397,57 @@ def test_router(tmp_path):
                     lag_tail["hydrogen_residence"][0][key]
                     == lag_full["hydrogen_bonds"][0]["dynamics"][key]
                 )
+            hb_example = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="hydrogen_acceptor"
+            )
+            hb_example["topology"] = str(top)
+            hb_example["paths"] = [str(tmp_path / name) for name in hb_example["paths"]]
+            hb_t = np.array([0, 1, 3, 4, 6, 7, 9, 10], dtype=np.float32)
+            hb_x = np.zeros((len(hb_t), 3, 3), dtype=np.float32)
+            hb_x[:, 0, 0] = 1.9
+            hb_x[:, 2, 0] = [0.12, 0.12, 0.18, 0.12, 0.32, 0.18, 0.12, 0.12]
+            for path, part in zip(hb_example["paths"], [slice(0, 4), slice(3, None)], strict=True):
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        hb_x[part],
+                        time=hb_t[part],
+                        step=hb_t[part].astype(np.int32),
+                        box=np.tile(2 * np.eye(3), (len(hb_t[part]), 1, 1)),
+                    )
+            hb_head = await stream(hb_example | dict(paths=hb_example["paths"][:1]))
+            hb_tail = await stream(hb_example | dict(resume_state=hb_head["resume_state"]))
+            hb_spec = hb_example["hbonds"]
+            original = hb_spec.copy()
+            original.pop("max_ha_nm")
+            original["max_da_nm"] = 0.32
+            hb_da = await stream(hb_example | dict(hbonds=original))
+            from MDAnalysis.lib.distances import calc_angles, calc_bonds
+
+            pbc = np.array([20, 20, 20, 90, 90, 90], dtype=np.float32)
+            d, h, a = (position * 10 for position in hb_x.transpose(1, 0, 2))
+            angle = np.rad2deg(calc_angles(d, h, a, box=pbc))
+            assert np.all(angle > 150)
+            weights = np.diff(hb_t) / (hb_t[-1] - hb_t[0])
+            for output, left, cutoff in ((hb_tail, h, 0.15), (hb_da, d, 0.32)):
+                active = calc_bonds(left, a, box=pbc) < 10 * cutoff
+                assert output["hydrogen_residence"][0]["time_occupancy"] == pytest.approx(
+                    weights @ active[:-1]
+                )
+                assert output["hydrogen_network"]["elapsed"]["mean_edges"] == pytest.approx(
+                    weights @ active[:-1]
+                )
+            assert (
+                hb_tail["hydrogen_residence"][0]["time_occupancy"]
+                < hb_da["hydrogen_residence"][0]["time_occupancy"]
+            )
+            actual_lags = hb_tail["hydrogen_residence"][0]["lag_correlations"]
+            assert (
+                actual_lags["continuous_survival"][4] < actual_lags["intermittent_correlation"][4]
+            )
+            await stream(
+                hb_example | dict(hbonds=dict(triples=[[0, 1, 2]], min_angle_deg=150)),
+                expected="error",
+            )
             species_events = event_args | dict(
                 residence_events={"kind": "species", "index": 0, "site_index": 0}
             )
@@ -327,6 +491,42 @@ def test_router(tmp_path):
             assert tail_msd["block_msd"] == (await stream(msd_args))["block_msd"]
             assert tail_msd["block_msd"]["completed_blocks"] == 2
             assert tail_msd["block_msd"]["diffusion_status"] == "unassessed"
+            directional = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="directional_msd"
+            )
+            directional["topology"] = str(top)
+            path = tmp_path / directional["paths"][0]
+            directional["paths"] = [str(path)]
+            motion_times = np.arange(20, dtype=np.float32) * 0.5
+            motion = motion_times[:, None, None] * np.array(
+                [[[0.13, 0, 0], [0.23, 0, 0.04], [0.23, 0, -0.04]]]
+            )
+            motion += np.array([[[1.7, 0, 0], [1.8, 0, 0.1], [1.6, 0, 0.1]]])
+            with md.open(str(path), "w") as sink:
+                sink.write(
+                    motion % 2,
+                    time=motion_times,
+                    step=np.arange(20, dtype=np.int32),
+                    box=np.tile(2 * np.eye(3), (20, 1, 1)),
+                )
+            directional_answer = await stream(directional)
+            curve = directional_answer["block_msd"]["directional"]
+            lags_ps = np.array([0.5, 1, 1.5])
+            assert curve["origin_atom_pairs_per_block"] == [8, 6, 4]
+            for mode in ("lab", "nonaffine"):
+                assert curve[mode]["parallel"]["msd_nm2"] == pytest.approx((0.1 * lags_ps) ** 2)
+                assert curve[mode]["normal"]["msd_nm2"] == pytest.approx((0.04 * lags_ps) ** 2)
+                assert curve[mode]["parallel"]["fit"]["slope_nm2_ps"] == pytest.approx(0.02)
+                assert curve[mode]["parallel"]["fit"]["slope_ci95_nm2_ps"] == pytest.approx(
+                    [0.02, 0.02]
+                )
+            rerun = await stream(
+                directional | dict(resume_state=directional_answer["resume_state"])
+            )
+            assert rerun["block_msd"]["directional"] == curve
+            assert rerun["recovery"]["decoded_frames"] == 0
+            await stream(directional | dict(msd_directional={"drift_atoms": [1]}), expected="error")
+            await stream(directional | dict(msd_directional={"fit_ps": [1, 1.5]}), expected="error")
             radial = msd_args | dict(
                 rdf_edges_nm=[0, 0.35],
                 orientation=[[1, 2]],
@@ -359,6 +559,7 @@ def test_router(tmp_path):
             assert opened["pending_bytes"] > 0
             assert opened["recovery"]["overlap_fingerprint_frames"] == 2
             assert opened["recovery"]["overlap_reread_frames"] == 0
+            assert opened["recovery"]["open_frame_index"]["nominal_spacing_frames"] == 128
             await stream(live_args | dict(extract=[5]), expected="error")
             reread = await stream(live_args | dict(resume_state=opened["resume_state"]))
             assert reread["recovery"]["decoded_frames"] == 0
@@ -482,6 +683,22 @@ def test_router(tmp_path):
             assert shell["residence"][0]["mean_complete_residence_bounds_ps"] is None
             assert shell["residence"][1]["mean_complete_residence_bounds_ps"] == [0, 3.5]
             assert shell["residence"][1]["mean_complete_residence_ps"] == 2.5
+            shared_horizon = await stream(
+                shell_args
+                | dict(
+                    resume_state=shell_tail["resume_state"],
+                    residence_horizon_ps=2.5,
+                )
+            )
+            assert shared_horizon["recovery"]["decoded_frames"] == 0
+            truncated = shared_horizon["shell_residence"]["residence"][1]["residence_at_horizon"]
+            assert truncated["horizon_ps"] == 2.5
+            assert truncated["survival_at_horizon"] == 0.5
+            assert truncated["restricted_mean_ps"] == 2.25
+            assert truncated["administratively_censored"] == 1
+            no_entry = shared_horizon["shell_residence"]["residence"][0]["residence_at_horizon"]
+            assert no_entry["status"] == "insufficient_follow_up"
+            assert no_entry["restricted_mean_ps"] is None
             assert [
                 row["residence_survival"] for row in continued["shell_residence"]["residence"]
             ] == [row["residence_survival"] for row in full_shell["shell"]["residence"]]
@@ -531,6 +748,86 @@ def test_router(tmp_path):
                 )
                 assert answer.structuredContent["status"] == expected, answer.structuredContent
                 return answer.structuredContent
+
+            agreement = (await run_cached(wham_example | dict(replica_pmf_tolerance_kj_mol=0.1)))[
+                "result"
+            ]
+            consistent = agreement["replica_uncertainty"]["consistency"]
+            assert consistent["status"] == "within_tolerance" and consistent["span_kj_mol"] == [
+                0,
+                0,
+            ]
+            varied = wham_example["windows"][:2] + [
+                row | dict(samples=[0.5, 0.5, 1.5] * 2) for row in wham_example["windows"][2:]
+            ]
+            divergence = (
+                await run_cached(
+                    wham_example
+                    | dict(
+                        windows=varied,
+                        replica_pmf_tolerance_kj_mol=0.1,
+                    )
+                )
+            )["result"]["replica_uncertainty"]["consistency"]
+            assert divergence["status"] == "outside_tolerance" and divergence[
+                "outside_tolerance_bins"
+            ] == [1]
+            invalid = await run_cached(
+                wham_example
+                | dict(
+                    windows=varied[:2],
+                    replica_pmf_tolerance_kj_mol=0.1,
+                ),
+                expected="error",
+            )
+            assert "complete replica grids" in str(invalid["error"])
+
+            if importlib.util.find_spec("pymbar") is not None:
+                mbar_example = skill_example(
+                    "chem-md-real-compute-runbook", "md_analysis_bias", case="periodic_mbar"
+                )
+                mbar_rows = mbar_example["windows"]
+                edge_gap = mbar_example | dict(
+                    windows=[
+                        mbar_rows[0] | dict(samples=[240] * 7),
+                        mbar_rows[1] | dict(samples=[120] * 5),
+                    ]
+                )
+                assert "disconnected" in str(
+                    (await run_cached(edge_gap, expected="error"))["error"]
+                )
+                pooled_bin = mbar_example | dict(
+                    windows=[
+                        dict(center=-170, k=20, samples=[-170] * 8),
+                        dict(center=-100, k=20, samples=[-100] * 8),
+                    ]
+                )
+                assert "numerically disconnected" in str(
+                    (await run_cached(pooled_bin, expected="error"))["error"]
+                )
+                inferred = (await run_cached(mbar_example))["result"]
+                assert inferred["method"] == "unbinned_mbar"
+                assert 0 < inferred["state_overlap"]["spectral_gap"] <= 1
+                assert len(inferred["state_overlap"]["neighbor_overlap"]) == 2
+                assert inferred["probability_mass"] == pytest.approx([0.75, 0, 0, 0.25])
+                assert inferred["path_contrast"]["barrier_kj_mol"] == pytest.approx(
+                    300 * 0.00831446261815324 * np.log(3)
+                )
+                midpoint = (await run_cached(mbar_example | dict(estimator="wham")))["result"]
+                assert abs(midpoint["probability_mass"][0] - 0.75) > 0.001
+                replicated_mbar = (
+                    await run_cached(
+                        mbar_example
+                        | dict(
+                            windows=[w | dict(samples=w["samples"] * 2) for w in mbar_rows * 2],
+                            reference_bin=0,
+                            blocks=2,
+                        )
+                    )
+                )["result"]
+                assert replicated_mbar["replica_uncertainty"]["relative_ci95_kj_mol"][
+                    3
+                ] == pytest.approx([inferred["pmf_kj_mol"][3]] * 2)
 
             header = "#! FIELDS time phi\n"
             for i, row in enumerate(cached_example["colvar_windows"]):
@@ -854,6 +1151,16 @@ def test_router(tmp_path):
                 ),
             )
             assert partial["failed_replicas"][0]["seed"] == 34 and "ensemble" not in partial
+            recoverable = streamed_timing | dict(
+                isolate_failures=True,
+                resume_state=unchanged["resume_state"],
+                replicas=[dict(seed=34, paths=irregular[1:], expected_last_step=999)],
+            )
+            previous = await stream(recoverable, expected="partial")
+            assert previous["carried_prior_state_seeds"] == [34]
+            assert previous["resume_state"]["34"] == unchanged["resume_state"]["34"]
+            fixed = await stream(streamed_timing | dict(resume_state=previous["resume_state"]))
+            assert [r["recovery"]["decoded_frames"] for r in fixed["replicas"]] == [0, 0]
             initial = await stream(density | {"paths": paths[:1]})
             compact = await stream(request | dict(response_detail="compact"))
             assert compact["ensemble"] == response.structuredContent["result"]["ensemble"]
@@ -1032,7 +1339,27 @@ def test_router(tmp_path):
                     assert runs[1]["converted"]["last"] == pytest.approx(1.01325)
                 else:
                     assert "unit declaration conflicts" in str(energy.structuredContent)
-            return schema.structuredContent, response.structuredContent
+            saved_receipt = tmp_path / "resume-receipt.json"
+            saved_receipt.write_text(json.dumps(receipt))
+
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            discovered = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", detail="full", tool="md_analysis_interface"),
+            )
+            assert "inputSchema" in discovered.structuredContent["tools"][0]
+            reloaded = json.loads(saved_receipt.read_text())
+            cross_process = await stream(online_example | dict(resume_state=reloaded))
+            assert cross_process["recovery"]["decoded_frames"] == 0
+            assert cross_process["joint_elapsed"] == packed["joint_elapsed"]
+            assert cross_process["indexed_snapshots"] == packed["indexed_snapshots"]
+            rebuilt = await stream(online_example)
+            assert rebuilt["recovery"]["decoded_frames"] > 0
+            assert rebuilt["joint_elapsed"] == cross_process["joint_elapsed"]
+            assert rebuilt["indexed_snapshots"] == cross_process["indexed_snapshots"]
+        return schema.structuredContent, response.structuredContent
 
     schema, reply = asyncio.run(invoke())
     assert schema["tool_count"] == 1

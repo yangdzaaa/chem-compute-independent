@@ -68,14 +68,23 @@ def _frame_digest(xyz, box):
 def _overlap_from_tail(path, start, trail, atoms, interval, read_stats):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
-    reader = {".xtc": XTCFile, ".trr": TRRFile}.get(Path(path).suffix.lower())
+    from chem_compute_md.online import xdr_record_end
+
+    source = Path(path)
+    suffix = source.suffix.lower()
+    reader = {".xtc": XTCFile, ".trr": TRRFile}.get(suffix)
     if reader is None:
         raise ValueError("require XTC/TRR")
     pending = [row for row in trail if row[0] >= start]
-    with reader(path) as stream:
+    limit = source.stat().st_size
+    with source.open("rb") as headers, reader(path) as stream:
         if stream.n_atoms != atoms:
             raise ValueError("atom count mismatch in restart overlap")
         for expected_time, expected_step, expected_digest in pending:
+            pos = stream._bytes_tell()
+            end = xdr_record_end(headers, pos, suffix, limit - pos, atoms)
+            if end is None:
+                raise ValueError("truncated restart overlap")
             try:
                 frame = stream.read()
             except (EOFError, OSError, StopIteration) as exc:
@@ -83,7 +92,8 @@ def _overlap_from_tail(path, start, trail, atoms, interval, read_stats):
             if read_stats is not None:
                 read_stats["decoded_frames"] += 1
             if (
-                frame.time != expected_time
+                stream._bytes_tell() != end
+                or frame.time != expected_time
                 or (interval and frame.step != expected_step)
                 or not getattr(frame, "hasx", True)
                 or expected_digest is None
@@ -563,6 +573,13 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     widths = np.diff(edges) * 0.602214076
     joint = options.get("joint_blocks", False)
     rdf = options.get("elapsed_rdf", False)
+    contact_cutoff = options.get("joint_contact_nm")
+    if contact_cutoff is not None:
+        from chem_compute_md.contact_exposure import (
+            contact_moments,
+            describe_contact,
+            integrate_contact,
+        )
     surface, carbon, nitrogen = (options[key] for key in ("surface", "carbon", "nitrogen"))
     counters = dict(
         indexed_frames_decoded=0, indexed_anchor_seeks=0, native_batch_reads=0, time_search_reads=0
@@ -571,7 +588,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     boundary_times = [history[i - 1][-1] for i in boundary_indices]
     replayed = set()
 
-    def prefix(start, stops, left_time=None):
+    def prefix(start, stops, integrals, left_time=None):
         carried = (
             json.loads(summary["checkpoints"][str(start)]) if start and left_time is None else {}
         )
@@ -581,22 +598,24 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
         )
         joint_state = carried.get("joint", {})
         charge_state = carried.get("charge", {})
+        contact_state = carried.get("contact", {})
         radial = carried.get("observables", {}).get("rdf_elapsed", {})
         current = iter(stops)
         stop = next(current)
 
         def capture(time):
             dt = time - density["last_time"]
-            return [
-                np.asarray(row["integral"]) + dt * np.asarray(row[last])
-                for row, last in (
-                    (density, "last_density"),
-                    (joint_state, "last"),
-                    (charge_state, "last"),
-                    (radial, "last"),
+            return {
+                key: np.asarray(row["integral"]) + dt * np.asarray(row[last])
+                for key, row, last in (
+                    ("elapsed", density, "last_density"),
+                    ("joint", joint_state, "last"),
+                    ("charge", charge_state, "last"),
+                    ("rdf", radial, "last"),
+                    ("contact", contact_state, "last"),
                 )
                 if row
-            ]
+            }
 
         discard_count = summary["total"] - summary["raw"]
         offset = sum(row[2] for row in history[:start])
@@ -618,7 +637,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 atoms,
                 cursor,
                 counters,
-                left_time,
+                left_time if i == start else None,
             )
             replayed.add(i)
             try:
@@ -641,9 +660,8 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                                     bins, area, widths, len(carbon), step_times, joint_state
                                 )
                             if charges is not None:
-                                integrate_charge(
-                                    charge_state, charge_moments(z, e, area, charges), step_times
-                                )
+                                charge_values = charge_moments(z, e, area, charges)
+                                integrate_charge(charge_state, charge_values, step_times)
                             if rdf:
                                 samples = pair_counts(
                                     coords,
@@ -655,6 +673,19 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                                     per_frame=True,
                                 )
                                 integrate_rdf(radial, step_times, samples, 1 / np.linalg.det(boxes))
+                            if contact_cutoff is not None:
+                                values = contact_moments(
+                                    coords[:, carbon],
+                                    coords[:, nitrogen],
+                                    boxes,
+                                    bins,
+                                    area,
+                                    e,
+                                    contact_cutoff,
+                                    vectors,
+                                    charge_values[:, 0] if charges is not None else None,
+                                )
+                                integrate_contact(contact_state, values, step_times)
                         if stop <= times[-1]:
                             integrals[stop] = capture(stop)
                             stop = next(current, None)
@@ -664,42 +695,72 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 source.close()
             offset += count
 
-    keys = ["elapsed", *(["joint"] if joint else []), *(["charge"] if charges is not None else [])]
-    integrals = {}
-    stops = sorted({v for window in windows for v in window})
     segment_ends = [row[-1] for row in history]
-    local = bisect_left(segment_ends, stops[0])
-    _, _, size, first, end = history[local]
-    # Within one long segment the earlier integral cancels, even on an irregular grid.
-    if size >= 512 and first + (end - first) / 8 <= stops[0] < stops[-1] <= end:
-        prefix(local, stops, left_time=stops[0])
-    else:
-        queries = {}
-        for stop in stops:
-            if stop == full["last_time"]:
-                integrals[stop] = [summary[key]["integral"] for key in keys]
-                if rdf:
-                    integrals[stop].append(summary["observables"]["rdf_elapsed"]["integral"])
-                continue
-            nearest = bisect_right(boundary_times, stop) - 1
-            start = boundary_indices[nearest] if nearest >= 0 else 0
-            queries.setdefault(start, []).append(stop)
-        for start, query in queries.items():
-            prefix(start, query)
+    local_queries = {}
+    global_queries = []
+    for i, (left, right) in enumerate(windows):
+        segment = bisect_left(segment_ends, left)
+        _, _, size, first, end = history[segment]
+        limit = end
+        if segment + 1 < len(history):
+            _, _, _, next_first, next_end = history[segment + 1]
+            limit = next_first + (next_end - next_first) / 8
+        # A nearby endpoint can cancel the earlier integral cheaply. Keep wider
+        # intervals on global checkpoint differences.
+        if size >= 512 and first + (end - first) / 8 <= left and right <= limit:
+            local_queries.setdefault(segment, []).append((left, right, i))
+        else:
+            global_queries.append((left, right, i))
+    global_integrals = {}
+    integrals = [global_integrals] * len(windows)
+    for segment, query in local_queries.items():
+        _, _, count, first, end = history[segment]
+        # A fresh seek costs less than decoding a gap larger than two typical batches.
+        max_gap = 256 * (end - first) / (count - 1)
+        groups = []
+        rightmost = -np.inf
+        for left, right, i in sorted(query):
+            if left - rightmost > max_gap:
+                groups.append([])
+            groups[-1].append((left, right, i))
+            rightmost = max(right, rightmost)
+        for group in groups:
+            target = {}
+            stops = sorted({point for left, right, _ in group for point in (left, right)})
+            prefix(segment, stops, target, left_time=stops[0])
+            for _, _, i in group:
+                integrals[i] = target
+    by_checkpoint = {}
+    for stop in sorted({point for left, right, _ in global_queries for point in (left, right)}):
+        if stop == full["last_time"]:
+            global_integrals[stop] = {
+                key: summary[key]["integral"]
+                for key in ("elapsed", "joint", "charge", "contact")
+                if key in summary
+            }
+            if rdf:
+                global_integrals[stop]["rdf"] = summary["observables"]["rdf_elapsed"]["integral"]
+            continue
+        nearest = bisect_right(boundary_times, stop) - 1
+        start = boundary_indices[nearest] if nearest >= 0 else 0
+        by_checkpoint.setdefault(start, []).append(stop)
+    for start, query in by_checkpoint.items():
+        prefix(start, query, global_integrals)
     results = []
-    for left, right in windows:
-        averages = [
-            (np.asarray(end) - np.asarray(start)) / (right - left)
-            for start, end in zip(integrals[left], integrals[right], strict=True)
-        ]
-        carbon_mean, nitrogen_mean = averages[0]
+    for (left, right), bounds in zip(windows, integrals, strict=True):
+        differences = {
+            key: np.asarray(end) - np.asarray(bounds[left][key])
+            for key, end in bounds[right].items()
+        }
+        duration = right - left
+        carbon_mean, nitrogen_mean = differences["elapsed"] / duration
         result = dict(
             time_range_ps=[left, right],
             C_mean_mol_L=carbon_mean.tolist(),
             N_mean_mol_L=nitrogen_mean.tolist(),
         )
         if joint:
-            product, occupied = averages[1]
+            product, occupied = differences["joint"] / duration
             result.update(
                 CN_mean_product_mol_L2=product.tolist(),
                 joint_occupied_time_fraction=occupied.tolist(),
@@ -707,10 +768,16 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
             )
         if charges is not None:
             result["charge_profile"] = describe_charge(
-                options["charge_profile"], charges, edges, averages[2 if joint else 1]
+                options["charge_profile"], charges, edges, differences["charge"] / duration
             )
         if rdf:
-            result["elapsed_rdf"] = elapsed_rdf_report(averages[-1], 1, options)
+            result["elapsed_rdf"] = elapsed_rdf_report(differences["rdf"], duration, options)
+        if contact_cutoff is not None:
+            result["contact"] = describe_contact(
+                differences["contact"],
+                contact_cutoff,
+                options["charge_profile"]["source_ref"] if charges is not None else None,
+            )
         results.append(result)
     return dict(
         windows=results,
@@ -735,6 +802,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     window = options.pop("elapsed_window_ps", None)
     windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
+    horizon = options.pop("residence_horizon_ps", None)
     from chem_compute_md.online import advance_digest, observe, report
     from chem_compute_md.time_statistics import tick_indices
 
@@ -758,6 +826,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "sampling_tick_ps",
         "max_interval_ps",
         "joint_blocks",
+        "joint_contact_nm",
         "stream_joint_residence",
         "charge_profile",
         "species",
@@ -766,6 +835,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "_shell_groups",
         "residence_events",
         "msd_block_max_lag_frames",
+        "msd_directional",
         "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")
@@ -787,6 +857,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     max_interval = options.get("max_interval_ps")
     joint = options.get("joint_blocks", False)
     joint_residence = options.get("stream_joint_residence", False)
+    contact_cutoff = options.get("joint_contact_nm")
+    if contact_cutoff is not None:
+        if not joint or not tick or not np.isfinite(contact_cutoff) or contact_cutoff <= 0:
+            raise ValueError(
+                "joint_contact_nm requires joint_blocks, a positive cutoff and the explicit time grid"
+            )
+        from chem_compute_md.contact_exposure import (
+            contact_moments,
+            describe_contact,
+            integrate_contact,
+        )
     if joint_residence and not joint:
         raise ValueError("stream_joint_residence requires joint_blocks")
     charge_spec = options.get("charge_profile")
@@ -827,6 +908,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         elif site_index is not None:
             raise ValueError("site_index is only valid for species residence_events")
     solvent = bool(species or hbonds or shell)
+    if horizon is not None and (
+        not np.isfinite(horizon) or horizon <= 0 or not (solvent or joint_residence)
+    ):
+        raise ValueError(
+            "residence_horizon_ps requires a positive horizon and enabled residence observable"
+        )
     if solvent:
         from chem_compute_md.stream_residence import observe_shell, observe_solvent, report_solvent
 
@@ -838,6 +925,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         if any(not name for name in names) or len(set(names)) != len(names):
             raise ValueError("require unique species names")
         if hbonds:
+            from chem_compute_md.hbond_dynamics import geometry
+
+            geometry(hbonds)
             triples = hbonds["triples"]
             if not triples or len({tuple(row) for row in triples}) != len(triples):
                 raise ValueError("require nonempty, distinct hydrogen bond triples")
@@ -846,6 +936,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 raise ValueError(
                     "density hydrogen correlations support 1-128 tick lags and 16384 triple-lags"
                 )
+            chunk = min(chunk, max(1, 2_000_000 // len(triples)))
 
         def indices(values):
             if (
@@ -888,8 +979,26 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     width = options["block_frames"]
     edges = options["edges_nm"]
     lag = options.get("msd_block_max_lag_frames")
+    direction = options.get("msd_directional")
+    drift = direction.get("drift_atoms", []) if direction is not None else []
+    if direction is not None:
+        if lag is None or set(direction) - {"drift_atoms", "fit_ps"}:
+            raise ValueError("msd_directional requires msd_block_max_lag_frames and known options")
+        if (
+            len(set(drift)) != len(drift)
+            or set(drift).intersection(c + n)
+            or any(type(i) is not int or not 0 <= i < atoms for i in drift)
+        ):
+            raise ValueError(
+                "MSD drift reference atoms must be valid, unique and disjoint from C/N"
+            )
+        fit = direction.get("fit_ps")
+        if fit is not None and (
+            len(fit) != 2 or not np.isfinite(fit).all() or not 0 <= fit[0] < fit[1]
+        ):
+            raise ValueError("MSD fit_ps must contain increasing nonnegative times")
     if lag is not None and (
-        tick or not 1 <= lag <= min(64, width - 1) or width * (len(c) + len(n)) > 16384
+        tick or not 1 <= lag <= min(64, width - 1) or width * (len(c) + len(n) + len(drift)) > 16384
     ):
         raise ValueError(
             "block MSD requires uniform sampling, lag < block_frames (max 64), and at most 16384 block atom positions"
@@ -991,6 +1100,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     msd_state = dict(state.get("block_msd", {}))
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
+    contact_state = dict(state.get("contact", {}))
     joint_spell_state = deepcopy(state.get("joint_residence", {}))
     if event_selection and kind == "joint":
         joint_spell_state["record_index"] = index
@@ -1014,6 +1124,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         hashed_prefix_bytes=prechecked_bytes,
         overlap_fingerprint_frames=0,
         overlap_reread_frames=0,
+        overlap_headers_skipped=0,
     )
     segment_reads = []
     read_totals = dict.fromkeys(read_stats, 0)
@@ -1043,6 +1154,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             summary["block_msd"] = msd_state
         if joint:
             summary["joint"] = joint_state
+        if contact_cutoff is not None:
+            summary["contact"] = contact_state
         if joint_residence:
             summary["joint_residence"] = joint_spell_state
         if solvent:
@@ -1068,7 +1181,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         # Only the currently open file needs byte anchors. Prefix boundaries retain
         # the cursor digest and can use the ordinary XDR index while they are closed.
         saved_state["cursor"] = {
-            key: value for key, value in cursor.items() if key != "frame_anchors"
+            key: value
+            for key, value in cursor.items()
+            if key not in {"frame_anchors", "anchor_spacing_frames"}
         }
         saved = json.dumps(saved_state, separators=(",", ":"))
         if checkpoint_size + len(saved) <= CHECKPOINT_BYTES:
@@ -1171,7 +1286,14 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             from chem_compute_md.online import observe_msd
 
             observe_msd(
-                msd_state, xyz[take][:, c + n].astype(float), cell, t[take], width, lag, unwrap
+                msd_state,
+                xyz[take][:, c + n + drift].astype(float),
+                cell,
+                t[take],
+                width,
+                lag,
+                unwrap,
+                direction=direction,
             )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
         bins = np.searchsorted(e, mobile, side="right") - 1
@@ -1189,6 +1311,19 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                     joint_state,
                     joint_spell_state if joint_residence else None,
                 )
+            if contact_cutoff is not None:
+                contact_values = contact_moments(
+                    xyz[take][:, c].astype(float),
+                    xyz[take][:, n].astype(float),
+                    cell,
+                    bins,
+                    area,
+                    e,
+                    contact_cutoff,
+                    vectors,
+                    values[:, 0] if charge_spec is not None else None,
+                )
+                integrate_contact(contact_state, contact_values, t[take])
         offset = 0
         while offset < len(area):
             stop = min(len(area), offset + width - selected % width)
@@ -1345,12 +1480,26 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 from chem_compute_md.stream_residence import report_joint_residence
 
                 result["joint_elapsed"]["joint_residence"] = report_joint_residence(
-                    joint_spell_state, len(edges) - 1
+                    joint_spell_state, len(edges) - 1, horizon
+                )
+            if contact_cutoff is not None:
+                result["joint_elapsed"]["contact"] = describe_contact(
+                    contact_state["integral"],
+                    contact_cutoff,
+                    charge_spec["source_ref"] if charge_spec else None,
                 )
     if growing:
         result["pending_bytes"] = cursor["pending_bytes"]
+        anchors = cursor.get("frame_anchors", [])
+        if anchors:
+            local_last = history[-1][1] + history[-1][2] - 1
+            result["recovery"]["open_frame_index"] = dict(
+                retained_anchors=len(anchors),
+                nominal_spacing_frames=cursor.get("anchor_spacing_frames"),
+                unindexed_tail_frames=local_last - anchors[-1][0],
+            )
     if solvent:
-        report_solvent(solvent_state, options, result)
+        report_solvent(solvent_state, options, result, horizon)
     if charge_spec is not None:
         profile = describe_charge(
             charge_spec, charges, edges, np.asarray(charge_state["sum"]) / selected
@@ -1400,7 +1549,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if lag is not None:
         from chem_compute_md.online import report_msd
 
-        result["block_msd"] = report_msd(msd_state, width, lag)
+        result["block_msd"] = report_msd(msd_state, width, lag, direction=direction)
     if elapsed_rdf:
         from chem_compute_md.online import elapsed_rdf_report
 

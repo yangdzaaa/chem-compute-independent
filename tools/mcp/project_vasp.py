@@ -569,9 +569,9 @@ def verify_project_scheduler_job(
             'case "$path" in "$root"/*) ;; *) exit 64;; esac',
             'test -d "$scheduler_path"',
             'case "$scheduler_path" in "$root"/*) ;; *) exit 64;; esac',
-            f"if ! rows=$(squeue --noheader --array --jobs={job} --format='%i|%u|%Z|%T|%V'); then rows=''; fi",
+            f"if ! rows=$(squeue --local --noheader --array --jobs={job} --format='%i|%u|%Z|%T|%V'); then rows=''; fi",
             "source=squeue",
-            f'if test -z "$rows"; then source=sacct; rows=$(sacct -n -P -j {job} --duplicates '
+            f'if test -z "$rows"; then source=sacct; rows=$(sacct -n -P -j {job} --local --duplicates '
             '--format=JobID%64,User%128,WorkDir%4096,State%32,ExitCode,Submit%32); fi',
             'printf "OWNER=%s\\nWORKDIR=%s\\nSCHEDULER_WORKDIR=%s\\nSOURCE=%s\\n%s\\n" "$(id -un)" "$path" "$scheduler_path" "$source" "$rows"',
             *(
@@ -602,6 +602,8 @@ def verify_project_scheduler_job(
     matches = [line.rstrip("|").split("|") for line in lines if line.split("|")[0] == job]
     if (
         observed.get("status") != "completed"
+        or observed.get("stdout_truncated")
+        or source not in {"squeue", "sacct"}
         or not owner
         or path != workdir
         or not observed_scheduler_workdir
@@ -615,12 +617,13 @@ def verify_project_scheduler_job(
             "blockers": ["job_owner_or_workdir_not_verified"],
             "execution": observed,
         }
-    observed_hashes = {
-        fields[1]: fields[2]
+    hash_rows = [
+        (fields[1], fields[2])
         for line in lines if line.startswith("INPUT|")
         and len(fields := line.split("|")) == 3
-    }
-    if inputs and (source not in {"squeue", "sacct"} or observed_hashes != inputs):
+    ]
+    observed_hashes = dict(hash_rows)
+    if inputs and (len(hash_rows) != len(observed_hashes) or observed_hashes != inputs):
         return {
             "status": "blocked", "blockers": ["ssh_fallback_remote_input_identity_mismatch"],
             "input_identity_mismatches": [
@@ -700,9 +703,8 @@ class _ProjectVaspActions:
 
     def adopt(self, arguments, *, existing=_UNREAD):
         engine = arguments.get("engine") or "vasp"
-        if engine not in {"vasp", "gaussian", "md", "ml"}:
+        if engine not in {"vasp", "gaussian", "orca", "md", "ml"}:
             raise ValueError("unsupported_engine")
-        _, project = task_directory(arguments)
         if existing is _UNREAD:
             existing = latest_task(arguments)
         input_hashes = arguments.get("input_hashes")
@@ -741,6 +743,7 @@ class _ProjectVaspActions:
                         "task_id": arguments["task_id"], "event_id": existing["event_id"],
                         "input_identity_bound": bool(recorded), "reused": True,
                         "live_state_verified": False, "side_effects_executed": False}
+        _, project = task_directory(arguments)
         result = verify_project_scheduler_job(
             arguments,
             self.executor,
@@ -771,6 +774,21 @@ class _ProjectVaspActions:
                 **({"expected_event_id": existing["event_id"]} if existing else {}),
             )
         except (ValueError, OSError) as exc:
+            if str(exc) in {"task_record_already_exists", "task_context_changed_during_operation"}:
+                current = latest_task(arguments) or {}
+                if (
+                    current.get("job_ids") == [result["job_id"]]
+                    and current.get("historical_job") == result["job_identity"]
+                    and (current.get("context") or {}).get("engine") == engine
+                    and all(
+                        (current.get("input_identity") or {}).get(name, {}).get("sha256") == digest
+                        for name, digest in (input_hashes or {}).items()
+                    )
+                ):
+                    return {**result, "status": "already_adopted", "reused": True,
+                            "task_id": arguments["task_id"], "event_id": current["event_id"],
+                            "input_identity_bound": bool(current.get("input_identity")),
+                            "persistence_status": "saved", "side_effects_executed": False}
             return {**result, "status": "blocked", "persistence_status": "failed",
                     "blockers": [str(exc)], "next_action": "adopt", "job_identity_verified": True,
                     "submission_attempted": False, "retry_submission_permitted": False}
@@ -1163,20 +1181,24 @@ class _ProjectVaspActions:
             raise ValueError("batch_failure_policy_invalid")
         ids, paths, jobs = set(), set(), set()
         for task in tasks:
+            target = task.get("target", arguments.get("target"))
+            workdir = task.get("remote_workdir")
+            path_key = (target, str(PurePosixPath(workdir))) if isinstance(workdir, str) else None
             if mode == "adopt":
-                job = (task.get("target", arguments.get("target")), str(task.get("job_id") or ""))
-                if not job[0] or not job[1] or job in jobs or not task.get("input_hashes"):
+                engine = task.get("engine", arguments.get("engine") or "vasp")
+                job = (target, str(task.get("job_id") or ""))
+                if not target or not job[1] or job in jobs or (engine == "vasp" and not task.get("input_hashes")):
                     raise ValueError("unique_job_and_input_hashes_required")
                 jobs.add(job)
             if (
                 task.get("task_id") in ids
-                or task.get("remote_workdir") in paths
+                or path_key in paths
                 or not task.get("task_id")
                 or not task.get("remote_workdir")
             ):
                 raise ValueError("batch_independent_task_directories_required")
             ids.add(task["task_id"])
-            paths.add(task["remote_workdir"])
+            paths.add(path_key)
         outcomes = []
         page = tasks[offset:offset + limit]
         existing_tasks = {}
@@ -1199,7 +1221,7 @@ class _ProjectVaspActions:
                 **arguments,
                 **task,
                 "execute": arguments.get("execute") is True,
-                "engine": "vasp",
+                "engine": task.get("engine", arguments.get("engine") or "vasp") if mode == "adopt" else "vasp",
             }
             values.pop("tasks", None)
             for key in ("offset", "limit", "submission_mode", "failure_policy"):
@@ -1405,7 +1427,7 @@ def _project_vasp_action_tools(actions):
             object_schema(
                 {
                     **common,
-                    "engine": {"type": "string", "enum": ["vasp", "gaussian", "md", "ml"]},
+                    "engine": {"type": "string", "enum": ["vasp", "gaussian", "orca", "md", "ml"]},
                     "input_hashes": {"type": "object", "description": "Optional complete four-file VASP identity. Each remote input is read back after owner/workdir verification; mismatches name the field and both hashes.", "properties": {name: {"type": "string", "pattern": "^[a-f0-9]{64}$"} for name in INPUTS}, "required": list(INPUTS), "additionalProperties": False},
                 },
                 required=["task_id", "job_id", "target", "remote_root", "remote_workdir"],
@@ -1450,7 +1472,7 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_batch",
-            "Process tasks in supplied order. No implicit dependencies. Use submission_mode=adopt with job_id and input_hashes per task to verify and bind existing jobs without submitting. Repeat the same list with progress.next_offset for the next page. failure_policy=stop halts on failure. An observed launcher failure pauses unsubmitted rows with the same environment on this page. Check the environment before proceeding.",
+            "Process tasks in supplied order. No implicit dependencies. Use submission_mode=adopt with job_id per task and input_hashes for VASP to verify and bind existing jobs without submitting. Repeat the same list with progress.next_offset for the next page. failure_policy=stop halts on failure. An observed launcher failure pauses unsubmitted rows with the same environment on this page.",
             object_schema(
                 {
                     **common,

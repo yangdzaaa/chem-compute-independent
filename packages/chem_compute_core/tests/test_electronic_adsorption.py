@@ -262,21 +262,21 @@ def test_chon_mcp_grouped_training_reload_and_refusal(tmp_path):
                 assert "2:cross_group_same_adsorbed_geometry" in study["ml_handoff"]["blockers"]
                 assert "receipt" not in ml(dict(request, adsorption_study=study))
                 rotated_pos = position_path.read_text()
-                shifted_pos = rotated_pos.replace("0 0 0\n.5 .5 .5", ".25 .125 .375\n.75001 .625 .875")
+                shifted_pos = rotated_pos.replace("0 0 0\n.5 .5 .5", ".249985 .125 .375\n.750015 .625 .875")
                 position_path.write_text(shifted_pos)
                 path = originals[0][0]
                 rotated = path.read_text()
                 shifted = rotated.replace(
                     '<varray name="positions"><v>0 0 0</v><v>.5 .5 .5</v>',
-                    '<varray name="positions"><v>.25 .125 .375</v><v>.75001 .625 .875</v>',
+                    '<varray name="positions"><v>.249985 .125 .375</v><v>.750015 .625 .875</v>',
                 )
                 path.write_text(shifted)
                 sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
                 shifted_study = invoke("electronic-post", "sumo_band_dos_render", params)["adsorption_study"]
                 blockers = shifted_study["ml_handoff"]["blockers"]
                 assert "2:cross_group_same_adsorbed_geometry" in blockers, blockers
-                path.write_text(shifted.replace(".75001 .625 .875", ".78 .625 .875"))
-                position_path.write_text(shifted_pos.replace(".75001 .625 .875", ".78 .625 .875"))
+                path.write_text(shifted.replace(".750015 .625 .875", ".78 .625 .875"))
+                position_path.write_text(shifted_pos.replace(".750015 .625 .875", ".78 .625 .875"))
                 sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
                 distinct = invoke("electronic-post", "sumo_band_dos_render", params)["adsorption_study"]
                 assert distinct["ml_handoff"]["labels"], distinct["ml_handoff"]["blockers"]
@@ -328,6 +328,13 @@ def test_periodic_geometry_identity():
     ]
     shifted["fractional"][0][0] += 0.1
     assert not same_periodic_geometry(first, shifted)
+
+    roundoff = {"lattice_angstrom": [[4, 0, 0], [0, 4, 0], [0, 0, 4]],
+                "symbols": ["Ag", "C"], "fractional": [[0, 0, 0], [.5, .5, .5]]}
+    other = dict(roundoff, symbols=["C", "Ag"], fractional=[[.750015, .5, .5], [.249985, 0, 0]])
+    assert same_periodic_geometry(roundoff, other)
+    other["fractional"][0][0] += 0.00003
+    assert not same_periodic_geometry(roundoff, other)
 
 
 def test_replicates_and_leverage():

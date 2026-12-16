@@ -127,16 +127,22 @@ def _unique(rows, fields):
 
 
 def check_distinct_allocations(rows):
-    places = defaultdict(set)
+    places = defaultdict(lambda: defaultdict(set))
     for row in rows:
         if not row.get("job_id"):
             continue
         identity = str(row["job_id"])
         target = row.get("target") or None
         seen = places[identity]
-        if target in seen or None in seen or (target is None and seen):
+        if (target is None and any(key is not None for key in seen)) or (
+            target is not None and None in seen
+        ):
             raise ValueError("scheduler_allocation_reused_across_attempts")
-        seen.add(target)
+        epochs = seen[target]
+        epoch = row.get("_verified_allocation_epoch")
+        if epoch in epochs or None in epochs or (epoch is None and epochs):
+            raise ValueError("scheduler_allocation_reused_across_attempts")
+        epochs.add(epoch)
 
 
 def _stats(rows, key, *, validate=True):
@@ -155,7 +161,7 @@ def _stats(rows, key, *, validate=True):
     }
 
 
-def _anomalies(events):
+def _anomalies(events, closed):
     groups = defaultdict(list)
     for e in _unique(events, ("event_id", "kind")):
         groups[e["kind"]].append(e)
@@ -169,17 +175,57 @@ def _anomalies(events):
         tp, tn, fp, fn = (
             labels[key] for key in ((True, True), (False, False), (True, False), (False, True))
         )
+        unknown = [
+            (e.get("prediction"), e.get("review"))
+            for e in group
+            if type(e.get("prediction")) is not bool or type(e.get("review")) is not bool
+        ]
+        precision_bounds, miss_bounds = [None, None], [None, None]
+        if closed:
+            precision_choices, miss_choices = [], []
+            for prediction, review in unknown:
+                predictions = (prediction,) if type(prediction) is bool else (True, False)
+                truths = (review,) if type(review) is bool else (True, False)
+                precision_choices.append(
+                    {(int(p and t), int(p)) for p in predictions for t in truths}
+                )
+                miss_choices.append(
+                    {(int(not p and t), int(t)) for p in predictions for t in truths}
+                )
+            precision_bounds = _conditional_rate_bounds(tp, fp, precision_choices)
+            miss_bounds = _conditional_rate_bounds(fn, tp, miss_choices)
         result[kind] = dict(
             tp=tp,
             tn=tn,
             fp=fp,
             fn=fn,
-            unknown=len(group) - sum(labels.values()),
+            unknown=len(unknown),
             accuracy=_rate(tp + tn, sum(labels.values())),
+            precision=_rate(tp, tp + fp),
+            precision_bounds=precision_bounds,
             fpr=_rate(fp, fp + tn),
             fnr=_rate(fn, fn + tp),
+            fnr_bounds=miss_bounds,
+            intervention_seconds=_stats(group, "human_s"),
+            intervention_seconds_bounds=_cost_bounds(group, "human_s", closed),
         )
     return result
+
+
+def _conditional_rate_bounds(success, failure, choices):
+    """Extrema over completions for which the conditional denominator is positive."""
+    omitted, adverse, favorable = (0, 0), (0, 1), (1, 1)
+    high_loss = sum(adverse in row for row in choices)
+    low_wins = sum(omitted not in row and adverse not in row for row in choices)
+    high_wins = sum(favorable in row for row in choices)
+    low_loss = sum(omitted not in row and favorable not in row for row in choices)
+    low = _rate(success + low_wins, success + failure + low_wins + high_loss)
+    high = _rate(success + high_wins, success + failure + high_wins + low_loss)
+    if low is None and high is not None:
+        low = 1.0
+    if high is None and low is not None:
+        high = 0.0
+    return [low, high]
 
 
 def _timeline(intervals):
@@ -244,6 +290,8 @@ def _decision(row):
         return None
     if state in FAILED_STATES or scheduler in FAILED_STATES:
         return False
+    if row.get("acceptance_withdrawn") is True:
+        return None
     if state in OPEN_STATES:
         return None
     if row.get("identity_retained") is False and row.get("intact_target") is True:
@@ -251,9 +299,90 @@ def _decision(row):
     return row.get("accepted") if type(row.get("accepted")) is bool else None
 
 
+def _cost_bounds(rows, key, complete):
+    exact = _stats(rows, key)
+    partial = _stats([r for r in rows if r.get(key) is None], key + "_lower")
+    lower = (exact["sum"] or 0) + (partial["sum"] or 0)
+    if not _number(lower):
+        raise ValueError(f"cost_sum_overflow: {key}")
+    return [lower, exact["sum"] if complete and not exact["unknown"] else None]
+
+
+def _slurm_count(value):
+    if (type(value) is int and value >= 0) or (isinstance(value, str) and value.isdecimal()):
+        return int(value)
+    return None
+
+
+def _slurm_gpus(tres):
+    fields = (
+        [
+            value.strip()
+            for key, sep, value in (x.strip().partition("=") for x in tres.split(","))
+            if key == "gres/gpu" and sep
+        ]
+        if isinstance(tres, str)
+        else []
+    )
+    if len(fields) > 1:
+        raise ValueError("ambiguous_scheduler_gpu_allocation")
+    return _slurm_count(fields[0]) if fields else None
+
+
+def _allocation_segments(job, engine, bind):
+    segments = _unique(job["allocation_segments"], ("segment_id",))
+    elapsed = _slurm_count(job.get("ElapsedRaw"))
+    if not segments or type(job.get("allocation_segments_complete", False)) is not bool:
+        raise ValueError("invalid_scheduler_allocation_segments")
+    windows = []
+    cpu_usage, gpu_usage = [], []
+    for segment in segments:
+        start, stop = segment["start_s"], segment["end_s"]
+        if (
+            not _number(start)
+            or not _number(stop)
+            or not 0 <= start < stop
+            or not _number(stop - start)
+            or (elapsed is not None and stop > elapsed)
+        ):
+            raise ValueError("invalid_scheduler_allocation_segment_time")
+        windows.append((start, stop))
+        cpu = _slurm_count(segment.get("AllocCPUS"))
+        gpu = _slurm_gpus(segment.get("AllocTRES"))
+        cpu_usage.append(cpu * ((stop - start) / 3600) if cpu is not None else None)
+        gpu_usage.append(gpu * ((stop - start) / 3600) if gpu is not None else None)
+    windows.sort()
+    if any(right[0] < left[1] for left, right in pairwise(windows)):
+        raise ValueError("overlapping_scheduler_allocation_segments")
+    complete = job.get("allocation_segments_complete") is True
+    if complete and (
+        elapsed is None
+        or windows[0][0] != 0
+        or windows[-1][1] != elapsed
+        or any(right[0] != left[1] for left, right in pairwise(windows))
+    ):
+        raise ValueError("incomplete_scheduler_allocation_segments")
+    key = {"vasp": "dft_core_hours", "dft": "dft_core_hours", "mlip": "mlip_cpu_hours"}.get(engine)
+    for metric, values in ((key, cpu_usage), ("gpu_hours", gpu_usage)):
+        if metric is None:
+            continue
+        known = [value for value in values if value is not None]
+        if known:
+            bind(
+                metric if complete and len(known) == len(values) else metric + "_lower", sum(known)
+            )
+    bind("elapsed_s", elapsed)
+
+
 def observed_attempt(task):
     """Join explicit project and allocation receipts, never scheduler steps or inferred labels."""
     row = dict(task)
+    row.pop("_verified_allocation_epoch", None)
+    if row.get("acceptance_withdrawn") is True and (
+        not isinstance(row.get("withdrawal_source_ref"), str)
+        or not row["withdrawal_source_ref"].strip()
+    ):
+        raise ValueError("acceptance_withdrawal_requires_source")
 
     def bind(key, value):
         if value is None:
@@ -313,12 +442,14 @@ def observed_attempt(task):
             totals = [s.get("total_scf_iterations") for s in segments]
             if None not in totals:
                 bind("scf_iterations", sum(totals))
+    segmented = False
     if "scheduler_receipt" in row:
         job = row.pop("scheduler_receipt")
         if (
             not isinstance(job, dict)
             or job.get("record_scope") == "step"
             or "." in str(job.get("JobId"))
+            or any(ch in str(job.get("JobId")) for ch in "[],%")
             or not row.get("job_id")
             or str(job.get("JobId")) != str(row["job_id"])
             or not row.get("remote_workdir")
@@ -327,11 +458,18 @@ def observed_attempt(task):
             raise ValueError("scheduler_receipt_mismatch")
         state = (str(job.get("JobState") or "").strip().upper() or "UNKNOWN").split()[0]
         bind("target", job.get("target"))
+        epoch = job.get("SLUID") or job.get("allocation_epoch")
+        if epoch is not None:
+            if type(epoch) is not str or not epoch.strip():
+                raise ValueError("invalid_scheduler_allocation_epoch")
+            bind("allocation_epoch", epoch)
+            row["_verified_allocation_epoch"] = epoch
         bind("scheduler_state", state)
         bind("submitted", True)
         bind("scheduler_accepted", True)
-        if (state != "COMPLETED" and row.get("accepted") is True) or (
-            state in OPEN_STATES and row.get("accepted") is not None
+        accepted = row.get("accepted") if row.get("acceptance_withdrawn") is not True else None
+        if (state != "COMPLETED" and accepted is True) or (
+            state in OPEN_STATES and accepted is not None
         ):
             raise ValueError("receipt_outcome_conflict")
         if not row.get("state") or str(row["state"]).strip().upper() in {
@@ -344,22 +482,15 @@ def observed_attempt(task):
             "SUBMISSION_UNCERTAIN",
         }:
             row["state"] = state
-        if state in {"COMPLETED", "RUNNING"} or state in FAILED_STATES:
+        segmented = "allocation_segments" in job
+        if segmented:
+            _allocation_segments(job, row.get("engine"), bind)
+        elif state in {"COMPLETED", "RUNNING"} or state in FAILED_STATES:
             for source, target in (("AllocCPUS", "allocated_cpus"), ("ElapsedRaw", "elapsed_s")):
                 value = str(job.get(source))
                 if value.isdecimal() and (source != "AllocCPUS" or int(value) > 0):
                     bind(target, int(value))
-            allocation = job.get("AllocTRES")
-            if isinstance(allocation, str):
-                gpu_counts = []
-                for field in allocation.split(","):
-                    key, _, value = field.strip().partition("=")
-                    if key == "gres/gpu":
-                        gpu_counts.append(value.strip())
-                if len(gpu_counts) > 1:
-                    raise ValueError("ambiguous_scheduler_gpu_allocation")
-                if gpu_counts and gpu_counts[0].isdecimal():
-                    bind("allocated_gpus", int(gpu_counts[0]))
+            bind("allocated_gpus", _slurm_gpus(job.get("AllocTRES")))
     for key in ("allocated_cpus", "allocated_gpus", "elapsed_s"):
         if row.get(key) is not None and (not _number(row[key]) or row[key] < 0):
             raise ValueError(f"invalid_resource_consumption:{key}")
@@ -367,7 +498,7 @@ def observed_attempt(task):
     cpus = row.get("allocated_cpus")
     gpus = row.get("allocated_gpus")
     engine = row.get("engine")
-    if elapsed is not None:
+    if elapsed is not None and not segmented:
         hours = elapsed / 3600
         if engine in {"vasp", "dft"} and cpus is not None:
             bind("dft_core_hours", cpus * hours)
@@ -434,7 +565,7 @@ def summarize(rows, closed, attempts, gaps, costs):
         "accepted_without_result_id": unidentified,
         "systems_with_attempt_gaps": len(gaps),
         "dft_core_hours_per_valid_bounds": [
-            _rate(total["sum"] or 0, maximum_results),
+            _rate(_cost_bounds(rows, "dft_core_hours", False)[0], maximum_results),
             _rate(core, len(results)) if core is not None else None,
         ],
         "traceability": {
@@ -484,7 +615,7 @@ def _repair_summary(records, closed):
     for fault_id, history in groups.items():
         history.sort(key=lambda row: row["attempt"])
         last = history[-1]
-        complete = last.get("followup_complete") is True
+        complete = last.get("followup_complete") is True and last["attempt"] == len(history)
         if last.get("followup_until_s") is not None:
             end, observed = last["followup_until_s"], last.get("observed_s")
             if not _number(end) or (observed is not None and not _number(observed)):
@@ -507,6 +638,7 @@ def _repair_summary(records, closed):
                 accepted=last.get("accepted") if complete else None,
                 recurred=recurred,
                 core_hours=None if costs["unknown"] else costs["sum"],
+                intervention_seconds=_cost_bounds(history, "human_s", complete),
             )
         )
     return {
@@ -516,6 +648,10 @@ def _repair_summary(records, closed):
         "scientific_success": _outcomes([f["accepted"] for f in faults], closed),
         "same_failure": _outcomes([f["recurred"] for f in faults], closed),
         "core_hours": _stats(attempts, "core_hours"),
+        "intervention_seconds": _stats(attempts, "human_s"),
+        "intervention_seconds_bounds": _cost_bounds(
+            attempts, "human_s", closed and all(f["followup_complete"] for f in faults)
+        ),
     }
 
 
@@ -600,18 +736,10 @@ def _workflow_cost(spec, attempts, history):
     bounds = {
         "elapsed_s": [span, elapsed],
         "fee": [fees["sum"] or 0, total],
-        "dft_core_hours": [
-            cpu_hours["sum"] or 0,
-            cpu_hours["sum"] if complete and not cpu_hours["unknown"] else None,
-        ],
-        "gpu_hours": [
-            gpu_hours["sum"] or 0,
-            gpu_hours["sum"] if complete and not gpu_hours["unknown"] else None,
-        ],
-        "mlip_cpu_hours": [
-            mlip_hours["sum"] or 0,
-            mlip_hours["sum"] if complete and not mlip_hours["unknown"] else None,
-        ],
+        **{
+            key: _cost_bounds(billed, key, complete)
+            for key in ("dft_core_hours", "gpu_hours", "mlip_cpu_hours")
+        },
     }
     caps = spec.get("upper_bounds", {})
     if not isinstance(caps, dict) or caps.keys() - bounds.keys():
@@ -862,7 +990,7 @@ def evaluate_efficiency(tasks, options):
             if "queue_episodes" in r
         ],
         "timeline": _timeline(options.get("intervals", [])),
-        "diagnostics": _anomalies(options.get("events", [])),
+        "diagnostics": _anomalies(options.get("events", []), closed),
         "repairs": _repair_summary(options.get("repairs", []), closed),
         "verified_reuse_with_result_id": len(replacements),
         "reuse": _outcomes(

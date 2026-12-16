@@ -1403,6 +1403,11 @@ def save_task_event(
             if _calculation_id(latest) != _calculation_id(expected_record) or (
                 action in {"prepare", "submit_intent", "assess"}
                 and latest.get("event_id") != expected_record.get("event_id")
+            ) or (
+                action in {"cancel", "adjust_queue", "reconcile"} and any(
+                    latest.get(field) != expected_record.get(field)
+                    for field in ("scheduler_identity", "historical_job")
+                )
             ):
                 raise ValueError("task_context_changed_during_operation")
         return _save_task_event_locked(arguments, action=action, result=result)

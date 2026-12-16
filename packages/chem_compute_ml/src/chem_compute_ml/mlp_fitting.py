@@ -426,6 +426,7 @@ def fit_mlp(
         if (initial_artifact is None) != (initial_sha256 is None):
             raise MlpError("initial_artifact_and_sha256_required_together")
         stage = "prepare_training"
+        prepared_started = perf_counter()
         torch, chgnet, versions = _backend()
         evidence_kinds = {frame.source.evidence_kind for frame in spec.frames}
         if initial_artifact is not None:
@@ -479,7 +480,9 @@ def fit_mlp(
                 )
             )
         stage = "train"
+        training_started = perf_counter()
         losses = _train(spec, model.train(), prepared, torch)
+        training_ended = perf_counter()
         stage = "training_checkpoint"
         pad = spec.volume_padding_fraction
         distance_padding = spec.neighbor_distance_padding_angstrom
@@ -532,6 +535,12 @@ def fit_mlp(
             "evidence_kinds": sorted(evidence_kinds),
             "scientific_qualification": "not_assessed",
             "training_seconds": perf_counter() - started,
+            "phase_seconds": {
+                "validate_input": prepared_started - started,
+                "prepare_training": training_started - prepared_started,
+                "optimize": training_ended - training_started,
+                "package_weights": perf_counter() - training_ended,
+            },
         }
         if on_trained is not None:
             on_trained(trained)
@@ -542,13 +551,20 @@ def fit_mlp(
 
 
 def _finish_fit(trained, held_out, started):
+    reloading = perf_counter()
     calculator = load_mlp_calculator(trained["artifact"], trained["model_sha256"])
+    evaluating = perf_counter()
     validation = _evaluate(calculator, held_out)
     return {
         **trained,
         "status": validation["status"],
         "stage": "reload_evaluate",
         "validation": validation,
+        "phase_seconds": {
+            **trained.get("phase_seconds", {}),
+            "reload": evaluating - reloading,
+            "evaluate": perf_counter() - evaluating,
+        },
         "wall_seconds": perf_counter() - started,
     }
 

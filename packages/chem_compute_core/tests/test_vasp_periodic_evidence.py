@@ -268,6 +268,8 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert pressure["pv_ev"] == pytest.approx(128 / 160.2176634)
     assert pressure["thermal_rows"][1]["helmholtz_plus_pv_ev"] == pytest.approx(
         hot["helmholtz_ev"] + pressure["pv_ev"])
+    assert pressure["thermal_rows"][1]["vibrational_internal_energy_plus_pv_ev"] == pytest.approx(
+        hot["internal_energy_ev"] + pressure["pv_ev"])
     assert pressure["pressure_scope"] == "fixed_volume_no_volume_minimization"
     path.write_text(sample)
     thermal = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300],
@@ -293,6 +295,48 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert run()["imaginary_projections"][0]["atom_weights"] == [1.0]
     path.write_text(sample.replace("weight: 2", "weight: 1"))
     assert "thermal_rows" not in run()
+
+
+def test_configurational_free_energy_stdio(tmp_path):
+    import math
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from scipy.constants import Boltzmann, electron_volt
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="configuration_statistics")
+    arguments = example["arguments"]
+    arguments["workdir"] = str(tmp_path)
+    (tmp_path / "mesh.yaml").write_text(
+        "mesh: [1,1,1]\nnqpoint: 1\nnatom: 1\nphonon:\n"
+        "- q-position: [0,0,0]\n  weight: 1\n  band: [{frequency: 1}, {frequency: 2}, {frequency: 3}]\n"
+    )
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")})
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {"server": "vasp", "tool": example["tool"],
+                                                                   "detail": "full"})
+        assert "configuration_statistics" in schema["tools"][0]["inputSchema"]["properties"]
+
+        def run():
+            reply = call_mcp_tool(process, "chem_compute_call_tool", example)
+            assert reply["call_status"] == "ok", reply
+            return reply["result"]
+
+        first = run()
+        assert first["mesh_review"]["status"] == "review"
+        statistics = first["configuration_statistics"]
+        assert [row["population"] for row in statistics["populations"]] == pytest.approx([.25, .75])
+        assert statistics["free_energy_ev_per_cell"] == pytest.approx(-300 * Boltzmann / electron_volt * math.log(4))
+        assert statistics["configurational_entropy_ev_per_cell_k"] == pytest.approx(Boltzmann / electron_volt * math.log(4))
+        rows = arguments["configuration_statistics"]["states"]
+        rows[1]["id"] = rows[0]["id"]
+        assert run()["configuration_statistics"]["reason"] == "invalid_configurational_state_or_reference"
+        rows[1]["id"] = "b"
+        assert run()["configuration_statistics"] == statistics
+    finally:
+        process.kill()
+        process.wait()
 
 
 def test_elastic_tensor_stdio(tmp_path, route):
@@ -541,6 +585,58 @@ def test_saddle_path_rejects_same_species_permutation(tmp_path, route):
     assert review()["blockers"] == ["ambiguous_atom_mapping"]
 
 
+def test_neb_large_path_recovers_only_changed_image(tmp_path, public_vasp_route, record_property):
+    from time import perf_counter
+
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="neb_saddle")
+    write_minimal_vasp_input_set(tmp_path)
+    internal = 30
+    (tmp_path / "INCAR").write_text(f"IMAGES={internal}\nIBRION=3\nLCLIMB=T\n")
+    for index in range(internal + 2):
+        directory = tmp_path / f"{index:02d}"
+        write_minimal_vasp_input_set(directory)
+        (directory / "CONTCAR").write_bytes((directory / "POSCAR").read_bytes())
+        (directory / "OUTCAR").write_text(
+            "vasp.6.4\nIteration 1( 1)\nEDIFF is reached\n"
+            + (" padding\n" * 300_000 if index in {16, 20} else "")
+            + "POSITION TOTAL-FORCE\n-----\n0 0 0 0.01 0 0\n-----\n"
+            + f"free energy TOTEN = {-5 + index * .01} eV\n"
+            + "reached required accuracy\nGeneral timing and accounting informations\n"
+        )
+
+    example["arguments"].pop("saddle_review")
+
+    def run(phase, *, workers=2, reuse=True):
+        start = perf_counter()
+        details = public_vasp_route(example, workers=workers, reuse_observations=reuse)["details"]
+        record_property(phase + "_seconds", perf_counter() - start)
+        rows = details["image_observations"]
+        record_property(phase + "_outcar_bytes", sum(row.get("outcar_bytes_read", 0) for row in rows.values()))
+        return details
+
+    cold = run("neb_cold")
+    assert len(cold["converged_internal_images"]) == internal, cold["image_observations"].get("01")
+    warm = run("neb_warm")
+    assert all(row["outcar_bytes_read"] == 0 for row in warm["image_observations"].values())
+    path = tmp_path / "16/OUTCAR"
+    source = path.read_text()
+    path.write_text(source + "Iteration 2( 1)\n")
+    truncated = run("neb_truncated")
+    assert truncated["retry_internal_images"] == ["16"]
+    assert truncated["image_observations"]["20"]["reused"]
+    path.write_text(source)
+    restored = run("neb_restored")
+    full = run("neb_serial_full", workers=1, reuse=False)
+    assert restored["converged_internal_images"] == full["converged_internal_images"]
+    assert restored["image_observations"]["20"]["outcar_bytes_read"] == 0
+    fields = ("final_toten_ev", "active_max_force_ev_per_ang", "outcar_sha256", "blockers")
+    assert [{k: row[k] for k in fields} for row in restored["image_observations"].values()] == [
+        {k: row[k] for k in fields} for row in full["image_observations"].values()
+    ]
+
+
 def test_saddle_path_stdio(tmp_path, public_vasp_route):
     from _mcp_test_helpers import skill_example
 
@@ -675,8 +771,11 @@ def test_saddle_uses_lattice_direction_for_skew_cell(tmp_path, public_vasp_route
     assert "imaginary_mode_moves_fixed_dof" in public_vasp_route(example)["details"]["saddle"]["blockers"]
 
 
-def test_charge_envelope_stdio(tmp_path, route):
+def test_charge_envelope_stdio(tmp_path, route, public_vasp_route):
+    import hashlib
     import shutil
+
+    from _mcp_test_helpers import skill_example
 
     seed = tmp_path / "plus"
     test_formation_pair_stdio(seed, route)
@@ -702,6 +801,51 @@ def test_charge_envelope_stdio(tmp_path, route):
     bound = run()["charge_envelope"]
     assert bound["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3,1.3])
     assert bound["stable_intervals"][0]["above_vbm_ev"] == pytest.approx([0,.7])
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="defect_band_edges")
+    eigenval = "header\n" * 5 + "3 1 2\n\n0 0 0 1\n1 0.1 2\n2 2.1 0\n"
+    for directory in (seed, zero):
+        (directory / "bulk/EIGENVAL").write_text(eigenval)
+    evidence = {
+        **example["arguments"]["charge_scan"]["band_edge_evidence"],
+        "eigenval_sha256": hashlib.sha256(eigenval.encode()).hexdigest(),
+        "pristine_outcar_sha256": hashlib.sha256((seed / "bulk/OUTCAR").read_bytes()).hexdigest(),
+    }
+    scan["band_edge_evidence"] = evidence
+
+    def verified():
+        return public_vasp_route(example, formation=refs, charge_scan=scan, series_directories=["plus", "neutral"])
+
+    checked = verified()
+    assert "charge_envelope" in checked, checked
+    review = checked["charge_envelope"]
+    assert review["band_edge_evidence_status"] == "matched_pristine_eigenval"
+    assert not review["correction_verified"]
+    (zero / "bulk/EIGENVAL").write_text(eigenval.replace("2.1", "1.9"))
+    assert verified()["blockers"] == ["defect_pristine_eigenval_mismatch:neutral"]
+    (zero / "bulk/EIGENVAL").write_text(eigenval)
+    scan["band_gap_ev"] = 2.1
+    assert verified()["blockers"] == ["defect_pristine_band_edges_mismatch:plus"]
+    scan["band_gap_ev"] = 2
+    assert verified()["charge_envelope"] == review
+    xml = ("<modeling><parameters><i name='LEPSILON'>T</i></parameters><calculation>"
+           "<varray name='epsilon'><v>4 0 0</v><v>0 5 0</v><v>0 0 6</v></varray>"
+           "<varray name='epsilon_ion'><v>1 0 0</v><v>0 2 0</v><v>0 0 3</v></varray>"
+           "</calculation></modeling>")
+    (tmp_path / "vasprun.xml").write_text(xml)
+    dielectric = {
+        **example["arguments"]["charge_scan"]["dielectric_reference"],
+        "source_sha256": hashlib.sha256(xml.encode()).hexdigest(),
+    }
+    scan["dielectric_reference"] = dielectric
+    response = verified()["charge_envelope"]["dielectric_reference"]
+    assert response["status"] == "matches_declared_tensor"
+    assert response["tensor"] == [[5, 0, 0], [0, 7, 0], [0, 0, 9]]
+    dielectric["response"] = "ion_clamped"
+    assert verified()["blockers"] == ["defect_dielectric_tensor_mismatch"]
+    dielectric["response"] = "electronic_plus_ionic"
+    assert verified()["charge_envelope"]["dielectric_reference"] == response
+    del scan["dielectric_reference"]
+    del scan["band_edge_evidence"]
     del scan["phase_constraints"]
     scan["chemical_bounds_ev"]["H"] = [-1,0]
     assert "chemical_potential_outside_bounds" in run()["blockers"]
@@ -769,7 +913,10 @@ def test_planned_method_stdio(tmp_path, public_vasp_route):
     assert "planned_executed_setting_mismatch:LDAUU" in rejected["blockers"]
 
 
-def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
+def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_soc_magnetism_check", case="verified_axes")
     def tables(moments):
         return "\n".join(
             f"magnetization ({axis})\n# of ion s p d tot\n1 0 0 {moment} {moment}\n"
@@ -791,12 +938,7 @@ def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
         write_axis(path, axis, energy, (0.02, 0.00, 1.0))
 
     def run():
-        return route("vasp_task_family_check", tmp_path, task_family="soc_magnetism",
-                     series_directories=["x", "z"], compare_magnetic_axes={
-                         "minimum_moment_mu_b": 0.5,
-                         "maximum_axis_deviation_deg": 5,
-                         "maximum_relative_moment_difference": 0.1,
-                     })
+        return public_vasp_route(example)
 
     result = run()
     assert result["status"] == "ok", result
@@ -804,10 +946,26 @@ def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
     assert comparison["relative_mev_per_cell"] == pytest.approx({"x": 10, "z": 0})
     assert comparison["magnetic_axis_review"]["x"]["requested_axis_cartesian"] == [1, 0, 0]
     assert comparison["magnetic_axis_review"]["x"]["axis_deviation_deg"] == pytest.approx(1.1457628)
+    assert comparison["magnetic_axis_review"]["x"]["cartesian_moment_mu_b"] == pytest.approx([1, 0, -.02])
+    family_example = {"server": "vasp", "tool": "vasp_task_family_check", "arguments": {
+        "task_family": "soc_magnetism", "series_directories": ["x", "z"],
+        "compare_magnetic_axes": example["arguments"]["compare_magnetic_axes"],
+    }}
+    assert public_vasp_route(family_example)["comparison"] == comparison
+    write_axis(path, "0 0 1", -5, (0, 0, -1))
+    degenerate = run()["comparison"]
+    assert degenerate["magnetic_axis_review"]["z"]["moment_reversed"]
+    assert not degenerate["relative_resolution"]["z"]["resolved_above_lowest_printed"]
     write_axis(path, "0 0 1", -5.01, (0.3, 0.00, 1.0))
     assert run()["blockers"] == ["mae_final_moment_off_requested_axis:z"]
     write_axis(path, "0 0 1", -5.01, (0, 0, 1))
     out = path / "OUTCAR"
+    original = out.read_text()
+    out.write_text("LNONCOLLINEAR = F\n" + original)
+    assert run()["blockers"] == ["mae_executed_static_spinor_required:z"]
+    out.write_text(original.replace("General timing", "Iteration 1( 2)\nEDIFF is reached\nGeneral timing"))
+    assert "complete_final_magnetization_tables_required" in run()["rows"][1]["blockers"]
+    out.write_text(original)
     out.write_text(out.read_text().replace("tot 0 0 1 1", "tot 0 0 0 0"))
     result = run()
     assert result["retry"] == ["z"]

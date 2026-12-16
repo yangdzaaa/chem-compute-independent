@@ -90,6 +90,11 @@ def remote_transfer_tools() -> list[ToolSpec]:
             },
             "description": "Verify a slice in request order. Completion applies only to that page.",
         }
+        properties["if_page_sha256"] = {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "For report=changes, omit identical failures when a fresh read matches the prior page_sha256 for the same plan and slice.",
+        }
         properties["file_timeout_seconds"] = {
             "type": "integer",
             "minimum": 1,

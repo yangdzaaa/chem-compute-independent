@@ -7,6 +7,7 @@ import numpy as np
 from .kinetics_inference import bind_inference_document
 from .kinetics_inference_design import prepare_candidate
 from .kinetics_inference_forward import prepare
+from .kinetics_inference_replay import extrapolation
 from .open_kinetics import (
     net_product_selectivity,
     open_transient,
@@ -78,6 +79,7 @@ def bind_fit(child, parent_item, fit, *, products=()):
         "bootstrap_index",
         "design_id",
         "joint_outputs",
+        "require_training_marginal_support",
     }:
         raise ValueError("fit_replay_requires_condition_and_validation_limit")
     propagate = binding.get("propagate_bootstrap", False)
@@ -86,6 +88,9 @@ def bind_fit(child, parent_item, fit, *, products=()):
     joint = binding.get("joint_outputs", False)
     if type(joint) is not bool or (joint and not propagate):
         raise ValueError("joint_outputs_requires_bootstrap_propagation")
+    require_support = binding.get("require_training_marginal_support", False)
+    if type(require_support) is not bool:
+        raise ValueError("require_training_marginal_support_must_be_boolean")
     handoff = child["handoff"]
     if handoff.get("model") != "open" or set(handoff) - {"model", "time_s", "sample_times_s"}:
         raise ValueError("fit_replay_uses_bound_condition_with_only_time_overrides")
@@ -99,6 +104,7 @@ def bind_fit(child, parent_item, fit, *, products=()):
         or (fit.get("training") or {}).get("status") != "complete"
         or validation.get("status") != "complete"
         or sensitivity.get("status") != "full_local_rank"
+        or sensitivity.get("step_stable") is not True
         or sensitivity.get("parameters_near_bounds")
         or fit.get("nearby_objective_distinct_start_indices")
         or type(limit) not in (int, float)
@@ -108,10 +114,17 @@ def bind_fit(child, parent_item, fit, *, products=()):
         or not 0 <= validation_rmse <= limit
     ):
         raise ValueError("fit_replay_requires_identifiable_fit_and_passing_holdout")
+    by_condition = validation.get("condition_metrics") or {}
+    if not by_condition or any(
+        not 0 <= (row or {}).get("weighted_rmse", math.inf) <= limit
+        for row in by_condition.values()
+    ):
+        raise ValueError("fit_replay_requires_each_holdout_condition_to_pass")
     spec, problem_hash = bind_inference_document(parent_item["handoff"]["document"])
     if problem_hash != fit["problem_sha256"]:
         raise ValueError("fit_replay_problem_digest_mismatch")
     prepared = prepare(spec)
+    training = [row for row in prepared.values() if row.specification.partition == "training"]
     design_evidence = None
     design_id = binding.get("design_id")
     if "design_id" in binding:
@@ -158,13 +171,27 @@ def bind_fit(child, parent_item, fit, *, products=()):
             zip((p.id for p in spec.parameters), members[0]["estimate"]["values_ev"], strict=True)
         )
     network = _fitted_network(prepared, spec.parameters, values, handoff)
+    domain = extrapolation(prepared, training, observation_end_s=network["time_s"])
+    if require_support and domain["status"] != "within_marginal_training_ranges":
+        raise ValueError("fit_replay_outside_or_unassessed_training_marginal_support")
+    independent_endpoint = (
+        design_evidence is None
+        and prepared.specification.partition == "holdout"
+        and any(row.time.end_s == network["time_s"] for row in prepared.specification.observations)
+    )
     evidence = dict(
         task_id=binding["task_id"],
         condition_id=binding["condition_id"],
         problem_sha256=fit["problem_sha256"],
         parameters_ev=values,
         validation_weighted_rmse=validation_rmse,
+        validation_weighted_rmse_by_condition={
+            key: row["weighted_rmse"] for key, row in by_condition.items()
+        },
         max_validation_weighted_rmse=limit,
+        scientific_qualification=fit["scientific_qualification"],
+        data_origin_verified=fit["data_origin_verified"],
+        model_applicability=dict(domain, holdout_includes_output_endpoint=independent_endpoint),
         che=prepared.che_evidence,
         parameter_uncertainty={k: v for k, v in uncertainty.items() if k != "replicates"},
     )

@@ -136,10 +136,11 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
         raise ValueError("new_task_identity_required")
     project = Path(source["project_root"]).resolve()
     parent = Path((record.get("preparation_plan") or {}).get("local_bundle_dir") or source["workdir"])
-    child = Path(arguments["_recovery_workdir"]).resolve()
+    child = Path(arguments["_recovery_workdir"])
     assert_no_reparse_path(project, parent)
     assert_no_reparse_path(project, child)
     parent = parent.resolve()
+    child = child.resolve()
     if (
         not parent.is_relative_to(project) or not child.is_relative_to(project)
         or child.is_relative_to(parent) or parent.is_relative_to(child)
@@ -253,6 +254,7 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
         existing = latest_task(next_args)
         if existing:
             return _reuse_recovery(existing, child, remote, lineage)
+        _check_destination(child, identity)
         reference = save_task_event(next_args, action="prepare", result=prepared, expected_record={})
     saved = read_task_record(reference, next_args)
     result = {**prepared, "task_id": new_id, "calculation_id": _calculation_id(saved),

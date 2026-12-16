@@ -262,6 +262,7 @@ class LocalActivity(Input):
     weighting: Literal["sampled_frames", "elapsed_time"] = "sampled_frames"
     support_window: MDSupportWindow | None = None
     verify_marker_molecules: bool = False
+    retain_paired_replays: bool = False
     products: list[Name] = Field(min_length=2)
     activity_scenarios: dict[Name, dict[Literal["C", "N"], ActivityCoefficient]] = Field(
         default_factory=dict, max_length=8
@@ -273,6 +274,8 @@ class LocalActivity(Input):
             or not self.support_window.time_ps[0] < self.support_window.time_ps[1]
         ):
             raise ValueError("MD_support_window_requires_ordered_elapsed_time")
+        if self.retain_paired_replays and (self.support_window is None or self.exposure):
+            raise ValueError("paired_MD_replays_require_static_common_window")
         if self.activity_scenarios and (
             self.exposure or self.reference_state != "solution-1M" or self.standard_mol_L != 1.0
         ):
@@ -444,6 +447,8 @@ def _profile_transient(data):
     ):
         raise ValueError("MD_marker_verification_requires_full_bound_coordinates")
     groups = _replica_groups(source, cfg, multi)
+    if cfg.retain_paired_replays and not multi:
+        raise ValueError("paired_MD_replays_require_multiple_replicas")
     raw = {
         k: v
         for k, v in data.items()
@@ -583,7 +588,7 @@ def _profile_transient(data):
             result["sensitivity"][ts] = entry
     result.update(
         md_source=source,
-        local_activity=cfg.model_dump(),
+        local_activity=cfg.model_dump(exclude={"retain_paired_replays"}),
         selectivity_basis="molar_net_production_of_listed_products",
     )
     if marker_identity:
@@ -630,7 +635,11 @@ def _profile_transient(data):
                             mean_density_e_nm3=float(aligned[i]["charge"].item()),
                         )
                         if "charge" in aligned[i]
-                        else observation["charge"],
+                        else dict(
+                            status="unavailable_for_aligned_window",
+                            source_status=observation["charge"]["status"],
+                            source_ref=observation["charge"].get("source_ref"),
+                        ),
                     )
         result["joint_exposure_observation"] = dict(
             bin_nm=cfg.bin_nm,
@@ -799,6 +808,15 @@ def _profile_transient(data):
             covariance_fields=fields,
             covariance=(np.cov(paired.T, ddof=0) * (n - 1)).tolist(),
         )
+        if cfg.retain_paired_replays:
+            seeds = [run.result.seed for run in runs]
+            info["paired_leave_one_out"] = dict(
+                fields=fields,
+                omitted_seeds=cfg.replica_groups
+                if groups is not None
+                else [[seed] for seed in seeds],
+                estimates=paired.tolist(),
+            )
 
     info.update(
         status=f"paired_delete_one_{unit}",
@@ -857,7 +875,7 @@ def _profile_transient(data):
     return result
 
 
-def open_transient(data, *, integrate_flux=False):
+def open_transient(data, *, integrate_flux=False, linearize=False):
     if "molecular_thermal" in data:
         from .molecular_kinetics import bind_thermal
 
@@ -936,6 +954,18 @@ def open_transient(data, *, integrate_flux=False):
             raise ValueError(f"coverage_barrier_reference_exceeds_site_capacity:{step.ts}")
         offsets[i] = slopes[i] @ reference
 
+    size = len(x0)
+    # Sparse mass-action factors for derivatives at exactly zero coverage.
+    # Evaluating powers with the differentiated exponent reduced by one
+    # avoids the undefined rate/coverage expression at a vacant species.
+    derivative_terms = []
+    for powers in (left, right):
+        rows, cols = powers[:, :size].nonzero()
+        coefficients = powers[rows, cols]
+        exponents = powers[rows].copy()
+        exponents[np.arange(len(cols)), cols] -= 1
+        derivative_terms.append((rows, cols, coefficients, exponents))
+
     def barrier_shift(x):
         shift = slopes @ np.maximum(x, 0.0) - offsets
         if not np.isfinite(shift).all() or np.any(min_barrier + shift < 0):
@@ -958,6 +988,44 @@ def open_transient(data, *, integrate_flux=False):
         forward, reverse = directional(x)
         return forward - reverse
 
+    def flux_gradient(x):
+        activities = np.concatenate((x, fixed))
+        directional_rates = (kf, kr)
+        if use_coverage_barrier:
+            shift = barrier_shift(x) / thermal_ev
+            directional_rates = (np.exp(log_kf - shift), np.exp(log_kr - shift))
+        gradient = np.zeros((len(rates), size))
+        for sign, terms, constants in zip(
+            (1, -1), derivative_terms, directional_rates, strict=True
+        ):
+            rows, cols, coefficients, exponents = terms
+            gradient[rows, cols] += (
+                sign * constants[rows] * coefficients * np.prod(activities**exponents, axis=1)
+            )
+        if use_coverage_barrier:
+            gradient -= flux(x)[:, None] * (slopes * (x >= 0)) / thermal_ev
+        return gradient
+
+    def jacobian(_time, state):
+        gradient = flux_gradient(state[:size])
+        out = np.zeros((len(state), len(state)))
+        out[: stoich.shape[0], :size] = stoich @ gradient
+        if integrate_flux:
+            out[stoich.shape[0] :, :size] = gradient
+        return out
+
+    surface_stoich_abs = np.abs(stoich[:size])
+
+    def residual_evidence(change, forward, reverse):
+        residual = float(np.abs(change[:size]).max())
+        gross = surface_stoich_abs @ (forward + reverse)
+        resolution = float(np.spacing(gross).max() * len(rates))
+        return dict(
+            residual_s_inv=residual,
+            residual_resolution_s_inv=resolution,
+            residual_within_tolerance=max(residual, resolution) <= net.residual_tolerance_s_inv,
+        )
+
     with np.errstate(over="raise", invalid="raise"):
 
         def rhs(t, y):
@@ -971,6 +1039,7 @@ def open_transient(data, *, integrate_flux=False):
                 (x0, np.zeros_like(fixed), np.zeros(len(rates) if integrate_flux else 0))
             ),
             method="BDF",
+            jac=jacobian,
             dense_output=bool(times),
             rtol=1e-10,
             atol=1e-13,
@@ -988,7 +1057,7 @@ def open_transient(data, *, integrate_flux=False):
         change = stoich @ net_flux
     if not np.isfinite(change).all():
         raise ValueError("nonfinite_flux")
-    residual = float(max(abs(change[: len(x)])))
+    residual_info = residual_evidence(change, forward, reverse)
     history = []
     for time in sorted(set([*times, net.time_s])) if times else []:
         sampled = solution.sol(time)
@@ -998,12 +1067,13 @@ def open_transient(data, *, integrate_flux=False):
         ):
             raise ValueError("invalid_interpolated_coverage")
         amounts = np.maximum(amounts, 0.0)
-        derivative = stoich @ flux(amounts)
+        sample_forward, sample_reverse = directional(amounts)
+        derivative = stoich @ (sample_forward - sample_reverse)
         history.append(
             dict(
                 time_s=time,
                 coverage=dict(zip(net.initial, amounts.tolist(), strict=True)),
-                residual_s_inv=float(max(abs(derivative[: len(x0)]))),
+                **residual_evidence(derivative, sample_forward, sample_reverse),
                 production_per_site_s=dict(
                     zip(external, derivative[len(x0) :].tolist(), strict=True)
                 ),
@@ -1033,7 +1103,7 @@ def open_transient(data, *, integrate_flux=False):
             )
     gross = np.abs(stoich[len(x) :]) @ (forward + reverse)
     resolution = np.maximum(net.residual_tolerance_s_inv, np.spacing(gross) * len(rates))
-    return {
+    result = {
         "type": "open_mass_action",
         "kind": "prediction",
         "history": history,
@@ -1041,7 +1111,7 @@ def open_transient(data, *, integrate_flux=False):
             "not_evaluated"
             if len(history) < 2
             else "within_tolerance"
-            if all(row["residual_s_inv"] <= net.residual_tolerance_s_inv for row in history[-2:])
+            if all(row["residual_within_tolerance"] for row in history[-2:])
             else "unresolved"
         ),
         "yield_per_site": dict(
@@ -1062,7 +1132,35 @@ def open_transient(data, *, integrate_flux=False):
         ),
         "rates": rates,
         "species": {n: s.model_dump() for n, s in net.species.items()},
-        "residual_s_inv": residual,
         "residual_tolerance_s_inv": net.residual_tolerance_s_inv,
-        "residual_within_tolerance": residual <= net.residual_tolerance_s_inv,
+        **residual_info,
     }
+    if linearize:
+        from scipy.linalg import orth
+
+        basis = orth(stoich[:size])
+        tangent = basis.T @ stoich[:size] @ flux_gradient(x) @ basis
+        dominant = float(np.linalg.eigvals(tangent).real.max()) if tangent.size else None
+        tolerance = (
+            np.linalg.norm(tangent, ord=np.inf) * np.finfo(float).eps * size
+            if tangent.size
+            else 0.0
+        )
+        stable = "unresolved"
+        active_coordinates = np.linalg.norm(basis, axis=1) > np.finfo(float).eps * size
+        interior = bool(np.all(x[active_coordinates] > 1e-13))
+        if residual_info["residual_within_tolerance"] and dominant is not None and interior:
+            if dominant > tolerance:
+                stable = "locally_unstable"
+            elif dominant < -tolerance:
+                stable = "locally_attracting"
+        result["_steady_linearization"] = dict(
+            status=stable,
+            dominant_real_eigenvalue_s_inv=dominant,
+            interior_of_reachable_subspace=interior,
+            conservation_rank=size - basis.shape[1],
+            conservation_projection=dict(
+                zip(net.initial, (x0 - basis @ (basis.T @ x0)).tolist(), strict=True)
+            ),
+        )
+    return result

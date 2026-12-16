@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from chem_compute_core.file_output import write_new_bytes
+from chem_compute_core.file_output import publish_new_bytes, write_new_bytes
 from chem_compute_core.runtime_support import quote_linux
 
 from chem_compute_ops import project_task_store as _store
@@ -86,13 +86,18 @@ def _reserve_action(
     directory, _ = task_directory(arguments)
     directory.mkdir(parents=True, exist_ok=True)
     reservation = directory / f"{action}-{job_id}.reservation"
-    intent = {"job_id": job_id, "run_id": run_id, "status": "dispatch_reserved",
-              "scheduler_request_sent": None, "scheduler_accepted": None}
+    action_lock = directory / f"scheduler-action-{job_id}"
+    intent = {"job_id": job_id, "run_id": run_id, "status": "pre_dispatch",
+              "scheduler_request_sent": False, "scheduler_accepted": None}
     if settings:
         intent["settings"] = settings
     try:
-        with project_file_lock(reservation):
-            write_new_bytes(reservation, json.dumps(intent, sort_keys=True).encode())
+        with project_file_lock(action_lock):
+            for other in ("cancel", "adjust_queue"):
+                other_path = directory / f"{other}-{job_id}.reservation"
+                if other != action and (other_path.exists() or other_path.is_symlink()):
+                    return None
+            publish_new_bytes(reservation, json.dumps(intent, sort_keys=True).encode())
     except FileExistsError:
         return None
     return reservation
@@ -105,7 +110,8 @@ def _retain_action_receipt(reservation: Path, result: dict[str, Any]) -> None:
     receipt = {k: result[k] for k in ("job_id", "run_id", "status", "settings",
                                       "scheduler_request_sent", "scheduler_accepted") if k in result}
     try:
-        replace_text(reservation, json.dumps(receipt, sort_keys=True))
+        with project_file_lock(reservation.parent / f"scheduler-action-{receipt['job_id']}"):
+            replace_text(reservation, json.dumps(receipt, sort_keys=True))
     except OSError:
         result.setdefault("warnings", []).append("scheduler_recovery_receipt_not_saved")
 
@@ -124,11 +130,29 @@ def _recovery_receipt(path: Path, job: str, action: str) -> dict[str, Any] | Non
     return receipt
 
 
-def _release_action(path: Path, job: str, action: str, run_id: str) -> None:
-    with project_file_lock(path):
+def _arm_action(path: Path, job: str, action: str, run_id: str) -> bool:
+    from chem_compute_ops.project_layout import replace_text
+
+    with project_file_lock(path.parent / f"scheduler-action-{job}"):
         current = _recovery_receipt(path, job, action)
-        if current and current.get("run_id") == run_id:
+        if not current or current.get("run_id") != run_id or current.get("status") != "pre_dispatch":
+            return False
+        current.update(status="dispatch_reserved", scheduler_request_sent=None)
+        replace_text(path, json.dumps(current, sort_keys=True))
+    return True
+
+
+def _release_action(
+    path: Path, job: str, action: str, run_id: str, *, expected_status: str | None = None
+) -> bool:
+    with project_file_lock(path.parent / f"scheduler-action-{job}"):
+        current = _recovery_receipt(path, job, action)
+        if current and current.get("run_id") == run_id and (
+            expected_status is None or current.get("status") == expected_status
+        ):
             path.unlink(missing_ok=True)
+            return True
+    return False
 
 
 class _ProjectTaskActions:
@@ -408,12 +432,20 @@ class _ProjectTaskActions:
 
     def reconcile(self, arguments: dict[str, Any]) -> Any:
         arguments, record = hydrate_task(arguments)
+        if arguments.get("execute") is True and not (record or {}).get("job_ids"):
+            from chem_compute_ops.project_task_tracking import release_undispatched_submission
+
+            directory, _ = task_directory(arguments)
+            if recovered := release_undispatched_submission(arguments, directory / "submit-reservation"):
+                return recovered
         if not record:
             return self.missing_task(arguments, action="reconcile")
         workdir = str(arguments.get("remote_workdir") or "")
         if not workdir.startswith("/") or ".." in Path(workdir).parts:
             return self.blocked("remote_workdir_invalid")
         scheduler_workdir = record.get("context", {}).get("scheduler_workdir") or workdir
+        if not scheduler_workdir.startswith("/") or ".." in Path(scheduler_workdir).parts:
+            return self.blocked("scheduler_workdir_invalid")
         array_index = record.get("context", {}).get("array_task_index")
         if array_index is not None and (type(array_index) is not int or not 0 <= array_index < 100):
             return self.blocked("array_task_index_invalid")
@@ -457,7 +489,13 @@ class _ProjectTaskActions:
         if any(not re.fullmatch(r"\d+(?:_\d+)?", job) for job in indexed_jobs):
             return self.blocked("indexed_job_id_invalid")
         search_jobs = ",".join(indexed_jobs)
-        queue = 'squeue --noheader --array --user="$(id -un)" --format="%i|%Z|%V"'
+        reservations = {}
+        for job in record.get("job_ids", []):
+            for action in ("cancel", "adjust_queue"):
+                marker = directory / f"{action}-{job}.reservation"
+                if receipt := _recovery_receipt(marker, job, action):
+                    reservations[(job, action)] = (marker, receipt)
+        queue = 'squeue --local --noheader --array --user="$(id -un)" --format="%i|%Z|%V"'
         if search_jobs:
             queue += f" --jobs={search_jobs}"
         command += "\n" + "\n".join((
@@ -468,7 +506,7 @@ class _ProjectTaskActions:
         ))
         if indexed_jobs:
             for job in indexed_jobs:
-                if (directory / f"adjust_queue-{job}.reservation").is_file():
+                if (job, "adjust_queue") in reservations:
                     command += (
                         f"\nscontrol show job {job} -o | "
                         "awk '{for(i=1;i<=NF;i++) if ($i ~ /^(Priority|Nice|Partition)=/) "
@@ -476,7 +514,7 @@ class _ProjectTaskActions:
                     )
             command += "\n" + "\n".join(
                 [
-                    f"if accounting=$(sacct -n -P -j {search_jobs} --duplicates --format={accounting_fields}); then",
+                    f"if accounting=$(sacct -n -P -j {search_jobs} --local --duplicates --format={accounting_fields}); then",
                     "printf '%s\\n' \"$accounting\" | sed 's/^/ACCOUNT|/'",
                     "else echo ACCOUNTING_UNAVAILABLE; fi",
                 ]
@@ -484,13 +522,19 @@ class _ProjectTaskActions:
         else:
             command += '\nif test -n "$lock_job"; then\n' + "\n".join(
                 [
-                    f'if accounting=$(sacct -n -P -j "$lock_job" --duplicates --format={accounting_fields}); then',
+                    f'if accounting=$(sacct -n -P -j "$lock_job" --local --duplicates --format={accounting_fields}); then',
                     "printf '%s\\n' \"$accounting\" | sed 's/^/ACCOUNT|/'",
                     "else echo ACCOUNTING_UNAVAILABLE; fi\nfi",
                 ]
             )
         if arguments.get("execute") is not True:
             return {"status": "planned", "remote_command": command, "retry_permitted": False}
+        released = []
+        for (job, action), (marker, receipt) in reservations.items():
+            if receipt.get("status") == "pre_dispatch" and _release_action(
+                marker, job, action, receipt["run_id"], expected_status="pre_dispatch"
+            ):
+                released.append({"job_id": job, "action": action, "run_id": receipt["run_id"]})
         execution = self.executor(
             target=arguments.get("target"),
             remote_command="bash -lc " + quote_linux(command),
@@ -535,7 +579,10 @@ class _ProjectTaskActions:
                 if "HISTORICAL_JOB_OWNER_MISMATCH" in str(execution.get("stderr") or "")
                 else "scheduler_reconciliation_failed"
             )
-            return {**self.blocked(reason), "execution": execution}
+            return {**self.blocked(reason), "execution": execution, "released_unsent_actions": released}
+        if execution.get("stdout_truncated"):
+            return {**self.blocked("scheduler_reconciliation_output_truncated"),
+                    "next_action": "reconcile", "released_unsent_actions": released}
         if actual != workdir:
             return {**self.blocked("scheduler_reconciliation_workdir_mismatch"), "execution": execution}
         expected_owner = historical_job.get("owner") or (record.get("scheduler_identity") or {}).get("owner") or owner
@@ -555,11 +602,13 @@ class _ProjectTaskActions:
             for job, rows in accounting_rows.items()
             if rows and (row := rows[0]) and expected_owner and row[2:4] == [expected_owner, scheduler_workdir]
         }
+        replaced_active_jobs = set()
         for job, raw in queue_rows:
             scheduler_path, _, submit_time = raw.partition("|")
             if scheduler_path != scheduler_workdir or not re.fullmatch(r"\d+(?:_\d+)?", job):
                 continue
             if (expected_time := self.submit_time(record, job)) and expected_time != submit_time:
+                replaced_active_jobs.add(job)
                 continue
             if indexed_jobs and job not in indexed_jobs:
                 continue
@@ -568,6 +617,12 @@ class _ProjectTaskActions:
             if not indexed_jobs and array_index is None and scheduler_workdir != workdir:
                 continue
             matches.append(job)
+        # Slurm resets Submit on requeue. An older terminal row and an active
+        # row for the same ID/path cannot identify the current allocation.
+        for job in replaced_active_jobs:
+            accounting.pop(job, None)
+        queue_unavailable = "QUEUE_UNAVAILABLE" in str(execution.get("stdout") or "").splitlines()
+        accounting_unavailable = "ACCOUNTING_UNAVAILABLE" in str(execution.get("stdout") or "").splitlines()
         if not indexed_jobs and len(set(matches)) > 1:
             return {**self.blocked("scheduler_reconciliation_ambiguous_jobs"),
                     "matching_active_job_ids": matches, "submission_uncertain": True}
@@ -583,7 +638,12 @@ class _ProjectTaskActions:
             "job_ids": indexed_jobs or matches,
             "matching_active_job_ids": matches,
             "accounting": accounting,
+            "allocation_conflict_job_ids": sorted(replaced_active_jobs),
+            "queue_unavailable": queue_unavailable,
+            "accounting_unavailable": accounting_unavailable,
+            "released_unsent_actions": released,
             "scheduler_terminal_confirmed": bool(indexed_jobs) and not matches
+            and not queue_unavailable
             and all(
                 accounting.get(job, {}).get("state", "").split(" ", 1)[0]
                 in {
@@ -606,23 +666,24 @@ class _ProjectTaskActions:
         }
         if matches or accounting:
             repaired = {}
-            for job in set(matches) | set(accounting):
-                if not re.fullmatch(r"\d+(?:_\d+)?", job):
+            observed_jobs = set(matches) | set(accounting)
+            for (job, action), (marker, before) in reservations.items():
+                if job not in observed_jobs or before.get("status") == "pre_dispatch":
                     continue
-                for action in ("cancel", "adjust_queue"):
-                    marker = directory / f"{action}-{job}.reservation"
-                    if receipt := _recovery_receipt(marker, job, action):
-                        if action == "adjust_queue":
-                            settings = receipt.get("settings")
-                            if not isinstance(settings, dict) or not settings:
-                                continue
-                            observed = observed_settings.get(job, {}) if job in matches else {}
-                            receipt["observed_settings"] = observed
-                            receipt["settings_confirmed"] = (
-                                all(str(value) == observed[key] for key, value in settings.items())
-                                if settings.keys() <= observed.keys() else None
-                            )
-                        repaired[f"{action}:{job}"] = receipt
+                receipt = _recovery_receipt(marker, job, action)
+                if not receipt or receipt["run_id"] != before["run_id"]:
+                    continue
+                if action == "adjust_queue":
+                    settings = receipt.get("settings")
+                    if not isinstance(settings, dict) or not settings:
+                        continue
+                    observed = observed_settings.get(job, {}) if job in matches else {}
+                    receipt["observed_settings"] = observed
+                    receipt["settings_confirmed"] = (
+                        all(str(value) == observed[key] for key, value in settings.items())
+                        if settings.keys() <= observed.keys() else None
+                    )
+                repaired[f"{action}:{job}"] = receipt
             if repaired:
                 result["scheduler_action_receipts"] = repaired
             _record_outcome(arguments, "reconcile", record, result)
@@ -685,7 +746,9 @@ class _ProjectTaskActions:
         if requested not in jobs or not re.fullmatch(r"\d+(?:_\d+)?", requested):
             return self.blocked("indexed_job_id_required")
         workdir = str(arguments.get("remote_workdir") or "")
-        remote_root = str(arguments.get("remote_root") or "")
+        remote_root = str((record.get("context") or {}).get("remote_root") or "")
+        if arguments.get("remote_root") != remote_root:
+            return self.blocked("task_context_conflict:remote_root")
         scheduler_workdir = str(record.get("context", {}).get("scheduler_workdir") or workdir)
         if not workdir.startswith("/") or not remote_root.startswith("/") or workdir == remote_root:
             return self.blocked("remote_project_scope_required")
@@ -724,6 +787,10 @@ class _ProjectTaskActions:
                 "remote_command": command,
                 "side_effects_executed": False,
             }
+        if record.get("scheduler_terminal_confirmed"):
+            return {"status": "skipped", "job_id": requested, "scheduler_request_sent": False,
+                    "scheduler_terminal_confirmed": True, "side_effects_executed": False,
+                    "retry_permitted": False}
         directory, _ = task_directory(arguments)
         if (directory / f"cancel-{requested}.reservation").exists():
             return self._pending_action(requested)
@@ -787,15 +854,23 @@ class _ProjectTaskActions:
             if reservation is None:
                 return self._pending_action(requested)
             try:
-                started = (
-                    record_project_execution({**record_args, "event": "started"}) if project_lease
-                    else authorization_record_execution({**record_args, "status": "started"})
-                )
+                current = latest_task(arguments) or {}
+                if _calculation_id(current) != _calculation_id(record) or any(
+                    current.get(key) != record.get(key) for key in ("scheduler_identity", "historical_job")
+                ) or current.get("scheduler_terminal_confirmed"):
+                    started = self.blocked("task_context_changed_during_operation")
+                else:
+                    started = (
+                        record_project_execution({**record_args, "event": "started"}) if project_lease
+                        else authorization_record_execution({**record_args, "status": "started"})
+                    )
             except Exception as exc:
                 started = {**self.blocked("scheduler_action_start_not_saved"), "recording_error": type(exc).__name__}
             if started.get("status") != "ok":
                 _release_action(reservation, requested, "cancel", run_id)
                 return {**started, "scheduler_request_sent": False}
+            if not _arm_action(reservation, requested, "cancel", run_id):
+                return self._pending_action(requested)
             execution = self._scheduler_request(
                 target=arguments.get("target"),
                 remote_command="bash -lc " + quote_linux(command),
@@ -899,6 +974,9 @@ class _ProjectTaskActions:
         result = {"status": "planned", "job_id": job_id, "settings": settings}
         if arguments.get("execute") is not True:
             return {**result, "side_effects_executed": False}
+        if record.get("scheduler_terminal_confirmed"):
+            return {**self.blocked("scheduler_job_already_terminal"), "job_id": job_id,
+                    "scheduler_request_sent": False, "scheduler_terminal_confirmed": True}
 
         expected_time = self.submit_time(record, job_id)
         queue_format = "%i|%u|%Z|%T" + ("|%V" if expected_time else "")
@@ -955,7 +1033,9 @@ class _ProjectTaskActions:
                     repaired.get("run_id") == previous.get("run_id") or not previous
                 ) and repaired.get("settings_confirmed") is True:
                     previous = repaired
-                if _calculation_id(current) != _calculation_id(record):
+                if _calculation_id(current) != _calculation_id(record) or any(
+                    current.get(key) != record.get(key) for key in ("scheduler_identity", "historical_job")
+                ) or current.get("scheduler_terminal_confirmed"):
                     started = self.blocked("task_context_changed_during_operation")
                 elif (
                     previous.get("job_id") == job_id and previous.get("settings") == settings
@@ -979,6 +1059,8 @@ class _ProjectTaskActions:
             if started.get("status") != "ok":
                 _release_action(reservation, job_id, "adjust_queue", run_id)
                 return {**started, "scheduler_request_sent": False}
+            if not _arm_action(reservation, job_id, "adjust_queue", run_id):
+                return self._pending_action(job_id)
             execution = self._scheduler_request(
                 target=target,
                 remote_command="bash -lc " + quote_linux(command),

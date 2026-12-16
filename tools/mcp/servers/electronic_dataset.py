@@ -16,6 +16,7 @@ from chem_compute_vasp.electronic_descriptors import (
     file_stamp,
     incremental_digest,
     ordered_map,
+    selected_atom_indices,
     unchanged,
 )
 
@@ -39,6 +40,43 @@ def sampled_sites(source, sites):
         [source["fractional"][atom - 1] for atom in indices],
         {name: [position[atom] for atom in atoms] for name, atoms in (sites or {}).items()},
     )
+
+
+def companion_sites(source, provenance, selections):
+    """Resolve the geometry of a site independently of its projection availability."""
+    observed = {(r["site"], r["orbital"]): r for r in provenance}
+    sites, failures, ambiguous = {}, {}, set()
+    if source is None:
+        return sites, list(observed.values()), failures, ambiguous
+    symbols = source["symbols"]
+    for selection in selections:
+        site, orbital = selection["site"], selection["orbital"]
+        if orbital == "total":
+            continue
+        name = quote(site, safe="").replace(".", "%2E")
+        try:
+            if selection.get("mapped"):
+                atoms = source.get("site_atoms", {}).get(site)
+                if not atoms:
+                    raise ValueError("site_map_missing")
+                selection = dict(selection, atoms=atoms)
+            atoms = selected_atom_indices(symbols, selection)
+        except ValueError as exc:
+            failures[name] = str(exc)
+            continue
+        observed.setdefault((site, orbital), {
+            "site": site, "orbital": orbital, "atoms": atoms,
+            "species": [symbols[atom - 1] for atom in atoms],
+        })
+        canonical = sorted(atoms)
+        if sites.setdefault(name, canonical) != canonical:
+            ambiguous.add(name)
+            failures[name] = "ambiguous_site_atoms"
+    for name in ambiguous:
+        sites.pop(name)
+    return sites, list(observed.values()), failures, ambiguous
+
+
 COMPRESSED_GRIDS = {"CHGCAR", "AECCAR0", "AECCAR2", "CHGDIFF", "ELFCAR", "LOCPOT"}
 
 
@@ -201,12 +239,32 @@ def site_properties(component, path, source, spec, sites, details=None):
         arrays = {"bader_basin": data["basin_electrons"]}
         if details is not None and data["vacuum_e"] is not None:
             details["bader_total_e"] = math.fsum(data["basin_electrons"]) + data["vacuum_e"]
-        if "valence_e" in spec:
-            if any(v <= 0 or not math.isfinite(v) for v in spec["valence_e"]):
-                raise ValueError("invalid_valence")
+        valences = spec.get("valence_e")
+        recorded = source.get("atom_valence_e")
+        if valences is None:
+            valence_issue = "bader_valence_not_declared"
+        elif len(valences) != len(source["symbols"]):
+            valence_issue = "bader_valence_atom_count_mismatch"
+        elif any(v <= 0 or not math.isfinite(v) for v in valences):
+            valence_issue = "invalid_valence"
+        elif recorded is not None and any(
+            abs(expected - actual) > 1e-5 for expected, actual in zip(recorded, valences, strict=True)
+        ):
+            valence_issue = "bader_valence_vasprun_mismatch"
+        else:
+            valence_issue = None
             arrays["bader_net"] = [
-                v - q for v, q in zip(spec["valence_e"], data["basin_electrons"], strict=True)
+                v - q for v, q in zip(valences, data["basin_electrons"], strict=True)
             ]
+        if details is not None:
+            evidence = details["bader"] = {
+                "valence_source": "vasprun.xml.atominfo" if recorded is not None else "declared",
+                "valence_status": valence_issue or ("matched" if recorded is not None else "unverified"),
+            }
+            if valence_issue:
+                evidence["feature_issues"] = {site + ".bader_net": valence_issue for site in sites}
+            if source.get("atom_valence_issue"):
+                evidence["source_issue"] = source["atom_valence_issue"]
     else:
         arrays = {"moment": moments(path, source, spec.get("outcar_sha256"))}
         if details is not None:
@@ -300,6 +358,13 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
         raise ValueError("lobster_fermi_mismatch")
     if result["spin_polarized"] != (source["method"]["ISPIN"] == 2):
         raise ValueError("bond_spin_mismatch")
+    if len(spilling) != (2 if result["spin_polarized"] else 1):
+        raise ValueError("lobster_spilling_spin_count_mismatch")
+    charge_spilling = quality.get("charge_spilling_by_occurrence_percent", [])
+    if charge_spilling and (
+        len(charge_spilling) != len(spilling) or any(v < 0 or not math.isfinite(v) for v in charge_spilling)
+    ):
+        raise ValueError("invalid_charge_spilling_evidence")
     record = result["list_record"]
     ids = result["sites_1based"]
     if (
@@ -365,6 +430,7 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
         "length_angstrom": float(length),
         "translation": record["translation"],
         "spilling_percent": quality["spilling_by_occurrence_percent"],
+        "charge_spilling_percent": charge_spilling,
         **({"_spectrum": result} if spec.get("spectra") else {}),
         "reference": "LOBSTER Fermi",
         "fermi_ev": result["fermi_ev"],
@@ -470,7 +536,7 @@ def bond_component(directory, component, before, context, stamps, cache):
         unchanged(stamps)
         return json.dumps(parsed, allow_nan=False)
 
-    parsed = json.loads(cache.get(["lobster_curves.v1", str(directory), component, before, labels], read))
+    parsed = json.loads(cache.get(["lobster_curves.v2", str(directory), component, before, labels], read))
     if "bond_labels" in spec:
         values, detail = bond_set(directory, source, spec, sites, component, parsed=parsed)
     else:
@@ -609,11 +675,10 @@ CHARGE_SIDE_UNITS = {
 }
 
 
-def charge_dipole(profile, structure, surface, options, neutral):
+def charge_dipole(profile, lattice, ion_c, volume, surface, options, neutral):
     """First moment of physical charge difference on a declared slab branch."""
     import numpy as np
 
-    lattice = structure.lattice.matrix
     normal = np.cross(*lattice[:2])
     normal /= np.linalg.norm(normal)
     if normal @ lattice[2] < 0:
@@ -622,8 +687,8 @@ def charge_dipole(profile, structure, surface, options, neutral):
     origin, sign = surface["origin_c"], surface["axis_sign"]
     n = len(profile)
     position = ((np.arange(n) / n - origin) * sign) % 1
-    cut_density = float(np.max(np.abs(profile[[position.argmin(), position.argmax()]])) / structure.volume)
-    ion_height = ((structure.frac_coords[:, 2] - origin) * sign) % 1
+    cut_density = float(np.max(np.abs(profile[[position.argmin(), position.argmax()]])) / volume)
+    ion_height = ((np.asarray(ion_c) - origin) * sign) % 1
     clearance = float(min(ion_height.min(), 1 - ion_height.max()) * height)
     reason = None
     if neutral is not True:
@@ -669,18 +734,13 @@ def charge_dipole(profile, structure, surface, options, neutral):
     }
 
 
-def site_grid(path, src, sites, component, tolerance=None, spec=None):
+def reduce_site_grid(path, src, coordinates, component, parts, policy, planar):
     from contextlib import ExitStack
 
     from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
 
     from servers.electronic_survey import validate_fragment, validate_partition
 
-    dipole = (spec or {}).get("charge_dipole") if component == "chgdiff" else None
-    if not sites and dipole is None:
-        raise ValueError("site_selection_required")
-    parts = (spec or {}).get("density_parts", [])
-    coordinates, slots = sampled_sites(src, sites)
     with ExitStack() as stack:
         streams = [stack.enter_context(open_grid(path))]
         structure, shape = read_grid_header(streams[0])
@@ -692,23 +752,56 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
             fragment, grid = read_grid_header(stream)
             validate_fragment(structure, fragment, part["atoms"])
             if grid != shape:
-                if spec.get("grid_policy") == "periodic_fourier":
+                if policy == "periodic_fourier":
                     if path.suffix.lower() == ".gz" or any(p["file"].lower().endswith(".gz") for p in parts):
                         raise ValueError("compressed_grid_requires_exact_shape")
-                    return resampled_site_grid(path, src, sites, component, tolerance, spec)
+                    return None
                 raise ValueError("grid_shape_mismatch")
             streams.append(stream)
         reduced = reduce_grid(
             streams, shape, coordinates,
-            difference=component == "chgdiff", elf=component == "elf",
-            planar=component == "chgdiff" and bool(dipole or (spec or {}).get("grid_profiles")),
+            difference=component == "chgdiff", elf=component == "elf", planar=planar,
         )
     counts = reduced["component_counts"]
     if component == "elf" and counts != [1]:
         raise ValueError("scalar_elf_required")
-    profile = reduced["profile"]
-    samples = reduced["sites"]
-    meta = {"grid": list(shape), "sampling": "periodic trilinear site mean", "reader": "streaming"}
+    reduced.update(
+        grid=list(shape), volume=structure.volume, sites=reduced["sites"].tolist(),
+        profile=reduced["profile"].tolist() if planar else None,
+        lattice=structure.lattice.matrix.tolist() if planar else None,
+        ion_c=structure.frac_coords[:, 2].tolist() if planar else None,
+    )
+    return reduced
+
+
+def site_grid(path, src, sites, component, tolerance=None, spec=None, *, cache=None, digests=(), stamps=()):
+    import numpy as np
+
+    spec = spec or {}
+    dipole = spec.get("charge_dipole") if component == "chgdiff" else None
+    if not sites and dipole is None:
+        raise ValueError("site_selection_required")
+    parts = spec.get("density_parts", [])
+    policy = spec.get("grid_policy", "exact")
+    planar = component == "chgdiff" and bool(dipole or spec.get("grid_profiles"))
+    coordinates, slots = sampled_sites(src, sites)
+    if cache is None:
+        reduced = reduce_site_grid(path, src, coordinates, component, parts, policy, planar)
+    else:
+        def compute():
+            raw = reduce_site_grid(path, src, coordinates, component, parts, policy, planar)
+            unchanged(stamps)
+            return json.dumps(raw, allow_nan=False)
+
+        reduced = json.loads(cache.get(
+            ["site_grid.v1", component, digests, src["source_sha256"], coordinates, parts, policy, planar],
+            compute, count=False,
+        ))
+    if reduced is None:
+        return resampled_site_grid(path, src, sites, component, tolerance, spec)
+    shape = reduced["grid"]
+    samples = np.asarray(reduced["sites"], dtype=float)
+    meta = {"grid": shape, "sampling": "periodic trilinear site mean", "reader": "streaming"}
     extra_values = {}
     if component == "chgdiff":
         integral = reduced["difference_integral"]
@@ -722,17 +815,19 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
             accumulation_e=reduced["accumulation"], depletion_e=reduced["depletion"],
             neutrality_tolerance_e=tolerance, neutral=neutral,
         )
-        if (spec or {}).get("grid_profiles"):
-            meta["planar_average_e_per_angstrom3"] = (profile / structure.volume).tolist()
+        if planar:
+            profile = np.asarray(reduced["profile"], dtype=float)
+        if spec.get("grid_profiles"):
+            meta["planar_average_e_per_angstrom3"] = (profile / reduced["volume"]).tolist()
         if dipole is not None:
             meta["dipole"] = charge_dipole(
-                profile, structure, spec["surface"], dipole, neutral
+                profile, reduced["lattice"], reduced["ion_c"], reduced["volume"], spec["surface"], dipole, neutral
             )
             extra_values[CHARGE_DIPOLE] = meta["dipole"]["value"]
             extra_values.update(meta["dipole"].get("side_features", {}))
         if neutral is False:
             return {**extra_values, **{site + ".chgdiff": None for site in sites}}, meta
-        samples = samples / structure.volume
+        samples /= reduced["volume"]
     extra_values.update({
         site + "." + component: float(samples[ids].mean())
         for site, ids in slots.items()
@@ -781,7 +876,8 @@ def resampled_site_grid(path, src, sites, component, tolerance, spec):
         meta["neutral"] = None if tolerance is None else abs(meta["integral_e"]) <= tolerance
         if dipole := spec.get("charge_dipole"):
             meta["dipole"] = charge_dipole(
-                data.mean(axis=(0, 1)), obj.structure, spec["surface"],
+                data.mean(axis=(0, 1)), obj.structure.lattice.matrix,
+                obj.structure.frac_coords[:, 2], obj.structure.volume, spec["surface"],
                 dipole, meta["neutral"],
             )
             extra_values[CHARGE_DIPOLE] = meta["dipole"]["value"]
@@ -886,6 +982,21 @@ def _shard_manifest(path, stamp, expected_sha256):
     return samples
 
 
+def shard_layout(samples, size):
+    ids = [sample["id"] for sample in samples]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate_sample_in_shard_layout")
+    return hashlib.sha256(json.dumps(
+        ["electronic.shards.v1", size, [(sample["id"], sample["path"]) for sample in samples]],
+        ensure_ascii=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+
+
+@lru_cache(maxsize=32)
+def manifest_layout(path, stamp, expected_sha256, size):
+    return shard_layout(_shard_manifest(path, stamp, expected_sha256), size)
+
+
 def read_shard_manifest(root, reference, shard, schema):
     from jsonschema import Draft202012Validator
 
@@ -896,39 +1007,36 @@ def read_shard_manifest(root, reference, shard, schema):
         stamp = file_stamp(path)
         if not 0 < stamp[2] <= _SHARD_MANIFEST_LIMIT:
             raise ValueError("observation_shard_manifest_size_limit")
-        samples = _shard_manifest(path, stamp, reference["source_sha256"].lower())
+        digest = reference["source_sha256"].lower()
+        samples = _shard_manifest(path, stamp, digest)
+        if len(samples) > schema["maxItems"]:
+            raise ValueError("observation_shard_manifest_sample_count")
+        size = shard["size"]
+        start = shard["index"] * size
+        validator = Draft202012Validator(schema["items"])
+        if any(not validator.is_valid(sample) for sample in samples[start:start + size]):
+            raise ValueError("observation_shard_manifest_invalid_sample")
+        layout = manifest_layout(path, stamp, digest, size)
         unchanged([(path, stamp)])
     except OSError as exc:
         raise ValueError("observation_shard_manifest_unreadable") from exc
-    if len(samples) > schema["maxItems"]:
-        raise ValueError("observation_shard_manifest_sample_count")
-    size = shard["size"]
-    start = shard["index"] * size
-    validator = Draft202012Validator(schema["items"])
-    if any(not validator.is_valid(sample) for sample in samples[start:start + size]):
-        raise ValueError("observation_shard_manifest_invalid_sample")
-    return samples
+    return samples, layout
 
 
-def observation_shard(root, batch, config, shard, *, cache=None):
+def observation_shard(root, batch, config, shard, *, cache=None, layout=None):
     """Limit source evaluation to one slice of the ordered request."""
     samples = batch["samples"]
-    ids = [sample["id"] for sample in samples]
-    if len(set(ids)) != len(ids):
-        raise ValueError("duplicate_sample_in_shard_layout")
     index, size = shard["index"], shard["size"]
     start = index * size
-    if start >= len(ids):
-        raise ValueError("observation_shard_index_outside_layout")
     if "study" in config or "paired_training" in config:
         raise ValueError("observation_shards_require_separate_study_and_training")
-    layout = hashlib.sha256(json.dumps(
-        ["electronic.shards.v1", size, [(sample["id"], sample["path"]) for sample in samples]],
-        ensure_ascii=True, separators=(",", ":"),
-    ).encode()).hexdigest()
+    if layout is None:
+        layout = shard_layout(samples, size)
     expected = shard.get("expected_layout_sha256")
     if expected and expected.lower() != layout:
         return {"status": "blocked", "reason": "observation_shard_layout_changed", "layout_sha256": layout}
+    if start >= len(samples):
+        raise ValueError("observation_shard_index_outside_layout")
     selected = samples[start:start + size]
     keys = [sample["id"] for sample in selected]
     files = config["files"]
@@ -1067,6 +1175,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         key = prov["id"]
         spec = config["files"].get(key, {})
         row = dict(zip(export["feature_columns"], raw, strict=True))
+        source = sources.get(key)
+        sites, resolved, site_issues, ambiguous = companion_sites(source, prov["resolved_sites"], batch["selections"])
         record = {
             "issues": {},
             "hashes": {},
@@ -1075,9 +1185,12 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "source_sha256": prov["source_sha256"],
             "task_id": prov.get("task_id"),
             "fermi_ev": prov["fermi_ev"],
-            "resolved_sites": prov["resolved_sites"],
+            "resolved_sites": resolved,
         }
-        source = sources.get(key)
+        if site_issues:
+            record["site_issues"] = site_issues
+        if ambiguous:
+            record["issues"]["mapping"] = "ambiguous_site_atoms"
         static = None
         static_stamps = ()
         verified_grids = {}
@@ -1101,17 +1214,6 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 }
             except (KeyError, OSError, ValueError) as exc:
                 record["issues"]["static_evidence"] = str(exc)[:120]
-        sites = {
-            quote(r["site"], safe="").replace(".", "%2E"): r["atoms"]
-            for r in prov["resolved_sites"]
-            if r["atoms"]
-        }
-        for r in prov["resolved_sites"]:
-            name = quote(r["site"], safe="").replace(".", "%2E")
-            if r["atoms"] and sites[name] != r["atoms"]:
-                record["issues"]["mapping"] = "ambiguous_site_atoms"
-                sites = {}
-                break
         projected = None
         if quantities & {"epsilon_real", "epsilon_imag", "absorption"} and "polarization" in config["spectra"] and key in sources:
             from chem_compute_vasp.electronic_bands import batch as band_batch
@@ -1142,7 +1244,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             meta["ordered_elements"] = observed
             if len(observed) != len(ids) or observed != ads["species"]:
                 record["issues"]["adsorption"] = "adsorbate_element_order_mismatch"
-            elif ads["site_label"] not in {s["site"] for s in prov["resolved_sites"]}:
+            elif ads["site_label"] not in {s["site"] for s in resolved}:
                 record["issues"]["adsorption"] = "site_label_unresolved"
         for component in components:
             try:
@@ -1271,7 +1373,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 context = json.dumps(
                     [
                         {
-                            k: src[k]
+                            k: src.get(k)
                             for k in (
                                 "symbols",
                                 "fractional",
@@ -1281,7 +1383,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                                 "method",
                                 "output_parameters",
                             )
-                        },
+                        } | ({"atom_valence_e": src.get("atom_valence_e"), "atom_valence_issue": src.get("atom_valence_issue")} if component == "bader" else {}),
                         sites,
                         subset,
                     ],
@@ -1308,11 +1410,21 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                             cache=cache, stamp=stamps[0],
                         )
                         return json.dumps([values, {"platforms": platforms}], allow_nan=False)
+                    if cache and component in {"chgdiff", "elf"}:
+                        cache_activity.component_hit = False
+                        source_geometry, atom_sites, controls = json.loads(context)
+                        values, field = site_grid(
+                            stamps[0][0], source_geometry, atom_sites, component,
+                            controls.get("neutrality_tolerance_e"), controls,
+                            cache=cache, digests=list(before.items()), stamps=stamps,
+                        )
+                        unchanged(stamps)
+                        return json.dumps([values, {component: field}], allow_nan=False)
                     return component_result(
                         directory, component, tuple(before.items()), context, stamps
                     )
 
-                cache_version = "companion.v15" if component in {"cohp", "coop"} else "companion.v14"
+                cache_version = "companion.v16" if component in {"bader", "cohp", "coop"} else "companion.v14"
                 values, extra = json.loads(
                     cache.get([cache_version, component, before, context], compute)
                     if cache
@@ -1428,6 +1540,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         cells[feature] = dipole_reason
                 component = feature_source[feature]
                 feature_issue = audit[key].get(component, {}).get("feature_issues", {}).get(feature)
+                if component in {"bader", "ddec", "moments", "elf", "chgdiff", "locpot"} and not feature_issue:
+                    feature_issue = audit[key].get("site_issues", {}).get(feature.rsplit(".", 1)[0])
                 if feature_issue:
                     cells[feature] = feature_issue
                 cells.setdefault(
@@ -1668,7 +1782,22 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             resolved = [
                 r for r in sites if r["site"] == site and (not orbital or r["orbital"] == orbital)
             ]
-            indices = bond_data.get("indices", sorted({i for r in resolved for i in r["atoms"]}))
+            indices = sorted({i for r in resolved for i in r["atoms"]})
+            resolved_sites = sorted({r["site"] for r in resolved})
+            spin = parts[3] if dos_column else ""
+            translation = None
+            if bond_data:
+                if name.startswith("bond_set."):
+                    members = sorted(bond_data.get("members", []), key=lambda member: member["label"])
+                    indices = sorted({atom for member in members for atom in member["indices"]})
+                    resolved_sites = sorted({label for member in members for label in member["sites"]})
+                    translation = [member["translation"] for member in members]
+                    spin = parts[-2]
+                else:
+                    indices = bond_data.get("indices", indices)
+                    resolved_sites = bond_data.get("sites", resolved_sites)
+                    translation = bond_data.get("translation")
+                    spin = parts[-1]
             source_hash = (
                 audit[key]["source_sha256"]
                 if component in ("dos", "bands", "occupied")
@@ -1691,11 +1820,11 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     component,
                     source_hash,
                     audit[key]["issues"],
-                    bond_data.get("sites", sorted({r["site"] for r in resolved})),
+                    resolved_sites,
                     indices,
                     orbital,
-                    parts[3] if dos_column else parts[-1] if bond_data else "",
-                    bond_data.get("translation"),
+                    spin,
+                    translation,
                     audit[key]["source_sha256"],
                     {
                             f: audit[key]["hashes"].get(f)

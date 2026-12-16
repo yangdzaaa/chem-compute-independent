@@ -1,4 +1,5 @@
 """Collection file identity, same-content reuse, manifest publication and transfer accounting."""
+
 from __future__ import annotations
 
 import hashlib
@@ -119,7 +120,9 @@ def _copy_local_collection_entries(
         assert_no_reparse_path(destination_root, target)
         if target.exists() or target.is_symlink():
             if (
-                source.is_file() and target.is_file() and not target.is_symlink()
+                source.is_file()
+                and target.is_file()
+                and not target.is_symlink()
                 and not target.samefile(source)
                 and target.stat().st_size == source.stat().st_size
                 and _project_facade_readback_file_facts(source)
@@ -144,23 +147,38 @@ def _copy_local_collection_entries(
         _copy_new_download_file(str(source), str(target))
 
 
-def _project_reuse_collected_file(arguments, path, remote_path, name, *, checksum_tool):
+def _project_reuse_collected_file(
+    arguments, path, remote_path, name, *, checksum_tool, remaining=None
+):
     """Reuse exact bytes; a conflicting observation never replaces a final file."""
     if path.is_symlink() or not path.is_file():
         raise ValueError("collection_existing_file_unsafe:" + name)
-    size, digest = _project_facade_readback_file_facts(path)
-    checksum = checksum_tool({
-        "location": "remote", "remote_root": arguments.get("remote_root"),
-        "target": arguments.get("target"), "path": remote_path, "algorithm": "sha256",
-        "timeout_seconds": arguments.get("timeout_seconds") or 600,
-    })
+    size, digest = _project_facade_readback_file_facts(path, remaining=remaining)
+    checksum = checksum_tool(
+        {
+            "location": "remote",
+            "remote_root": arguments.get("remote_root"),
+            "target": arguments.get("target"),
+            "path": remote_path,
+            "algorithm": "sha256",
+            "timeout_seconds": arguments.get("timeout_seconds") or 600,
+            **({"_deadline": arguments["_deadline"]} if "_deadline" in arguments else {}),
+        }
+    )
     fields = str(checksum.get("stdout") or "").split()
     if checksum.get("status") not in {"ok", "completed"} or not fields:
         raise ValueError("collection_remote_hash_unavailable:" + name)
     if fields[0].lower() != digest:
         raise ValueError("collection_existing_content_conflict:" + name)
-    return {"name": name, "path": str(path), "local_path": str(path), "size": size,
-            "local_sha256": digest, "remote_sha256": digest, "transfer_status": "reused"}
+    return {
+        "name": name,
+        "path": str(path),
+        "local_path": str(path),
+        "size": size,
+        "local_sha256": digest,
+        "remote_sha256": digest,
+        "transfer_status": "reused",
+    }
 
 
 def _project_collection_transfer_summary(artifacts):
@@ -168,8 +186,11 @@ def _project_collection_transfer_summary(artifacts):
         "files": len(artifacts),
         "transferred_files": sum(item.get("transfer_status") != "reused" for item in artifacts),
         "reused_files": sum(item.get("transfer_status") == "reused" for item in artifacts),
-        "transferred_bytes": sum(int(item.get("size") or item.get("bytes") or 0)
-                                 for item in artifacts if item.get("transfer_status") != "reused"),
+        "transferred_bytes": sum(
+            int(item.get("size") or item.get("bytes") or 0)
+            for item in artifacts
+            if item.get("transfer_status") != "reused"
+        ),
         "temporary_cleanup": "not_needed",
     }
 
@@ -189,7 +210,9 @@ def _verified_download_for_collection(result, path):
         info = path.lstat()
     except OSError:
         return None
-    if stat.S_ISREG(info.st_mode) and result.get("destination_identity") == _local_file_identity(info):
+    if stat.S_ISREG(info.st_mode) and result.get("destination_identity") == _local_file_identity(
+        info
+    ):
         return info.st_size, digest
     return None
 
@@ -200,15 +223,6 @@ def _project_facade_readback_file_facts(path: Path, *, remaining=None, with_iden
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("collection readback requires a regular file")
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        opened_before = os.fstat(handle.fileno())
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            if remaining is not None:
-                remaining()
-            digest.update(chunk)
-        opened_after = os.fstat(handle.fileno())
-    after = path.lstat()
     identities = (
         "st_dev",
         "st_ino",
@@ -217,14 +231,20 @@ def _project_facade_readback_file_facts(path: Path, *, remaining=None, with_iden
         "st_mtime_ns",
         "st_ctime_ns",
     )
-    if (
-        not stat.S_ISREG(before.st_mode)
-        or not stat.S_ISREG(opened_before.st_mode)
-        or any(getattr(before, key) != getattr(opened_before, key) for key in identities)
-        or not stat.S_ISREG(opened_after.st_mode)
-        or not stat.S_ISREG(after.st_mode)
-        or any(getattr(opened_before, key) != getattr(opened_after, key) for key in identities)
-        or any(getattr(opened_after, key) != getattr(after, key) for key in identities)
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        opened_before = os.fstat(handle.fileno())
+        if any(getattr(before, key) != getattr(opened_before, key) for key in identities):
+            raise ValueError("collection file changed before readback")
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if remaining is not None:
+                remaining()
+            digest.update(chunk)
+        opened_after = os.fstat(handle.fileno())
+    after = path.lstat()
+    if any(getattr(opened_before, key) != getattr(opened_after, key) for key in identities) or any(
+        getattr(opened_after, key) != getattr(after, key) for key in identities
     ):
         raise ValueError("collection file changed during readback")
     facts = opened_after.st_size, digest.hexdigest()

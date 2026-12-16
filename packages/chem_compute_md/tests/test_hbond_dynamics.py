@@ -46,6 +46,31 @@ def test_library():
     )
 
 
+def test_network_counts_builds_each_sampled_pattern_once(monkeypatch):
+    import networkx as nx
+    from chem_compute_md.hbond_dynamics import network_counts
+
+    graph = nx.Graph
+    count = 0
+
+    def create(*args, **kwargs):
+        nonlocal count
+        count += 1
+        return graph(*args, **kwargs)
+
+    monkeypatch.setattr(nx, "Graph", create)
+    graph_sizes = network_counts(
+        {
+            (0, 1): np.tile([0, 1, 1, 1], 1000),
+            (1, 2): np.tile([0, 0, 1, 1], 1000),
+            (3, 4): np.tile([0, 1, 0, 0], 1000),
+        },
+        4000,
+    )
+    assert count == 2
+    np.testing.assert_array_equal(graph_sizes, np.tile([[0, 0], [2, 2], [2, 3], [2, 3]], (1000, 1)))
+
+
 def test_independent_replicas():
     from chem_compute_md.hbond_dynamics import combine
 
@@ -112,3 +137,22 @@ def test_survival_interval_matches_scipy_with_tied_censoring():
     )
     assert survival_from_follow_up([1.0], [])["survival_at_horizon_ci95"] is None
     assert survival_from_follow_up([], [2.0])["survival_at_horizon_ci95"] is None
+
+
+def test_common_residence_horizon_uses_observed_follow_up():
+    from chem_compute_md.time_statistics import survival_from_follow_up
+    from scipy.stats import CensoredData, ecdf
+
+    estimated = survival_from_follow_up(
+        [1.0, 2.0, 5.0], [1.0, 4.0, 6.0], counts=[2, 1, 3], horizon_ps=4
+    )
+    expected = ecdf(CensoredData(uncensored=[1.0, 1.0, 2.0], right=[1.0] + [4.0] * 5)).sf
+    assert estimated["survival_at_horizon"] == pytest.approx(expected.probabilities[-1])
+    assert estimated["restricted_mean_ps"] == pytest.approx(
+        np.diff(expected.quantiles, prepend=0) @ np.r_[1, expected.probabilities[:-1]]
+    )
+    assert estimated["observed_follow_up_limit_ps"] == 6
+    assert estimated["administratively_censored"] == 4
+    missing = survival_from_follow_up([1.0], [3.0], horizon_ps=4)
+    assert missing["restricted_mean_ps"] is None
+    assert missing["status"] == "insufficient_follow_up"

@@ -9,27 +9,59 @@ def network_counts(contacts, frames):
     """Count edges and largest components of the observed donor-acceptor graph."""
     import networkx as nx
 
-    values = np.zeros((frames, 2), dtype=int)
-    for i in range(frames):
-        graph = nx.Graph()
-        graph.add_edges_from(edge for edge, mask in contacts.items() if mask[i])
-        values[i] = (
-            graph.number_of_edges(),
-            max(map(len, nx.connected_components(graph)), default=0),
+    if not contacts:
+        return np.zeros((frames, 2), dtype=int)
+    edges = list(contacts)
+    result = np.empty((frames, 2), dtype=int)
+    chunk = max(1, 2_000_000 // len(edges))
+    for start in range(0, frames, chunk):
+        rows = slice(start, start + chunk)
+        packed = np.packbits(np.column_stack([mask[rows] for mask in contacts.values()]), axis=1)
+        unique, frames_to_pattern = np.unique(packed, axis=0, return_inverse=True)
+        values = np.zeros((len(unique), 2), dtype=int)
+        for i, pattern in enumerate(unique):
+            occupied = np.nonzero(np.unpackbits(pattern, count=len(edges)))[0]
+            if not len(occupied):
+                continue
+            graph = nx.Graph()
+            graph.add_edges_from(edges[j] for j in occupied)
+            values[i] = len(occupied), max(map(len, nx.connected_components(graph)))
+        result[rows] = values[frames_to_pattern.ravel()]
+    return result
+
+
+def geometry(spec):
+    thresholds = {key: spec[key] for key in ("max_da_nm", "max_ha_nm", "max_dh_nm") if key in spec}
+    angle = spec["min_angle_deg"]
+    if (
+        not {"max_da_nm", "max_ha_nm"}.intersection(thresholds)
+        or any(not np.isfinite(value) or value <= 0 for value in thresholds.values())
+        or not 0 <= angle <= 180
+    ):
+        raise ValueError(
+            "hydrogen bonds require a positive D-A or H-A cutoff and angle in [0, 180]"
         )
-    return values
+    return dict(**thresholds, min_angle_deg=angle, distance_unit="nm", angle_vertex="hydrogen")
 
 
 def bond_present(x, box, triple, spec, vectors):
     donor, hydrogen, acceptor = triple
     dh = vectors(x[:, donor] - x[:, hydrogen], box)
     ah = vectors(x[:, acceptor] - x[:, hydrogen], box)
-    scale = np.linalg.norm(dh, axis=1) * np.linalg.norm(ah, axis=1)
+    dh_radius, ha_radius = np.linalg.norm(dh, axis=1), np.linalg.norm(ah, axis=1)
+    scale = dh_radius * ha_radius
     if np.any(scale == 0):
         raise ValueError("zero bond length")
-    cosine = (dh * ah).sum(axis=1) / scale
-    distance = np.linalg.norm(vectors(x[:, donor] - x[:, acceptor], box), axis=1)
-    return (cosine <= np.cos(np.deg2rad(spec["min_angle_deg"]))) & (distance <= spec["max_da_nm"])
+    cosine = np.clip((dh * ah).sum(axis=1) / scale, -1, 1)
+    present = cosine <= np.cos(np.deg2rad(spec["min_angle_deg"]))
+    if "max_da_nm" in spec:
+        distance = np.linalg.norm(vectors(x[:, donor] - x[:, acceptor], box), axis=1)
+        present &= distance <= spec["max_da_nm"]
+    if "max_ha_nm" in spec:
+        present &= ha_radius <= spec["max_ha_nm"]
+    if "max_dh_nm" in spec:
+        present &= dh_radius <= spec["max_dh_nm"]
+    return present
 
 
 def observed_pairs(mask, times, tick, limit):

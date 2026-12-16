@@ -26,6 +26,13 @@ LOCAL_BATCH_TOOLS = {
 # individual calls while allowing ordinary parse and in-memory observation batches.
 LOCAL_CURSOR_TOOLS = frozenset({"vasp_parse_oszicar", "vasp_parse_outcar_summary"})
 
+# Cache only deterministic handlers with inline inputs. Values name the
+# optional numerical packages used by each handler.
+PURE_LOCAL_READS = {
+    ("vasp", "vasp_kpoints_plan"): (),
+    ("md-analysis", "md_analysis_diffusion_from_msd"): ("numpy", "scipy"),
+}
+
 SERVER_CHOICES = [
     "compute",
     "design-kb",

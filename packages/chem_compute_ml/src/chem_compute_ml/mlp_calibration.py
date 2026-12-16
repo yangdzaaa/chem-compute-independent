@@ -6,7 +6,7 @@ from typing import Annotated
 
 from pydantic import Field, FiniteFloat, model_validator
 
-from chem_compute_ml.mlp_fitting_data import MlpError, MlpInput, frame_groups
+from chem_compute_ml.mlp_fitting_data import MlpError, MlpInput, frame_groups, split_geometry_key
 
 
 class ForceCalibration(MlpInput):
@@ -27,8 +27,8 @@ def _independent_blocks(rows):
 
     components = DisjointSet(range(len(rows)))
     owners = {}
-    for index, (row, _) in enumerate(rows):
-        for group in frame_groups(row):
+    for index, (row, (atoms, *_)) in enumerate(rows):
+        for group in (*frame_groups(row), ("geometry", split_geometry_key(atoms))):
             components.merge(index, owners.setdefault(group, index))
     groups = {}
     for component in components.subsets():
@@ -79,6 +79,33 @@ def _coverage(groups, coverage):
     }
 
 
+def _stratum_coverage(strata, coverage):
+    rows = []
+    for (category, key, quantity), blocks in sorted(strata.items()):
+        eligible = [value for (split, _), value in blocks.items() if split == "test"]
+        values = [value for value in eligible if value is not None]
+        calibration = sum(
+            split == "validation" and value is not None for (split, _), value in blocks.items()
+        )
+        bound = coverage[quantity]["error_bound"]
+        rows.append({
+            "category": category,
+            "key": key,
+            "quantity": quantity,
+            "calibration_groups": calibration,
+            "test_groups": len(eligible),
+            "supported_test_groups": len(values),
+            "out_of_calibration_stratum": bool(eligible) and calibration == 0,
+            "global_error_bound": bound,
+            "test_mean_group_max_error": sum(values) / len(values) if values else None,
+            "observed_test_coverage_at_global_bound": (
+                sum(value <= bound for value in values) / len(values)
+                if bound is not None and values else None
+            ),
+        })
+    return rows
+
+
 def summarize_force_calibration(rows, records, spec):
     import numpy as np
     from ase.neighborlist import neighbor_list
@@ -87,26 +114,42 @@ def summarize_force_calibration(rows, records, spec):
     blocks = _independent_blocks(rows)
     quantities = ("force_ev_per_angstrom", "energy_ev_per_atom", "stress_ev_per_angstrom3")
     strata = defaultdict(lambda: [0, 0, 0.0, 0, 0.0])
+    shift = defaultdict(dict)
     for index, ((row, (atoms, _, reference, _)), record) in enumerate(
         zip(rows, records, strict=True)
     ):
         group = blocks[index]
+        formula = atoms.get_chemical_formula()
+        categories = (
+            ("composition", formula),
+            ("structure_class", row.structure_class or "unknown"),
+            ("metal", row.metal_group or "unknown"),
+            ("rotation", row.rotation_group or "unknown"),
+            ("trajectory", row.trajectory_id),
+        )
+        residuals = dict.fromkeys(quantities)
+        if record["status"] == "ok":
+            forces = np.asarray(record["forces_ev_per_angstrom"])
+            errors = np.linalg.norm(forces - reference, axis=1)
+            energy = record.get("energy_error_ev_per_atom")
+            residuals = {
+                "energy_ev_per_atom": abs(energy) if energy is not None else None,
+                "stress_ev_per_angstrom3": record.get("stress_rmse_ev_per_angstrom3"),
+                "force_ev_per_angstrom": float(max(errors)),
+            }
+        for quantity, value in residuals.items():
+            groups[quantity][group].append(value)
+            for category, key in categories:
+                variants = shift[category, key, quantity]
+                prior = variants.get(group, value)
+                variants[group] = max(value, prior) if prior is not None and value is not None else None
         if record["status"] != "ok":
-            for quantity in quantities:
-                groups[quantity][group].append(None)
             continue
-        forces = np.asarray(record["forces_ev_per_angstrom"])
-        errors = np.linalg.norm(forces - reference, axis=1)
         actual_norms = np.linalg.norm(reference, axis=1)
         predicted_norms = np.linalg.norm(forces, axis=1)
         coordination = np.bincount(
             neighbor_list("i", atoms, spec.coordination_cutoff_angstrom), minlength=len(atoms)
         )
-        energy = record.get("energy_error_ev_per_atom")
-        groups["energy_ev_per_atom"][group].append(abs(energy) if energy is not None else None)
-        groups["stress_ev_per_angstrom3"][group].append(record.get("stress_rmse_ev_per_angstrom3"))
-        groups["force_ev_per_angstrom"][group].append(float(max(errors)))
-        formula = atoms.get_chemical_formula()
         for i, symbol in enumerate(atoms.get_chemical_symbols()):
             norm = actual_norms[i]
             force_bin = (
@@ -118,9 +161,7 @@ def summarize_force_calibration(rows, records, spec):
             )
             for category, key in (
                 ("element", symbol),
-                ("composition", formula),
-                ("structure_class", row.structure_class or "unknown"),
-                ("trajectory", row.trajectory_id),
+                *categories,
                 ("force_bin", force_bin),
                 ("coordination", str(coordination[i])),
             ):
@@ -140,6 +181,7 @@ def summarize_force_calibration(rows, records, spec):
         "settings": spec.model_dump(mode="json"),
         "group": "connected_label_groups",
         "coverage_by_quantity": coverage,
+        "stratum_coverage": _stratum_coverage(shift, coverage),
         "evidence_kinds": sorted({row.source.evidence_kind for row, _ in rows}),
         **{key: value for key, value in force.items() if key != "error_bound"},
         "force_error_bound_ev_per_angstrom": force["error_bound"],
