@@ -3,12 +3,15 @@
 import hashlib
 import json
 import os
+from bisect import bisect_right
 from contextlib import contextmanager
 from pathlib import Path
 
 from chem_compute_core.molecular_analysis import identity
 
 from .project_field_store import ProjectFieldStore
+
+REVIEW_BUFFER_LIMIT = 4 * 1024 * 1024
 
 
 def stamp(stream):
@@ -25,6 +28,7 @@ class Parts:
         self.files = files
         self.position = 0
         self.rows = []
+        self.starts = []
         self.hash = hashlib.sha256()
         size = 0
         for part in parts:
@@ -32,6 +36,7 @@ class Parts:
                 stat = stamp(src)
             if not stat[2]:
                 raise ValueError("empty_log_part")
+            self.starts.append(size)
             self.rows.append([part["path"], part["sha256"], stat, size])
             size += stat[2]
         self.signature = ["parts", 1, size, self.rows]
@@ -44,11 +49,13 @@ class Parts:
         self.position = position
 
     def read(self, n):
+        if not n or self.position >= self.signature[2]:
+            return b""
         data = bytearray()
         end = self.position + n
-        for path, digest, stat, start in self.rows:
-            if self.position >= start + stat[2]:
-                continue
+        first = bisect_right(self.starts, self.position) - 1
+        for index in range(first, len(self.rows)):
+            path, digest, stat, start = self.rows[index]
             length = min(end, start + stat[2]) - self.position
             with self.files.open_binary(path) as src:
                 src.seek(self.position - start)
@@ -152,11 +159,15 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         h = hashlib.sha256()
                         stream.seek(0)
             pending = bytes.fromhex(state.pop("partial", ""))
+            buffer_start = stream.tell()
+            review_buffer = bytearray() if size - buffer_start <= REVIEW_BUFFER_LIMIT else None
             while stream.tell() < size:
                 block = stream.read(min(size - stream.tell(), 262144))
                 if not block:
                     raise ValueError("source_changed_during_analysis_read")
                 h.update(block)
+                if review_buffer is not None:
+                    review_buffer.extend(block)
                 io["read_bytes"] += len(block)
                 data = pending + block
                 cut = data.rfind(b"\n") + 1
@@ -210,9 +221,14 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     result = state["review"]
                     io["review_reused"] = True
                 else:
-                    raw = stream.read(stop - stream.tell())
-                    io["read_bytes"] += len(raw)
-                    io["final_review_bytes"] = len(raw)
+                    start = window[0]
+                    if review_buffer is not None and start >= buffer_start:
+                        raw = bytes(review_buffer[start - buffer_start : stop - buffer_start])
+                        io["buffered_review_bytes"] = len(raw)
+                    else:
+                        raw = stream.read(stop - start)
+                        io["read_bytes"] += len(raw)
+                        io["final_review_bytes"] = len(raw)
                     result = reader(path, raw, summary_level=spec["level"])
                     result["segment"] = p["segment"] if selected is None else selected
                     state.update(review_window=window, review=result)
