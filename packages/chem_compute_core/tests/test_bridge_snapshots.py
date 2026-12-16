@@ -145,20 +145,38 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     )
     new = item("0", 2.0)
     if size == 1079:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            requests = [
-                pool.submit(call, label, since_token=baseline, changes=[new], detail_ids=["0"])
-                for label in ("one", "concurrent")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            writer = pool.submit(call, "one", since_token=baseline, changes=[new], detail_ids=["0"])
+            readers = [
+                pool.submit(
+                    call,
+                    "concurrent-reader",
+                    since_token=baseline,
+                    snapshot_page={"limit": 25},
+                    detail_ids=["0"],
+                )
+                for _ in range(2)
             ]
-            (changed, *_), (concurrent, *_) = [future.result() for future in requests]
-        assert concurrent["details"] == changed["details"]
-        assert concurrent["snapshot_token"] == changed["snapshot_token"]
+            changed, *_ = writer.result()
+            for reader in readers:
+                observed, *_ = reader.result()
+                assert observed["snapshot_token"] == baseline
+                assert observed["rows"] == first_page["rows"]
+                assert observed["details"] == first_page["details"]
     else:
         changed, *_ = call("one", since_token=baseline, changes=[new], detail_ids=["0"])
     assert changed["reused"] == size - 3 and changed["solver_invocations"] == 3
     assert {row["task_id"] for row in changed["rows"]} == {"0", "1", "2"}
     assert changed["snapshot_io"]["written_bytes"] < cold["snapshot_io"]["written_bytes"] / 2
     token = changed["snapshot_token"]
+    page, _, changed_reply = call(
+        "changed-page",
+        since_token=token,
+        snapshot_page={"limit": 2, "compare_to_token": baseline},
+    )
+    assert [row["task_id"] for row in page["rows"]] == ["0", "1"]
+    assert page["matching_row_count"] == 3 and page["next_after"] == "1"
+    assert page["solver_invocations"] == 0 and changed_reply < cold_reply / 30
     assert token != baseline
     full, *_ = call("full-reference", items=[new, *items[1:]], detail_ids=["0"])
     assert full["details"] == changed["details"] and full["snapshot_token"] == token
@@ -172,6 +190,19 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     lost, *_ = call("remove", since_token=token, changes=[], removed_ids=["0"])
     assert lost["removed_ids"] == ["0"] and lost["failed"] == 2
     assert lost["solver_invocations"] == 0
+    # A new publication leaves an outstanding page on the old token unchanged.
+    rest, *_ = call(
+        "changed-page-next",
+        since_token=token,
+        snapshot_page={"limit": 2, "after": page["next_after"], "compare_to_token": baseline},
+    )
+    assert [row["task_id"] for row in rest["rows"]] == ["2"] and rest["next_after"] is None
+    removed, *_ = call(
+        "removed-page",
+        since_token=lost["snapshot_token"],
+        snapshot_page={"limit": 2, "compare_to_token": token},
+    )
+    assert removed["removed_ids"] == ["0"] and removed["matching_row_count"] == 2
     recovered, *_ = call("reinsert", since_token=lost["snapshot_token"], changes=[new])
     assert recovered["snapshot_token"] == token and recovered["solver_invocations"] == 3
     extra, *_ = call("add", since_token=token, changes=[item("extra", 4.0)])
