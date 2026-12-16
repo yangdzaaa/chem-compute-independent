@@ -140,6 +140,12 @@ Preflight returns the planned `points` with each point's `input_bundle_arguments
 
 The public `chem_compute_research_orchestrate` recipe `vasp.convergence-lifecycle.v1` accepts the same modeling and analysis inputs plus execution settings. Use `execute=false` to inspect the generated stage graph. For a bound authorized workflow, reconcile an interrupted stage with its saved receipt before advancing. The final stage requires a plateau or an acceptable EOS fit. If the result calls for more points or reports incomparable settings, retain the analysis receipt and resolve the science or method before proceeding.
 
+Use `expected_settings` in `analysis_parameters` to check fixed settings against the actual readback. Leave the scanned ENCUT or mesh out of that map. For vacuum or layer scans give lengths in Å. Build a layer scan from the repeat unit without vacuum. For cutoff, mesh, vacuum, thickness and supercell scans, the minimum number in `details.refinement` assumes that added values stay within the measured trailing range and the tolerance. `max_additional_values` sets the budget in distinct scan values. Surface and adsorption references can require several calculations per value. The review leaves the choice of refinement values and any execution with the caller.
+
+When a retry row identifies `review_artifacts`, inspect those files for the bound point and use the project's scoped collection request if copies are missing or incomplete. The list can include both sources of a disagreement. Reuse scans validate file identity across processes. A tolerance or budget change can be reviewed using the same observations. Request selected result fields when only the fit, retry list or replay counters are needed.
+
+Use the area of the two exposed faces for surface energy and the number of reference molecules for adsorption energy. For paired clean references, carry the ordered atom map and the independently relaxed structure into the review. Use the frozen and relaxed results with their deformation term. Check comparable spin constraints, solvent and field settings before applying thermal or reservoir shifts. The surface and adsorption formulas here use fixed-charge energies. For adsorption CHE, supply the actual temperature, voltage scale, standard-state reference and stoichiometry. The path handoff carries the static sigma-to-zero energy and a separately named TOTEN reference for NEB comparison.
+
 For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
 
 ```json mcp=vasp_kpoints_plan
@@ -263,6 +269,8 @@ For a collected fixed-cell CI-NEB path, discover `vasp_task_family_check` and pa
 ```
 
 Read `details.retry_internal_images` and the individual `image_observations` before reviewing the saddle. Match image indices, executed cells, constraints and complete ionic frames. The force threshold is in eV/Å and uses the projection onto the allowed lattice directions. Inspect both signed neighbor projections and the forward and reverse electronic barriers before requesting thermal corrections. For kinetics, use `vasp_neb_qualify_barrier` with bound frequency geometries and ordered downhill segments on both sides. Check `observed_lattice_count` in each downhill segment. A value of zero leaves the executed cell unverified by lattice records. Review the first failed segment and use its saved task identity to reconcile or recover the evidence. Missing output can be collected again for that image or segment while unchanged local observations are reused.
+
+Use minimum-image displacements for paths that cross the cell. For a bent path, check the projections on both segments adjacent to the saddle. The mode vector must be complete and belong to the same frequency OUTCAR used for the barrier review. If the vector is repeated, incomplete or comes from a changed log, recover the complete frequency output. Thermal endpoint comparison requires a common energy convention. For a sigma-to-zero adsorption record, pass its bound TOTEN in `neb_reference` and check reaction-energy closure in eV per cell.
 
 ## Monitoring Rule
 

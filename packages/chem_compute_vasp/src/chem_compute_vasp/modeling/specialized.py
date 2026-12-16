@@ -60,6 +60,22 @@ def _mapped_clean(frozen: LocalStructureSnapshot, spec: dict[str, Any], key: str
     return mapped
 
 
+def _review_parameters(axis: str, parameters: dict[str, Any]) -> set[str]:
+    optional = {"expected_settings", "max_additional_values"} & parameters.keys()
+    if "max_additional_values" in optional:
+        budget = parameters["max_additional_values"]
+        if axis == "volume" or type(budget) is not int or not 0 <= budget <= 32:
+            raise ValueError("invalid_convergence_refinement_budget")
+    if "expected_settings" in optional:
+        settings = parameters["expected_settings"]
+        supported = {"ENCUT", "ISPIN", "ISMEAR", "SIGMA", "LSOL", "EFIELD", "mesh", "scheme", "shift"}
+        scanned = {"encut": "ENCUT", "kpoints": "mesh"}.get(axis)
+        if (not isinstance(settings, dict) or not settings or settings.keys() - supported
+                or scanned in settings or any(value is None for value in settings.values())):
+            raise ValueError("invalid_convergence_expected_settings")
+    return optional
+
+
 def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
     from math import prod
 
@@ -114,7 +130,7 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
                 if type(parameters["adsorbed_faces"]) is not int or parameters["adsorbed_faces"] not in (1, 2):
                     raise ValueError("adsorbed_faces_must_be_one_or_two")
             tolerance_key = "tolerance_ev_per_adsorbate"
-    if set(request) - allowed or set(parameters) != required | {tolerance_key}:
+    if set(request) - allowed or set(parameters) - _review_parameters(axis, parameters) != required | {tolerance_key}:
         raise ValueError("unexpected_convergence_inputs")
     if not _positive(parameters[tolerance_key]):
         raise ValueError("positive_energy_tolerance_required")
@@ -221,7 +237,7 @@ def _volume_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[
     """Scale lattice vectors isotropically while preserving fractional coordinates."""
     if set(request) - {"request_id", "source_structure", "axis", "values"}:
         raise ValueError("unexpected_eos_request")
-    if (set(parameters) != {"policy", "eos_model", "max_fit_residual_ev"}
+    if (set(parameters) - _review_parameters("volume", parameters) != {"policy", "eos_model", "max_fit_residual_ev"}
             or parameters["eos_model"] not in {"birchmurnaghan", "vinet", "murnaghan"}
             or not _positive(parameters["max_fit_residual_ev"])):
         raise ValueError("eos_requires_explicit_supported_model_and_positive_energy_residual_limit")
@@ -320,6 +336,7 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
         meta = group[0]["metadata"]
         common = None
         potentials = {}
+        spin_constraints = {}
         for row in group:
             role = row["metadata"]["role"]
             fixed = dict(row["fixed_settings"])
@@ -330,6 +347,12 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
                 stable.pop("mesh", None)
             if baseline.setdefault(role, stable) != stable:
                 return {"status": "incomparable_settings", "recommended_value": None}
+            if fixed.get("EFERMI_REF") not in (None, 0, "0"):
+                return {"status": "incomparable_settings", "recommended_value": None,
+                        "reason": "surface_observable_requires_fixed_charge_energies"}
+            # Total spin can be extensive. Compare its explicit constraint
+            # between two geometries of the same clean reference.
+            spin_constraints[role] = fixed.pop("NUPDOWN", None)
             for title in fixed.pop("potcar", []):
                 parts = title.split()
                 element = parts[1].split("_")[0] if len(parts) > 1 else title
@@ -343,6 +366,10 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
                 common = fixed
             elif common != fixed:
                 return {"status": "incomparable_settings", "recommended_value": None}
+        clean_role = "scan" if surface else "clean"
+        if paired and spin_constraints[clean_role] != spin_constraints["relaxed_clean"]:
+            return {"status": "incomparable_settings", "recommended_value": None,
+                    "reason": "clean_reference_spin_constraint_mismatch"}
         coefficient = meta["reference_coefficient"]
         difference = group[0]["energy_ev"] - coefficient * group[-1]["energy_ev"]
         if "excess_atoms" in meta:
@@ -421,14 +448,37 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
     return result
 
 
+def _refinement(spans: list[float], tolerance: float, parameters: dict[str, Any]) -> dict[str, Any]:
+    stable = sum(span <= tolerance for span in spans)
+    minimum = max(0, 3 - stable)
+    budget = parameters.get("max_additional_values")
+    return {"stable_suffix_points": stable, "minimum_additional_values": minimum,
+            "max_additional_values": budget, "fits_budget": None if budget is None else minimum <= budget}
+
+
 def convergence_report(observations: list[dict[str, Any]], tolerance: float | dict[str, Any],
                        series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Require two refinements and bound the entire remaining energy range."""
+    parameters = tolerance if isinstance(tolerance, dict) else {}
+    if expected := parameters.get("expected_settings"):
+        mismatches = {}
+        for row in observations:
+            actual = row.get("fixed_settings") or {}
+            reference = row["metadata"]["role"] == "reference"
+            keys = sorted(key for key, value in expected.items()
+                          if (not reference or key not in {"mesh", "shift", "scheme"}) and actual.get(key) != value)
+            if keys:
+                mismatches[row["key"]] = keys
+        if mismatches:
+            return {"status": "incomparable_settings", "recommended_value": None, "settings_mismatches": mismatches}
     if isinstance(tolerance, dict):
         if observations[0]["metadata"]["axis"] == "volume":
             return _volume_report(observations, tolerance)
         if tolerance.get("observable") and series:
-            return _surface_report(observations, tolerance, series)
+            result = _surface_report(observations, tolerance, series)
+            if "remaining_range" in result:
+                result["refinement"] = _refinement(result["remaining_range"], result["tolerance"], parameters)
+            return result
         tolerance = float(tolerance["tolerance_ev_per_atom"])
     if any(row.get("fixed_settings") != observations[0].get("fixed_settings") for row in observations):
         return {"status": "incomparable_settings", "recommended_value": None,
@@ -446,6 +496,7 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
     return {**handoff, "axis": observations[0]["metadata"]["axis"], "values": values,
             "energy_ev_per_atom": energies, "remaining_range_ev_per_atom": spans,
             "tolerance_ev_per_atom": tolerance, "recommended_value": selected,
+            "refinement": _refinement(spans, tolerance, parameters),
             "status": "plateau" if selected is not None else "extend_series",
             "scope": "static energy per atom only, no inference for surface or adsorption energies"}
 
@@ -570,15 +621,29 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                 }
 
             record, hit = replay_observation(
-                directory, [str(directory), entry, parameters, devices, stamps], cache, stamps, measure,
+                directory, [str(directory), entry, devices, stamps], cache, stamps, measure,
             )
             observed = record["observation"]
             point.update(artifact_sha256=record["artifact_sha256"], energy_ev=observed["energy_ev"],
+                         electronic_free_energy_ev=observed["electronic_free_energy_ev"],
                          fixed_settings=observed["fixed_settings"])
             return point, observed, hit, None, hashed_bytes
         except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
             reason = str(exc) or type(exc).__name__
-            point.update(blocker=reason, input_bundle_arguments={"poscar_content": entry["poscar"], **point_input(entry)})
+            if reason.startswith(("missing_or_invalid:", "changed_during_point_review:")):
+                review_artifacts = [reason.split(":", 1)[1]]
+            elif isinstance(exc, ParseError):
+                review_artifacts = ["vasprun.xml"]
+            elif reason in {"specialized_outcar_xml_sigma0_mismatch", "specialized_outcar_xml_toten_mismatch"}:
+                review_artifacts = ["OUTCAR", "vasprun.xml"]
+            elif reason.startswith("convergence_collected_kpoints_mismatch"):
+                review_artifacts = ["KPOINTS", "vasprun.xml"]
+            elif reason.startswith("convergence_collected_incar_mismatch"):
+                review_artifacts = ["INCAR", "vasprun.xml"]
+            else:
+                review_artifacts = []
+            point.update(blocker=reason, review_artifacts=review_artifacts,
+                         input_bundle_arguments={"poscar_content": entry["poscar"], **point_input(entry)})
             return point, None, False, f"{key}:{reason}", hashed_bytes
     if workers > 1 and not preflight:
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -632,6 +697,13 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
             if axis == "layers":
                 model["vacuum_angstrom"] = spec["vacuum_angstrom"]
             params = dict(parameters)
+            expected = dict(params.get("expected_settings", {}))
+            expected.pop({"encut": "ENCUT", "kpoints": "mesh"}.get(axis), None)
+            expected.update(spec.get("expected_settings", {}))
+            if expected:
+                params["expected_settings"] = expected
+            else:
+                params.pop("expected_settings", None)
             key = next(k for k in params if k.startswith("tolerance_ev_per_"))
             params[key] = spec["tolerance"]
             if "relaxed_clean_references" in params:
@@ -701,7 +773,8 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         if (not np.array_equal(static.numbers, frequency.numbers)
                 or not np.allclose(static.cell, frequency.cell, rtol=0, atol=2e-6)
                 or np.max(find_mic(frequency.positions - static.positions, static.cell)[1]) > 2e-5
-                or poscar_mask_text(measured.decode("utf-8")) != poscar_mask_text(frequency_bytes.decode("utf-8"))):
+                or poscar_mask_text(measured.decode("utf-8"), project_lattice=True)
+                != poscar_mask_text(frequency_bytes.decode("utf-8"), project_lattice=True)):
             raise ValueError("frequency_geometry_conflict:" + role)
         states[role] = outcar_harmonic_thermochemistry(
             path, temperature=temperature, expected_mode_count=binding["expected_mode_count"]
@@ -792,6 +865,8 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         "frequency_sha256": states["scan"]["outcar_sha256"],
         "frequency_poscar_sha256": states["scan"]["frequency_poscar_sha256"],
         "energy_ev": covered["energy_ev"],
+        "energy_convention": "sigma_to_zero",
+        "neb_reference": {"energy_convention": "toten", "energy_ev": covered["electronic_free_energy_ev"]},
         "adsorption_free_energy_ev_per_cell": output["selected_ev_per_molecule"] * n,
         "conditions": {key: output[key] for key in (
             "temperature_k", "che", "reference_ref", "reference_adjustment_ev_per_molecule",
@@ -1040,6 +1115,12 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     sigma0 = outcar["energy_sigma0_ev"]
     if sigma0 is not None and not np.isclose(sigma0, energy, rtol=0, atol=1e-6):
         raise ValueError("specialized_outcar_xml_sigma0_mismatch")
+    electronic_free_energy = last.get("e_fr_energy")
+    toten = outcar["total_energy_ev"]
+    if toten is not None and (
+        electronic_free_energy is None or not np.isclose(toten, electronic_free_energy, rtol=0, atol=1e-6)
+    ):
+        raise ValueError("specialized_outcar_xml_toten_mismatch")
     evidence = {}
     if metadata["role"] == "relaxed_clean":
         if not mask.any():
@@ -1053,7 +1134,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
             "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
             "LASPH", "LREAL", "AEXX", "LDIPOL", "IDIPOL", "EFIELD", "LSORBIT",
-            "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF",
+            "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF", "NUPDOWN",
         )}
         fixed["potcar"] = list(run.potcar_symbols or [])
         if metadata["axis"] == "encut" and "reference_coefficient" not in metadata:
@@ -1073,7 +1154,8 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             "forces": forces.tolist(), "force_unit": "eV/angstrom",
             "stress": (-0.1 * stress).tolist(), "stress_unit": "GPa",
             "stress_conversion": "vasp_compressive_kbar_to_tensile_GPa:-0.1.v1",
-            "energy_ev": energy, "energy_kind": "e_0_energy", "energy_unit": "eV"}
+            "energy_ev": energy, "energy_kind": "e_0_energy", "energy_unit": "eV",
+            "electronic_free_energy_ev": electronic_free_energy}
 
 
 def specialized_analysis_calls(kind: str, request: dict[str, Any], parameters: dict[str, Any],

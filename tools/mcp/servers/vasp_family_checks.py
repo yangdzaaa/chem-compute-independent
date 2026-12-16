@@ -711,7 +711,11 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
     from chem_compute_vasp.force_metrics import poscar_mask_text
-    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping, image_sequence
+    from chem_compute_vasp.neb_image_review import (
+        assert_periodic_atom_mapping,
+        image_sequence,
+        read_imaginary_mode,
+    )
 
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
@@ -839,15 +843,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
             or poscar_mask_text((vib / "POSCAR").read_text(), project_lattice=True) != path_mask
             or any((vib / name).read_bytes() != (root / name).read_bytes() for name in ("KPOINTS", "POTCAR"))):
         raise ValueError("saddle_frequency_reference_mismatch")
-    with (vib / "OUTCAR").open(errors="replace") as lines:
-        for line in lines:
-            if re.search(r"\bf/i\s*=", line):
-                if next(lines).split()[-3:] != ["dx", "dy", "dz"]:
-                    raise ValueError("mode_vector_header_missing")
-                values = np.array([next(lines).split() for _ in ts], dtype=float)
-                break
-        else:
-            raise ValueError("mode_vector_missing")
+    values = read_imaginary_mode(vib / "OUTCAR", len(ts), expected_sha256=freq["source_sha256"])
     if (values.shape != (len(ts), 6) or not np.isfinite(values).all()
             or np.max(find_mic(values[:, :3]-ts.positions, ts.cell)[1]) > 1e-4):
         raise ValueError("mode_coordinates_mismatch")
