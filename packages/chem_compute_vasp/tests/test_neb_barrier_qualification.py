@@ -498,6 +498,11 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
             (directory/"OUTCAR").write_text(invalid)
             assert review()["status"] == "blocked"
         (directory/"OUTCAR").write_text(original)
+        swapped = original.split("Iteration 2")[0].replace("Iteration 1","Iteration 2").replace(
+            "-0.05 0 0 0 0 0\n5 5 5 0 0 0", "5 5 5 0 0 0\n-0.05 0 0 0 0 0")
+        (directory/"OUTCAR").write_text(original.replace("Iteration 2", swapped+"Iteration 3"))
+        assert review()["downhill"]["reverse"]["reason"] == "ambiguous_atom_mapping"
+        (directory/"OUTCAR").write_text(original)
         final = directory/"CONTCAR"
         pos = final.read_text()
         final.write_text(pos.replace("9.8 0 0\n5 5 5", "5 5 5\n9.8 0 0"))

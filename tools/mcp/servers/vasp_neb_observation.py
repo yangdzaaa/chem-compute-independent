@@ -725,7 +725,9 @@ def _direction(request, result, corrections):
 
 def _parse_relaxation(out, raw, digest, ts, check_frame):
     import numpy as np
+    from ase.geometry import get_distances
     from chem_compute_vasp.text_output import stream_outcar_summary
+    from scipy.optimize import linear_sum_assignment
 
     summary = stream_outcar_summary(out)
     if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
@@ -739,6 +741,7 @@ def _parse_relaxation(out, raw, digest, ts, check_frame):
     frames = re.split(r"POSITION\s+TOTAL-FORCE[^\n]*\n", text)[1:]
     if not frames or len(frames) != len(re.findall(r"Iteration\s+\d+\(\s*1\)",text)):
         raise ValueError("missing_ionic_frame")
+    last = None
     for j, frame in enumerate(frames):
         values = np.array([line.split() for line in frame.splitlines()[1:len(ts)+1]],float)
         if values.shape != (len(ts),6) or not np.isfinite(values).all():
@@ -746,6 +749,16 @@ def _parse_relaxation(out, raw, digest, ts, check_frame):
         xyz = values[:,:3]
         if not j:
             start = xyz.tolist()
+        else:
+            for element in np.unique(ts.numbers):
+                group = ts.numbers == element
+                if group.sum() < 2:
+                    continue
+                _, distances = get_distances(last[group], xyz[group], cell=ts.cell, pbc=True)
+                best = distances[linear_sum_assignment(distances)].sum()
+                if best + 1e-6 < distances.trace():
+                    raise ValueError("ambiguous_atom_mapping")
+        last = xyz
         check_frame(xyz, xyz)
         records = re.findall(r"free\s+energy\s+TOTEN\s*=\s*(\S+)",frame)
         if len(records) != 1 or not math.isfinite(float(records[0])):
@@ -787,7 +800,7 @@ def _downhill(report, spec, images, peak, mask, energies):
     if spec.get("reuse_observations") and root:
         folder = Path(root)/"neb-relaxations"
         folder.mkdir(parents=True, exist_ok=True)
-        cache = folder, "downhill-v1"
+        cache = folder, "downhill-v2"
 
     ts = images[peak]
     tol = spec["distance_tolerance_angstrom"]
@@ -848,7 +861,7 @@ def _downhill(report, spec, images, peak, mask, energies):
                 stamps = {"OUTCAR": (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)}
                 raw = out.read_bytes()
                 digest = hashlib.sha256(raw).hexdigest()
-                key = [digest, ts.positions.tolist(), ts.cell.array.tolist(), mask]
+                key = [digest, ts.numbers.tolist(), ts.positions.tolist(), ts.cell.array.tolist(), mask]
                 data, reused = replay_observation(
                     directory, key, cache, stamps,
                     partial(_parse_relaxation, out, raw, digest, ts, check_frame))
