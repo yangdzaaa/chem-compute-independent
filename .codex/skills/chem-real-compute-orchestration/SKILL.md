@@ -593,6 +593,30 @@ For a saved Slurm-only monitor, set `include_progress=false`. Its `identity_scop
 
 Use `task_ids` with one ID to narrow the same overview to a recorded task. Its monitor health is read from the recorded worker when the scope matches. A recent monitor's force evidence can fill a missing live field when the allocation epoch and work directory match. Full detail provides a bounded `read_evidence` request for native VASP evidence at the matching job and directory. Its terminal scan requires a native output marker. When local output is available under the project, this single call uses the incremental OUTCAR parser. The exact ratio requires the executed negative EDIFFG and a complete force table with verified POSCAR constraints. Read `progress.read_strategy` and `bytes_read` to distinguish a cold scan, append or reuse. A run header resets the observed segment.
 
+Use `include_intermediate=true` with an explicit `timeout_seconds` on a VASP overview to spend the remaining time on native evidence for matched running or terminal allocations. The overview groups up to eight work directories per read. Check `native_evidence_reads` for coverage and `read_evidence` in a full receipt for a focused follow-up. A timeout or missing native marker leaves the force criterion unresolved.
+
+```json mcp=chem_compute_project_status case=bounded_native_status
+{
+  "target": "offline-fixture",
+  "remote_root": "/calc",
+  "expected_jobs": {"0": "0", "1": "1"},
+  "include_intermediate": true,
+  "timeout_seconds": 30,
+  "receipt_detail": "full"
+}
+```
+
+For a recorded project spanning engines or sites, use `engine="all"` with `status_scope="project"` or `task_ids`. Equal Slurm IDs at different sites have distinct allocation keys. Each site's scheduler observation uses the shared deadline. `recorded_evidence` exposes available Gaussian, ORCA and MD progress, failure or collection evidence with its original time and task reference. This evidence is historical. Read each job's scheduler observation and scientific status separately.
+
+```json mcp=chem_compute_project_status case=multi_engine_status
+{
+  "project_root": "/absolute/project",
+  "status_scope": "project",
+  "engine": "all",
+  "timeout_seconds": 30
+}
+```
+
 ```json mcp=chem_compute_project_status case=local_vasp_progress
 {
   "project_root": "/absolute/project",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,21 +39,32 @@ from mcp_project_context import _project_facade_resolve_local_path, normalize_en
 from mcp_router_call import lifecycle_delegate_tool
 from project_monitor_control import background_monitor_control
 from project_monitor_values import _json_bytes, _parse_utc_timestamp
-from project_status_overview_evidence import SnapshotRows, local_vasp_status, status_row
+from project_status_overview_evidence import (
+    SnapshotRows,
+    enrich_native_evidence,
+    local_vasp_status,
+    status_row,
+)
+from project_status_overview_records import record_context
 from quantum_job_status import _PENDING, _RUNNING
 
 
 def _project_records(args):
     project = str(Path(args["project_root"]).resolve())
     engine = args.get("engine", "vasp")
-    query = {"project_root": args["project_root"], "engine": engine}
+    query = {"project_root": args["project_root"]}
+    if engine != "all":
+        query["engine"] = engine
     if wanted := args.get("task_ids"):
         for offset in range(0, len(wanted), 100):
             batch = wanted[offset : offset + 100]
             records = selected_latest_tasks(dict(query, task_ids=batch))
             for task, record in zip(batch, records, strict=True):
                 context = (record or {}).get("context") or {}
-                if not record or normalize_engine_name(context.get("engine", "vasp")) != engine:
+                if not record or (
+                    engine != "all"
+                    and normalize_engine_name(context.get("engine", "vasp")) != engine
+                ):
                     continue
                 if record.get("project_root") != project or record.get("task_id") != task:
                     raise ValueError("task_record_project_or_identity_mismatch")
@@ -69,13 +82,14 @@ def _project_records(args):
         query["cursor"] = page["next_cursor"]
 
 
-def _bindings(args):
+def _bindings(args, records=None):
     target = args.get("target")
     root = args.get("remote_root")
     paths = {}
     names = {}
     revisions = {}
     monitors = {}
+    recorded = {}
     skipped = []
     if "expected_jobs" in args:
         paths = dict(args["expected_jobs"])
@@ -93,7 +107,7 @@ def _bindings(args):
                     raise ValueError("duplicate_manifest_job_id")
                 paths[job] = row["workdir"]
     else:
-        for record in _project_records(args):
+        for record in _project_records(args) if records is None else records:
             context = record.get("context") or {}
             jobs = record.get("job_ids") or []
             task = record["task_id"]
@@ -123,6 +137,9 @@ def _bindings(args):
             monitor_id = (record.get("background_monitor") or {}).get("monitor_id")
             if monitor_id:
                 monitors[job] = monitor_id
+            context_evidence = record_context(record, job, args["engine"])
+            if context_evidence:
+                recorded[job] = context_evidence
         skipped.extend(sorted(set(args.get("task_ids", [])) - set(names.values()) - set(skipped)))
     if not paths and not (args.get("since_token") and args.get("status_scope") == "project"):
         raise ValueError("no_job_bindings_use_expected_jobs_or_manifest_path")
@@ -140,7 +157,232 @@ def _bindings(args):
         paths[job] = posixpath.normpath(path)
     if len(set(paths.values())) != len(paths):
         raise ValueError("duplicate_workdir_select_current_attempt")
-    return target, root, paths, names, revisions, monitors, skipped
+    return target, root, paths, names, revisions, monitors, skipped, recorded
+
+
+def _site_groups(args):
+    grouped = {}
+    skipped = []
+    for record in _project_records(args):
+        context = record.get("context") or {}
+        engine = normalize_engine_name(context.get("engine", "vasp"))
+        target = context.get("target")
+        if (
+            not target
+            or not context.get("remote_workdir")
+            or not record.get("job_ids")
+            or record.get("submission_uncertain")
+        ):
+            skipped.append(record["task_id"])
+            continue
+        target = normalize_remote_target(target)
+        root = context.get("remote_root") or args.get("remote_root")
+        if args.get("remote_root") and root.rstrip("/") != args["remote_root"].rstrip("/"):
+            skipped.append(record["task_id"])
+            continue
+        key = (target, root, engine)
+        if args.get("target") and normalize_remote_target(args["target"]) != target:
+            continue
+        grouped.setdefault(key, []).append(record)
+    sites = []
+    for (target, root, engine), records in grouped.items():
+        site_args = dict(args, target=target, remote_root=root, engine=engine)
+        site_args.pop("task_ids", None)
+        job_counts = Counter(
+            str(record["job_ids"][0]) for record in records if len(record["job_ids"]) == 1
+        )
+        directories = Counter(
+            posixpath.normpath(posixpath.join(root or "", record["context"]["remote_workdir"]))
+            for record in records
+        )
+        unique = []
+        for record in records:
+            path = posixpath.normpath(
+                posixpath.join(root or "", record["context"]["remote_workdir"])
+            )
+            if (
+                len(record["job_ids"]) == 1
+                and job_counts[str(record["job_ids"][0])] == 1
+                and directories[path] == 1
+            ):
+                unique.append(record)
+            else:
+                skipped.append(record["task_id"])
+        if not unique:
+            continue
+        try:
+            sites.append((engine, _bindings(site_args, unique)))
+        except (KeyError, ValueError, TypeError):
+            skipped.extend(record["task_id"] for record in unique)
+    return sites, skipped
+
+
+def _allocation_key(row):
+    return row.get("allocation_key") or row["job_id"]
+
+
+def _multi_site_live(args, sites, *, resume=None):
+    stamp = resume["observed_at"] if resume else datetime.now(UTC).isoformat()
+    deadline = time.monotonic() + args.get("timeout_seconds", 60)
+    prior = {}
+    pending = {}
+    if resume:
+        for row in resume["jobs"]:
+            prior.setdefault((row["site"], row["site_root"], row["engine"]), []).append(row)
+        pending = {kind: set(keys) for kind, keys in resume["pending_batches"].items()}
+
+    def read_site(site):
+        engine, (target, root, paths, _, _, _, _, _) = site
+        remaining = math.ceil(deadline - time.monotonic())
+        site_resume = None
+        if resume:
+            previous_rows = prior[target, root, engine]
+            batches = {
+                kind: [row["job_id"] for row in previous_rows if row["allocation_key"] in keys]
+                for kind, keys in pending.items()
+            }
+            if not any(batches.values()):
+                return dict(
+                    jobs=[dict(row) for row in previous_rows],
+                    issues=[],
+                    reads=0,
+                    query_seconds={},
+                    pending_batches={},
+                    site=target,
+                    engine=engine,
+                    remote_root=root,
+                )
+            site_resume = dict(observed_at=stamp, jobs=previous_rows, pending_batches=batches)
+        if remaining < 1:
+            result = dict(
+                jobs=[
+                    _unknown(job, path, "overview_deadline_exceeded") for job, path in paths.items()
+                ],
+                issues=["overview_deadline_exceeded"],
+                reads=0,
+                query_seconds={},
+                pending_batches={"active": list(paths), "absent": []},
+            )
+        else:
+            site_args = dict(
+                args,
+                engine=engine,
+                timeout_seconds=remaining,
+                include_intermediate=args.get("include_intermediate", False) and engine == "vasp",
+            )
+            try:
+                with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
+                    result = _live(site_args, target, root, paths, resume=site_resume)
+            except (KeyError, TypeError, ValueError, OSError):
+                result = dict(
+                    jobs=[
+                        _unknown(job, path, "site_status_invalid") for job, path in paths.items()
+                    ],
+                    issues=["site_status_invalid"],
+                    reads=0,
+                    query_seconds={},
+                    pending_batches={"active": list(paths), "absent": []},
+                )
+        for row in result["jobs"]:
+            row.update(
+                site=target,
+                engine=engine,
+                site_root=root,
+                allocation_key=_site_key(target, root, engine, row["job_id"]),
+            )
+        result["pending_batches"] = {
+            kind: [_site_key(target, root, engine, job) for job in jobs]
+            for kind, jobs in result.get("pending_batches", {}).items()
+        }
+        result.update(site=target, engine=engine, remote_root=root)
+        return result
+
+    with ThreadPoolExecutor(max_workers=min(3, max(1, len(sites)))) as pool:
+        results = list(pool.map(read_site, sites))
+    timings = Counter()
+    for result in results:
+        timings.update(result["query_seconds"])
+    rows = [row for result in results for row in result["jobs"]]
+    native = Counter()
+    for result in results:
+        native.update(result.get("native_evidence_reads") or {})
+    return dict(
+        source="resumed" if resume else "live",
+        target="multiple",
+        observed_at=stamp,
+        age_seconds=_age(stamp),
+        freshness="mixed_observation_times" if resume else "current_poll",
+        jobs=rows,
+        reads=sum(r["reads"] for r in results),
+        issues=sorted({issue for result in results for issue in result["issues"]}),
+        site_observations=[
+            dict(
+                target=result["site"],
+                engine=result["engine"],
+                remote_root=result["remote_root"],
+                reads=result["reads"],
+                counts=dict(Counter(row["status"] for row in result["jobs"])),
+                issues=result["issues"],
+            )
+            for result in results
+        ],
+        query_seconds=dict(timings),
+        **({"native_evidence_reads": dict(native)} if native else {}),
+        pending_batches={
+            kind: [
+                key for result in results for key in result.get("pending_batches", {}).get(kind, [])
+            ]
+            for kind in ("active", "absent", "native")
+        },
+    )
+
+
+def _site_key(target, root, engine, job):
+    return _hash([target, root, engine, job])
+
+
+def _multi_site(args, slot):
+    sites, skipped = _site_groups(args)
+    paths, names, revisions, monitors, recorded = {}, {}, {}, {}, {}
+    for engine, (
+        target,
+        root,
+        group_paths,
+        group_names,
+        group_revisions,
+        group_monitors,
+        missing,
+        context,
+    ) in sites:
+        for job, path in group_paths.items():
+            key = _site_key(target, root, engine, job)
+            paths[key], names[key], revisions[key] = path, group_names[job], group_revisions[job]
+            if job in group_monitors:
+                monitors[key] = group_monitors[job]
+            if job in context:
+                recorded[key] = context[job]
+        skipped.extend(missing)
+    skipped.extend(set(args.get("task_ids", ())) - set(names.values()))
+    if not args.get("execute", True):
+        return dict(
+            status="planned",
+            total=len(paths),
+            target="multiple",
+            skipped_tasks=sorted(set(skipped)),
+        )
+    return _batch(
+        args,
+        "multiple",
+        "",
+        paths,
+        names,
+        revisions,
+        monitors,
+        sorted(set(skipped)),
+        recorded,
+        slot,
+        live=lambda **kw: _multi_site_live(args, sites, **kw),
+    )
 
 
 def _age(stamp):
@@ -159,6 +401,13 @@ def _transport_gap(issue):
         "remote_unreachable",
         "overview_deadline_exceeded",
     } or issue.endswith(("_remote_unreachable", "_timeout"))
+
+
+def _permission_gap(issue):
+    return any(
+        marker in str(issue).lower()
+        for marker in ("permission_denied", "authorization_denied", "access_denied")
+    )
 
 
 def _monitor(args):
@@ -239,6 +488,7 @@ def _monitor(args):
 def _include_monitor_health(args, target, rows, *, include_evidence=False):
     project = str(Path(args["project_root"]).resolve()) if args.get("project_root") else None
     health_by_id = {}
+    snapshots_by_id = {}
     for row in rows:
         monitor_id = row.pop("monitor_id", None)
         if args.get("monitor_id") or row.get("identity") != "matched" or row.get("monitor_health"):
@@ -259,7 +509,7 @@ def _include_monitor_health(args, target, rows, *, include_evidence=False):
         settings = monitor.get("settings") or {}
         if (
             monitor.get("project_root") != project
-            or settings.get("target") != target
+            or settings.get("target") != row.get("site", target)
             or row["job_id"] not in (settings.get("job_ids") or [])
             or (
                 settings.get("monitor_kind", "vasp") == "vasp"
@@ -282,10 +532,19 @@ def _include_monitor_health(args, target, rows, *, include_evidence=False):
             and (row.get("numerical_evidence") or {}).get("missing")
             and row["monitor_health"]["status"] == "recent"
         ):
-            _recent_monitor_evidence(row, state, target, args["project_root"], monitor_id)
+            if monitor_id not in snapshots_by_id:
+                snapshots_by_id[monitor_id] = _load_recent_monitor(
+                    state,
+                    row.get("site", target),
+                    project,
+                    monitor_id,
+                    row["monitor_health"].get("expected_within_seconds"),
+                )
+            if snapshot := snapshots_by_id[monitor_id]:
+                _recent_monitor_evidence(row, *snapshot)
 
 
-def _recent_monitor_evidence(row, state, target, project, monitor_id):
+def _load_recent_monitor(state, target, project, monitor_id, window):
     try:
         receipt = background_monitor_control(
             dict(
@@ -298,7 +557,6 @@ def _recent_monitor_evidence(row, state, target, project, monitor_id):
         )
         snapshot = receipt["snapshot"]
         age = _age(snapshot.get("observed_at"))
-        window = row["monitor_health"].get("expected_within_seconds")
         if (
             snapshot.get("target") != target
             or age is None
@@ -306,19 +564,24 @@ def _recent_monitor_evidence(row, state, target, project, monitor_id):
             or not 0 <= age <= window
         ):
             return
-        saved = SnapshotRows(snapshot).summary(_summary, row["job_id"], row["workdir"])
+        return SnapshotRows(snapshot), receipt.get("snapshot_sha256")
     except (KeyError, TypeError, ValueError, OSError):
         return
+
+
+def _recent_monitor_evidence(row, snapshot, digest):
+    saved = snapshot.summary(_summary, row["job_id"], row["workdir"])
     evidence = saved.get("numerical_evidence") or {}
     if (
         saved["identity"] == "matched"
         and row["allocation_epoch"] == saved.get("allocation_epoch")
+        and row.get("allocation_submit_time") == saved.get("allocation_submit_time")
         and evidence.get("active_max_force_ev_per_ang") is not None
     ):
         row["numerical_evidence"] = dict(
             evidence,
             observed_at=saved["observed_at"],
-            snapshot_sha256=receipt.get("snapshot_sha256"),
+            snapshot_sha256=digest,
         )
 
 
@@ -357,7 +620,16 @@ def _live(args, target, root, paths, *, resume=None):
             return {}
         finally:
             timings[tool] += round(time.monotonic() - started, 3)
+        if not isinstance(response, dict) or not isinstance(response.get("result") or {}, dict):
+            issues.append(tool + "_invalid_payload")
+            return {}
         result = response.get("result") or {}
+        blockers = result.get("blockers")
+        if isinstance(blockers, list) and any(
+            isinstance(blocker, str) and _permission_gap(blocker) for blocker in blockers
+        ):
+            issues.append(tool + "_permission_denied")
+            return {}
         if not result or result.get("status") in (
             "failed",
             "timeout",
@@ -367,9 +639,13 @@ def _live(args, target, root, paths, *, resume=None):
             "remote_unreachable",
             "permission_denied",
         ):
+            error = response.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            status = result.get("status")
             issues.append(
-                (response.get("error") or {}).get("code")
-                or tool + "_" + str(result.get("status") or "unavailable")
+                tool + "_permission_denied"
+                if status == "permission_denied"
+                else code or tool + "_" + str(status or "unavailable")
             )
             if result.get("status") == "failed" and (
                 result.get("deadline_exceeded")
@@ -404,7 +680,15 @@ def _live(args, target, root, paths, *, resume=None):
         )
         if queue.get("completeness") != "complete":
             issues.append("queue_incomplete")
-        for row in queue.get("jobs", []):
+        queue_jobs = queue.get("jobs") or []
+        if not isinstance(queue_jobs, list):
+            issues.append("queue_invalid_payload")
+            queue_jobs = []
+        for row in queue_jobs:
+            if not isinstance(row, dict) or not isinstance(row.get("job_id"), str):
+                if "queue_invalid_row" not in issues:
+                    issues.append("queue_invalid_row")
+                continue
             job = row["job_id"]
             if job not in paths:
                 continue
@@ -440,11 +724,15 @@ def _live(args, target, root, paths, *, resume=None):
             )
             if status == "unknown":
                 rows[job]["warnings"] = ["scheduler_state_requires_confirmation"]
+        accounting = queue.get("terminal_allocations") or {}
+        if not isinstance(accounting, dict):
+            issues.append("queue_accounting_invalid")
+            accounting = {}
         for job in paths:
             if job not in rows:
-                account = queue.get("terminal_allocations", {}).get(job)
+                account = accounting.get(job)
                 if (
-                    account
+                    isinstance(account, dict)
                     and queue.get("completeness") == "complete"
                     and account.get("WorkDir") == paths[job]
                     and account.get("JobId") == job
@@ -463,7 +751,7 @@ def _live(args, target, root, paths, *, resume=None):
                         item.update(progress_status="not_requested", detail_source="sacct")
                         rows[job] = item
                         continue
-                if queue.get("completeness") == "complete":
+                if queue.get("completeness") == "complete" or queue_jobs:
                     absent.append(job)
             elif rows[job]["status"] == "running" and progress:
                 active.append(job)
@@ -473,6 +761,7 @@ def _live(args, target, root, paths, *, resume=None):
         active = list(paths)
     pending_active = []
     pending_absent = []
+    rechecked = set()
     while active or absent:
         count = min(32, len(active))
         selected = active[:count]
@@ -491,12 +780,18 @@ def _live(args, target, root, paths, *, resume=None):
         if not snapshot:
             pending_active.extend(selected)
             pending_absent.extend(jobs[count:])
-            if any(map(_transport_gap, issues)):
+            if any(_transport_gap(issue) or _permission_gap(issue) for issue in issues):
                 pending_active.extend(active)
                 pending_absent.extend(absent)
                 break
             continue
-        index = SnapshotRows(snapshot)
+        try:
+            index = SnapshotRows(snapshot)
+        except (AttributeError, TypeError, ValueError):
+            issues.append("remote_vasp_monitor_snapshot_invalid_payload")
+            pending_active.extend(selected)
+            pending_absent.extend(jobs[count:])
+            continue
         selected_ids = set(selected)
         for job in jobs:
             item = index.summary(
@@ -526,6 +821,8 @@ def _live(args, target, root, paths, *, resume=None):
                 )
             else:
                 rows[job] = item
+            if item["identity"] == "matched":
+                rechecked.add(job)
             if item["status"] == "unknown" or (
                 job in selected_ids and item.get("progress_status") == "unavailable"
             ):
@@ -535,6 +832,17 @@ def _live(args, target, root, paths, *, resume=None):
             pending_active.extend(active)
             pending_absent.extend(absent)
             break
+    evidence_reads = {}
+    pending_native = []
+    if args.get("include_intermediate") and not any(map(_permission_gap, issues)):
+        if resume:
+            exact = set(resume["pending_batches"].get("native", [])) | rechecked
+            native_rows = {job: rows[job] for job in exact if job in rows}
+        else:
+            native_rows = rows
+        evidence_reads, pending_native = enrich_native_evidence(
+            native_rows, target, root, fetch, deadline=deadline
+        )
     return dict(
         source="resumed" if resume else "live",
         observed_at=stamp,
@@ -544,7 +852,8 @@ def _live(args, target, root, paths, *, resume=None):
         issues=issues,
         reads=reads,
         query_seconds=dict(timings),
-        pending_batches=dict(active=pending_active, absent=pending_absent),
+        pending_batches=dict(active=pending_active, absent=pending_absent, native=pending_native),
+        **({"native_evidence_reads": evidence_reads} if evidence_reads else {}),
         jobs=[rows.get(j) or _unknown(j, p, "unresolved_job") for j, p in paths.items()],
     )
 
@@ -591,14 +900,18 @@ def _previous_slot(slot):
 
 def _write_saved(slot, result, *, preserve_previous=False):
     # Caller holds the scope lock. Reuse the integrity digest as the scope-bound page token.
-    body = _json_bytes(result)
-    digest = _cache_digest(slot, body)
+    hasher = hashlib.sha256(slot.name.encode("ascii") + b"\n")
     with tempfile.NamedTemporaryFile(dir=slot.parent, delete=False) as handle:
         path = Path(handle.name)
         try:
-            handle.write(_CACHE_PREFIX + digest.encode("ascii") + _CACHE_RESULT)
-            handle.write(body)
+            handle.write(_CACHE_PREFIX + b"0" * 64 + _CACHE_RESULT)
+            for block in _cache_blocks(result):
+                hasher.update(block)
+                handle.write(block)
             handle.write(b"}\n")
+            digest = hasher.hexdigest()
+            handle.seek(len(_CACHE_PREFIX))
+            handle.write(digest.encode("ascii"))
             handle.close()
             if preserve_previous and slot.is_file() and not slot.is_symlink():
                 link = path.with_suffix(".previous")
@@ -611,6 +924,25 @@ def _write_saved(slot, result, *, preserve_previous=False):
         finally:
             path.unlink(missing_ok=True)
     return digest
+
+
+def _cache_blocks(result):
+    """Encode large row arrays in bounded batches to avoid a second in-memory snapshot."""
+    yield b"{"
+    for index, (key, value) in enumerate(sorted(result.items())):
+        if index:
+            yield b","
+        yield _json_bytes(key)[:-1] + b":"
+        if isinstance(value, list) and len(value) > 128:
+            yield b"["
+            for start in range(0, len(value), 128):
+                if start:
+                    yield b","
+                yield _json_bytes(value[start : start + 128])[1:-2]
+            yield b"]"
+        else:
+            yield _json_bytes(value)[:-1]
+    yield b"}\n"
 
 
 _VOLATILE_PROGRESS = {"remaining_walltime_seconds", "last_output_mtime_epoch_seconds"}
@@ -631,6 +963,7 @@ def _changed_fields(row):
         progress or None,
         evidence or None,
         (monitor.get("status"), monitor.get("worker_status")),
+        row.get("recorded_evidence"),
         [
             row.get(k)
             for k in (
@@ -646,6 +979,7 @@ def _changed_fields(row):
                 "scheduler_state",
                 "allocation_epoch",
                 "exit_code",
+                "native_read_status",
             )
         ],
     )
@@ -691,6 +1025,7 @@ def _overview_slot(args):
                 args.get("engine", "vasp"),
                 args["execution_mode"],
                 args.get("include_progress", True),
+                args.get("include_intermediate", False),
             ]
         )
         return directory / (key + ".json")
@@ -725,7 +1060,9 @@ def _cache_freshness(previous):
     )
 
 
-def _batch(args, target, root, paths, names, revisions, monitors, skipped, slot):
+def _batch(
+    args, target, root, paths, names, revisions, monitors, skipped, recorded, slot, *, live=None
+):
     busy = False
     with ExitStack() as locks:
         if slot:
@@ -737,14 +1074,41 @@ def _batch(args, target, root, paths, names, revisions, monitors, skipped, slot)
             except OSError:
                 # Read-only installations can still query the cluster without persistence.
                 slot = None
-        return _observe(args, target, root, paths, names, revisions, monitors, skipped, slot, busy)
+        return _observe(
+            args,
+            target,
+            root,
+            paths,
+            names,
+            revisions,
+            monitors,
+            skipped,
+            recorded,
+            slot,
+            busy,
+            live=live,
+        )
 
 
-def _observe(args, target, root, paths, names, revisions, monitors, skipped, slot, busy):
+def _observe(
+    args,
+    target,
+    root,
+    paths,
+    names,
+    revisions,
+    monitors,
+    skipped,
+    recorded,
+    slot,
+    busy,
+    *,
+    live=None,
+):
     previous = _read_saved(slot)
     if previous and (previous["target"], previous["remote_root"]) != (target, root):
         previous = None
-    bindings = _hash([paths, names, revisions, monitors, sorted(skipped)])
+    bindings = _hash([paths, names, revisions, monitors, sorted(skipped), recorded])
     same_bindings = previous and previous.get("bindings") == bindings
     age = _age(previous["observed_at"]) if previous else None
     since = args.get("since_token")
@@ -803,15 +1167,19 @@ def _observe(args, target, root, paths, names, revisions, monitors, skipped, slo
                 and age is not None
                 and 0 <= age <= args.get("max_age_seconds", 0)
                 and args.get("max_age_seconds", 0) > 0
-                and "queue_incomplete" not in previous["issues"]
+                and not any(map(_permission_gap, previous["issues"]))
             )
             else None
         )
-        with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
-            result = _live(args, target, root, paths, resume=resume)
+        if live:
+            result = live(resume=resume)
+        else:
+            with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
+                result = _live(args, target, root, paths, resume=resume)
+    denied = any(map(_permission_gap, result["issues"]))
     stale_limit = args.get("stale_if_error_seconds", 0)
     transport_gap = any(map(_transport_gap, result["issues"]))
-    if complete and same_bindings and stale_limit > 0 and (busy or transport_gap):
+    if complete and same_bindings and not denied and stale_limit > 0 and (busy or transport_gap):
         age = _age(previous["observed_at"])
         if 0 <= age <= stale_limit and all(r["status"] == "unknown" for r in result["jobs"]):
             return dict(
@@ -830,27 +1198,38 @@ def _observe(args, target, root, paths, names, revisions, monitors, skipped, slo
             )
     if busy:
         return result
-    if len(paths) == 1 and monitors and args.get("include_progress", True):
-        row = result["jobs"][0]
-        row["monitor_id"] = monitors.get(row["job_id"])
-        _include_monitor_health(args, target, [row], include_evidence=True)
-    old = {r["job_id"]: r for r in previous["jobs"]} if previous else {}
+    if denied:
+        return dict(result, changes_unavailable=True, skipped_tasks=skipped)
+    monitored = []
+    for row in result["jobs"]:
+        key = _allocation_key(row)
+        row.pop("monitor_health", None)
+        if key in monitors:
+            row["monitor_id"] = monitors[key]
+            monitored.append(row)
+    _include_monitor_health(
+        args, target, monitored, include_evidence=args.get("include_progress", True)
+    )
+    old = {_allocation_key(r): r for r in previous["jobs"]} if previous else {}
     changes = Counter()
     for row in result["jobs"]:
-        for field in ("previous_status", "updated", "binding_change"):
+        for field in ("previous_status", "updated", "binding_change", "previous_workdir"):
             row.pop(field, None)
-        job = row["job_id"]
+        job = _allocation_key(row)
         if job in names:
             row["task_id"] = names[job]
             row["binding_revision"] = list(revisions[job])
-        if job in monitors:
-            row["monitor_id"] = monitors[job]
+        row.pop("recorded_evidence", None)
+        if job in recorded:
+            row["recorded_evidence"] = recorded[job]
         if job in old:
             before = old[job]
             change = _binding_change(before, row)
             if change:
                 changes[change] += 1
                 row["binding_change"] = change
+                if before["workdir"] != row["workdir"]:
+                    row["previous_workdir"] = before["workdir"]
             elif before["status"] != row["status"] and "unknown" in (
                 before["status"],
                 row["status"],
@@ -869,7 +1248,11 @@ def _observe(args, target, root, paths, names, revisions, monitors, skipped, slo
             changes["added"] += 1
             row["binding_change"] = "added"
     removed = [
-        {k: before[k] for k in ("job_id", "workdir", "task_id") if k in before}
+        {
+            k: before[k]
+            for k in ("job_id", "workdir", "task_id", "site", "engine", "allocation_key")
+            if k in before
+        }
         | dict(
             status="removed",
             binding_change="removed",
@@ -895,6 +1278,8 @@ def _observe(args, target, root, paths, names, revisions, monitors, skipped, slo
         for r in result["jobs"]
     ):
         result["issues"].append("running_progress_unavailable")
+    if result["pending_batches"].get("native"):
+        result["issues"].append("native_evidence_recheck_pending")
     if previous and (result["issues"] or any(r["status"] == "unknown" for r in result["jobs"])):
         # Historical counts are context only. Never fill holes in current evidence.
         if not previous["issues"] and all(r["status"] != "unknown" for r in previous["jobs"]):
@@ -910,6 +1295,17 @@ def _observe(args, target, root, paths, names, revisions, monitors, skipped, slo
         except (ValueError, OSError):
             result["issues"].append("overview_cache_unavailable")
     return result
+
+
+def _failure_type(row):
+    diagnosis = (row.get("recorded_evidence") or {}).get("failure") or {}
+    if diagnosis.get("failure_class"):
+        return diagnosis["failure_class"]
+    if row.get("reason") == "DependencyNeverSatisfied":
+        return "unsatisfied_dependency"
+    if row.get("identity") == "mismatch":
+        return "binding_conflict"
+    return row["status"] if row["status"] in {"unknown", "failed", "cancelled"} else None
 
 
 def project_status_overview(args):
@@ -945,9 +1341,21 @@ def project_status_overview(args):
             sum(k in args for k in ("expected_jobs", "task_ids", "status_scope", "monitor_id")) != 1
             or any(k in args for k in ("task_id", "job_ids", "remote_workdir"))
             or ("manifest_path" in args and "status_scope" not in args)
-            or base["engine"] not in {"vasp", "gaussian", "orca", "gromacs", "md", "ml"}
+            or base["engine"] not in {"vasp", "gaussian", "orca", "gromacs", "md", "ml", "all"}
             or args.get("backend", "remote") != "remote"
-            or args.get("include_intermediate")
+            or (
+                args.get("include_intermediate")
+                and (
+                    base["engine"] not in {"vasp", "all"}
+                    or not args.get("include_progress", True)
+                    or "timeout_seconds" not in args
+                    or "monitor_id" in args
+                )
+            )
+            or (
+                base["engine"] == "all"
+                and any(key in args for key in ("expected_jobs", "manifest_path", "monitor_id"))
+            )
             or args.get("include_scheduler") is False
             or ("task_ids" in args and not args["task_ids"])
             or ("status_scope" in args and args["status_scope"] != "project")
@@ -972,14 +1380,27 @@ def project_status_overview(args):
                 base["engine"] = "unknown"
         elif args.get("page_token") and base["execute_requested"]:
             result = _page(args, _overview_slot(args))
+        elif base["engine"] == "all":
+            result = _multi_site(args, _overview_slot(args) if base["execute_requested"] else None)
+            if result.get("status") == "planned":
+                return dict(base, **result)
         else:
-            target, root, paths, names, revisions, monitors, skipped = _bindings(args)
+            target, root, paths, names, revisions, monitors, skipped, recorded = _bindings(args)
             if not base["execute_requested"]:
                 return dict(
                     base, status="planned", total=len(paths), target=target, skipped_tasks=skipped
                 )
             result = _batch(
-                args, target, root, paths, names, revisions, monitors, skipped, _overview_slot(args)
+                args,
+                target,
+                root,
+                paths,
+                names,
+                revisions,
+                monitors,
+                skipped,
+                recorded,
+                _overview_slot(args),
             )
         rows = result.pop("jobs")
         skipped = result.pop("skipped_tasks", [])
@@ -989,11 +1410,12 @@ def project_status_overview(args):
         result["pending_recheck_count"] = pending
         if pending and result.get("page_token") and result["source"] in {"live", "resumed"}:
             result["resume_token"] = result["page_token"]
-        if (base["engine"] != "vasp" or result.get("monitor_kind") == "slurm") and args.get(
-            "include_progress", True
-        ):
+        if (
+            base["engine"] not in {"vasp", "all"} or result.get("monitor_kind") == "slurm"
+        ) and args.get("include_progress", True):
             result["issues"].append("engine_progress_requires_single_task_status")
         counts = Counter(r["status"] for r in rows)
+        failure_types = Counter(label for row in rows if (label := _failure_type(row)))
         missing_progress = sum(
             r["status"] == "running" and r.get("progress_status") == "unavailable" for r in rows
         )
@@ -1029,26 +1451,31 @@ def project_status_overview(args):
                 )
             ]
         )
-        shown.sort(
-            key=lambda row: (
+
+        def order(row):
+            job = row["job_id"]
+            return (
                 priority(row),
-                tuple(map(int, row["job_id"].split("_"))),
-                row["job_id"],
+                (tuple(map(int, job.split("_"))) if job.replace("_", "").isdigit() else ()),
+                job,
+                row.get("site", ""),
             )
-        )
+
         start = args.get("offset", 0)
         end = start + args.get("limit", 50)
+        page = heapq.nsmallest(end, shown, key=order)[start:end]
         partial = skipped or result["issues"] or counts["unknown"]
         jobs = [
             status_row(
                 dict(row),
                 full=args.get("receipt_detail") == "full",
-                target=result.get("target"),
-                root=result.get("remote_root")
-                if base["engine"] == "vasp" and args.get("include_progress", True)
+                target=row.get("site", result.get("target")),
+                root=row.get("site_root", result.get("remote_root"))
+                if row.get("engine", base["engine"]) == "vasp"
+                and args.get("include_progress", True)
                 else None,
             )
-            for row in shown[start:end]
+            for row in page
         ]
         _include_monitor_health(args, result.get("target"), jobs)
         return dict(
@@ -1057,6 +1484,7 @@ def project_status_overview(args):
             status="partial" if partial else "ok",
             progress_unavailable=missing_progress,
             anomalies=dict(Counter(a for r in rows for a in r.get("anomalies", []))),
+            **({"failure_types": dict(failure_types)} if failure_types else {}),
             dependency_counts=dict(
                 Counter(
                     r.get("dependency_status") or "unknown"
