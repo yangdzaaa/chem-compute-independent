@@ -18,7 +18,18 @@ def charge_vector(spec, atoms):
 
 
 def charge_moments(z, edges, area, charges):
-    charge = np.stack([np.histogram(row, edges, weights=charges)[0] for row in z])
+    layers = len(edges) - 1
+    charge = np.empty((len(z), layers))
+    tile = max(1, 250_000 // z.shape[1])
+    for start in range(0, len(z), tile):
+        samples = z[start : start + tile]
+        bins = np.searchsorted(edges, samples, side="right") - 1
+        bins[samples == edges[-1]] = layers - 1
+        frame, atom = np.nonzero((bins >= 0) & (bins < layers))
+        keys = frame * layers + bins[frame, atom]
+        charge[start : start + len(samples)] = np.bincount(
+            keys, weights=charges[atom], minlength=len(samples) * layers
+        ).reshape(len(samples), layers)
     areal = charge / area[:, None]
     cumulative = np.cumsum(areal, axis=1)
     return np.stack((areal / np.diff(edges), cumulative, charge), axis=1)

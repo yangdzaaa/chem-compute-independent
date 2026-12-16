@@ -201,7 +201,17 @@ def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None, cache=N
         if seen.intersection(source["segment_sha256"]):
             raise ValueError("reused COLVAR segment across umbrella windows")
         seen.update(source["segment_sha256"])
-        source.update(_colvar_sampling(data[:, 0], data[:, 1], source["sha256"], period))
+        key = json.dumps(
+            [source[k] for k in ("sha256", "time_range_ps", "cv", "time_unit")] + [period]
+        )
+        diagnostic = cache["previous_sampling"].get(key) if cache is not None else None
+        if cache is not None:
+            source["sampling_reused"] = diagnostic is not None
+        if diagnostic is None:
+            diagnostic = _colvar_sampling(data[:, 0], data[:, 1], source["sha256"], period)
+        if cache is not None:
+            cache["sampling"][key] = diagnostic
+        source.update(diagnostic)
         rows.append({"center": spec["center"], "k": spec["k"], "samples": data[:, 1].tolist()})
         sources.append({**source, "path": spec["path"], "cv_unit": cv_unit})
     return rows, sources
@@ -217,12 +227,17 @@ def colvar_segment_cache(state):
         histograms
     ):
         histograms = {}
+    sampling = state.get("sampling", {})
+    if not isinstance(sampling, dict) or state.get("sampling_sha256") != _cache_digest(sampling):
+        sampling = {}
     return dict(
         previous=entries,
         entries={},
         remaining=COLVAR_CACHE_ROWS,
         previous_histograms=histograms,
         histograms={},
+        previous_sampling=sampling,
+        sampling={},
     )
 
 
@@ -232,7 +247,13 @@ def _cache_digest(entries):
 
 def export_colvar_segment_cache(cache):
     histograms = cache["histograms"]
-    out = dict(histograms=histograms, histograms_sha256=_cache_digest(histograms))
+    sampling = cache["sampling"]
+    out = dict(
+        histograms=histograms,
+        histograms_sha256=_cache_digest(histograms),
+        sampling=sampling,
+        sampling_sha256=_cache_digest(sampling),
+    )
     if cache["remaining"] < 0:
         return dict(status="sample_limit_exceeded", **out)
     entries = cache["entries"]

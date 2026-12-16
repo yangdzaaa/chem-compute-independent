@@ -640,6 +640,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("stream_joint_residence requires density detail")
     if options.get("detail", "full") != "density" and "charge_segment_page" in options:
         raise ValueError("charge_segment_page requires density detail")
+    if options.get("detail", "full") != "density" and "observable_segment_page" in options:
+        raise ValueError("observable_segment_page requires density detail")
+    if options.get("detail", "full") != "density" and "elapsed_window_ps" in options:
+        raise ValueError("elapsed_window_ps requires density detail")
+    if options.get("detail", "full") != "density" and "msd_block_max_lag_frames" in options:
+        raise ValueError("msd_block_max_lag_frames requires density detail")
+    if options.get("detail", "full") != "density" and (
+        "residence_events" in options or "residence_event_page" in options
+    ):
+        raise ValueError("residence event paging requires density detail")
     isolate = options.pop("isolate_failures", False)
     workers = options.pop("replica_workers", 1)
     if workers < 1 or workers > 4 or (workers > 1 and options.get("detail") != "density"):
@@ -660,6 +670,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         ):
             raise ValueError("trajectory reused between replicas")
         states = options.pop("resume_state", {}) or {}
+        if any("time_grid" in g for g in groups) and not options.get("sampling_tick_ps"):
+            raise ValueError(
+                "declare a time grid for the primary replica before overriding replica time grids"
+            )
 
         def analyze_group(g):
             try:
@@ -670,7 +684,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     stride,
                     seed=g["seed"],
                     resume_state=states.get(str(g["seed"])),
-                    **(options | ({"thermo": g["thermo"]} if g.get("thermo") else {})),
+                    **(
+                        options
+                        | g.get("time_grid", {})
+                        | ({"thermo": g["thermo"]} if g.get("thermo") else {})
+                    ),
                 )
             except (OSError, ValueError, EOFError, RuntimeError) as error:
                 if not isolate:
@@ -875,7 +893,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
     if detail == "density":
-        options.update(_vectors=_vectors, _bins=_bins)
+        options.update(_vectors=_vectors, _bins=_bins, _unwrap=_unwrap)
         if "shell" in options:
             options["_shell_groups"] = [
                 ids for ids, _, _ in _molecule_graphs(options.pop("molecules", []), top.n_atoms)

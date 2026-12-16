@@ -154,7 +154,7 @@ def test_openmm_engine_stdio(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
-def test_packed_water_mixed_salt_checkpoint(tmp_path):
+def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
     pytest.importorskip("openmm")
     mda = pytest.importorskip("MDAnalysis")
     md = pytest.importorskip("mdtraj")
@@ -164,6 +164,9 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
     from mcp import ClientSession, StdioServerParameters
 
     root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages/chem_compute_core/tests"))
+    from test_md_profile_handoff import coupled
+
     box = [3, 3, 4]
     gro = tmp_path / "cell.gro"
     top = tmp_path / "cell.top"
@@ -178,6 +181,8 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
         "NA": ion("NA", "Na"),
         "MG": ion("MG", "Mg"),
         "CL": ion("CL", "Cl"),
+        "MRC": [("C", "C", [9, 15, 6])],
+        "MRN": [("N", "N", [21, 15, 6])],
     }
     for name, atoms in templates.items():
         (tmp_path / f"{name}.pdb").write_text(
@@ -196,6 +201,8 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
         components=[
             dict(name="EL", fixed=True, count=1, charge_e=0),
             dict(name="SOL", count=12, charge_e=0),
+            dict(name="MRC", fixed=True, count=1, charge_e=0),
+            dict(name="MRN", fixed=True, count=1, charge_e=0),
         ],
         salts=[
             dict(
@@ -276,6 +283,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                 "[ defaults ]\n1 2 yes 0.5 0.5\n[ atomtypes ]\n"
                 "AU 79 197 0.0 A 0.30 0.1\nOW 8 16 0.0 A 0.3166 0.65\nHW 1 1 0.0 A 0 0\n"
                 "NA 11 23 0.0 A 0.25 0.1\nMG 12 24 0.0 A 0.22 0.1\nCL 17 35 0.0 A 0.35 0.1\n"
+                "MRC 6 12 0.0 A 0.30 0.1\nMRN 7 14 0.0 A 0.30 0.1\n"
                 "[ moleculetype ]\nEL 1\n[ atoms ]\n"
                 "1 AU 1 EL AU 1 0 197\n2 AU 1 EL AU 1 0 197\n"
                 "[ moleculetype ]\nSOL 2\n[ atoms ]\n"
@@ -285,6 +293,8 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                     f"[ moleculetype ]\n{name} 1\n[ atoms ]\n1 {name} 1 {name} {name} 1 {charge} {mass}\n"
                     for name, charge, mass in (("NA", 1, 23), ("MG", 2, 24), ("CL", -1, 35))
                 )
+                + "[ moleculetype ]\nMRC 1\n[ atoms ]\n1 MRC 1 MRC C 1 0 12\n"
+                + "[ moleculetype ]\nMRN 1\n[ atoms ]\n1 MRN 1 MRN N 1 0 14\n"
                 + "[ system ]\nfixture\n"
                 + plan["molecules"]
             )
@@ -327,6 +337,26 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
             assert resumed["status"] == "ok", resumed
             a, b = [row["interface_inputs"] for row in resumed["replicas"]]
             assert [r["reused_segments"] for r in resumed["replicas"]] == [2, 2]
+            current_checkpoint = Path(resumed["replicas"][0]["segments"][-1]["checkpoint_path"])
+            saved_checkpoint = current_checkpoint.read_bytes()
+            current_checkpoint.write_bytes(saved_checkpoint[: len(saved_checkpoint) // 2])
+            incomplete = await call("md-engine", "md_engine_openmm_run", run)
+            assert incomplete["status"] == "partial"
+            assert "identity changed" in incomplete["replicas"][0]["error"]
+            assert incomplete["replicas"][1]["new_segments"] == 0
+            current_checkpoint.write_bytes(saved_checkpoint)
+            original_topology = top.read_text()
+            top.write_text(original_topology.replace("1 2 1 0.1\n", "1 2 1 0.101\n"))
+            changed_constraint = await call("md-engine", "md_engine_openmm_run", run)
+            assert changed_constraint["status"] == "partial"
+            assert all(
+                "identity or step mismatch" in row["error"]
+                for row in changed_constraint["replicas"]
+            )
+            top.write_text(original_topology)
+            recovered = await call("md-engine", "md_engine_openmm_run", run)
+            assert recovered["status"] == "ok"
+            assert [row["new_segments"] for row in recovered["replicas"]] == [0, 0]
             atoms = checked["openmm"]["atom_blocks"]
             sites = {row["name"]: row["start_index"] for row in atoms}
             from openmm import NonbondedForce, app, unit
@@ -352,6 +382,60 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                 joint_blocks=True,
                 charge_profile=dict(charges_e=charges, source_ref="OpenMM resolved cell.top"),
                 extract=[7],
+            )
+            markers = dict(carbon=[sites["MRC"]], nitrogen=[sites["MRN"]])
+            bridge_trace = await call(
+                "md-analysis",
+                "md_analysis_interface",
+                args
+                | markers
+                | dict(
+                    sampling_tick_ps=0.002,
+                    max_interval_ps=0.0021,
+                    extract=list(range(12)),
+                    response_detail="full",
+                ),
+            )
+            bridge = "chem_compute_campaign_plan_followups"
+            bridge_schema = await session.call_tool(
+                "chem_compute_list_tools", dict(server="chem-compute", tool=bridge, detail="full")
+            )
+            assert bridge_schema.structuredContent["tools"][0]["inputSchema"]
+            handoff = coupled(
+                dict(
+                    **markers,
+                    result=bridge_trace,
+                    paths=a["paths"],
+                    topology=str(gro),
+                    replica_paths=[a["paths"], b["paths"]],
+                    independent_replicas_ref="explicit dual seed",
+                    sampling_ref="native fixture",
+                    temperature_k=300.0,
+                    surface=[0],
+                    particle_ids=list(range(1, len(charges) + 1)),
+                    symbols=[atom.element.symbol for atom in packed.topology.atoms],
+                    charge_mapping=args["charge_profile"],
+                )
+            )
+            handoff["local_activity"].update(weighting="elapsed_time", bin_nm=[-1.5, 0])
+            paired = await session.call_tool(
+                bridge,
+                dict(
+                    task=dict(
+                        task_id="mixed-salt",
+                        task_family="microkinetics",
+                        gate_status="PASS",
+                        handoff=handoff,
+                    )
+                ),
+            )
+            assert paired.structuredContent["status"] == "ok", paired.structuredContent
+            exposure = paired.structuredContent["required_followups"][0][
+                "joint_exposure_observation"
+            ]
+            assert all(
+                replica["elapsed_evidence"]["charge"]["status"] == "recomputed"
+                for replica in exposure["replicas"]
             )
             from MDAnalysis.lib.distances import calc_bonds
 

@@ -119,13 +119,23 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 }
 ```
 
-核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。保留每个副本自己的 `resume_state`。查看 `recovery.segment_reads` 中每个重算段的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps` 两个区间。解码帧数包括重叠和完整性校验，索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
+核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。增长段即使保留同名及 inode，已消费前缀发生变化也会拒绝普通续读。核实修订后用同一开关从前一段恢复，检查 `growing_prefix_changed`。保留各副本的 `resume_state`。查看 `recovery.segment_reads` 中的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps`。索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
 
-密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。有残帧的增长尾会顺序读到最后一个请求的完整帧，实际解码数见 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。升级后首次计算带氢键的轨迹时从原文件建立含网络统计的新状态。
+密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长尾沿已验证的字节位置跳转，再解码目标附近的完整帧。达到位置缓存上限后会从最近保留的位置顺读，见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
 
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 
-密度模式在 `conditioned_species` 返回条件取向、驻留和删失，在 `hydrogen_residence` 返回逐供氢体–氢–受体三元组的占据和驻留。`shell_residence` 使用和整读一样的全分子壳层定义，需提供完整的分子划分。`stream_joint_residence` 将 C/N 同时占据的驻留写入 `joint_elapsed.joint_residence`。续读保存未结束事件的进入时间，末帧右删失随新增观测更新。跨源区间以前一观测加权，短暂离开仍受保存间隔限制。不同长度副本各自报告随访截断时间。若需滞后相关、等时长桥接块或校验坐标，使用完整分析。增长轨迹须保留原始前缀，前缀或闭段修改后核对来源再重建相应状态。
+要比较不同时窗，在同一密度请求和旧状态上加 `elapsed_window_ps=[3,5]`。两端须位于该副本实际观测区间，时间单位为 ps。返回 `elapsed_window` 中的 C/N 均值、已启用的联合矩和电荷。区间内按前一完整观测积分，区间端点跨越的采样间隔按实际重叠时长裁切。已有检查点间的积分直接相减，交界重读量见 `decoded_frames` 和 `replayed_segments`。需要重算的重叠边界仍按原轨迹验证。桥接使用完整分析的原始逐块输出。
+
+首轮分析即声明 `residence_events={"kind":"hydrogen","index":0}`、`joint` 或 `shell`，随后可加 `residence_event_page={"offset":0,"limit":64}` 读取记录。更换记录对象时从原文件重建状态。结果保留观测起止 ps、首帧和末帧删失，以及 `next_offset`。事件最多记录 4096 个，超出部分的数量写在 `omitted_closed_events`，占有时间和生存曲线仍统计全部事件。不同副本和不同时间网格分别分页。
+
+定位条件位点的转变可用 `residence_events={"kind":"species","index":0,"site_index":0}`，分别索引 `species` 和该物种的 `sites`。只要层、配位数或是否有氢键发生变化，就结束旧状态的驻留。分页记录给出发生变化前的状态。
+
+密度模式的 `hbonds.dynamics_max_lag_frames` 按声明的时间刻度累计连续存活及间歇相关，结果见各三元组的 `lag_correlations`。每对端点仅在后端点首次读到时计入，跨检查点保留有限时间尾巴。缺失采样刻度不插值，滞后无占据原点时留空。连续性仅针对中间已保存的观测。声明主副本的时间格后，其他副本可在 `replicas[].time_grid` 单独声明 `sampling_tick_ps` 和 `max_interval_ps`。不同副本分别保留物理滞后轴。
+
+等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
+
+密度模式在 `conditioned_species` 返回条件取向、驻留和删失，在 `hydrogen_residence` 返回逐供氢体–氢–受体三元组的占据和驻留。`shell_residence` 使用和整读一样的全分子壳层定义，需提供完整的分子划分。`stream_joint_residence` 将 C/N 同时占据的驻留写入 `joint_elapsed.joint_residence`。续读保存未结束事件的进入时间，末帧右删失随新增观测更新。跨源区间以前一观测加权，短暂离开仍受保存间隔限制。不同长度副本各自报告随访截断时间。等时长桥接块和坐标核验使用完整分析。增长轨迹的前缀或闭段修改后，先核对来源再重建相应状态。
 
 完整分析同时指定 `charge_profile`、`joint_blocks` 和时间格时，`joint_blocks.elapsed.blocks` 带同一时间窗的电荷密度与累计面电荷。每块还记录从该块进入的完整与右删失联合驻留事件数，以及完整事件时长之和。事件可跨块并随访至离开或轨迹终点。桥接读取同窗 C/N 及全轨联合驻留，新增逐块电荷和驻留字段可随结果保留供独立复核。
 
@@ -133,9 +143,9 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 在水的 `species` 项加 `condition={"neighbors":[...],"cutoff_nm":...}`，并给每个氧位点提供 `tips` 和对应的 `hbonds.triples`。上例用三位点夹具演示，实际水样应按力场核对 O、H、受体和氢键角度。按层检查配位数、是否参与指定氢键、取向分布及同一联合状态的驻留。末帧用于删失标记，观测间隔按前一状态计时。用 `response_detail=full` 读取 `joint_blocks.elapsed.blocks` 中连续等时长窗口内的平均原子数、瞬时体积均值、共同占据比例和浓度协方差。桥接继续核验完整坐标和来源哈希。
 
-先查 `duplicates_removed` 和快照的 `step`。截断输出可用 `expected_last_step` 识别。恢复后保留新的轨迹和来源哈希。对非均匀采样，`transport_fit_ps` 使用实际存在的滞后端点并按等时长区间分块。检查 `block_frame_counts`、各滞后的 `surviving_origins` 和成功拟合块数。`image_sampling` 标记接近晶胞最小半高的跳跃，长间隔的实际跨盒次数仍需更密记录。用 `response_detail=full` 读队列随滞后的变化。`layer_CN.time_coordination` 以观测时长加权配对数和 C 位点暴露量，缺暴露层留空。`time_rdf` 同时按每帧有效几何体积加权参考计数。配位须声明层厚、截断半径和面内或薄层体积归一化。
+先查 `duplicates_removed` 和快照的 `step`。增长段即使还含未完成末帧，仍可验证与前段重叠的完整帧。给定 `step_interval` 时，重复帧步号也须一致。截断输出可用 `expected_last_step` 识别。恢复后保留新的轨迹和来源哈希。对非均匀采样，`transport_fit_ps` 使用实际存在的滞后端点并按等时长区间分块。检查 `block_frame_counts`、各滞后的 `surviving_origins` 和成功拟合块数。`image_sampling` 标记接近晶胞最小半高的跳跃，长间隔的实际跨盒次数仍需更密记录。用 `response_detail=full` 读队列随滞后的变化。`layer_CN.time_coordination` 以观测时长加权配对数和 C 位点暴露量，缺暴露层留空。`time_rdf` 同时按每帧有效几何体积加权参考计数。配位须声明层厚、截断半径和面内或薄层体积归一化。
 
-`residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
+`residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。`survival_at_horizon_ci95` 是截断点生存概率的 Greenwood 点区间，条件为事件独立，估计落在 0 或 1 时留空。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
 
 双界面按电极分别传 `surface`，保留两侧法向和分箱。NaCl 与 MgCl₂ 分区共用 Cl⁻ 时核对 `packing_regions`、拓扑电荷、约束和生产段步号。声明了时间格的氢键网络提供 `hydrogen_network.elapsed`，多副本按副本等权汇总。块误差以块独立为前提。
 
@@ -162,6 +172,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 `contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
 
+单套谐和窗也可用 `contrast_bootstrap={"draws":64,"seed":17}` 对 PMF 差和势垒做分块重采样。提供 `contrast_path_bins`、`reference_bin` 和至少 4 个完整连续块。各窗独立重抽整块，留住块内时间相关。检查有效样本量和块长敏感性，块间及窗口间独立性需由采样设计支持。少于 90% 的重采样结果支持某项差值时，该项区间留空。
+
 在文件伞窗的首轮请求传 `colvar_segment_state={}` 开启分段复用。闭合文件的新增续段放入各窗的 `continuations`。添加窗口时提交更新后的完整有序中心列表，并沿用前次状态。多副本须为每个副本同时补齐相同窗格。查看每窗的 `reused_segments`、`duplicates_removed` 和 `effective_samples`。延长共同时间区间前核查每窗覆盖。更新后重新评估自相关、窗口重叠并求解 WHAM。状态损坏或超过样本预算时可从源文件重读。
 
 ```json mcp=md_analysis_bias case=periodic_colvar_cache
@@ -173,13 +185,13 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "time_range_ps": [0, 31],
   "colvar_segment_state": {},
   "colvar_windows": [
-    {"path": "left.colvar", "center": -90, "k": 0.0001, "cv": "phi", "time_unit": "ps"},
+    {"path": "left.colvar", "center": -90, "k": 0.0001, "cv": "phi", "time_unit": "ps", "temperature_k": 300, "cv_unit": "deg"},
     {"path": "right.colvar", "center": 90, "k": 0.0001, "cv": "phi", "time_unit": "ps"}
   ]
 }
 ```
 
-同一 CV、时间窗、分箱和分块设置下，`sources[].histograms_reused` 标记已复用的窗直方图。改变数据的窗重新分箱。全部窗仍一起检查重叠并求解 WHAM。提高 `min_overlap` 后若报重叠不足，核查窗间覆盖并用完整的窗列表重试。
+同一 CV、时间窗、分箱和分块设置下，`sources[].histograms_reused` 标记已复用的窗直方图。未变化时间序列的自相关诊断可通过 `sampling_reused` 确认。改变数据的窗重新分箱并估计有效样本数。在窗口中声明实际温度和 CV 单位，有差异的数据用独立分析。若低于 `min_overlap`，按回执中的窗中心及实测重叠定位缺口。断开时回执给出各连通组的窗中心。补齐采样后带完整窗列表重试。
 
 ### 界面复验和恢复
 

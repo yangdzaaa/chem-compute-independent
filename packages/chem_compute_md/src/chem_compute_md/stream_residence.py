@@ -7,12 +7,16 @@ from chem_compute_md.hbond_dynamics import bond_present, network_counts
 from chem_compute_md.time_statistics import survival_from_follow_up
 
 COS_EDGES = np.linspace(-1, 1, 5)
+MAX_RECORDED_EVENTS = 4096
 
 
 def _observe(trace, labels, times, cosine=None):
     """Carry the last observed state and close spells only at observed transitions."""
     rows = trace.setdefault("rows", {})
     previous = trace.get("last")
+    recorded_index = trace.get("record_index")
+    if recorded_index is not None:
+        trace.setdefault("first_time", float(times[0]))
     for i, (time, current) in enumerate(zip(times, labels, strict=True)):
         time = float(time)
         values = None if cosine is None else cosine[i].tolist()
@@ -34,6 +38,12 @@ def _observe(trace, labels, times, cosine=None):
                         duration = str(time - starts[j])
                         exits = row["exits"]
                         exits[duration] = exits.get(duration, 0) + 1
+                    if j == recorded_index and key != current[j]:
+                        events = trace.setdefault("events", [])
+                        if len(events) < MAX_RECORDED_EVENTS:
+                            events.append([starts[j], time, key])
+                        else:
+                            trace["unrecorded"] = trace.get("unrecorded", 0) + 1
                 if key != current[j]:
                     starts[j] = time if current[j] is not None else None
         for key in current:
@@ -47,6 +57,43 @@ def _observe(trace, labels, times, cosine=None):
     trace["last"] = previous
     if sum(len(row["exits"]) for row in rows.values()) > 100_000:
         raise ValueError("residence state exceeds 100,000 distinct completed durations")
+
+
+def read_event_page(trace, selection, offset, limit):
+    """Return observed transitions; an ongoing spell is a view, never a committed exit."""
+    index = trace["record_index"]
+    last = trace["last"]
+    closed = trace.get("events", [])
+    ongoing = last["labels"][index] is not None
+    records = []
+    for number in range(offset, min(offset + limit, len(closed) + int(ongoing))):
+        right_censored = number == len(closed)
+        start, end, label = (
+            (last["starts"][index], last["time"], last["labels"][index])
+            if right_censored
+            else closed[number]
+        )
+        observed_start = trace["first_time"] if start is None else start
+        records.append(
+            dict(
+                observed_start_ps=observed_start,
+                observed_end_ps=end,
+                observed_span_ps=end - observed_start,
+                left_censored=start is None,
+                right_censored=right_censored,
+            )
+        )
+        if selection["kind"] == "species":
+            layer, coordination, bonded = map(int, label.split(","))
+            records[-1].update(layer=layer, coordination=coordination, hydrogen_bonded=bool(bonded))
+    next_index = offset + len(records)
+    return dict(
+        selection=selection,
+        events=records,
+        next_offset=next_index if records and next_index < len(closed) + int(ongoing) else None,
+        omitted_closed_events=trace.get("unrecorded", 0),
+        status="event_limit_exceeded" if trace.get("unrecorded") else "ok",
+    )
 
 
 def _report(trace):
@@ -97,7 +144,49 @@ def observe_shell(state, options, x, cell, times, vectors):
     membership = shell_membership(
         options["shell"], x, cell, options["_shell_groups"], options["surface"], vectors
     )
-    observe_joint_residence(state.setdefault("shell", {}), membership, times)
+    trace = state.setdefault("shell", {})
+    requested = options.get("residence_events")
+    if requested and requested["kind"] == "shell":
+        trace["record_index"] = requested["index"]
+    observe_joint_residence(trace, membership, times)
+
+
+def _observe_bond_lags(state, present, times, tick, limit):
+    """Accumulate each pair when its endpoint first arrives."""
+    origin = state.setdefault("origin_ps", float(times[0]))
+    new_ticks = np.rint((times - origin) / tick).astype(np.int64)
+    history = state.get("ticks", [])
+    ticks = np.r_[np.asarray(history, dtype=np.int64), new_ticks]
+    masks = np.r_[np.asarray(state.get("mask", []), dtype=bool), present]
+    absent = np.cumsum(~masks)
+    ends = np.arange(len(history), len(ticks))
+    totals = np.asarray(state.get("counts", np.zeros((3, limit + 1), dtype=np.int64)))
+    for lag in range(limit + 1):
+        targets = ticks[ends] - lag
+        starts = np.searchsorted(ticks, targets)
+        occupied = (ticks[starts] == targets) & masks[starts]
+        totals[:, lag] += [
+            np.count_nonzero(occupied),
+            np.count_nonzero(occupied & (absent[starts] == absent[ends])),
+            np.count_nonzero(occupied & masks[ends]),
+        ]
+    keep = ticks >= ticks[-1] - limit + 1
+    state.update(counts=totals.tolist(), ticks=ticks[keep].tolist(), mask=masks[keep].tolist())
+
+
+def _bond_lags(state, tick):
+    origins, continuous, intermittent = state["counts"]
+    return dict(
+        lag_ps=(np.arange(len(origins)) * tick).tolist(),
+        occupied_origins=origins,
+        continuous_survival=[
+            a / b if b else None for a, b in zip(continuous, origins, strict=True)
+        ],
+        intermittent_correlation=[
+            a / b if b else None for a, b in zip(intermittent, origins, strict=True)
+        ],
+        definition="Exact observed endpoints; continuous requires every intervening saved observation",
+    )
 
 
 def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, indices):
@@ -105,15 +194,25 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
     hbonds = options.get("hbonds")
     if hbonds:
         traces = state.setdefault("hydrogen", {})
-        for triple in hbonds["triples"]:
+        requested = options.get("residence_events")
+        for i, triple in enumerate(hbonds["triples"]):
             donor, hydrogen, acceptor = indices(triple)
             present = bond_present(x, cell, triple, hbonds, vectors)
             edge = tuple(sorted((donor, acceptor)))
             contacts[edge] = contacts.get(edge, False) | present
             key = f"{donor},{hydrogen},{acceptor}"
-            _observe(
-                traces.setdefault(key, {}), [["on" if value else None] for value in present], times
-            )
+            trace = traces.setdefault(key, {})
+            if requested == {"kind": "hydrogen", "index": i}:
+                trace["record_index"] = 0
+            _observe(trace, [["on" if value else None] for value in present], times)
+            if "dynamics_max_lag_frames" in hbonds:
+                _observe_bond_lags(
+                    trace.setdefault("lags", {}),
+                    present,
+                    times,
+                    options["sampling_tick_ps"],
+                    hbonds["dynamics_max_lag_frames"],
+                )
         network = state.setdefault("hydrogen_network", {})
         counts = network_counts(contacts, len(times))
         weighted = np.diff(times) @ counts[:-1]
@@ -130,7 +229,8 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
         )
     if options.get("species"):
         traces = state.setdefault("species", {})
-        for spec in options["species"]:
+        requested = options.get("residence_events")
+        for i, spec in enumerate(options["species"]):
             sites = indices(spec["sites"])
             layers = _bins(z[:, sites], edges)
             coords, bonded = condition_values(
@@ -144,7 +244,10 @@ def observe_solvent(state, options, x, cell, z, edges, normal, times, vectors, i
                 ]
                 for layer_row, coord_row, bond_row in zip(layers, coords, bonded, strict=True)
             ]
-            _observe(traces.setdefault(spec["name"], {}), labels, times, np.clip(cosine, -1, 1))
+            trace = traces.setdefault(spec["name"], {})
+            if requested and requested["kind"] == "species" and requested["index"] == i:
+                trace["record_index"] = requested["site_index"]
+            _observe(trace, labels, times, np.clip(cosine, -1, 1))
 
 
 def report_solvent(state, options, result):
@@ -178,6 +281,8 @@ def report_solvent(state, options, result):
             row["triple"] = triple
             duration = result["observed_duration_ps"]
             row["time_occupancy"] = row["site_time_ps"] / duration if duration else None
+            if "lags" in trace:
+                row["lag_correlations"] = _bond_lags(trace["lags"], options["sampling_tick_ps"])
             bonds.append(row)
         result["hydrogen_residence"] = bonds
         network = state["hydrogen_network"]

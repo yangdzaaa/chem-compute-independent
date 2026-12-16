@@ -5,6 +5,17 @@ from pathlib import Path
 
 import numpy as np
 
+FRAME_ANCHOR_INTERVAL = 128
+MAX_FRAME_ANCHORS = 8192
+
+
+def advance_digest(raw, digest, stop):
+    while raw.tell() < stop:
+        part = raw.read(min(1048576, stop - raw.tell()))
+        if not part:
+            raise ValueError("trajectory prefix shortened")
+        digest.update(part)
+
 
 def validate_header(raw, pos, suffix, remaining):
     """Validate the XDR magic while allowing an unfinished trailing word."""
@@ -26,6 +37,8 @@ def growing_blocks(
     overlap=0,
     max_interval_ps=None,
     read_stats=None,
+    frame_offset=0,
+    prefix_digest=None,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -34,24 +47,21 @@ def growing_blocks(
     if cls is None:
         raise ValueError("require XTC/TRR")
     old = state.get("cursor", {})
+    anchors = list(old.get("frame_anchors", []))
+    index = frame_offset
     pos = old.get("bytes", 0)
     limit = p.stat().st_size
     if pos > limit or pos < 0:
         raise ValueError("trajectory prefix truncated")
-    digest = hashlib.sha256()
+    digest = hashlib.sha256() if prefix_digest is None else prefix_digest
     previous, dt, last = old.get("time"), state.get("interval"), state.get("last_step")
     with p.open("rb") as raw, p.open("rb") as headers:
-
-        def advance(stop):
-            while raw.tell() < stop:
-                part = raw.read(min(1048576, stop - raw.tell()))
-                if not part:
-                    raise ValueError("trajectory prefix shortened")
-                digest.update(part)
-
-        advance(pos)
-        if read_stats is not None:
-            read_stats["hashed_prefix_bytes"] += pos
+        if prefix_digest is None:
+            advance_digest(raw, digest, pos)
+            if read_stats is not None:
+                read_stats["hashed_prefix_bytes"] += pos
+        else:
+            raw.seek(pos)
         if old and digest.hexdigest() != old["sha256"]:
             raise ValueError("trajectory prefix changed")
         with cls(str(p)) as stream:
@@ -78,6 +88,11 @@ def growing_blocks(
                     break
                 if end <= pos or not getattr(frame, "hasx", True) or not np.isfinite(frame.time):
                     raise ValueError("invalid XDR frame")
+                if (not anchors or index % FRAME_ANCHOR_INTERVAL == 0) and len(
+                    anchors
+                ) < MAX_FRAME_ANCHORS:
+                    anchors.append([index, pos])
+                index += 1
                 if previous is not None:
                     delta = frame.time - previous
                     if dt is None:
@@ -99,10 +114,16 @@ def growing_blocks(
                     frames = []
             if frames:
                 yield tuple(map(np.asarray, zip(*frames, strict=True)))
-        advance(pos)
+        advance_digest(raw, digest, pos)
     if target is not None and (last != target or pos != limit):
         raise ValueError("incomplete production or pending tail")
-    cursor.update(bytes=pos, time=previous, sha256=digest.hexdigest(), pending_bytes=limit - pos)
+    cursor.update(
+        bytes=pos,
+        time=previous,
+        sha256=digest.hexdigest(),
+        pending_bytes=limit - pos,
+        frame_anchors=anchors,
+    )
 
 
 def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors):
@@ -164,3 +185,128 @@ def report(stats, options, result):
             coordination=(hist.cumsum() / (result["frames"] * nc)).tolist(),
             normalization="full cell ideal gas",
         )
+
+
+def observe_msd(state, coords, cell, time, width, lag_count, unwrap):
+    """Use only origin pairs inside a complete frame block."""
+    checked_time = np.r_[state["last_time"], time] if "last_time" in state else time
+    spacing = np.diff(checked_time)
+    if len(spacing):
+        dt = state.setdefault("dt", float(spacing[0]))
+        tolerance = max(1e-7, 2 * float(np.spacing(np.float32(np.abs(checked_time).max()))))
+        if (
+            dt <= tolerance
+            or np.any(spacing <= 0)
+            or not np.allclose(spacing, dt, rtol=1e-5, atol=tolerance)
+        ):
+            raise ValueError("block MSD requires uniformly spaced selected frames")
+    state["last_time"] = float(time[-1])
+    if state.get("pending_time"):
+        coords = np.concatenate((state["pending_xyz"], coords))
+        cell = np.concatenate((state["pending_cell"], cell))
+        time = np.r_[state["pending_time"], time]
+    else:
+        coords, cell, time = np.asarray(coords), np.asarray(cell), np.asarray(time)
+    complete = len(time) // width
+    mean = np.asarray(state.get("mean", np.zeros((2, lag_count))))
+    m2 = np.asarray(state.get("m2", np.zeros_like(mean)))
+    block_count = state.get("blocks", 0)
+    adjacent = state.get("adjacent", {})
+    flagged = state.get("flagged_intervals", 0)
+    max_ratio = state.get("max_image_ratio", 0.0)
+    for block in range(complete):
+        block_slice = slice(block * width, (block + 1) * width)
+        box = cell[block_slice]
+        nonaffine, lab = unwrap(coords[block_slice], box)
+        half_height = 0.5 / np.linalg.norm(np.linalg.inv(box[1:]), axis=1).max(axis=1)
+        ratio = np.linalg.norm(np.diff(nonaffine, axis=0), axis=2) / half_height[:, None]
+        flagged += int(np.any(ratio >= 0.9, axis=1).sum())
+        max_ratio = max(max_ratio, float(ratio.max()))
+        values = np.asarray(
+            [
+                [
+                    np.mean(np.sum((series[lag:] - series[:-lag]) ** 2, axis=2))
+                    for lag in range(1, lag_count + 1)
+                ]
+                for series in (lab, nonaffine)
+            ]
+        )
+        block_count += 1
+        change = values - mean
+        mean += change / block_count
+        m2 += change * (values - mean)
+        _observe_adjacent_msd(adjacent, values[:, -1])
+    remaining = slice(complete * width, None)
+    state.update(
+        mean=mean.tolist(),
+        m2=m2.tolist(),
+        blocks=block_count,
+        pending_xyz=coords[remaining].tolist(),
+        pending_cell=cell[remaining].tolist(),
+        pending_time=time[remaining].tolist(),
+        adjacent=adjacent,
+        flagged_intervals=flagged,
+        max_image_ratio=max_ratio,
+    )
+
+
+def _observe_adjacent_msd(state, current):
+    last = state.get("last")
+    if last is not None:
+        pair = np.stack((last, current))
+        mean = np.asarray(state.get("mean", np.zeros_like(pair)))
+        m2 = np.asarray(state.get("m2", np.zeros_like(pair)))
+        covariance = np.asarray(state.get("covariance", np.zeros(2)))
+        count = state.get("count", 0) + 1
+        delta = pair - mean
+        mean += delta / count
+        m2 += delta * (pair - mean)
+        covariance += delta[0] * (pair[1] - mean[1])
+        state.update(
+            count=count, mean=mean.tolist(), m2=m2.tolist(), covariance=covariance.tolist()
+        )
+    state["last"] = current.tolist()
+
+
+def report_msd(state, width, lag_count):
+    mean = np.asarray(state["mean"])
+    count = state["blocks"]
+    sem = (
+        np.sqrt(np.maximum(np.asarray(state["m2"]), 0) / (count * (count - 1)))
+        if count > 1
+        else None
+    )
+    lags = np.arange(1, lag_count + 1)
+    adjacent = state["adjacent"]
+    pairs = adjacent.get("count", 0)
+    correlation = [None, None]
+    if pairs >= 8:
+        scale = np.sqrt(np.maximum(np.prod(adjacent["m2"], axis=0), 0))
+        correlation = [
+            float(np.clip(cov / sd, -1, 1)) if sd else None
+            for cov, sd in zip(adjacent["covariance"], scale, strict=True)
+        ]
+    return dict(
+        lag_ps=(lags * state["dt"]).tolist(),
+        origins_per_block=(width - lags).tolist(),
+        lab_msd_nm2=mean[0].tolist(),
+        nonaffine_msd_nm2=mean[1].tolist(),
+        lab_block_sem_nm2=sem[0].tolist() if sem is not None else None,
+        nonaffine_block_sem_nm2=sem[1].tolist() if sem is not None else None,
+        completed_blocks=count,
+        diffusion_status="unassessed",
+        image_sampling=dict(
+            flagged_intervals=state["flagged_intervals"],
+            max_displacement_over_half_min_height=state["max_image_ratio"],
+            threshold=0.9,
+            scope="Within blocks; wrapped coordinates can conceal extra crossings",
+        ),
+        adjacent_block_dependence=dict(
+            lag_ps=float(lag_count * state["dt"]),
+            pairs=pairs,
+            lab=correlation[0],
+            nonaffine=correlation[1],
+            interpretation="Descriptive adjacent-block correlation at the longest lag; null for fewer than eight pairs or a constant series",
+        ),
+        uncertainty="SEM across complete disjoint origin blocks, conditional on block independence",
+    )
