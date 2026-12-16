@@ -37,7 +37,7 @@ from mcp_project_context import _project_facade_resolve_local_path, normalize_en
 from mcp_router_call import lifecycle_delegate_tool
 from project_monitor_control import background_monitor_control
 from project_monitor_values import _json_bytes, _parse_utc_timestamp
-from project_status_overview_evidence import SnapshotRows, advise
+from project_status_overview_evidence import SnapshotRows, local_vasp_status, status_row
 from quantum_job_status import _PENDING, _RUNNING
 
 
@@ -75,6 +75,7 @@ def _bindings(args):
     paths = {}
     names = {}
     revisions = {}
+    monitors = {}
     skipped = []
     if "expected_jobs" in args:
         paths = dict(args["expected_jobs"])
@@ -119,8 +120,11 @@ def _bindings(args):
             paths[job] = context["remote_workdir"]
             names[job] = task
             revisions[job] = (record.get("input_revision"), context.get("submission_ref"))
+            monitor_id = (record.get("background_monitor") or {}).get("monitor_id")
+            if monitor_id:
+                monitors[job] = monitor_id
         skipped.extend(sorted(set(args.get("task_ids", [])) - set(names.values()) - set(skipped)))
-    if not paths:
+    if not paths and not (args.get("since_token") and args.get("status_scope") == "project"):
         raise ValueError("no_job_bindings_use_expected_jobs_or_manifest_path")
     target = normalize_remote_target(target)
     root = root or remote_project_root_for_target(target)[0]
@@ -136,7 +140,7 @@ def _bindings(args):
         paths[job] = posixpath.normpath(path)
     if len(set(paths.values())) != len(paths):
         raise ValueError("duplicate_workdir_select_current_attempt")
-    return target, root, paths, names, revisions, skipped
+    return target, root, paths, names, revisions, monitors, skipped
 
 
 def _age(stamp):
@@ -230,6 +234,92 @@ def _monitor(args):
         jobs=rows,
         issues=issues,
     )
+
+
+def _include_monitor_health(args, target, rows, *, include_evidence=False):
+    project = str(Path(args["project_root"]).resolve()) if args.get("project_root") else None
+    health_by_id = {}
+    for row in rows:
+        monitor_id = row.pop("monitor_id", None)
+        if args.get("monitor_id") or row.get("identity") != "matched" or row.get("monitor_health"):
+            continue
+        if not monitor_id or not project:
+            row["monitor_health"] = {"status": "unknown", "reason": "no_recorded_monitor_binding"}
+            continue
+        if monitor_id not in health_by_id:
+            try:
+                health_by_id[monitor_id] = background_monitor_control(
+                    dict(action="status", monitor_id=monitor_id, project_root=project),
+                    read_only=True,
+                )
+            except (KeyError, TypeError, ValueError, OSError):
+                health_by_id[monitor_id] = {}
+        state = health_by_id[monitor_id]
+        monitor = state.get("monitor") or {}
+        settings = monitor.get("settings") or {}
+        if (
+            monitor.get("project_root") != project
+            or settings.get("target") != target
+            or row["job_id"] not in (settings.get("job_ids") or [])
+            or (
+                settings.get("monitor_kind", "vasp") == "vasp"
+                and row["workdir"] not in (settings.get("workdirs") or [])
+            )
+        ):
+            row["monitor_health"] = {"status": "unknown", "reason": "monitor_binding_unverified"}
+            continue
+        row["monitor_health"] = dict(
+            state.get("worker_heartbeat") or {"status": "unknown"},
+            monitor_id=monitor_id,
+            worker_status=monitor.get("status"),
+        )
+        if (
+            include_evidence
+            and settings.get("monitor_kind", "vasp") == "vasp"
+            and monitor.get("status") in {"running", "active"}
+            and row.get("allocation_epoch")
+            and row["status"] == "running"
+            and (row.get("numerical_evidence") or {}).get("missing")
+            and row["monitor_health"]["status"] == "recent"
+        ):
+            _recent_monitor_evidence(row, state, target, args["project_root"], monitor_id)
+
+
+def _recent_monitor_evidence(row, state, target, project, monitor_id):
+    try:
+        receipt = background_monitor_control(
+            dict(
+                project_root=project,
+                monitor_id=monitor_id,
+                action="snapshot",
+                snapshot_ref=state["latest_snapshot_ref"],
+            ),
+            read_only=True,
+        )
+        snapshot = receipt["snapshot"]
+        age = _age(snapshot.get("observed_at"))
+        window = row["monitor_health"].get("expected_within_seconds")
+        if (
+            snapshot.get("target") != target
+            or age is None
+            or type(window) is not int
+            or not 0 <= age <= window
+        ):
+            return
+        saved = SnapshotRows(snapshot).summary(_summary, row["job_id"], row["workdir"])
+    except (KeyError, TypeError, ValueError, OSError):
+        return
+    evidence = saved.get("numerical_evidence") or {}
+    if (
+        saved["identity"] == "matched"
+        and row["allocation_epoch"] == saved.get("allocation_epoch")
+        and evidence.get("active_max_force_ev_per_ang") is not None
+    ):
+        row["numerical_evidence"] = dict(
+            evidence,
+            observed_at=saved["observed_at"],
+            snapshot_sha256=receipt.get("snapshot_sha256"),
+        )
 
 
 def _live(args, target, root, paths, *, resume=None):
@@ -407,15 +497,16 @@ def _live(args, target, root, paths, *, resume=None):
                 break
             continue
         index = SnapshotRows(snapshot)
+        selected_ids = set(selected)
         for job in jobs:
             item = index.summary(
-                _summary, job, paths[job], include_progress=progress and job in selected
+                _summary, job, paths[job], include_progress=progress and job in selected_ids
             )
             if item["identity"] != "matched":
                 item["status"] = "unknown"
             if (
                 item["identity"] == "matched"
-                and not item.get("dependency_status")
+                and item.get("dependency_status") in {None, "unknown"}
                 and job in rows
                 and rows[job].get("dependency_status")
             ):
@@ -436,9 +527,9 @@ def _live(args, target, root, paths, *, resume=None):
             else:
                 rows[job] = item
             if item["status"] == "unknown" or (
-                job in selected and item.get("progress_status") == "unavailable"
+                job in selected_ids and item.get("progress_status") == "unavailable"
             ):
-                (pending_active if job in selected else pending_absent).append(job)
+                (pending_active if job in selected_ids else pending_absent).append(job)
         if snapshot.get("deadline_exceeded"):
             issues.append("overview_deadline_exceeded")
             pending_active.extend(active)
@@ -472,27 +563,33 @@ def _cache_digest(slot, body):
     return digest.hexdigest()
 
 
-def _read_saved(slot):
+def _read_saved(slot, *, identity_slot=None, token=None):
     if slot and not slot.is_symlink() and slot.is_file():
         try:
             with slot.open("rb") as stream:
                 if stream.read(len(_CACHE_PREFIX)) != _CACHE_PREFIX:
                     return None
-                token = stream.read(64)
+                saved_token = stream.read(64)
+                if token and saved_token != token.encode("ascii"):
+                    return None
                 if stream.read(len(_CACHE_RESULT)) != _CACHE_RESULT:
                     return None
                 body = stream.read()
             if body.endswith(b"}\n"):
                 result_bytes = memoryview(body)[:-2]
-                digest = _cache_digest(slot, result_bytes)
-                if digest.encode("ascii") == token:
+                digest = _cache_digest(identity_slot or slot, result_bytes)
+                if digest.encode("ascii") == saved_token:
                     return dict(json.loads(body[:-2]), page_token=digest)
         except (OSError, ValueError, TypeError, KeyError):
             pass
     return None
 
 
-def _write_saved(slot, result):
+def _previous_slot(slot):
+    return slot.with_suffix(".previous")
+
+
+def _write_saved(slot, result, *, preserve_previous=False):
     # Caller holds the scope lock. Reuse the integrity digest as the scope-bound page token.
     body = _json_bytes(result)
     digest = _cache_digest(slot, body)
@@ -503,40 +600,73 @@ def _write_saved(slot, result):
             handle.write(body)
             handle.write(b"}\n")
             handle.close()
+            if preserve_previous and slot.is_file() and not slot.is_symlink():
+                link = path.with_suffix(".previous")
+                try:
+                    os.link(slot, link, follow_symlinks=False)
+                    os.replace(link, _previous_slot(slot))
+                finally:
+                    link.unlink(missing_ok=True)
             os.replace(path, slot)
         finally:
             path.unlink(missing_ok=True)
     return digest
 
 
+_VOLATILE_PROGRESS = {"remaining_walltime_seconds", "last_output_mtime_epoch_seconds"}
+
+
 def _changed_fields(row):
     # A countdown alone is not a new iteration, warning or resource change.
-    progress = dict(row.get("progress") or {})
-    progress.pop("remaining_walltime_seconds", None)
-    progress.pop("last_output_mtime_epoch_seconds", None)
-    return progress, [
-        row.get(k)
-        for k in (
-            "progress_status",
-            "warnings",
-            "anomalies",
-            "reason",
-            "identity",
-            "dependency",
-            "dependency_status",
-            "resources",
-            "partition",
-            "scheduler_state",
-            "allocation_epoch",
-            "exit_code",
-            "numerical_evidence",
-        )
-    ]
+    progress = row.get("progress")
+    if progress:
+        progress = {k: v for k, v in progress.items() if k not in _VOLATILE_PROGRESS}
+    evidence = row.get("numerical_evidence")
+    if evidence and "observed_at" in evidence:
+        evidence = {
+            k: v for k, v in evidence.items() if k not in {"observed_at", "snapshot_sha256"}
+        }
+    monitor = row.get("monitor_health") or {}
+    return (
+        progress or None,
+        evidence or None,
+        (monitor.get("status"), monitor.get("worker_status")),
+        [
+            row.get(k)
+            for k in (
+                "progress_status",
+                "warnings",
+                "anomalies",
+                "reason",
+                "identity",
+                "dependency",
+                "dependency_status",
+                "resources",
+                "partition",
+                "scheduler_state",
+                "allocation_epoch",
+                "exit_code",
+            )
+        ],
+    )
 
 
-def _batch(args, target, root, paths, names, revisions):
+def _binding_change(before, after):
+    if any(before.get(k) != after.get(k) for k in ("workdir", "task_id", "binding_revision")):
+        return "binding_replaced"
+    if before.get("identity") != "matched" or after.get("identity") != "matched":
+        return None
+    for key, change in (
+        ("allocation_submit_time", "job_id_reused"),
+        ("allocation_epoch", "allocation_restarted"),
+    ):
+        if before.get(key) and after.get(key) and before[key] != after[key]:
+            return change
+    return None
+
+
+def _overview_slot(args):
     evidence = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT", "")
-    slot = None
     directory = Path(evidence) / "status-overviews"
     if (
         evidence
@@ -544,59 +674,81 @@ def _batch(args, target, root, paths, names, revisions):
         and not directory.is_symlink()
         and not directory.parent.is_symlink()
     ):
+        selector = next(key for key in ("expected_jobs", "task_ids", "status_scope") if key in args)
+        selected = args[selector]
+        if selector == "task_ids":
+            selected = sorted(selected)
         key = _hash(
             [
                 runtime_server_version(),
-                "project-status-overview-v2",
+                "project-status-overview-v3",
                 str(Path(args.get("project_root") or ".").resolve()),
-                target,
-                root,
-                paths,
-                names,
-                revisions,
+                normalize_remote_target(args["target"]) if args.get("target") else None,
+                args.get("remote_root"),
+                selector,
+                selected,
+                args.get("manifest_path"),
                 args.get("engine", "vasp"),
                 args["execution_mode"],
                 args.get("include_progress", True),
             ]
         )
-        slot = directory / (key + ".json")
+        return directory / (key + ".json")
+    return None
+
+
+def _page(args, slot):
+    token = args["page_token"]
+    found = _read_saved(slot, token=token)
+    if not found and slot:
+        found = _read_saved(_previous_slot(slot), identity_slot=slot, token=token)
+        # A writer may have published the new generation between the two reads.
+        if not found:
+            found = _read_saved(slot, token=token)
+    if not found:
+        raise ValueError("overview_changed_restart_pagination")
+    if args.get("since_token") and args["since_token"] != found.get("previous_token"):
+        raise ValueError("overview_baseline_changed")
+    return dict(
+        found,
+        source="cached",
+        freshness=_cache_freshness(found),
+        age_seconds=_age(found["observed_at"]),
+        reads=0,
+        query_seconds={},
+    )
+
+
+def _cache_freshness(previous):
+    return (
+        "mixed_observation_times" if previous.get("source") == "resumed" else "cached_observation"
+    )
+
+
+def _batch(args, target, root, paths, names, revisions, monitors, skipped, slot):
     busy = False
     with ExitStack() as locks:
-        if slot and not args.get("page_token"):
+        if slot:
             try:
-                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                slot.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 locks.enter_context(project_file_lock(slot, blocking=False))
             except BlockingIOError:
                 busy = True
             except OSError:
                 # Read-only installations can still query the cluster without persistence.
                 slot = None
-        return _observe(args, target, root, paths, names, slot, busy)
+        return _observe(args, target, root, paths, names, revisions, monitors, skipped, slot, busy)
 
 
-def _observe(args, target, root, paths, names, slot, busy):
+def _observe(args, target, root, paths, names, revisions, monitors, skipped, slot, busy):
     previous = _read_saved(slot)
+    if previous and (previous["target"], previous["remote_root"]) != (target, root):
+        previous = None
+    bindings = _hash([paths, names, revisions, monitors, sorted(skipped)])
+    same_bindings = previous and previous.get("bindings") == bindings
     age = _age(previous["observed_at"]) if previous else None
     since = args.get("since_token")
     current_token = previous.get("page_token") if previous else None
-    if args.get("page_token"):
-        if not previous or current_token != args["page_token"]:
-            raise ValueError("overview_changed_restart_pagination")
-        if since and since != previous.get("previous_token"):
-            raise ValueError("overview_baseline_changed")
-        return dict(
-            previous,
-            source="cached",
-            freshness=(
-                "mixed_observation_times"
-                if previous.get("source") == "resumed"
-                else "cached_observation"
-            ),
-            age_seconds=age,
-            reads=0,
-            query_seconds={},
-            page_token=args["page_token"],
-        )
     if since and since != current_token:
         raise ValueError("overview_baseline_changed")
     complete = (
@@ -608,6 +760,7 @@ def _observe(args, target, root, paths, names, slot, busy):
     )
     if (
         complete
+        and same_bindings
         and args.get("max_age_seconds", 0) > 0
         and age <= args["max_age_seconds"]
         and (since or not args.get("changes_only"))
@@ -615,11 +768,7 @@ def _observe(args, target, root, paths, names, slot, busy):
         result = dict(
             previous,
             source="cached",
-            freshness=(
-                "mixed_observation_times"
-                if previous.get("source") == "resumed"
-                else "cached_observation"
-            ),
+            freshness=_cache_freshness(previous),
             age_seconds=age,
             reads=0,
             query_seconds={},
@@ -650,6 +799,7 @@ def _observe(args, target, root, paths, names, slot, busy):
             if (
                 since
                 and retryable
+                and same_bindings
                 and age is not None
                 and 0 <= age <= args.get("max_age_seconds", 0)
                 and args.get("max_age_seconds", 0) > 0
@@ -661,7 +811,7 @@ def _observe(args, target, root, paths, names, slot, busy):
             result = _live(args, target, root, paths, resume=resume)
     stale_limit = args.get("stale_if_error_seconds", 0)
     transport_gap = any(map(_transport_gap, result["issues"]))
-    if complete and stale_limit > 0 and (busy or transport_gap):
+    if complete and same_bindings and stale_limit > 0 and (busy or transport_gap):
         age = _age(previous["observed_at"])
         if 0 <= age <= stale_limit and all(r["status"] == "unknown" for r in result["jobs"]):
             return dict(
@@ -680,17 +830,31 @@ def _observe(args, target, root, paths, names, slot, busy):
             )
     if busy:
         return result
+    if len(paths) == 1 and monitors and args.get("include_progress", True):
+        row = result["jobs"][0]
+        row["monitor_id"] = monitors.get(row["job_id"])
+        _include_monitor_health(args, target, [row], include_evidence=True)
     old = {r["job_id"]: r for r in previous["jobs"]} if previous else {}
     changes = Counter()
     for row in result["jobs"]:
-        row.pop("previous_status", None)
-        row.pop("updated", None)
+        for field in ("previous_status", "updated", "binding_change"):
+            row.pop(field, None)
         job = row["job_id"]
         if job in names:
             row["task_id"] = names[job]
+            row["binding_revision"] = list(revisions[job])
+        if job in monitors:
+            row["monitor_id"] = monitors[job]
         if job in old:
             before = old[job]
-            if before["status"] != row["status"] and "unknown" in (before["status"], row["status"]):
+            change = _binding_change(before, row)
+            if change:
+                changes[change] += 1
+                row["binding_change"] = change
+            elif before["status"] != row["status"] and "unknown" in (
+                before["status"],
+                row["status"],
+            ):
                 changes[
                     "observation_lost" if row["status"] == "unknown" else "observation_restored"
                 ] += 1
@@ -701,7 +865,27 @@ def _observe(args, target, root, paths, names, slot, busy):
             elif _changed_fields(row) != _changed_fields(before):
                 changes["updated"] += 1
                 row["updated"] = True
+        elif previous:
+            changes["added"] += 1
+            row["binding_change"] = "added"
+    removed = [
+        {k: before[k] for k in ("job_id", "workdir", "task_id") if k in before}
+        | dict(
+            status="removed",
+            binding_change="removed",
+            observed_at=result["observed_at"],
+            identity="not_applicable",
+        )
+        for job, before in old.items()
+        if job not in paths
+    ]
+    if removed:
+        changes["removed"] = len(removed)
     result.update(
+        bindings=bindings,
+        remote_root=root,
+        skipped_tasks=skipped,
+        removed_bindings=removed,
         changes=dict(changes),
         previous_observed_at=previous["observed_at"] if previous else None,
         previous_token=current_token,
@@ -722,7 +906,7 @@ def _observe(args, target, root, paths, names, slot, busy):
             result["last_complete"] = previous["last_complete"]
     if slot:
         try:
-            result["page_token"] = _write_saved(slot, result)
+            result["page_token"] = _write_saved(slot, result, preserve_previous=bool(previous))
         except (ValueError, OSError):
             result["issues"].append("overview_cache_unavailable")
     return result
@@ -734,7 +918,7 @@ def project_status_overview(args):
         contract_version=PROJECT_FACADE_CONTRACT_VERSION,
         action="status",
         engine=normalize_engine_name(args.get("engine", "vasp")),
-        backend="remote",
+        backend=args.get("backend", "remote"),
         execution_mode=args.get("execution_mode", "assist"),
         run_id="status." + uuid.uuid4().hex,
         execute_requested=args.get("execute", True),
@@ -751,6 +935,10 @@ def project_status_overview(args):
         )
         args = dict(args, execution_mode=mode.value, engine=base["engine"])
         base["execution_mode"] = mode.value
+        if base["backend"] == "local":
+            return local_vasp_status(
+                args, base, lifecycle_delegate_tool, _project_facade_resolve_local_path
+            )
         if "expected_jobs" not in args and not args.get("project_root"):
             raise ValueError("project_root_required_for_status_overview")
         if (
@@ -776,21 +964,27 @@ def project_status_overview(args):
             or (args.get("require_authenticated_source") is True)
         ):
             raise ValueError("conflicting_overview_selectors")
-        skipped = []
         if "monitor_id" in args:
             if not base["execute_requested"]:
                 return dict(base, status="planned")
             result = _monitor(args)
             if result["monitor_kind"] == "slurm" and not engine_requested:
                 base["engine"] = "unknown"
+        elif args.get("page_token") and base["execute_requested"]:
+            result = _page(args, _overview_slot(args))
         else:
-            target, root, paths, names, revisions, skipped = _bindings(args)
+            target, root, paths, names, revisions, monitors, skipped = _bindings(args)
             if not base["execute_requested"]:
                 return dict(
                     base, status="planned", total=len(paths), target=target, skipped_tasks=skipped
                 )
-            result = _batch(args, target, root, paths, names, revisions)
+            result = _batch(
+                args, target, root, paths, names, revisions, monitors, skipped, _overview_slot(args)
+            )
         rows = result.pop("jobs")
+        skipped = result.pop("skipped_tasks", [])
+        removed = result.pop("removed_bindings", [])
+        result.pop("bindings", None)
         pending = sum(map(len, result.pop("pending_batches", {}).values()))
         result["pending_recheck_count"] = pending
         if pending and result.get("page_token") and result["source"] in {"live", "resumed"}:
@@ -815,7 +1009,7 @@ def project_status_overview(args):
                 or (r["status"] == "running" and r.get("progress_status") == "unavailable")
             ):
                 return 0
-            if r.get("previous_status") or r.get("updated"):
+            if r.get("previous_status") or r.get("updated") or r.get("binding_change"):
                 return 1
             return 2 if r["status"] == "running" else 3 if r["status"] != "pending" else 4
 
@@ -826,18 +1020,37 @@ def project_status_overview(args):
             or (args.get("changes_only") and result.get("changes_unavailable"))
             else [
                 r
-                for r in rows
+                for r in (*rows, *removed)
                 if (
-                    r.get("previous_status") or r.get("updated")
+                    r.get("previous_status") or r.get("updated") or r.get("binding_change")
                     if changed
-                    else args.get("receipt_detail") == "full" or priority(r) < 4
+                    else r["status"] != "removed"
+                    and (args.get("receipt_detail") == "full" or priority(r) < 4)
                 )
             ]
         )
-        shown.sort(key=priority)
+        shown.sort(
+            key=lambda row: (
+                priority(row),
+                tuple(map(int, row["job_id"].split("_"))),
+                row["job_id"],
+            )
+        )
         start = args.get("offset", 0)
         end = start + args.get("limit", 50)
         partial = skipped or result["issues"] or counts["unknown"]
+        jobs = [
+            status_row(
+                dict(row),
+                full=args.get("receipt_detail") == "full",
+                target=result.get("target"),
+                root=result.get("remote_root")
+                if base["engine"] == "vasp" and args.get("include_progress", True)
+                else None,
+            )
+            for row in shown[start:end]
+        ]
+        _include_monitor_health(args, result.get("target"), jobs)
         return dict(
             base,
             **result,
@@ -854,11 +1067,11 @@ def project_status_overview(args):
             counts=dict(counts),
             total=len(rows),
             skipped_tasks=skipped,
-            jobs=[advise(dict(row)) for row in shown[start:end]],
+            jobs=jobs,
             selected_count=len(shown),
             anomaly_jobs=sum(priority(row) == 0 for row in rows),
             next_offset=end if end < len(shown) else None,
-            execution_performed=result["source"] == "live" or bool(result.get("reads")),
+            execution_performed=bool(result.get("reads")),
             pending_reasons=dict(
                 Counter(r.get("reason") or "unknown" for r in rows if r["status"] == "pending")
             ),
