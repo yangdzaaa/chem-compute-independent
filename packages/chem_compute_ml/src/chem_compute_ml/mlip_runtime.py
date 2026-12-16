@@ -320,6 +320,14 @@ def tools() -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "result_rows": {"type": "array", "items": {"type": "object"}},
+                    "atomic_detail_page": object_schema(
+                        {
+                            "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                            "offset": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 0, "maximum": 512},
+                        },
+                        required=["sha256", "limit"],
+                    ),
                     "abc_plan":{"type":"object","required":["origins","holdout_metals"],"description":"Plan A originals, B rigid scans and C relaxed endpoints. Each origin needs matching pair fields, initial geometry and active_mask, adsorption, height_scan and optional relaxed list. Provide rotation_group for known rotational families. Optional scored_scans accepts full per-weight mlip_score_structure receipts. Recover compact records from the verified details file. Attempts may carry hardware and observed dft_core_hours. Pass abc and abc.tasks separately to paired screening. Missing labels remain pending."},
                     "compact":{"type":"boolean","description":"Omit detailed atom maps and per-group force metrics from aligned_frames. Use adsorbate_indices=[] for clean systems, otherwise supply adsorbate_indices and surface_indices in DFT order. Partial masks require mask_basis=cartesian or direct."},
                     "aligned_frames":{"type":"array","minItems":1,"items":{"type":"object"},
@@ -329,7 +337,7 @@ def tools() -> list[ToolSpec]:
                         "description":"For aligned_frames map arms B (scan) and/or C (preoptimization) to exact weight_ref. Include pair_id, initial_hash (sha256), parent_id, metal, facet, adsorbate, acceptance_rule and environment on each frame. With abc_structures_sha256, replay abc_plan in the same call and bind each prediction to its matching branch and weight. Branch review flags augment top-k retention before sampling. Supply dft.valid for a full census. To include missing references, set allow_pending_references=true, pin dft_settings_hash and mark pending rows reference_pending=true. Replay a fixed pool with expected_design_sha256={comparison_group:{arm:sha256}}. Add direct DFT and measured outcomes downstream."},
                     "screens": {
                         "type": "array", "minItems": 1, "items": {"type": "object"},
-                        "description": "Use result_rows=[] for standalone audits. Supply composition, model_version, dft_settings_hash, validity_rule, k, degeneracy_ev, candidates with candidate_id, kept, valid (null if unknown), optional dft_ev. For stratified_srswor include stratum and inclusion_probability or draw={seed,rejected_per_stratum}. Optional selection_stages and first_rejected_stage stratify by the first rejection. Optional detail_page={limit,offset,expected_sha256} bounds returned candidate detail. Limit 0 gives counts only. Page digests change when labels change.",
+                        "description": "Use result_rows=[] for standalone audits. Supply composition, model_version, dft_settings_hash, validity_rule, k, degeneracy_ev, candidates with candidate_id, kept, valid (null if unknown), optional dft_ev. For stratified_srswor include stratum and inclusion_probability or draw={seed,rejected_per_stratum}. For independent_bernoulli give each candidate its fixed inclusion_probability and observed sampled boolean. Optional selection_stages and first_rejected_stage stratify by the first rejection. Optional detail_page={limit,offset,expected_sha256} bounds returned candidate detail. Limit 0 gives counts only. Page digests change when labels change.",
                     },
                     "dft_rows": {
                         "type": "array",
@@ -374,6 +382,7 @@ def tools() -> list[ToolSpec]:
                 "adsorption": {"type": "object", "required":["adsorbate_indices"], "description": "Local ASE zero-based adsorbate_indices, surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates, force limits."},
                 "threads": {"type":"integer","minimum":1},
                 "checkpoint": {"type":"boolean","description":"Reuse matching per-frame checkpoints under the local evidence root."},
+                "atomic_archive": {"type": "boolean", "description": "With compact=true, write local ordered Cartesian vectors for atomic_detail_page reads."},
                 "compact": {"type":"boolean","description":"Local compact receipts include details_path and details_sha256. With adsorption, read records[].adsorption_summary for geometry, raw and active forces, advice and relaxation identity changes."},
             })
         if specification.name == "mlip_score_structure":
@@ -456,7 +465,7 @@ def mlip_score_structure(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments)
-    if {"adsorption","threads","checkpoint","compact","height_scan","max_new_frames","expected_weight_sha256"} & arguments.keys():
+    if {"adsorption","threads","checkpoint","compact","atomic_archive","height_scan","max_new_frames","expected_weight_sha256"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":
@@ -488,7 +497,7 @@ def mlip_relax_short(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments, relax=True)
-    if {"adsorption","threads","checkpoint","compact"} & arguments.keys():
+    if {"adsorption","threads","checkpoint","compact","atomic_archive"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":

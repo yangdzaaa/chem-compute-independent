@@ -45,7 +45,8 @@ def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False
         for ids in (carbon, nitrogen)
     ]
     carbon_counts, nitrogen_counts = counts
-    conversion = area[:, None] * np.diff(edges) * 0.602214076
+    volumes = area[:, None] * np.diff(edges)
+    conversion = volumes * 0.602214076
     c = carbon_counts / conversion
     n = nitrogen_counts / conversion
     occupied = (carbon_counts > 0) & (nitrogen_counts > 0)
@@ -65,6 +66,9 @@ def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False
                 "N_mean_mol_L": n[sl].mean(axis=0).tolist(),
                 "CN_mean_product_mol_L2": product[sl].mean(axis=0).tolist(),
                 "joint_occupied_frames": occupied[sl].sum(axis=0).tolist(),
+                "C_atom_observations": carbon_counts[sl].sum(axis=0).tolist(),
+                "N_atom_observations": nitrogen_counts[sl].sum(axis=0).tolist(),
+                "mean_volume_nm3": volumes[sl].mean(axis=0).tolist(),
             }
         )
     result = {
@@ -84,6 +88,10 @@ def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False
         )
         omit_covariance = omit_product - omit_c * omit_n
         difference = c_blocks - n_blocks
+        time_count_c, time_count_n, time_volume = (
+            elapsed_blocks(t, values, size) for values in (carbon_counts, nitrogen_counts, volumes)
+        )
+        boundaries = np.linspace(t[0], t[-1], size + 1)
         result["elapsed"] = dict(
             weighting="left-held samples in equal-duration blocks over the observed time span",
             first_time_ps=float(t[0]),
@@ -99,6 +107,18 @@ def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False
             CN_covariance_block_jackknife_sem_mol_L2=(
                 np.sqrt(size - 1) * omit_covariance.std(axis=0)
             ).tolist(),
+            blocks=[
+                dict(
+                    start_ps=float(boundaries[i]),
+                    end_ps=float(boundaries[i + 1]),
+                    C_mean_count=time_count_c[i].tolist(),
+                    N_mean_count=time_count_n[i].tolist(),
+                    mean_volume_nm3=time_volume[i].tolist(),
+                    joint_occupied_time_fraction=fractions[i].tolist(),
+                    CN_covariance_mol_L2=(moments[i] - c_blocks[i] * n_blocks[i]).tolist(),
+                )
+                for i in range(size)
+            ],
             joint_residence=_joint_residence(t, occupied, width),
             joint_residence_definition="Consecutive observed co-occupancy in a layer by any selected C and N. Bounds assume single transitions between saved frames. Boundary-censored events are excluded from means.",
         )

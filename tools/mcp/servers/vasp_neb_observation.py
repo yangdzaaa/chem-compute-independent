@@ -718,6 +718,7 @@ def _direction(request, result, corrections):
     spec = corrections["direction"]
     geometries = []
     masks = []
+    image_bindings = []
     for image, name in zip(request.observation.images, spec["image_structures"], strict=True):
         text = Path(name).read_text()
         if image.structure is None or parse_neb_structure_fingerprint(
@@ -732,6 +733,8 @@ def _direction(request, result, corrections):
                            or not np.allclose(geometries[0].cell, atoms.cell, rtol=0, atol=1e-6)):
             raise ValueError("direction_cell_or_species_mismatch")
         geometries.append(atoms)
+        image_bindings.append({"image_id": image.image_id,
+                               "structure_representation_sha256": image.structure.structure_representation_sha256})
     for left, right in pairwise(geometries):
         assert_periodic_atom_mapping(left.positions, right.positions, left.cell, left.numbers)
     peak = [im.image_id for im in request.observation.images].index(result["transition_image_id"])
@@ -765,7 +768,8 @@ def _direction(request, result, corrections):
         raise ValueError("imaginary_mode_does_not_connect_neighbors")
     step = mode * math.copysign(spec["displacement_angstrom"], projections[1])
     report = dict(status="review", signed_projections=projections, forward_displacement_angstrom=step.tolist(),
-                  reverse_displacement_angstrom=(-step).tolist(), downhill_relaxations_verified=False)
+                  reverse_displacement_angstrom=(-step).tolist(), downhill_relaxations_verified=False,
+                  image_bindings=image_bindings, transition_image_id=result["transition_image_id"])
     if "downhill" in spec:
         _downhill(report, spec["downhill"], geometries, peak, masks[0], result["absolute_energies_ev"])
     return report
@@ -912,6 +916,7 @@ def _downhill(report, spec, images, peak, mask, energies):
     etol = spec["energy_tolerance_ev"]
     fixed = ~np.asarray(mask)
     seen = set()
+    seen_logs = set()
     signature = None
 
     def distance(a, b):
@@ -969,6 +974,10 @@ def _downhill(report, spec, images, peak, mask, energies):
                 if out.is_symlink() or not out.is_file():
                     raise ValueError("missing_or_invalid:OUTCAR")
                 stat = out.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if identity in seen_logs:
+                    raise ValueError("repeated_relaxation_outcar")
+                seen_logs.add(identity)
                 stamps = {"OUTCAR": (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)}
                 key = [str(out), stat.st_dev, stamps, ts.numbers.tolist(),
                        ts.positions.tolist(), ts.cell.array.tolist(), mask]
@@ -1200,6 +1209,8 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
             temperature=settings["temperature_k"],
             expected_mode_count=settings["expected_mode_count"],
             transition_state=(state == "transition"),
+            temperatures=settings.get("temperatures_k"),
+            minimum_frequency_cm1=settings.get("minimum_frequency_cm1"),
         )
         for state, path in paths.items()
     }
@@ -1226,7 +1237,7 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
                 - states[endpoint]["frequency_correction_ev"]
             ),
         }
-    return {
+    result_payload = {
         "status": "review",
         "temperature_k": settings["temperature_k"],
         "state_frequency_binding": "caller_supplied",
@@ -1238,6 +1249,24 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
         "states": states,
         **barriers,
     }
+    if "temperatures_k" in settings:
+        rows = []
+        for i, t in enumerate(settings["temperatures_k"]):
+            state = {name: data["temperature_rows"][i] for name, data in states.items()}
+            terms = {}
+            for direction, endpoint in (("forward", "initial"), ("reverse", "final")):
+                ts, end = state["transition"], state[endpoint]
+                du = ts["vibrational_internal_energy_ev"] - end["vibrational_internal_energy_ev"]
+                ds = ts["vibrational_entropy_ev_per_k"] - end["vibrational_entropy_ev_per_k"]
+                terms[direction] = {
+                    "delta_vibrational_internal_energy_ev": du, "delta_entropy_ev_per_k": ds,
+                    "harmonic_free_energy_barrier_ev": result[f"{direction}_barrier_ev"] + du - t * ds,
+                }
+            rows.append({"temperature_k": t, **terms,
+                         "reaction_harmonic_free_energy_ev": terms["forward"]["harmonic_free_energy_barrier_ev"]
+                         - terms["reverse"]["harmonic_free_energy_barrier_ev"]})
+        result_payload["temperature_rows"] = rows
+    return result_payload
 
 
 def vasp_neb_qualify_project(arguments: JsonDict) -> JsonDict:

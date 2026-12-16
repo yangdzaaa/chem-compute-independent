@@ -103,7 +103,24 @@ Use the paged example with the fixture candidate pool. An ordered `selection_sta
 }
 ```
 
-Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT labels. With `sampling="stratified_srswor"`, preserve the seeded draw, candidate IDs, inclusion probabilities and `design_sha256`. Linked branches default to metal, facet and adsorbate strata unless rows declare `stratum`. Pass the design hash back as `expected_design_sha256[group][arm]` when the labels arrive. Keep missing and failed labels in the pool with no validity value. Inspect `missing_planned_validation_ids` and finite-pool bounds when DFT coverage is incomplete. Use the weighted rate and sampling interval only when the stated sampling design and denominator are supported. Inspect group counts and missing evidence by metal, facet, species and parent before interpreting differences. Refined scan grids can reuse previously scored geometries with `checkpoint=true`. Send the paired digest and observed task attempts to `chem_compute_campaign_evidence_matrix` for costs and outcomes. Opposing forces and changed endpoints justify reviewing alternatives. Accuracy and cost gains require independent DFT evidence.
+Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT labels. With `sampling="stratified_srswor"`, preserve the seeded draw, candidate IDs, inclusion probabilities and `design_sha256`. For a recorded independent Bernoulli draw use `sampling="independent_bernoulli"` and give each candidate its declared inclusion probability and actual `sampled` flag. Inspect the ratio of Horvitz–Thompson totals and the conservative interval separately. The raw weighted estimate can fall outside the logical bounds from already observed labels. An empty realized stratum has no direct DFT support. Unknown minimum-energy targets still limit recall to bounds. Keep failed and missing labels in the pool with no validity value, and inspect `missing_planned_validation_ids` before estimating. A zero-probability row blocks inference from an incomplete pool.
+
+For a tilted surface, declare its outward Cartesian normal in the adsorption policy. Inspect the residual of the energy derivative plus normal force in eV/Å, interval work residuals in eV, and perturbation work including lateral force and torque. `route_counts` identifies height, orientation, lateral and combined perturbations on the same origin. Pass the scored scan receipts to the A/B/C plan to preserve conflicting points and separate minima from each weight. Inspect `scan_review.weights` for incomplete evidence. A missing plateau or unknown far-field connectivity leaves the well depth unqualified. Refined grids can reuse previously scored geometries with `checkpoint=true`.
+
+Pass the group and arm design hash back as `expected_design_sha256[group][arm]` when labels arrive. Inspect metal, facet, species and parent support before interpreting differences. Send the paired digest and observed task attempts to `chem_compute_campaign_evidence_matrix` for costs and outcomes. Accuracy and cost gains require independent DFT evidence.
+
+For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256 and per-frame offsets. Read a bounded page of ordered Cartesian positions in Å and raw/active forces in eV/Å with the same evidence root. A digest error requires regenerating the archive from verified scores. A page verifies the full on-disk digest with bounded memory.
+
+```json mcp=mlip_compare_model_agreement case=atomic_page
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "atomic_detail_page": {"sha256": "0000000000000000000000000000000000000000000000000000000000000000", "offset": 0, "limit": 2}
+  }
+}
+```
 
 ## Preoptimization Handoff
 
@@ -167,7 +184,10 @@ freezing its bond. Early identity stopping is used only when requested/configure
 ```
 
 - Read `label_audit` from the fit receipt to trace the original energy kind, atom map, atomic reference sum, normalized residual and input and canonical stress conventions. Read `evaluation_metrics` on a validation receipt for errors by trajectory, parent and evidence kind. Compare the attempted, evaluated and outside-support counts alongside error metrics. Rotation and permutation checks cover rigid motions within the same ordered lattice basis. Validation against synthetic labels leaves real DFT accuracy and uncertainty calibration unassessed.
-- For diversity under a DFT budget, pass two to four distinct fitted `comparison_models` with the same declared electronic state. The planner checks known geometries, prior plans and protected holdouts before inference, allocates the scoring budget across trajectories, and prioritizes force disagreement while covering different trajectories. The score is the root mean variance of Cartesian forces across the models in eV/Å. Consult the failed and evaluated prediction counts and the model digests. A frame unsupported by any comparison model stays outside the selected set. Recover a partial label round through `previous_import` and select again with the original plans and known labels to fill the remaining budget.
+- For diversity under a DFT budget, pass two to four distinct fitted `comparison_models` with the same declared electronic state. The planner checks known geometries, prior plans and protected holdouts before inference, allocates the scoring budget across trajectories, and prioritizes force disagreement while covering different trajectories. The score is the root mean variance of Cartesian forces across the models in eV/Å. Consult the failed and evaluated prediction counts and the model digests. Disagreement ranking requires a valid score from every comparison model. Recover a partial label round through `previous_import` and select again with the original plans and known labels to fill the remaining budget.
+- Set `local.force_disagreement_ev_per_angstrom` and `local.window_steps` to select scored frames within a step window around frames that meet the threshold. The example sets zero for a smoke test. Choose a threshold for your model and record the scoring limit and stride. Local selection protects the comparison models' holdouts. With `dynamics.capture_boundary=true`, `local.include_support_boundary` can propose the last accepted geometry and first rejected geometry for DFT. The rejected geometry has no MLP score or restart state. The last accepted frame supplies the checkpoint. Exact duplicate geometries are excluded. Within a trajectory, `local.minimum_geometry_rmsd_angstrom` can also remove near duplicates using the same atom order and cell.
+- Set `record_stress=true` to store tensile-positive potential stress in eV/Å³ in sampled frames. Read `expected_sampled_frames`, `momenta_restored` and the random-state fields before combining segments. Recompute a missing tail with the previous intact receipt and original model, settings and step count. Compare checkpoint and frame digests. If a candidate model fails to reload or the new comparison regresses, use the previous fit receipt and its model SHA-256 with a matching checkpoint or start a new trajectory. Retain both evaluation receipts.
+- Set `sample_weight` on training frames or AIMD bindings to give a selected high-disagreement frame more weight in the fitting loss. Holdout errors are unweighted. For paired error changes, pass `previous_evaluation` with the same labels and order. Keep that receipt in `independent_holdouts` during fine-tuning to protect the labels from training. Read `generation_comparison` for per-frame changes in absolute energy error, force and stress RMSE and the status of each model. A paired error change on synthetic data leaves real DFT accuracy and model calibration unassessed.
 
 ```json mcp=ml_train_mlp case=disagreement_plan
 {
@@ -180,7 +200,8 @@ freezing its bond. Early identity stopping is used only when requested/configure
       {"receipt": {"path": "<first fit receipt>", "sha256": "<first receipt SHA-256>"}, "model_sha256": "<first model SHA-256>"},
       {"receipt": {"path": "<second fit receipt>", "sha256": "<second receipt SHA-256>"}, "model_sha256": "<second model SHA-256>"}
     ],
-    "budget": {"max_candidates": 2, "budget": 2, "cost_per_label": 1, "cost_unit": "DFT calculation", "max_scored_candidates": 4}
+    "budget": {"max_candidates": 2, "budget": 2, "cost_per_label": 1, "cost_unit": "DFT calculation", "max_scored_candidates": 4},
+    "local": {"force_disagreement_ev_per_angstrom": 0, "window_steps": 1, "include_support_boundary": true}
   }
 }
 ```
@@ -216,7 +237,10 @@ freezing its bond. Early identity stopping is used only when requested/configure
     "expected_regression_receipt_sha256": "<receipt_sha256>",
     "expected_artifact_sha256": "<artifact_sha256>",
     "replay_model": true,
-    "candidate_explanation": {"feature_matrices": []},
+    "candidate_explanation": {
+      "feature_matrices": [],
+      "pairs": [{"left": "<first candidate ID>", "right": "<second candidate ID>"}]
+    },
     "permutation_repeats": 0,
     "ablate": false,
     "bootstrap_repeats": 0
@@ -224,7 +248,9 @@ freezing its bond. Early identity stopping is used only when requested/configure
 }
 ```
 
-- When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` to continue, pin `expected_analysis_sha256` across pages, and pin `expected_page_sha256` when rereading or exporting a selected page. Retain `export.sha256` alongside the JSON or CSV content. Recover digest mismatches from the trusted inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
+- Replace the candidate IDs to explain the right-minus-left prediction in target units. Provide matching composition, species, coverage, reference and settings in `candidate_explanation.contexts` for comparison. Read `comparability_reasons` for missing context, heterogeneous coverage and extrapolation. Optional `ratios` request diagnostics with a declared denominator floor and source column units. A missing ratio remains unresolved and the pinned feature matrix is used unchanged. Pair contributions describe model predictions and causal effects remain unassessed.
+- For a joint feature family, inspect `ablation_minus_permutation` on the same exchangeable rows and folds. Review failed fits and the distinct donor maps. For screening sensitivity specify `candidate_explanation.ranking` with the removed feature family, direction, `k` and a near-degeneracy tolerance in target units. Compare the original and ablated top-k and near-degenerate sets within matched cohorts. The group bootstrap summarizes fixed-pool membership changes across declared materials. New-material error and ranking accuracy require independent reference labels.
+- When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` for effects and `portable_replay.candidates.page.next_offset` for candidates. Keep the complete ordered candidate input across pages, pass `candidate_offset` for the next page and use `records_sha256` to check pool identity. Pin `expected_analysis_sha256` across pages and `expected_page_sha256` when rereading or exporting a selected page. Use JSON for candidate records and pairs. Retain `export.sha256` alongside the exported content. Recover digest mismatches from the trusted original inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.
 

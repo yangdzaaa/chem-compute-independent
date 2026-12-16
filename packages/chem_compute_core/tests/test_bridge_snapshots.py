@@ -120,6 +120,22 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     cold, cold_request, cold_reply = call("cold", items=items)
     baseline = cold["snapshot_token"]
     assert cold["solver_invocations"] == size
+    first_page, _, page_reply = call(
+        "page", since_token=baseline, snapshot_page={"limit": 25}, detail_ids=["0"]
+    )
+    assert first_page["solver_invocations"] == 0 and first_page["total"] == size
+    assert first_page["snapshot_io"]["written_bytes"] == 0
+    assert first_page["snapshot_io"]["read_bytes"] < cold["snapshot_io"]["written_bytes"] / 2
+    assert first_page["details"]["0"]["required_followups"][0]["energy_sigma0_ev"] == 1.0
+    assert page_reply < cold_reply / 10
+    second_page, *_ = call(
+        "page-next",
+        since_token=baseline,
+        snapshot_page={"limit": 25, "after": first_page["next_after"]},
+    )
+    assert [row["task_id"] for row in first_page["rows"] + second_page["rows"]] == (
+        sorted(str(i) for i in range(size))[:50]
+    )
     hot, hot_request, hot_reply = call("warm", since_token=baseline, changes=[])
     assert hot["reused"] == size and hot["solver_invocations"] == 0
     assert hot["snapshot_token"] == baseline and hot["rows"] == []
@@ -141,6 +157,7 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
         changed, *_ = call("one", since_token=baseline, changes=[new], detail_ids=["0"])
     assert changed["reused"] == size - 3 and changed["solver_invocations"] == 3
     assert {row["task_id"] for row in changed["rows"]} == {"0", "1", "2"}
+    assert changed["snapshot_io"]["written_bytes"] < cold["snapshot_io"]["written_bytes"] / 2
     token = changed["snapshot_token"]
     assert token != baseline
     full, *_ = call("full-reference", items=[new, *items[1:]], detail_ids=["0"])
@@ -157,6 +174,26 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     assert lost["solver_invocations"] == 0
     recovered, *_ = call("reinsert", since_token=lost["snapshot_token"], changes=[new])
     assert recovered["snapshot_token"] == token and recovered["solver_invocations"] == 3
+    extra, *_ = call("add", since_token=token, changes=[item("extra", 4.0)])
+    assert extra["solver_invocations"] == 1 and extra["total"] == size + 1
+    assert extra["rows"][0]["energy_sigma0_ev"] == 4
+    limited, _, limited_reply = call("limited", items=[new, *items[1:]], summary_limit=0)
+    assert limited["snapshot_token"] == token
+    assert limited["rows_truncated"] and limited["matching_row_count"] == size
+    assert limited["snapshot_io"]["written_bytes"] == 0 and limited_reply < cold_reply / 50
+    if size == 1079:
+        invalid = dict(item("extra"), gate_status="PENDING")
+        rejected, *_ = call("failed-added-item", since_token=token, changes=[invalid])
+        assert rejected["failed"] == 1 and rejected["reused"] == size
+        fixed, *_ = call(
+            "retry-added-item",
+            since_token=rejected["snapshot_token"],
+            changes=[item("extra", 4.0)],
+            retry_ids=["extra"],
+        )
+        assert (
+            fixed["solver_invocations"] == 1 and fixed["snapshot_token"] == extra["snapshot_token"]
+        )
 
 
 def test_concurrent_branches(batch):
@@ -243,11 +280,31 @@ def test_interrupted_publication_retains_baseline(batch, tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", interrupted)
         assert batch(**task)["status"] == "BLOCK"
-    assert [p.name for p in (tmp_path / "bridge-snapshots").iterdir()] == [token + ".json"]
+    assert [p.name for p in (tmp_path / "bridge-snapshots").glob("*.json")] == [token + ".json"]
     assert batch(since_token=token, changes=[])["reused"] == 2
     recovered = batch(**task)
     assert recovered["recomputed"] == recovered["reused"] == 1
     assert recovered["rows"][0]["energy_sigma0_ev"] == 2.0
+
+
+def test_damaged_record_shard_can_be_rebuilt(batch, tmp_path):
+    import json
+
+    initial = batch(items=[item("a"), item("b")])
+    token = initial["snapshot_token"]
+    directory = tmp_path / "bridge-snapshots"
+    manifest = json.loads((directory / f"{token}.json").read_bytes())
+    for digest in manifest["shards"].values():
+        (directory / "records" / f"{digest}.json").write_bytes(b"{}")
+    assert batch(since_token=token, changes=[])["status"] == "BLOCK"
+    page = batch(since_token=token, snapshot_page={"limit": 1})
+    assert page["status"] == "ok" and page["view"] == "recorded_snapshot"
+    assert (
+        batch(since_token=token, snapshot_page={"limit": 1}, detail_ids=["a"])["status"] == "BLOCK"
+    )
+    repaired = batch(since_token=token, items=[item("a"), item("b")])
+    assert repaired["snapshot_token"] == token and repaired["solver_invocations"] == 2
+    assert batch(since_token=token, changes=[])["reused"] == 2
 
 
 def test_dependencies(batch):

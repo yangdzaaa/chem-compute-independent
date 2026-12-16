@@ -13,6 +13,7 @@ from chem_compute_core.workflow_envelope import OutputRef, StageReceipt
 from chem_compute_vasp.modeling.specialized import (
     build_specialized_series,
     convergence_report,
+    point_input,
     read_specialized_observation,
     specialized_analysis_calls,
 )
@@ -180,12 +181,12 @@ def _entry_context(invocation: Any, series: Any) -> Any:
     if not execution.get("resources"):
         raise ValueError("specialized_explicit_resources_required")
     incar = execution.get("incar_overrides", {})
-    if entry["metadata"].get("axis") == "encut":
-        execution["incar_overrides"] = {**incar, "ENCUT": entry["metadata"]["value"]}
-    if "reference_kpoints" in entry["metadata"]:
-        execution["kpoints"] = entry["metadata"]["reference_kpoints"]
-    elif entry["metadata"].get("axis") == "kpoints":
-        execution["kpoints"] = entry["metadata"]["value"]
+    if "axis" in entry["metadata"]:
+        overrides = point_input(entry)
+        if "incar_overrides" in overrides:
+            execution["incar_overrides"] = {**incar, **overrides["incar_overrides"]}
+        if "kpoints" in overrides:
+            execution["kpoints"] = overrides["kpoints"]
     if any(incar.get(name) != value for name, value in {"NSW": 0, "IBRION": -1, "ISIF": 2}.items()):
         raise ValueError("specialized_v1_requires_explicit_NSW0_IBRIONminus1_ISIF2")
     if "NELECT" in incar:
@@ -290,8 +291,9 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
         analysis = _load(invocation, refs[0])
         if analysis["kind"] == "convergence":
             review = analysis["results"][0]
-            eos = invocation.arguments["modeling_request"]["axis"] == "volume"
-            if review["status"] != ("review" if eos else "plateau"):
+            axis = invocation.arguments["modeling_request"]["axis"]
+            eos = axis == "volume"
+            if review["status"] != ("review" if axis in {"volume", "encut_kpoints"} else "plateau"):
                 reason = "specialized_eos:" if eos else "specialized_convergence:"
                 return StageReceipt(**_base_receipt_values(
                     invocation, state="blocked", blockers=(reason + review["status"],),

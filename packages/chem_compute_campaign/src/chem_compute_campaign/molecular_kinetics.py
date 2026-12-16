@@ -20,6 +20,7 @@ from scipy.constants import (
 from scipy.linalg import expm
 from scipy.special import logsumexp
 
+from .bridge_thermochemistry import checked_enthalpy, directional_enthalpy
 from .kinetic_handoff import eyring_pair
 
 EH = physical_constants["Hartree energy"][0]
@@ -340,11 +341,30 @@ def molecular_transient(data, *, validate_only=False):
         request = dict(data)
         request["molecular"], audit = _cycle(report, request.pop("case_id"))
         result = molecular_transient(request, validate_only=validate_only)
-        return None if validate_only else dict(result, cycle=audit)
+        if validate_only:
+            return None
+        if enthalpies := result.get("standard_enthalpies_kj_mol"):
+            full_run = next(row for row in report["runs"] if row["id"] == audit["case_id"])
+            changes = {
+                row["label"]: math.fsum(
+                    count * enthalpies[name] for name, count in row["stoichiometry"].items()
+                )
+                for row in full_run["reactions"]
+            }
+            residuals = [
+                math.fsum(changes[name] * count for name, count in closure["terms"].items())
+                for closure in audit["closures"]
+            ]
+            if any(abs(value) > 1e-6 for value in residuals):
+                raise ValueError("nonclosing_enthalpy_cycle")
+            audit.update(
+                reaction_enthalpies_kj_mol=changes, enthalpy_closure_residuals_kj_mol=residuals
+            )
+        return dict(result, cycle=audit)
     c = report["conditions"]
     t = c["temperature_k"]
     if (
-        set(data) != {"initial", "time_s", "molecular"}
+        set(data) - {"enthalpy_evidence"} != {"initial", "time_s", "molecular"}
         or report["schema_version"] != "molecular.reaction.v1"
         or report["status"] != "complete"
         or not report["analysis_id"]
@@ -368,6 +388,10 @@ def molecular_transient(data, *, validate_only=False):
     energies = {}
     sources = {}
     seen = set()
+    input_enthalpies = data.get("enthalpy_evidence")
+    enthalpies = {}
+    if "enthalpy_evidence" in data and not isinstance(input_enthalpies, dict):
+        raise ValueError("enthalpy_evidence_by_conformer_source_required")
     for name, entry in report["ensembles"].items():
         rows = [r for r in report["conformers"] if r["species"] == name]
         if (
@@ -376,7 +400,7 @@ def molecular_transient(data, *, validate_only=False):
             or not len(rows) == entry["requested"] == entry["used"]
         ):
             raise ValueError("incomplete_ensemble")
-        terms = []
+        terms, state_enthalpies = [], []
         for row in rows:
             key = (row["sha256"], row["segment_index"])
             if (
@@ -422,10 +446,35 @@ def molecular_transient(data, *, validate_only=False):
             ):
                 raise ValueError("inconsistent_thermal_components")
             terms.append(math.log(row["degeneracy"]) - row["g_hartree"] / rt)
+            if input_enthalpies is not None:
+                digest = row["sha256"]
+                segment = str(row["segment_index"])
+                evidence = input_enthalpies.get(digest, {}).get(segment)
+                electronic = row["electronic_hartree"] + electronic_shift
+                if (rotor_shift or row["qh_shift_hartree"]) and (
+                    not isinstance(evidence, dict) or "components" in evidence
+                ):
+                    raise ValueError("modified_thermal_model_requires_independent_total_enthalpy")
+                state_enthalpies.append(
+                    checked_enthalpy(
+                        evidence,
+                        temperature=t,
+                        reference=c["target"],
+                        source=digest,
+                        electronic_kj_mol=electronic * KJ_PER_HARTREE,
+                    )
+                )
         energies[name] = float(-rt * logsumexp(terms))
         if not math.isclose(energies[name], entry["g_hartree"], rel_tol=0, abs_tol=1e-9):
             raise ValueError("inconsistent_ensemble_energy")
         sources[name] = rows
+        if input_enthalpies is not None:
+            weights = np.exp(np.asarray(terms) - logsumexp(terms))
+            enthalpies[name] = math.fsum(weights * state_enthalpies)
+    if input_enthalpies is not None and {
+        (digest, segment) for digest, segments in input_enthalpies.items() for segment in segments
+    } != {(digest, str(segment)) for digest, segment in seen}:
+        raise ValueError("enthalpy_sources_must_match_molecular_conformers")
     generator = np.zeros((len(idx), len(idx)))
     rates = []
     saddles = set()
@@ -493,8 +542,14 @@ def molecular_transient(data, *, validate_only=False):
                 forward_s_inv=forward,
                 reverse_s_inv=reverse,
                 reaction_ev=fwd - rev,
-                reaction_enthalpy_kj_mol=None,
-                reaction_enthalpy_status="independent_enthalpy_evidence_unavailable",
+                **(
+                    directional_enthalpy(enthalpies[a], enthalpies[ts], enthalpies[b])
+                    if enthalpies
+                    else dict(
+                        reaction_enthalpy_kj_mol=None,
+                        reaction_enthalpy_status="independent_enthalpy_evidence_unavailable",
+                    )
+                ),
                 **(
                     {"isotope_evidence": "mapped_stationary_and_bidirectional_irc"}
                     if check_isotopes
@@ -517,4 +572,5 @@ def molecular_transient(data, *, validate_only=False):
         time_s=data["time_s"],
         fractions=dict(zip(idx, x.tolist(), strict=True)),
         residual_s_inv=float(max(abs(generator @ x))),
+        **({"standard_enthalpies_kj_mol": enthalpies} if enthalpies else {}),
     )

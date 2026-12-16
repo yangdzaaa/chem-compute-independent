@@ -65,6 +65,31 @@ def test_closed_segment_replaced(series):
         analyze_segments(paths, detail="density", resume_state=state, **args)
 
 
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_charge_resume_rejects_reverse_time_and_recovers(series, suffix):
+    args, write = series
+    first = write(f"charge-head.{suffix}", range(8))
+    bad = write(f"charge-reverse.{suffix}", [6, 7, 8, 10, 9, 11])
+    final = write(f"charge-valid.{suffix}", range(6, 12))
+    options = args | dict(
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="analytical fixture"),
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+    )
+    density = options | dict(detail="density", growing=True)
+    previous = analyze_segments([first], **density)["resume_state"]
+    with pytest.raises(ValueError, match="time"):
+        analyze_segments([first, bad], resume_state=previous, **density)
+    streamed = analyze_segments([first, final], resume_state=previous, **density)
+    full = analyze_segments([first, final], **options)
+    assert streamed["duplicates_removed"] == 2
+    for key in ("density_e_nm3", "cumulative_e_nm2", "density_block_sem_e_nm3"):
+        assert streamed["charge_profile"][key] == pytest.approx(full["charge_profile"][key])
+    assert streamed["charge_profile"]["elapsed"]["cumulative_e_nm2"] == pytest.approx(
+        full["charge_profile"]["elapsed"]["cumulative_e_nm2"]
+    )
+
+
 def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_path):
     import os
 

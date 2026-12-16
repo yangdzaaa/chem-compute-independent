@@ -70,6 +70,43 @@ def test_water_ion_and_joint():
         analyze_frames(**args, stride=2)
 
 
+def test_conditioned_water_orientation_and_censored_residence():
+    xyz = np.tile(
+        [[0, 0, 0], [0.15, 0, 0.2], [0.8, 0.2, 0.2], [0, 0, 0.2], [0.05, 0, 0.2], [-0.05, 0, 0.3]],
+        (6, 1, 1),
+    )
+    xyz[[1, 2], 1, 0] = 0.6
+    xyz[[1, 2], 5, 2] = 0.1
+    result = analyze_frames(
+        times_ps=[0, 1, 2, 4, 5, 6],
+        boxes_nm=[[2, 2, 2]] * 6,
+        xyz_nm=xyz,
+        surface=[0],
+        carbon=[1],
+        nitrogen=[2],
+        edges_nm=[0.1, 0.4],
+        block_frames=2,
+        sampling_tick_ps=1,
+        max_interval_ps=2,
+        species=[
+            dict(
+                name="water", sites=[3], tips=[[4, 5]], condition=dict(neighbors=[1], cutoff_nm=0.3)
+            )
+        ],
+        hbonds=dict(triples=[[3, 4, 1]], max_da_nm=0.2, min_angle_deg=150),
+    )
+    unbound, bound = result["species"][0]["conditioned"]["layers"][0]
+    assert (unbound["coordination"], unbound["hydrogen_bonded"]) == (0, False)
+    assert unbound["orientation_probability"] == [1, 0, 0, 0]
+    assert unbound["site_time_ps"] == 3
+    assert unbound["residence_survival"]["restricted_mean_ps"] == 3
+    assert (bound["coordination"], bound["hydrogen_bonded"]) == (1, True)
+    assert bound["site_time_ps"] == 3
+    assert bound["orientation_probability"] == [0, 0, 0, 1]
+    assert bound["left_censored"] == bound["right_censored"] == 1
+    assert bound["residence_survival"]["status"] == "no_observed_exits"
+
+
 def test_elapsed_time_profiles_in_variable_triclinic_cell():
     # a x b points along -y. Slab area doubles after the second observation.
     cells = np.array([[[a, 0, 0], [0.5, 0, 2], [0.1, -2, 0.2]] for a in (2, 2, 4, 4)])
@@ -114,6 +151,10 @@ def test_elapsed_time_profiles_in_variable_triclinic_cell():
     assert elapsed["CN_covariance_mol_L2"] == pytest.approx([-(c**2) / 64])
     assert elapsed["C_minus_N_block_sem_mol_L"] == pytest.approx([0], abs=1e-15)
     joint = elapsed["joint_residence"][0]
+    assert elapsed["blocks"][0]["C_mean_count"] == [0.5]
+    assert elapsed["blocks"][1]["C_mean_count"] == [0.5]
+    assert elapsed["blocks"][0]["mean_volume_nm3"] == [1]
+    assert elapsed["blocks"][1]["mean_volume_nm3"] == [1.5]
     assert joint["mean_complete_residence_ps"] == 1
     assert joint["mean_complete_residence_bounds_ps"] == [0, 3]
     assert joint["left_censored"] and not joint["right_censored"]

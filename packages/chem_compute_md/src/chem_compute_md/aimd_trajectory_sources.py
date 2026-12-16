@@ -16,7 +16,12 @@ import numpy as np
 from ase import Atoms, units
 from ase.data import atomic_numbers
 from ase.geometry import find_mic
-from ase.io.vasp import read_vasp
+from ase.io.vasp import (
+    read_lattice_velocities,
+    read_vasp,
+    read_vasp_configuration,
+    read_velocities_if_present,
+)
 from ase.stress import full_3x3_to_voigt_6_stress
 
 from .aimd_models import Segment, TrajectorySourceError
@@ -38,6 +43,7 @@ class SourceFrame:
     stress: np.ndarray | None = None
     stress_source: str | None = None
     velocities: np.ndarray | None = None
+    velocity_source: str | None = None
 
 
 def _number(text: str) -> float:
@@ -234,6 +240,7 @@ def _attach_indexed_evidence(frame, segment, companions):
             "m/s": 1e-5,
         }[segment.velocity_unit]
         frame.velocities = vectors * factor
+        frame.velocity_source = "indexed_xyz"
     if "time" in companions:
         row = companions["time"].frame_at(step, segment.allow_partial_tail)
         if row is None:
@@ -609,12 +616,41 @@ def _vasp_log_alignment(frame, log, segment):
         frame.scf_status = "converged"
 
 
+def _contcar_velocities(path):
+    with path.open() as handle:
+        for _ in range(5):
+            handle.readline()
+        symbols = handle.readline().split("!")[0].split()
+        if not symbols or any(symbol not in atomic_numbers for symbol in symbols):
+            raise ValueError("VASP velocity snapshot requires explicit element symbols")
+        handle.seek(0)
+        atoms = read_vasp_configuration(handle)
+        header = handle.readline().strip().lower()
+        if header.startswith("l"):
+            read_lattice_velocities(handle)
+        elif header and not header.startswith(("c", "k")):
+            raise ValueError("VASP velocity snapshot requires a Cartesian velocity block")
+        try:
+            velocities = read_velocities_if_present(handle, len(atoms))
+        except AssertionError as exc:
+            raise ValueError("truncated VASP snapshot velocity block") from exc
+        if velocities is None or not np.isfinite(velocities).all():
+            raise ValueError("VASP snapshot lacks complete finite velocities")
+        return atoms, velocities * units.fs
+
+
 def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
     """Yield complete ordered frames and update companion counts after exhaustion."""
     previous = None
     try:
         companions = {}
         growing = segment.allow_partial_tail
+        snapshot = (
+            _contcar_velocities(segment.velocity_contcar_path)
+            if segment.velocity_contcar_path is not None
+            else None
+        )
+        snapshot_matched = False
         if segment.velocity_path is not None:
             path = segment.velocity_path
             companions["velocity"] = _Companion(_cp2k_xyz(path, growing=growing), path)
@@ -692,6 +728,19 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
             _attach_indexed_evidence(frame, segment, companions)
             if frame.time_fs is None and segment.timestep_fs is not None:
                 frame.time_fs = frame.native_step * segment.timestep_fs
+            if snapshot is not None and step == segment.velocity_contcar_native_step:
+                atoms, raw_velocities = snapshot
+                if tuple(atoms.get_chemical_symbols()) != frame.symbols or not np.allclose(
+                    atoms.cell.array, frame.cell, atol=2e-6, rtol=0
+                ):
+                    raise ValueError("VASP velocity snapshot identity or cell disagrees")
+                _, changes = find_mic(atoms.positions - frame.positions, frame.cell, segment.pbc)
+                if np.any(changes > 2e-6):
+                    raise ValueError("VASP velocity snapshot coordinates disagree")
+                frame.time_fs = _check_time(frame.time_fs, segment.velocity_contcar_time_fs)
+                frame.velocities = raw_velocities
+                frame.velocity_source = "vasp_contcar"
+                snapshot_matched = True
             if frame.time_fs is not None:
                 frame.time_fs += segment.time_offset_fs
             if not frame.symbols or any(s not in atomic_numbers or s == "X" for s in frame.symbols):
@@ -707,7 +756,11 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
                 raise ValueError("expected right-handed, nonsingular cell in Å")
             previous = step
             yield frame
+        if snapshot is not None and not snapshot_matched:
+            raise ValueError("VASP velocity snapshot step is absent from the trajectory")
         audit.update({name: companion.finish() for name, companion in companions.items()})
+        if snapshot is not None:
+            audit["velocity_contcar"] = {"matched_rows": 1, "unmatched_rows": 0}
     except (EOFError, OSError, ValueError, TypeError, ArithmeticError, LookupError) as exc:
         if isinstance(exc, TrajectorySourceError):
             raise

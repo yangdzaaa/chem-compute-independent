@@ -19,6 +19,7 @@ from .aimd_models import (
     Segment,
     SelectionOptions,
     TrajectorySourceError,
+    VibrationOptions,
 )
 
 PathText = Annotated[str, Field(min_length=1, max_length=4096)]
@@ -49,6 +50,10 @@ class Ingest(Request):
     replace_open_tail_paths: bool = Field(
         default=False,
         description="Allow replacement artifact paths for the last open segment if its committed frames match.",
+    )
+    replace_changed_suffix: bool = Field(
+        default=False,
+        description="Atomically replay from the first changed sealed segment through the supplied suffix.",
     )
     segments: list[Segment] = Field(
         min_length=1,
@@ -81,6 +86,14 @@ class Analyze(Request):
     operation: Literal["analyze"]
     options: SamplingOptions = Field(default_factory=SamplingOptions)
     detail: WireDetail = "summary"
+
+
+class Vibrations(Request):
+    operation: Literal["vibrations"]
+    options: VibrationOptions
+    bin_offset: int = Field(default=0, ge=0, le=8191)
+    bin_limit: int = Field(default=512, ge=1, le=2048)
+    detail: WireDetail = "full"
 
 
 class SelectionFeedback(BaseModel):
@@ -149,7 +162,8 @@ class Bind(Request):
 
 REQUEST = TypeAdapter(
     Annotated[
-        Ingest | Inspect | Frame | Analyze | Select | Label | Bind, Field(discriminator="operation")
+        Ingest | Inspect | Frame | Analyze | Vibrations | Select | Label | Bind,
+        Field(discriminator="operation"),
     ]
 )
 
@@ -254,7 +268,7 @@ def _bind(paths, store, request, destination):
         bind_aimd_dft_labels,
         selection_frame_identity,
     )
-    from .aimd_trajectory import read_aimd_frame, trajectory_snapshot
+    from .aimd_trajectory import read_aimd_frame, trajectory_metadata, trajectory_snapshot
 
     manifest = _load_pinned_manifest(
         paths, request.selection_manifest_path, request.selection_manifest_sha256, "selection"
@@ -277,6 +291,7 @@ def _bind(paths, store, request, destination):
             expected = selection_frame_identity(read_aimd_frame(connection, item["step"]))
             if any(item.get(key) != value for key, value in expected.items()):
                 raise ValueError("selection_manifest_frame_does_not_match_store")
+        manifest["source_segments"] = trajectory_metadata(connection)["segments"]
     groups = defaultdict(list)
     for label in request.labels:
         groups[paths.store(label.label_store_path)].append(label)
@@ -348,7 +363,15 @@ def _response_summary(request, result):
         summary["frames"] = [
             {
                 key: item[key]
-                for key in ("frame_id", "step", "time_fs", "stratum", "filename", "pair_event")
+                for key in (
+                    "frame_id",
+                    "step",
+                    "time_fs",
+                    "stratum",
+                    "filename",
+                    "pair_event",
+                    "interface_event",
+                )
                 if key in item
             }
             for item in frames[:128]
@@ -486,6 +509,8 @@ def _execute(operation, paths, store):
                 segments,
                 start_segment=operation.start_segment,
                 replace_open_tail_paths=operation.replace_open_tail_paths,
+                replace_changed_suffix=operation.replace_changed_suffix,
+                check_source=paths.file,
             )
         )
         result["files_written"] = bool(
@@ -541,6 +566,17 @@ def _execute(operation, paths, store):
         return analyze_aimd_trajectory(
             store, operation.options.model_dump(), check_source=paths.file
         )
+    if isinstance(operation, Vibrations):
+        from .aimd_vibrations import analyze_aimd_vibrations
+
+        result = analyze_aimd_vibrations(
+            store, operation.options.model_dump(), check_source=paths.file
+        )
+        spectrum = result["spectrum"]
+        for key in ("frequencies_thz", "density_per_thz", "lags_fs", "normalized_vacf"):
+            if spectrum.get(key) is not None:
+                spectrum[key] = _window(spectrum[key], operation.bin_offset, operation.bin_limit)
+        return result
     if isinstance(operation, Select):
         feedback = None
         if operation.feedback is not None:

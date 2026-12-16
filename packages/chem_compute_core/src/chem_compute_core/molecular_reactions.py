@@ -12,7 +12,7 @@ from scipy.special import logsumexp
 
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
-from .molecular_irc import _rmsd, assess_paths, check_model, check_spin
+from .molecular_irc import _rmsd, assess_paths, check_initial_direction, check_model, check_spin
 from .molecular_thermochemistry import (
     EH,
     classical_rotor,
@@ -118,9 +118,13 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     row.update(
         qh_shift_hartree=qh, bsse_hartree=cp, g_hartree=record["freeenergy"] + shift + qh + cp
     )
+    if finite(record.get("enthalpy")):
+        row.update(printed_h_hartree=record["enthalpy"], h_hartree=record["enthalpy"] + cp)
+    else:
+        row["enthalpy_reason"] = record.get("enthalpy_reason", "printed_enthalpy_unavailable")
 
 
-def _ensemble(rows, rt):
+def _ensemble(rows, rt, temperature):
     valid = [r for r in rows if r["status"] == "used"]
     if not valid:
         return {"status": "blocked", "used": 0, "requested": len(rows)}
@@ -143,11 +147,20 @@ def _ensemble(rows, rt):
         population = -math.expm1(logz - upper)
     for row, w in zip(valid, weights, strict=True):
         row["weight"] = math.exp(float(w) - logz)
+    free_energy = minimum - rt * logz
+    enthalpy = None
+    entropy = None
+    if all("h_hartree" in row for row in valid):
+        enthalpy = math.fsum(row["weight"] * row["h_hartree"] for row in valid)
+        entropy = (enthalpy - free_energy) * KJ * 1000 / temperature
     return {
         "status": "complete" if len(valid) == len(rows) else "partial",
         "used": len(valid),
         "requested": len(rows),
-        "g_hartree": minimum - rt * logz,
+        "g_hartree": free_energy,
+        "h_hartree": enthalpy,
+        "s_j_mol_k": entropy,
+        "enthalpy_status": "unavailable" if enthalpy is None else "complete" if not missing else "partial",
         "relative_partition": math.exp(logz),
         "minimum_hartree": minimum,
         "missing_weight_upper": population,
@@ -206,6 +219,13 @@ def _reaction(row, reaction, species, ensembles, conformers):
         raise ValueError("reaction_not_balanced")
     names = set(left) | set(right)
     row.update(delta_g_kj_mol=(b - a) * KJ, reactants=left, products=right)
+    row["delta_h_kj_mol"] = None
+    if all(ensembles[name].get("h_hartree") is not None for name in names):
+        row["delta_h_kj_mol"] = math.fsum(
+            sign * count * ensembles[name]["h_hartree"]
+            for sign, side in ((-1, left), (1, right))
+            for name, count in side.items()
+        ) * KJ
     if "ts" in reaction:
         ts = reaction["ts"]
         if (
@@ -238,6 +258,9 @@ def _reaction(row, reaction, species, ensembles, conformers):
 
 def _exchange(row, reaction, p, ensembles, conformers):
     args = dict(reaction["exchange"])
+    quantity = {"pka": "pka", "reduction": "reduction_potential_v", "pcet": "reduction_potential_v"}.get(args.get("kind"))
+    if quantity is not None:
+        row[quantity] = None
     absolute = "reference" in args
     keys = (
         ("initial", "final")
@@ -247,6 +270,19 @@ def _exchange(row, reaction, p, ensembles, conformers):
     names = {k: args.pop(k) for k in keys}
     if p["environment"] == "gas" or p["target"] != "1M" or len(set(names.values())) != len(keys):
         raise ValueError("distinct_solution_ensembles_at_1M_required")
+    specs = {role: p["species"][name] for role, name in names.items()}
+    if any("isotope_masses_amu" in spec for spec in specs.values()):
+        if any("isotope_masses_amu" not in spec for spec in specs.values()):
+            raise ValueError("isotope_inventory_required_for_all_exchange_species")
+        pairs = [("initial", "final")]
+        if not absolute:
+            pairs.append(("reference_initial", "reference_final"))
+        for a, b in pairs:
+            left, right = specs[a], specs[b]
+            masses = Counter(zip(right["atomnos"], map(round, right["isotope_masses_amu"]), strict=True))
+            masses.subtract(zip(left["atomnos"], map(round, left["isotope_masses_amu"]), strict=True))
+            if any(delta for isotope, delta in masses.items() if isotope != (1, 1)):
+                raise ValueError("isotope_imbalance_or_nonprotium_exchange")
     docs = {}
     for role, name in names.items():
         spec = p["species"][name]
@@ -365,11 +401,10 @@ def reaction_batch(engine, version, p, source, reader):
                     rec = reader(path, raw, segment_index=segment, fragment_energy=True)
                 elif kind == "single_point":
                     model = p["single_point_model"]
-                    if model["environment"] != p["environment"] or model["method"] in (
-                        "FINAL",
-                        "CP",
-                        "SCF",
-                        "ONIOM",
+                    if (
+                        model["environment"] != p["environment"]
+                        or model.get("solvation_model") != p.get("solvation_model")
+                        or model["method"] in ("FINAL", "CP", "SCF", "ONIOM")
                     ):
                         raise ValueError("explicit_correlated_model_same_environment_required")
                     rec = reader(
@@ -587,6 +622,8 @@ def reaction_batch(engine, version, p, source, reader):
                             raise ValueError("finite_rotor_correction_required")
                         row["external_rotor"] = rotor
                         row["g_hartree"] += delta / KJ
+                        row.pop("h_hartree", None)
+                        row["enthalpy_reason"] = "external_rotor_enthalpy_unavailable"
                     elif model == "classical_1d_v1":
                         if any(
                             rotor[field].casefold() != p[field].casefold()
@@ -596,6 +633,8 @@ def reaction_batch(engine, version, p, source, reader):
                         resolved = classical_rotor(points, modes[index], temperature, rotor)
                         row["integrated_rotor"] = {**rotor, **resolved}
                         row["g_hartree"] += resolved["replacement_minus_rrho_hartree"]
+                        if "h_hartree" in row:
+                            row["h_hartree"] += resolved["replacement_minus_rrho_enthalpy_hartree"]
                     else:
                         raise ValueError("unknown_rotor_model")
                 if "single_point_model" in p or "single_point" in conf:
@@ -652,8 +691,13 @@ def reaction_batch(engine, version, p, source, reader):
                         electronic_shift_hartree=delta,
                     )
                     row["g_hartree"] += delta
+                    if "h_hartree" in row:
+                        row["h_hartree"] += delta
                 if spec["role"] == "ts":
                     path_parameters = {"spin_tolerance": p.get("spin_tolerance"), **conf["irc"]}
+                    overlap_limit = p.get("irc_min_abs_mode_overlap")
+                    if overlap_limit is not None:
+                        path_parameters["check_initial_direction"] = True
                     path = assess_paths(path_parameters, read)
                     row["irc"] = path
                     if (
@@ -678,6 +722,14 @@ def reaction_batch(engine, version, p, source, reader):
                             > path["max_rmsd_angstrom"]
                         ):
                             raise ValueError("ts_irc_origin_mismatch")
+                    if overlap_limit is not None:
+                        raw, _ = snapshots[record["path"]]
+                        frame = record["frames"][-1]
+                        order = row.get("atom_map", list(range(len(frame[0]))))
+                        parsed = reader(record["path"], raw, segment_index=row["segment_index"])
+                        row["irc_mode_alignment"] = check_initial_direction(
+                            parsed["data"], row["imaginary_cm1"][0], frame, order, path, overlap_limit
+                        )
                 seen.add(key)
                 if "smiles" in spec:
                     geometries.append(ordered)
@@ -690,7 +742,7 @@ def reaction_batch(engine, version, p, source, reader):
             for r in rows:
                 if r["status"] == "used":
                     r.update(status="blocked", reason="mixed_cp_and_uncorrected_conformers")
-        ensembles[name] = _ensemble(rows, rt)
+        ensembles[name] = _ensemble(rows, rt, temperature)
         conformers.extend(rows)
     reactions = []
     for reaction in p["reactions"]:

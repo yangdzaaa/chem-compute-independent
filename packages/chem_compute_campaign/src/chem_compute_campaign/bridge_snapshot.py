@@ -25,7 +25,34 @@ class Snapshot:
         self.path = root.resolve() / "bridge-snapshots"
         self.path.mkdir(mode=0o700, exist_ok=True, parents=True)
         uid = os.geteuid() if hasattr(os, "geteuid") else None
-        directory = self.path.lstat()
+        self._check_directory(self.path, uid)
+        self.shards = self.path / "records"
+        self.shards.mkdir(mode=0o700, exist_ok=True)
+        self._check_directory(self.shards, uid)
+        refs = [task[k] for k in ("project_id", "source_ref", "batch_ref")]
+        if not all(isinstance(v, str) and v.strip() for v in refs):
+            raise ValueError("project_source_and_batch_required")
+        project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
+        self.scope = ["bridge.v12", uid, str(project), *refs, task.get("system_ref")]
+        self.scope_digest = _digest(_encode(self.scope))
+        self.manifest = None
+        self.previous = None
+        self._verified_shards = set()
+        self.bytes_read = self.bytes_written = 0
+        token = task.get("since_token")
+        if token and re.fullmatch("[0-9a-f]{64}", token):
+            raw = self._read(token)
+            if raw is not None and _digest(raw) == token:
+                data = json.loads(raw)
+                if data.get("scope") == self.scope:
+                    self.manifest = data
+                    if "snapshot_page" not in task:
+                        self.previous = self._load_records(data["rows"])
+        self.records = {}
+
+    @staticmethod
+    def _check_directory(path, uid):
+        directory = path.lstat()
         if (
             not stat.S_ISDIR(directory.st_mode)
             or uid is None
@@ -33,28 +60,93 @@ class Snapshot:
             or directory.st_mode & 0o077
         ):
             raise ValueError("private_snapshot_directory_required")
-        refs = [task[k] for k in ("project_id", "source_ref", "batch_ref")]
-        if not all(isinstance(v, str) and v.strip() for v in refs):
-            raise ValueError("project_source_and_batch_required")
-        project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v10", uid, str(project), *refs, task.get("system_ref")]
-        self.previous = None
-        self.bytes_read = self.bytes_written = 0
-        token = task.get("since_token")
-        if token and re.fullmatch("[0-9a-f]{64}", token):
-            path = self.path / (token + ".json")
-            if path.is_file() and not path.is_symlink():
-                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
-                        raise ValueError("private_snapshot_file_required")
-                    raw = stream.read()
-                self.bytes_read = len(raw)
-                if _digest(raw) == token:
-                    data = json.loads(raw)
-                    if data.get("scope") == self.scope:
-                        self.previous = data["records"]
-        self.records = {}
+
+    @staticmethod
+    def _shard_id(key):
+        return _digest(key.encode())[0]
+
+    def _read(self, token, *, directory=None):
+        if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token):
+            return None
+        path = (directory or self.path) / (token + ".json")
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != self.scope[1]
+                or info.st_mode & 0o077
+            ):
+                raise ValueError("private_snapshot_file_required")
+            raw = stream.read()
+        self.bytes_read += len(raw)
+        return raw
+
+    def _load_records(self, keys):
+        if self.manifest is None:
+            return None
+        records = {}
+        for shard in sorted({self._shard_id(key) for key in keys}):
+            digest = self.manifest["shards"].get(shard)
+            raw = self._read(digest, directory=self.shards)
+            if raw is None or _digest(raw) != digest:
+                return None
+            chunk = json.loads(raw)
+            if chunk["scope"] != self.scope_digest or chunk["id"] != shard:
+                return None
+            self._verified_shards.add(digest)
+            records.update(
+                (key, dict(record, summary=self.manifest["rows"][key]))
+                for key, record in chunk["records"].items()
+            )
+        if not set(keys) <= records.keys():
+            return None
+        return records
+
+    def page(self, token, page, detail_ids):
+        from bisect import bisect_right
+
+        if self.manifest is None:
+            raise ValueError("snapshot_page_requires_available_baseline")
+        rows = self.manifest["rows"]
+        if not isinstance(page, dict) or page.keys() - {"limit", "after"}:
+            raise ValueError("invalid_snapshot_page")
+        limit, after = page.get("limit", 100), page.get("after")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("snapshot_page_limit_must_be_between_1_and_500")
+        if after is not None and (not isinstance(after, str) or after not in rows):
+            raise ValueError("snapshot_page_cursor_must_match_snapshot")
+        if (
+            not isinstance(detail_ids, list)
+            or any(not isinstance(key, str) for key in detail_ids)
+            or len(detail_ids) > limit
+            or len(detail_ids) != len(set(detail_ids))
+            or not set(detail_ids) <= rows.keys()
+        ):
+            raise ValueError("snapshot_page_requires_known_bounded_detail_ids")
+        keys = sorted(rows)
+        start = bisect_right(keys, after) if after is not None else 0
+        selected = keys[start : start + limit]
+        records = self._load_records(detail_ids)
+        if records is None:
+            raise ValueError("snapshot_page_detail_records_unavailable")
+        return dict(
+            status="ok",
+            view="recorded_snapshot",
+            snapshot_token=token,
+            total=len(keys),
+            rows=[rows[key] for key in selected],
+            next_after=selected[-1] if start + limit < len(keys) else None,
+            details={key: records[key]["result"] for key in detail_ids},
+            snapshot_io=dict(read_bytes=self.bytes_read, written_bytes=0),
+            solver_invocations=0,
+            can_promote_to_success=False,
+        )
 
     def items(self, task):
         if "items" in task:
@@ -150,22 +242,25 @@ class Snapshot:
             return dict(
                 rows=[], total=len(rows), removed_ids=[], snapshot_token=since, baseline="matched"
             )
-        raw = _encode(
-            dict(scope=self.scope, records={key: self.records[key] for key in sorted(self.records)})
-        )
+        groups = {}
+        summaries = {}
+        for key in sorted(self.records):
+            record = self.records[key]
+            groups.setdefault(self._shard_id(key), {})[key] = {
+                field: value for field, value in record.items() if field != "summary"
+            }
+            summaries[key] = record["summary"]
+        shards = {}
+        for shard, records in sorted(groups.items()):
+            raw = _encode(dict(scope=self.scope_digest, id=shard, records=records))
+            digest = _digest(raw)
+            if digest not in self._verified_shards:
+                self._write(self.shards, digest, raw)
+            shards[shard] = digest
+        raw = _encode(dict(scope=self.scope, rows=summaries, shards=shards))
         token = _digest(raw)
-        if token != since or self.previous is None:
-            with tempfile.NamedTemporaryFile(dir=self.path, delete=False) as stream:
-                temp = Path(stream.name)
-                try:
-                    stream.write(raw)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    stream.close()
-                    os.replace(temp, self.path / (token + ".json"))
-                    self.bytes_written = len(raw)
-                finally:
-                    temp.unlink(missing_ok=True)
+        if token != since or self.manifest is None:
+            self._write(self.path, token, raw)
         removed = []
         if self.previous is not None:
             removed = sorted(self.previous.keys() - self.records.keys())
@@ -185,3 +280,18 @@ class Snapshot:
             if since
             else "initial",
         )
+
+    def _write(self, directory, digest, raw):
+        if self._read(digest, directory=directory) == raw:
+            return
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                os.replace(temp, directory / (digest + ".json"))
+                self.bytes_written += len(raw)
+            finally:
+                temp.unlink(missing_ok=True)

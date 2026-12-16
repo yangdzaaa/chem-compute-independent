@@ -1,0 +1,288 @@
+"""Velocity evidence and block VACF / velocity power density for AIMD."""
+
+import json
+import math
+from collections import Counter, deque
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import scipy
+from ase import units
+from ase.data import atomic_masses, atomic_numbers
+from ase.geometry import find_mic, minkowski_reduce
+from scipy.fft import irfft, next_fast_len, rfft
+from scipy.signal import periodogram
+
+from .aimd_models import VibrationOptions
+from .aimd_sampling_interface import _indices
+from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
+
+
+def _interval_velocity(left, right, pbc, bound, affine, check_cell):
+    old_cell, new_cell = left[3], right[3]
+    changed = not np.array_equal(old_cell, new_cell)
+    if changed and not affine and not np.allclose(old_cell, new_cell, atol=1e-8, rtol=0):
+        return None, "variable_cell_requires_affine_correction"
+    cell = (old_cell + new_cell) * 0.5 if affine and changed else old_cell
+    shortest, valid = check_cell(tuple(cell.flat))
+    if not valid:
+        return None, "singular_or_ill_conditioned_interval_cell"
+    if 2 * bound >= shortest:
+        return None, "displacement_bound_does_not_guarantee_unique_image"
+    if affine and changed:
+        if not all(check_cell(tuple(edge.flat))[1] for edge in (old_cell, new_cell)):
+            return None, "singular_or_ill_conditioned_interval_cell"
+        old_fractional = np.linalg.solve(old_cell.T, left[2].T).T
+        new_fractional = np.linalg.solve(new_cell.T, right[2].T).T
+        raw = (new_fractional - old_fractional) @ cell
+    else:
+        raw = right[2] - left[2]
+    needs_image = np.linalg.norm(raw, axis=1) > bound
+    if np.any(needs_image):
+        if not any(pbc):
+            return None, "observed_step_exceeds_displacement_bound"
+        displacement, lengths = find_mic(raw[needs_image], cell, pbc)
+        if np.any(lengths > bound):
+            return None, "observed_step_exceeds_displacement_bound"
+        raw[needs_image] = displacement
+    return raw / (right[1] - left[1]), None
+
+
+def _velocities(rows, options, indices, pbc, excluded):
+    stencil = deque(maxlen=3)
+    previous_slope = None
+    block = 0
+    reported = options.velocity_source == "reported"
+
+    @lru_cache(maxsize=8)
+    def check_cell(components):
+        cell = np.reshape(components, (3, 3))
+        if np.linalg.det(cell) <= 1e-8 or np.linalg.cond(cell) > 1e6:
+            return math.inf, False
+        if not any(pbc):
+            return math.inf, True
+        reduced, _ = minkowski_reduce(cell, pbc=pbc)
+        return min(np.linalg.norm(reduced[np.asarray(pbc)], axis=1)), True
+
+    for row in rows:
+        time = row["time_fs"]
+        allowed = row["scf"] == "converged" or (
+            row["scf"] == "unknown" and not options.converged_only
+        )
+        if row["gap_before"] or time is None or not allowed:
+            stencil.clear()
+            previous_slope = None
+            block += 1
+        if time is None or not allowed:
+            excluded["missing_time" if time is None else "scf_policy"] += 1
+            continue
+        frame = json.loads(row["structure"])
+        row_ref = (row["step"], time, row["segment"], row["native_step"])
+        if reported:
+            velocity = frame.get("velocities_angstrom_per_fs")
+            if velocity is None:
+                excluded["missing_reported_velocity"] += 1
+                block += 1
+                continue
+            yield (
+                row_ref,
+                np.asarray(velocity)[indices],
+                block,
+                [row_ref],
+                frame.get("velocity_source"),
+            )
+            continue
+        stencil.append(
+            (
+                row["step"],
+                time,
+                np.asarray(frame["positions_angstrom"])[indices],
+                np.asarray(frame["cell_angstrom"]),
+                row_ref,
+            )
+        )
+        if len(stencil) < 2:
+            continue
+        left, right = stencil[-2], stencil[-1]
+        slope, reason = _interval_velocity(
+            left,
+            right,
+            pbc,
+            options.displacement_bound_angstrom,
+            options.coordinate_frame == "remove_cell_affine",
+            check_cell,
+        )
+        if reason:
+            excluded[reason] += 1
+            stencil.clear()
+            stencil.append(right)
+            previous_slope = None
+            block += 1
+            continue
+        if previous_slope is not None:
+            before = stencil[0]
+            dt_left, dt_right = left[1] - before[1], right[1] - left[1]
+            velocity = (dt_right * previous_slope + dt_left * slope) / (dt_left + dt_right)
+            yield left[4], velocity, block, [point[4] for point in stencil], "centered_coordinates"
+        previous_slope = slope
+
+
+class _SpectralBlocks:
+    def __init__(self, options, atom_count):
+        self.options = options
+        self.dt = options.sampling_interval_fs
+        n = options.block_frames
+        if self.dt is not None and n * atom_count > 1_000_000:
+            raise ValueError("spectral block exceeds one million atom samples")
+        self.pending = []
+        self.previous_time = self.previous_block = None
+        self.spectra = self.correlation = self.frequencies = None
+        self.blocks = self.discarded = self.breaks = 0
+
+    def add(self, time, block, velocity):
+        if self.dt is None:
+            return
+        if self.previous_time is not None and (
+            block != self.previous_block
+            or not math.isclose(time - self.previous_time, self.dt, rel_tol=1e-5, abs_tol=1e-7)
+        ):
+            self.discarded += len(self.pending)
+            self.pending.clear()
+            self.breaks += 1
+        self.previous_time, self.previous_block = time, block
+        self.pending.append(velocity)
+        if len(self.pending) != self.options.block_frames:
+            return
+        array = np.asarray(self.pending)
+        self.pending.clear()
+        if self.options.remove_mean:
+            array -= array.mean(axis=0)
+        n = len(array)
+        freq, psd = periodogram(
+            array, fs=1000 / self.dt, window=self.options.window, detrend=False, axis=0
+        )
+        fft_size = next_fast_len(2 * n - 1, real=True)
+        power = np.abs(rfft(array, n=fft_size, axis=0)) ** 2
+        vacf = irfft(power.sum(axis=(1, 2)), n=fft_size)[:n] / np.arange(n, 0, -1)
+        spectrum = psd.sum(axis=(1, 2))
+        if self.blocks:
+            self.spectra += spectrum
+            self.correlation += vacf
+        else:
+            self.frequencies, self.spectra, self.correlation = freq, spectrum, vacf
+        self.blocks += 1
+
+    def result(self):
+        result = dict(
+            status="sampling_interval_required"
+            if self.dt is None
+            else "insufficient_uniform_blocks",
+            complete_blocks=self.blocks,
+            discarded_velocity_samples=self.discarded + len(self.pending),
+            continuity_or_cadence_breaks=self.breaks,
+        )
+        if not self.blocks:
+            return result
+        df = float(self.frequencies[1])
+        integral = float(self.spectra.sum() * df)
+        return result | dict(
+            status="ok" if integral > 0 else "zero_power",
+            sampled_interval_fs=self.dt,
+            nyquist_thz=500 / self.dt,
+            frequency_bin_width_thz=df,
+            unnormalized_power_integral=integral / self.blocks,
+            power_integral_unit="amu*(angstrom/fs)^2"
+            if self.options.mass_weighted
+            else "(angstrom/fs)^2",
+            vibrational_density_unit="1/THz",
+            frequencies_thz=self.frequencies.tolist(),
+            density_per_thz=(self.spectra / integral).tolist() if integral > 0 else None,
+            lags_fs=(np.arange(self.options.block_frames) * self.dt).tolist(),
+            normalized_vacf=(self.correlation / self.correlation[0]).tolist()
+            if self.correlation[0] > 0
+            else None,
+        )
+
+
+def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_source=None):
+    """Read independent reported or derived velocity evidence from one source snapshot."""
+    request = VibrationOptions.model_validate(options)
+    with trajectory_snapshot(store_path, check_source=check_source) as connection:
+        meta = trajectory_metadata(connection)
+        symbols = meta["symbols"]
+        if not symbols:
+            raise ValueError("trajectory has no committed frames")
+        atoms = _indices(
+            request.atoms if request.atoms is not None else range(len(symbols)), symbols
+        )
+        frozen = _indices(request.frozen_atoms, symbols)
+        indices = atoms[~np.isin(atoms, frozen)]
+        if not len(indices) or len(indices) > 2048:
+            raise ValueError("request between 1 and 2048 active velocity atoms")
+        if request.sample_limit * len(indices) > 2048:
+            raise ValueError("velocity preview exceeds 2048 atom samples")
+        selected = set(indices.tolist())
+        for index, mass in request.mass_overrides_amu.items():
+            if index not in selected or mass <= 0:
+                raise ValueError("mass override requires an active atom and positive mass")
+        masses = np.array(
+            [
+                request.mass_overrides_amu.get(i, atomic_masses[atomic_numbers[symbols[i]]])
+                for i in indices
+            ]
+        )
+        dof = request.kinetic_degrees_of_freedom
+        if dof is not None and dof > 3 * len(indices):
+            raise ValueError("kinetic degrees of freedom exceed 3N active")
+        weights = np.sqrt(masses[:, None]) if request.mass_weighted else 1
+        rows = connection.execute(
+            "SELECT step, time_fs, segment, native_step, structure, scf, gap_before FROM frames "
+            "WHERE step BETWEEN ? AND ? ORDER BY step",
+            request.sql_args(),
+        )
+        excluded, samples, segments_seen = Counter(), [], set()
+        blocks = _SpectralBlocks(request, len(indices))
+        count, energy_sum = 0, 0.0
+        for (step, time, _, _), velocity, block, refs, source in _velocities(
+            rows, request, indices, meta["pbc"], excluded
+        ):
+            count += 1
+            segments_seen.update(ref[2] for ref in refs)
+            kinetic = float(np.dot(masses, np.square(velocity).sum(axis=1)) / (2 * units.fs**2))
+            energy_sum += kinetic
+            blocks.add(time, block, velocity * weights)
+            if len(samples) < request.sample_limit:
+                samples.append(
+                    dict(
+                        step=step,
+                        time_fs=time,
+                        velocities_angstrom_per_fs=velocity.tolist(),
+                        velocity_source=source,
+                        source_frames=[
+                            dict(step=s, time_fs=t, segment=g, native_step=n) for s, t, g, n in refs
+                        ],
+                    )
+                )
+        return dict(
+            schema_version="chem.compute.md.aimd-vibrations.v1",
+            scientific_qualification="not_evaluated",
+            velocity_source=request.velocity_source,
+            coordinate_frame=request.coordinate_frame,
+            atom_indices=indices.tolist(),
+            masses_amu=masses.tolist(),
+            velocity_sample_count=count,
+            kinetic_degrees_of_freedom=dof,
+            mean_kinetic_energy_ev=energy_sum / count if count else None,
+            kinetic_temperature_k=2 * energy_sum / (count * dof * units.kB)
+            if count and dof
+            else None,
+            window=request.window,
+            mean_removed=request.remove_mean,
+            mass_weighted=request.mass_weighted,
+            scipy_version=scipy.__version__,
+            excluded=dict(excluded),
+            samples=samples,
+            source_segments=[meta["segments"][index] for index in sorted(segments_seen)],
+            spectrum=blocks.result(),
+        )

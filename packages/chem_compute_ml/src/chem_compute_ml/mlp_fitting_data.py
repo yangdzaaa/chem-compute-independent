@@ -117,6 +117,10 @@ class MlpLabeledFrame(MlpInput):
     forces: tuple[Vector, ...] = Field(min_length=1, max_length=128)
     force_unit: Literal["eV/angstrom", "Ha/bohr"]
     force_basis: Literal["raw"]
+    sample_weight: Annotated[FiniteFloat, Field(gt=0, le=100)] = Field(
+        default=1.0,
+        exclude_if=lambda value: value == 1.0,
+    )
     # Source index -> geometry index. Ordered receipts can omit the identity permutation.
     label_to_geometry: tuple[AtomIndex, ...] | None = Field(default=None, max_length=128)
     force_species: tuple[Name, ...] | None = Field(default=None, max_length=128)

@@ -321,6 +321,8 @@ def _rates(model: Model) -> list[Rate]:
     binding = model.network
     activities, upstream = {}, {}
     if binding is not None:
+        if any(step.coverage_barrier is not None for step in binding.document.steps):
+            raise ValueError("coverage_dependent_barrier_requires_explicit_spatial_interactions")
         if binding.site_type_pools.keys() != model.site_types.keys():
             raise ValueError("incomplete_network_site_type_pool_mapping")
         if set(binding.site_type_pools.values()) - binding.document.pools.keys():

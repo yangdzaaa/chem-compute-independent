@@ -9,6 +9,7 @@ import math
 import re
 from collections.abc import Iterable
 from importlib.resources import files
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     _finite_outcar_energy_number,
     ionic_stop_check,
+    outcar_collector,
     stream_outcar_summary,
     stream_vasprun_summary,
 )
@@ -128,16 +130,28 @@ def harmonic_frequency_correction(energies: list[float], temperature: float) -> 
 
 def outcar_harmonic_thermochemistry(
     outcar: Path, *, temperature: float, expected_mode_count: int, transition_state: bool = False,
+    temperatures: list[float] | None = None, minimum_frequency_cm1: float | None = None,
+    pressure_volume_ev: float | None = None,
 ) -> dict[str, Any]:
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("temperature_must_be_positive")
-    parsed = electronic_and_modes(outcar)
-    summary = stream_outcar_summary(outcar)
+    if temperatures is not None and (
+        not 1 <= len(temperatures) <= 64
+        or any(not math.isfinite(value) or value <= 0 for value in temperatures)
+        or any(left >= right for left, right in pairwise(temperatures))
+    ):
+        raise ValueError("harmonic_temperatures_must_be_positive_and_increasing")
+    if minimum_frequency_cm1 is not None and (
+        not math.isfinite(minimum_frequency_cm1) or minimum_frequency_cm1 <= 0
+    ):
+        raise ValueError("positive_soft_mode_threshold_required")
+    consume_summary, get_summary = outcar_collector(outcar.parent / "POSCAR", history_limit=1)
+    parsed = electronic_and_modes(outcar, observe=consume_summary)
+    summary = get_summary()
     digest = parsed["source"]["source_sha256"]
     if (not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
-            or summary["run_header_count"] > 1 or not summary["source_unchanged"]
-            or not parsed["source"]["source_unchanged"] or summary["truncated"] or parsed["source"]["truncated"]
-            or summary["source_sha256"] != digest or not parsed["all_cycles_converged"]):
+            or summary["run_header_count"] > 1 or not parsed["source"]["source_unchanged"]
+            or parsed["source"]["truncated"] or not parsed["all_cycles_converged"]):
         raise ValueError("frequency_outcar_incomplete_changed_or_unconverged")
     modes = parsed["modes"]
     if not modes or [m["index"] for m in modes] != list(range(1, expected_mode_count + 1)):
@@ -154,13 +168,17 @@ def outcar_harmonic_thermochemistry(
     imaginary = [mode for mode in modes if mode["imaginary"]]
     if len(imaginary) != int(transition_state):
         raise ValueError("unexpected_imaginary_mode_count")
+    if minimum_frequency_cm1 is not None and any(
+        mode["cm1"] < minimum_frequency_cm1 for mode in modes if not mode["imaginary"]
+    ):
+        raise ValueError("soft_frequency_modes_require_review")
     energies = [mode["energy_ev"] for mode in modes if not mode["imaginary"]]
     if not energies:
         raise ValueError("positive_frequency_modes_required")
     thermal = harmonic_frequency_correction(energies, temperature)
     if not all(map(math.isfinite, thermal.values())):
         raise ValueError("nonfinite_harmonic_terms")
-    return {
+    result = {
         "status": "computed",
         "model": "ASE.HarmonicThermo.fixed_geometry.v1",
         "temperature_k": temperature,
@@ -176,6 +194,22 @@ def outcar_harmonic_thermochemistry(
         "excluded_imaginary_mode_indices": [mode["index"] for mode in imaginary],
         **thermal,
     }
+    if temperatures is not None or pressure_volume_ev is not None:
+        rows = []
+        for value in temperatures if temperatures is not None else [temperature]:
+            terms = thermal if value == temperature else harmonic_frequency_correction(energies, value)
+            if not all(map(math.isfinite, terms.values())):
+                raise ValueError("nonfinite_harmonic_terms")
+            row = {"temperature_k": value, **terms}
+            if pressure_volume_ev is not None:
+                enthalpy = row["vibrational_internal_energy_ev"] + pressure_volume_ev
+                if not math.isfinite(enthalpy):
+                    raise ValueError("nonfinite_fixed_cell_enthalpy")
+                row["vibrational_internal_energy_plus_pv_ev"] = enthalpy
+            rows.append(row)
+        result.update(temperature_rows=rows, pressure_volume_ev=pressure_volume_ev,
+                      temperature_grid_scope="fixed_geometry_vibrational_partition_function")
+    return result
 
 
 def _read_single_vasp(source: Any) -> Any:
@@ -452,7 +486,7 @@ def render_incar_stage(text: str, updates: dict[str, Any]) -> str:
     return "\n".join(f"{key} = {value}" for key, value in values.items()) + "\n"
 
 
-def electronic_and_modes(path: Path) -> dict[str, Any]:
+def electronic_and_modes(path: Path, *, observe: Any = None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "cycles": 0,
         "all_cycles_converged": True,
@@ -464,6 +498,8 @@ def electronic_and_modes(path: Path) -> dict[str, Any]:
     modes: dict[int, dict[str, Any]] = {}
 
     def consume(text: str) -> None:
+        if observe is not None:
+            observe(text)
         for line in text.splitlines():
             cycles.consume_line(line)
             for energy in _SIGMA_ENERGY_RECORD.finditer(line):

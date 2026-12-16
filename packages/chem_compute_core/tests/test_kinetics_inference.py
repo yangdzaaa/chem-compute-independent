@@ -296,6 +296,22 @@ def test_kinetic_skill_correlated_fit_example_replays_without_reintegration():
         assert fit["training"]["metrics"]["weighted_rmse"] < 1e-6
         assert fit["independent_validation"] is None
         assert fit["scientific_qualification"] == "not_assessed"
+        design = fit["experiment_design"]
+        assert design["ranking"] == ["longer"] and not design["holdout_used"]
+        assert design["candidates"][0]["log_determinant_gain"] > 0
+        assert design["candidates"][0]["coordinates"]["observation_time_s"] == [0.25, 1.5]
+        thermal_energy = Boltzmann * 300 / elementary_charge
+        rate = Boltzmann * 300 / Planck * math.exp(-0.77 / thermal_energy)
+        covariance = np.array([[1.0, 0.5], [0.5, 1.0]])
+
+        def information(times):
+            times = np.asarray(times)
+            derivative = -times * rate * np.exp(-2 * times * rate) / (thermal_energy * 0.005)
+            return derivative @ np.linalg.solve(covariance, derivative)
+
+        assert design["candidates"][0]["log_determinant_gain"] == pytest.approx(
+            math.log1p(information([0.25, 1.5]) / information([0.25, 1.0])), rel=1e-5
+        )
         profile_points = fit["profiles"][0]["points"]
         assert len(profile_points) > 3
         records = fit["checkpoint"]["records"]
@@ -317,15 +333,38 @@ def test_kinetic_skill_correlated_fit_example_replays_without_reintegration():
         )
         restored = call_mcp_tool(process, tool, arguments, 1)["required_followups"][0]
         assert restored["profiles"] == fit["profiles"]
+        assert restored["experiment_design"] == design
         assert (
             restored["forward_solves"] + during_profile["forward_solves"]
             == fit["total_committed_forward_solves"]
+        )
+        design_start = next(i for i, record in enumerate(records) if record["id"] == "design/0")
+        handoff.pop("checkpoint")
+        handoff["max_forward_solves"] = (
+            sum(record["forward_solves"] for record in records[:design_start]) + 1
+        )
+        during_design = call_mcp_tool(process, tool, arguments, 5)["required_followups"][0]
+        assert during_design["status"] == "paused"
+        assert during_design["checkpoint"]["active"]["id"] == "design/0"
+        process.terminate()
+        process.communicate(timeout=10)
+        process = start_mcp_server("compute")
+        initialize_mcp(process)
+        handoff.update(
+            checkpoint=json.loads(json.dumps(during_design["checkpoint"])), max_forward_solves=250
+        )
+        resumed_design = call_mcp_tool(process, tool, arguments, 1)["required_followups"][0]
+        assert resumed_design["experiment_design"] == design
+        assert (
+            resumed_design["forward_solves"] + during_design["forward_solves"]
+            == fit["forward_solves"] + 1
         )
         handoff.update(checkpoint=fit["checkpoint"], max_forward_solves=1)
         handoff["document"]["output"].update(detail="summary", include_checkpoint=False)
         warm = call_mcp_tool(process, tool, arguments, 2)["required_followups"][0]
         assert warm["forward_solves"] == 0 and warm["problem_sha256"] == fit["problem_sha256"]
         assert warm["training"]["metrics"] == fit["training"]["metrics"]
+        assert warm["experiment_design"] == design
         assert len(json.dumps(warm)) < len(json.dumps(fit)) / 3
         handoff["checkpoint"]["records"][0]["result"]["chi_squared"] += 1.0
         invalid_checkpoint = call_mcp_tool(process, tool, arguments, 3)
@@ -459,6 +498,37 @@ def test_rank_deficiency_from_duplicate_shift(problem):
     assert result["uncertainty"]["status"] == "unavailable_without_full_local_rank"
 
 
+def test_design_exposes_null_direction_and_declared_candidate_budget(problem):
+    problem["settings"].update(
+        starts=1,
+        cross_validate=False,
+        experiment_design=dict(
+            max_forward_solves_per_candidate=15,
+            candidates=[
+                dict(id="one-end", training_template="low", observation_times_s={"coverage": 1.0}),
+                dict(
+                    id="two-ends", training_template="low", observation_times_s={"coverage": 0.17}
+                ),
+            ],
+        ),
+    )
+    problem["parameters"].append(
+        dict(problem["parameters"][0], id="duplicate_exit", initial_ev=0.0)
+    )
+    fit = fit_kinetics(problem)
+    design = fit["experiment_design"]
+    assert design["baseline_rank"] == 2
+    assert design["status"] == "partial"
+    assert design["ranking"] == ["one-end"]
+    assert design["candidates"][0]["rank_gain"] == 0
+    assert design["candidates"][0]["log_determinant_gain"] is None
+    assert "candidate_forward_solve_limit_reached" in design["candidates"][1]["reason"]
+    problem["settings"]["experiment_design"]["candidates"][0]["training_template"] = "withheld"
+    rejected = fit_kinetics(problem)
+    assert rejected["status"] == "invalid_input"
+    assert rejected["error"]["message"] == "design_requires_training_templates"
+
+
 def test_seeded_noise_intervals_and_serialized_resume(problem):
     problem["settings"].update(starts=1, cross_validate=False, bootstrap_replicates=12)
     rng = np.random.default_rng(21)
@@ -495,7 +565,12 @@ def test_seeded_noise_intervals_and_serialized_resume(problem):
 
 def test_grouped_bootstrap_keeps_condition_replicates_together(problem):
     problem["settings"].update(
-        starts=1, cross_validate=False, bootstrap_replicates=4, bootstrap_method="condition_groups"
+        starts=1,
+        cross_validate=False,
+        bootstrap_replicates=4,
+        bootstrap_method="condition_groups",
+        bootstrap_starts=2,
+        profiles=[dict(parameter="exit_ts", values_ev=[-0.04, 0.04])],
     )
     repeated = deepcopy(problem["conditions"][0])
     repeated["id"] = "low-repeat"
@@ -503,10 +578,36 @@ def test_grouped_bootstrap_keeps_condition_replicates_together(problem):
     result = fit_kinetics(problem)
     assert result["status"] == "converged"
     assert result["uncertainty"]["status"] == "insufficient_replicates"
+    assert result["uncertainty"]["failure_fraction"] == 0.0
+    assert result["uncertainty"]["profile_comparison"][0]["matching_levels"]
     for replica in result["uncertainty"]["replicates"]:
         assert len(replica["sampled_groups"]) == 2
         assert set(replica["sampled_groups"]) <= {"low", "high"}
         assert replica["estimate"]["status"] == "converged"
+        assert len(replica["attempted_start_statuses"]) == 2
+
+
+def test_group_bootstrap_reports_loss_of_identifiability_on_repeated_draws(problem):
+    problem["settings"].update(
+        starts=1,
+        cross_validate=False,
+        bootstrap_replicates=8,
+        bootstrap_method="condition_groups",
+    )
+    problem["conditions"][0]["observations"] = problem["conditions"][0]["observations"][:1]
+    problem["conditions"][1]["observations"] = problem["conditions"][1]["observations"][1:2]
+    for parameter in problem["parameters"]:
+        parameter["initial_ev"] = TRUTH[parameter["id"]]
+    fit = fit_kinetics(problem)
+    assert fit["status"] == "converged"
+    assert fit["sensitivity"]["rank"] == 2
+    uncertainty = fit["uncertainty"]
+    replicas = uncertainty["replicates"]
+    repeated = sum(len(set(row["sampled_groups"])) == 1 for row in replicas)
+    assert 0 < repeated < len(replicas)
+    assert uncertainty["failure_counts"] == {"rank_deficient": repeated}
+    assert uncertainty["failure_fraction"] == repeated / len(replicas)
+    assert uncertainty["interval_ev"] is None
 
 
 def test_cancellation_and_fault_injection(problem, monkeypatch):
@@ -1315,6 +1416,13 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
             ),
         ),
     )
+    replay_config = problem["settings"]["sample_replay"]
+    if method == "condition_groups":
+        replay_config["condition_ids"].append("high")
+        replay_config["lattice"] = [
+            dict(replay_config["lattice"], condition_id=key, independent_sample_streams=True)
+            for key in replay_config["condition_ids"]
+        ]
     handoff = dict(model="fit_kinetics", document=problem, max_forward_solves=2500)
     tool = "chem_compute_campaign_plan_followups"
     task = dict(
@@ -1336,6 +1444,16 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
         assert replay["extrapolation"]["outside"]["activity/A"]["value"] == 1.8
         assert replay["forward_product_rankings"]["selectivity"]["reversal_observed"]
         assert replay["lattice_product_ranking"] is not None
+        components = replay["lattice_uncertainty"]
+        assert components["distinct_completed_parameter_samples"] <= replay["sample_count"]
+        assert components["products"]["B"]["mean_conditional_replica_estimator_variance"] > 0
+        if method == "condition_groups":
+            assert set(report["conditions"]) == {"withheld", "high"}
+            assert components["independent_sample_streams"]
+            assert (
+                components["products"]["B"]["estimated_parameter_variance_after_mc_correction"] >= 0
+            )
+            assert report["conditions"]["high"]["lattice_uncertainty"] is not None
         assert replay["observables"]["selectivity"]["n_samples"] == replay["sample_count"]
         propagated = []
         for sample in replay["samples"]:
@@ -1358,6 +1476,12 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
             assert sample["lattice"]["status"] == "complete"
             assert sample["lattice"]["selectivity"]["status"] == "defined"
             assert sample["lattice"]["scientific_qualification"] == "not_evaluated"
+            assert len(sample["lattice"]["replica_selectivity"]) == 3
+            assert sample["lattice"]["normalization"]["rate_unit"] == "s^-1 per matching assignment"
+            assert all(
+                check["status"] == "consistent_activity_fold"
+                for check in sample["lattice"]["rate_ratio_checks"]
+            )
         assert replay["observables"]["selectivity"]["empirical_quantiles"] == pytest.approx(
             np.quantile(propagated, [0.025, 0.975])
         )
@@ -1473,10 +1597,39 @@ def test_che_joint_fit_of_flux_coverage_selectivity_with_traceable_scales(proble
             observed("selectivity", SELECTIVITY, fb / (fb + fc), sigma=0.01),
         ]
         item["observation_correlation"] = [[1, 0.2, 0.1], [0.2, 1, 0.3], [0.1, 0.3, 1]]
-    problem["settings"].update(starts=2, cross_validate=True, holdout_intervals=True)
+    problem["settings"].update(
+        starts=2,
+        cross_validate=True,
+        holdout_intervals=True,
+        experiment_design=dict(
+            temperature_k=dict(lower=285, upper=340),
+            ph=dict(lower=1, upper=4),
+            potential_v=dict(lower=-0.1, upper=0.08),
+            observation_time_s=dict(lower=0.1, upper=2),
+            candidates=[
+                dict(
+                    id="valid",
+                    training_template="low",
+                    temperature_k=333,
+                    potential_v=-0.03,
+                    ph=1.5,
+                    observation_times_s={"coverage": 0.15},
+                ),
+                dict(id="too-hot", training_template="low", temperature_k=350),
+            ],
+        ),
+    )
     fit = fit_kinetics(problem)
     assert fit["status"] == "converged", fit
     assert fit["parameter_values_ev"] == pytest.approx(truth, abs=1e-8)
+    design = fit["experiment_design"]
+    assert design["status"] == "partial" and design["ranking"] == ["valid"]
+    assert design["candidates"][0]["coordinates"] == dict(
+        temperature_k=333.0, potential_v=-0.03, ph=1.5, observation_time_s=[0.15, 1.0, 1.0]
+    )
+    assert design["candidates"][0]["log_determinant_gain"] > 0
+    assert design["candidates"][1]["reason"] == "candidate_outside_declared_range:temperature_k"
+    assert all(fold["influence"]["status"] == "evaluated" for fold in fit["cross_validation"])
     held = fit["independent_validation"]["conditions"][0]
     assert held["metrics"]["weighted_rmse"] < 1e-6
     assert [row["sigma_basis"] for row in held["observations"]] == [
@@ -1560,11 +1713,11 @@ def test_large_repeated_condition_receipt_cold_warm_and_single_edit(problem):
     for param in problem["parameters"]:
         param["initial_ev"] = TRUTH[param["id"]]
     minimal = fit_kinetics(problem)
-    for index in range(42):
+    for index in range(200):
         template = problem["conditions"][index % 2]
         problem["conditions"].append(dict(deepcopy(template), id=f"repeat-{index}"))
     cold = fit_kinetics(problem)
-    assert cold["training"]["metrics"]["n_observations"] == 88
+    assert cold["training"]["metrics"]["n_observations"] == 404
     assert cold["forward_solves"] == minimal["forward_solves"]
     assert cold["reused_forward_solves"] > minimal["reused_forward_solves"]
     source = json.loads(json.dumps(cold["checkpoint"]))
@@ -1579,6 +1732,37 @@ def test_large_repeated_condition_receipt_cold_warm_and_single_edit(problem):
     assert changed["forward_solves"] == 2
     assert changed["training"] == warm["training"]
     assert changed["independent_validation"]["metrics"] != warm["independent_validation"]["metrics"]
+
+
+def test_correlated_bias_and_negative_domain_evidence_are_reported(problem):
+    problem["settings"].update(starts=1, cross_validate=True)
+    for index, (feed, temperature) in enumerate([(0.55, 295.0), (1.1, 323.0)]):
+        problem["conditions"].append(make_condition(f"extra{index}", feed, temperature, "holdout"))
+    for condition in problem["conditions"][2:]:
+        count = len(condition["observations"])
+        near_singular = np.full((count, count), 1.0 - 1e-10)
+        np.fill_diagonal(near_singular, 1.0)
+        condition["observation_correlation"] = near_singular.tolist()
+        condition["observations"][1]["value"] *= 1.8
+    fit = fit_kinetics(problem)
+    assert fit["parameter_values_ev"] == pytest.approx(TRUTH, abs=1e-8)
+    assert len(fit["cross_validation"]) == 2
+    assert all(row["influence"]["status"] == "evaluated" for row in fit["cross_validation"])
+    bias = [
+        row
+        for row in fit["systematic_bias"]["observations"]
+        if row["status"] == "consistent_signed_bias"
+    ]
+    assert len(bias) == 1 and bias[0]["source"] == "independent_holdout"
+    for row in fit["independent_validation"]["conditions"]:
+        assert row["error_correlation"]["status"] == "near_singular"
+        assert row["error_correlation"]["whitened_order"][:2] == ["coverage", "B-flux"]
+        flux = row["observations"][1]
+        assert flux["residual_in_reported_unit"] == pytest.approx(
+            flux["predicted"] - flux["observation"]["value"]
+        )
+        assert flux["residual_in_error_space"] == pytest.approx(-math.log(1.8))
+        assert abs(flux["whitened_residual"]) > 1000
 
 
 def test_holdout_resume_reuses_completed_condition_interval_blocks(problem):

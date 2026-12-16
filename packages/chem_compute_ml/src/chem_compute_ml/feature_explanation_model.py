@@ -2,9 +2,19 @@
 
 import json
 from dataclasses import dataclass
+from math import fsum
 
 from pydantic import Field, model_validator
 
+from chem_compute_ml.feature_explanation_candidates import (
+    CandidateContext,
+    CandidatePair,
+    CandidateRanking,
+    DescriptorRatio,
+    pair_report,
+    ranking_report,
+    ratio_evidence,
+)
 from chem_compute_ml.grouped_regression import (
     Candidate,
     GroupedRegression,
@@ -26,11 +36,15 @@ class Evaluation:
 
 
 class CandidateExplanation(_Record):
-    candidates: list[Candidate] | None = Field(default=None, min_length=1, max_length=64)
+    candidates: list[Candidate] | None = Field(default=None, min_length=1, max_length=1000)
     feature_matrices: list[DescriptorMatrix] | None = Field(
         default=None, min_length=1, max_length=8
     )
     datasets: list[dict] | None = Field(default=None, min_length=1, max_length=8)
+    contexts: dict[str, CandidateContext] = Field(default_factory=dict, max_length=1000)
+    pairs: list[CandidatePair] = Field(default_factory=list, max_length=64)
+    ratios: list[DescriptorRatio] = Field(default_factory=list, max_length=16)
+    ranking: CandidateRanking | None = None
 
     @model_validator(mode="after")
     def check_input(self):
@@ -42,9 +56,15 @@ class CandidateExplanation(_Record):
             raise ValueError("candidate_explanation_dataset_count_mismatch")
         if (
             self.feature_matrices
-            and sum(len(matrix.samples) for matrix in self.feature_matrices) > 64
+            and sum(len(matrix.samples) for matrix in self.feature_matrices) > 1000
         ):
-            raise ValueError("candidate_explanation_maximum_64_rows")
+            raise ValueError("candidate_explanation_maximum_1000_rows")
+        if any(pair.left == pair.right for pair in self.pairs) or len(
+            {(pair.left, pair.right) for pair in self.pairs}
+        ) != len(self.pairs):
+            raise ValueError("candidate_pair_duplicate_or_self_pair")
+        if self.ratios and not self.pairs:
+            raise ValueError("candidate_ratios_require_pairs")
         return self
 
 
@@ -306,6 +326,7 @@ def check_portable(
     expected_pin=None,
     local=(),
     candidates=None,
+    ranking_fit=None,
 ):
     """Replay the existing data-only format, cross-checking tree nodes and held predictions."""
     names = [column.name for column in batch.features]
@@ -401,11 +422,13 @@ def check_portable(
         dataset_sha256=native["dataset_version"]["sha256"],
         independently_pinned=expected_pin is not None,
         origin_authenticated=False,
-        candidates=_explain_candidates(candidates, artifact, names, query) if candidates else None,
+        candidates=_explain_candidates(candidates, artifact, names, query, ranking_fit)
+        if candidates
+        else None,
     )
 
 
-def _explain_candidates(request, artifact, names, replay_query):
+def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
     query = {
         key: replay_query[key]
         for key in ("operation", "artifact", "expected_sha256", "expected_dataset_sha256")
@@ -441,6 +464,23 @@ def _explain_candidates(request, artifact, names, replay_query):
     seen_links = {
         key: set(seen[key]) for key in ("source_sha256", "task_id", "material_id", "parent_id")
     }
+    if set(request.contexts) - vectors.keys() or any(
+        {pair.left, pair.right} - vectors.keys() for pair in request.pairs
+    ):
+        raise ValueError("candidate_context_or_pair_sample_missing")
+    parent_material = {}
+    for sample_id, context in request.contexts.items():
+        source = sources.setdefault(sample_id, {})
+        for key in ("material_id", "parent_id"):
+            supplied = getattr(context, key)
+            if source.get(key) and source[key] != supplied:
+                raise ValueError(f"candidate_context_source_mismatch: {sample_id}:{key}")
+            source[key] = supplied
+        if (
+            parent_material.setdefault(context.parent_id, context.material_id)
+            != context.material_id
+        ):
+            raise ValueError("candidate_parent_spans_materials")
     for sample_id in vectors:
         if sample_id in seen_ids or any(
             (value.lower() if key == "source_sha256" else value) in seen_links[key]
@@ -450,9 +490,13 @@ def _explain_candidates(request, artifact, names, replay_query):
             raise ValueError(f"candidate_overlaps_regression_evidence: {sample_id}")
     predicted = predict(query)
     records = []
+    trees = artifact["trees"]
+    background = fsum(tree[0][4] for tree in trees) / len(trees)
     for row, domain in zip(predicted["predictions"], predicted["domain"], strict=True):
         sample_id = row["sample_id"]
-        path = portable_contributions(artifact["trees"], vectors[sample_id], row["prediction"])
+        path = portable_contributions(
+            trees, vectors[sample_id], row["prediction"], background=background
+        )
         path["contributions"] = dict(zip(names, path["contributions"], strict=True))
         source = sources.get(sample_id, {})
         records.append(
@@ -467,10 +511,33 @@ def _explain_candidates(request, artifact, names, replay_query):
                 feature_vector_sha256=digest(vectors[sample_id]),
             )
         )
+    by_sample = {record["sample_id"]: record for record in records}
+    used_pairs = {sample for pair in request.pairs for sample in (pair.left, pair.right)}
+    ratios = ratio_evidence(request.ratios, {key: vectors[key] for key in used_pairs}, names)
+    columns = {column["name"]: column["unit"] for column in artifact["features"]}
+    pairs = [
+        pair_report(pair, by_sample, request.contexts, artifact, ratios, columns)
+        for pair in request.pairs
+    ]
+    ranking = None
+    if request.ranking:
+        alternate, bootstrap = ranking_fit(request.ranking, vectors)
+        ranking = ranking_report(
+            request.ranking, by_sample, alternate, request.contexts, artifact, bootstrap
+        )
     return dict(
         scope="unlabelled_candidate_prediction",
         records=records,
+        records_sha256=digest(records),
+        pairs=pairs,
+        ranking=ranking,
         input_links_sha256=predicted.get("input_links_sha256"),
+        background=dict(
+            baseline=background,
+            label_median=artifact["training_median"],
+            unit=artifact["target"]["unit"],
+            reference=artifact["label_context"],
+        ),
         applicability="Training descriptor range and nearest-neighbor distance; new-material error is unassessed.",
     )
 
@@ -498,22 +565,22 @@ def local_contributions(model, values, selected, prediction):
     return _check_additivity(base, contributions, prediction)
 
 
-def portable_contributions(trees, values, prediction):
+def portable_contributions(trees, values, prediction, *, background=None):
     """Attribute output using the validated portable nodes in original column coordinates."""
     import numpy as np
 
     row = np.asarray(values, dtype=np.float32)
     contributions = np.zeros(len(row))
-    base = 0.0
+    if background is None:
+        background = fsum(nodes[0][4] for nodes in trees) / len(trees)
     for nodes in trees:
-        base += nodes[0][4]
         current = 0
         while nodes[current][0] != -1:
             left, right, feature, threshold, parent = nodes[current]
             child = left if float(row[feature]) <= threshold else right
             contributions[feature] += nodes[child][4] - parent
             current = child
-    return _check_additivity(base / len(trees), contributions / len(trees), prediction)
+    return _check_additivity(background, contributions / len(trees), prediction)
 
 
 def _check_additivity(base, contributions, prediction):

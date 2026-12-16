@@ -21,6 +21,47 @@ def _bins(z, edges):
     return ids
 
 
+def _conditional_layers(cosine, layers, coordination, bonded, times, count):
+    """Time-weighted orientation and continuous spells in each observed joint state."""
+    edges = np.linspace(-1, 1, 5)
+    weights = np.broadcast_to(np.diff(times, append=times[-1])[:, None], cosine.shape)
+    rows = []
+    for layer in range(count):
+        inside = layers == layer
+        layer_time = weights[inside].sum()
+        states = []
+        for neighbors, bond in np.unique(
+            np.column_stack((coordination[inside], bonded[inside])), axis=0
+        ):
+            mask = inside & (coordination == neighbors) & (bonded == bond)
+            exposure = weights[mask].sum()
+            transitions = np.diff(mask.astype(np.int8), axis=0, prepend=0, append=0)
+            _, starts = np.where(transitions.T == 1)
+            _, stops = np.where(transitions.T == -1)
+            histogram = np.histogram(cosine[mask], edges, weights=weights[mask])[0]
+            states.append(
+                dict(
+                    coordination=int(neighbors),
+                    hydrogen_bonded=bool(bond),
+                    site_time_ps=float(exposure),
+                    layer_site_time_fraction=float(exposure / layer_time) if layer_time else None,
+                    mean_cos_normal=float(np.average(cosine[mask], weights=weights[mask]))
+                    if exposure
+                    else None,
+                    orientation_probability=(histogram / exposure).tolist() if exposure else None,
+                    left_censored=int(mask[0].sum()),
+                    right_censored=int(mask[-1].sum()),
+                    residence_survival=residence_survival(times, starts, stops),
+                )
+            )
+        rows.append(states)
+    return dict(
+        orientation_cos_edges=edges.tolist(),
+        layers=rows,
+        definition="Water site-time by layer, neighbor count and incident supplied hydrogen bond. Residence tracks uninterrupted observations of the whole joint state.",
+    )
+
+
 def observables(
     specs,
     x,
@@ -39,6 +80,7 @@ def observables(
     profile,
     *,
     elapsed=False,
+    contacts=None,
 ):
     rows = []
     used = set()
@@ -48,6 +90,13 @@ def observables(
         if not name or name in used:
             raise ValueError("require unique species names")
         used.add(name)
+        if "condition" in spec and (
+            "tips" not in spec
+            or not all(any(site in edge for edge in contacts or {}) for site in sites)
+        ):
+            raise ValueError(
+                "conditional solvent analysis requires tips and hydrogen-bond candidates for every site"
+            )
         bins = _bins(z[:, sites], edges)
         row = dict(
             name=name,
@@ -76,6 +125,30 @@ def observables(
             row["cos_normal"] = []
             if elapsed:
                 row.update(time_cos_normal=[], time_cos_block_sem=[])
+            if "condition" in spec:
+                neighbors = indices(spec["condition"]["neighbors"])
+                cutoff = spec["condition"]["cutoff_nm"]
+                if (
+                    set(neighbors).intersection(sites)
+                    or not np.isfinite(cutoff)
+                    or cutoff <= 0
+                    or cutoff > 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max()
+                    or len(t) * len(neighbors) * len(sites) > 2_000_000
+                ):
+                    raise ValueError(
+                        "invalid conditional coordination selection, cutoff, or pair budget"
+                    )
+                diff = x[:, sites, None] - x[:, None, neighbors]
+                coordination = (np.linalg.norm(vectors(diff, box), axis=-1) <= cutoff).sum(axis=2)
+                bonded = np.zeros(coordination.shape, dtype=bool)
+                for j, site in enumerate(sites):
+                    for edge, mask in contacts.items():
+                        if site in edge:
+                            bonded[:, j] |= mask
+                row["conditioned"] = _conditional_layers(
+                    np.clip(cos, -1, 1), bins, coordination, bonded, t, len(edges) - 1
+                )
+                row["conditioned"].update(neighbor_indices=neighbors, cutoff_nm=cutoff)
         for k in range(len(edges) - 1):
             mask = bins == k
             trans = np.diff(mask.astype(np.int8), axis=0, prepend=0, append=0)

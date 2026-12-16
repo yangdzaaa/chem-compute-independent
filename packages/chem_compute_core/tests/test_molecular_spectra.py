@@ -370,3 +370,76 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from openpyxl import load_workbook
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    project = tmp_path / "project"
+    project.mkdir()
+    thermal = batch(project, "gaussian")
+    for name, intensity in (("reactant.out", 5), ("second.out", 9)):
+        path = project / name
+        path.write_text(path.read_text().replace(
+            " Frequencies -- 100 200 300\n", f" Frequencies -- 100 200 300\n IR Inten -- {intensity} 0 0\n"
+        ).replace(" Frequencies -- 400\n", " Frequencies -- 400\n IR Inten -- 0\n"))
+    tool = "visualization_molecular_analysis"
+    request = skill_example("chem-gaussian-real-compute-runbook", tool, case="ensemble_ir")
+    arguments = request["arguments"]
+    arguments["project_root"] = str(project)
+    environments = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"))
+    for phase in ("cold", "warm"):
+        process = start_mcp_server("compute", env_overrides=environments)
+        try:
+            initialize_mcp(process)
+            assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+            schema = call_mcp_tool(process, "chem_compute_list_tools", {
+                "server": "visualization", "tool": tool, "detail": "full",
+            }, 3)["tools"][0]["inputSchema"]
+
+            def call(args, number, *, process=process, schema=schema):
+                validate(args, schema)
+                return call_mcp_tool(process, "chem_compute_call_tool", {**request, "arguments": args}, number)["result"]
+
+            if phase == "cold":
+                call({**thermal, "project_root": str(project), "output_path": "thermal.json"}, 4)
+                arguments["parameters"]["weighted"][0]["reaction_sha256"] = hashlib.sha256(
+                    (project / "thermal.json").read_bytes()
+                ).hexdigest()
+            report = call(arguments, 5)["result"]
+            assert report["reused_spectra"] == (2 if phase == "warm" else 0)
+            weighted = report["weighted"][0]
+            assert weighted["status"] == "available", weighted
+            assert [member["weight"] for member in weighted["members"]] == pytest.approx([0.25, 0.75])
+            assert "points" not in report["rows"][0]
+            if phase == "warm":
+                exported = call(dict(project_root=str(project), operation="export_data", format="xlsx",
+                                     output_path="weighted.xlsx", document=report), 6)
+                assert exported["status"] == "exported"
+                book = load_workbook(project / "weighted.xlsx", read_only=True)
+                x, y = weighted["points"][13].values()
+                assert list(book["Weighted curves"].values)[14] == pytest.approx((0, x, y))
+                book.close()
+                path = project / "second.out"
+                raw = path.read_text()
+                path.write_text(raw.replace("9 0 0", "8 0 0"))
+                stale = call(arguments, 7)["result"]
+                assert stale["reused_spectra"] == 1
+                assert stale["weighted"][0]["reason"] == "spectral_case_does_not_match_conformer_output"
+                path.write_text(raw)
+                assert call(arguments, 8)["result"]["analysis_id"] == report["analysis_id"]
+                cache = list((tmp_path / "evidence").rglob("molecular-spectra/*/*.json"))
+                assert len(cache) == 3
+                for entry in cache:
+                    entry.write_text("{broken")
+                rebuilt = call(arguments, 9)["result"]
+                assert rebuilt["reused_spectra"] == 0
+                assert rebuilt["analysis_id"] == report["analysis_id"]
+        finally:
+            process.terminate()
+            process.wait(timeout=10)

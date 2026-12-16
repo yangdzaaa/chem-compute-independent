@@ -59,6 +59,13 @@ class Segment(BaseModel):
         description="Step-indexed XYZ with i=, time= and ordered species. Valid for either engine.",
     )
     velocity_unit: Literal["angstrom/fs", "angstrom/ps", "bohr/atomic_time", "m/s"] | None = None
+    velocity_contcar_path: Path | None = Field(
+        default=None, description="VASP CONTCAR velocity snapshot with explicit species."
+    )
+    velocity_contcar_native_step: int | None = Field(default=None, ge=0)
+    velocity_contcar_time_fs: float | None = Field(
+        default=None, description="Segment-local time of the VASP CONTCAR snapshot."
+    )
     cell_path: Path | None = None
     fixed_cell_angstrom: list[tuple[float, float, float]] | None = Field(
         default=None, min_length=3, max_length=3, description="Three Cartesian row vectors in Å."
@@ -80,6 +87,19 @@ class Segment(BaseModel):
     def check_format(self) -> Segment:
         if (self.velocity_path is None) != (self.velocity_unit is None):
             raise ValueError("velocity_path and velocity_unit must be declared together")
+        snapshot_fields = (
+            self.velocity_contcar_path,
+            self.velocity_contcar_native_step,
+            self.velocity_contcar_time_fs,
+        )
+        if any(value is not None for value in snapshot_fields) and (
+            self.format == "cp2k_xyz"
+            or self.velocity_path is not None
+            or any(value is None for value in snapshot_fields)
+        ):
+            raise ValueError(
+                "VASP CONTCAR velocity requires its own path, native step and local time"
+            )
         if self.stress_path is not None and (self.stress_unit is None or self.stress_sign is None):
             raise ValueError("stress CSV requires explicit stress_unit and stress_sign")
         if self.stress_path is None and (
@@ -116,6 +136,7 @@ class Segment(BaseModel):
                 "thermo_path",
                 "force_path",
                 "velocity_path",
+                "velocity_contcar_path",
                 "cell_path",
                 "log_path",
                 "time_path",
@@ -218,6 +239,36 @@ class SamplingOptions(SamplingWindow):
         return self
 
 
+class VibrationOptions(SamplingWindow):
+    velocity_source: Literal["reported", "coordinate_difference"]
+    coordinate_frame: Literal["cartesian", "remove_cell_affine"] = "cartesian"
+    displacement_bound_angstrom: float | None = Field(
+        default=None, gt=0, description="Physical upper bound on motion between saved coordinates."
+    )
+    sampling_interval_fs: float | None = Field(default=None, gt=0)
+    block_frames: int = Field(default=256, ge=8, le=8192)
+    window: Literal["hann", "boxcar", "blackman"] = "hann"
+    remove_mean: bool = True
+    mass_weighted: bool = True
+    atoms: list[int] | None = Field(default=None, min_length=1, max_length=2048)
+    frozen_atoms: list[int] = Field(default_factory=list, max_length=2048)
+    mass_overrides_amu: dict[int, float] = Field(default_factory=dict)
+    kinetic_degrees_of_freedom: int | None = Field(default=None, ge=1)
+    converged_only: bool = False
+    sample_limit: int = Field(default=0, ge=0, le=32)
+
+    @model_validator(mode="after")
+    def check_velocity_source(self) -> VibrationOptions:
+        if self.velocity_source == "coordinate_difference":
+            if self.displacement_bound_angstrom is None:
+                raise ValueError("coordinate differentiation requires a displacement bound")
+        elif self.coordinate_frame != "cartesian" or self.displacement_bound_angstrom is not None:
+            raise ValueError(
+                "coordinate frame and displacement bound apply to coordinate differences"
+            )
+        return self
+
+
 class LocalEnvironment(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -242,6 +293,36 @@ class PairEvent(BaseModel):
             raise ValueError("pair event requires distinct zero-based atom indices")
         if self.enter_angstrom >= self.leave_angstrom:
             raise ValueError("pair event exit threshold must exceed entry threshold")
+        return self
+
+
+class InterfaceEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    kind: Literal["coadsorption", "hydrogen_bond", "proton_transfer"]
+    atoms: tuple[int, int, int] | None = Field(
+        default=None, description="Surface/adsorbate/adsorbate or donor/hydrogen/acceptor."
+    )
+    enter_angstrom: float = Field(default=3.0, gt=0)
+    leave_angstrom: float = Field(default=3.5, gt=0)
+    minimum_dha_angle_deg: float = Field(default=150, gt=0, le=180)
+    persistence_frames: int = Field(default=2, ge=2, le=100)
+    minimum_event_separation_fs: float = Field(gt=0)
+    before_fs: float = Field(ge=0)
+    after_fs: float = Field(ge=0)
+
+    @model_validator(mode="after")
+    def check_event(self) -> InterfaceEvent:
+        if self.kind != "proton_transfer" and (
+            self.atoms is None or min(self.atoms) < 0 or len(set(self.atoms)) != 3
+        ):
+            raise ValueError("contact event requires three distinct zero-based atom indices")
+        if self.kind == "proton_transfer" and self.atoms is not None:
+            raise ValueError(
+                "proton transfer uses interface.oxygen_atoms and interface.hydrogen_atoms"
+            )
+        if self.enter_angstrom >= self.leave_angstrom:
+            raise ValueError("contact exit distance must exceed entry distance")
         return self
 
 
@@ -270,9 +351,18 @@ class SelectionOptions(SamplingWindow):
     )
     converged_only: bool = False
     pair_event: PairEvent | None = None
+    interface_event: InterfaceEvent | None = None
 
     @model_validator(mode="after")
     def check_bins(self) -> SelectionOptions:
+        if self.pair_event is not None and self.interface_event is not None:
+            raise ValueError("choose one pair or interface event filter")
+        if (
+            self.interface_event is not None
+            and self.interface_event.kind == "proton_transfer"
+            and (self.interface is None or not self.interface.hydrogen_atoms)
+        ):
+            raise ValueError("proton transfer requires interface oxygen and hydrogen selections")
         if self.minimum_environment_distance_angstrom is not None and (
             self.local_environment is None or self.max_frames is None
         ):

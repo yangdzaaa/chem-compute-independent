@@ -265,6 +265,55 @@ def test_scored_scan_handoff_preserves_extrema_and_rejects_geometry_drift(call):
     assert call(request)["abc"]["structures"][1]["reason"] == "scored_scan_frame_binding_mismatch"
 
 
+def test_cross_weight_minima_remain_distinct_abc_alternatives(call):
+    from chem_compute_ml.mlip_comparison import joint_score_agreement
+
+    request = plan()
+    origin = request["abc_plan"]["origins"][0]
+    offsets = [-0.2, -0.1, 0, 0.1, 0.2]
+    origin["height_scan"] = dict(offsets_A=offsets, budget=len(offsets))
+    proposed = [row for row in call(request)["abc"]["structures"] if row["arm"] == "B"]
+    receipts = []
+    for weight, sha, minimum in (("m1", "a" * 64, 1), ("m2", "b" * 64, 3)):
+        records = [
+            dict(
+                candidate_id=f"{weight}-{i}", geometry=row["geometry"],
+                geometry_sha256=digest(row["geometry"]), constraints_sha256=digest(row["active_mask"]),
+                active_mask=row["active_mask"], energy_ev=(z - offsets[minimum]) ** 2,
+                weight_ref=weight, weights_sha256=sha, status="ok",
+            )
+            for i, (row, z) in enumerate(zip(proposed, offsets, strict=True))
+        ]
+        scan = dict(
+            status="evaluated", origin_sha256=digest(origin["initial"]),
+            recipe_sha256=digest([origin["adsorption"], origin["height_scan"]]),
+            weight_ref=weight, weights_sha256=sha, perturbations=[],
+            local_minima=[dict(index=minimum, candidate_for_review=True, well_depth_eV=None)],
+            retain_alternatives=[], plateau=dict(status="unknown"),
+            points=[
+                dict(candidate_id=r["candidate_id"], energy_eV=r["energy_ev"], offset_A=z)
+                for r, z in zip(records, offsets, strict=True)
+            ],
+        )
+        receipts.append(dict(status="ok", weight_ref=weight, input_sha256="same", height_scan=scan,
+                             records=records, model_identity=dict(weights_sha256=sha)))
+    assert joint_score_agreement(receipts, {"dry_run": False})["scan_review"]["minimum_agreement"] is False
+    origin["scored_scans"] = receipts
+    review = [
+        row for row in call(request)["abc"]["structures"]
+        if row["arm"] == "B" and row["screening"]["retain_for_review"]
+    ]
+    assert {(r["weight_ref"], r["screening"]["point"]["offset_A"]) for r in review} == {
+        (weight, z) for weight in ("m1", "m2") for z in (-0.1, 0.1)
+    }
+    assert all("cross_model_minimum_disagreement" in r["screening"]["point"]["retention_reasons"]
+               for r in review)
+    receipts[1]["status"] = "partial"
+    partial = joint_score_agreement(receipts, {"dry_run": False})["scan_review"]
+    assert partial["minimum_agreement"] is None
+    assert partial["weights"]["m2"]["minimum_status"] == "score_partial"
+
+
 def test_endpoint_keeps_intact_graph_after_contact_loss(call):
     request = plan()
     row = request["abc_plan"]["origins"][0]["relaxed"][0]
@@ -702,6 +751,93 @@ def test_skill_screen_page_through_stdio(tmp_path, monkeypatch):
         blocked = run()["screens"][0]
         assert blocked["false_elimination_rate"] is None
         assert "zero_inclusion_probability" in blocked["limitations"]
+        screen.pop("draw")
+        screen.pop("expected_design_sha256")
+        screen.pop("selection_stages")
+        screen["sampling"] = "independent_bernoulli"
+        screen["candidates"] = [
+            dict(candidate_id="a", kept=True, valid=True, inclusion_probability=1, sampled=True),
+            dict(candidate_id="b", kept=False, valid=True, inclusion_probability=0.25, sampled=True),
+            dict(candidate_id="c", kept=False, valid=False, inclusion_probability=0.75, sampled=True),
+            dict(candidate_id="d", kept=False, valid=None, inclusion_probability=0.5, sampled=False,
+                 stratum="unobserved"),
+        ]
+        weighted = run()["screens"][0]
+        assert weighted["false_elimination_rate"] == pytest.approx(4 / 5)
+        assert weighted["top_k_recall"] is None
+        assert weighted["false_elimination_interval"]["lower"] == pytest.approx(1 / 2)
+        assert weighted["false_elimination_interval"]["upper"] == pytest.approx(2 / 3)
+        assert "some_strata_have_no_observed_draw" in weighted["limitations"]
+        unobserved = next(s for s in weighted["strata"] if s["stratum"] == "unobserved")
+        assert (unobserved["population"], unobserved["sampled"], unobserved["valid_total_interval"]) == (
+            1, 0, [0, 1],
+        )
+        screen["expected_design_sha256"] = weighted["design_sha256"]
+        screen["candidates"][1]["valid"] = None
+        pending = run()["screens"][0]
+        assert pending["missing_planned_validation_count"] == 1
+        assert pending["false_elimination_rate"] is None
+        screen["candidates"][1]["valid"] = True
+        screen["candidates"][3]["inclusion_probability"] = 0.6
+        assert "screening_design_drift" in run()["blockers"]
+        screen.pop("expected_design_sha256")
+        screen["candidates"][3]["inclusion_probability"] = 1e-320
+        invalid_weights = run()["screens"][0]
+        assert "probability_weights_not_finite" in invalid_weights["limitations"]
+        assert invalid_weights["false_elimination_rate"] is None
+        screen["candidates"][3]["inclusion_probability"] = 0
+        no_coverage = run()["screens"][0]
+        assert no_coverage["zero_probability_count"] == 1
+        assert no_coverage["false_elimination_rate"] is None
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_skill_atomic_page_through_stdio(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+    from chem_compute_ml.atomic_results import write_atomic_results
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    request = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="atomic_page")
+    assert (request["server"], request["tool"]) == ("mlip", "mlip_compare_model_agreement")
+    numbers = np.arange(512 * 3, dtype=float).reshape(-1, 3)
+    frame = dict(
+        candidate_id="fixture", geometry=dict(species=["Cu"] * 512, positions_angstrom=numbers),
+        forces_ev_per_angstrom=numbers / 2, active_forces_ev_per_angstrom=numbers / 3,
+    )
+    archive = write_atomic_results((frame for _ in range(2048)), tmp_path)
+    assert archive["total"] == 1_048_576
+    page = request["arguments"]["atomic_detail_page"]
+    page.update(sha256=archive["sha256"], offset=511)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+    })
+    try:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert request["server"] in servers["servers"]
+        catalog = call_mcp_tool(process, "chem_compute_list_tools",
+            dict(server=request["server"], tool=request["tool"], detail="full"), 3)
+        assert "atomic_detail_page" in catalog["tools"][0]["inputSchema"]["properties"]
+        reply = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
+        assert reply["total"] == 1_048_576 and reply["next_offset"] == 513
+        assert reply["positions_angstrom"] == numbers[[511, 0]].tolist()
+        assert reply["active_forces_ev_per_angstrom"] == (numbers[[511, 0]] / 3).tolist()
+        path = tmp_path / f"mlip-atoms-{archive['sha256']}.bin"
+        with path.open("r+b") as stream:
+            stream.truncate(72)
+        blocked = call_mcp_tool(process, "chem_compute_call_tool", request, 5)["result"]
+        assert blocked["blockers"] == ["atomic_archive_digest_mismatch"]
+        with ThreadPoolExecutor(max_workers=2) as writers:
+            repairs = [writers.submit(write_atomic_results, (frame for _ in range(2048)), tmp_path)
+                       for _ in range(2)]
+            assert all(repair.result()["sha256"] == archive["sha256"] for repair in repairs)
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"] == reply
     finally:
         process.terminate()
         process.communicate(timeout=10)

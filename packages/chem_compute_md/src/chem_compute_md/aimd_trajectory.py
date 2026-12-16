@@ -107,10 +107,13 @@ def _create_store_exclusively(path: Path) -> None:
         staging.unlink()
 
 
-def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, report=False):
+def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, report=False, stop=None):
     verified = {}
     result = []
-    for row in connection.execute("SELECT idx, spec, receipts FROM segments ORDER BY idx"):
+    for row in connection.execute(
+        "SELECT idx, spec, receipts FROM segments WHERE idx<? ORDER BY idx",
+        (stop if stop is not None else 2**63 - 1,),
+    ):
         sources = Segment.model_validate_json(row["spec"]).paths()
         receipts = json.loads(row["receipts"])
         if sources.keys() != receipts.keys():
@@ -281,6 +284,7 @@ def _insert(connection, index: int, step: int, frame: SourceFrame, gap: bool) ->
     }
     if frame.velocities is not None:
         structure["velocities_angstrom_per_fs"] = frame.velocities.tolist()
+        structure["velocity_source"] = frame.velocity_source
     force_blob = (
         frame.forces.astype("<f8", copy=False).tobytes() if frame.forces is not None else None
     )
@@ -601,12 +605,100 @@ def _replace_open_segment(connection, index, segment):
     return audit
 
 
+def _replay_changed_suffix(connection, sources, start, check_source):
+    """Replace a changed suffix as one transaction while keeping readers on a complete snapshot."""
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
+        if start > existing or start + len(sources) < existing:
+            raise ValueError(
+                "suffix replacement requires every committed segment from start_segment"
+            )
+        if start:
+            (preceding_spec,) = connection.execute(
+                "SELECT spec FROM segments WHERE idx=?", (start - 1,)
+            ).fetchone()
+            if Segment.model_validate_json(preceding_spec).allow_partial_tail:
+                raise ValueError("suffix replacement cannot skip an open segment")
+        verified_prefix = verify_aimd_sources(connection, check_source, report=True, stop=start)
+        if any(not item["verified"] for item in verified_prefix):
+            raise ValueError("earlier source is stale; begin replacement at its segment")
+        cached = 0
+        first_changed = None
+        for index, source in enumerate(sources, start):
+            previous = connection.execute(
+                "SELECT spec, receipts FROM segments WHERE idx=?", (index,)
+            ).fetchone()
+            receipts = _json({role: _receipt(path)[0] for role, path in source.paths().items()})
+            if (
+                previous is None
+                or source != Segment.model_validate_json(previous["spec"])
+                or previous["receipts"] != receipts
+            ):
+                first_changed = index
+                break
+            cached += 1
+        if first_changed is None:
+            return trajectory_metadata(connection) | dict(
+                cached_segments=cached,
+                committed_segments_added=0,
+                committed_segments_updated=0,
+                recomputed_source_frames=0,
+            )
+        suffix = sources[first_changed - start :]
+        if any(source.expected_last_step is None for source in suffix):
+            raise ValueError(
+                "sealed suffix replacement requires expected_last_step for each replayed segment"
+            )
+        historical_repairs = connection.execute(
+            "SELECT spec FROM segments WHERE idx>=?", (first_changed,)
+        )
+        if first_changed and (
+            any(source.fill_missing_steps for source in suffix)
+            or any(
+                Segment.model_validate_json(row[0]).fill_missing_steps for row in historical_repairs
+            )
+        ):
+            raise ValueError(
+                "historical gap repairs in the replaced suffix require a rebuild at segment zero"
+            )
+        connection.execute("DELETE FROM frames WHERE segment>=?", (first_changed,))
+        connection.execute("DELETE FROM segments WHERE idx>=?", (first_changed,))
+        if not first_changed:
+            connection.execute("DELETE FROM atom_identity")
+        recomputed = 0
+        for index, source in enumerate(suffix, first_changed):
+            spec = _json(source.model_dump(mode="json"))
+            receipts, stamps = {}, {}
+            for role, path in source.paths().items():
+                receipts[role], stamps[role] = _receipt(path)
+            audit = _append(connection, index, source)
+            if any(_fingerprint(path) != stamps[role] for role, path in source.paths().items()):
+                raise TrajectorySourceError(
+                    "source_changed", "source changed during ingest", path=source.path
+                )
+            connection.execute(
+                "INSERT INTO segments VALUES (?, ?, ?, ?)",
+                (index, spec, _json(receipts), _json(audit)),
+            )
+            recomputed += audit["source_frames"]
+        return trajectory_metadata(connection) | dict(
+            cached_segments=cached,
+            committed_segments_added=max(0, start + len(sources) - existing),
+            committed_segments_updated=max(0, existing - first_changed),
+            recomputed_source_frames=recomputed,
+            first_recomputed_segment=first_changed,
+        )
+
+
 def ingest_aimd_trajectory(
     store_path: str | Path,
     segments: list[dict],
     *,
     start_segment: int = 0,
     replace_open_tail_paths: bool = False,
+    replace_changed_suffix: bool = False,
+    check_source=None,
 ) -> dict:
     """Ingest segments atomically, with an optional explicit suffix window.
 
@@ -632,12 +724,27 @@ def ingest_aimd_trajectory(
                 store_path.exists() and path.exists() and store_path.samefile(path)
             ):
                 raise ValueError("trajectory store must differ from source files")
-    if start_segment and not store_path.is_file():
+    if (start_segment or replace_changed_suffix) and not store_path.is_file():
         raise ValueError("segment window requires an existing AIMD cache")
     _create_store_exclusively(store_path)
     with closing(_connect(store_path)) as connection:
         _check_store(connection)
         connection.execute("PRAGMA temp_store=FILE")
+        if replace_changed_suffix:
+            if replace_open_tail_paths or any(source.allow_partial_tail for source in sources):
+                raise ValueError("suffix replacement accepts sealed segments only")
+            result = _replay_changed_suffix(
+                connection, sources, start_segment, check_source or Path
+            )
+            return dict(
+                status="ok",
+                open_segment=False,
+                pending_tail=None,
+                first_requested_segment=start_segment,
+                prefix_segments_skipped=start_segment,
+                store_path=str(store_path),
+                **result,
+            )
         existing = connection.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
         if start_segment > existing or existing > start_segment + len(sources):
             raise ValueError("resupply the entire already-committed source manifest")
@@ -648,6 +755,7 @@ def ingest_aimd_trajectory(
         cached = 0
         added = 0
         updated = 0
+        recomputed = 0
         for index, segment in enumerate(sources, start_segment):
             previous = None
             try:
@@ -710,6 +818,7 @@ def ingest_aimd_trajectory(
                     )
                 added += previous is None
                 updated += previous is not None
+                recomputed += audit["source_frames"]
             except (OSError, TrajectorySourceError) as exc:
                 error = (
                     exc.as_dict()
@@ -722,6 +831,7 @@ def ingest_aimd_trajectory(
                     cached_segments=cached,
                     committed_segments_added=added,
                     committed_segments_updated=updated,
+                    recomputed_source_frames=recomputed,
                     error=error,
                     store_path=str(store_path),
                     **trajectory_metadata(connection),
@@ -737,6 +847,7 @@ def ingest_aimd_trajectory(
             cached_segments=cached,
             committed_segments_added=added,
             committed_segments_updated=updated,
+            recomputed_source_frames=recomputed,
             pending_tail=tail.get("pending_tail"),
             open_segment=bool(tail.get("open_segment")),
             first_requested_segment=start_segment,

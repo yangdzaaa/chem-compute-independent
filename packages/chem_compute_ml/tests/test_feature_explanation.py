@@ -856,6 +856,38 @@ def test_no_signal_feature_and_small_stratum_are_explicit():
     assert report["negative_control"]["covered_fits"] == 1
 
 
+def test_joint_ablation_matched_fold_and_isolated_fit_failure(monkeypatch):
+    batch = regression()
+    opts = request(
+        batch,
+        single_features=[],
+        joint_features=[["signal", "collinear"]],
+        detail_fold="test",
+        permutation_donors="within_element",
+    )
+    result = explanation.explain_grouped_regression(opts)
+    joint = effect(result, "ablation_minus_permutation", "signal", "collinear")
+    ablation = effect(result, "ablation", "signal", "collinear")
+    permutation = effect(result, "permutation", "signal", "collinear")
+    assert joint["groups"] == permutation["groups"] == ablation["groups"]
+    assert joint["delta_group_mae"] == pytest.approx(
+        ablation["delta_group_mae"] - permutation["delta_group_mae"]
+    )
+    original = explanation.fit_forest
+
+    def failing(*args, **kwargs):
+        if list(args[3]) == [2, 3]:
+            raise ValueError("injected_reduced_fit")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(explanation, "fit_forest", failing)
+    refit = explanation.explain_grouped_regression(dict(opts, cache_policy="bypass"))
+    matched = effect(refit, "ablation_minus_permutation", "signal", "collinear")
+    assert matched["failed_fits"] == 1
+    assert matched["by_fold"][0]["failure"] == "injected_reduced_fit"
+    assert effect(refit, "permutation", "signal", "collinear")["groups"] == permutation["groups"]
+
+
 def test_evaluation_weights_keep_groups_equal_and_do_not_change_prediction():
     from chem_compute_ml.feature_explanation_statistics import group_means
 

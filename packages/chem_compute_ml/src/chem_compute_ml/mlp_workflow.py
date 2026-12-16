@@ -15,6 +15,7 @@ from pydantic import Field, field_validator, model_validator
 
 from chem_compute_ml.mlp_aimd import (
     AimdFrameBinding,
+    LocalRelabel,
     RelabelBudget,
     import_aimd_labels,
     plan_relabel_candidates,
@@ -49,7 +50,7 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 5
+OPERATION_REVISION = 6
 MAX_ARTIFACT_BYTES = 24_000_000
 
 
@@ -101,6 +102,7 @@ class EvaluateOperation(MlpInput):
     operation: Literal["validate"]
     frames: FrameSet
     model: ModelRef
+    previous_evaluation: FileRef | None = None
 
 
 class ScoreOperation(MlpInput):
@@ -138,6 +140,13 @@ class PlanOperation(MlpInput):
     known_labels: tuple[FileRef, ...] = Field(default=(), max_length=8)
     protected_models: tuple[ModelRef, ...] = Field(default=(), max_length=8)
     comparison_models: tuple[ModelRef, ...] | None = Field(default=None, min_length=2, max_length=4)
+    local: LocalRelabel | None = None
+
+    @model_validator(mode="after")
+    def _local_needs_models(self):
+        if self.local is not None and not self.comparison_models:
+            raise ValueError("local relabel windows require comparison_models")
+        return self
 
 
 class AimdOperation(MlpInput):
@@ -161,6 +170,7 @@ class InspectOperation(MlpInput):
         "relabel_candidates",
         "validation_records",
         "evaluation_metrics",
+        "generation_comparison",
         "label_audit",
         "manifest",
         "manifest_frames",
@@ -243,7 +253,7 @@ def _result_envelope(data, expected_operation=None, request_sha256=None):
 
 
 def _source_refs(operation):
-    for key in ("report", "previous", "feedback_plan", "previous_import"):
+    for key in ("report", "previous", "feedback_plan", "previous_import", "previous_evaluation"):
         reference = getattr(operation, key, None)
         if reference is not None:
             yield reference
@@ -366,8 +376,17 @@ def _perform(operation, receipts):
                 protected_holdouts=holdouts,
             )
         case EvaluateOperation():
+            artifact, sha = _model(operation.model, receipts)
+            previous = None
+            if operation.previous_evaluation is not None:
+                previous = _result_envelope(receipts[operation.previous_evaluation], "validate")
+                if previous.get("model_sha256") != artifact.get("previous_model_sha256"):
+                    raise MlpError("mlp_evaluation_not_previous_generation")
             return validate_mlp(
-                *_model(operation.model, receipts), _frames(operation.frames, receipts)
+                artifact,
+                sha,
+                _frames(operation.frames, receipts),
+                previous=previous,
             )
         case ScoreOperation():
             artifact, sha = _model(operation.model, receipts)
@@ -398,6 +417,7 @@ def _perform(operation, receipts):
                 checkpoint_sha256=previous_sha,
             )
         case PlanOperation():
+            comparison = [_model(ref, receipts) for ref in operation.comparison_models or ()]
             protected = []
             for ref in operation.protected_models:
                 artifact, sha = _model(ref, receipts)
@@ -405,6 +425,12 @@ def _perform(operation, receipts):
                 if digest(model.model_dump(mode="json")) != sha:
                     raise MlpError("mlp_model_provenance_mismatch")
                 protected.append(model)
+            if operation.local is not None:
+                for artifact, sha in comparison:
+                    model = PotentialArtifact.model_validate(artifact)
+                    if digest(model.model_dump(mode="json")) != sha:
+                        raise MlpError("mlp_model_provenance_mismatch")
+                    protected.append(model)
             manifest = plan_relabel_candidates(
                 [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
                 operation.budget,
@@ -418,7 +444,8 @@ def _perform(operation, receipts):
                     for row in _result_envelope(receipts[ref], "import_aimd")["frames"]
                 ],
                 protected,
-                [_model(ref, receipts) for ref in operation.comparison_models or ()],
+                comparison,
+                operation.local,
             )
             return {"status": manifest["status"], "manifest": manifest}
     raise MlpError("unsupported_mlp_operation")
@@ -445,6 +472,8 @@ def _summary(result):
         "manifest",
         "holdout_identity",
         "label_audit",
+        "generation_comparison",
+        "boundary",
     }
     summary = {name: value for name, value in result.items() if name not in hidden}
     for name in ("frames", "records", "relabel_candidates"):
@@ -627,6 +656,8 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             value["extxyz"] = relabel_extxyz(value.pop("items"))
         else:
             value = result.get(section)
+            if section == "generation_comparison" and isinstance(value, dict):
+                value = {**value, "frames": _page(value["frames"], request)}
             if section == "validation_records":
                 value = result.get("validation", {}).get("records")
             elif section == "evaluation_metrics":

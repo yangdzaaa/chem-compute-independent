@@ -419,6 +419,18 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "expected_frequency_modes": {"type": "integer", "minimum": 1,
                         "description": "For dimer, check vib/ against CONTCAR and require one imaginary mode."},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "harmonic_grid": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Evaluate one fixed-cell frequency spectrum at increasing temperatures. Optional pressure adds pV from the supplied POSCAR cell.",
+                        "properties": {
+                            "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 64,
+                                               "items": {"type": "number", "exclusiveMinimum": 0}},
+                            "minimum_frequency_cm1": {"type": "number", "exclusiveMinimum": 0},
+                            "require_active_mode_count": {"type": "boolean"},
+                            "pressure_gpa": {"type": "number"},
+                        },
+                        "required": ["temperatures_k"],
+                    },
                     "series_directories": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "string"},
@@ -434,7 +446,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "modeling_request": {
                         "type": "object",
-                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), supercell, or volume (five or more cell volumes in angstrom^3 for EOS). Preflight previews bundles. Acceptance reads each generated directory under workdir, compares collected INCAR and automatic KPOINTS against vasprun.xml, and reports ready_points and retry_points. Failed rows retain planned input_bundle_arguments.",
+                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (add vacuum_angstrom), supercell, volume (EOS), or encut_kpoints (values with two encut and two kpoints levels). Preflight previews bundles. Acceptance checks each generated directory. Keep OUTCAR plain and provide exactly one of vasprun.xml or vasprun.xml.gz.",
                     },
                     "analysis_parameters": {
                         "type": "object",
@@ -454,7 +466,11 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "to select by relaxed values. Static energies are recomputed for all geometries. "
                             "Optional expected_settings locks executed ENCUT, ISPIN, ISMEAR, SIGMA, LSOL, EFIELD, "
                             "mesh, scheme or shift; omit the scanned setting. For plateau scans, max_additional_values "
-                            "bounds the budget in distinct values. Read details.refinement for the conditional minimum."
+                            "bounds the budget in distinct values. Read details.refinement for the conditional minimum. "
+                            "For encut_kpoints add interaction_tolerance_ev_per_atom and use both tolerances. "
+                            "Optional surface_terminations identifies the two faces; give surface_reference_in_plane_matrix "
+                            "for labeled stoichiometric faces. For extra adsorption species supply "
+                            "adsorption_reservoirs with molecules_in_source, reference_ref, chemical_potentials_ev and bounds_ev."
                         ),
                     },
                     "remote_root": {"type": "string"},
@@ -623,6 +639,9 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                         "type": "object",
                         "properties": {
                             "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                            "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 64,
+                                               "items": {"type": "number", "exclusiveMinimum": 0}},
+                            "minimum_frequency_cm1": {"type": "number", "exclusiveMinimum": 0},
                             "expected_mode_count": {"type": "integer", "minimum": 2},
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},

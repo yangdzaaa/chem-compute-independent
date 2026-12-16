@@ -134,6 +134,11 @@ def endpoint_record(segment, role):
             pressure=one(r"Pressure\s+\.+\s*([\d.]+)\s+atm\b"),
             freeenergy=one(r"Final Gibbs free energy\s+\.+\s*([-\d.D+E]+)\s+Eh\b"),
         )
+        enthalpies = re.findall(rf"(?im)^[ \t]*Total Enthalpy\s+\.+\s*({NUMBER})\s+Eh\b", segment)
+        if enthalpies and len(set(enthalpies)) == 1:
+            record["enthalpy"] = float(re.sub(r"[dD]", "E", enthalpies[0]))
+        elif len(enthalpies) > 1:
+            record["enthalpy_reason"] = "ambiguous_printed_enthalpy"
         energies = re.findall(r"FINAL SINGLE POINT ENERGY\s+([-\d.D+E]+)", segment)
         if not energies:
             raise ValueError("orca_final_energy_missing")

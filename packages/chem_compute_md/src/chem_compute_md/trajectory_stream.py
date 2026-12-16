@@ -289,11 +289,22 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "sampling_tick_ps",
         "max_interval_ps",
         "joint_blocks",
+        "charge_profile",
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
     max_interval = options.get("max_interval_ps")
     joint = options.get("joint_blocks", False)
+    charge_spec = options.get("charge_profile")
+    if charge_spec is not None:
+        from chem_compute_md.charge_profile import (
+            charge_moments,
+            charge_vector,
+            describe_charge,
+            integrate_charge,
+        )
+
+        charges = charge_vector(charge_spec, atoms)
     if joint and tick is None:
         raise ValueError("streamed joint exposure requires sampling_tick_ps and max_interval_ps")
     if (tick is not None or max_interval is not None) and (
@@ -312,7 +323,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     edges = options["edges_nm"]
     if width < 1 or len(edges) < 2:
         raise ValueError("invalid block or grid")
-    if joint:
+    if joint or charge_spec is not None:
         chunk = min(chunk, max(1, 250_000 // (len(edges) - 1)))
     config = hashlib.sha256(
         json.dumps([_identity(topology), discard, stride, seed, options], sort_keys=True).encode()
@@ -370,6 +381,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     stats = dict(state.get("observables", {}))
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
+    charge_state = dict(state.get("charge", {}))
+    if charge_spec is not None:
+        charge_shape = (2, shape[1])
+        charge_mean, charge_m2, charge_pending = [
+            np.asarray(charge_state.get(key, np.zeros(charge_shape)), dtype=float)
+            for key in ("block_mean", "block_m2", "block_pending")
+        ]
     if tick and not elapsed:
         elapsed = dict(
             integral=np.zeros(shape).tolist(), first_time=None, last_time=None, last_density=None
@@ -412,14 +430,24 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         if not len(t[take]):
             continue
         cell = box[take].astype(float)
-        coords = xyz[take][:, ids].astype(float, copy=False)
+        coords = xyz[take]
+        if charge_spec is None:
+            coords = coords[:, ids]
+        coords = coords.astype(float, copy=False)
         if (
             not np.isfinite(coords).all()
             or not np.isfinite(cell).all()
             or np.any(np.linalg.det(cell) <= 0)
         ):
             raise ValueError("invalid trajectory or cell")
-        z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
+        if charge_spec is not None:
+            z, e, area, *_ = project(coords, cell, surface, edges)
+            values = charge_moments(z, e, area, charges)
+            integrate_charge(charge_state, values, t[take])
+            mobile = z[:, c + n]
+        else:
+            z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
+            mobile = z[:, len(surface) :]
         if options.get("orientation") or "rdf_edges_nm" in options:
             observe(
                 stats,
@@ -432,7 +460,6 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 validate_bins,
             )
         # Sum inverse-area weights, not raw counts, for fluctuating cells.
-        mobile = z[:, len(surface) :]
         bins = np.searchsorted(e, mobile, side="right") - 1
         bins[mobile == e[-1]] = len(e) - 2
         if tick:
@@ -443,6 +470,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         offset = 0
         while offset < len(area):
             stop = min(len(area), offset + width - selected % width)
+            if charge_spec is not None:
+                charge_pending += values[offset:stop, :2].sum(axis=0)
             for group, columns in enumerate((slice(None, len(c)), slice(len(c), None))):
                 b = bins[offset:stop, columns]
                 rows, cols = np.where((b >= 0) & (b < len(e) - 1))
@@ -457,6 +486,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 mean += delta / (selected // width)
                 m2 += delta * (sample - mean)
                 pending.fill(0)
+                if charge_spec is not None:
+                    sample = charge_pending / width
+                    delta = sample - charge_mean
+                    charge_mean += delta / (selected // width)
+                    charge_m2 += delta * (sample - charge_mean)
+                    charge_pending.fill(0)
     if files != [_identity(p) for p in paths]:
         raise ValueError("segments changed during read")
     count = selected // width
@@ -482,6 +517,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         summary["elapsed"] = elapsed
     if joint:
         summary["joint"] = joint_state
+    if charge_spec is not None:
+        charge_state.update(
+            block_mean=charge_mean.tolist(),
+            block_m2=charge_m2.tolist(),
+            block_pending=charge_pending.tolist(),
+        )
+        summary["charge"] = charge_state
     summary["state_sha256"] = hashlib.sha256(
         json.dumps(summary, sort_keys=True).encode()
     ).hexdigest()
@@ -536,5 +578,25 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 )
     if growing:
         result["pending_bytes"] = cursor["pending_bytes"]
+    if charge_spec is not None:
+        profile = describe_charge(
+            charge_spec, charges, edges, np.asarray(charge_state["sum"]) / selected
+        )
+        profile["frames"] = selected
+        profile["density_block_sem_e_nm3"] = None
+        profile["cumulative_block_sem_e_nm2"] = None
+        if count > 1:
+            errors = np.sqrt(np.maximum(charge_m2, 0) / (count * (count - 1)))
+            profile["density_block_sem_e_nm3"] = errors[0].tolist()
+            profile["cumulative_block_sem_e_nm2"] = np.r_[0, errors[1]].tolist()
+        if tick:
+            profile["elapsed"] = (
+                describe_charge(
+                    charge_spec, charges, edges, np.asarray(charge_state["integral"]) / duration
+                )
+                if duration
+                else None
+            )
+        result["charge_profile"] = profile
     report(stats, options, result)
     return result

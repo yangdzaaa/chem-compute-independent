@@ -188,6 +188,37 @@ def public_vasp_route(tmp_path):
         process.wait()
 
 
+def test_frequency_temperature_grid_and_active_subspace(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+    from scipy.constants import electron_volt
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="harmonic_grid")
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nIBRION=5\nNSW=1\nNFREE=2\nPOTIM=0.01\n")
+    poscar = tmp_path / "POSCAR"
+    initial = poscar.read_text().replace("Cartesian\n0 0 0", "Selective dynamics\nCartesian\n0 0 0 T F F")
+    poscar.write_text(initial)
+    outcar = tmp_path / "OUTCAR"
+    body = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n")
+    outcar.write_text(body)
+    result = public_vasp_route(example)
+    assert result["status"] == "ok", result["blockers"]
+    terms = result["details"]["thermochemistry"]
+    assert terms["pressure_volume_ev"] == pytest.approx(1500e-21 / electron_volt)
+    assert [row["temperature_k"] for row in terms["temperature_rows"]] == [200, 300, 400]
+    for row in terms["temperature_rows"]:
+        t = row["temperature_k"]
+        u, s = row["vibrational_internal_energy_ev"], row["vibrational_entropy_ev_per_k"]
+        assert row["frequency_correction_ev"] == pytest.approx(u - t*s)
+        assert row["vibrational_internal_energy_plus_pv_ev"] == pytest.approx(u + terms["pressure_volume_ev"])
+    poscar.write_text(initial.replace("T F F", "T T F"))
+    assert "frequency_expected_modes_do_not_match_active_dof" in public_vasp_route(example)["blockers"]
+    poscar.write_text(initial)
+    outcar.write_text(body.replace("100 cm-1 12.4 meV", "20 cm-1 2.5 meV"))
+    assert "soft_frequency_modes_require_review" in public_vasp_route(example)["blockers"]
+
+
 def test_neb_restart_and_stress_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\n")
@@ -427,6 +458,16 @@ def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
         return route("vasp_task_family_check", tmp_path, task_family="ci_neb",
                      reuse_observations=True, workers=2, **options)["details"]
 
+    labels = ("00", "01", "02", "03")
+    for label in labels:
+        (tmp_path / label).rename(tmp_path / f"{label}-offline")
+    missing = details()
+    assert missing["missing_image_dirs"] == list(labels)
+    assert missing["retry_internal_images"] == ["01", "02"]
+    assert sorted(missing["review_artifacts_by_image"]) == ["01", "02"]
+    for label in labels:
+        (tmp_path / f"{label}-offline").rename(tmp_path / label)
+
     cold = details()
     assert cold["converged_internal_images"] == ["01", "02"]
     assert not any(row["reused"] for row in cold["image_observations"].values())
@@ -461,6 +502,7 @@ def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
     (tmp_path / "02").rename(tmp_path / "02-offline")
     gap = details()
     assert gap["missing_image_dirs"] == ["02"] and gap["retry_internal_images"] == ["02"]
+    assert gap["review_artifacts_by_image"]["02"] == ["02/POSCAR", "02/OUTCAR", "02/CONTCAR"]
     assert gap["converged_internal_images"] == ["01"]
     observation = route("vasp_neb_check", tmp_path)
     assert "missing_neb_image:02" in observation["parser_blockers"]
@@ -584,7 +626,7 @@ def test_saddle_uses_lattice_direction_for_skew_cell(tmp_path, public_vasp_route
     (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
     start = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
     end = "General timing and accounting informations\n"
-    title = "H\n1\n10 10 0\n0 10 0\n0 0 10\nH\n1\nSelective dynamics\nDirect\n"
+    title = "H\n1\n10 10 0\n0 10 0\n2 1 10\nH\n1\nSelective dynamics\nDirect\n"
     for name, coordinate, energy in (("00", -.02, -5), ("01", 0, -4), ("02", .02, -4.8)):
         directory = tmp_path / name
         write_minimal_vasp_input_set(directory)
