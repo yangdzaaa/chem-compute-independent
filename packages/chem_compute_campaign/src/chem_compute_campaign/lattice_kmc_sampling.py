@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from itertools import islice, pairwise
 from statistics import stdev
 
+from scipy.stats import beta, t
+
 from .kinetic_handoff import Input
 from .lattice_kmc_model import Positive
 from .lattice_kmc_observables import window_durations
@@ -129,26 +131,80 @@ def exposure_report(model, tracked, trajectories, limit=None):
     for column, (rule, _, _) in islice(enumerate(tracked), limit):
         expected = math.fsum(exposure[column] / len(trajectories) for exposure, _ in trajectories)
         observed = sum(counts[2 * rule] + counts[2 * rule + 1] for _, counts in trajectories)
+        replicas = len(trajectories)
+        hits = sum(bool(counts[2 * rule] or counts[2 * rule + 1]) for _, counts in trajectories)
+        exposed = sum(exposure[column] > 0 for exposure, _ in trajectories)
         rows.append(
             {
                 "rule_id": model.rules[rule].id,
                 "mean_integrated_propensity_events_per_replica": expected,
                 "observed_events": observed,
-                "zero_event_replica_count": sum(
-                    not (counts[2 * rule] or counts[2 * rule + 1]) for _, counts in trajectories
-                ),
+                "zero_event_replica_count": replicas - hits,
+                "replicas_with_exposure": exposed,
+                "window_event_probability": {
+                    "estimate": hits / replicas,
+                    "hit_replicas": hits,
+                    "replica_count": replicas,
+                    "ci95": _binomial_interval(hits, replicas)
+                    if replicas > 1 and (exposed or hits)
+                    else None,
+                    "method": "Clopper-Pearson across independent replicas with the same physical window",
+                },
                 "status": "observed"
                 if observed
                 else "exposed_without_event"
-                if expected
+                if exposed
                 else "no_exposure",
             }
         )
     return rows
 
 
-def compare_windows(previous, current, tolerances):
-    """Compare point estimates of like-for-like residence and flux observables."""
+def _binomial_interval(hits, trials):
+    lower = float(beta.ppf(0.025, hits, trials - hits + 1)) if hits else 0.0
+    upper = float(beta.isf(0.025, hits + 1, trials - hits)) if hits < trials else 1.0
+    return [lower, upper]
+
+
+def _difference_evidence(shifts, left_count, right_count, tolerance):
+    if min(left_count, right_count) < 2:
+        return {"status": "insufficient_replicas"}
+    intervals = []
+    for difference, key, left_error, right_error in shifts:
+        if left_error is None or right_error is None or not (left_error or right_error):
+            continue
+        scale = max(left_error, right_error)
+        left_var, right_var = (left_error / scale) ** 2, (right_error / scale) ** 2
+        df = (left_var + right_var) ** 2 / (
+            left_var**2 / (left_count - 1) + right_var**2 / (right_count - 1)
+        )
+        margin = float(t.isf(0.025 / len(shifts), df)) * math.hypot(left_error, right_error)
+        lower, upper = difference - margin, difference + margin
+        if math.isfinite(lower) and math.isfinite(upper):
+            intervals.append((lower, upper, key))
+    if not intervals:
+        return {"status": "unresolved_variance"}
+    covered = sum(-tolerance <= lower <= upper <= tolerance for lower, upper, _ in intervals)
+    separated = [row for row in intervals if row[0] > tolerance or row[1] < -tolerance]
+    if separated:
+        status = "difference_exceeds_tolerance"
+        candidates = separated
+    else:
+        status = "within_tolerance" if covered == len(shifts) else "inconclusive"
+        candidates = intervals
+    lower, upper, key = max(candidates, key=lambda row: max(abs(row[0]), abs(row[1])))
+    return {
+        "status": status,
+        "interval_observables": len(intervals),
+        "total_observables": len(shifts),
+        "witness": key,
+        "difference_interval95": [lower, upper],
+        "method": "Welch with Bonferroni correction within this observable family",
+    }
+
+
+def compare_windows(previous, current, tolerances, *, independent=False):
+    """Compare matched residence and flux observables."""
     if not previous.get("replica_count") or not current.get("replica_count"):
         return {"status": "incomplete"}
     comparisons = (
@@ -177,12 +233,13 @@ def compare_windows(previous, current, tolerances):
         shifts = []
         for key, row in left.items():
             a, b = (row[value], right[key][value]) if value else (row, right[key])
-            difference = abs(a["mean"] - b["mean"])
+            difference = b["mean"] - a["mean"]
             if not math.isfinite(difference):
                 raise ValueError(f"lattice_comparison_difference_out_of_range:{table}")
-            shifts.append((difference, key))
+            shifts.append((difference, key, a["standard_error"], b["standard_error"]))
         if shifts:
-            amount, example = max(shifts)
+            difference, example, _, _ = max(shifts, key=lambda row: abs(row[0]))
+            amount = abs(difference)
             limit = getattr(tolerances, field)
             change[field] = {
                 "maximum_absolute_difference": amount,
@@ -190,6 +247,13 @@ def compare_windows(previous, current, tolerances):
                 "tolerance": limit,
                 "within_tolerance": amount <= limit,
             }
+            if independent:
+                evidence = _difference_evidence(
+                    shifts, previous["replica_count"], current["replica_count"], limit
+                )
+                if "witness" in evidence:
+                    evidence["witness"] = dict(zip(identity, evidence["witness"], strict=True))
+                change[field]["uncertainty_evidence"] = evidence
     return {
         "status": "within_tolerance"
         if all(row["within_tolerance"] for row in change.values())

@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 from chem_compute_campaign.lattice_kmc import _prepare, lattice_kmc_schema, run_lattice_kmc
 from chem_compute_campaign.lattice_kmc_model import Model, compile_model, digest
+from chem_compute_campaign.lattice_kmc_products import _fractions
+from chem_compute_campaign.lattice_kmc_sampling import ReviewTolerance, compare_windows
 from chem_compute_campaign.open_kinetics import open_transient
 from scipy.constants import Boltzmann, elementary_charge
 from scipy.linalg import expm
@@ -715,6 +717,8 @@ def test_zero_events_with_exposure_vs_ineligible_and_checkpoint_faults():
     assert rare["status"] == "exposed_without_event"
     assert rare["mean_integrated_propensity_events_per_replica"] == pytest.approx(3e-5)
     assert unreachable["status"] == "no_exposure"
+    assert rare["window_event_probability"]["ci95"] == pytest.approx([0.0, 1 - 0.025**0.5])
+    assert unreachable["window_event_probability"]["ci95"] is None
     assert all(r["absorbed_at_s"] is None for r in completed["replicas"])
     truncated = run(document, stop_time_s=0.125)["checkpoint"]
     invalid_hazard = copy.deepcopy(truncated)
@@ -824,6 +828,10 @@ def test_v3_multisize_unequal_replica_count_checkpoint_partition_and_budgets():
     assert direct["checkpoint"] == resumed["checkpoint"]
     assert direct["finite_size"] == resumed["finite_size"]
     assert [case["production_samples"] for case in resumed["finite_size"]["cases"]] == [2, 1, 3]
+    assert all(
+        row["observables"]["coverage"]["uncertainty_evidence"]["status"] == "insufficient_replicas"
+        for row in resumed["finite_size"]["adjacent_comparisons"]
+    )
 
     checkpoint = direct["checkpoint"]
     swapped = copy.deepcopy(checkpoint)
@@ -859,6 +867,59 @@ def test_v3_multisize_unequal_replica_count_checkpoint_partition_and_budgets():
         )
         with pytest.raises(ValueError, match=message):
             run(document, size_study=study, checkpoint=corrupt)
+
+
+def test_size_evidence_inconclusive_when_point_estimates_match_and_variance_is_large():
+    def window(coverage, error):
+        return {
+            "replica_count": 6,
+            "coverage": [
+                {"site_type": "top", "state": "C", "mean": coverage, "standard_error": error},
+            ],
+            "pairs": [],
+            "reservoir_fluxes": [],
+        }
+
+    tolerance = ReviewTolerance(coverage=0.02, pair_probability=0.02, tof_per_site_s=0.02)
+    for left, right, error, expected in [
+        (0.40, 0.40, 0.08, "inconclusive"),
+        (0.40, 0.40, 0.001, "within_tolerance"),
+        (0.40, 0.44, 0.002, "difference_exceeds_tolerance"),
+        (0.40, 0.40, 0.0, "unresolved_variance"),
+    ]:
+        result = compare_windows(
+            window(left, error), window(right, error), tolerance, independent=True
+        )
+        evidence = result["observables"]["coverage"]["uncertainty_evidence"]
+        assert evidence["status"] == expected
+        if "difference_interval95" in evidence:
+            lower, upper = evidence["difference_interval95"]
+            assert lower < right - left < upper
+
+
+def test_selectivity_retains_contributions_from_inversely_scaled_weights():
+    fractions, status = _fractions([1e200, 1e-130, 1e190], [1e-140, 1e200, 1e-120])
+    assert status == "defined"
+    assert fractions == pytest.approx([5e-11, 0.5, 0.5], rel=1e-10)
+
+
+def test_rare_reaction_hit_interval_covers_killed_master_equation_probability():
+    document = model(seeds=range(128), end=2.5, equilibrate=0.5)
+    document["rules"] = [
+        supplied("exchange", [role("*", "C")], 2.0, 1.0, {"feed": -1}),
+        supplied("product", [role("C", "*")], 0.12, 0.0, {"product": 1}),
+    ]
+    document["track_exposure"] = ["product"]
+    # The full generator prepares the ensemble, then removing the product
+    # transition gives survival with no hit during the observation window.
+    full = np.array([[-2.0, 2.0], [1.12, -1.12]])
+    killed = full.copy()
+    killed[1, 0] = 1.0
+    p_no_hit = (expm(0.5 * full) @ expm(2.0 * killed))[0].sum()
+    production = run(document)["windows"]["production"]
+    probability = production["event_exposure"][0]["window_event_probability"]
+    assert 0 < probability["hit_replicas"] < 128
+    assert probability["ci95"][0] < 1 - p_no_hit < probability["ci95"][1]
 
 
 @pytest.mark.parametrize("pair_ev", [0.0, -0.018])

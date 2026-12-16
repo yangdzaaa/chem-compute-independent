@@ -109,6 +109,10 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
                 "status": case["status"],
                 "seeds": list(case_model.seeds),
                 "events_total": sum(row["events_total"] for row in case["replicas"]),
+                "trajectory_time_range_s": [
+                    min(row["trajectory_time_s"] for row in case["replicas"]),
+                    max(row["trajectory_time_s"] for row in case["replicas"]),
+                ],
                 "production_samples": case["windows"]["production"]["completed_replica_count"],
                 "absorbed_replica_count": sum(
                     r["absorbed_at_s"] is not None for r in case["replicas"]
@@ -122,7 +126,12 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
             for case_model, case in zip(models, cases, strict=True)
         ],
         "adjacent_comparisons": [
-            compare_windows(a["windows"]["production"], b["windows"]["production"], study.tolerance)
+            compare_windows(
+                a["windows"]["production"],
+                b["windows"]["production"],
+                study.tolerance,
+                independent=True,
+            )
             for a, b in pairwise(cases)
         ],
     }

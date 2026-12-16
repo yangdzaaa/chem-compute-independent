@@ -1,3 +1,4 @@
+import pytest
 from _mcp_router_helpers import load_mcp_module
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
@@ -13,9 +14,21 @@ def test_spatial_kmc_stdio_resume():
     process = start_mcp_server("compute")
     try:
         initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 30)
+        assert servers["status"] == "ok"
+        discovery = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            {"server": "compute", "tool": "chem_compute_campaign_plan_followups", "detail": "full"},
+            31,
+        )
+        assert discovery["tools"][0]["canonical_name"] == "chem_compute_campaign_plan_followups"
+        assert "task" in discovery["tools"][0]["inputSchema"]["required"]
 
         def call(task, index):
-            return call_mcp_tool(process, "chem_compute_campaign_plan_followups", {"task": task}, index)
+            return call_mcp_tool(
+                process, "chem_compute_campaign_plan_followups", {"task": task}, index
+            )
 
         schema = call({"task_family": "microkinetics", "schema": "lattice_kmc"}, 1)
         assert "event_budget" in schema["schema"]["options"]["required"]
@@ -32,11 +45,16 @@ def test_spatial_kmc_stdio_resume():
         result = resumed["required_followups"][0]
         assert result["status"] == "complete"
         assert result["scientific_qualification"] == "not_evaluated"
+        exposure = result["windows"]["production"]["event_exposure"][0]
+        assert exposure["window_event_probability"]["hit_replicas"] == 2
+        assert exposure["window_event_probability"]["ci95"] == pytest.approx([0.025**0.5, 1])
         expected = direct["required_followups"][0]
         assert result["windows"] == expected["windows"]
         assert result["checkpoint"] == expected["checkpoint"]
         for previous, continued in zip(checkpoint["replicas"], result["replicas"], strict=True):
-            assert continued["events_total"] == previous["event_count"] + continued["events_this_call"]
+            assert (
+                continued["events_total"] == previous["event_count"] + continued["events_this_call"]
+            )
         task["handoff"]["document"]["seeds"] = [4, 5]
         assert call(task, 5)["status"] == "BLOCK"
     finally:
