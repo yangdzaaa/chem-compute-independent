@@ -32,6 +32,8 @@ RngWord = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 class DynamicsRequest(MlpInput):
     trajectory_id: Name
     parent_id: Name
+    metal_group: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    rotation_group: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     geometry: MlpGeometry
     electronic_state: MlpElectronicState | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -404,6 +406,11 @@ def _run_segment(
         "model_sha256": model_sha,
         "trajectory_id": spec.trajectory_id,
         "parent_id": spec.parent_id,
+        **{
+            key: getattr(spec, key)
+            for key in ("metal_group", "rotation_group")
+            if getattr(spec, key) is not None
+        },
         "electronic_state": None
         if spec.electronic_state is None
         else spec.electronic_state.model_dump(),

@@ -359,6 +359,36 @@ async def _wire_flow(project, evidence, import_req):
             return reply["result"]
 
         imported = await call(import_req)
+        helper = runpy.run_path(str(ROOT / "packages/chem_compute_core/tests/_mcp_test_helpers.py"))
+        revision = helper["skill_example"](
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="revise_dataset"
+        )["request"]
+        revision["frames"]["imports"] = [imported["receipt"]]
+        dataset = await call(revision)
+        assert dataset["checked_labels"] == dataset["frame_count"] == 3
+        assert "entries" not in dataset
+        duplicate = await call({**revision, "previous": dataset["receipt"]})
+        assert duplicate["checked_labels"] == 0 and duplicate["duplicate_labels"] == 3
+        assert duplicate["dataset_sha256"] == dataset["dataset_sha256"]
+        index = await call(
+            {
+                "operation": "inspect",
+                "receipt": dataset["receipt"],
+                "section": "dataset_labels",
+            },
+            inspect=True,
+        )
+        edit = index["value"]["items"][0]
+        bad_removal = {
+            "operation": "revise_dataset",
+            "previous": dataset["receipt"],
+            "expected_labels": {edit["frame_id"]: "0" * 64},
+            "remove": [edit["frame_id"]],
+        }
+        assert (await call(bad_removal))["code"] == "mlp_dataset_label_pin_mismatch"
+        bad_removal["expected_labels"][edit["frame_id"]] = edit["label_sha256"]
+        removed = await call(bad_removal)
+        assert removed["frame_count"] == 2 and removed["removed_labels"] == 1
         assert imported["status"] == "ok", imported
         assert imported["frames_count"] == 3 and "frames" not in imported
         fit_request = {
@@ -371,6 +401,21 @@ async def _wire_flow(project, evidence, import_req):
         cold = perf_counter() - started
         assert fit["status"] == "ok", fit
         assert fit["optimizer_steps"] == 2 * SETTINGS["epochs"]
+        read_labels = await call(
+            {"operation": "inspect", "receipt": imported["receipt"], "section": "frames"},
+            inspect=True,
+        )
+        selected = {
+            "dataset": dataset["receipt"],
+            "frame_ids": [row["frame_id"] for row in read_labels["value"]["items"]],
+        }
+        from_revision = await call({**fit_request, "frames": selected})
+        assert from_revision["model_sha256"] == fit["model_sha256"]
+        assert from_revision["validation"]["metrics"] == fit["validation"]["metrics"]
+        selected["dataset"] = removed["receipt"]
+        assert (await call({**fit_request, "frames": selected}))[
+            "code"
+        ] == "mlp_dataset_frame_missing"
         audit = await call(
             {
                 "operation": "inspect",
@@ -415,7 +460,34 @@ async def _wire_flow(project, evidence, import_req):
             base_index=30,
             stress=True,
         )
+        validation_input["bindings"][0]["metal_group"] = "held-metal"
+        validation_input["bindings"][0]["rotation_group"] = "held-rotation"
         external = await call(validation_input)
+        calibration_input = _import(
+            project,
+            _manifest([2.57, 2.65, 2.51], "calibration"),
+            ["validation", "test", "test"],
+            filename="calibration.json",
+            base_index=520,
+        )
+        calibration_labels = await call(calibration_input)
+        calibration_call = helper["skill_example"](
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="force_calibration"
+        )["request"]
+        calibration_call.update(model=model, frames={"imports": [calibration_labels["receipt"]]})
+        scarce = await call(calibration_call)
+        assert scarce["force_calibration"]["force_error_bound_ev_per_angstrom"] is None
+        calibrated = await call(
+            {
+                **calibration_call,
+                "force_calibration": {**calibration_call["force_calibration"], "coverage": 0.5},
+            }
+        )
+        assert calibrated["status"] == "ok", calibrated
+        assert calibrated["force_calibration"]["calibration_groups"] == 1
+        assert calibrated["force_calibration"]["test_groups"] == 2
+        assert calibrated["force_calibration"]["evidence_kinds"] == ["synthetic"]
+        assert calibrated["force_calibration"]["test_coverage_95pct_interval"] is not None
         independent = await call(
             {"operation": "validate", "frames": {"imports": [external["receipt"]]}, "model": model}
         )
@@ -543,7 +615,32 @@ async def _wire_flow(project, evidence, import_req):
         first = await call(_dynamics(model, "nvt"))
         continued = await call({**_dynamics(model, "nvt"), "previous": first["receipt"]})
 
-        helper = runpy.run_path(str(ROOT / "packages/chem_compute_core/tests/_mcp_test_helpers.py"))
+        prior_geometry = await call(
+            {
+                "operation": "inspect",
+                "receipt": first["receipt"],
+                "section": "frames",
+                "offset": 5,
+                "limit": 1,
+            },
+            inspect=True,
+        )
+        fork = _dynamics(model, "nvt")
+        fork.update(previous=first["receipt"], restart_mode="fork", steps=2)
+        fork["settings"].update(
+            geometry=prior_geometry["value"]["items"][0]["geometry"],
+            seed=19,
+            timestep_fs=0.28,
+            trajectory_id="distinct-fork",
+        )
+        branch = await call(fork)
+        assert branch["status"] == "ok", branch
+        assert branch["segment_start_step"] == 0 and branch["end_step"] == 2
+        assert branch["forked_from"]["checkpoint_sha256"] == first["checkpoint_sha256"]
+        assert not branch["random_state"]["restored"]
+        assert (await call({**fork, "restart_mode": "continue"}))[
+            "code"
+        ] == "checkpoint_run_mismatch"
         example = helper["skill_example"](
             "chem-ml-real-compute-runbook", "ml_train_mlp", case="trajectory_frame"
         )
@@ -891,6 +988,16 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert protected_event["manifest"]["excluded_protected_holdout"] >= 3
         assert protected_event["manifest"]["comparison"]["selected_event_frames"] == 0
+        same_metal = await call(
+            {
+                **event_request,
+                "aimd_events": [
+                    {**row, "metal_group": "held-metal"} for row in event_request["aimd_events"]
+                ],
+            }
+        )
+        assert same_metal["manifest"]["excluded_protected_holdout"] >= 3
+        assert same_metal["manifest"]["comparison"]["selected_event_frames"] == 0
         mixed = {"schema_version": AIMD_SCHEMA, "frames": merging}
         partial = _import(
             project,
@@ -911,6 +1018,25 @@ async def _wire_flow(project, evidence, import_req):
         pending = await call(partial)
         assert pending["status"] == "partial", pending
         assert pending["missing_frame_ids"] == [removed["frame_id"]]
+        retry_plan = await call(
+            {
+                **event_request,
+                "previous_plans": [merged["receipt"]],
+                "retry_feedback": pending["receipt"],
+                "budget": {**event_request["budget"], "budget": 1},
+            }
+        )
+        assert retry_plan["status"] == "ok" and retry_plan["manifest"]["retried_frames"] == 1
+        assert retry_plan["manifest"]["comparison"]["predictions_attempted"] == 0
+        retry_page = await call(
+            {
+                "operation": "inspect",
+                "receipt": retry_plan["receipt"],
+                "section": "manifest_frames",
+            },
+            inspect=True,
+        )
+        assert [row["frame_id"] for row in retry_page["value"]["items"]] == [removed["frame_id"]]
         retry = {
             **partial,
             "previous_import": pending["receipt"],
@@ -939,6 +1065,36 @@ async def _wire_flow(project, evidence, import_req):
             {**retry, "report": _source(project / "event-wrong-source.json", wrong_source)}
         )
         assert denied_source["code"] == "aimd_label_source_digest_mismatch"
+        recovered_label = await call(
+            _import(
+                project,
+                {"schema_version": AIMD_SCHEMA, "frames": retry_page["value"]["items"]},
+                ["train"],
+                filename="retry-recovered.json",
+                feedback=retry_plan["receipt"],
+                base_index=701,
+            )
+        )
+        assert recovered_label["status"] == "ok" and recovered_label["frames_count"] == 1
+        appended = await call(
+            {
+                **revision,
+                "previous": dataset["receipt"],
+                "frames": {"imports": [pending["receipt"], recovered_label["receipt"]]},
+            }
+        )
+        assert appended["checked_labels"] == 2 and appended["frame_count"] == 5
+        repeated = await call(
+            {
+                **revision,
+                "previous": appended["receipt"],
+                "frames": {"imports": [recovered_label["receipt"]]},
+            }
+        )
+        assert (
+            repeated["checked_labels"] == 0
+            and repeated["dataset_sha256"] == appended["dataset_sha256"]
+        )
         agreement_reply = await client.call_tool(
             "chem_compute_call_tool",
             {
@@ -1161,6 +1317,50 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert failure["code"] == "invalid_weight_encoding"
         assert "receipt" not in failure
+        partial_model = await call(
+            {
+                **plan_example["request"],
+                "comparison_models": [model, {"receipt": copied_model, "model_sha256": broken_sha}],
+                "isolate_model_failures": True,
+            }
+        )
+        assert partial_model["status"] == "partial"
+        assert partial_model["manifest"]["comparison"]["failed_models"] == {
+            broken_sha: "invalid_weight_encoding",
+        }
+        resumed_plan = await call(
+            {
+                **plan_example["request"],
+                "comparison_models": [model, third_model],
+                "scoring_sources": [partial_model["receipt"], diversified["receipt"]],
+            }
+        )
+        assert resumed_plan["status"] == "ok", resumed_plan
+        assert resumed_plan["manifest"]["comparison"]["model_loads"] == 1
+        assert resumed_plan["manifest"]["comparison"]["predictions_attempted"] == 4
+        assert _stored_forces(resumed_plan["receipt"]) == _stored_forces(
+            (await call({**plan_example["request"], "comparison_models": [model, third_model]}))[
+                "receipt"
+            ]
+        )
+        shard_plan = plan_example["request"]
+        shards = [
+            (
+                await call(
+                    {
+                        **shard_plan,
+                        "segments": [ref],
+                        "budget": {**shard_plan["budget"], "max_scored_candidates": 2},
+                    }
+                )
+            )["receipt"]
+            for ref in shard_plan["segments"]
+        ]
+        merged_scores = await call({**shard_plan, "scoring_sources": shards})
+        merged_counts = merged_scores["manifest"]["comparison"]
+        assert merged_counts["predictions_attempted"] == 0
+        assert merged_counts["reused_model_frame_predictions"] == 8
+        assert _stored_forces(merged_scores["receipt"]) == _stored_forces(diversified["receipt"])
         fallback = await call(replay_request)
         assert fallback["reused"] and fallback["model_sha256"] == model["model_sha256"]
 
@@ -1666,9 +1866,20 @@ async def _read_large_trajectory(project, evidence, receipt, plan, tail_request,
             )
             first_fit = fits[0]
             Path(first_fit["receipt"]["path"]).unlink()
-            resumed = (
-                await other.call_tool("chem_compute_call_tool", fit_request)
-            ).structuredContent["result"]
+            pinned = {
+                **fit_request,
+                "arguments": {**fit_request["arguments"], "training_checkpoint_sha256": "0" * 64},
+            }
+            wrong = (await other.call_tool("chem_compute_call_tool", pinned)).structuredContent[
+                "result"
+            ]
+            assert wrong["code"] == "mlp_training_checkpoint_pin_mismatch"
+            pinned["arguments"]["training_checkpoint_sha256"] = first_fit["training_receipt"][
+                "sha256"
+            ]
+            resumed = (await other.call_tool("chem_compute_call_tool", pinned)).structuredContent[
+                "result"
+            ]
             assert resumed["status"] == "ok" and resumed["training_reused"]
             assert resumed["training_receipt"] == first_fit["training_receipt"]
             assert resumed["model_sha256"] == first_fit["model_sha256"]
@@ -1689,6 +1900,154 @@ def test_source_stdio_mlp_full_workflow(tmp_path):
     )
     artifacts = asyncio.run(_wire_flow(project, evidence, request))
     asyncio.run(_read_large_trajectory(project, evidence, *artifacts))
+
+
+def test_dataset_revision_large_single_label_change_and_leakage():
+    from chem_compute_ml.mlp_dataset import revise_dataset
+    from chem_compute_ml.mlp_fitting_data import MlpError
+
+    def frame(i):
+        geometry = _geom(2 + i * 0.0001)
+        geometry["species"] = geometry.pop("symbols")
+        return {
+            "frame_id": f"frame-{i}",
+            "parent_id": f"parent-{i}",
+            "trajectory_id": f"trajectory-{i}",
+            "split": "train",
+            "geometry": geometry,
+            "source": {
+                "evidence_kind": "synthetic",
+                "source_ref": f"source-{i}",
+                "source_sha256": mlp_workflow.digest(i),
+                "source_frame_index": 0,
+                "source_version": "analytic.v1",
+                "method_ref": "harmonic",
+                "energy_reference": "fixed",
+                "energy_kind": "total_energy",
+                "electronic_converged": True,
+                "electronic_state": STATE,
+            },
+            "energy": 0.1,
+            "energy_unit": "eV",
+            "forces": [[0.2, 0, 0], [-0.2, 0, 0]],
+            "force_unit": "eV/angstrom",
+            "force_basis": "raw",
+        }
+
+    for size in (1000, 10000):
+        frames = [frame(i) for i in range(size)]
+        started = perf_counter()
+        baseline = revise_dataset(frames, None, {}, ())
+        cold = perf_counter() - started
+        candidate = deepcopy(frames[size // 2])
+        candidate["energy"] += 0.05
+        frame_id = candidate["frame_id"]
+        pin = baseline["entries"][frame_id]["label_sha256"]
+        started = perf_counter()
+        patched = revise_dataset([candidate], baseline, {frame_id: pin}, ())
+        warm = perf_counter() - started
+        assert patched["checked_labels"] == 1
+        assert (
+            patched["entries"][frames[-1]["frame_id"]]
+            is baseline["entries"][frames[-1]["frame_id"]]
+        )
+        assert patched["parent_dataset_sha256"] == baseline["dataset_sha256"]
+        frames[size // 2] = candidate
+        assert patched["dataset_sha256"] == revise_dataset(frames, None, {}, ())["dataset_sha256"]
+        assert patched["dataset_sha256"] != baseline["dataset_sha256"]
+        if size == 10_000:
+            extra = {"operation": "revise_dataset", "request_sha256": "0" * 64}
+            started = perf_counter()
+            baseline_bytes = mlp_workflow.json_bytes(
+                {
+                    **extra,
+                    "version": mlp_workflow.VERSION,
+                    "result_sha256": mlp_workflow.digest(patched),
+                    "result": patched,
+                }
+            )
+            double_encode = perf_counter() - started
+            started = perf_counter()
+            actual = mlp_workflow._receipt_bytes(patched, **extra)
+            single_encode = perf_counter() - started
+            assert actual == baseline_bytes
+            print(
+                f"MLP dataset publication {len(actual)} bytes, {double_encode:.4f}s to {single_encode:.4f}s"
+            )
+        print(
+            f"MLP dataset {size} labels, cold {cold:.3f}s, one correction {warm:.3f}s, one label recalculated"
+        )
+    train = {**frame(0), "metal_group": "Na", "rotation_group": "rotation"}
+    holdout = {**frame(1), "split": "test", "metal_group": "Na"}
+    with pytest.raises(MlpError, match="cross_split_metal_leakage"):
+        revise_dataset([train, holdout], None, {}, ())
+    with pytest.raises(MlpError, match="cross_split_rotation_leakage"):
+        revise_dataset(
+            [train, {**holdout, "metal_group": "Na-2", "rotation_group": "rotation"}],
+            None,
+            {},
+            (),
+        )
+
+
+def test_calibration_group_coverage_detects_directional_noise():
+    from chem_compute_ml.mlp_calibration import ForceCalibration, summarize_force_calibration
+    from chem_compute_ml.mlp_fitting_data import MlpLabeledFrame, canonical_labels
+
+    options = ForceCalibration(
+        coverage=0.5,
+        near_zero_ev_per_angstrom=0.01,
+        force_bin_boundary_ev_per_angstrom=0.5,
+        coordination_cutoff_angstrom=3,
+    )
+    rows = []
+    for i, split in enumerate(("validation", "validation", "test", "test")):
+        geometry = _geom(2.5 + 0.01 * i)
+        geometry["species"] = geometry.pop("symbols")
+        row = MlpLabeledFrame.model_validate(
+            {
+                "frame_id": str(i),
+                "parent_id": str(i),
+                "trajectory_id": str(i),
+                "split": split,
+                "geometry": geometry,
+                "source": {
+                    "evidence_kind": "synthetic",
+                    "source_ref": str(i),
+                    "source_sha256": mlp_workflow.digest(i),
+                    "source_frame_index": 0,
+                    "source_version": "analytic.v1",
+                    "method_ref": "harmonic",
+                    "energy_reference": "fixed",
+                    "energy_kind": "total_energy",
+                    "electronic_converged": True,
+                },
+                "energy": 0,
+                "energy_unit": "eV",
+                "forces": [[0, 0, 0], [-1, 0, 0]],
+                "force_unit": "eV/angstrom",
+                "force_basis": "raw",
+            }
+        )
+        rows.append((row, canonical_labels(row)))
+    exact = [{"status": "ok", "forces_ev_per_angstrom": [[0, 0, 0], [-1, 0, 0]]} for _ in rows]
+    perturbed = [*exact[:-1], {"status": "ok", "forces_ev_per_angstrom": [[0, 0, 0], [0, -1, 0]]}]
+    accurate = summarize_force_calibration(rows, exact, options)
+    noisy = summarize_force_calibration(rows, perturbed, options)
+    assert noisy["force_error_bound_ev_per_angstrom"] == 0
+    assert accurate["test_coverage"] == 1 and noisy["test_coverage"] == 0.5
+    chlorine = next(
+        row
+        for row in noisy["strata"]
+        if (row["split"], row["category"], row["key"]) == ("test", "element", "Cl")
+    )
+    assert chlorine["mean_angle_error_degrees"] == pytest.approx(45)
+    sodium = next(
+        row
+        for row in noisy["strata"]
+        if (row["split"], row["category"], row["key"]) == ("test", "element", "Na")
+    )
+    assert sodium["direction_atoms"] == 0 and sodium["near_zero_reference_atoms"] == 2
 
 
 def test_force_page_cache_is_bounded_and_cold_reads_leave_it_untouched(tmp_path):

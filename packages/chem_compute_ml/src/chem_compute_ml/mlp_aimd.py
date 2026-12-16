@@ -36,6 +36,7 @@ ENERGY_KINDS = {
     "electronic_free_energy_ev": "free_energy",
 }
 EVIDENCE_KINDS = {"native_output": "native", "synthetic": "synthetic", "replay": "replay"}
+OPTIONAL_HOLDOUT_GROUPS = {"metal": "metal_group", "rotation": "rotation_group"}
 
 
 def _aimd_digest(value):
@@ -55,6 +56,9 @@ class AimdFrameBinding(MlpInput):
     frame_id: SHA256
     parent_id: Name
     trajectory_id: Name
+    metal_group: Name | None = None
+    rotation_group: Name | None = None
+    structure_class: Name | None = None
     split: Literal["train", "validation", "test"]
     electronic_state: MlpElectronicState
     label_frame_index: Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)] = 0
@@ -159,7 +163,14 @@ def import_aimd_labels(
             or label["energy_kind"] != report["energy_kind"]
         ):
             raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
-        group = (binding.parent_id, binding.trajectory_id, binding.split, binding.electronic_state)
+        group = (
+            binding.parent_id,
+            binding.trajectory_id,
+            binding.split,
+            binding.electronic_state,
+            binding.metal_group,
+            binding.rotation_group,
+        )
         origin = source.get("trajectory_id") or source["task_ref"]
         if groups.setdefault(origin, group) != group:
             raise MlpError("aimd_source_trajectory_group_mismatch", origin)
@@ -171,6 +182,11 @@ def import_aimd_labels(
                 or binding.parent_id != proposal["parent_id"]
                 or binding.trajectory_id != proposal["trajectory_id"]
                 or binding.electronic_state.model_dump(mode="json") != proposal["electronic_state"]
+                or any(
+                    getattr(binding, key) != proposal[key]
+                    for key in OPTIONAL_HOLDOUT_GROUPS.values()
+                    if key in proposal
+                )
             ):
                 raise MlpError("aimd_feedback_identity_or_training_split_mismatch", frame_id)
         evidence_kind = EVIDENCE_KINDS.get(label["source_kind"])
@@ -190,6 +206,9 @@ def import_aimd_labels(
             frame_id=frame_id,
             parent_id=binding.parent_id,
             trajectory_id=binding.trajectory_id,
+            metal_group=binding.metal_group,
+            rotation_group=binding.rotation_group,
+            structure_class=binding.structure_class,
             split=binding.split,
             geometry=geometry,
             source={
@@ -284,7 +303,13 @@ def _event_candidates(selections):
             or len(selection["frames"]) > 128
         ):
             raise MlpError("aimd_event_selection_required")
-        group = (binding.parent_id, binding.trajectory_id, binding.electronic_state)
+        group = (
+            binding.parent_id,
+            binding.trajectory_id,
+            binding.electronic_state,
+            binding.metal_group,
+            binding.rotation_group,
+        )
         if trajectories.setdefault(binding.trajectory_id, group) != group:
             raise MlpError("aimd_source_trajectory_group_mismatch", binding.trajectory_id)
         for row in selection["frames"]:
@@ -319,11 +344,23 @@ def _event_candidates(selections):
                 "trajectory_id": binding.trajectory_id,
                 "electronic_state": binding.electronic_state.model_dump(mode="json"),
                 "selection_reason": "aimd_event_window",
+                **{
+                    key: getattr(binding, key)
+                    for key in OPTIONAL_HOLDOUT_GROUPS.values()
+                    if getattr(binding, key) is not None
+                },
             }
             prior = events.get(row["frame_id"])
             if prior is not None and any(
-                prior[key] != proposal[key]
-                for key in ("parent_id", "trajectory_id", "electronic_state", "step", "time_fs")
+                prior.get(key) != proposal.get(key)
+                for key in (
+                    "parent_id",
+                    "trajectory_id",
+                    "electronic_state",
+                    "step",
+                    "time_fs",
+                    *OPTIONAL_HOLDOUT_GROUPS.values(),
+                )
             ):
                 raise MlpError("conflicting_aimd_event_candidate", row["frame_id"])
             if prior is None or _event_order(proposal) < _event_order(prior):
@@ -344,6 +381,20 @@ def _selection_origin(row):
     return source.get("trajectory_id") or source["task_ref"]
 
 
+def _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
+    return (
+        split_key in protected_geometries
+        or row["geometry_sha256"] in protected_geometries
+        or ("parent", row["parent_id"]) in protected_groups
+        or ("trajectory", row["trajectory_id"]) in protected_groups
+        or ("origin_trajectory", origin) in protected_groups
+        or any(
+            (kind, row.get(field)) in protected_groups
+            for kind, field in OPTIONAL_HOLDOUT_GROUPS.items()
+        )
+    )
+
+
 def plan_relabel_candidates(
     segments,
     budget,
@@ -356,6 +407,8 @@ def plan_relabel_candidates(
     aimd_events=(),
     max_event_candidates=None,
     previous_scoring=None,
+    isolate_model_failures=False,
+    retry_frames=(),
 ):
     """Use chronological spacing and the exact simulation geometry for AIMD label binding."""
     candidates = {}
@@ -417,8 +470,11 @@ def plan_relabel_candidates(
                 (split_geometry_key(frame.geometry.to_ase()), digest(state.model_dump(mode="json")))
             )
     previous_times = {}
+    retry_ids = {row["frame_id"] for row in retry_frames}
     for manifest in prior_manifests:
         for frame in manifest["frames"]:
+            if frame["frame_id"] in retry_ids:
+                continue
             seen.add(
                 (
                     split_geometry_key(_geometry(frame["geometry"]).to_ase()),
@@ -428,16 +484,36 @@ def plan_relabel_candidates(
             previous_times.setdefault(_selection_origin(frame), []).append(frame["time_fs"])
     excluded_previous = 0
     excluded_holdout = 0
+    retried = []
+    for row in sorted(retry_frames, key=lambda frame: (frame["time_fs"], frame["frame_id"])):
+        if comparison_models and any(
+            model.get("electronic_state") != row["electronic_state"]
+            for model, _ in comparison_models
+        ):
+            raise MlpError("relabel_comparison_state_mismatch")
+        origin = _selection_origin(row)
+        split_key = split_geometry_key(_geometry(row["geometry"]).to_ase())
+        if _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
+            excluded_holdout += 1
+            continue
+        key = (split_key, digest(row["electronic_state"]))
+        times = previous_times.setdefault(origin, [])
+        if key in seen or any(
+            abs(row["time_fs"] - time) < budget.minimum_spacing_fs for time in times
+        ):
+            excluded_previous += 1
+            continue
+        if len(retried) == limit:
+            break
+        retried.append(row)
+        seen.add(key)
+        times.append(row["time_fs"])
+    limit -= len(retried)
     event_rows = _event_candidates(aimd_events)
     for row in event_rows:
         split_key = split_geometry_key(_geometry(row["geometry"]).to_ase())
         origin = _selection_origin(row)
-        if (
-            split_key in protected_geometries
-            or ("parent", row["parent_id"]) in protected_groups
-            or ("trajectory", row["trajectory_id"]) in protected_groups
-            or ("origin_trajectory", origin) in protected_groups
-        ):
+        if _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
             excluded_holdout += 1
             continue
         key = (split_key, digest(row["electronic_state"]))
@@ -462,12 +538,11 @@ def plan_relabel_candidates(
         if geometry_key(atoms) != candidate["geometry_sha256"]:
             raise MlpError("mlp_candidate_geometry_digest_mismatch")
         split_key = split_geometry_key(atoms)
-        if (
-            split_key in protected_geometries
-            or candidate["geometry_sha256"] in protected_geometries
-            or ("parent", candidate["parent_id"]) in protected_groups
-            or ("trajectory", candidate["trajectory_id"]) in protected_groups
-            or ("origin_trajectory", run) in protected_groups
+        optional_groups = {
+            key: segment[key] for key in OPTIONAL_HOLDOUT_GROUPS.values() if key in segment
+        }
+        if _protected_candidate(
+            {**candidate, **optional_groups}, run, split_key, protected_groups, protected_geometries
         ):
             excluded_holdout += 1
             continue
@@ -492,6 +567,7 @@ def plan_relabel_candidates(
         }
         frame_id = _aimd_digest({"geometry": geometry, "source": source})
         proposal = {
+            **optional_groups,
             "frame_id": frame_id,
             "geometry": geometry,
             "source": source,
@@ -524,9 +600,15 @@ def plan_relabel_candidates(
             local,
             max_event_candidates,
             previous_scoring,
+            isolate_model_failures,
         )
+    frames = retried + frames
     return {
-        "status": "ok" if frames else "empty",
+        "status": "partial"
+        if comparison and comparison.get("failed_models")
+        else "ok"
+        if frames
+        else "empty",
         "schema_version": AIMD_SCHEMA,
         "frames": frames,
         "file_sha256": {},
@@ -537,6 +619,7 @@ def plan_relabel_candidates(
         ),
         **({"comparison": comparison, "scoring": scoring} if comparison is not None else {}),
         "pool_count": len(candidates) + len(event_rows),
+        **({"retried_frames": len(retried)} if retry_ids else {}),
         "excluded_duplicate_or_previously_planned": excluded_previous,
         "excluded_protected_holdout": excluded_holdout,
         "planned_cost": float(cost * len(frames)),
@@ -557,7 +640,14 @@ def _coverage_order(rows, *, by_parent=False):
 
 
 def _select_by_disagreement(
-    eligible, models, budget, limit, local, max_event_candidates, previous_scoring
+    eligible,
+    models,
+    budget,
+    limit,
+    local,
+    max_event_candidates,
+    previous_scoring,
+    isolate_model_failures,
 ):
     shas = [sha for _, sha in models]
     states = [model.get("electronic_state") for model, _ in models]
@@ -589,7 +679,9 @@ def _select_by_disagreement(
         "excluded_near_duplicates": 0,
         "uncertainty_calibration": "not_assessed",
     }
-    scores, raw_forces = _disagreement_scores(pool, models, diagnostics, previous_scoring)
+    scores, raw_forces = _disagreement_scores(
+        pool, models, diagnostics, previous_scoring, isolate_model_failures
+    )
     ranked = [
         {**row, "force_disagreement_ev_per_angstrom": scores[row["geometry_sha256"]]}
         for row in pool
@@ -665,7 +757,7 @@ def _select_by_disagreement(
     return selected, diagnostics, raw_forces
 
 
-def _disagreement_scores(pool, models, diagnostics, previous_scoring):
+def _disagreement_scores(pool, models, diagnostics, previous_scoring, isolate_model_failures=False):
     import numpy as np
 
     from chem_compute_ml.mlp_fitting import score_mlp_frames
@@ -682,7 +774,7 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring):
     )
     for artifact, sha in models:
         entries = previous.get(sha, {})
-        if not isinstance(entries, dict) or len(entries) > 64:
+        if not isinstance(entries, dict) or len(entries) > 320:
             raise MlpError("mlp_relabel_cached_force_table_invalid", sha)
         current = {}
         pending = []
@@ -719,7 +811,12 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring):
         if pending:
             result = score_mlp_frames(artifact, sha, [geometries[key] for key in pending])
             if "records" not in result:
-                raise MlpError(result.get("code", "relabel_model_load_failed"), sha)
+                code = result.get("code", "relabel_model_load_failed")
+                if not isolate_model_failures:
+                    raise MlpError(code, sha)
+                diagnostics.setdefault("failed_models", {})[sha] = code
+                batches[sha] = current
+                continue
             diagnostics["model_loads"] += result["loads"]
             diagnostics["torch_threads"] = result["torch_threads"]
             diagnostics["load_seconds"] += result["load_seconds"]

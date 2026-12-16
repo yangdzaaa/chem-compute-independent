@@ -109,6 +109,9 @@ class MlpLabeledFrame(MlpInput):
     frame_id: Name
     parent_id: Name
     trajectory_id: Name
+    metal_group: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    rotation_group: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    structure_class: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     split: Literal["train", "validation", "test"]
     geometry: MlpGeometry
     source: MlpLabelSource
@@ -421,5 +424,9 @@ def frame_groups(frame):
     yield "parent", frame.parent_id
     yield "trajectory", frame.trajectory_id
     yield "source", frame.source.source_sha256
+    if frame.metal_group is not None:
+        yield "metal", frame.metal_group
+    if frame.rotation_group is not None:
+        yield "rotation", frame.rotation_group
     if frame.source.origin_trajectory_ref is not None:
         yield "origin_trajectory", frame.source.origin_trajectory_ref
