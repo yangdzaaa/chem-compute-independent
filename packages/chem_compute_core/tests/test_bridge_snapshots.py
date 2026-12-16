@@ -101,3 +101,19 @@ def test_dependencies(batch):
     d = batch(since_token=c["snapshot_token"], changes=[item("a", 2.0)])
     assert d["failed"] == 0 and d["reused"] == 1
     assert batch(items=[mid, dict(item("a"), depends_on=["b"])])["status"] == "BLOCK"
+
+
+def test_isolation(batch, tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path / "one"))
+    token = batch(items=[item("a")])["snapshot_token"]
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path / "two"))
+    assert batch(since_token=token, changes=[])["status"] == "BLOCK"
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path / "one"))
+    if hasattr(os, "geteuid"):
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "geteuid", lambda: -1)
+            assert batch(since_token=token, changes=[])["status"] == "BLOCK"
+    next(tmp_path.rglob(token + ".json")).chmod(0o644)
+    assert batch(since_token=token, changes=[])["status"] == "BLOCK"
