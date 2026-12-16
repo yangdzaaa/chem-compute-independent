@@ -317,7 +317,9 @@ def _replicate_grids(windows, edges):
     return starts, replicas
 
 
-def _replica_profiles(windows, edges, rt, period, reference, min_overlap, blocks, path, estimator):
+def _replica_profiles(
+    windows, edges, rt, period, reference, min_overlap, blocks, path, estimator, tolerance
+):
     """Solve complete, equally weighted replica grids and also pool window counts."""
     starts, replicas = _replicate_grids(windows, edges)
     from scipy.stats import t
@@ -401,6 +403,27 @@ def _replica_profiles(windows, edges, rt, period, reference, min_overlap, blocks
             for v, w in zip(mean, interval, strict=True)
         ],
     )
+    if tolerance is not None:
+        any_observed = np.isfinite(differences).any(axis=0)
+        missed = np.flatnonzero(any_observed & ~shared)
+        span = np.full(differences.shape[1], np.nan)
+        span[shared] = np.ptp(differences[:, shared], axis=0)
+        exceeds = np.flatnonzero(span > tolerance)
+        uncertainty["consistency"] = dict(
+            tolerance_kj_mol=tolerance,
+            span_kj_mol=[float(value) if np.isfinite(value) else None for value in span],
+            outside_tolerance_bins=exceeds.tolist(),
+            missing_replica_support_bins=missed.tolist(),
+            shared_supported_bins=np.flatnonzero(shared).tolist(),
+            status="outside_tolerance"
+            if len(exceeds)
+            else "missing_replica_support"
+            if len(missed)
+            else "insufficient_common_bins"
+            if np.count_nonzero(shared) < 2
+            else "within_tolerance",
+            definition="Range of replica PMFs after each is aligned to the same reference bin",
+        )
     if path is not None:
         uncertainty["path_contrast"] = _contrast_interval(relative, path)
     return pooled, uncertainty
@@ -427,6 +450,7 @@ def profile(
     contrast_bootstrap=None,
     overlap_only=False,
     estimator="wham",
+    replica_pmf_tolerance_kj_mol=None,
     _histogram_cache=None,
 ):
     if estimator not in ("wham", "mbar") or (
@@ -467,6 +491,7 @@ def profile(
             contrast_bootstrap=contrast_bootstrap,
             overlap_only=overlap_only,
             estimator=estimator,
+            replica_pmf_tolerance_kj_mol=replica_pmf_tolerance_kj_mol,
             _histogram_cache=(cache, sources) if cache is not None else None,
         )
         if cache is not None:
@@ -502,6 +527,7 @@ def profile(
                 contrast_bootstrap=contrast_bootstrap,
                 overlap_only=overlap_only,
                 estimator=estimator,
+                replica_pmf_tolerance_kj_mol=replica_pmf_tolerance_kj_mol,
             ),
         )
     if time_range_ps is not None and colvar is None:
@@ -513,7 +539,11 @@ def profile(
             export_colvar_segment_cache,
         )
 
-        if contrast_bootstrap is not None or overlap_only:
+        if (
+            contrast_bootstrap is not None
+            or overlap_only
+            or replica_pmf_tolerance_kj_mol is not None
+        ):
             raise ValueError("overlap_only and contrast_bootstrap require harmonic WHAM windows")
         if windows is not None or metadynamics is not None:
             raise ValueError("supply exactly one data source")
@@ -595,6 +625,15 @@ def profile(
                 raise ValueError("require 2-128 windows and at most 100000 grid entries")
             _window_histograms(windows, e, period, blocks, _histogram_cache)
         replicated = len({row["center"] for row in windows}) < len(windows)
+        if replica_pmf_tolerance_kj_mol is not None and (
+            not replicated
+            or overlap_only
+            or not np.isfinite(replica_pmf_tolerance_kj_mol)
+            or replica_pmf_tolerance_kj_mol < 0
+        ):
+            raise ValueError(
+                "replica_pmf_tolerance_kj_mol requires a nonnegative tolerance and complete replica grids"
+            )
         if overlap_only:
             starts, groups = (
                 _replicate_grids(windows, e) if replicated else ([0, len(windows)], [windows])
@@ -615,10 +654,21 @@ def profile(
             if type(reference_bin) is not int or not 0 <= reference_bin < len(e) - 1:
                 raise ValueError("replicate harmonic estimation requires a common reference_bin")
             windows, replica_uncertainty = _replica_profiles(
-                windows, e, rt, period, reference_bin, min_overlap, blocks, path, estimator
+                windows,
+                e,
+                rt,
+                period,
+                reference_bin,
+                min_overlap,
+                blocks,
+                path,
+                estimator,
+                replica_pmf_tolerance_kj_mol,
             )
         logp, details = _solve_harmonic(windows, e, rt, period, min_overlap, estimator=estimator)
     else:
+        if replica_pmf_tolerance_kj_mol is not None:
+            raise ValueError("replica_pmf_tolerance_kj_mol requires harmonic replica grids")
         x = _samples(metadynamics, e, period)
         logw = np.asarray(metadynamics["rbias_kj_mol"], float) / rt
         if logw.shape != x.shape or not np.isfinite(logw).all():

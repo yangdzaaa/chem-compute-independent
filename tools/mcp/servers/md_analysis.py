@@ -48,6 +48,7 @@ def tools() -> list[ToolSpec]:
                 "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
                 "min_overlap":{"type":"number","minimum":0,"maximum":1},
                 "estimator":{"enum":["wham","mbar"],"description":"Harmonic windows only for MBAR. WHAM is the default. Unbinned MBAR requires PyMBAR and up to two million reduced-energy entries per solve."},
+                "replica_pmf_tolerance_kj_mol":{"type":"number","minimum":0,"description":"Optional range tolerance across harmonic replicate PMFs aligned to the shared reference bin."},
                 "overlap_only": {
                     "type": "boolean",
                     "description": "Harmonic WHAM preflight. Return per-replica overlap gaps, zero-based input window indices and candidate centers without solving a PMF.",

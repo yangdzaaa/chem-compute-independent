@@ -749,6 +749,39 @@ def test_router(tmp_path):
                 assert answer.structuredContent["status"] == expected, answer.structuredContent
                 return answer.structuredContent
 
+            agreement = (await run_cached(wham_example | dict(replica_pmf_tolerance_kj_mol=0.1)))[
+                "result"
+            ]
+            consistent = agreement["replica_uncertainty"]["consistency"]
+            assert consistent["status"] == "within_tolerance" and consistent["span_kj_mol"] == [
+                0,
+                0,
+            ]
+            varied = wham_example["windows"][:2] + [
+                row | dict(samples=[0.5, 0.5, 1.5] * 2) for row in wham_example["windows"][2:]
+            ]
+            divergence = (
+                await run_cached(
+                    wham_example
+                    | dict(
+                        windows=varied,
+                        replica_pmf_tolerance_kj_mol=0.1,
+                    )
+                )
+            )["result"]["replica_uncertainty"]["consistency"]
+            assert divergence["status"] == "outside_tolerance" and divergence[
+                "outside_tolerance_bins"
+            ] == [1]
+            invalid = await run_cached(
+                wham_example
+                | dict(
+                    windows=varied[:2],
+                    replica_pmf_tolerance_kj_mol=0.1,
+                ),
+                expected="error",
+            )
+            assert "complete replica grids" in str(invalid["error"])
+
             if importlib.util.find_spec("pymbar") is not None:
                 mbar_example = skill_example(
                     "chem-md-real-compute-runbook", "md_analysis_bias", case="periodic_mbar"

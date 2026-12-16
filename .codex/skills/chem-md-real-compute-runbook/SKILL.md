@@ -291,6 +291,8 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 主 `pmf_kj_mol` 合并同窗样本。查看 `replica_uncertainty` 获取等权副本估计、逐箱贡献数和 Student t 区间。副本内的 `time_blocks` 给出分块区间。检查文件输入的 `effective_samples` 与自相关，并评估块长敏感性。缺箱时相应区间留空。窗覆盖不连通、参考箱缺失或数值未收敛时查看报错副本和块，核对对应来源、单位、重叠与选定的平衡后区间。相同合成占据数仅用于验收调用。
 
+有明确的研究容差时，在 `replica_counts` 示例加 `replica_pmf_tolerance_kj_mol`。工具先用同一参考箱对齐各副本，再报告共有采样箱中最大值与最小值之差、超差箱及部分副本缺证的箱。`within_tolerance` 仅对应声明阈值及有观测的网格。判断 PMF 收敛仍需逐窗有效采样和分块支持。
+
 `estimator=mbar` 使用各样本实际 CV 构建谐和偏置的约化能量，再将无偏权重归入指定 PMF 网格。要求同一温度、相同 CV 单位、共同的无偏 Hamiltonian 及连通采样支持。周期 CV 使用最短周期距离。检查 `weight_ess` 和时间序列诊断，权重 ESS 只衡量权重集中程度。该入口使用提供的样本，样本去相关与块长依据仍需独立提供。单次求解约化能量矩阵上限为 200 万项。断窗可先用 `overlap_only` 定位，补窗后再求解；`contrast_bootstrap` 适用于 WHAM。以下两状态例的样本离箱中心 15°，MBAR 使用实际样本位置。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/latest/mbar.html)
 
 ```json mcp=md_analysis_bias case=periodic_mbar
