@@ -782,7 +782,8 @@ def test_growing_tail_repair_falls_back_when_same_inode_prefix_was_rewritten(ser
 
 
 @pytest.mark.parametrize("suffix", ["xtc", "trr"])
-def test_fragmented_restart_overlap_checks_step_before_selecting_tail(series, tmp_path, suffix):
+@pytest.mark.parametrize("changed", ["step", "coordinate", "cell"])
+def test_fragmented_restart_overlap_checks_identity(series, tmp_path, suffix, changed):
     from pathlib import Path
 
     import mdtraj as md
@@ -797,15 +798,35 @@ def test_fragmented_restart_overlap_checks_step_before_selecting_tail(series, tm
     joined = analyze_segments([head, str(partial)], **opts, resume_state=state, extract=[12])
     assert joined["duplicates_removed"] == 2
     assert joined["recovery"]["overlap_fingerprint_frames"] == 2
+    assert joined["recovery"]["overlap_reread_frames"] == 0
+    assert joined["recovery"]["decoded_frames"] == 8  # first probe, overlap, five new frames
     assert joined["pending_bytes"] == len(correct.read_bytes()) // 8 - 9
     assert joined["indexed_snapshots"][0]["source_frame"] == 6
     with md.open(str(correct)) as source:
         xyz, time, step, box = source.read()[:4]
-    step[1] += 1
+    if changed == "step":
+        step[1] += 1
+    elif changed == "coordinate":
+        xyz[1, 1, 0] += 0.01
+    else:
+        box[1, 0, 0] += 0.01
     with md.open(str(partial), "w") as stream:
         stream.write(xyz, time=time, step=step, box=box)
     with pytest.raises(ValueError, match="conflicting overlap"):
         analyze_segments([head, str(partial)], **opts, resume_state=state)
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_restart_beyond_short_fingerprints_rereads_validated_previous_frames(series, suffix):
+    args, write = series
+    head = write(f"long-overlap-head.{suffix}", range(24))
+    tail = write(f"long-overlap-tail.{suffix}", range(12, 32))
+    options = args | dict(detail="density", growing=True, step_interval=20)
+    first = analyze_segments([head], **options)
+    joined = analyze_segments([head, tail], **options, resume_state=first["resume_state"])
+    assert joined["new_frames"] == 8 and joined["duplicates_removed"] == 12
+    assert joined["recovery"]["overlap_reread_frames"] == 12
+    assert joined["recovery"]["overlap_fingerprint_frames"] == 0
 
 
 @pytest.mark.parametrize("ext", ["xtc", "trr"])

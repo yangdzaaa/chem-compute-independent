@@ -39,6 +39,7 @@ def growing_blocks(
     read_stats=None,
     frame_offset=0,
     prefix_digest=None,
+    start_at=0,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -49,7 +50,7 @@ def growing_blocks(
     old = state.get("cursor", {})
     anchors = list(old.get("frame_anchors", []))
     index = frame_offset
-    pos = old.get("bytes", 0)
+    pos = old.get("bytes", start_at)
     limit = p.stat().st_size
     if pos > limit or pos < 0:
         raise ValueError("trajectory prefix truncated")

@@ -65,21 +65,32 @@ def _frame_digest(xyz, box):
     return digest.hexdigest()
 
 
-def _overlap_from_tail(path, start, trail, atoms, interval, read):
-    import mdtraj as md
+def _overlap_from_tail(path, start, trail, atoms, interval, read_stats):
+    from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
+    reader = {".xtc": XTCFile, ".trr": TRRFile}.get(Path(path).suffix.lower())
+    if reader is None:
+        raise ValueError("require XTC/TRR")
     pending = [row for row in trail if row[0] >= start]
-    with md.open(path, "r") as stream:
-        xyz, time, step, box = read(stream, len(pending), atoms)
-    for i, (expected_time, expected_step, expected_digest) in enumerate(pending):
-        if (
-            time[i] != expected_time
-            or (interval and step[i] != expected_step)
-            or expected_digest is None
-            or _frame_digest(xyz[i], box[i]) != expected_digest
-        ):
-            raise ValueError("conflicting overlap")
-    return len(pending)
+    with reader(path) as stream:
+        if stream.n_atoms != atoms:
+            raise ValueError("atom count mismatch in restart overlap")
+        for expected_time, expected_step, expected_digest in pending:
+            try:
+                frame = stream.read()
+            except (EOFError, OSError, StopIteration) as exc:
+                raise ValueError("conflicting overlap or truncated restart") from exc
+            if read_stats is not None:
+                read_stats["decoded_frames"] += 1
+            if (
+                frame.time != expected_time
+                or (interval and frame.step != expected_step)
+                or not getattr(frame, "hasx", True)
+                or expected_digest is None
+                or _frame_digest(frame.x, frame.box) != expected_digest
+            ):
+                raise ValueError("conflicting overlap")
+        return len(pending), stream._bytes_tell()
 
 
 def _check_tail(path, offset, read_stats=None):
@@ -137,6 +148,8 @@ def blocks(
             overlap = 0
             if previous is not None and first <= previous:
                 overlap = _overlap(md, history, f, first, atoms, chunk, step_interval, read)
+                if read_stats is not None:
+                    read_stats["overlap_reread_frames"] += overlap
             if overlap >= count:
                 raise ValueError("segment contributes no new frames")
             for i in range(overlap, count, chunk):
@@ -202,6 +215,7 @@ def _rolling(
     for i in range(begin, len(paths)):
         path = str(paths[i])
         offset = count = 0
+        overlap_end = 0
         first = None
         if i < len(history):
             _, offset, count, first, _ = history.pop()
@@ -215,7 +229,9 @@ def _rolling(
                     # A forward read can validate overlap before a torn tail
                     # even when the XDR index cannot enumerate that file.
                     if trail and start >= trail[0][0] and trail[-1][0] == previous:
-                        skip = _overlap_from_tail(path, start, trail, atoms, interval, read)
+                        skip, overlap_end = _overlap_from_tail(
+                            path, start, trail, atoms, interval, read_stats
+                        )
                         if read_stats is not None:
                             read_stats["overlap_fingerprint_frames"] += skip
                     else:
@@ -223,6 +239,8 @@ def _rolling(
                             skip = _overlap(
                                 md, history, stream, start, atoms, chunk, interval, read
                             )
+                        if read_stats is not None:
+                            read_stats["overlap_reread_frames"] += skip
                     offset = skip
             prior = {"interval": dt, "last_step": last}
             prefix_digest = None
@@ -235,11 +253,12 @@ def _rolling(
             None,
             prior,
             cursor,
-            skip,
+            skip if not overlap_end else 0,
             max_interval_ps,
             read_stats,
             frame_offset=offset + count,
             prefix_digest=prefix_digest,
+            start_at=overlap_end,
         ):
             times = batch[1]
             if first is None:
@@ -994,6 +1013,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         decoded_frames=0,
         hashed_prefix_bytes=prechecked_bytes,
         overlap_fingerprint_frames=0,
+        overlap_reread_frames=0,
     )
     segment_reads = []
     read_totals = dict.fromkeys(read_stats, 0)

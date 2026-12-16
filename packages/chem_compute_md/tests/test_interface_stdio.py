@@ -358,6 +358,7 @@ def test_router(tmp_path):
             opened = await stream(live_args)
             assert opened["pending_bytes"] > 0
             assert opened["recovery"]["overlap_fingerprint_frames"] == 2
+            assert opened["recovery"]["overlap_reread_frames"] == 0
             await stream(live_args | dict(extract=[5]), expected="error")
             reread = await stream(live_args | dict(resume_state=opened["resume_state"]))
             assert reread["recovery"]["decoded_frames"] == 0
