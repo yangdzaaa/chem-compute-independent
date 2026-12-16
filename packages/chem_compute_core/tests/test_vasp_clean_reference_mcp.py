@@ -100,6 +100,11 @@ def test_cached_replay(tmp_path):
         assert result == baseline
     next(cache.rglob("*.json")).write_text("broken")
     assert once(reuse_observations=True)["replay"]["hits"] == 2
+    next((cache / "vasp-convergence-v1").glob("*.json")).unlink()
+    recovered = once(reuse_observations=True, workers=2)
+    assert recovered.pop("replay")["hits"] == 2
+    assert recovered == baseline
+    assert once(reuse_observations=True)["replay"]["hits"] == 3
     args["analysis_parameters"]["tolerance_ev_per_atom"] = .01
     assert once(reuse_observations=True)["replay"]["hits"] == 0
     args["analysis_parameters"]["tolerance_ev_per_atom"] = .1
