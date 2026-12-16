@@ -14,7 +14,7 @@ def test_cross_stage_retry_and_reuse():
             fee=1,
         ),
         dict(system_id="dft", attempt=1, state="FAILED", prepared_s=5, fee=2),
-        dict(system_id="dft", attempt=2, state="RUNNING", prepared_s=8),
+        dict(system_id="dft", attempt=2, state="RUNNING", prepared_s=8, observed_s=12),
     ]
     options = dict(
         workflows=[dict(id="chain", stages=["md", "dft", "rates"], currency="CNY")],
@@ -41,7 +41,10 @@ def test_cross_stage_retry_and_reuse():
     assert chain()["elapsed_s"] is None
     assert chain()["total_fee"] is None
     assert chain()["fee_bounds"] == [3, None]
-    assert chain()["elapsed_s_bounds"] == [8, None]
+    assert chain()["elapsed_s_bounds"] == [11, None]
+    rows[-1]["observed_s"] = 6
+    assert fn(dict(tasks=rows, efficiency=options))["status"] == "BLOCK"
+    rows[-1]["observed_s"] = 12
     rows[-1].update(state="DONE", accepted=True, accepted_s=15, fee=3)
     rows.append(dict(rows[-1]))
     out = chain()

@@ -89,6 +89,25 @@ def test_recheck_external(batch, tmp_path):
     assert out["failed"] == 1 and out["reused"] == 0
 
 
+def test_interrupted_publication_retains_baseline(batch, tmp_path, monkeypatch):
+    import os
+
+    token = batch(items=[item("a"), item("b")])["snapshot_token"]
+    task = dict(since_token=token, changes=[item("a", 2.0)])
+
+    def interrupted(*_):
+        raise OSError("interrupted before publishing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupted)
+        assert batch(**task)["status"] == "BLOCK"
+    assert [p.name for p in (tmp_path / "bridge-snapshots").iterdir()] == [token + ".json"]
+    assert batch(since_token=token, changes=[])["reused"] == 2
+    recovered = batch(**task)
+    assert recovered["recomputed"] == recovered["reused"] == 1
+    assert recovered["rows"][0]["energy_sigma0_ev"] == 2.0
+
+
 def test_dependencies(batch):
     mid = dict(item("b"), depends_on=["a"])
     last = dict(item("c"), depends_on=["b"])

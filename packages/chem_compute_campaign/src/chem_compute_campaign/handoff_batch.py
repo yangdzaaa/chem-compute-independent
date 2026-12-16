@@ -70,6 +70,30 @@ def _delta(rows, current, since):
     )
 
 
+def _with_md_parent(item, source_id, by_id, parents):
+    if source_id not in parents or by_id[source_id].get("task_family") != "md_interface":
+        raise ValueError("md_parent_must_be_a_passing_md_interface_dependency")
+    if item.get("task_family") != "microkinetics":
+        raise ValueError("md_parent_requires_a_microkinetics_child")
+    handoff = item["handoff"]
+    selected = by_id[source_id]["handoff"]
+    if handoff.get("model") != "open" or "md_analysis" in handoff:
+        raise ValueError("md_parent_requires_open_network_without_inline_md_analysis")
+    handoff = dict(handoff, md_analysis=selected["md_analysis"])
+    if "periodic_state" in handoff:
+        state = handoff["periodic_state"]
+        if "selection" in state or "vasp" not in selected or selected.get("target") != "dft":
+            raise ValueError("periodic_state_requires_parent_static_selection")
+        if "assessment" in state and "vasp_result" in selected:
+            raise ValueError("provide_one_periodic_assessment")
+        selection = {k: v for k, v in selected.items() if k not in {"md_analysis", "vasp_result"}}
+        state = dict(state, selection=selection)
+        if "vasp_result" in selected:
+            state["assessment"] = selected["vasp_result"]
+        handoff["periodic_state"] = state
+    return dict(item, handoff=handoff)
+
+
 def replay(task, invoke):
     from .bridge_snapshot import Snapshot
 
@@ -113,6 +137,15 @@ def replay(task, invoke):
         graph[key] = deps
     fingerprints = {}
     upstream = {key for dependencies in graph.values() for key in dependencies}
+
+    def run(args):
+        child = args["task"]
+        if "md_from_task_id" in child:
+            child = _with_md_parent(
+                child, child["md_from_task_id"], by_id, child.get("_parent_digests", {})
+            )
+        return invoke({"task": child})
+
     for identifier in TopologicalSorter(graph).static_order():
         if identifier not in by_id:
             continue
@@ -125,7 +158,8 @@ def replay(task, invoke):
                     + str([k for k, v in parents.items() if v is None])
                 )
             bound = dict(item, _parent_digests=parents) if parents else item
-            result, hit = _evaluate(bound, invoke, task.get("refresh", False), snapshot)
+
+            result, hit = _evaluate(bound, run, task.get("refresh", False), snapshot)
             hits += int(hit)
         except (
             ValueError,

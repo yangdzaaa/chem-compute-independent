@@ -127,8 +127,6 @@ def propagate(runs, source, cfg, net, solve):
                 raise ValueError("observed_frame_boundaries_required")
             edges = [r.time_ps.index(b) for b in boundaries]
             trace = np.array([_local(md, f, index, cfg) for f in r.snapshots[edges[0] : edges[-1]]])
-            if trace.max() > cfg.max_mol_L:
-                raise ValueError("local_frame_outside_dilute_range")
             req = net.model_dump()
             dt = np.diff(r.time_ps)[edges[0] : edges[-1]] * 1e-12
             diag = {
@@ -146,8 +144,8 @@ def propagate(runs, source, cfg, net, solve):
                 produced = np.zeros(len(cfg.products))
                 for pair, h in zip(values, times, strict=True):
                     for label, c in zip(("C", "N"), pair, strict=True):
-                        req["species"][cfg.markers[label]]["activity"] = (
-                            float(c) / cfg.standard_mol_L
+                        req["species"][cfg.markers[label]]["activity"] = cfg.activity(
+                            label, float(c)
                         )
                     req["time_s"] = float(h)
                     out = solve(req, integrate_flux=True)
