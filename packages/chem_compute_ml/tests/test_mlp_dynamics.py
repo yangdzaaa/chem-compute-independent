@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+import io
+import json
+import math
+from copy import deepcopy
+from typing import ClassVar
+
+import numpy as np
+import pytest
+from ase import units
+from ase.calculators.calculator import Calculator, all_changes
+from ase.io import read
+from chem_compute_ml.mlip_comparison import mlip_compare_model_agreement
+from chem_compute_ml.mlp_dynamics import (
+    DynamicsRequest,
+    _run_segment,
+    run_mlp_dynamics,
+    trajectory_segment_extxyz,
+)
+from chem_compute_ml.mlp_fitting import fit_mlp, load_mlp_calculator, score_mlp_frames
+from chem_compute_ml.mlp_fitting_data import MlpError, digest, frame_from_force_reference
+
+from chem_compute_ml import local_worker
+
+GEOMETRY = {
+    "species": ["Si", "Si"],
+    "positions_angstrom": [[0, 0, 0], [2.5, 0, 0]],
+    "cell_angstrom": [[8, 0, 0], [0, 8, 0], [0, 0, 8]],
+    "pbc": [True, True, True],
+}
+
+
+def settings(**changes):
+    return {
+        "trajectory_id": "isolated-silicon-pair",
+        "parent_id": "independent-pair",
+        "geometry": deepcopy(GEOMETRY),
+        "ensemble": "nve",
+        "timestep_fs": 0.25,
+        "seed": 33,
+        "fixed_indices": [0],
+        "initial_momenta_ase": [[0, 0, 0], [0, 0, 0]],
+        "sample_stride": 2,
+        "candidate_stride": 3,
+        "max_active_force_ev_per_angstrom": 5,
+        "max_step_displacement_angstrom": 0.2,
+        "max_temperature_k": 4000,
+        "max_nve_drift_ev_per_mobile_atom": 5e-5,
+        **changes,
+    }
+
+
+class HarmonicPair(Calculator):
+    implemented_properties: ClassVar[list[str]] = ["energy", "forces"]
+
+    def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        delta = self.atoms.positions[1, 0] - 2.3
+        self.results = {
+            "energy": 0.75 * delta**2,
+            "forces": np.array([[0, 0, 0], [-1.5 * delta, 0, 0]]),
+        }
+
+
+def analytic_segment(request, steps, previous=None, calculator=None):
+    return _run_segment(
+        DynamicsRequest.model_validate(request),
+        HarmonicPair() if calculator is None else calculator,
+        "a" * 64,
+        {"ase": "fixture"},
+        ("synthetic",),
+        steps,
+        previous["checkpoint"] if previous else None,
+        previous["checkpoint_sha256"] if previous else None,
+        0,
+    )
+
+
+def test_nve_solution_and_drift_stop():
+    request = settings()
+    result = analytic_segment(request, 48)
+    assert result["status"] == "ok", result["stop"]
+    atom_mass = 28.085
+    period_argument = math.sqrt(1.5 / atom_mass) * 48 * request["timestep_fs"] * units.fs
+    x_exact = 2.3 + 0.2 * math.cos(period_argument)
+    assert result["last_good"]["geometry"]["positions_angstrom"][1][0] == pytest.approx(
+        x_exact, abs=3e-6
+    )
+    assert result["max_nve_abs_drift_ev_per_mobile_atom"] < 2e-6
+    request["max_nve_drift_ev_per_mobile_atom"] = 1e-10
+    stopped = analytic_segment(request, 10)
+    assert stopped["status"] == "stopped"
+    assert stopped["stop"]["code"] == "nve_energy_drift_exceeded"
+    assert stopped["stop"]["rejected_step"] == stopped["end_step"] + 1
+
+
+def test_displacement_and_backend_failure_preserve_last_accepted_state():
+    stopped = analytic_segment(
+        settings(max_step_displacement_angstrom=1e-10, sample_stride=1, candidate_stride=1), 5
+    )
+    assert stopped["stop"]["code"] == "step_displacement_limit_exceeded"
+    assert stopped["end_step"] == 0
+    assert stopped["relabel_candidates"] == []
+
+    class BrokenAfterOneStep(HarmonicPair):
+        calls = 0
+
+        def calculate(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 3:
+                raise RuntimeError("injected calculator failure")
+            super().calculate(*args, **kwargs)
+
+    request = settings(sample_stride=1, candidate_stride=1)
+    partial = analytic_segment(request, 5, calculator=BrokenAfterOneStep())
+    assert partial["stop"]["code"] == "backend_failure"
+    assert partial["end_step"] == 1
+    assert [row["step"] for row in partial["frames"]] == [0, 1]
+    assert [row["step"] for row in partial["relabel_candidates"]] == [1]
+    resumed = analytic_segment(request, 4, partial)
+    uninterrupted = analytic_segment(request, 5)
+    assert resumed["checkpoint"] == uninterrupted["checkpoint"]
+
+
+@pytest.fixture(scope="module")
+def silicon_model():
+    pytest.importorskip("chgnet")
+    frames = []
+    for index, distance in enumerate((2.30, 2.50, 2.75, 2.60)):
+        geometry = deepcopy(GEOMETRY)
+        geometry["positions_angstrom"][1][0] = distance
+        d = distance - 2.4
+        frames.append(
+            frame_from_force_reference(
+                {
+                    "geometry": geometry,
+                    "forces_ev_per_angstrom": [[0.4 * d, 0, 0], [-0.4 * d, 0, 0]],
+                    "force_basis": "raw",
+                },
+                source={
+                    "evidence_kind": "synthetic",
+                    "source_ref": f"silicon-fixture-{index}",
+                    "source_sha256": digest(["silicon-fixture", index]),
+                    "source_frame_index": 0,
+                    "source_version": "analytic.v1",
+                    "method_ref": "analytic-silicon-pair",
+                    "energy_reference": "zero-at-pair-equilibrium",
+                    "energy_kind": "total_energy",
+                    "electronic_converged": True,
+                },
+                energy_ev=0.2 * d**2,
+                frame_id=f"silicon-frame-{index}",
+                parent_id=f"silicon-parent-{index}",
+                trajectory_id=f"silicon-traj-{index}",
+                split="test" if index == 3 else "train",
+            )
+        )
+    result = fit_mlp(
+        {
+            "frames": frames,
+            "seed": 9,
+            "epochs": 8,
+            "learning_rate": 0.005,
+            "force_weight": 1,
+            "min_distance_angstrom": 1.5,
+        }
+    )
+    assert result["status"] == "ok", result
+    return result["artifact"], result["model_sha256"]
+
+
+@pytest.mark.parametrize("ensemble", ["nve", "nvt"])
+def test_production_segments_restart_and_seed(silicon_model, ensemble):
+    options = {}
+    if ensemble == "nvt":
+        options = {
+            "ensemble": "nvt",
+            "temperature_k": 240,
+            "initial_temperature_k": 180,
+            "initial_momenta_ase": None,
+            "friction_per_fs": 0.02,
+            "max_nve_drift_ev_per_mobile_atom": None,
+        }
+    request = settings(**options)
+    full = run_mlp_dynamics(request, *silicon_model, segment_steps=12)
+    first = run_mlp_dynamics(request, *silicon_model, segment_steps=5)
+    previous = json.loads(json.dumps(first["checkpoint"], allow_nan=False))
+    second = run_mlp_dynamics(
+        request,
+        *silicon_model,
+        segment_steps=7,
+        checkpoint=previous,
+        checkpoint_sha256=first["checkpoint_sha256"],
+    )
+    assert full["status"] == first["status"] == second["status"] == "ok", (full, first, second)
+    assert full["checkpoint"] == second["checkpoint"]
+    assert full["frames"] == first["frames"] + second["frames"]
+    assert full["relabel_candidates"] == first["relabel_candidates"] + second["relabel_candidates"]
+    for row in full["frames"]:
+        assert row["geometry"]["positions_angstrom"][0] == [0, 0, 0]
+        assert row["momenta_ase"][0] == [0, 0, 0]
+    if ensemble == "nvt":
+        different = run_mlp_dynamics({**request, "seed": 34}, *silicon_model, segment_steps=12)
+        assert (
+            different["checkpoint"]["positions_angstrom"]
+            != full["checkpoint"]["positions_angstrom"]
+        )
+        assert different["max_nve_abs_drift_ev_per_mobile_atom"] is None
+
+
+def test_checkpoint_and_request_tamper(silicon_model):
+    request = settings()
+    first = run_mlp_dynamics(request, *silicon_model, segment_steps=3)
+    checkpoint, sha = first["checkpoint"], first["checkpoint_sha256"]
+    tampered = deepcopy(checkpoint)
+    tampered["positions_angstrom"][1][0] += 0.1
+    rejected = run_mlp_dynamics(
+        request, *silicon_model, segment_steps=1, checkpoint=tampered, checkpoint_sha256=sha
+    )
+    assert rejected["code"] == "checkpoint_digest_mismatch"
+    rejected = run_mlp_dynamics(
+        {**request, "timestep_fs": 0.5},
+        *silicon_model,
+        segment_steps=1,
+        checkpoint=checkpoint,
+        checkpoint_sha256=sha,
+    )
+    assert rejected["code"] == "checkpoint_run_mismatch"
+    assert (
+        run_mlp_dynamics(settings(fixed_indices=[0, 1]), *silicon_model, segment_steps=1)["code"]
+        == "invalid_input"
+    )
+
+
+def test_candidate_export_feeds_hot_scoring_worker(silicon_model, tmp_path, monkeypatch):
+    request = settings()
+    segment = run_mlp_dynamics(request, *silicon_model, segment_steps=12)
+    candidates = segment["relabel_candidates"]
+    text = trajectory_segment_extxyz(segment, candidates_only=True)
+    altered = deepcopy(segment)
+    altered["relabel_candidates"][0]["geometry"]["positions_angstrom"][1][0] += 0.1
+    with pytest.raises(MlpError, match="segment_payload_digest_mismatch"):
+        trajectory_segment_extxyz(altered, candidates_only=True)
+    path = tmp_path / "candidates.extxyz"
+    path.write_text(text, encoding="utf-8")
+    exported = read(io.StringIO(text), "::", format="extxyz")
+    assert len(exported) == len(candidates) == 4
+    assert all(atom.info["label_status"] == "unlabeled" and atom.calc is None for atom in exported)
+    assert [atoms.info["candidate_id"] for atoms in exported] == [
+        row["candidate_id"] for row in candidates
+    ]
+    trajectory = read(io.StringIO(trajectory_segment_extxyz(segment)), ":", format="extxyz")
+    assert [atoms.info["md_step"] for atoms in trajectory] == list(range(0, 13, 2))
+    assert trajectory[-1].constraints[0].index.tolist() == [0]
+    np.testing.assert_allclose(
+        trajectory[-1].get_momenta(), segment["last_good"]["momenta_ase"], atol=1e-8
+    )
+
+    loads = []
+
+    def load(_):
+        loads.append(True)
+        return load_mlp_calculator(*silicon_model), "0.4.2"
+
+    # Supply the data-only loader at the existing worker's calculator factory.
+    monkeypatch.setattr(local_worker, "_calculator", load)
+    result = local_worker._evaluate(
+        {
+            "candidates": [
+                {"candidate_id": row["candidate_id"], "path": str(path), "frame": i}
+                for i, row in enumerate(candidates)
+            ],
+            "optimizer_id": "none",
+        }
+    )
+    assert loads == [True]
+    assert result["status"] == "ok"
+    assert [row["calculator_evaluations"] for row in result["records"]] == [1] * 4
+    direct = score_mlp_frames(*silicon_model, [row["geometry"] for row in candidates])
+    assert direct["loads"] == 1 and direct["successful_frames_per_second"] > 0
+    rows = []
+    for candidate, score, reference in zip(
+        candidates, result["records"], direct["records"], strict=True
+    ):
+        assert score["energy_ev"] == pytest.approx(reference["energy_ev"], abs=2e-7)
+        np.testing.assert_allclose(
+            score["forces_ev_per_angstrom"], reference["forces_ev_per_angstrom"], atol=2e-7
+        )
+        rows.append(
+            {
+                **score,
+                "status": "ok",
+                "model": silicon_model[1],
+                "comparison_group": candidate["comparison_group"],
+            }
+        )
+    ranked = mlip_compare_model_agreement({"result_rows": rows, "top_k": 2})
+    assert ranked["status"] == "ok", ranked
+    print(
+        f"Hot scoring {direct['successful_frames_per_second']:.1f} frames/s, "
+        f"MD {segment['steps_per_second']:.1f} steps/s, Torch {result['runtime_resources']['torch_num_threads']} thread"
+    )
