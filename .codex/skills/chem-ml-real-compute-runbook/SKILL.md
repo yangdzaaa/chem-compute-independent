@@ -68,6 +68,15 @@ Run the example with the fixture's aligned frames and original A/B/C plan. Repla
     "compact": true,
     "pair_plan": {
       "arms": {"C": "m2"},
+      "budget_comparisons": {
+        "CuNO": {"C": {
+          "priority": ["0", "1", "2"],
+          "budgets": [1, 3],
+          "cost_unit": "core-hour",
+          "target_recall": 0.5,
+          "candidate_costs": {"0": 1, "1": 2, "2": 3}
+        }}
+      },
       "holdout_metals": ["Cu"],
       "validity_rule": "intact",
       "allow_pending_references": true,
@@ -107,7 +116,7 @@ For exact duplicates, opt in with `duplicate_of` and the same `structure_sha256`
 
 Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT labels. With `sampling="stratified_srswor"`, preserve the seeded draw, candidate IDs, inclusion probabilities and `design_sha256`. For a recorded independent Bernoulli draw use `sampling="independent_bernoulli"` and give each candidate its declared inclusion probability and actual `sampled` flag. Inspect the ratio of Horvitz–Thompson totals and the conservative interval separately. The raw weighted estimate can fall outside the logical bounds from already observed labels. An empty realized stratum has no direct DFT support. Unknown minimum-energy targets still limit recall to bounds. Keep failed and missing labels in the pool with no validity value, and inspect `missing_planned_validation_ids` before estimating. A zero-probability row blocks inference from an incomplete pool.
 
-Use `budget_comparison` to replay a fixed priority order and declared candidate costs against the same DFT panel. A budget stops at the first unaffordable candidate. Define the order, costs and recall target before reading labels, then pin the returned design hash. The paired risk reduction bounds count candidates added between budgets using the same unresolved labels for both. Check per-stratum label coverage before interpreting the result. `first_target_budget` requires a fully observed Top-k reference.
+Use `budget_comparison` to replay a fixed priority order and declared candidate costs against the same DFT panel. In A/B/C replay supply the policy under `pair_plan.budget_comparisons[group][arm]` with one `candidate_costs` entry per candidate. These are forecast costs for that screening decision. Join measured retry costs and accepted outcomes downstream. A budget stops at the first unaffordable candidate. Define the order, costs and recall target before reading labels, then pin the returned design hash. The paired risk reduction bounds count candidates added between budgets using the same unresolved labels for both. Check per-stratum label coverage before interpreting the result. `first_target_budget` requires a fully observed Top-k reference.
 
 With incomplete references, `top_k_recall_gain_bounds` bounds the share of the same near-degenerate target set added by the higher budget. The bounds condition on enough valid references to define Top-k.
 
@@ -170,7 +179,7 @@ In an A/B/C comparison, include the zero-offset rigid score and the full relaxat
 
 For orientation or site-displacement decisions, each A/B/C origin can declare `endpoint_pose_limits` with `orientation_change_deg` and/or `site_migration_A`. A measured change above the limit or an unavailable measurement keeps the endpoint for review. The molecular identity and original-label eligibility remain available in the receipt.
 
-For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256, index SHA-256 and per-frame offsets. With `frame_range={offset,limit}`, use disjoint windows of up to 128 frames for a large trajectory. Candidate IDs keep the source frame indices. Rankings in each receipt apply to its window. Verify the source and weight fingerprints before comparing across windows. A matching checkpoint reuses unchanged geometries.
+For local scores use `compact=true, atomic_archive=true` and keep the returned archive SHA-256, index SHA-256 and per-frame offsets. With `frame_range={offset,limit}`, use disjoint windows of up to 128 frames for a large trajectory. Candidate IDs keep the source frame indices. Rankings in each receipt apply to its window. Standard `.extxyz` window reads reuse offsets bound to the source SHA-256 within one server process. Use a preview's `input_sha256` for `expected_input_sha256` on each window. If the file digest changes, confirm the intended source and use its new digest on retry. Matching scoring checkpoints reuse unchanged geometries after restarts or single-frame edits. Verify the source and weight fingerprints before comparing across windows.
 
 ```json mcp=mlip_score_structure case=frame_window
 {
@@ -178,6 +187,7 @@ For local scores use `compact=true, atomic_archive=true` and keep the returned a
   "tool": "mlip_score_structure",
   "arguments": {
     "structure": "trajectory.extxyz",
+    "expected_input_sha256": "<source SHA-256 from the preview>",
     "execution_site": "local",
     "weight_ref": "chgnet-0.3.0",
     "dry_run": false,
@@ -195,6 +205,10 @@ Read a bounded page of ordered Cartesian positions in Å and raw/active forces i
 Add `candidate_id` and the archive index hash for a page relative to one frame. The page stops at that frame's end. `evaluated_thread_counts` describes the actual Torch thread counts for the underlying evaluations, including reused frames. A fully cached worker leaves its current Torch thread count unknown because it does not load a calculator.
 
 Use `result_view="summary"` for a long panel. It returns per-model counts, detail hashes and archive receipts, plus a separate hashed detail file for joint agreement. To combine heterogeneous candidates, declare one `candidate_groups` entry per frame in the selected window. Each group uses a common composition, periodicity and constraint definition, including species order for constrained frames. All groups must share a calculator recipe and electronic state. Relative energies use the minimum within each group. A group with one candidate supports a force comparison and has no cross-model ranking. If a group mixes incompatible inputs, correct its group assignments and repeat with the same checkpoint setting.
+
+The example uses a Materials Project–trained SevenNet-0 checkpoint and the smaller MatterSim v1 checkpoint. Treat mixed-metal and adsorption scores as screening observations. MatterSim's model card calls for fine-tuning for quantitative surface, interface and long-range use. Independent same-geometry references and explicit electronic-state evidence are needed to qualify force-based decisions. [SevenNet paper](https://arxiv.org/abs/2402.03789) · [MatterSim model card](https://github.com/microsoft/mattersim/blob/main/MODEL_CARD.md)
+
+If ExtXYZ carries electronic metadata passed to a calculator, declare the matching charge, multiplicity or field in the request. Correct a conflicting declaration at its source or score it separately with a supported model. Periodic charge, spin and field support are checked on selection.
 
 ```json mcp=mlip_score_structure case=grouped_summary
 {
@@ -215,9 +229,9 @@ Use `result_view="summary"` for a long panel. It returns per-model counts, detai
 }
 ```
 
-Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. Subsequent steps use the requested optimizer and forces.
+Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. After interruption, repeat the same request to reuse completed frame checkpoints and recreate the remaining frames from their original inputs. Subsequent relaxation steps use the requested optimizer and forces.
 
-Inspect `zero_crossing_brackets_A` for intervals of flat zero force and `boundary_candidate_ids` for the lowest-energy grid edges. The force sign must reverse across a bracket. A boundary minimum calls for an extended grid or explicit DFT review. The constrained force column uses the allowed Cartesian displacement subspace for direct-coordinate fixing. An incomplete bond graph anywhere along a relaxation leaves trajectory identity unverified unless a change is observed in two comparable frames.
+Inspect `zero_crossing_brackets_A` for intervals of flat zero force and `boundary_candidate_ids` for the lowest-energy grid edges. The force sign must reverse across a bracket. A boundary minimum calls for an extended grid or explicit DFT review. The constrained force column uses the allowed Cartesian displacement subspace for direct-coordinate fixing. If a probe moves a fixed coordinate, `constraint_compatible=false` and `max_fixed_fractional_shift` identify the affected point. Keep it as a hypothetical score and correct the pose or mask before using it as a DFT start. In a coadsorbate scan, inspect `physical_agreement[].rigid_fragments` and the associated `opposite_normal_ids`. A net force near zero can hide forces that reverse on individual fragments. An incomplete bond graph anywhere along a relaxation leaves trajectory identity unverified unless a change is observed in two comparable frames.
 
 Use `atomic_delta_page` for two receipts with the same scoring scope and candidate IDs. Supply both archive and index hashes. A change means positions, raw forces or projected forces differ in the stored Cartesian vectors. Use the reported candidate ID with `atomic_detail_page` to verify and read the underlying block. `limit=0` returns just the count.
 
@@ -259,7 +273,7 @@ Use `atomic_delta_page` for two receipts with the same scoring scope and candida
 
 ## Preoptimization Handoff
 
-For a local adsorption screen use `mlip_runtime_profile(execution_site="local",live_probe=true)` to check weight digests. This does not load calculators. In `mlip_score_structure` or `mlip_relax_short` pass `threads`, `checkpoint=true` and, for large responses, `compact=true` (read `details_path` and verify `details_sha256`). Set `adsorption` with zero-based `adsorbate_indices`, optional `layers` from bottom to top, `surface_indices`, outward `normal`, `axis` and `site_A`. Supply project-specific `ranges` keyed by sorted element pair, such as Cu-O, as [lower,upper] in distance / ASE covalent radii sum. Per-index `pair_ranges` override the pair rule. Use reviewed force `limits` for normal, parallel, internal and slab (eV/Å) and torque_eV. Unspecified chemistry remains unverified. Use one molecule per rigid decomposition.
+For a local adsorption screen use `mlip_runtime_profile(execution_site="local",live_probe=true)` to check weight digests. This does not load calculators. In `mlip_score_structure` or `mlip_relax_short` pass `threads`, `checkpoint=true` and, for large responses, `compact=true` (read `details_path` and verify `details_sha256`). Set `adsorption` with zero-based `adsorbate_indices`, optional `layers` from bottom to top, `surface_indices`, outward `normal`, `axis` and `site_A`. Supply project-specific `ranges` keyed by sorted element pair, such as Cu-O, as [lower,upper] in distance / ASE covalent radii sum. Per-index `pair_ranges` override the pair rule. Use reviewed force `limits` for normal, parallel, internal and slab (eV/Å) and torque_eV. Unspecified chemistry remains unverified. For coadsorption, partition all adsorbate indices with `fragments`. The detailed forces give each fragment's net and torque about its own center of mass in both force bases. A far-field plateau also requires weak forces on every fragment when they are declared.
 
 Compare several verified weights in one local `mlip_score_structure` call using ordered `weight_refs` instead of a single weight, with the same geometry, explicit thread count, checkpoints and compact output. Report model failures separately. Compare aligned forces and within-model candidate rankings. Keep divergent endpoints and do not pool absolute energies across models.
 
@@ -290,6 +304,8 @@ dissociated or proton-transferred endpoints under their observed identity; exclu
 them only from a requested intact-state branch, not from unrelated reaction studies
 or valid nonequilibrium training data. Do not force a target identity by silently
 freezing its bond. Early identity stopping is used only when requested/configured.
+
+If the trajectory records dissociation followed by recombination, check `endpoint_graph_matches_initial` together with the event sequence. Preserve the altered trajectory even when its final bond graph returns to the starting graph. Check `endpoint_contact_state` separately from the molecular graph. Fragment image clearance uses the source's periodic in-plane axes and is unknown when neither axis is periodic. For a mapped DFT endpoint with partially fixed axes, provide the common `mask_basis`. Endpoint energy drops and independent identity flags require verified electronic conditions.
 
 ## Local batches and paired screening
 

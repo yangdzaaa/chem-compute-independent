@@ -39,6 +39,20 @@ def test_multidentate_periodic_contacts():
     assert describe(a, policy)["lost_contacts"] == [[3, 1]]
 
 
+def test_fragment_images_honor_nonperiodic_surface_axis():
+    atoms = sample()
+    atoms.set_cell([6, 3, 12])
+    atoms.pbc = [True, False, False]
+    atoms.positions[2], atoms.positions[3] = [1, 0.1, 2], [1, 2.9, 2]
+    result = describe(atoms, dict(policy, fragments=[[2], [3]]))
+    assert result["image_min_A"] == pytest.approx(6)
+    assert result["fragment_clearance"]["between_min_A"] == pytest.approx(2.8)
+    atoms.pbc = False
+    result = describe(atoms, dict(policy, fragments=[[2], [3]]))
+    assert result["fragment_clearance"]["self_image_A"] == [None, None]
+    assert result["image_min_A"] is None
+
+
 @pytest.mark.parametrize(
     "forces", [[[0, 0, 1], [0, 0, -1]], [[1, 0, 0], [-1, 0, 0]], [[0, 0, 0], [0, 0, 0]]]
 )
@@ -67,6 +81,7 @@ def test_partial_direct_projection_keeps_periodic_pure_couple():
 
     atoms = sample()
     atoms.set_constraint(FixScaled(2, mask=[True, False, True]))
+    assert type(describe(atoms, policy)["free_dof"]) is int
     atoms.positions[3] += atoms.cell[1]
     forces = np.array([[0, 0, 0], [0, 0, 0], [0, 3, 0], [0, -3, 0]], float)
     report = force_metrics(atoms, policy, forces)
@@ -110,6 +125,12 @@ def test_scan_curvature_contact_and_budget():
     assert result["local_minima"][0]["candidate_for_review"]
     assert result["local_minima"][0]["well_depth_eV"] is None
     assert result["repulsive_side_onset_offsets_A"] is None
+    rows[1].update(scan_constraint_compatible=False, scan_fixed_fractional_shift=0.01, candidate_id="frozen")
+    conflict = evaluate_scan(rows, scan)
+    assert conflict["points"][1]["constraint_compatible"] is False
+    assert not conflict["local_minima"][0]["candidate_for_review"]
+    assert "frozen" in conflict["retain_alternatives"]
+    rows[1]["scan_constraint_compatible"] = True
     rows[1]["force_metrics"]["raw"]["parallel"] = [1, 0, 0]
     review = evaluate_scan(rows, {**scan, "repulsion_eV_A": 0.2, "lateral_limit_eV_A": 0.5})
     assert review["repulsive_side_onset_offsets_A"] == pytest.approx([-0.05])
@@ -333,6 +354,56 @@ def test_rigid_moments_against_direct_sum():
     ) == pytest.approx(forces[2:])
 
 
+def test_coadsorbate_plateau_rejects_opposing_fragment_forces():
+    from chem_compute_ml.adsorption_scan import evaluate_scan
+
+    atoms = sample()
+    rules = dict(policy, fragments=[[2], [3]], required_contacts=[])
+    bound = describe(atoms, rules)
+    detached = atoms.copy()
+    detached.positions[2:, 2] += 4
+    far = describe(detached, rules)
+    forces = [[0, 0, 0], [0, 0, 0], [0, 0, 1], [0, 0, -1]]
+    metrics = force_metrics(detached, rules, forces)
+    assert metrics["raw"]["net"] == [0, 0, 0]
+    assert [frag["raw"]["normal"] for frag in metrics["fragments"]] == [1, -1]
+    assert [frag["raw"]["torque_eV"] for frag in metrics["fragments"]] == [[0, 0, 0]] * 2
+    rows = [
+        dict(candidate_id=str(i), energy_ev=energy, adsorption=geometry, force_metrics=metrics)
+        for i, (energy, geometry) in enumerate(zip([0, -1, 0, 0], [bound, bound, far, far], strict=True))
+    ]
+    scan = dict(offsets_A=[-1, 0, 1, 2], budget=4,
+                plateau=dict(points=2, spread_eV=0.01, max_force_eV_A=0.1))
+    report = evaluate_scan(rows, scan)
+    assert report["plateau"]["checks"]["weak_net_force"]
+    assert not report["plateau"]["checks"]["weak_fragment_forces"]
+    assert report["plateau"]["status"] == "unsupported"
+
+
+def test_joint_coadsorbate_retains_conflicting_fragments_under_net_cancellation():
+    from chem_compute_ml.mlip_comparison import joint_score_agreement
+
+    atoms = sample()
+    rules = dict(policy, fragments=[[2], [3]])
+    models = []
+    for model, sign in (("plus", 1), ("minus", -1)):
+        forces = [[0, 0, 0], [0, 0, 0], [0, 0, sign], [0, 0, -sign]]
+        record = dict(candidate_id="pair", geometry_sha256="geometry", constraints_sha256="constraints",
+                      energy_ev=0, adsorption=describe(atoms, rules), forces_ev_per_angstrom=forces,
+                      force_metrics=force_metrics(atoms, rules, forces))
+        models.append(dict(status="ok", input_sha256="fixture", weight_ref=model, records=[record]))
+    result = joint_score_agreement(models, dict(dry_run=False, force_floor_eV_A=0.1))
+    panel, = result["physical_agreement"]
+    assert panel["agreement"]["net_normal_sign"] is None
+    assert panel["fragment_force_comparison"] == "compared"
+    assert all(f["active"]["opposite_normal_signs"] for f in panel["rigid_fragments"])
+    assert result["opposite_normal_ids"] == ["pair"]
+    models[1]["records"][0]["force_metrics"].pop("fragments")
+    (drift,) = joint_score_agreement(models, dict(dry_run=False))["physical_agreement"]
+    assert drift["fragment_force_comparison"] == "fragment_partition_mismatch"
+    assert drift["advice"] == "retain_alternatives_for_dft"
+
+
 def test_incompatible_material(monkeypatch):
     from chem_compute_ml import local_catalog
 
@@ -395,6 +466,10 @@ def test_hydroxylamine_and_proton_transfer():
     health = trajectory(a, b, p, [])
     assert health["identity"] == "changed"
     assert health["events"][0]["broken"] == [[1, 2]]
+    rejoined = trajectory(a, a, p, [{"positions": b.positions}])
+    assert [step["changes"] for step in rejoined["events"]] == [["dissociation"], ["recombination"]]
+    assert rejoined["endpoint_graph_matches_initial"]
+    assert not rejoined["retain_original_label"]
     b.positions[4] = [2.9, -1, 2]
     assert "possible_proton_transfer" in trajectory(a, b, p, [])["events"][0]["changes"]
 
