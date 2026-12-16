@@ -91,3 +91,26 @@ def test_native_zero_exit_without_convergence_is_failed(native_installation, mon
     result = conformers.prepare_conformers({**request, "dry_run": False})
     assert result["status"] == "failed"
     assert result["blockers"] == ["xtb_optimization_not_converged"]
+    assert result["stages"][0]["exit_code"] == 0
+    assert result["process_started"]
+
+
+def test_crest_timeout_preserves_completed_xtb_stage(native_installation, monkeypatch):
+    from pathlib import Path
+
+    request, atoms = native_installation
+
+    def run(command, *, cwd, timeout, **kwargs):
+        if "--opt" in command:
+            write(cwd / "xtbopt.xyz", atoms)
+            return subprocess.CompletedProcess(command, 0, "GEOMETRY OPTIMIZATION CONVERGED", "")
+        raise subprocess.TimeoutExpired(command, timeout, output=b"CREST partial output")
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    result = conformers.prepare_conformers({**request, "dry_run": False})
+    assert result["blockers"] == ["crest_timeout"]
+    xtb, crest = result["stages"]
+    assert xtb["exit_code"] == 0
+    assert crest["exit_code"] is None and crest["timed_out"]
+    assert "CREST partial output" in Path(crest["log"]).read_text()
+    assert not (Path(result["workdir"]) / "candidates.extxyz").exists()

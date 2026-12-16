@@ -212,6 +212,8 @@ Report the requested operation and useful result, applicable technical checks, a
 
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
+同一 Gaussian 段若依次打印两组相反方向的点号、各自起点与完成标志，可给两方向填写相同段号。返回的 `path_direction` 标明所用方向。缺完成标志或第二方向缺起点时，回查原输出，必要时准备独立方向的运行。
+
 QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个零基 `atom_maps`，让三段遵循反应物原子顺序。若路由同时指定 TS、另一种 QST 或检查点几何，修正路由后重跑本地输入准备。下例只生成输入。
 
 ```json mcp=gaussian_render_qst3 case=mapped_cartesian
@@ -245,6 +247,10 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 完整摘要可经 `export_data` 导出 XLSX，Geometry 和 Vibrations 页用 `output` 对应 Outputs 的行号。振动行号以所选段为起点；需要断定该结构对应驻点频率时，继续用驻点分析检查。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
 `io.read_bytes` 记录读取的源字节。`inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。证据需要额外从源文件回读时，`final_review_bytes` 给出这部分读量。普通文件增长仍核对完整前缀。正在写入的文件出现 `source_changed_during_analysis_read` 时，待本次写入结束后单独重试。
+
+同段已确认的扫描点可在 `progress.last_confirmed_scan_point` 回查。后续扫描出现点号但缺该次汇总时，仍保留过去的点作为观察，整段摘要返回 `incomplete_scan_summary`。
+
+大文件小幅增长且当前作业仍未结束时，只对新行更新进度。源前缀仍按字节核对。正常终止后再审查同段完整科学量，可对照 `inline_review_bytes` 与 `review_scanned_bytes`。
 
 Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已配置后端和产物摘要，直接复用完整结果。若外置 launcher 依赖独立的 settings 目录，本地隔离 MCP 启动时需要让同一目录通过 `Multiwfnpath` 可见，尤其是需要验证实际密度截断的 RDG。原子电荷用 `family="wavefunction"`、`native_operation="run"` 及 `parameters={"kind":"charges","method":"hirshfeld"}`。
 
@@ -285,6 +291,8 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 ```
 
 NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原子索引、元素和参考物名称。核对 Sticks 中主值均值和各向同性屏蔽值。`residual` 为计算值减参照值。QST2/3 的 `coordinates` 给反应物，`sections` 给产物及可选猜测，`atom_maps` 每段按目标顺序列出零基源行。xTB 的 `export_molden=true` 绑定 CREST 前的 `xtbopt.xyz`。
+
+用 `gaussian_prepare_conformers` 执行本地构象准备时，超时或原生程序失败仍返回已执行步骤的 `stages` 与日志摘要。若 CREST 超时，先核对同次 xTB 是否完成及对应输入摘要，再为重跑选择新的工作目录。超时的 CREST 步没有退出码，其日志可包含部分输出。
 
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
 

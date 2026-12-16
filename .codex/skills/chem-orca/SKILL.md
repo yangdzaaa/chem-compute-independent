@@ -25,6 +25,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 同位素反应按[分子自由能与 IRC 核验](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)检查两条路径。恢复末态前核对原输入、引用的坐标文件和回收输出的身份。预览新任务，检查来源和原子顺序，保留父任务。
 
+末态恢复需要能绑定父输入的单作业输出。若出现 `orca_final_geometry_requires_single_job_output`，先查各段的输入与坐标证据，再用核对过的几何新建输入。复合输出的末段可能属于另一个计算任务。
+
 使用本机 Multiwfn 比较两份波函数的原子电荷时，先查已注册的分析入口及其能力。在支持 `operation="multiwfn"` 的分析服务中选 `family="crosscheck"`，提供 `parameters.sources`、相同电荷定义和 `charge_comparisons`。每对用从零开始的 `left`、`right` 标识来源，用 `right_atom_map` 指定左侧原子在右侧的对应索引。仅解释 `status="compared"` 的逐原子 `delta_e`，总差为零仍可能发生局部电荷重排。电荷表要求连续的一基原子序号。提交电子数、自旋或几何证据时，电荷元素还需与波函数顺序一致。映射重复、元素不符或来源变更时，先重新核对坐标与摘要。
 
 使用 `source_descriptor.sourceRevision` 绑定单份波函数。相同输入和有效产物可通过 `analysis_reused` 确认复用。计算 Mayer 键级可用 `family="wavefunction"`、`native_operation="run"` 和 `parameters={"kind":"bond-orders","method":"mayer"}`，并验证来源的电子布居和原子顺序。
@@ -60,6 +62,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 约束扫描先看 `progress.scan_energy_count` 与 `last_confirmed_scan_point`。若该点的标题附有坐标，`coordinates` 保留打印原子序号及单位，键长为 Å，角度和二面角为度。扫描段返回 `orca_relaxed_scan_requires_point_qualification` 时，结合项目设定的网格核对每点的收敛与能量。
 
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取项目内 ORCA 6 电偶极吸收表，保留初态和根编号。eV 与 cm⁻¹ 相互冲突、初态混合或谱线行不完整时，核对对应日志段后重试。展宽为 0.1 eV。
+
+`printed_wavenumber_cm1` 保留原表的波数，可在 XLSX 的 Sticks 页与原始波长、振子强度及 eV 值交叉核对。用热化学结果加权时，程序以给定温度、简并度和 G 复核布居。Raman 展宽的强度温度须与所选布居温度一致。
 
 ```json mcp=visualization_molecular_analysis case=uv_vis
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"run.out","method":"B3LYP","basis":"def2-SVP","kind":"uv_vis","fwhm":0.1,"expected_roots":[1,2]}]}}}

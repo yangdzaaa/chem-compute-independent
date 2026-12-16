@@ -1,6 +1,7 @@
 """Read one Gaussian path direction or a minimum in one output segment."""
 
 import re
+from itertools import groupby, pairwise
 
 from chem_compute_core.molecular_irc import printed_path_frames
 
@@ -114,26 +115,36 @@ def endpoint_record(segment, role):
     if role in ("forward", "reverse"):
         if re.search(r"\bModRedundant\b|\bReadFreeze\b", route, re.I):
             raise ValueError(role + "_unconstrained_irc_required")
-        points = evidence[f"irc_{role}_point_numbers"]
-        marks = list(re.finditer(r"(?i)Point Number\s+(\d+)\s+in\s+(?:FORWARD|REVERSE)", segment))
+        marks = list(re.finditer(r"(?i)Point Number\s+(\d+)\s+in\s+(FORWARD|REVERSE)", segment))
         completions = list(re.finditer(r"reaction path calculation complete", segment, re.I))
-        other = "reverse" if role == "forward" else "forward"
+        groups = [(direction, list(group)) for direction, group in groupby(marks, lambda m: m[2].lower())]
+        directions = [direction for direction, _ in groups]
         if (
-            len(points) < 2
-            or evidence[f"irc_{other}_points"]
+            role not in directions
+            or len(directions) != len(set(directions))
             or evidence["irc_unfinished_directions"]
-            or len(completions) != 1
-            or len(frames) < len(points)
-            or points != [int(m[1]) for m in marks]
-            or points[-1] - points[0] + 1 != len(points)
-            or completions[0].start() < marks[-1].end()
+            or len(completions) != len(groups)
         ):
             raise ValueError(role + "_incomplete_or_mixed_path")
-        record["frames"] = printed_path_frames(
-            frames, [header.start() for header in headers], [mark.end() for mark in marks],
-            completions[0].start(), role,
-        )
-        record["points"] = points
+        start = 0
+        for (direction, group), end in zip(groups, completions, strict=True):
+            points = [int(mark[1]) for mark in group]
+            if (
+                len(points) < 2 or start > group[0].start() or end.start() < group[-1].end()
+                or any(b != a + 1 for a, b in pairwise(points))
+            ):
+                raise ValueError(role + "_incomplete_or_mixed_path")
+            if direction == role:
+                selected = [(frame, header.start()) for frame, header in zip(frames, headers, strict=True)
+                            if start <= header.start() < end.start()]
+                record["frames"] = printed_path_frames(
+                    [frame for frame, _ in selected], [offset for _, offset in selected],
+                    [mark.end() for mark in group], end.start(), role,
+                )
+                record["points"] = points
+                if len(groups) == 2:
+                    record["path_direction"] = direction
+            start = end.end()
     else:
         opt = 0 if role == "frequency" else segment.rfind("Optimization completed.")
         if role != "frequency" and (

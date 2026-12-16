@@ -241,6 +241,8 @@ class OrcaProjectEngine(NativeProjectEngine):
     ) -> dict[str, bytes]:
         name = Path(arguments["input_file"]).name
         parsed = parse_output(output)
+        if parsed.get("current_segment", {}).get("segment_count", 1) != 1:
+            raise ValueError("orca_final_geometry_requires_single_job_output")
         data = parsed["cclib"].get("data", {})
         if not parsed["source_unchanged"] or not data.get("atomcoords"):
             raise ValueError("orca_complete_final_geometry_unavailable")

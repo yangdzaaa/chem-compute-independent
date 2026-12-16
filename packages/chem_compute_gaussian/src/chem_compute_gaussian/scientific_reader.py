@@ -12,7 +12,7 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v14"
+VERSION = "gaussian.scientific-reader.v15"
 
 
 def _summary_thermochemistry(parsed):
@@ -36,7 +36,9 @@ def _accepted_energy(parsed, level):
     if not parsed["normal_termination"] or parsed["error_termination"]:
         raise ValueError("complete_gaussian_output_required")
     family = parsed["family_evidence"]
-    if family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"]):
+    if family.get("scan_pending") or (
+        family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"])
+    ):
         raise ValueError("incomplete_scan_summary")
     if family.get("counterpoise_detected"):
         energies = {"CP": family.get("counterpoise_corrected_energy_hartree")} if family.get("bsse_energy_hartree") is not None else {}

@@ -141,6 +141,19 @@ def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkey
     assert geometry["positions"][1][2] == 0.75
 
 
+def test_final_geometry_recovery_rejects_ambiguous_compound_parent(monkeypatch, tmp_path):
+    import chem_compute_orca.project_engine as module
+
+    monkeypatch.setattr(module, "parse_output", lambda path: {
+        "current_segment": {"segment_count": 2}, "source_unchanged": True,
+        "cclib": {"status": "ok", "data": {"atomcoords": [[[0, 0, 0], [0, 0, 0.75]]]}}
+    })
+    with pytest.raises(ValueError, match="orca_final_geometry_requires_single_job_output"):
+        OrcaProjectEngine(None).final_geometry_inputs(
+            {"h2.inp": INPUT}, tmp_path / "h2.out", {"input_file": "h2.inp"},
+        )
+
+
 def test_restart_rejects_wrong_state_and_missing_or_empty_dependencies(monkeypatch, tmp_path):
     import chem_compute_orca.project_engine as module
 

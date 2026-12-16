@@ -100,7 +100,8 @@ def summaries(service, request):
             row.update(status="blocked", reason=str(exc))
         return row
 
-    unique = {identity(spec): spec for spec in sources}
+    source_keys = [identity(spec) for spec in sources]
+    unique = dict(zip(source_keys, sources, strict=True))
     operations = {}
     operation_keys = {}
     for key, spec in unique.items():
@@ -115,7 +116,7 @@ def summaries(service, request):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         parsed = dict(zip(operations, pool.map(parse, operations.values()), strict=True))
     records = {key: projection(spec, parsed[operation_keys[key]]) for key, spec in unique.items()}
-    rows = [records[identity(spec)] for spec in sources]
+    rows = [records[key] for key in source_keys]
     science = [{k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")} for row in rows]
     analysis_id = identity(science)
     if page is not None or prior is not None:

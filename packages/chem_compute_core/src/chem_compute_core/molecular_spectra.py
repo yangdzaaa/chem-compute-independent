@@ -190,6 +190,7 @@ def _orca_transitions(text):
                     initial_state=initial,
                     symmetry=symmetry or None,
                     energy_ev=energy,
+                    printed_wavenumber_cm1=num(wavenumber),
                     wavelength_nm=num(nm),
                     f=num(intensity),
                 )
@@ -200,6 +201,7 @@ def _orca_transitions(text):
                 dict(
                     root=int(root),
                     energy_ev=num(wavenumber) * WAVENUMBER_EV,
+                    printed_wavenumber_cm1=num(wavenumber),
                     wavelength_nm=num(nm),
                     f=num(intensity),
                 )
@@ -213,6 +215,7 @@ def _orca_transitions(text):
                     dict(
                         root=int(root),
                         energy_ev=num(wavenumber) * WAVENUMBER_EV,
+                        printed_wavenumber_cm1=num(wavenumber),
                         wavelength_nm=num(nm),
                         f=0.0,
                         strength_evidence="printed_spin_forbidden",
@@ -227,14 +230,14 @@ def transitions(text, gaussian):
     rows = []
     if gaussian:
         pattern = rf"(?m)^\s*Excited State\s+(\d+):\s+(\S+)\s+({N})\s+eV\s+({N})\s+nm\s+f=\s*({N})"
+        configuration = re.compile(rf"[ \t]*(\d+[AB]?)\s*->\s*(\d+[AB]?)\s+({N})")
         for hit in re.finditer(pattern, text):
             root, sym, e, nm, f = hit.groups()
             configs = []
-            for line in text[hit.end() :].splitlines()[1:]:
-                m = re.match(rf"\s*(\d+[AB]?)\s*->\s*(\d+[AB]?)\s+({N})", line)
-                if not m:
-                    break
+            newline = text.find("\n", hit.end())
+            while newline >= 0 and (m := configuration.match(text, newline + 1)):
                 configs.append((abs(num(m[3])), m[1] + "->" + m[2]))
+                newline = text.find("\n", m.end())
             configs.sort(reverse=True)
             dominant = (
                 configs[0][1]
@@ -503,17 +506,17 @@ def weighted_spectrum(request, rows, read):
                 )
             ):
                 raise ValueError("spectral_temperature_conformer_inventory_mismatch")
-            t = report["conditions"].get("temperature_k")
-            if not finite(t) or t <= 0 or len(conformers) != ensemble["requested"]:
-                raise ValueError("complete_temperature_population_required")
-            minimum = min(conf["g_hartree"] for conf in conformers.values())
-            beta = physical_constants["Hartree energy"][0] / (Boltzmann * t)
-            exponents = [math.log(conf["degeneracy"]) - beta * (conf["g_hartree"] - minimum)
-                         for conf in conformers.values()]
-            partition = logsumexp(exponents)
-            if any(not math.isclose(conf["weight"], math.exp(log_weight - partition), rel_tol=0, abs_tol=1e-10)
-                   for conf, log_weight in zip(conformers.values(), exponents, strict=True)):
-                raise ValueError("spectral_temperature_population_mismatch")
+        t = report["conditions"].get("temperature_k")
+        if not finite(t) or t <= 0 or not conformers or len(conformers) != ensemble["requested"]:
+            raise ValueError("complete_temperature_population_required")
+        minimum = min(conf["g_hartree"] for conf in conformers.values())
+        beta = physical_constants["Hartree energy"][0] / (Boltzmann * t)
+        exponents = [math.log(conf["degeneracy"]) - beta * (conf["g_hartree"] - minimum)
+                     for conf in conformers.values()]
+        partition = logsumexp(exponents)
+        if any(not math.isclose(conf["weight"], math.exp(log_weight - partition), rel_tol=0, abs_tol=1e-10)
+               for conf, log_weight in zip(conformers.values(), exponents, strict=True)):
+            raise ValueError("spectral_temperature_population_mismatch")
         bindings = request["members"]
         if (
             not bindings
@@ -530,9 +533,7 @@ def weighted_spectrum(request, rows, read):
         first = rows[bindings[0]["case"]]
         if first["status"] != "available" or first["parameters"]["normalize"]:
             raise ValueError("available_unnormalized_spectrum_required")
-        if first["kind"] == "raman" and anchor is not report and (
-            first["parameters"]["temperature_k"] != report["conditions"]["temperature_k"]
-        ):
+        if first["kind"] == "raman" and first["parameters"]["temperature_k"] != t:
             raise ValueError("raman_intensity_requires_target_population_temperature")
         contributions = []
         for member in bindings:
