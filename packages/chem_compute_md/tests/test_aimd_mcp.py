@@ -71,6 +71,7 @@ def _vasp(project):
 <structure><crystal><varray name="basis">{basis}</varray></crystal>
 <varray name="positions"><v>0.5 0 0</v></varray></structure>
 <varray name="forces"><v>0.1 -0.2 0.3</v></varray>
+<varray name="stress"><v>10 1 2</v><v>1 20 3</v><v>2 3 30</v></varray>
 </calculation>
 </modeling>""")
     outcar.write_text(
@@ -117,7 +118,10 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
     _cp2k(outside, [0])
     (project / "link.xyz").symlink_to(outside)
     label_segment = _vasp(project)
-    segments = [_segment(first, last=2), _segment(restart, last=2, step_offset=2, time_offset_fs=2)]
+    segments = [
+        _segment(first, last=2, trajectory_id="mother-1"),
+        _segment(restart, last=2, step_offset=2, time_offset_fs=2, trajectory_id="mother-1"),
+    ]
 
     async def run():
         async with _router(project) as client:
@@ -294,6 +298,10 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                     "bind",
                     **spec,
                     labels=[dict(loc, source_to_label_atom_index=[0])],
+                    mlp_backfill={
+                        "split": "train",
+                        "energy_reference": "vasp-electronic-free-energy",
+                    },
                     destination="training",
                     execute=True,
                 )
@@ -301,28 +309,33 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             accepted = trained["accepted"][0]
             filename = accepted["filename"]
             assert trained["accepted_count"] == 1
-            source = dict(
-                evidence_kind="synthetic",
-                source_ref=accepted["task_ref"],
-                source_sha256=trained["file_sha256"][filename],
-                source_frame_index=0,
-                source_version="chem.compute.md.aimd-relabel.v1",
-                method_ref=trained["method_ref"],
-                energy_reference="vasp-electronic-free-energy",
-                energy_kind="free_energy",
-                electronic_converged=True,
-            )
-            binding = dict(
-                frame_id=frame_id,
-                parent_id="native-parent-1",
-                trajectory_id="aimd-task",
-                split="train",
-                source=source,
-            )
+            binding = trained["mlp_bindings"][filename]
+            source = binding["source"]
+            assert binding["trajectory_id"] == "mother-1"
             trained_text = (project / "training" / filename).read_text()
             loaded = labeled_frames_from_extxyz(trained_text, source["source_sha256"], [binding])
             assert loaded[0]["energy"] == -2
             assert loaded[0]["forces"] == [[0.1, -0.2, 0.3]]
+            assert loaded[0]["stress_sign"] == "tensile_positive"
+            assert loaded[0]["stress"][3] == pytest.approx(-0.3 / 160.21766208)
+            for split, reason in (
+                ("test", "different MLP split"),
+                ("train", "previous MLP iteration"),
+            ):
+                refused = await _call(
+                    client,
+                    project,
+                    "bind",
+                    **spec,
+                    labels=[dict(loc, source_to_label_atom_index=[0])],
+                    mlp_backfill=dict(
+                        split=split,
+                        energy_reference="vasp-electronic-free-energy",
+                        previous_manifest_path="training/manifest.json",
+                        previous_manifest_sha256=trained["manifest_sha256"],
+                    ),
+                )
+                assert reason in refused["result"]["rejected"][0]["reason"]
             with pytest.raises(MlpError, match="extxyz_digest_mismatch"):
                 labeled_frames_from_extxyz(trained_text + "\n", source["source_sha256"], [binding])
             unlabeled = (project / "selected" / filename).read_text()

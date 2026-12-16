@@ -75,9 +75,13 @@ def _selection(connection, metadata, request):
     if environment:
         centers = _indices(environment.centers, metadata["symbols"])
         neighbors = _indices(environment.neighbors, metadata["symbols"])
+        central_species = sorted({metadata["symbols"][i] for i in centers})
     for row in connection.execute(query, request.sql_args()):
         time = row["time_fs"]
         step = row["step"]
+        if request.converged_only and row["scf"] != "converged":
+            omitted["scf_not_verified"] += 1
+            continue
         if time is None:
             omitted["missing_time"] += 1
             continue
@@ -111,10 +115,12 @@ def _selection(connection, metadata, request):
                 int(np.searchsorted(request.edges, value, side="right")) - 1, len(request.edges) - 2
             )
         keys = [(stratum, "", ())]
+        descriptor = None
         if environment:
             symbols = metadata["symbols"]
             positions = np.asarray(structure["positions_angstrom"])
             keys = set()
+            nearest = defaultdict(list)
             for center, distances in _distances(
                 positions, cell, metadata["pbc"], centers, neighbors
             ):
@@ -123,7 +129,13 @@ def _selection(connection, metadata, request):
                 ]
                 coordination = tuple(sorted(Counter(symbols[i] for i in matched).items()))
                 keys.add((stratum, symbols[center], coordination))
+                nonself = distances[neighbors != center]
+                nearest[symbols[center]].append(
+                    float(np.min(nonself, initial=environment.cutoff_angstrom))
+                )
             keys = sorted(keys)
+            if request.minimum_environment_distance_angstrom is not None:
+                descriptor = [float(np.mean(nearest[symbol])) for symbol in central_species]
         potential.update(keys)
         if len(potential) > 2048:
             raise ValueError("too_many_local_environment_strata_narrow_the_selection")
@@ -134,6 +146,8 @@ def _selection(connection, metadata, request):
         for key in keys:
             eligible[key] += 1
             sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
+            if descriptor is not None:
+                sample["environment_descriptor_angstrom"] = descriptor
             bucket = proposals[key]
             if len(bucket) < request.per_stratum:
                 bucket.append(sample)
@@ -161,6 +175,15 @@ def _selection(connection, metadata, request):
             ):
                 omitted["frame_budget"] += 1
                 continue
+            if step not in picked and request.minimum_environment_distance_angstrom is not None:
+                descriptor = np.asarray(sample["environment_descriptor_angstrom"])
+                if any(
+                    np.linalg.norm(descriptor - entry["environment_descriptor_angstrom"])
+                    < request.minimum_environment_distance_angstrom * np.sqrt(len(descriptor))
+                    for entry in picked.values()
+                ):
+                    omitted["environment_similarity"] += 1
+                    continue
             entry = picked.setdefault(step, {**sample, "environment_strata": []})
             if environment:
                 entry["environment_strata"].append(indices[key])
@@ -173,6 +196,9 @@ def _selection(connection, metadata, request):
         spacing_basis="conditional_autocorrelation" if sampling else "caller_declared",
         sampling=sampling,
         selected=selected,
+        environment_descriptor_species=(
+            central_species if request.minimum_environment_distance_angstrom is not None else None
+        ),
         omitted=dict(omitted),
         strata=[
             dict(
@@ -211,6 +237,10 @@ def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> 
             total_bytes += path.stat().st_size
             if max_bytes is not None and total_bytes > max_bytes:
                 raise ValueError("export_byte_budget_exceeded")
+            if filename in manifest.get("mlp_bindings", {}):
+                manifest["mlp_bindings"][filename]["source"]["source_sha256"] = manifest[
+                    "file_sha256"
+                ][filename]
         path = destination / "manifest.json"
         staged = destination / ".manifest.json"
         with staged.open("x") as handle:
@@ -279,6 +309,8 @@ def selection_frame_identity(frame) -> dict:
         **{key: frame[key] for key in ("segment", "native_step", "source_frame", "artifacts")},
         **{key: frame["source"][key] for key in ("task_ref", "method_ref", "source_kind")},
     }
+    if identity := frame["source"].get("trajectory_id"):
+        source["trajectory_id"] = identity
     frame_id = _digest(dict(geometry=geometry, source=source))
     return dict(
         frame_id=frame_id,
@@ -321,6 +353,7 @@ class DFTLabel(BaseModel):
     energy_ev: float
     energy_kind: str = Field(min_length=1)
     source_to_label_atom_index: list[int]
+    stress_ev_per_angstrom3: list[float] | None = Field(default=None, min_length=6, max_length=6)
 
 
 def aimd_dft_label_from_store(
@@ -363,6 +396,7 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
         energy_ev=energy,
         energy_kind=energy_kind,
         source_to_label_atom_index=source_to_label_atom_index,
+        stress_ev_per_angstrom3=frame.get("stress_ev_per_angstrom3"),
     ).model_dump(mode="json")
 
 
@@ -402,6 +436,9 @@ def bind_aimd_dft_labels(
     destination: str | Path | None = None,
     max_export_bytes: int | None = None,
     source_rejections: list[dict] | None = None,
+    mlp_split: str | None = None,
+    mlp_energy_reference: str | None = None,
+    previous_mlp_lineage: dict | None = None,
 ) -> dict:
     """Join already parsed eV / eV Å⁻¹ single-point results to the original frame order."""
     if manifest.get("schema_version") != EXPORT_SCHEMA or not method_ref or not energy_kind:
@@ -441,6 +478,17 @@ def bind_aimd_dft_labels(
                 max_geometry_error_angstrom=position_error,
             )
         )
+    mlp_data = {}
+    if mlp_split is not None:
+        accepted, mlp_data = _mlp_backfill(
+            accepted,
+            rejected,
+            method_ref,
+            energy_kind,
+            mlp_split,
+            mlp_energy_reference,
+            previous_mlp_lineage,
+        )
     result = dict(
         schema_version=EXPORT_SCHEMA,
         method_ref=method_ref,
@@ -452,10 +500,13 @@ def bind_aimd_dft_labels(
         scientific_qualification="not_evaluated",
         force_units="eV/angstrom",
         energy_units="eV",
+        stress_units="eV/angstrom^3",
+        stress_sign="tensile_positive",
         accepted_by_source_kind=dict(
             Counter(record["label"]["source_kind"] for record in accepted)
         ),
         status="ok" if len(accepted) == len(frames) and accepted and not rejected else "partial",
+        **mlp_data,
     )
     if destination is not None and accepted:
         result["manifest_path"] = _write_new_bundle(
@@ -465,6 +516,87 @@ def bind_aimd_dft_labels(
             max_bytes=max_export_bytes,
         )
     return result
+
+
+def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous):
+    kind = {"electronic_free_energy_ev": "free_energy", "potential_ev": "total_energy"}.get(energy)
+    if kind is None or split not in {"train", "validation", "test"} or not reference:
+        raise ValueError("MLP handoff requires a valid split and energy reference")
+    contract = {"method_ref": method, "energy_kind": kind, "energy_reference": reference}
+    if previous is not None and previous.get("contract") != contract:
+        raise ValueError("MLP reference or method differs from previous iteration")
+    groups = dict(previous["trajectory_splits"]) if previous else {}
+    geometry_splits = dict(previous["geometry_splits"]) if previous else {}
+    frame_ids = set(previous["frame_ids"]) if previous else set()
+    trajectory_steps = {
+        identity: set(steps)
+        for identity, steps in (previous.get("trajectory_steps", {}) if previous else {}).items()
+    }
+    bindings, retained = {}, []
+    for record in accepted:
+        frame, label = record["frame"], record["label"]
+        identity = frame["source"].get("trajectory_id")
+        geometry = frame["geometry"]
+        cell = np.asarray(geometry["cell_angstrom"])
+        reason = None
+        if not identity:
+            reason = "MLP handoff requires a declared mother trajectory ID"
+        elif identity in groups and groups[identity] != split:
+            reason = "mother trajectory already belongs to a different MLP split"
+        elif frame["frame_id"] in frame_ids or frame["step"] in trajectory_steps.get(identity, ()):
+            reason = "frame already belongs to a previous MLP iteration"
+        elif (
+            len(geometry["symbols"]) > 128
+            or not all(geometry["pbc"])
+            or np.max(np.abs(cell)) > 150
+            or np.linalg.det(cell) <= 1e-6
+            or np.linalg.cond(cell) > 200
+            or np.max(np.abs(geometry["positions_angstrom"])) > 1e5
+        ):
+            reason = "geometry is outside the current MLP reader bounds"
+        evidence = {"synthetic": "synthetic", "replay": "replay", "native_output": "native"}.get(
+            label["source_kind"]
+        )
+        if evidence is None and reason is None:
+            reason = "label evidence is not usable for MLP"
+        key = frame["geometry_sha256"]
+        if key in geometry_splits and geometry_splits[key] != split and reason is None:
+            reason = "geometry already belongs to a different MLP split"
+        if reason is not None:
+            rejected.append(dict(frame_id=frame["frame_id"], reason=reason))
+            continue
+        groups[identity] = split
+        geometry_splits[key] = split
+        frame_ids.add(frame["frame_id"])
+        trajectory_steps.setdefault(identity, set()).add(frame["step"])
+        retained.append(record)
+        bindings[frame["filename"]] = dict(
+            frame_id=frame["frame_id"],
+            parent_id=identity,
+            trajectory_id=identity,
+            split=split,
+            source=dict(
+                evidence_kind=evidence,
+                source_ref=label["task_ref"],
+                source_frame_index=0,
+                source_version=EXPORT_SCHEMA,
+                electronic_converged=True,
+                origin_trajectory_ref=identity,
+                **contract,
+            ),
+        )
+    return retained, dict(
+        mlp_bindings=bindings,
+        mlp_lineage=dict(
+            contract=contract,
+            trajectory_splits=groups,
+            geometry_splits=geometry_splits,
+            frame_ids=sorted(frame_ids),
+            trajectory_steps={
+                identity: sorted(steps) for identity, steps in trajectory_steps.items()
+            },
+        ),
+    )
 
 
 def _training_files(accepted):
@@ -477,5 +609,10 @@ def _training_files(accepted):
             atoms,
             energy=label["energy_ev"],
             forces=np.asarray(record["mapped_forces_ev_per_angstrom"]),
+            **(
+                {"stress": np.asarray(label["stress_ev_per_angstrom3"])}
+                if label["stress_ev_per_angstrom3"] is not None
+                else {}
+            ),
         )
         yield frame["filename"], atoms
