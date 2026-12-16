@@ -157,22 +157,33 @@ def window_values(layout, compiled, seconds, residence, events):
             for p, (a, b) in zip(probabilities, group.cells, strict=True)
         )
     changes = Counter()
+    production = Counter()
+    consumption = Counter()
     fluxes = []
     for index, rate in enumerate(compiled.rates):
         forward, reverse = events[index * 2 : index * 2 + 2]
         net = forward - reverse
         for name, value in rate.reservoir_change.items():
+            produced, consumed = (forward, reverse) if value > 0 else (reverse, forward)
+            production[name] += produced * abs(value)
+            consumption[name] += consumed * abs(value)
             changes[name] += net * value
         fluxes.append((forward, reverse, forward / seconds, reverse / seconds, net / seconds))
     try:
         reservoir_fluxes = {name: value / seconds for name, value in sorted(changes.items())}
+        gross_fluxes = tuple(
+            {name: directional[name] / seconds for name in reservoir_fluxes}
+            for directional in (production, consumption)
+        )
     except OverflowError as exc:
         raise ValueError("lattice_flux_out_of_range") from exc
     if not all(math.isfinite(value) for row in fluxes for value in row[2:]) or any(
-        not math.isfinite(value) for value in reservoir_fluxes.values()
+        not math.isfinite(value)
+        for table in (reservoir_fluxes, *gross_fluxes)
+        for value in table.values()
     ):
         raise ValueError("lattice_flux_out_of_range")
-    return coverage, pairs, fluxes, reservoir_fluxes
+    return coverage, pairs, fluxes, reservoir_fluxes, gross_fluxes
 
 
 def _summary(mean: float, error: float | None, critical: float | None) -> dict:
@@ -222,7 +233,7 @@ def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None
     if not count:
         return result
     critical = float(t.ppf(0.975, count - 1)) if count > 1 else None
-    coverage, pairs, fluxes, reservoir = zip(*replicas, strict=True)
+    coverage, pairs, fluxes, reservoir, gross = zip(*replicas, strict=True)
     if row_limit is not None:
         result["row_counts"] = {
             "coverage": len(layout.coverage),
@@ -284,6 +295,8 @@ def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None
         {
             "reservoir": name,
             "molecules_per_s": _estimate([row[name] for row in reservoir], critical),
+            "produced_molecules_per_s": _estimate([row[0][name] for row in gross], critical),
+            "consumed_molecules_per_s": _estimate([row[1][name] for row in gross], critical),
             "tof_per_site_s": _estimate(
                 [row[name] / compiled.tof_site_count for row in reservoir], critical
             ),

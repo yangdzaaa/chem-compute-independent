@@ -736,3 +736,186 @@ def test_zero_events_with_exposure_vs_ineligible_and_checkpoint_faults():
         invalid["payload_sha256"] = digest(invalid)
         with pytest.raises(ValueError, match=diagnosis):
             run(document, checkpoint=invalid)
+
+
+def test_product_selectivity_reservoir_signs_weights_and_block_error():
+    document = model(24, seeds=range(12), end=12.0, equilibrate=2.0)
+    document["production_blocks"] = 5
+    document["rules"] = [
+        supplied("feed", [role("*", "C")], 4.0, 0.0, {"feed": -1}),
+        supplied("product-x", [role("C", "*")], 2.0, 0.0, {"x": 1}),
+        supplied("product-y", [role("*", "C")], 0.0, 1.0, {"y": -2}),
+    ]
+    selection = {
+        "basis": "gross_production",
+        "products": {"x": 2.0, "y": 1.0},
+        "source": "synthetic weighted molecules",
+    }
+    output = run(document, selectivity=selection, detail="replicas")
+    production = output["windows"]["production"]
+    flux = {row["reservoir"]: row for row in production["reservoir_fluxes"]}
+    assert flux["x"]["produced_molecules_per_s"]["mean"] > 0.0
+    assert flux["y"]["produced_molecules_per_s"]["mean"] > 0.0
+    assert flux["feed"]["consumed_molecules_per_s"]["mean"] > 0.0
+    assert flux["feed"]["produced_molecules_per_s"]["mean"] == 0.0
+    assert flux["y"]["consumed_molecules_per_s"]["mean"] == 0.0
+    assert flux["y"]["molecules_per_s"]["mean"] == flux["y"]["produced_molecules_per_s"]["mean"]
+    products = production["selectivity"]["products"]
+    x = flux["x"]["produced_molecules_per_s"]["mean"]
+    y = flux["y"]["produced_molecules_per_s"]["mean"]
+    assert products[0]["fraction"] == pytest.approx(2 * x / (2 * x + y))
+    assert products[0]["fraction"] == pytest.approx(2 / 3, abs=0.04)
+    assert sum(row["fraction"] for row in products) == pytest.approx(1)
+    assert products[0]["standard_error"] > 0
+    assert products[0]["blocks"]["batch_mean_standard_error"] > 0
+    assert production["selectivity"]["defined_block_count"] == 5
+    assert output["replicas"][0]["production_blocks"][0]["selectivity"]["status"] == "defined"
+    assert "blocks" in flux["x"]["consumed_molecules_per_s"]
+    assert (
+        run(
+            document,
+            selectivity=dict(selection, basis="net_production", products={"feed": 1.0, "x": 1.0}),
+        )["windows"]["production"]["selectivity"]["status"]
+        == "net_consumption"
+    )
+    with pytest.raises(ValueError, match="selectivity_unknown_reservoirs:other"):
+        run(document, selectivity=dict(selection, products={"feed": 1.0, "other": 1.0}))
+
+
+def test_selectivity_before_first_event_stays_undefined_despite_available_exposure():
+    document = model(end=1.0)
+    document["production_blocks"] = 4
+    document["rules"] = [
+        supplied("x", [role("*", "C")], 1e-8, 0.0, {"x": 1}),
+        supplied("y", [role("*", "C")], 1e-8, 0.0, {"y": 1}),
+    ]
+    document["track_exposure"] = ["x", "y"]
+    selectivity = {"products": {"x": 1.0, "y": 1.0}, "source": "rare", "basis": "net_production"}
+    summary = run(document, selectivity=selectivity)
+    production = summary["windows"]["production"]
+    assert production["selectivity"]["status"] == "zero_product_flux"
+    assert production["selectivity"]["defined_block_count"] == 0
+    assert all(
+        row["fraction"] is None and row["blocks"] is None
+        for row in production["selectivity"]["products"]
+    )
+    assert {row["status"] for row in production["event_exposure"]} == {"exposed_without_event"}
+    assert summary["replicas"][0]["absorbed_at_s"] is None
+
+
+def test_v3_multisize_unequal_replica_count_checkpoint_partition_and_budgets():
+    document = model(5, neighbours=True, seeds=[2, 7], end=3.0, equilibrate=0.5)
+    document["production_blocks"] = 5
+    document["track_exposure"] = ["adsorb"]
+    study = {
+        "larger": [{"shape": [8], "seeds": [11]}, {"shape": [12], "seeds": [17, 19, 29]}],
+        "tolerance": {"coverage": 0.2, "pair_probability": 0.2, "tof_per_site_s": 0.5},
+    }
+    direct = run(document, size_study=study, include_checkpoint=True)
+    before = run(document, size_study=study, stop_time_s=1.25, budget=1)
+    next_part = run(document, size_study=study, budget=9, checkpoint=before["checkpoint"])
+    resumed = run(
+        document,
+        size_study=study,
+        checkpoint=json.loads(json.dumps(next_part["checkpoint"])),
+        include_checkpoint=True,
+        rate_update="full",
+    )
+    assert direct["checkpoint"] == resumed["checkpoint"]
+    assert direct["finite_size"] == resumed["finite_size"]
+    assert [case["production_samples"] for case in resumed["finite_size"]["cases"]] == [2, 1, 3]
+
+    checkpoint = direct["checkpoint"]
+    swapped = copy.deepcopy(checkpoint)
+    swapped["cases"].reverse()
+    swapped["payload_sha256"] = digest(
+        {key: value for key, value in swapped.items() if key != "payload_sha256"}
+    )
+    with pytest.raises(ValueError, match="size_checkpoint_case_identity_mismatch"):
+        run(document, size_study=study, checkpoint=swapped)
+
+    for field, message in (
+        ("state", "state_inventory"),
+        ("exposure", "exposure_block_partition"),
+        ("residence", "residence_block_partition"),
+    ):
+        corrupt = copy.deepcopy(checkpoint)
+        child = corrupt["cases"][1]
+        replica = child["replicas"][0]
+        if field == "state":
+            replica["state"][0] = "C" if replica["state"][0] == "*" else "*"
+        elif field == "exposure":
+            replica["exposure"][2][0] += 0.02
+        else:
+            row = replica["residence"][2]
+            index = int(row[1] > row[0])
+            row[index] -= 0.001
+            row[1 - index] += 0.001
+        child["payload_sha256"] = digest(
+            {key: value for key, value in child.items() if key != "payload_sha256"}
+        )
+        corrupt["payload_sha256"] = digest(
+            {key: value for key, value in corrupt.items() if key != "payload_sha256"}
+        )
+        with pytest.raises(ValueError, match=message):
+            run(document, size_study=study, checkpoint=corrupt)
+
+
+@pytest.mark.parametrize("pair_ev", [0.0, -0.018])
+def test_periodic_heterogeneous_chain_matches_two_state_master_equation(pair_ev):
+    request = model(seeds=range(24), end=2.0, equilibrate=0.2)
+    request["lattice"].update(
+        shape=[16],
+        basis=[
+            {"id": name, "site_type": name, "initial": "*"} for name in ("top", "bridge", "aux")
+        ],
+        bonds=[
+            {"basis": ["top", "bridge"], "offset": [0], "directed": True},
+            {"basis": ["bridge", "aux"], "offset": [1], "directed": True},
+        ],
+    )
+    request["site_types"] = {"top": ["*", "C"], "bridge": ["*", "N"], "aux": ["*"]}
+    rule = supplied(
+        "pair",
+        [role("*", "C", "top"), role("*", "N", "bridge"), role("*", "*", "aux")],
+        2.0,
+        1.0,
+        {"CN": -1},
+    )
+    thermal_ev = Boltzmann * 300.0 / elementary_charge
+    rule.update(
+        edge_kind="nearest",
+        motif="open_chain",
+        orientation="along",
+        local_balance={"delta_omega_ev": -thermal_ev * math.log(2), "source": "analytic"},
+    )
+    request["rules"] = [rule]
+    request["thermodynamics"] = {
+        "temperature_k": 300.0,
+        "reference_state": "analytic",
+        "source": "two-level system",
+        "pair_energies": [
+            {
+                "edge_kind": "nearest",
+                "energy_ev": pair_ev,
+                "endpoints": [
+                    {"site_type": "top", "state": "C"},
+                    {"site_type": "bridge", "state": "N"},
+                ],
+            }
+        ],
+    }
+    result = run(request)
+    forward = 2.0 * math.exp(-0.5 * pair_ev / thermal_ev)
+    reverse = math.exp(0.5 * pair_ev / thermal_ev)
+    total = forward + reverse
+    expected = (
+        forward / total * (1 - (math.exp(-0.2 * total) - math.exp(-2.0 * total)) / (1.8 * total))
+    )
+    window = result["windows"]["production"]
+    assert result["rates"][0]["instance_count"] == 16
+    assert result["local_detailed_balance"]["max_abs_log_residual"] < 1e-12
+    assert find_coverage(window, "C", "top")["mean"] == pytest.approx(expected, abs=0.025)
+    assert find_pair(window, "C", "N", "top", "bridge")["probability"]["mean"] == pytest.approx(
+        find_coverage(window, "C", "top")["mean"], abs=1e-12
+    )

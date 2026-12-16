@@ -246,6 +246,8 @@ def _aimd_tool() -> ToolSpec:
             "Use execute=true to ingest segments or publish a new bundle. "
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
+            "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
+            "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
             "Steps are global after restart offsets, and atom maps are zero based."
         ),
         input_schema=schema,

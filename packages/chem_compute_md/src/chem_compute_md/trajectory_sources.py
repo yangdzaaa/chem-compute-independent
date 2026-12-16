@@ -43,15 +43,28 @@ def _time_limits(request, first, last, name, dtype):
         )
 
 
-def colvar_data(spec, time_range_ps=None):
+def colvar_data(spec, time_range_ps=None, period=None):
     if spec["bias"].split(".")[-1] != "rbias":
         raise ValueError("need rbias = V-c(t), not instantaneous bias")
-    data, identity = _colvar_series(spec, time_range_ps, spec["bias"])
+    data, identity = _colvar_series(spec, time_range_ps, bias=spec["bias"], period=period)
+    identity.update(_colvar_sampling(data[:, 0], data[:, 1], identity["sha256"], period))
     w = data[:, 2] * {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
     return dict(samples=data[:, 1].tolist(), rbias_kj_mol=w.tolist()), identity
 
 
-def _colvar_series(spec, time_range_ps, bias=None):
+def _same_colvar_records(a, b, period):
+    if period is None:
+        return np.array_equal(a, b)
+    distance = a[:, 1] - b[:, 1]
+    distance -= period * np.rint(distance / period)
+    return (
+        np.all(np.abs(distance) <= period * 1e-9)
+        and np.array_equal(a[:, 0], b[:, 0])
+        and np.array_equal(a[:, 2:], b[:, 2:])
+    )
+
+
+def _colvar_series(spec, time_range_ps, bias=None, period=None):
     paths = [Path(spec["path"]), *map(Path, spec.get("continuations", []))]
     if sum(p.stat().st_size for p in paths) > 32 * 1024**2:
         raise ValueError("combined COLVAR exceeds 32 MiB")
@@ -70,7 +83,9 @@ def _colvar_series(spec, time_range_ps, bias=None):
             prior = np.concatenate(parts)
             start = np.searchsorted(prior[:, 0], segment[0, 0])
             overlap = len(prior) - int(start)
-            if overlap >= len(segment) or not np.array_equal(prior[start:], segment[:overlap]):
+            if overlap >= len(segment) or not _same_colvar_records(
+                prior[start:], segment[:overlap], period
+            ):
                 raise ValueError("conflicting or redundant COLVAR restart")
             segment = segment[overlap:]
             removed += overlap
@@ -99,15 +114,47 @@ def _colvar_series(spec, time_range_ps, bias=None):
     )
 
 
-def colvar_restraint_windows(specs, time_range_ps, cv_unit):
+def _colvar_sampling(times, values, digest, period):
+    from chem_compute_md.sampling_diagnostics import MAX_ROWS, sampling_diagnostics
+
+    if len(times) > MAX_ROWS:
+        return dict(effective_samples=None, sampling_status="raw_statistics_limit_exceeded")
+    if period:
+        angle = 2 * np.pi * (values % period) / period
+        trace = np.column_stack((times, np.sin(angle), np.cos(angle)))
+        legends = {0: "cv_sine", 1: "cv_cosine"}
+    else:
+        trace = np.column_stack((times, values))
+        legends = {0: "cv"}
+    diagnostic = sampling_diagnostics(
+        trace.tolist(),
+        sample_count=len(times),
+        source_sha256=digest,
+        metadata={"xaxis": "Time (ps)", "yaxis": "Collective variable"},
+        legends=legends,
+    )
+    estimates = [
+        item["effective_sample_count"]
+        for item in diagnostic["series"]
+        if item["status"] == "estimated"
+    ]
+    return dict(
+        effective_samples=min(estimates) if estimates else None,
+        sampling_status=diagnostic.get("reason", diagnostic["status"]),
+        sampling_observable="sine and cosine of periodic CV" if period else "CV",
+    )
+
+
+def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None):
     if not cv_unit or time_range_ps is None:
         raise ValueError("COLVAR windows require CV units and a common equilibrated time range")
     rows, sources, seen = [], [], set()
     for spec in specs:
-        data, source = _colvar_series(spec, time_range_ps)
+        data, source = _colvar_series(spec, time_range_ps, period=period)
         if seen.intersection(source["segment_sha256"]):
             raise ValueError("reused COLVAR segment across umbrella windows")
         seen.update(source["segment_sha256"])
+        source.update(_colvar_sampling(data[:, 0], data[:, 1], source["sha256"], period))
         rows.append({"center": spec["center"], "k": spec["k"], "samples": data[:, 1].tolist()})
         sources.append({**source, "path": spec["path"], "cv_unit": cv_unit})
     return rows, sources

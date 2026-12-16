@@ -1,35 +1,12 @@
 from _mcp_router_helpers import load_mcp_module
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
 
 def _task():
-    return {
-        "task_id": "adsorption",
-        "task_family": "microkinetics",
-        "gate_status": "PASS",
-        "handoff": {
-            "model": "lattice_kmc",
-            "document": {
-                "lattice": {
-                    "mode": "periodic", "source": "synthetic chain",
-                    "shape": [4], "periodic": [True], "bonds": [],
-                    "basis": [{"id": "a", "site_type": "A", "initial": "*"}],
-                },
-                "site_types": {"A": ["*", "C"]},
-                "rules": [{
-                    "id": "adsorb",
-                    "roles": [{"site_type": "A", "before": "*", "after": "C"}],
-                    "rate": {
-                        "mode": "supplied", "forward_s_inv": 2.0, "reverse_s_inv": 1.0,
-                        "unit": "s^-1", "source": "test", "evidence_kind": "synthetic",
-                        "reservoir_change": {"C(g)": -1},
-                    },
-                }],
-                "seeds": [1, 3], "equilibration_s": 0.0, "end_time_s": 5.0,
-            },
-            "options": {"event_budget": 1},
-        },
-    }
+    args = skill_example("chem-reaction-kinetics", "chem_compute_campaign_plan_followups")
+    assert set(args) == {"task"} and args["task"]["task_family"] == "microkinetics"
+    assert args["task"]["handoff"]["model"] == "lattice_kmc"
+    return args["task"]
 
 
 def test_spatial_kmc_stdio_resume():

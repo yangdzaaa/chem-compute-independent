@@ -29,6 +29,8 @@ def cp2k_log(path, initial_step):
     """Use a single QS evaluation whose energy independently agrees with the MD footer."""
     step, time, status, evaluation, forces, in_forces = None, None, None, None, [], False
     run_type = None
+    stress = {}
+    reading_stress = False
     with path.open() as handle:
         for line in handle:
             if match := _CP_RUN_TYPE.match(line):
@@ -44,6 +46,14 @@ def cp2k_log(path, initial_step):
             elif match := _CP_FORCE_EVAL.match(line):
                 evaluation = (_native_float(match[1]), status or "unknown")
                 status, forces, in_forces = None, [], False
+                stress, reading_stress = {}, False
+            elif "stress tensor [GPa]" in line and line.lstrip().startswith("STRESS|"):
+                stress, reading_stress = {}, True
+            elif reading_stress and line.lstrip().startswith("STRESS|"):
+                tokens = line.split()
+                if len(tokens) == 5 and tokens[1].lower() in {"x", "y", "z"}:
+                    stress[tokens[1].lower()] = [_native_float(value) for value in tokens[2:]]
+                    reading_stress = len(stress) < 3
             elif line.lstrip().startswith("ATOMIC FORCES in [a.u.]"):
                 in_forces = True
                 forces = []
@@ -67,9 +77,13 @@ def cp2k_log(path, initial_step):
                             scf_status=evaluation[1] if matches else "unknown",
                             indexed_forces=forces if matches and not in_forces else [],
                             calculation_mode="md",
+                            pressure_stress_gpa=[stress[key] for key in "xyz"]
+                            if matches and len(stress) == 3
+                            else None,
                         ),
                     )
                 step, evaluation, time, forces, in_forces = None, None, None, [], False
+                stress, reading_stress = {}, False
     if run_type in {"ENERGY", "ENERGY_FORCE"} and evaluation is not None:
         yield (
             initial_step,
@@ -79,6 +93,7 @@ def cp2k_log(path, initial_step):
                 scf_status=evaluation[1],
                 indexed_forces=forces if not in_forces else [],
                 calculation_mode="single_point",
+                pressure_stress_gpa=[stress[key] for key in "xyz"] if len(stress) == 3 else None,
             ),
         )
 

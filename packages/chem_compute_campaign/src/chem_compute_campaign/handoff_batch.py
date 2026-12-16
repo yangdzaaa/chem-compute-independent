@@ -153,6 +153,9 @@ def replay(task, invoke):
     from .bridge_snapshot import Snapshot
 
     snapshot = None
+    system = task.get("system_ref")
+    if "system_ref" in task and (not isinstance(system, str) or not system.strip()):
+        raise ValueError("nonempty_batch_system_ref_required")
     timeout = task.get("timeout_s")
     if timeout is not None and (type(timeout) not in (int, float) or not 0 < timeout <= 86400):
         raise ValueError("batch_timeout_s_must_be_positive_and_bounded")
@@ -189,7 +192,8 @@ def replay(task, invoke):
     rows = []
     hits = failures = pending = attempts = 0
     by_id = {item["task_id"]: item for item in items}
-    resumed = {key: snapshot.resume_input(by_id[key]) for key in resume}
+    resume_ids = set(resume)
+    resumed = {}
     graph = {}
     for key, item in by_id.items():
         deps = item.get("depends_on", [])
@@ -294,6 +298,17 @@ def replay(task, invoke):
         item = by_id[identifier]
         parents = {k: fingerprints.get(k) for k in graph[identifier]}
         try:
+            if system is not None and (
+                item.get("system_ref") != system
+                or any(
+                    value != system
+                    for value in (
+                        item["handoff"].get("system_ref", system),
+                        (item["handoff"].get("periodic_state") or {}).get("system_ref", system),
+                    )
+                )
+            ):
+                raise ValueError("batch_item_system_ref_mismatch")
             unavailable = [key for key, value in parents.items() if value is None]
             if unavailable:
                 waiting = [
@@ -304,6 +319,8 @@ def replay(task, invoke):
                     reason += " pending:" + str(waiting)
                 raise ValueError(reason)
             bound = dict(item, _parent_digests=parents) if parents else item
+            if identifier in resume_ids:
+                resumed[identifier] = snapshot.resume_input(item, parents)
 
             old = (snapshot.previous or {}).get(identifier) if snapshot else None
             if (
@@ -373,7 +390,14 @@ def replay(task, invoke):
             row["reason"] = str(result["caveats"][0])[:240]
         rows.append(row)
         if snapshot:
-            snapshot.records[identifier] = dict(item=item, result=result, parents=parents)
+            record = dict(item=item, result=result, parents=parents)
+            if (
+                result["status"] != "ok"
+                and not any("checkpoint" in row for row in result["required_followups"])
+                and (checkpoint := snapshot.checkpoint_record(identifier)) is not None
+            ):
+                record["saved_checkpoint"] = checkpoint
+            snapshot.records[identifier] = record
         elif changes_only:
             # Include detail-only changes even when the summary is unchanged.
             current[identifier] = hashlib.sha256(

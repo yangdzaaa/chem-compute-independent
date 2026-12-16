@@ -161,6 +161,15 @@ class FitCondition(Input):
     che: Conditions | None = None
     potential_response: PotentialResponse | None = None
     observations: list[Observation] = Field(min_length=1, max_length=256)
+    observation_correlation: list[list[float]] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=256,
+        description=(
+            "Correlation matrix in observation order for the standardized mean errors. "
+            "Errors use the declared observable or natural-log space and are independent across conditions."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_condition_model(self):

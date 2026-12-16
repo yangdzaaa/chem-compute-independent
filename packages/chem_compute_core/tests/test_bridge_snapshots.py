@@ -140,6 +140,69 @@ def test_dependencies(batch):
     assert batch(items=[mid, dict(item("a"), depends_on=["b"])])["status"] == "BLOCK"
 
 
+def test_checkpoint_survives_multiple_failed_retries(tmp_path, monkeypatch):
+    from chem_compute_campaign.handoff_batch import replay
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    options = dict(batch_ref="resume", project_id="probe", source_ref="fixture", changes_only=True)
+    parent = item("source")
+    child = dict(
+        task_id="fit",
+        task_family="microkinetics",
+        depends_on=["source"],
+        handoff=dict(model="fit_kinetics", document={"demo": "fixture"}, max_forward_solves=1),
+    )
+    fail = False
+
+    def solve(args):
+        node = args["task"]
+        if node["task_id"] == "fit":
+            if fail:
+                raise TimeoutError
+            if "checkpoint" not in node["handoff"]:
+                return dict(
+                    status="partial",
+                    caveats=["paused"],
+                    required_followups=[dict(checkpoint={"step": 1})],
+                )
+            assert node["handoff"]["checkpoint"] == {"step": 1}
+        return dict(status="ok", required_followups=[node["handoff"]])
+
+    def run(**kw):
+        return replay(options | kw, solve)
+
+    initial = run(items=[child, parent, item("other")])
+    token = initial["snapshot_token"]
+    fail = True
+    for _ in range(2):
+        stalled = run(since_token=token, changes=[], resume_ids=["fit"])
+        assert stalled["pending"] == 1 and stalled["reused"] == 2
+        token = stalled["snapshot_token"]
+    changed = run(since_token=token, changes=[item("source", 3.0)], resume_ids=["fit"])
+    assert changed["failed"] == 1
+    assert changed["rows"][-1]["reason"] == "resume_checkpoint_dependencies_changed"
+    fail = False
+    restored = run(since_token=changed["snapshot_token"], changes=[parent], resume_ids=["fit"])
+    assert restored["status"] == "ok" and restored["reused"] == 1
+
+
+def test_bound_system_blocks_only_unrelated_component(batch):
+    parent = dict(item("a"), system_ref="target")
+    child = dict(item("b"), system_ref="target", depends_on=["a"])
+    other = dict(item("c"), system_ref="target")
+    original = batch(system_ref="target", items=[child, other, parent])
+    alien = dict(parent, system_ref="other")
+    mismatched = batch(system_ref="target", since_token=original["snapshot_token"], changes=[alien])
+    assert mismatched["failed"] == 2 and mismatched["reused"] == 1
+    assert mismatched["rows"][0]["reason"] == "batch_item_system_ref_mismatch"
+    good = batch(system_ref="target", since_token=mismatched["snapshot_token"], changes=[parent])
+    assert good["status"] == "ok" and good["recomputed"] == 2
+    assert (
+        batch(system_ref="other", since_token=original["snapshot_token"], changes=[])["status"]
+        == "BLOCK"
+    )
+
+
 def test_isolation(batch, tmp_path, monkeypatch):
     import os
 

@@ -284,6 +284,8 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert len(json.dumps(reused)) < 5000
         assert fit["execution_performed"] and not reused["execution_performed"]
+        duplicated_ref = {**fit_request, "frames": {"imports": [imported["receipt"]] * 2}}
+        assert (await call(duplicated_ref))["receipt"] == fit["receipt"]
         print(
             f"CHGNet stdio fit {cold:.3f}s, receipt reuse {warm:.3f}s, compact {len(json.dumps(reused))} bytes"
         )
@@ -453,6 +455,29 @@ async def _wire_flow(project, evidence, import_req):
             inspect=True,
         )
         assert details["value"]["frames"][0]["step"] == 3
+        already_labeled = await call(
+            {
+                "operation": "plan_relabel",
+                "segments": [first["receipt"], continued["receipt"]],
+                "known_labels": [combined["receipt"]],
+                "budget": {
+                    "max_candidates": 1,
+                    "budget": 1.2,
+                    "cost_per_label": 0.6,
+                    "cost_unit": "fixture",
+                },
+            }
+        )
+        known_page = await call(
+            {
+                "operation": "inspect",
+                "receipt": already_labeled["receipt"],
+                "section": "manifest_frames",
+            },
+            inspect=True,
+        )
+        assert known_page["value"]["items"][0]["step"] == 3
+        assert known_page["value"]["next_offset"] is None
         assert (
             await call(
                 {
@@ -475,10 +500,12 @@ async def _wire_flow(project, evidence, import_req):
             {
                 "operation": "fit",
                 "initial": model,
+                "independent_holdouts": [independent["receipt"]],
                 "settings": SETTINGS,
                 "frames": {
                     "imports": [
                         {**imported["receipt"], "splits": ["train"]},
+                        labels["receipt"],
                         combined["receipt"],
                         newer_test["receipt"],
                     ]
@@ -488,6 +515,47 @@ async def _wire_flow(project, evidence, import_req):
         assert round_two["status"] == "ok", round_two
         assert round_two["training_frames"] == 4
         assert round_two["model_sha256"] != model["model_sha256"]
+        descendant = {"receipt": round_two["receipt"], "model_sha256": round_two["model_sha256"]}
+        protected_as_train = await call(
+            _import(
+                project,
+                _manifest([2.60], "renamed"),
+                ["train"],
+                filename="renamed-holdout.json",
+                base_index=70,
+            )
+        )
+        third_test = await call(
+            _import(
+                project,
+                _manifest([2.72], "third"),
+                ["test"],
+                filename="third-test.json",
+                base_index=80,
+            )
+        )
+        third = {
+            "operation": "fit",
+            "initial": descendant,
+            "settings": SETTINGS,
+            "frames": {"imports": [protected_as_train["receipt"], third_test["receipt"]]},
+        }
+        denied = await call(third)
+        assert denied["code"] == "fine_tune_overlaps_prior_holdout"
+        third["frames"]["imports"][0] = combined["receipt"]
+        fitted_third = await call(third)
+        assert (
+            fitted_third["status"] == "ok"
+            and fitted_third["model_sha256"] != descendant["model_sha256"]
+        )
+        third_model = {
+            "receipt": fitted_third["receipt"],
+            "model_sha256": fitted_third["model_sha256"],
+        }
+        trajectory_request = _dynamics(third_model, "nvt")
+        trajectory_request["settings"].update(timestep_fs=0.02, candidate_stride=None)
+        large = await call({**trajectory_request, "steps": 500})
+        assert large["status"] == "ok" and large["frames_count"] == 501, large
         modified_segment = await call(
             {**_dynamics(model, "nvt"), "previous": first["receipt"], "steps": 4}
         )
@@ -510,6 +578,65 @@ async def _wire_flow(project, evidence, import_req):
             and changed["receipt"] != fit["receipt"]
             and not changed["reused"]
         )
+        return large["receipt"]
+
+
+async def _read_large_trajectory(project, evidence, receipt):
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    # Fresh process, with no model load. The stateless offset pages bind the same receipt hash.
+    server = StdioServerParameters(
+        command=sys.executable,
+        args=[str(ROOT / "tools/mcp/chem_mcp_server.py")],
+        cwd=ROOT,
+        env={
+            **_environment(),
+            "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        },
+    )
+    started = perf_counter()
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        inventory = await client.call_tool("chem_compute_list_servers", {"compact": True})
+        assert "ml-train" in inventory.structuredContent["servers"]
+        schema = await client.call_tool(
+            "chem_compute_list_tools",
+            {"server": "ml-train", "tool": "mlp_read_receipt", "detail": "full"},
+        )
+        assert schema.structuredContent["tools"][0]["annotations"]["readOnlyHint"]
+        ready = perf_counter()
+        offset, steps = 0, []
+        while offset is not None:
+            reply = await client.call_tool(
+                "chem_compute_call_tool",
+                {
+                    "server": "ml-train",
+                    "tool": "mlp_read_receipt",
+                    "arguments": {
+                        "project_root": str(project),
+                        "artifact_read_root": str(evidence),
+                        "request": {
+                            "operation": "inspect",
+                            "receipt": receipt,
+                            "section": "frames",
+                            "offset": offset,
+                            "limit": 128,
+                        },
+                    },
+                },
+            )
+            page = reply.structuredContent["result"]["value"]
+            assert page["total"] == 501 and len(page["items"]) <= 128
+            steps.extend(row["step"] for row in page["items"])
+            offset = page["next_offset"]
+        assert steps == list(range(501))
+        print(
+            f"MLP reader fresh process and discovery {ready - started:.3f}s; "
+            f"501 frames in four pages {perf_counter() - ready:.3f}s"
+        )
 
 
 def test_source_stdio_mlp_full_workflow(tmp_path):
@@ -524,7 +651,8 @@ def test_source_stdio_mlp_full_workflow(tmp_path):
         filename="labels.json",
         stress=True,
     )
-    asyncio.run(_wire_flow(project, evidence, request))
+    receipt = asyncio.run(_wire_flow(project, evidence, request))
+    asyncio.run(_read_large_trajectory(project, evidence, receipt))
 
 
 def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):
@@ -578,6 +706,43 @@ def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):
         ]
         != "ok"
     )
+
+
+def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeypatch):
+    pytest.importorskip("chgnet")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    source = _import(
+        tmp_path, _manifest([2.48, 2.67]), ["train", "test"], filename="fit-input.json"
+    )
+    paths = {"project_root": str(tmp_path), "output_dir": str(tmp_path)}
+    imported = mlp_workflow.run_mlp_workflow({**paths, "request": source}, project=tmp_path)
+    assert imported["status"] == "ok", imported
+    fit = {
+        **paths,
+        "request": {
+            "operation": "fit",
+            "settings": SETTINGS,
+            "frames": {"imports": [imported["receipt"]]},
+        },
+    }
+    publish = mlp_workflow.publish_new_bytes
+    train = mlp_workflow.fit_mlp
+    calls = []
+
+    def lose_ack(*args, **kwargs):
+        publish(*args, **kwargs)
+        raise OSError("injected loss after fit receipt was committed")
+
+    def count_training(*args, **kwargs):
+        calls.append(True)
+        return train(*args, **kwargs)
+
+    monkeypatch.setattr(mlp_workflow, "publish_new_bytes", lose_ack)
+    monkeypatch.setattr(mlp_workflow, "fit_mlp", count_training)
+    assert mlp_workflow.run_mlp_workflow(fit, project=tmp_path)["status"] == "failed"
+    monkeypatch.setattr(mlp_workflow, "publish_new_bytes", publish)
+    replay = mlp_workflow.run_mlp_workflow(fit, project=tmp_path)
+    assert replay["status"] == "ok" and replay["reused"] and calls == [True]
 
 
 @pytest.mark.parametrize(

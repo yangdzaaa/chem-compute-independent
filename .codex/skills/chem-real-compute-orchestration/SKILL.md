@@ -202,6 +202,8 @@ For bounded developer validation, distinguish read-only environment/path discove
 
 ## Preferred MCP Pattern
 
+Start from the research question, current evidence and authorized scope. Discover the live tools and use the shortest supported route, including new or combined operations. The stages below describe outcomes to check. Skip work already proven by matching receipts and reuse complete outputs. Continue through interpretation, export and the next authorized step without asking again. On partial results, identify missing evidence and recover only the affected work. Reconcile uncertain writes before retrying. Ask only when a new permission, missing input or scientific decision actually blocks progress.
+
 | Stage | Preferred behavior | Common MCP surfaces |
 |---|---|---|
 | plan | Identify engine, task family, inputs, expected artifacts, and budget; add decision refs for `controlled` work or formal claim qualification | `chem-compute` router, engine profile tools |

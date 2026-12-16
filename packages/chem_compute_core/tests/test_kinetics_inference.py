@@ -18,6 +18,7 @@ from chem_compute_campaign.kinetics_inference import (
 )
 from chem_compute_campaign.open_kinetics import Reaction, open_transient
 from scipy.constants import Boltzmann, Planck, elementary_charge
+from scipy.integrate import solve_ivp
 from scipy.optimize import least_squares
 from scipy.stats import norm
 from test_kinetic_conditions import redox
@@ -214,14 +215,19 @@ def test_fit_mcp_resume(problem):
             )
 
         schema = call({"task_family": "microkinetics", "schema": "fit_kinetics"}, 1)
-        assert "parameters" in schema["schema"]["properties"]
+        assert "observation_correlation" in schema["schema"]["$defs"]["FitCondition"]["properties"]
+        problem["conditions"][0]["observation_correlation"] = [[1.0, 0.45], [0.45, 1.0]]
         handoff = dict(model="fit_kinetics", document=problem, max_forward_solves=1)
         task = dict(task_family="microkinetics", task_id="fit", gate_status="PASS", handoff=handoff)
         paused = call(task, 2)
         assert paused["status"] == "partial"
         checkpoint = paused["required_followups"][0]["checkpoint"]
         assert len(checkpoint["active"]["solves"]) == 1
-        handoff.update(checkpoint=checkpoint)
+        process.terminate()
+        process.communicate(timeout=10)
+        process = start_mcp_server("compute")
+        initialize_mcp(process)
+        handoff.update(checkpoint=json.loads(json.dumps(checkpoint)))
         paused = call(task, 3)
         assert paused["status"] == "partial"
         assert paused["required_followups"][0]["reused_forward_solves"] == 1
@@ -233,8 +239,14 @@ def test_fit_mcp_resume(problem):
         assert result["required_followups"][0]["parameter_values_ev"] == pytest.approx(
             TRUTH, abs=1e-8
         )
-        handoff["document"]["conditions"] = []
+        assert (
+            result["required_followups"][0]["forward_solves"] + 2
+            == (result["required_followups"][0]["total_committed_forward_solves"])
+        )
+        problem["conditions"][0]["observation_correlation"] = [[1.0, 0.01], [0.01, 1.0]]
         assert call(task, 5)["status"] == "BLOCK"
+        handoff["document"]["conditions"] = []
+        assert call(task, 6)["status"] == "BLOCK"
     finally:
         process.kill()
         process.wait()
@@ -766,8 +778,20 @@ def test_mixed_che_reference_scales_and_temperature():
         prefactor = Boltzmann * temperature / Planck
         kf = prefactor * math.exp(-(0.77 + truth + delta / 2) / kt)
         kr = prefactor * math.exp(-(0.77 + truth - delta / 2) / kt)
-        time = 0.5
-        amount = kf / (kf + kr) * -math.expm1(-(kf + kr) * time)
+        times = (0.08, 0.2, 0.5, 0.9)
+        amounts = solve_ivp(
+            lambda _, state, kf=kf, kr=kr: kf * (1 - state) - kr * state,
+            (0.0, times[-1]),
+            [0.0],
+            method="DOP853",
+            t_eval=times,
+            rtol=1e-12,
+            atol=1e-14,
+        )
+        assert amounts.success
+        assert amounts.y[0] == pytest.approx(
+            [kf / (kf + kr) * -math.expm1(-(kf + kr) * t) for t in times], rel=1e-10
+        )
         label = str(index)
         document["conditions"].append(
             dict(
@@ -777,13 +801,17 @@ def test_mixed_che_reference_scales_and_temperature():
                 network=net,
                 che=che,
                 source=SOURCE,
+                observation_correlation=[
+                    [0.6 ** abs(i - j) for j in range(len(times))] for i in range(len(times))
+                ],
                 observations=[
                     observed(
-                        "H",
+                        f"H-{time}",
                         dict(kind="coverage", species="H*", unit="amount_per_reference_site"),
                         amount,
                         end=time,
                     )
+                    for time, amount in zip(times, amounts.y[0].tolist(), strict=True)
                 ],
             )
         )
@@ -791,6 +819,26 @@ def test_mixed_che_reference_scales_and_temperature():
     assert result["status"] == "converged", result
     assert result["parameter_values_ev"]["ts"] == pytest.approx(truth, abs=1e-8)
     assert result["independent_validation"]["metrics"]["weighted_rmse"] < 1e-6
+    held = result["independent_validation"]["conditions"][0]
+    for endpoint in held["endpoints"]:
+        step = endpoint["rates"][0]
+        assert step["forward_s_inv"] / step["reverse_s_inv"] == pytest.approx(
+            math.exp(-step["reaction_ev"] / (Boltzmann * 330 / elementary_charge))
+        )
+        assert endpoint["pool_totals"]["M"] == pytest.approx(1.0)
+    specification, _ = bind_inference_document(document)
+    prepared = forward.prepare(specification)["2"]
+    invoked = []
+
+    def solve(key, integrate):
+        invoked.append(key)
+        return integrate()
+
+    predicted = forward.predict(prepared, specification.parameters, np.array([truth]), solve)
+    assert len(invoked) == 1
+    assert [row["predicted"] for row in predicted["observations"]] == pytest.approx(
+        [row["value"] for row in document["conditions"][2]["observations"]], rel=1e-8
+    )
     assert all(
         x["validation"]["metrics"]["weighted_rmse"] < 1e-6 for x in result["cross_validation"]
     )
@@ -929,7 +977,125 @@ def test_holdout_intervals_match_independent_least_squares(problem):
         < expected[1]
     )
     problem["conditions"][-1]["observations"][1]["value"] *= 10
-    assert fit_kinetics(problem)["holdout_intervals"] == intervals
+    shifted = fit_kinetics(problem)
+    assert shifted["holdout_intervals"] == intervals
+    assert result["holdout_interval_check"]["eligible"] == 5
+    assert (
+        shifted["holdout_interval_check"]["covered"]
+        == result["holdout_interval_check"]["covered"] - 1
+    )
+    assert shifted["holdout_interval_check"]["status"] == "descriptive_only"
+
+
+def test_correlated_gls_matches_independent_closed_form_scipy_fit(problem):
+    problem["settings"].update(
+        starts=1, cross_validate=False, holdout_intervals=True, difference_step_ev=1e-6
+    )
+    for index, condition in enumerate(problem["conditions"][:2]):
+        correlation = (0.8, -0.55)[index]
+        condition["observation_correlation"] = [[1.0, correlation], [correlation, 1.0]]
+        condition["observations"][0]["value"] += (0.008, -0.011)[index]
+        condition["observations"][1]["value"] *= (1.15, 1.05)[index]
+    holdout = problem["conditions"][-1]
+    count = len(holdout["observations"])
+    holdout["observation_correlation"] = np.full((count, count), 0.15).tolist()
+    for i in range(count):
+        holdout["observation_correlation"][i][i] = 1.0
+    holdout["observations"][1]["value"] *= 0.9
+
+    def residual(values):
+        offsets = dict(zip(TRUTH, values, strict=True))
+        errors = []
+        for condition in problem["conditions"][:2]:
+            coverage, _, products = analytic(condition["network"], offsets)
+            amount = coverage(1.0)
+            first, second = condition["observations"]
+            standardized = [
+                (amount / 0.8 - first["value"]) / first["noise"]["sigma"],
+                math.log(products(amount)["B"] / second["value"]) / second["noise"]["sigma"],
+            ]
+            factor = np.linalg.cholesky(condition["observation_correlation"])
+            errors.extend(np.linalg.solve(factor, standardized))
+        return errors
+
+    def oracle_jacobian(values):
+        step = 1e-7
+        return np.column_stack(
+            [
+                (np.asarray(residual(values + delta)) - np.asarray(residual(values - delta)))
+                / (2 * step)
+                for delta in np.eye(len(TRUTH)) * step
+            ]
+        )
+
+    expected = least_squares(
+        residual, np.zeros(len(TRUTH)), jac=oracle_jacobian, ftol=1e-12, xtol=1e-12, gtol=1e-12
+    )
+    fit = fit_kinetics(problem)
+    assert fit["status"] == "converged", fit
+    assert list(fit["parameter_values_ev"].values()) == pytest.approx(expected.x.tolist(), abs=2e-8)
+    assert fit["training"]["metrics"]["chi_squared"] == pytest.approx(
+        np.linalg.norm(expected.fun) ** 2, rel=2e-7
+    )
+    covariance = np.linalg.inv(expected.jac.T @ expected.jac)
+    assert np.asarray(fit["local_parameter_uncertainty"]["covariance_ev2"]) == pytest.approx(
+        covariance, rel=3e-5
+    )
+    validation = fit["independent_validation"]["conditions"][0]
+    standardized = np.asarray([row["weighted_residual"] for row in validation["observations"]])
+    assert validation["metrics"]["chi_squared"] == pytest.approx(
+        standardized @ np.linalg.solve(holdout["observation_correlation"], standardized)
+    )
+    assert fit["holdout_intervals"]["status"] == "estimated"
+
+    independent = deepcopy(problem)
+    for condition in independent["conditions"]:
+        del condition["observation_correlation"]
+    alternate = fit_kinetics(independent)
+    assert (
+        max(
+            abs(alternate["parameter_values_ev"][p] - value)
+            for p, value in fit["parameter_values_ev"].items()
+        )
+        > 1e-4
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [[1, 1], [1, 1]],
+        [[1, 0.25], [0.5, 1]],
+        [[0.99, 0.25], [0.25, 1]],
+        [[1, 0], [0, 1], [0, 0]],
+    ],
+)
+def test_invalid_observation_correlation_fails_before_integrating(problem, monkeypatch, bad):
+    problem["conditions"][0]["observation_correlation"] = bad
+    monkeypatch.setattr(forward, "open_transient", lambda _: pytest.fail("unexpected integration"))
+    result = fit_kinetics(problem)
+    assert result["status"] == "invalid_input"
+    assert "observation_correlation" in result["error"]["message"]
+
+
+def test_correlated_scoring_marginalizes_rejected_steady_rows(problem):
+    first = problem["conditions"][0]
+    first["observation_correlation"] = [[1.0, 0.9], [0.9, 1.0]]
+    first["observations"][0]["time"] = dict(
+        mode="steady",
+        start_s=0.0,
+        end_s=1.0,
+        coverage_drift_tolerance_per_site=1e-12,
+    )
+    first["observations"][1]["value"] *= 1.05
+    result = evaluate_kinetics(problem, TRUTH, condition_ids=["low"])
+    assert result["status"] == "partial"
+    condition = result["evaluation"]["conditions"][0]
+    first, second = condition["observations"]
+    assert not first["valid_for_scoring"]
+    assert "whitened_residual" not in first
+    assert second["whitened_residual"] == pytest.approx(second["weighted_residual"])
+    assert condition["metrics"]["chi_squared"] == pytest.approx(second["weighted_residual"] ** 2)
 
 
 def test_exactly_determined_fit_suppresses_local_intervals(problem):

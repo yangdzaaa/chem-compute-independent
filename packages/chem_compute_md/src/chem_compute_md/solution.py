@@ -9,6 +9,7 @@ _MOLECULES_PER_NM3_PER_MOLAR = 0.602214076
 def _salt_components(spec, box):
     """Round formula units once, then expand the declared stoichiometry."""
     additions = {}
+    charges = {}
     report = {}
     for salt in spec.get("salts", []):
         name = salt["name"]
@@ -47,18 +48,10 @@ def _salt_components(spec, box):
                 raise ValueError(f"{name} has invalid stoichiometry")
             counts[species] = number * coefficient
             net_charge += coefficient * charge
-            if species in additions:
-                component = additions[species]
-                if (component["charge_e"], component["z_nm"]) != (charge, [lo, hi]):
-                    raise ValueError(f"{species} has conflicting salt charge or packing region")
-                component["count"] += counts[species]
-            else:
-                additions[species] = {
-                    "name": species,
-                    "count": counts[species],
-                    "charge_e": charge,
-                    "z_nm": [lo, hi],
-                }
+            if charges.setdefault(species, charge) != charge:
+                raise ValueError(f"{species} has conflicting salt charges")
+            regions = additions.setdefault(species, {})
+            regions[lo, hi] = regions.get((lo, hi), 0) + counts[species]
         if abs(net_charge) > 1e-6:
             raise ValueError(f"{name} formula is not charge neutral")
         report[name] = {
@@ -68,7 +61,11 @@ def _salt_components(spec, box):
             "actual_mol_L": number / factor,
             "ion_counts": counts,
         }
-    return [*spec.get("components", []), *additions.values()], report
+    salt_components = [
+        {"name": name, "charge_e": charges[name], "salt_regions": regions}
+        for name, regions in additions.items()
+    ]
+    return [*spec.get("components", []), *salt_components], report
 
 
 def packing(spec, coordinate):
@@ -101,26 +98,27 @@ def packing(spec, coordinate):
     deviations = {}
     strength = 0.0
     component_charges = {}
+    packing_regions = {}
     for row in components:
         name, count, q = row["name"], row.get("count"), row["charge_e"]
         fixed = row.get("fixed", False)
         if type(fixed) is not bool or (fixed and (count != 1 or "z_nm" in row)):
             raise ValueError(f"{name}: fixed component requires count=1 and absolute PDB positions")
         lo, hi = row.get("z_nm", [0, box[2]])
-        if not 0 <= lo < hi <= box[2] or (hi - lo) * 10 <= tol:
-            raise ValueError(f"{name}: invalid or too narrow z_nm slab")
         region = box[0] * box[1] * (hi - lo)
-        bounds = " ".join(
-            f"{v:g}"
-            for v in [
-                tol / 2,
-                tol / 2,
-                lo * 10 + tol / 2,
-                box[0] * 10 - tol / 2,
-                box[1] * 10 - tol / 2,
-                hi * 10 - tol / 2,
-            ]
-        )
+        salt_regions = row.get("salt_regions")
+        if salt_regions is not None:
+            count = sum(salt_regions.values())
+            # A shared ion can be packed in several regions. Normalize its combined
+            # concentration by the volume of their union.
+            upper = 0.0
+            span = 0.0
+            for a, b in sorted(salt_regions):
+                span += max(0.0, b - max(a, upper))
+                upper = max(upper, b)
+            region = box[0] * box[1] * span
+        elif not 0 <= lo < hi <= box[2] or (hi - lo) * 10 <= tol:
+            raise ValueError(f"{name}: invalid or too narrow z_nm slab")
         if "target_mol_L" in row:
             target = row["target_mol_L"]
             if count is not None or not math.isfinite(target) or target <= 0:
@@ -139,14 +137,31 @@ def packing(spec, coordinate):
             raise ValueError("invalid component name, count or charge")
         names.add(name)
         component_charges[name] = q
-        lines.extend(
-            [
-                f"structure {name}.pdb",
-                f"  number {count}",
-                "  fixed 0 0 0 0 0 0" if fixed else f"  inside box {bounds}",
-                "end structure",
-            ]
-        )
+        packing_regions[name] = []
+        for (a, b), amount in (salt_regions or {(lo, hi): count}).items():
+            if (b - a) * 10 <= tol:
+                raise ValueError(f"{name}: invalid or too narrow z_nm slab")
+            bounds = " ".join(
+                f"{v:g}"
+                for v in (
+                    tol / 2,
+                    tol / 2,
+                    a * 10 + tol / 2,
+                    box[0] * 10 - tol / 2,
+                    box[1] * 10 - tol / 2,
+                    b * 10 - tol / 2,
+                )
+            )
+            lines.extend(
+                [
+                    f"structure {name}.pdb",
+                    f"  number {amount}",
+                    "  fixed 0 0 0 0 0 0" if fixed else f"  inside box {bounds}",
+                    "end structure",
+                ]
+            )
+            if not fixed:
+                packing_regions[name].append(dict(z_nm=[a, b], count=amount))
         molecules.append(f"{name} {count}")
         charge += q * count
         molarity[name] = count / math.prod(box) / _MOLECULES_PER_NM3_PER_MOLAR
@@ -164,10 +179,11 @@ def packing(spec, coordinate):
         molecules="\n".join(molecules) + "\n",
         nominal_mol_L=molarity,
         region_mol_L=local,
-        normalization="Nominal and mobile ionic strength use total box volume. Regional targets use geometric slabs before contact margins.",
+        normalization="Nominal and mobile ionic strength use total box volume. Salt targets use the declared slab. Shared-ion regional concentrations use the union of geometric slabs before contact margins.",
         counts=counts,
         component_charge_e=component_charges,
         salts=salts,
+        packing_regions=packing_regions,
         rounding_error_mol_L=deviations,
         ionic_strength_mol_L=strength,
         net_charge_e=charge,

@@ -330,7 +330,7 @@ def _train(request, model, prepared, torch):
     return steps
 
 
-def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
+def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_holdouts=()):
     """Fit the versioned small CPU CHGNet or fine-tune an artifact of this architecture."""
     started = perf_counter()
     stage = "validate_input"
@@ -361,16 +361,28 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
             _check_independence(prior, [frame for frame, _ in canonical if frame.split != "train"])
             prior_holdout_groups = set(prior.held_out_groups)
             prior_holdout_keys = set(prior.held_out_geometry_sha256)
-            for frame, labels in train:
+            for protected in protected_holdouts:
+                prior_holdout_groups.update(map(tuple, protected["groups"]))
+                prior_holdout_keys.update(protected["geometry_sha256"])
+            for frame, labels in canonical:
                 if any(group in prior_holdout_groups for group in frame_groups(frame)) or (
                     split_geometry_key(labels[0]) in prior_holdout_keys
                 ):
-                    raise MlpError("fine_tune_overlaps_prior_holdout", frame.frame_id)
+                    code = (
+                        "fine_tune_overlaps_prior_holdout"
+                        if frame.split == "train"
+                        else "evaluation_overlaps_prior_dataset"
+                    )
+                    raise MlpError(code, frame.frame_id)
             groups.update(prior.seen_groups)
+            groups.update(prior_holdout_groups)
             keys.update(prior.seen_geometry_sha256)
+            keys.update(prior_holdout_keys)
             holdout_groups.update(prior_holdout_groups)
             holdout_keys.update(prior_holdout_keys)
             evidence_kinds.update(prior.evidence_kinds)
+        elif protected_holdouts:
+            raise MlpError("protected_holdouts_require_initial_model")
         else:
             model = _new_model(torch, chgnet, spec.seed)
         prepared, compositions, volumes = [], [], []
@@ -473,7 +485,7 @@ def validate_mlp(artifact, expected_sha256, frames):
         rows = [MlpLabeledFrame.model_validate(frame) for frame in frames]
         if any(row.split == "train" for row in rows):
             raise MlpError("validation_must_exclude_training_split")
-        lineage, _, _ = check_dataset(rows, require_train=False)
+        lineage, groups, geometries = check_dataset(rows, require_train=False)
         payload = PotentialArtifact.model_validate(artifact)
         if lineage != _lineage(payload):
             raise MlpError("evaluation_reference_mismatch")
@@ -484,6 +496,10 @@ def validate_mlp(artifact, expected_sha256, frames):
             **result,
             "model_sha256": expected_sha256,
             "evaluation_sha256": digest([row.model_dump(mode="json") for row in rows]),
+            "holdout_identity": {
+                "groups": sorted(groups),
+                "geometry_sha256": sorted(geometries),
+            },
         }
     except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
         return _failure(exc, "independent_evaluation")

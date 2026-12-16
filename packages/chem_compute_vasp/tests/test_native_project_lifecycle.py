@@ -183,6 +183,26 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         child = prepare("frequency-child", source / "dfpt", **child_options)
         assert child["status"] == "prepared", child.get("blockers")
         assert child["parent_geometry"]["sha256"] == optimized["frequency_child_source"]["vasp_parent_geometry"]["sha256"]
+        child_dir = project_root / "03_计算" / "frequency-child_01"
+        child_outcar = child_dir / "OUTCAR"
+        modes = good_output[good_output.index("Iteration 1"):]
+        lattice = "direct lattice vectors     reciprocal lattice vectors\n4.1 0 0\n0 4 0\n0 0 4\n"
+        positions = "position of ions in fractional coordinates (direct lattice)\n0.1 0 0\n\n"
+        child_outcar.write_text("vasp.6.4\n" + modes)
+        child_result = collect_and_analyze("frequency-child", ["OUTCAR"])
+        assert "frequency_parent_executed_geometry_unavailable" in child_result["blockers"]
+        child_outcar.write_text("vasp.6.4\n" + lattice + positions + modes)
+        child_result = collect_and_analyze("frequency-child", ["OUTCAR"])
+        assert child_result["status"] == "observed", child_result["blockers"]
+        assert child_result["parent_geometry_matches_output"] is True
+        child_outcar.write_text("vasp.6.4\n" + lattice + positions.replace("0.1 0 0", "0.2 0 0") + modes)
+        assert "frequency_parent_executed_positions_mismatch" in collect_and_analyze(
+            "frequency-child", ["OUTCAR"]
+        )["blockers"]
+        child_outcar.write_text("vasp.6.4\n" + lattice.replace("4.1 0 0", "4.2 0 0") + positions + modes)
+        assert "frequency_parent_executed_lattice_mismatch" in collect_and_analyze(
+            "frequency-child", ["OUTCAR"]
+        )["blockers"]
         static = prepare("static-child", source, task_family="static", input_path=str(contcar),
                          scientific_spec=child_options["scientific_spec"])
         assert static["status"] == "prepared", static.get("blockers")

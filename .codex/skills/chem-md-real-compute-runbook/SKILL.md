@@ -65,7 +65,17 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 - `md_engine_plumed_plan` 可渲染距离或扭转角的伞窗和良调谐元动力学输入。使用返回的 `analysis_inputs`，补齐输出文件的实际路径以及伞窗的公共平衡后时间范围，再调用 `md_analysis_bias`。
 - `joint_blocks=true` 配合完整分析和 `stride=1` 返回逐副本连续分块。每块含积分步、ps 时间区间、C/N 浓度均值、同帧浓度乘积均值和联合占据帧数，同时提供拓扑及轨迹 SHA-256。下游可由同一块的三个矩计算浓度协方差，独立性仍需结合采样诊断判断。
 
+## Recover trajectories and hand off labels
+
+On `md-analysis`, discover `md_analysis_aimd` and use `request.operation="inspect"` on the existing store before adding segments. For an internal gap, `ingest` with `fill_missing_steps=true` on the repair segment requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Verify discontinuities and recovered frames before sampling.
+
+Use `select` with a physical spacing in fs, a frame limit and an export byte budget. Narrow the selection if the byte budget is exceeded. Keep the source trajectory ID, frame digest, cell, atom order and original split through `label` and `bind`. Check energy convention, force units and stress sign before [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md). Bind the previous manifest path and SHA-256 when extending a training set. Investigate rejected frames individually.
+
+For large growing trajectories use `md_analysis_interface` with `detail="density"` and `growing=true` when applicable. Inspect each replica's `new_frames`. With nonuniform times, use the elapsed-time exposure from the downstream handoff. Shared block endpoints can prevent a valid independent uncertainty estimate. For `md_analysis_bias`, check window overlap, duplicate segments, units and convergence. If WHAM fails, inspect sampling and periodic boundaries before retrying. Do not interpret a partial profile.
+
 ## Reading short runs
+
+For an uncertain GROMACS submission, discover `md_engine_gromacs_run` on `md-engine` and use `operation="reconcile"` with the existing run identity and work directory. Check the returned job identity before resuming status checks. Do not submit again while identity remains uncertain.
 
 For XVG energy data give `md_analysis_energy_table` the file path and explicit column. Inspect `sampling_diagnostics`, the time span, unit labels, gaps and correlation. A 21-sample readback establishes readability only. For `md_analysis_diffusion_from_msd` supply dimensions, time and MSD units and the explicit lag interval. Verify unwrapping, drift and stability across fit windows before using an estimate. Keep thermodynamic and transport conclusions pending when uncertainty or equilibration is unresolved.
 

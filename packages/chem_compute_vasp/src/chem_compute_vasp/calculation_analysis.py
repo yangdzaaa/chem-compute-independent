@@ -27,6 +27,15 @@ from chem_compute_vasp.text_output import (
 _SIGMA_ENERGY_RECORD = re.compile(r"energy\(sigma->0\)[ \t]*=[ \t]*")
 
 
+def outcar_scalar_setting_matches(requested: str, actual: str) -> bool:
+    try:
+        return math.isclose(float(requested), float(actual), rel_tol=1e-6, abs_tol=1e-8)
+    except ValueError:
+        flags = {"TRUE": "T", "FALSE": "F"}
+        left, right = requested.strip(".").upper(), actual.strip(".").upper()
+        return flags.get(left, left) == flags.get(right, right)
+
+
 def compare_outcar_method(handle: Iterable[str], incar: dict[str, str], result: JsonDict) -> None:
     keys = {"ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR", "LDAU", "LDAUTYPE",
             "LHFCALC", "HFSCREEN", "AEXX", "LSOL", "EFIELD", "EFERMI_REF", "ISIF", "IBRION", "NELECT",
@@ -54,14 +63,7 @@ def compare_outcar_method(handle: Iterable[str], incar: dict[str, str], result: 
         except ValueError:
             result["warnings"].append("settings_not_echoed:" + key)
     for key in keys.intersection(incar, observed):
-        requested, actual = incar[key], observed[key]
-        try:
-            matches = math.isclose(float(requested), float(actual), rel_tol=1e-6, abs_tol=1e-8)
-        except ValueError:
-            flags = {"TRUE": "T", "FALSE": "F"}
-            left, right = requested.strip(".").upper(), actual.strip(".").upper()
-            matches = flags.get(left, left) == flags.get(right, right)
-        if not matches:
+        if not outcar_scalar_setting_matches(incar[key], observed[key]):
             result["blockers"].append("effective_setting_mismatch:" + key)
     missing = sorted((keys | arrays).intersection(incar) - set(observed))
     if missing:
@@ -133,7 +135,8 @@ def outcar_harmonic_thermochemistry(
     summary = stream_outcar_summary(outcar)
     digest = parsed["source"]["source_sha256"]
     if (not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
-            or summary["truncated"] or parsed["source"]["truncated"]
+            or summary["run_header_count"] > 1 or not summary["source_unchanged"]
+            or not parsed["source"]["source_unchanged"] or summary["truncated"] or parsed["source"]["truncated"]
             or summary["source_sha256"] != digest or not parsed["all_cycles_converged"]):
         raise ValueError("frequency_outcar_incomplete_changed_or_unconverged")
     modes = parsed["modes"]

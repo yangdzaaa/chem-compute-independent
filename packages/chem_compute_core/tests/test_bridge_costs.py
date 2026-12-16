@@ -98,5 +98,12 @@ def test_timeout_cost_survives_retry_and_stays_open_without_accounting():
     running["scheduler_receipt"].update(JobState="COMPLETED", ElapsedRaw=900)
     result = evaluate()
     assert result["dft_core_hours_bounds"] == [2, 2] and result["fee_bounds"] == [5, 5]
+    options["workflows"][0]["window_complete"] = False
+    open_window = evaluate()
+    assert open_window["dft_core_hours_bounds"] == [2, None]
+    assert open_window["fee_bounds"] == [5, None]
+    assert open_window["elapsed_s_bounds"] == [2000, None]
     del failed["scheduler_receipt"]["ElapsedRaw"]
     assert evaluate()["dft_core_hours_bounds"] == [1, None]
+    running["job_id"] = running["scheduler_receipt"]["JobId"] = "1"
+    assert fn(dict(tasks=[failed, running], efficiency=options))["status"] == "BLOCK"

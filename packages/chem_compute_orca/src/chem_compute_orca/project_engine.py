@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from chem_compute_core.project_engine import NativeProjectEngine, project_source, resource_blockers
-from chem_compute_core.project_structure_io import read_xyz_structure
+from chem_compute_core.project_structure_io import read_xyz_structure, write_xyz_structure
 from chem_compute_core.runtime_support import quote_linux
 
 from chem_compute_orca.inputs import audit_input, geometry_blockers, inspect_input
@@ -107,7 +107,7 @@ class OrcaProjectEngine(NativeProjectEngine):
                 blockers.append("orca_input_dependency_missing:" + dependency)
             elif not contents[dependency]:
                 blockers.append("orca_input_dependency_empty:" + dependency)
-            elif dependency.lower().endswith(".xyz"):
+            elif dependency == audit["geometry_source"]:
                 geometry = read_xyz_structure("orca", dependency, contents[dependency])
                 blockers.extend(geometry["blockers"])
                 if not geometry["blockers"]:
@@ -245,11 +245,13 @@ class OrcaProjectEngine(NativeProjectEngine):
         container = inspect_input(inputs[name].decode("utf-8"))
         if container["irc_requested"] or container["scan_requested"]:
             raise ValueError("orca_path_recovery_requires_explicit_new_input")
-        match = container["geometry_match"]
-        geometry_name = (
-            container["dependencies"][0] if match and match[1].lower() == "xyzfile" else name
+        external = container["geometry_source"]
+        geometry_name = external or name
+        original = (
+            read_xyz_structure(self.engine_id, external, inputs[external])
+            if external
+            else adapter.read_structure(name, inputs[name])
         )
-        original = adapter.read_structure(geometry_name, inputs[geometry_name])
         binding = input_binding(parsed, container, original)
         if binding["blockers"]:
             raise ValueError(",".join(binding["blockers"]))
@@ -267,7 +269,11 @@ class OrcaProjectEngine(NativeProjectEngine):
         }
         return {
             **inputs,
-            geometry_name: adapter.write_structure(geometry_name, inputs[geometry_name], geometry),
+            geometry_name: (
+                write_xyz_structure(self.engine_id, external, inputs[external], geometry)
+                if external
+                else adapter.write_structure(name, inputs[name], geometry)
+            ),
         }
 
     def parse(self, workdir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -283,13 +289,12 @@ class OrcaProjectEngine(NativeProjectEngine):
         audit = audit_input(input_text)
         parsed["quality"] = assess_output(parsed, audit)
         container = inspect_input(input_text)
-        match = container["geometry_match"]
-        geometry_path = (
-            workdir / container["dependencies"][0]
-            if match and match[1].lower() == "xyzfile"
-            else input_path
+        external = container["geometry_source"]
+        geometry = (
+            read_xyz_structure(self.engine_id, external, read(workdir / external))
+            if external
+            else OrcaWorkbenchAdapter().read_structure(input_path.name, read(input_path))
         )
-        geometry = OrcaWorkbenchAdapter().read_structure(geometry_path.name, read(geometry_path))
         binding = input_binding(parsed, audit, geometry)
         parsed["input_binding"] = binding
         parsed["quality"]["method_species_binding"] = binding["status"]

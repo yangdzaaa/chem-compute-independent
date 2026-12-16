@@ -141,6 +141,8 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 
 ## Recovery Rule
 
+For `remote_collect_gaussian_outputs`, check the returned artifacts and hashes. The default receipt is inline. Request `record_manifest=true` only when a separate file is needed. Missing `manifest_path` alone does not indicate a failed transfer.
+
 Before continuing a historical attempt, check its verified descendants and retain
 separate geometry and electronic-checkpoint parent identities. Reuse an accepted
 matching stage instead of repeating an old next-action entry. Normal termination
@@ -161,6 +163,8 @@ Use recovery tools only inside the authorization boundary:
 Scratch cleanup and job cancellation require explicit authorization.
 
 ## Scans and fragment spins
+
+For isotopic free energies in `reaction_free_energies`, supply each species' `isotope_masses_amu` in its atom order. Match printed masses across the frequency calculation, saddle and both IRC directions after mapping. On `printed_isotope_masses_required` or `mapped_isotope_masses_mismatch`, inspect the selected output segment and mapping. Withhold the affected reaction and rate until the evidence agrees. Keep the electronic single-point correction separate from thermal contributions and apply it only once. The same check applies to ORCA.
 
 Use `gaussian_parse_scan` and `gaussian_gate_scan` on the same log. Report each scan segment separately, with point numbers, raw Hartree values, offset, reconstructed energies and per-point convergence. Check the last absolute energy against the corresponding electronic method and printed precision. An orbital eigenvalue table or a normal termination line cannot establish a complete relaxed scan.
 

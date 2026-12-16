@@ -1,6 +1,7 @@
 """One-dimensional binned free energies with optional periodic collective variables."""
 
 import numpy as np
+from scipy.sparse.csgraph import connected_components
 from scipy.special import logsumexp
 
 
@@ -28,14 +29,24 @@ def _wham(windows, e, rt, period):
         if centers[0] < e[0] or centers[-1] >= e[-1]:
             raise ValueError("periodic centers must lie in the half-open grid")
         overlap = np.append(overlap, np.minimum(norm[-1], norm[0]).sum())
-    if overlap.min() <= 0:
-        raise ValueError("no adjacent histogram overlap")
+    support = (hist > 0).astype(np.int32)
+    components = connected_components((support @ support.T) > 0, directed=False)[0]
+    if components > 1:
+        raise ValueError(f"disconnected histogram overlap: {components} window groups")
     grid = (e[1:] + e[:-1]) / 2
     displacement = grid - centers[:, None]
     if period:
         displacement -= period * np.rint(displacement / period)
-    u = k[:, None] * displacement**2 / (2 * rt)
+    with np.errstate(over="ignore", invalid="ignore"):
+        u = k[:, None] * displacement**2 / (2 * rt)
+    if not np.isfinite(u).all():
+        raise ValueError("nonfinite dimensionless WHAM bias on the grid")
     counts = hist.sum(axis=0)
+    coverage = dict(
+        occupied_bins=int(np.count_nonzero(counts)),
+        connected_windows=len(windows),
+        windows_per_bin=support.sum(axis=0).tolist(),
+    )
     logcounts = np.full(len(grid), -np.inf)
     np.log(counts, out=logcounts, where=counts > 0)
     offsets = np.zeros(len(windows))
@@ -48,6 +59,7 @@ def _wham(windows, e, rt, period):
                 method="binned_wham",
                 iterations=iteration,
                 neighbor_overlap=overlap.tolist(),
+                coverage=coverage,
                 counts=counts.tolist(),
                 centers=centers.tolist(),
                 force_constants_kj_mol_per_cv2=k.tolist(),
@@ -81,13 +93,15 @@ def profile(
     cv_unit=None,
     colvar_windows=None,
 ):
+    if period is not None and (not np.isfinite(period) or period <= 0):
+        raise ValueError("period must be finite and positive")
     if colvar_windows is not None:
         from chem_compute_md.trajectory_sources import colvar_restraint_windows
 
         if any(v is not None for v in (colvar, windows, metadynamics, trajectory_windows)):
             raise ValueError("supply exactly one data source")
         _check_windows(colvar_windows, temperature_k, cv_unit)
-        rows, sources = colvar_restraint_windows(colvar_windows, time_range_ps, cv_unit)
+        rows, sources = colvar_restraint_windows(colvar_windows, time_range_ps, cv_unit, period)
         return {
             "sources": sources,
             "input_kind": "PLUMED_RESTRAINT_WINDOWS",
@@ -133,7 +147,7 @@ def profile(
 
         if windows is not None or metadynamics is not None:
             raise ValueError("supply exactly one data source")
-        values, source = colvar_data(colvar, time_range_ps)
+        values, source = colvar_data(colvar, time_range_ps, period)
         if cv_unit is not None and cv_unit != source["cv_unit"]:
             raise ValueError("COLVAR CV unit mismatch")
         return dict(
@@ -258,5 +272,5 @@ def profile(
         probability_mass=np.exp(logp).tolist(),
         normalization="Unit probability on supplied bins; PMF of probability density per CV unit, minimum shifted to zero",
         scientific_qualification_passed=False,
-        limitations="No autocorrelation correction, Jacobian correction or convergence assessment",
+        limitations="PMF and confidence intervals omit correlation and Jacobian corrections. Numerical WHAM convergence and connected histogram support do not establish sampling convergence.",
     )

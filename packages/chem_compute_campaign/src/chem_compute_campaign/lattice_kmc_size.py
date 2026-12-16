@@ -26,7 +26,7 @@ class SizeStudy(Input):
 class SizeCheckpoint(Input):
     contract_version: Literal[SIZE_CHECKPOINT]
     study_sha256: str
-    cases: list[dict]
+    cases: list[dict] = Field(min_length=2, max_length=8)
     payload_sha256: str
 
 
@@ -63,11 +63,20 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
     if checkpoint is None:
         checkpoints = [None] * len(models)
     else:
+        if isinstance(checkpoint, dict) and checkpoint.get("contract_version") != SIZE_CHECKPOINT:
+            raise ValueError(
+                "lattice_size_checkpoint_version_mismatch_rerun_original_document_without_checkpoint"
+            )
         value = SizeCheckpoint.model_validate(checkpoint)
         if value.payload_sha256 != digest(value.model_dump(exclude={"payload_sha256"})):
             raise ValueError("lattice_size_checkpoint_integrity_mismatch")
         if value.study_sha256 != identity or len(value.cases) != len(models):
             raise ValueError("lattice_size_checkpoint_model_mismatch")
+        if any(
+            child.get("input_sha256") != digest(case.model_dump(mode="json"))
+            for case, child in zip(models, value.cases, strict=True)
+        ):
+            raise ValueError("lattice_size_checkpoint_case_identity_mismatch")
         checkpoints = value.cases
     comparison_only = options.model_copy(update={"include_checkpoint": True, "detail": "summary"})
     cases = [
@@ -97,6 +106,9 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
             {
                 "shape": case_model.lattice.shape,
                 "site_count": case["lattice"]["site_count"],
+                "status": case["status"],
+                "seeds": list(case_model.seeds),
+                "events_total": sum(row["events_total"] for row in case["replicas"]),
                 "production_samples": case["windows"]["production"]["completed_replica_count"],
                 "absorbed_replica_count": sum(
                     r["absorbed_at_s"] is not None for r in case["replicas"]

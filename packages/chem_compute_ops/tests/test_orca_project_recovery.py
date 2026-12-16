@@ -19,11 +19,11 @@ def test_orca_project_recovers_a_collected_final_geometry(
     input_bytes = {"hydrogen.inp": original}
     keywords = ["HF", "STO-3G", "Opt"]
     if external_geometry:
-        geometry_name = "reference.xyz"
+        geometry_name = "reference.coords"
         keywords.append("MOREAD")
         original = (
             b'! HF STO-3G Opt MOREAD\n%moinp "prior.gbw"\n%maxcore 256\n'
-            b'* xyzfile 0 1 "reference.xyz"\n'
+            b'* xyzfile 0 1 "reference.coords"\n'
         )
         input_bytes = {
             "hydrogen.inp": original,

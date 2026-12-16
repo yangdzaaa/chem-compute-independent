@@ -95,6 +95,28 @@ def test_nve_solution_and_drift_stop():
     assert stopped["stop"]["rejected_step"] == stopped["end_step"] + 1
 
 
+def test_nvt_thermostat_approaches_equipartition_and_restarts():
+    request = settings(
+        ensemble="nvt",
+        timestep_fs=1,
+        temperature_k=200,
+        friction_per_fs=0.1,
+        max_nve_drift_ev_per_mobile_atom=None,
+        candidate_stride=None,
+        sample_stride=1,
+    )
+    whole = analytic_segment(request, 900)
+    first = analytic_segment(request, 400)
+    resumed = analytic_segment(request, 500, first)
+    assert whole["status"] == resumed["status"] == "ok"
+    assert whole["checkpoint"] == resumed["checkpoint"]
+    assert [row["temperature_k"] for row in whole["frames"][401:]] == [
+        row["temperature_k"] for row in resumed["frames"]
+    ]
+    mean_temperature = np.mean([row["temperature_k"] for row in resumed["frames"]])
+    assert mean_temperature == pytest.approx(200, rel=0.35)
+
+
 def test_displacement_and_backend_failure_preserve_last_accepted_state():
     stopped = analytic_segment(
         settings(max_step_displacement_angstrom=1e-10, sample_stride=1, candidate_stride=1), 5

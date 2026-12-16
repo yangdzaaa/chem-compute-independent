@@ -130,6 +130,18 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
+For a convergence series, discover `chem_compute_research_orchestrate` and check `recipe_id="vasp.convergence-lifecycle.v1"` against the live schema. Preview the series before running. Hold other settings fixed and compare the chosen observable in its declared units against the study tolerance. If a member lacks verified outputs, recover that member before recommending a setting.
+
+For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
+
+```json mcp=vasp_kpoints_plan
+{"server":"vasp","tool":"vasp_kpoints_plan","arguments":{"strategy":"gamma","mesh":[3,3,1],"shift":[0,0,0]}}
+```
+
+Require `result_status="ok"`, `result.mode="Gamma"`, the requested mesh and zero shift. This example uses dimensionless mesh counts and a fractional grid shift. Establish convergence for the actual cell and observable separately.
+
+For the prepared directory, call `vasp_validate_input_set` with `workdir` and `expected_kpoints`. Copy `mesh` and `shift` from the plan and set `centering` to its `mode`. Compare `input_settings.kpoints` with the plan. On `kpoints_expectation_mismatch`, check the generated KPOINTS and resolve the difference before staging. For an existing run compare OUTCAR before interpreting its results.
+
 The `vasp` domain catalog also exposes local modeling adapters before a
 VASP run is prepared. Discover their exact schemas through
 `chem_compute_list_tools` with `server="vasp"`.
@@ -260,6 +272,10 @@ failed
 Do not report `scientifically_successful` unless product evidence and claim gates exist and pass.
 
 ## Check the executed input and first force frame
+
+For campaign snapshots, read the effective `NSW` even after a semicolon. Ignore commented assignments. A zero value can identify a static calculation in an otherwise unclassified directory. Verify the final electronic and termination evidence separately. For a constrained relaxation, compare the allowed displacement subspace in the actual lattice with the force projection before interpreting the maximum. For NEB require matching images, constraints, endpoints and frequency references before promoting a saddle. Do not infer a constant potential from a fixed-charge run.
+
+For matched clean and adsorbed surfaces use `electronic-post` → `sumo_band_dos_render` with `parse_only=true`. Bind each clean reference and atom map through the dataset, use a common energy reference and declare DOS windows in eV. Read `paired_changes.records` and inspect missing-feature reasons. Total DOS can be usable when site projections or charge grids are missing. Keep those features unknown. Use `paired_changes.training_handoff` only with compatible methods and independent material groups. On source changes recheck the affected pair and its export digest before training.
 
 For a Gamma-centered grid pass the explicit mesh and shift through preparation. Compare the generated and staged KPOINTS and inspect `trajectory_health.kpoints` in OUTCAR. When analyzing a relaxation use `receipt_detail="full"`, one-based `adsorbate_indices_1based` and an outward `surface_normal`. Request `include_force_reference=true` only for a same-frame comparison. A null reference leaves the comparison unresolved. Never substitute a later step. The mask uses VASP direct-coordinate flags. The force vectors are raw Cartesian eV/Å.
 

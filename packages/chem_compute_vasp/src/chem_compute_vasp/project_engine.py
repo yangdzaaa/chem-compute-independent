@@ -6,7 +6,7 @@ import hashlib
 import math
 import os
 import re
-from io import BytesIO, TextIOWrapper
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
@@ -309,6 +309,10 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
                 },
             }
     if family in _FREQUENCY_FAMILIES and contents.get("OUTCAR"):
+        if parent := prepared.get("parent_geometry"):
+            geometry_blockers = _frequency_parent_geometry(summary.get("initial_geometry"), contents.get("POSCAR"), parent)
+            result["parent_geometry_matches_output"] = not geometry_blockers
+            blockers.extend(geometry_blockers)
         mode_count = summary["frequency_mode_count"]
         imaginary_count = summary["frequency_imaginary_mode_count"]
         result.update(mode_count=mode_count, imaginary_count=imaginary_count,
@@ -341,6 +345,28 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
             }
     result["status"] = "partial" if blockers else "observed"
     return result
+
+
+def _frequency_parent_geometry(
+    observed: dict[str, Any] | None, poscar: bytes | None, parent: dict[str, Any],
+) -> list[str]:
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.io.vasp import read_vasp
+
+    if not poscar or len(poscar) != parent["bytes"] or hashlib.sha256(poscar).hexdigest() != parent["sha256"]:
+        return ["frequency_parent_input_hash_mismatch"]
+    if not observed or observed["cell_ang"] is None or observed["positions_direct"] is None:
+        return ["frequency_parent_executed_geometry_unavailable"]
+    atoms = read_vasp(StringIO(poscar.decode("utf-8")))
+    cell = np.asarray(observed["cell_ang"])
+    positions = np.asarray(observed["positions_direct"])
+    if not np.allclose(cell, atoms.cell, atol=2e-5, rtol=0):
+        return ["frequency_parent_executed_lattice_mismatch"]
+    if positions.shape != (len(atoms), 3):
+        return ["frequency_parent_executed_geometry_unavailable"]
+    distances = find_mic(positions @ atoms.cell - atoms.positions, atoms.cell)[1]
+    return ["frequency_parent_executed_positions_mismatch"] if np.max(distances) > 2e-5 else []
 
 
 def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, bytes],
@@ -387,7 +413,7 @@ def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, byt
 class VaspProjectEngine(NativeProjectEngine):
     engine_id = "vasp"
     adapter_version = "chem.compute.vasp.native-project.v1"
-    analysis_version = "vasp.output.real_directory.v2.native-method.v4"
+    analysis_version = "vasp.output.real_directory.v2.native-method.v5"
     analysis_reads_bytes = True
     analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {
@@ -645,6 +671,7 @@ class VaspProjectEngine(NativeProjectEngine):
         summary = stream_outcar_summary(
             workdir / "OUTCAR", poscar_path=workdir / "POSCAR", contents=contents.get("OUTCAR"),
             capture_relaxation_step=(family in _RELAXATION_FAMILIES or bound_static) and bool(contents.get("OUTCAR")),
+            capture_initial_geometry=family in _FREQUENCY_FAMILIES and bool(prepared.get("parent_geometry")),
         )
         analysis = {"energy_ev": summary.get("total_energy_ev"),
             "max_force_ev_per_ang": summary.get("max_force_ev_per_ang"), "outcar_summary": summary,
@@ -656,6 +683,7 @@ class VaspProjectEngine(NativeProjectEngine):
                 workdir, family, prepared, summary, contents)
         if bound_static:
             analysis["parent_geometry_observation"] = _static_parent_observation(prepared, contents, summary)
+        summary.pop("initial_geometry", None)
         if step := summary.get("final_ionic_step"):
             step.pop("positions_ang", None)
             step.pop("input_positions_direct", None)

@@ -19,6 +19,7 @@ from .lattice_kmc_observables import (
     aggregate_window,
     window_values,
 )
+from .lattice_kmc_products import ProductSelectivity, selectivity_report
 from .lattice_kmc_sampling import (
     ReviewTolerance,
     Sampling,
@@ -44,6 +45,7 @@ class Options(Input):
     include_checkpoint: bool = False
     sampling_tolerance: ReviewTolerance | None = None
     size_study: SizeStudy | None = None
+    selectivity: ProductSelectivity | None = None
 
 
 class ReplicaCheckpoint(Input):
@@ -218,7 +220,9 @@ def _initial_record(seed, compiled, layout, sampling, tracked):
 
 def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling, tracked):
     if isinstance(value, dict) and value.get("contract_version") != CHECKPOINT_VERSION:
-        raise ValueError("lattice_checkpoint_version_mismatch_rerun_original_document_without_checkpoint")
+        raise ValueError(
+            "lattice_checkpoint_version_mismatch_rerun_original_document_without_checkpoint"
+        )
     checkpoint = Checkpoint.model_validate(value)
     if checkpoint.payload_sha256 != digest(checkpoint.model_dump(exclude={"payload_sha256"})):
         raise ValueError("lattice_checkpoint_integrity_mismatch")
@@ -259,11 +263,11 @@ def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling, trac
             )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
-        _check_checkpoint_history(record, compiled, sampling, groups)
+        _check_checkpoint_history(record, model, compiled, sampling, groups)
     return checkpoint.replicas
 
 
-def _check_checkpoint_history(record, compiled, sampling, groups):
+def _check_checkpoint_history(record, model, compiled, sampling, groups):
     if not record.event_count and (
         record.last_event_time_s != 0
         or any(
@@ -273,6 +277,24 @@ def _check_checkpoint_history(record, compiled, sampling, groups):
         raise ValueError("invalid_lattice_checkpoint_initial_history")
     if record.event_count and record.last_event_time_s == 0:
         raise ValueError("invalid_lattice_checkpoint_time")
+    if record.event_count:
+        inventory = Counter((site.site_type, site.initial) for site in compiled.sites)
+        final = Counter(
+            (site.site_type, state)
+            for site, state in zip(compiled.sites, record.state, strict=True)
+        )
+        for index, rule in enumerate(model.rules):
+            net = sum(row[2 * index] - row[2 * index + 1] for row in record.counts[:2])
+            for role in rule.roles:
+                inventory[role.site_type, role.before] -= net
+                inventory[role.site_type, role.after] += net
+        if inventory != final:
+            raise ValueError("lattice_checkpoint_state_inventory_mismatch")
+    if record.last_event_time_s < sampling.equilibration and any(record.counts[1]):
+        raise ValueError("lattice_checkpoint_counts_ahead_of_clock")
+    for start, counts in zip(sampling.boundaries[:-1], record.counts[2:], strict=True):
+        if start > record.last_event_time_s and any(counts):
+            raise ValueError("lattice_checkpoint_counts_ahead_of_clock")
     durations = dict(sampling.spans(0.0, record.last_event_time_s))
     for index, row in enumerate(record.residence):
         for start, size, denominator in groups:
@@ -281,6 +303,13 @@ def _check_checkpoint_history(record, compiled, sampling, groups):
                 raise ValueError("lattice_checkpoint_residence_time_mismatch")
         if not durations.get(index, 0.0) and any(record.exposure[index]):
             raise ValueError("lattice_checkpoint_exposure_time_mismatch")
+    if sampling.boundaries:
+        for table, diagnostic in ((record.residence, "residence"), (record.exposure, "exposure")):
+            for total, *blocks in zip(table[1], *table[2:], strict=True):
+                if not math.isclose(
+                    total, math.fsum(blocks), rel_tol=1e-7, abs_tol=math.ulp(0.0) * 66
+                ):
+                    raise ValueError(f"lattice_checkpoint_{diagnostic}_block_partition_mismatch")
 
 
 def _accumulate_exposure(row, rates, duration):
@@ -422,6 +451,12 @@ def _run_single(model, controls, checkpoint):
     compiled, layout, sampling, interactions, tracked, instances_by_rule = _prepare(
         canonical_json(normalized)
     )
+    definition = controls.selectivity
+    if definition is not None:
+        reservoirs = {name for rate in compiled.rates for name in rate.reservoir_change}
+        unknown = definition.products.keys() - reservoirs
+        if unknown:
+            raise ValueError(f"lattice_selectivity_unknown_reservoirs:{','.join(sorted(unknown))}")
     if controls.sampling_tolerance is not None and not sampling.boundaries:
         raise ValueError("lattice_sampling_tolerance_requires_production_blocks")
     row_limit = controls.row_limit if controls.detail == "compact" else None
@@ -451,6 +486,14 @@ def _run_single(model, controls, checkpoint):
         # replicas would condition the ensemble on their elapsed physical time.
         usable = eligible if len(eligible) == len(records) else []
         windows[window] = aggregate_window(model, compiled, layout, duration, usable, row_limit)
+        start = 0.0 if index == 0 else model.equilibration_s
+        windows[window].update(start_s=start, end_s=end)
+        if definition is not None:
+            windows[window]["selectivity"] = (
+                selectivity_report(definition, usable)
+                if usable
+                else {"status": "incomplete" if duration else "not_requested"}
+            )
         if tracked and usable:
             windows[window]["event_exposure"] = exposure_report(
                 model,
@@ -462,7 +505,6 @@ def _run_single(model, controls, checkpoint):
                 row_limit,
             )
         windows[window]["completed_replica_count"] = len(eligible)
-        start = 0.0 if index == 0 else model.equilibration_s
         windows[window]["absorbed_at_window_start_count"] = sum(
             metadata["absorbed_at_s"] is not None and metadata["absorbed_at_s"] <= start
             for _, _, metadata in observations
@@ -479,7 +521,10 @@ def _run_single(model, controls, checkpoint):
         }
         if complete:
             block_errors(
-                windows["production"], [values[2:] for values, _, _ in observations], compiled
+                windows["production"],
+                [values[2:] for values, _, _ in observations],
+                compiled,
+                definition,
             )
         if controls.sampling_tolerance is not None:
             review = {"status": "incomplete"}
@@ -528,6 +573,7 @@ def _run_single(model, controls, checkpoint):
             "correlation": "P(a,b) - P_left(a) P_right(b), with edge-endpoint marginals",
             "correlation_uncertainty": "independent-replica marginal products and delete-one jackknife (three or more replicas)",
             "reservoir_sign": "positive into reservoir",
+            "reservoir_gross_flux": "positive production and consumption counts per second in either reaction direction",
             "tof_site_count": compiled.tof_site_count,
             "tof_site_types": model.tof_site_types or sorted(compiled.site_counts),
             "window_endpoint_convention": "[start, end)",
@@ -585,6 +631,12 @@ def _run_single(model, controls, checkpoint):
                 )
                 for index, window in enumerate(WINDOWS)
             }
+            if definition is not None:
+                for index, window in enumerate(WINDOWS):
+                    if values[index] is not None:
+                        metadata["windows"][window]["selectivity"] = selectivity_report(
+                            definition, [values[index]]
+                        )
             if tracked:
                 for index, window in enumerate(WINDOWS):
                     if values[index] is not None:
@@ -612,6 +664,10 @@ def _run_single(model, controls, checkpoint):
                             block["event_exposure"] = exposure_report(
                                 model, tracked, [(exposure[index], record.counts[index])]
                             )
+                if definition is not None:
+                    for index, block in enumerate(metadata["production_blocks"], 2):
+                        if values[index] is not None:
+                            block["selectivity"] = selectivity_report(definition, [values[index]])
     if row_limit is not None:
         _compact(summary, row_limit)
     if controls.include_checkpoint or not complete:

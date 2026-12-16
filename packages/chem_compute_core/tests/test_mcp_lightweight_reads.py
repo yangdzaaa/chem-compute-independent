@@ -3,7 +3,48 @@
 import json
 
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
+from _mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+    write_minimal_vasp_input_set,
+)
 from jsonschema import validate
+
+
+def test_skill_gamma_mesh_through_stdio(tmp_path):
+    args = skill_example("chem-vasp-real-compute-runbook", "vasp_kpoints_plan")
+    assert (args["server"], args["tool"]) == ("vasp", "vasp_kpoints_plan")
+    write_minimal_vasp_input_set(tmp_path)
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert args["server"] in servers["servers"]
+        check = "vasp_validate_input_set"
+        query = dict(server=args["server"], tools=[args["tool"], check], detail="full")
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", query, 3)
+        schemas = {item["name"]: item["inputSchema"] for item in catalog["tools"]}
+        validate(args["arguments"], schemas[args["tool"]])
+        reply = call_mcp_tool(process, "chem_compute_call_tool", args, 4)
+        assert reply["handler_executed"] and reply["result_status"] == "ok"
+        plan = reply["result"]
+        assert plan["mode"] == "Gamma" and plan["mesh"] == [3, 3, 1]
+        assert plan["shift"] == [0, 0, 0] and not reply["can_promote_to_success"]
+        expected = dict(centering=plan["mode"], mesh=plan["mesh"], shift=plan["shift"])
+        inputs = dict(workdir=str(tmp_path), expected_kpoints=expected)
+        validate(inputs, schemas[check])
+        request = dict(server="vasp", tool=check, arguments=inputs)
+        mismatch = call_mcp_tool(process, "chem_compute_call_tool", request, 5)
+        assert "kpoints_expectation_mismatch" in mismatch["result"]["problems"]
+        (tmp_path / "KPOINTS").write_text(plan["content"], encoding="utf-8")
+        verified = call_mcp_tool(process, "chem_compute_call_tool", request, 6)
+        assert verified["result_status"] == "ok"
+        assert verified["result"]["input_settings"]["kpoints"] == expected
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
 
 
 def request():

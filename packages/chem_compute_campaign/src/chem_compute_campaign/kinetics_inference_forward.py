@@ -9,6 +9,7 @@ from inspect import getsource
 
 import numpy as np
 from scipy.constants import Boltzmann
+from scipy.linalg import cholesky, solve_triangular
 
 from . import kinetic_conditions, kinetic_handoff, open_kinetics
 from .kinetic_conditions import condition, potential_response
@@ -55,6 +56,39 @@ class PreparedCondition:
     barrier_coefficients: np.ndarray
     solves: dict[float, tuple[float, ...]]
     forward_key: str
+    error_factor: np.ndarray | None
+
+    def whiten(self, standardized, selected=None):
+        factor = self.error_factor
+        if factor is None:
+            return np.asarray(standardized)
+        if selected is not None:
+            rows = factor[selected, :]
+            factor = cholesky(rows @ rows.T, lower=True)
+        residuals = solve_triangular(factor, standardized, lower=True, check_finite=False)
+        if not np.isfinite(residuals).all() or np.max(np.abs(residuals)) > 1e140:
+            raise PredictionError(
+                self.specification.id, "residual", "whitened_residual_out_of_range"
+            )
+        return residuals
+
+
+def _error_factor(item):
+    if item.observation_correlation is None:
+        return None
+    count = len(item.observations)
+    matrix = np.asarray(item.observation_correlation)
+    if (
+        matrix.shape != (count, count)
+        or not np.array_equal(matrix, matrix.T)
+        or not np.all(matrix.diagonal() == 1.0)
+        or np.any(np.abs(matrix) > 1.0)
+    ):
+        raise ValueError("observation_correlation_requires_symmetric_unit_diagonal_matrix")
+    try:
+        return cholesky(matrix, lower=True)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("observation_correlation_requires_positive_definite_matrix") from exc
 
 
 def _steady_times(start, end):
@@ -175,6 +209,7 @@ def prepare(specification: InferenceInput):
         che_evidence = None
         potential_evidence = None
         try:
+            factor = _error_factor(item)
             if item.che is not None:
                 document, che_evidence = condition(dict(document, che=item.che.model_dump()))
             if item.potential_response is not None:
@@ -231,6 +266,7 @@ def prepare(specification: InferenceInput):
             coefficients,
             {t: tuple(sorted(s)) for t, s in sorted(solves.items())},
             digest(forward_document),
+            factor,
         )
     return prepared
 
@@ -350,7 +386,21 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
     network = fitted_network(prepared, parameters, values)
     item = prepared.specification
     outputs = {}
-    for time, samples in prepared.solves.items():
+    plan = prepared.solves
+    coverage_times = ()
+    if (
+        not with_endpoints
+        and len(plan) > 1
+        and all(
+            isinstance(row.observable, Coverage) and row.time.mode == "instantaneous"
+            for row in item.observations
+        )
+    ):
+        # The forward solver already provides a dense BDF trajectory. Flux and
+        # rate receipts use their own endpoint solves and resolution checks.
+        coverage_times = tuple(plan)
+        plan = {coverage_times[-1]: coverage_times}
+    for time, samples in plan.items():
         try:
             request = dict(network, time_s=time, sample_times_s=list(samples))
             key = digest([prepared.forward_key, values.tolist(), time, samples, with_endpoints])
@@ -372,6 +422,8 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
             outputs[time] = solve(key, integrate)
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             raise PredictionError(item.id, "forward_solver", str(exc), time_s=time) from exc
+    if coverage_times:
+        outputs = {row["time_s"]: row for row in outputs[coverage_times[-1]]["history"]}
 
     observations = []
     for row in item.observations:

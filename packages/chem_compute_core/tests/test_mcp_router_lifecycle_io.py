@@ -396,7 +396,10 @@ def test_compute_router_lifecycle_facades_route_without_promotion(tmp_path: Path
     assert gaussian_local_collect["status"] == "ok"
     assert gaussian_local_collect["target_tool"]["tool"] == "remote_collect_gaussian_outputs"
     assert gaussian_local_collect["result"]["status"] == "ok"
-    assert Path(gaussian_local_collect["result"]["manifest_path"]).exists()
+    assert "manifest_path" not in gaussian_local_collect["result"]
+    assert not (gaussian_collected / "gaussian_collect_manifest.json").exists()
+    for name in ("job.log", "job.chk"):
+        assert (gaussian_collected / name).read_bytes() == (gaussian_source / name).read_bytes()
     assert gaussian_local_collect["remote_artifact_transfer_executed"] is False
     assert gaussian_local_collect["artifact_promotion_performed"] is False
     assert gaussian_local_collect["can_promote_to_success"] is False

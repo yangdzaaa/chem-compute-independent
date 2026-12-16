@@ -11,6 +11,7 @@ from chem_compute_vasp.calculation_analysis import (
     compare_outcar_method,
     incar_values,
     outcar_harmonic_thermochemistry,
+    outcar_scalar_setting_matches,
 )
 from chem_compute_vasp.input_validation import check_relax as check_relax
 from chem_compute_vasp.input_validation import check_static as check_static
@@ -708,7 +709,8 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     import numpy as np
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
-    from chem_compute_vasp.force_metrics import parse_force_metrics
+    from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
+    from chem_compute_vasp.force_metrics import poscar_mask_text
     from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
 
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
@@ -726,6 +728,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         directories = [root / "initial", root, root / "final"]
     geometries = []
     energies = []
+    path_mask = None
     for i, directory in enumerate(directories):
         label = directory.name
         local_tags = parse_incar(directory / "INCAR")
@@ -738,10 +741,15 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         if (directory / filename).is_symlink():
             raise ValueError("symlink_path_geometry:" + label)
         geometry = (directory / filename).read_bytes()
-        atoms = read_vasp(StringIO(geometry.decode("utf-8")))
+        geometry_text = geometry.decode("utf-8")
+        atoms = read_vasp(StringIO(geometry_text))
+        mask = poscar_mask_text(geometry_text)
         if geometries and (not np.array_equal(atoms.numbers, geometries[0].numbers)
                            or not np.allclose(atoms.cell, geometries[0].cell, atol=1e-6, rtol=0)):
             raise ValueError("cell_or_index_mapping_mismatch:" + label)
+        if path_mask is not None and mask != path_mask:
+            raise ValueError("path_fixed_dof_mismatch:" + label)
+        path_mask = mask
         geometries.append(atoms)
         row = dict(image=label, geometry=filename)
         report["images"].append(row)
@@ -762,22 +770,34 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
                 raise ValueError("image_geometry_changed_after_review:" + label)
             energies.append(observation["final_toten_ev"])
             row.update(energy_ev=energies[-1], outcar_sha256=observation["outcar_sha256"],
-                       max_force_ev_ang=observation["max_force_ev_per_ang"])
+                       max_force_ev_ang=observation["active_max_force_ev_per_ang"])
             continue
-        summary = stream_outcar_summary(out)
+        summary = stream_outcar_summary(out, capture_relaxation_step=True)
         tail = read_campaign_outcar_tail(out, 2_000_000)
         cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", tail)[-1]
         if not re.search(r"general timing and accounting informations|voluntary context switches", cycle, re.I):
             raise ValueError("truncated_outcar:" + label)
-        if (not summary["electronic_cycles"]["all_cycles_converged"] or summary["error_markers"]
+        if (not summary["source_unchanged"] or summary["truncated"] or summary["run_header_count"] > 1
+                or not summary["electronic_cycles"]["all_cycles_converged"] or summary["error_markers"]
                 or summary["total_energy_ev"] is None or "TOTEN" not in cycle
                 or (internal and "reached required accuracy" not in cycle.lower())):
             raise ValueError("image_convergence_unverified:" + label)
+        step = summary["final_ionic_step"]
+        if not step["force_table_is_final"] or not step["force_table_complete"]:
+            raise ValueError("final_force_geometry_unverified:" + label)
+        original = (directory / "POSCAR").read_text() if internal else geometry_text
+        if _check_relaxation_geometry(dict(step), original, geometry_text, allow_cell_change=False):
+            reason = "saddle_ionic_geometry_mismatch" if internal else "endpoint_ionic_geometry_mismatch"
+            raise ValueError(reason + ":" + label)
         energies.append(summary["total_energy_ev"])
-        metrics = parse_force_metrics(cycle)
-        valid_force = metrics["latest_force_block_complete"] and metrics["force_row_count"] == len(atoms)
         row.update(energy_ev=energies[-1], outcar_sha256=summary["source_sha256"],
-                   max_force_ev_ang=metrics.get("max_force_ev_per_ang") if valid_force else None)
+                   max_force_ev_ang=summary["active_max_force_ev_per_ang"])
+    fixed = ~np.asarray(path_mask, dtype=bool)
+    reference_positions = geometries[0].get_scaled_positions(wrap=False)
+    for atoms in geometries[1:]:
+        delta = (atoms.get_scaled_positions(wrap=False) - reference_positions)[fixed]
+        if np.any(abs(delta - np.rint(delta)) > 2e-6):
+            raise ValueError("path_moves_fixed_dof")
     steps = []
     for left, right in pairwise(geometries):
         assert_periodic_atom_mapping(left.positions, right.positions, left.cell, left.numbers)
@@ -806,7 +826,8 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     if any(tags.get(k) != vib_tags.get(k) for k in method):
         raise ValueError("saddle_frequency_method_mismatch")
     freq = stream_outcar_summary(vib / "OUTCAR")
-    if not freq["completed"] or freq["error_markers"] or not freq["electronic_cycles"]["all_cycles_converged"]:
+    if (not freq["completed"] or not freq["source_unchanged"] or freq["truncated"] or freq["error_markers"]
+            or freq["run_header_count"] > 1 or not freq["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError("frequency_output_incomplete")
     if (freq["frequency_imaginary_mode_count"] != 1
             or freq["frequency_mode_count"] != options.get("expected_frequency_modes")):
@@ -815,6 +836,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     v = read_vasp(vib / "POSCAR")
     if (not np.array_equal(v.numbers, ts.numbers) or not np.allclose(v.cell, ts.cell, atol=1e-6, rtol=0)
             or np.max(find_mic(v.positions-ts.positions, ts.cell)[1]) > 1e-5
+            or poscar_mask_text((vib / "POSCAR").read_text()) != path_mask
             or any((vib / name).read_bytes() != (root / name).read_bytes() for name in ("KPOINTS", "POTCAR"))):
         raise ValueError("saddle_frequency_reference_mismatch")
     with (vib / "OUTCAR").open(errors="replace") as lines:
@@ -831,6 +853,8 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         raise ValueError("mode_coordinates_mismatch")
     tangent = steps[peak-1] + steps[peak]
     vector = values[:, 3:]
+    if np.any(np.abs(ts.cell.scaled_positions(vector)[fixed]) > 1e-7):
+        raise ValueError("imaginary_mode_moves_fixed_dof")
     norm = np.linalg.norm(vector) * np.linalg.norm(tangent)
     if not 0 < norm < math.inf:
         raise ValueError("undefined_tangent_or_mode")
@@ -839,6 +863,11 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
                   frequency_sha256=freq["source_sha256"], thresholds=config)
     if overlap < config["min_overlap"]:
         raise ValueError("mode_not_aligned")
+    projections = [float(np.sum(vector * step) / (np.linalg.norm(vector) * np.linalg.norm(step)))
+                   for step in steps[peak-1:peak+1]]
+    report["signed_neighbor_projections"] = projections
+    if projections[0] * projections[1] <= 0 or min(map(abs, projections)) < config["min_overlap"]:
+        raise ValueError("mode_does_not_connect_neighbors")
     report["status"] = "review"
 
 
@@ -1095,6 +1124,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
     sources, counts, volumes = {}, [], {}
     potential_signatures = {}
     settings = cell = None
+    reference_readback = {}
     for role, path, charge in (("defect", root, args["charge_state"]), ("pristine", pristine, 0)):
         tags = parse_incar(path / "INCAR")
         nelect = tags.pop("NELECT", None)
@@ -1125,15 +1155,28 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
             raise ValueError(role + "_static_energy_incomplete")
         review = {"details": {}, "blockers": [], "warnings": []}
         _compare_method_settings(out, tags, review)
-        actual = float(review["details"]["effective_settings"].get("NELECT", "nan"))
+        readback = review["details"]["effective_settings"]
         if review["blockers"]:
             raise ValueError(role + "_effective_settings_mismatch")
+        if ("EFERMI_REF" in tags
+                or ("EFERMI_REF" in readback and not outcar_scalar_setting_matches("0", readback["EFERMI_REF"]))):
+            raise ValueError("defect_formation_requires_fixed_charge_energy")
+        if "NSW" in readback and not outcar_scalar_setting_matches("0", readback["NSW"]):
+            raise ValueError(role + "_executed_ionic_relaxation")
+        comparable = {"ENCUT", "ISPIN", "LDAU", "LDAUTYPE", "LSORBIT", "LNONCOLLINEAR", "LHFCALC",
+                      "HFSCREEN", "AEXX", "LSOL", "ISOL", "EB_K", "LAMBDA_D_K", "TAU",
+                      "EFIELD", "LDIPOL", "IDIPOL", "ISIF", "IBRION"}
+        for key in sorted(comparable & reference_readback.keys() & readback.keys()):
+            if not outcar_scalar_setting_matches(reference_readback[key], readback[key]):
+                raise ValueError("defect_reference_executed_settings_mismatch:" + key)
+        reference_readback = readback
+        actual = float(readback.get("NELECT", "nan"))
         if (not math.isclose(expected, actual, rel_tol=0, abs_tol=1e-6)
                 or (nelect is not None and not math.isclose(float(nelect), actual, abs_tol=1e-6))):
             raise ValueError("charge_state_nelect_mismatch")
         sources[role] = dict(outcar_sha256=summary["source_sha256"], nelect=actual,
                              toten_ev=summary["total_energy_ev"], warnings=review["warnings"],
-                             potential_datasets=datasets)
+                             potential_datasets=datasets, effective_settings=readback)
     defect_potentials, pristine_potentials = (potential_signatures[role] for role in ("defect", "pristine"))
     families = {dataset["potential_family"] for entries in potential_signatures.values()
                 for dataset in entries.values()}

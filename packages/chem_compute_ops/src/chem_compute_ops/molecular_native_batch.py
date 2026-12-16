@@ -7,6 +7,65 @@ from ase.data import chemical_symbols
 from chem_compute_core.molecular_analysis import finite, identity
 
 
+def _charge_comparison(rows, spec):
+    result = {"status": "blocked", "request": spec}
+    try:
+        left, right = spec["left"], spec["right"]
+        if (
+            type(left) is not int
+            or type(right) is not int
+            or left == right
+            or not 0 <= left < len(rows)
+            or not 0 <= right < len(rows)
+        ):
+            raise ValueError("two_distinct_wavefunction_cases_required")
+        sources = [rows[left], rows[right]]
+        hashes = [row["sha256"] for row in sources]
+        if hashes[0] == hashes[1]:
+            raise ValueError("distinct_wavefunction_revisions_required")
+        a, b = [row["checks"][0] for row in sources]
+        if any(
+            check["family"] != "wavefunction" or check["status"] != "consistent" for check in (a, b)
+        ):
+            raise ValueError("both_charge_partitions_must_be_consistent")
+        if a["method"] != b["method"]:
+            raise ValueError("charge_partition_methods_differ")
+        mapping = spec["right_atom_map"]
+        first, second = a["atoms"], b["atoms"]
+        if (
+            len(first) != len(second)
+            or any(type(index) is not int for index in mapping)
+            or sorted(mapping) != list(range(len(first)))
+        ):
+            raise ValueError("charge_atom_map_not_bijective")
+        lines = []
+        for atom_a, index in zip(first, mapping, strict=True):
+            atom_b = second[index]
+            if atom_a["element"] != atom_b["element"]:
+                raise ValueError("mapped_charge_elements_differ")
+            lines.append(
+                {
+                    "left_atom": atom_a["sourceIndex"],
+                    "right_atom": atom_b["sourceIndex"],
+                    "element": atom_a["element"],
+                    "left_e": atom_a["value"],
+                    "right_e": atom_b["value"],
+                    "delta_e": atom_b["value"] - atom_a["value"],
+                }
+            )
+        result.update(
+            status="compared",
+            source_sha256=hashes,
+            method=a["method"],
+            analysis_ids=[a["analysis_id"], b["analysis_id"]],
+            delta_e=math.fsum(row["delta_e"] for row in lines),
+            atoms=lines,
+        )
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        result["reason"] = str(exc)
+    return result
+
+
 def batch(service, request):
     detail = request["parameters"].get("detail", "full")
     if detail not in ("full", "compact"):
@@ -66,6 +125,8 @@ def batch(service, request):
                     data = doc["result"]
                     if family == "wavefunction":
                         atoms = data["atoms"]
+                        if any(not finite(atom["value"]) for atom in atoms):
+                            raise ValueError("nonfinite_atomic_charge")
                         total = math.fsum(a["value"] for a in atoms)
                         check.update(total_e=total, method=method, atoms=atoms)
                         if (
@@ -131,7 +192,12 @@ def batch(service, request):
         ) as exc:
             row["reason"] = str(exc)
     parameters = {key: value for key, value in request["parameters"].items() if key != "detail"}
-    analysis_id = identity([parameters, rows])
+    comparisons = [
+        _charge_comparison(rows, spec) for spec in parameters.get("charge_comparisons", [])
+    ]
+    analysis_id = (
+        identity([parameters, rows, comparisons]) if comparisons else identity([parameters, rows])
+    )
     if detail == "compact":
         for row in rows:
             for check in row.get("checks", []):
@@ -139,6 +205,7 @@ def batch(service, request):
     return dict(
         schema_version="molecular.crosscheck.v1",
         rows=rows,
+        charge_comparisons=comparisons,
         parameters=parameters,
         analysis_id=analysis_id,
         detail=detail,

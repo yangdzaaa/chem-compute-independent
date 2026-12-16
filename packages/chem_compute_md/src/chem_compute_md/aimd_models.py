@@ -36,6 +36,16 @@ class Segment(BaseModel):
     )
     thermo_path: Path | None = None
     log_path: Path | None = None
+    time_path: Path | None = Field(
+        default=None,
+        description="Step-indexed CSV with header step,time_fs; times are segment-local.",
+    )
+    stress_path: Path | None = Field(
+        default=None, description="Step-indexed CSV with header step,time_fs,xx,yy,zz,yz,xz,xy."
+    )
+    stress_unit: Literal["GPa", "kbar", "eV/angstrom^3", "Ha/bohr^3"] | None = None
+    stress_sign: Literal["pressure_positive", "tensile_positive"] | None = None
+    trajectory_id: str | None = Field(default=None, min_length=1, max_length=256)
     force_path: Path | None = None
     cell_path: Path | None = None
     fixed_cell_angstrom: list[tuple[float, float, float]] | None = Field(
@@ -56,6 +66,14 @@ class Segment(BaseModel):
 
     @model_validator(mode="after")
     def check_format(self) -> Segment:
+        if self.stress_path is not None and (self.stress_unit is None or self.stress_sign is None):
+            raise ValueError("stress CSV requires explicit stress_unit and stress_sign")
+        if self.stress_path is None and (
+            self.stress_unit is not None or self.stress_sign is not None
+        ):
+            raise ValueError("stress unit and sign apply to stress_path")
+        if self.time_path is not None and self.timestep_fs is not None:
+            raise ValueError("declare either explicit time_path or fixed timestep_fs")
         if self.format == "cp2k_xyz":
             if (self.cell_path is None) == (self.fixed_cell_angstrom is None):
                 raise ValueError("CP2K requires exactly one .cell file or declared fixed cell")
@@ -74,7 +92,15 @@ class Segment(BaseModel):
     def paths(self) -> dict[str, Path]:
         return {
             name: path
-            for name in ("path", "thermo_path", "force_path", "cell_path", "log_path")
+            for name in (
+                "path",
+                "thermo_path",
+                "force_path",
+                "cell_path",
+                "log_path",
+                "time_path",
+                "stress_path",
+            )
             if (path := getattr(self, name)) is not None
         }
 
@@ -171,9 +197,19 @@ class SelectionOptions(SamplingWindow):
     local_environment: LocalEnvironment | None = None
     max_frames: int | None = Field(default=None, ge=1, le=1980)
     max_export_bytes: int | None = Field(default=None, ge=1)
+    minimum_environment_distance_angstrom: float | None = Field(
+        default=None,
+        gt=0,
+        description="Minimum RMS distance between selected per-species mean nearest-neighbor descriptors.",
+    )
+    converged_only: bool = False
 
     @model_validator(mode="after")
     def check_bins(self) -> SelectionOptions:
+        if self.minimum_environment_distance_angstrom is not None and (
+            self.local_environment is None or self.max_frames is None
+        ):
+            raise ValueError("environment diversity requires local_environment and max_frames")
         if self.edges and (
             len(self.edges) < 2
             or any(a >= b for a, b in zip(self.edges, self.edges[1:], strict=False))

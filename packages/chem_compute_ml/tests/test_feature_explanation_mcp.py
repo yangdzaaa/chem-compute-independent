@@ -4,6 +4,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 
+from chem_compute_ml.feature_explanation_output import read_explanation_export
 from chem_compute_ml.matrix_regression import digest
 
 
@@ -321,7 +322,15 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
                 local_sample_ids=["1"],
                 comparison_holdouts=["element", "material_id"],
                 negative_control_repeats=3,
-                permutation_repeats=3,
+                permutation_repeats=11,
+                permutation_donors="within_element",
+                conditional_on=["dos.metal.s.unpolarized.center_ev"],
+                joint_features=[
+                    [
+                        "dos.cell.total.unpolarized.states",
+                        "dos.cell.total.unpolarized.near_fermi_states",
+                    ]
+                ],
                 effect_limit=2,
                 show_cache_status=True,
             )
@@ -340,12 +349,22 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
             expected_regression_receipt_sha256=digest(forged),
             expected_artifact_sha256=artifact_pin,
         )
+        duplicate = deepcopy(options["N"]["regression_receipt"]["request"])
+        duplicate["rows"][1]["source_sha256"] = duplicate["rows"][0]["source_sha256"]
+        invalid_duplicate = dict(
+            options["N"],
+            regression=duplicate,
+            regression_receipt=None,
+            expected_regression_receipt_sha256=None,
+        )
         plan = [
             ("C", options["C"]),
             ("bad", invalid),
             ("H", options["H"]),
             ("bad-model", invalid_model),
+            ("duplicate", invalid_duplicate),
             ("O", options["O"]),
+            ("budget", dict(options["O"], max_work=1)),
             ("N", options["N"]),
             ("C-page", dict(options["C"], effect_offset=2)),
         ]
@@ -368,7 +387,7 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
         envelope = batch(plan)
         assert envelope["result_status"] == "partial"
         reply = envelope["result"]
-        assert reply["unsuccessful_ids"] == ["bad", "bad-model"]
+        assert reply["unsuccessful_ids"] == ["bad", "bad-model", "duplicate", "budget"]
         failures = {
             row["id"]: row["result"]["message"]
             for row in reply["items"]
@@ -376,6 +395,8 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
         }
         assert "external_artifact_pin_mismatch" in failures["bad-model"]
         assert "regression_receipt_digest_mismatch" in failures["bad"]
+        assert "duplicate_source" in failures["duplicate"]
+        assert "explanation_budget_exceeded" in failures["budget"]
         assert [row["id"] for row in reply["items"]] == [key for key, _ in plan]
         records = {
             row["id"]: row["result"]["receipt"]
@@ -391,6 +412,10 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
             assert row["holdout_comparisons"]["element"]["fold_count"] == 4
             assert row["holdout_comparisons"]["material_id"]["fold_count"] == 8
             assert row["local"][0]["holdout_stability"]["material_id"]["status"] == "compared"
+            assert all(fold["exchange"]["distinct_orders"] == 1 for fold in row["fold_reports"])
+            assert all(
+                fold["conditional_exchange"]["distinct_orders"] == 1 for fold in row["fold_reports"]
+            )
         warm = batch(
             [
                 (
@@ -399,6 +424,7 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
                         options[species],
                         export_format="json",
                         expected_analysis_sha256=records[species]["analysis_sha256"],
+                        expected_page_sha256=records[species]["page_sha256"],
                     ),
                 )
                 for species in "CHON"
@@ -408,3 +434,11 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
         assert all(
             row["result"]["receipt"]["cache_status"] == "hit" for row in warm["result"]["items"]
         )
+        for row in warm["result"]["items"]:
+            receipt = row["result"]["receipt"]
+            imported = read_explanation_export(
+                receipt,
+                expected_sha256=receipt["export"]["sha256"],
+                expected_page_sha256=records[row["id"]]["page_sha256"],
+            )
+            assert imported["analysis_sha256"] == records[row["id"]]["analysis_sha256"]
