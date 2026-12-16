@@ -487,7 +487,7 @@ def test_saddle_path_rejects_same_species_permutation(tmp_path, route):
 def test_saddle_path_stdio(tmp_path, public_vasp_route):
     from _mcp_test_helpers import skill_example
 
-    example = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_saddle_review")
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="neb_saddle")
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
     start = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
@@ -561,7 +561,7 @@ def test_saddle_path_stdio(tmp_path, public_vasp_route):
 def test_saddle_uses_lattice_direction_for_skew_cell(tmp_path, public_vasp_route):
     from _mcp_test_helpers import skill_example
 
-    example = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_saddle_review")
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="neb_saddle")
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
     start = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"

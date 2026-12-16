@@ -43,7 +43,7 @@ For size sensitivity, set `options.size_study.larger` to successively larger per
 
 Discover the fit document by calling `chem_compute_campaign_plan_followups` directly with `{"task":{"task_family":"microkinetics","schema":"fit_kinetics"}}`. The following synthetic example fits one transition-state shift using two transient coverages with specified correlated errors. It uses a 1 bar standard state, a unit reservoir activity and one site per reference site. The supplied observation times are in seconds and the energy inputs are in eV.
 
-```json mcp=fit_kinetics_correlated_adsorption
+```json mcp=chem_compute_campaign_plan_followups case=correlated_adsorption
 {
   "task": {
     "task_id": "synthetic-adsorption-fit", "task_family": "microkinetics", "gate_status": "PASS",

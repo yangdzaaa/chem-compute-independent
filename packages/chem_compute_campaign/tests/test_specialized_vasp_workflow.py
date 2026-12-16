@@ -464,7 +464,7 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
     request = dict(inputs["modeling_request"], axis="volume", values=volumes)
     params = {"policy": "static-specialized-series.v1", "eos_model": "birchmurnaghan",
               "max_fit_residual_ev": 1e-5}
-    example = skill_example("chem-vasp-real-compute-runbook", "vasp_convergence_review")
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="convergence")
     args = example["arguments"]
     args.update(workdir=str(tmp_path / "outputs"), modeling_request=dict(
         args["modeling_request"], source_structure=request["source_structure"]))

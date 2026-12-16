@@ -132,7 +132,7 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 For a convergence series, discover `vasp_task_family_check` and pass the following example through `chem_compute_call_tool`. Replace the workdir and supply a complete `source_structure` snapshot under `modeling_request`. This EOS example uses cell volumes in Å³ and an energy residual tolerance in eV per cell. Choose study-specific volumes and tolerance.
 
-```json mcp=vasp_convergence_review
+```json mcp=vasp_task_family_check case=convergence
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/collected-series","task_family":"convergence","mode":"preflight","modeling_request":{"request_id":"series-test","axis":"volume","values":[140,145,150,160,170,175,180]},"analysis_parameters":{"policy":"static-specialized-series.v1","eos_model":"birchmurnaghan","max_fit_residual_ev":0.00001}}}
 ```
 
@@ -258,7 +258,7 @@ The registered `vasp_neb_input_consistency_gate` checks endpoint parseability, a
 
 For a collected fixed-cell CI-NEB path, discover `vasp_task_family_check` and pass these arguments to `chem_compute_call_tool`. Replace the directory and use the expected mode count and force threshold for the actual active subspace. The one-mode example is an isolated parser fixture.
 
-```json mcp=vasp_neb_saddle_review
+```json mcp=vasp_task_family_check case=neb_saddle
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/collected-neb","task_family":"ci_neb","expected_frequency_modes":1,"saddle_review":{"min_overlap":0.9,"force_limit_ev_ang":0.03},"reuse_observations":true}}
 ```
 

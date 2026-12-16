@@ -280,7 +280,7 @@ def test_kinetic_skill_correlated_fit_example_replays_without_reintegration():
             3,
         )
         assert "observation_correlation" in schema["schema"]["$defs"]["FitCondition"]["properties"]
-        arguments = skill_example("chem-reaction-kinetics", "fit_kinetics_correlated_adsorption")
+        arguments = skill_example("chem-reaction-kinetics", tool, case="correlated_adsorption")
         first = call_mcp_tool(process, tool, arguments, 4)
         assert first["status"] == "partial", first
         partial = first["required_followups"][0]
