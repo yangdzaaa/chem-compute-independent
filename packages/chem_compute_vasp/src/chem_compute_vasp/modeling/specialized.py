@@ -894,7 +894,7 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
         try:
             if missing:
                 raise ValueError("complete_requested_scans_first")
-            result["free_energy"] = _surface_free_energy(root, result, thermal)
+            result["free_energy"] = _surface_free_energy(root, result, thermal, reuse=reuse)
         except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
             missing.append("free_energy")
             result["blockers"].append("free_energy:" + str(exc))
@@ -903,8 +903,10 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
     return result
 
 
-def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any], *, reuse: bool = False) -> dict[str, Any]:
     import hashlib
+    import os
+    from functools import partial
 
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
@@ -913,7 +915,11 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         electrochemical_reservoir_corrections,
     )
 
-    from chem_compute_vasp.calculation_analysis import outcar_harmonic_thermochemistry
+    from chem_compute_vasp import calculation_analysis, text_output
+    from chem_compute_vasp.calculation_analysis import (
+        evaluate_outcar_spectrum,
+        read_outcar_spectrum,
+    )
     from chem_compute_vasp.force_metrics import poscar_mask_text
 
     report = result["details"]
@@ -936,6 +942,19 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
     states = {}
     corrections = {}
     frequency_files = set()
+    replay = {}
+    cache = None
+    if reuse and (evidence := os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT")):
+        folder = Path(evidence).resolve() / "vasp-surface-frequency"
+        try:
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not folder.is_symlink():
+                digest = hashlib.sha256()
+                for module in (calculation_analysis, text_output):
+                    digest.update(Path(module.__file__).read_bytes())
+                cache = (folder, digest.hexdigest())
+        except OSError:
+            pass
     for point in result["points"]:
         if point["value"] != report["recommended_value"]:
             continue
@@ -972,11 +991,20 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         active = sum(sum(row) for row in mask)
         if spec.get("require_active_mode_count") and binding["expected_mode_count"] != active:
             raise ValueError("frequency_expected_modes_do_not_match_active_dof:" + role)
-        states[role] = outcar_harmonic_thermochemistry(
-            path, temperature=temperature, expected_mode_count=binding["expected_mode_count"],
+        geometry_sha256 = hashlib.sha256(frequency_bytes).hexdigest()
+        stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        spectrum, reused = replay_observation(
+            path.parent, [str(path), stat.st_dev, stamp, geometry_sha256], cache, {path.name: stamp},
+            partial(read_outcar_spectrum, path),
+        )
+        if observed.read_bytes() != frequency_bytes or (directory / "POSCAR").read_bytes() != measured:
+            raise ValueError("frequency_geometry_changed_during_read:" + role)
+        replay[role] = {"reused": reused, "outcar_bytes_read": 0 if reused else stat.st_size}
+        states[role] = evaluate_outcar_spectrum(
+            spectrum, temperature=temperature, expected_mode_count=binding["expected_mode_count"],
             temperatures=spec.get("temperatures_k"), minimum_frequency_cm1=spec.get("minimum_frequency_cm1"),
         )
-        states[role]["frequency_poscar_sha256"] = hashlib.sha256(frequency_bytes).hexdigest()
+        states[role]["frequency_poscar_sha256"] = geometry_sha256
         states[role]["active_dof"] = active
         corrections[role] = states[role]["frequency_correction_ev"]
     if "reservoirs" in report and (
@@ -984,7 +1012,10 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
     ):
         raise ValueError("reservoir_free_energy_temperature_or_reference_mismatch")
     if is_surface:
-        return _surface_thermal_result(states, corrections, report, component, spec)
+        out = _surface_thermal_result(states, corrections, report, component, spec)
+        if reuse:
+            out["frequency_replay"] = replay
+        return out
     n = component["molecules_per_cell"]
     adjustment = spec["reference_adjustment_ev_per_molecule"]
     if not np.isfinite(adjustment):
@@ -1082,6 +1113,8 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         output["path_endpoint"]["conditions"]["gas_reference"] = spec["gas_reference"]
     if "reservoirs" in report:
         output["path_endpoint"]["conditions"]["extra_species_reservoirs"] = report["reservoirs"]
+    if reuse:
+        output["frequency_replay"] = replay
     return output
 
 

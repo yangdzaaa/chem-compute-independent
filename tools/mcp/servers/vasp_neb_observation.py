@@ -1078,9 +1078,23 @@ def _downhill(report, spec, images, peak, mask, energies):
                                  barrier_ev=energies[peak]-energy,
                                  residual_ev=energy-energies[endpoint])
         except (ValueError, OSError, IndexError, StopIteration, RuntimeError) as exc:
-            results[side].update(reason=str(exc) or "missing_frame",
-                                 retry_from_segment=min(len(rows), len(spec[side])-1),
-                                 segment_index_base=0)
+            failed_index = min(len(rows), len(spec[side]) - 1)
+            failed_directory = Path(spec[side][failed_index]).resolve()
+            reason = str(exc) or "missing_frame"
+            filenames = ["POSCAR", "CONTCAR", "OUTCAR"]
+            if isinstance(exc, FileNotFoundError) and exc.filename:
+                filename = Path(exc.filename)
+                if filename.parent == failed_directory:
+                    reason = "missing_or_invalid:" + filename.name
+            if reason.startswith("missing_or_invalid:"):
+                filenames = [reason.partition(":")[2]]
+            elif reason == "relaxation_method_mismatch" or reason.startswith("downhill_executed_setting_mismatch:"):
+                filenames = ["INCAR", "KPOINTS", "POTCAR", "OUTCAR"]
+            results[side].update(
+                reason=reason, retry_from_segment=failed_index, segment_index_base=0,
+                retry_directory=str(failed_directory),
+                review_artifacts=[str(failed_directory / filename) for filename in filenames],
+            )
     report["downhill"] = results
     failed = [side for side,row in results.items() if row["status"] != "review"]
     if failed:
@@ -1161,6 +1175,7 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
     kt = Boltzmann * harmonic["temperature_k"]
     tst = {"status": "review", "transmission_coefficient": 1.0, "scope": "unimolecular_harmonic",
            "mode_direction_verified": bool(direction_check), "direction": direction_check}
+    tst["temperature_k"] = harmonic["temperature_k"]
     if not direction_check or not direction_check.get("downhill_relaxations_verified"):
         tst["downhill_evidence_status"] = "unavailable"
     elif all(segment["observed_lattice_count"] for side in direction_check["downhill"].values()

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import re
 from collections import deque
 from pathlib import Path
@@ -33,6 +35,7 @@ _XML_ENERGIES = {
 }
 _OUTCAR_ENERGY_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 _OUTCAR_NIONS_RECORD = re.compile(r"\bNIONS\s*=\s*(\d+)", re.IGNORECASE)
+_OUTCAR_MAGNETIZATION_RECORD = re.compile(r"\bnumber of electron\s+\S+\s+magnetization\s+(\S+)")
 _OUTCAR_TIMING_RECORD = re.compile(r"(Total CPU time used|Elapsed time) \(sec\):\s*(\S+)")
 _OUTCAR_TIMING_FIELDS = {
     "Total CPU time used": "cpu_seconds",
@@ -69,9 +72,12 @@ class ElectronicCycleTracker:
         self.all_cycles_converged = True
         self.current = False
         self.converged = False
+        self.last_iteration: tuple[int, int] | None = None
 
     def consume_line(self, line: str) -> None:
         iteration = self.ITERATION.search(line)
+        if iteration:
+            self.last_iteration = (int(iteration[1]), int(iteration[2]))
         if iteration and int(iteration[2]) == 1:
             if self.current:
                 self.all_cycles_converged &= self.converged
@@ -258,6 +264,8 @@ def stream_outcar_summary(
     project_lattice_forces: bool = False,
     health_options: JsonDict | None = None,
     contents: bytes | None = None,
+    history_limit: int | None = None,
+    include_final_force_vectors: bool = False,
 ) -> JsonDict:
     consume, snapshot = outcar_collector(
         poscar_path or path.parent / "POSCAR",
@@ -265,6 +273,8 @@ def stream_outcar_summary(
         capture_initial_geometry=capture_initial_geometry,
         project_lattice_forces=project_lattice_forces,
         health_options=health_options,
+        history_limit=history_limit,
+        include_final_force_vectors=include_final_force_vectors,
     )
     identity = scan_text_log(path, consume, buffer_bytes=buffer_bytes, contents=contents)
     return {**snapshot(), **identity}
@@ -279,6 +289,7 @@ def outcar_collector(
     health_options: JsonDict | None = None,
     history_limit: int | None = None,
     checkpoint: JsonDict | None = None,
+    include_final_force_vectors: bool = False,
 ):
     """Share one line parser between complete scans and local progress observations."""
     summary: JsonDict = {
@@ -306,7 +317,7 @@ def outcar_collector(
         "frequency_imaginary_mode_count": 0,
         "frequency_imaginary_modes_cm1": [],
     }
-    checkpoint_summary_fields = set(summary) | {"force_mask_warning"}
+    checkpoint_summary_fields = set(summary) | {"force_mask_warning", "last_reported_total_moment_mu_b"}
     timing: JsonDict = dict.fromkeys(_OUTCAR_TIMING_FIELDS.values())
     recent_electronic_seconds: deque[float] = deque(maxlen=20)
     loop_counts = {"LOOP": 0, "LOOP+": 0}
@@ -333,7 +344,7 @@ def outcar_collector(
 
     health = IonicHealth(health_options) if health_options is not None else None
     forces.track_positions = capture_relaxation_step or health is not None
-    relaxation = RelaxationStep() if forces.track_positions or capture_initial_geometry else None
+    relaxation = RelaxationStep() if forces.track_positions or capture_initial_geometry or lattice is not None else None
     if checkpoint:
         summary.update(checkpoint["summary"])
         timing.update(checkpoint["timing"])
@@ -344,6 +355,10 @@ def outcar_collector(
         vars(cycles).update(checkpoint["cycles"])
         vars(ionic_stop).update(checkpoint["ionic_stop"])
         vars(forces).update(checkpoint["forces"])
+        if relaxation is not None and checkpoint.get("relaxation"):
+            vars(relaxation).update(checkpoint["relaxation"])
+            if lattice is not None and relaxation.cell is not None:
+                forces.lattice = relaxation.cell
         tail, temperatures = checkpoint["tail"], checkpoint["temperatures"]
 
     def consume(text: str) -> None:
@@ -365,10 +380,14 @@ def outcar_collector(
             if re.match(r"^\s*vasp\.\d", line):
                 summary["run_header_count"] += 1
             cycles.consume_line(line)
+            if history_limit and (moment := _OUTCAR_MAGNETIZATION_RECORD.search(line)):
+                summary["last_reported_total_moment_mu_b"] = _finite_outcar_energy_number(moment[1])
             forces.consume_line(line)
             ionic_stop.consume_line(line, forces)
             if relaxation is not None:
                 relaxation.consume_line(line, forces)
+                if lattice is not None and relaxation.cell is not None:
+                    forces.lattice = relaxation.cell
                 if health is not None:
                     record = _OUTCAR_TOTAL_ENERGY_RECORD.search(line)
                     health.consume(line, forces, relaxation.cell, ElectronicCycleTracker.ITERATION.search(line),
@@ -438,12 +457,15 @@ def outcar_collector(
             summary["aimd_temperature_count"] = temperatures
             summary["force_table_pending"] = forces.rows is not None
             summary["first_force_block"] = forces.first
+            summary["last_ionic_iteration"], summary["last_electronic_iteration"] = cycles.last_iteration or (None, None)
         summary.update(forces.result())
         if health is not None:
             summary["trajectory_health"] = health.result(forces, structure.parent, structure)
         if relaxation is not None and capture_relaxation_step:
             summary["force_history_scope"] = "last_complete_block"
             summary["final_ionic_step"] = relaxation.result(forces)
+            if include_final_force_vectors and forces.latest_complete:
+                summary["final_ionic_step"]["forces_ev_per_angstrom"] = forces.last
         if relaxation is not None and capture_initial_geometry:
             summary["initial_geometry"] = {
                 "cell_ang": relaxation.input_cell,
@@ -476,13 +498,16 @@ def outcar_collector(
                 loop_counts=loop_counts, loop_totals=loop_totals, frequency_modes=frequency_modes,
                 cycles=vars(cycles), ionic_stop=vars(ionic_stop), tail=tail, temperatures=temperatures,
                 forces={key: value for key, value in vars(forces).items() if key not in {"mask", "lattice"}},
+                relaxation=vars(relaxation) if relaxation is not None else None,
             )
         return summary
 
     return consume, snapshot
 
 
-def stream_vasprun_summary(path: Path, buffer_bytes: int = 2_000_000) -> JsonDict:
+def stream_vasprun_summary(
+    path: Path, buffer_bytes: int = 2_000_000, *, ionic_steps: list[int] | None = None,
+) -> JsonDict:
     """Parse XML events, keeping no calculation trees in memory."""
     parser = expat.ParserCreate()
     result: JsonDict = {
@@ -502,15 +527,66 @@ def stream_vasprun_summary(path: Path, buffer_bytes: int = 2_000_000) -> JsonDic
     energy_key: str | None = None
     energy_parts: list[str] = []
     calculation_energies: JsonDict = {}
+    wanted = set(ionic_steps or ())
+    frames: dict[int, JsonDict] = {}
+    first_forces: list[JsonDict] = []
+    executed_settings: JsonDict = {}
+    ordered_species: list[str] = []
+    reading_atoms = False
+    species_cell = False
+    species_taken = False
+    species_parts: list[str] = []
+    final_frame: JsonDict | None = None
+    frame: JsonDict = {}
+    arrays: dict[str, list] = {}
+    vector_parts: list[str] = []
+    active_array: str | None = None
+    read_vector = False
+    setting_key: str | None = None
+    setting_parts: list[str] = []
 
     def start(name: str, attributes: dict[str, str]) -> None:
-        nonlocal reading_version, energy_key
+        nonlocal reading_version, energy_key, frame, active_array, read_vector, setting_key
+        nonlocal reading_atoms, species_cell, species_taken
         if not stack:
             result["xml_root_seen"] = name == "modeling"
         stack.append(name)
         if stack == ["modeling", "calculation"]:
             calculation_energies.clear()
             calculation_energies.update(dict.fromkeys(_XML_ENERGIES.values()))
+            if ionic_steps is not None:
+                frame = {"step": result["calculation_count"] + 1, "electronic_steps": 0}
+                arrays.clear()
+        if ionic_steps is not None and stack[:2] == ["modeling", "calculation"]:
+            if stack[2:] == ["scstep"]:
+                frame["electronic_steps"] += 1
+            if name == "varray":
+                key = attributes.get("name")
+                if (key == "forces" and stack[2:] == ["varray"]) or (
+                    key == "positions" and stack[2:] == ["structure", "varray"]
+                ) or (key == "basis" and stack[2:] == ["structure", "crystal", "varray"]):
+                    if key in arrays:
+                        raise ValueError("vasprun_ionic_array_repeated:" + key)
+                    if key == "forces" and attributes.get("unit") not in {None, "eV/angstrom"}:
+                        raise ValueError("vasprun_force_unit_invalid")
+                    active_array = key
+                    arrays[key] = []
+            if name == "v" and active_array is not None:
+                vector_parts.clear()
+                read_vector = True
+        if ionic_steps is not None and name == "i" and stack[:2] == ["modeling", "parameters"]:
+            key = attributes.get("name")
+            if key in {"NELM", "NSW", "EDIFFG"}:
+                setting_key = key
+                setting_parts.clear()
+        if ionic_steps is not None:
+            if stack == ["modeling", "atominfo", "array"] and attributes.get("name") == "atoms":
+                reading_atoms = True
+            if reading_atoms and name == "rc":
+                species_taken = False
+            if reading_atoms and name == "c" and not species_taken:
+                species_cell = True
+                species_parts.clear()
         if stack == ["modeling", "calculation", "energy", "i"]:
             energy_key = _XML_ENERGIES.get(attributes.get("name", ""))
             energy_parts.clear()
@@ -521,10 +597,36 @@ def stream_vasprun_summary(path: Path, buffer_bytes: int = 2_000_000) -> JsonDic
             reading_version = True
 
     def end(name: str) -> None:
-        nonlocal reading_version, energy_key
-        if name == "calculation":
+        nonlocal reading_version, energy_key, final_frame, active_array, read_vector, setting_key
+        nonlocal reading_atoms, species_cell, species_taken
+        if species_cell and name == "c":
+            ordered_species.append("".join(species_parts).strip())
+            species_cell, species_taken = False, True
+        if name == "array" and stack == ["modeling", "atominfo", "array"]:
+            reading_atoms = False
+        if name == "v" and read_vector:
+            values = [_finite_outcar_energy_number(token) for token in "".join(vector_parts).split()]
+            if len(values) != 3 or None in values:
+                raise ValueError("vasprun_ionic_vector_invalid")
+            arrays[active_array].append(values)
+            read_vector = False
+        if name == "varray":
+            active_array = None
+        if stack == ["modeling", "calculation"]:
             result["calculation_count"] += 1
             result.update(calculation_energies)
+            if ionic_steps is not None:
+                spectrum = arrays.get("forces", [])
+                magnitudes = [math.hypot(*row) for row in spectrum]
+                peak = max(magnitudes, default=None)
+                final_frame = {**frame, **calculation_energies, "forces_ev_per_angstrom": spectrum,
+                               "max_force_ev_per_ang": peak,
+                               "max_force_atom_1based": magnitudes.index(peak) + 1 if magnitudes else None,
+                               "cell_angstrom": arrays.get("basis"), "fractional_positions": arrays.get("positions")}
+                if frame["step"] in wanted:
+                    frames[frame["step"]] = final_frame
+                if len(first_forces) < 20:
+                    first_forces.append({"step": frame["step"], "max_force_ev_per_ang": peak})
         if name == "i" and energy_key is not None:
             calculation_energies[energy_key] = _finite_outcar_energy_number(
                 "".join(energy_parts).strip()
@@ -533,9 +635,24 @@ def stream_vasprun_summary(path: Path, buffer_bytes: int = 2_000_000) -> JsonDic
         if name == "i" and reading_version:
             result["generator_version"] = "".join(version_parts).strip()
             reading_version = False
+        if name == "i" and setting_key is not None:
+            executed_settings[setting_key] = _finite_outcar_energy_number("".join(setting_parts).strip())
+            setting_key = None
         stack.pop()
 
     def characters(text: str) -> None:
+        if species_cell:
+            if sum(map(len, species_parts)) + len(text) > 64:
+                raise ValueError("vasprun_atom_species_exceeds_limit")
+            species_parts.append(text)
+        if setting_key is not None:
+            if sum(map(len, setting_parts)) + len(text) > 1024:
+                raise ValueError("vasprun_setting_exceeds_limit")
+            setting_parts.append(text)
+        if read_vector:
+            if sum(map(len, vector_parts)) + len(text) > 1024:
+                raise ValueError("vasprun_vector_exceeds_limit")
+            vector_parts.append(text)
         if energy_key is not None:
             if sum(map(len, energy_parts)) + len(text) > 1024:
                 raise ValueError("vasprun_energy_exceeds_limit")
@@ -552,16 +669,39 @@ def stream_vasprun_summary(path: Path, buffer_bytes: int = 2_000_000) -> JsonDic
     parser.CharacterDataHandler = characters
     parser.StartDoctypeDeclHandler = reject_doctype
     parse_error = False
+    frame_parse_error = None
 
-    def consume(text: str) -> None:
-        nonlocal parse_error
-        if not parse_error:
-            try:
-                parser.Parse(text, False)
-            except expat.ExpatError:
-                parse_error = True
-
-    result.update(scan_text_log(path, consume, buffer_bytes=buffer_bytes))
+    if buffer_bytes < 128:
+        raise ValueError("max_bytes must be at least 128")
+    digest = hashlib.sha256()
+    consumed = 0
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        while consumed < before.st_size:
+            chunk = stream.read(min(buffer_bytes, before.st_size - consumed))
+            if not chunk:
+                break
+            digest.update(chunk)
+            consumed += len(chunk)
+            if not parse_error:
+                try:
+                    parser.Parse(chunk, False)
+                except expat.ExpatError:
+                    parse_error = True
+                except ValueError as exc:
+                    if ionic_steps is None:
+                        raise
+                    frame_parse_error = str(exc)
+                    parse_error = True
+        after = os.fstat(stream.fileno())
+    current = path.stat()
+    unchanged = before.st_size == consumed and all(
+        getattr(before, field) == getattr(after, field) == getattr(current, field)
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    )
+    result.update(read_strategy="stream", source_bytes=before.st_size, consumed_bytes=consumed,
+                  consumed_byte_ranges=[[0, consumed]], source_sha256=digest.hexdigest(),
+                  source_unchanged=unchanged, truncated=not unchanged)
     if not parse_error:
         try:
             parser.Parse("", True)
@@ -569,6 +709,26 @@ def stream_vasprun_summary(path: Path, buffer_bytes: int = 2_000_000) -> JsonDic
             parse_error = True
     result["xml_well_formed"] = not parse_error
     result["status"] = "ok" if not parse_error and not result["truncated"] else "BLOCK"
+    if ionic_steps is not None:
+        from chem_compute_vasp.diagnostic_trends import _force_trend
+
+        force_field = "max_force_ev_per_ang"
+        first_windows = {
+            str(count): _force_trend(first_forces[:count], force_field)
+            if len(first_forces) >= count and all(row[force_field] is not None for row in first_forces[:count])
+            else None
+            for count in (5, 10, 20)
+        }
+        result.update(last_complete_ionic_frame=final_frame, selected_ionic_frames=list(frames.values()),
+                      missing_ionic_steps=sorted(wanted - frames.keys()),
+                      ionic_frame_source="closed_calculation_elements",
+                      ordered_species=ordered_species or None,
+                      executed_ionic_settings=executed_settings,
+                      process_health={"first_force_block": first_forces[0] if first_forces else None,
+                                      "first_raw_force_windows": first_windows},
+                      scientific_qualification_status="not_evaluated", can_promote_to_success=False)
+        if frame_parse_error:
+            result["blockers"] = [frame_parse_error]
     return result
 
 

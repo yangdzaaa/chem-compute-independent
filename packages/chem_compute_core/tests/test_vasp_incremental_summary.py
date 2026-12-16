@@ -160,6 +160,48 @@ def test_incremental_outcar_no_header_restart_and_observation_version(tmp_path):
     assert updated["first_force_block"]["max_force_ev_per_ang"] == .025
 
 
+def test_active_force_uses_the_cell_of_its_complete_frame(tmp_path):
+    path = tmp_path / "OUTCAR"
+    (tmp_path / "POSCAR").write_text(
+        "H\n1\n2 0 0\n0 2 0\n0 0 2\nH\n1\nSelective dynamics\nDirect\n0 0 0 T F F\n"
+    )
+    path.write_text(
+        "Iteration 1( 1)\nEDIFF is reached\ndirect lattice vectors    reciprocal lattice vectors\n"
+        "2 2 0\n0 2 0\n0 0 2\nTOTAL-FORCE\n---\n0 0 0 0 1 0\n---\n"
+        "Iteration 2( 1)\ndirect lattice vectors    reciprocal lattice vectors\n2 0 0\n0 2 0\n0 0 2\n"
+    )
+    first = probe("outcar_summary", path)
+    assert first["active_max_force_ev_per_ang"] == pytest.approx(2 ** -.5)
+    assert first["active_max_force_atom_1based"] == 1
+    assert not first["electronic_cycles"]["last_cycle_converged"]
+    with path.open("a") as stream:
+        stream.write("EDIFF is reached\nTOTAL-FORCE\n---\n0 0 0 0 1 0\n---\n")
+    final = probe("outcar_summary", path)
+    assert final["active_max_force_ev_per_ang"] == 0
+    assert final["first_force_block"]["active_max_force_ev_per_ang"] == pytest.approx(2 ** -.5)
+    assert final["read_strategy"] == "append"
+
+
+def test_outcar_rotation_and_single_ionic_step_restart(tmp_path):
+    path = tmp_path / "OUTCAR"
+    first_run = "Iteration 1( 1)\nEDIFF is reached\nfree energy TOTEN = -1 eV\n"
+    path.write_text(first_run)
+    first = probe("outcar_summary", path)
+    with path.open("a") as stream:
+        stream.write("Iteration 1( 1)\nfree energy TOTEN = -2 eV\n")
+    restarted = probe("outcar_summary", path)
+    assert restarted["segment"] == first["segment"] + 1
+    assert restarted["total_energy_ev"] == -2
+    assert not restarted["electronic_cycles"]["last_cycle_converged"]
+    rotated = path.with_suffix(".old")
+    path.rename(rotated)
+    path.write_text(first_run)
+    replacement = probe("outcar_summary", path, if_observation_version=restarted["observation_version"])
+    assert replacement["read_strategy"] == "rescan"
+    assert replacement["total_energy_ev"] == -1 and replacement["segment"] == 1
+    assert replacement["electronic_cycles"]["last_cycle_converged"]
+
+
 def test_thousand_directory_progress_stdio(tmp_path, record_property):
     import json
     from time import perf_counter
@@ -189,13 +231,13 @@ def test_thousand_directory_progress_stdio(tmp_path, record_property):
         selected = ["observation_version", "not_modified", "bytes_read", "read_strategy",
                     "max_force_ev_per_ang", "complete_force_blocks"]
 
-        def poll(phase, prior=None):
+        def poll(phase, prior=None, *, changes_only=False):
             rows, sizes = [], []
             started = perf_counter()
             for start in range(0, 1000, 100):
                 batch = []
                 for i in range(start, start + 100):
-                    arguments = dict(example["arguments"], path=str(paths[i]))
+                    arguments = dict(example["arguments"], path=str(paths[i]), changes_only=changes_only)
                     if prior:
                         arguments["if_observation_version"] = prior[i]["observation_version"]
                     batch.append({"id": str(i), "arguments": arguments})
@@ -207,9 +249,9 @@ def test_thousand_directory_progress_stdio(tmp_path, record_property):
                 sizes.append(len(json.dumps(reply).encode()))
                 rows.extend(item["result"] for item in reply["result"]["items"])
             record_property(f"{phase}_seconds", perf_counter() - started)
-            record_property(f"{phase}_source_bytes", sum(row["bytes_read"] for row in rows))
-            record_property(f"{phase}_checkpoint_read", sum(row["checkpoint_bytes_read"] for row in rows))
-            record_property(f"{phase}_checkpoint_written", sum(row["checkpoint_bytes_written"] for row in rows))
+            record_property(f"{phase}_source_bytes", sum(row.get("bytes_read", 0) for row in rows))
+            record_property(f"{phase}_checkpoint_read", sum(row.get("checkpoint_bytes_read", 0) for row in rows))
+            record_property(f"{phase}_checkpoint_written", sum(row.get("checkpoint_bytes_written", 0) for row in rows))
             record_property(f"{phase}_json_bytes", sum(sizes))
             return rows
 
@@ -221,6 +263,12 @@ def test_thousand_directory_progress_stdio(tmp_path, record_property):
         initialize_mcp(process)
         warm = poll("warm", cold)
         assert all(row["not_modified"] and row["cursor_restored"] and row["bytes_read"] == 0 for row in warm)
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
+        compact = poll("compact", cold, changes_only=True)
+        assert all(row["not_modified"] and "transport_receipt" not in row for row in compact)
         with paths[0].open("a") as output:
             output.write("Iteration 2( 1)\nTOTAL-FORCE\n-----\n0 0 0 0 0 1.25")
         partial = poll("partial", cold)
@@ -228,7 +276,7 @@ def test_thousand_directory_progress_stdio(tmp_path, record_property):
         assert partial[0]["complete_force_blocks"] == 1
         with paths[0].open("a") as output:
             output.write("\n-----\n EDIFF is reached\n")
-        updated = poll("one_change", partial)
+        updated = poll("one_change", partial, changes_only=True)
         assert updated[0]["read_strategy"] == "append" and updated[0]["bytes_read"] < 4000
         assert updated[0]["max_force_ev_per_ang"] == 1.25
         assert all(row["not_modified"] for row in updated[1:])
@@ -236,6 +284,160 @@ def test_thousand_directory_progress_stdio(tmp_path, record_property):
             **example, "arguments": {"path": str(paths[0])}, "fields": selected[-2:],
         })["result"]
         assert all(full[key] == updated[0][key] for key in selected[-2:])
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_full_prefix_verification_and_compact_progress_stdio(tmp_path):
+    from hashlib import sha256
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="verified_progress")
+    log = tmp_path / "OUTCAR"
+    body = b" filler\n" * 500
+    log.write_bytes(body + b"free energy TOTEN = -2 eV\n"
+                    b"number of electron 1.0 magnetization 0.5\n" + body * 3)
+    env = {"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "cache")}
+
+    def run(process, **options):
+        return call_mcp_tool(process, "chem_compute_call_tool", {
+            **example, "arguments": {**example["arguments"], "path": str(log), **options},
+        })["result"]
+
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })
+        assert "prefix_verification" in schema["tools"][0]["inputSchema"]["properties"]
+        first = run(process)
+        assert first["total_energy_ev"] == -2
+        assert first["parsed_prefix_sha256"] == sha256(log.read_bytes()).hexdigest()
+        assert first["last_reported_total_moment_mu_b"] == .5
+        short = run(process, if_observation_version=first["observation_version"])
+        assert set(short) == {"status", "not_modified", "observation_version", "can_promote_to_success"}
+        (tmp_path / "INCAR").write_text("NELM=80\n")
+        changed_input = run(process, if_observation_version=first["observation_version"])
+        assert not changed_input["not_modified"] and changed_input["bytes_read"] == 0
+        original_size = log.stat().st_size
+        with log.open("r+b") as stream:
+            stream.seek(len(body))
+            stream.write(b"free energy TOTEN = -3 eV\n")
+            stream.seek(0, 2)
+            stream.write(b" elapsed\n")
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
+        rewritten = run(process)
+        assert rewritten["read_strategy"] == "rescan" and rewritten["total_energy_ev"] == -3
+        assert rewritten["last_reported_total_moment_mu_b"] == .5
+        assert rewritten["verification_bytes"] == original_size
+        before_append = log.stat().st_size
+        new_line = b"free energy TOTEN = -4 eV\n"
+        with log.open("ab") as stream:
+            stream.write(new_line)
+        new = run(process)
+        assert new["read_strategy"] == "append" and new["total_energy_ev"] == -4
+        assert new["verification_bytes"] == before_append and new["consumed_bytes"] == len(new_line)
+        assert new["parsed_prefix_sha256"] == sha256(log.read_bytes()).hexdigest()
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_xml_ionic_frames_and_sibling_disagreement_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_vasprun", case="ionic_frames")
+    body = "H\n1\n2 0 0\n0 2 0\n0 0 2\nH\n1\nSelective dynamics\nDirect\n"
+    (tmp_path / "POSCAR").write_text(body + "0 0 0 T F F\n")
+    contcar = tmp_path / "CONTCAR"
+    contcar.write_text(body + ".25 0 0 T F F\n")
+    basis = '<crystal><varray name="basis"><v>2 0 0</v><v>0 2 0</v><v>0 0 2</v></varray></crystal>'
+    frames = []
+    for x, energy, force in ((0, -1, .3), (.25, -2, .01)):
+        frames.append(
+            f'<calculation><scstep/><energy><i name="e_fr_energy">{energy}</i></energy><structure>{basis}'
+            f'<varray name="positions"><v>{x} 0 0</v></varray></structure>'
+            f'<varray name="forces"><v>{force} .5 0</v></varray></calculation>'
+        )
+    xml = tmp_path / "vasprun.xml"
+    settings = '<parameters><separator><i name="NELM">60</i><i name="NSW">2</i><i name="EDIFFG">-.02</i></separator></parameters>'
+    atoms = '<atominfo><array name="atoms"><set><rc><c>H</c><c>1</c></rc></set></array></atominfo>'
+    contents = "<modeling>" + settings + atoms + "".join(frames)
+    xml.write_text(contents + "</modeling>")
+    (tmp_path / "OSZICAR").write_text("1 F= -1 E0= -1\n2 F= -2 E0= -2\n")
+    (tmp_path / "OUTCAR").write_text(
+        "vasp.6.4\nNIONS=1\nIteration 1( 1)\nEDIFF is reached\n"
+        "POSITION TOTAL-FORCE\n---\n0 0 0 .3 .5 0\n---\n"
+        "FREE ENERGIE OF THE ION-ELECTRON SYSTEM\nfree energy TOTEN = -1 eV\n"
+        "Iteration 2( 1)\nEDIFF is reached\nPOSITION TOTAL-FORCE\n---\n.5 0 0 .01 .5 0\n---\n"
+        "FREE ENERGIE OF THE ION-ELECTRON SYSTEM\nfree energy TOTEN = -2 eV\n"
+        "reached required accuracy\nGeneral timing and accounting informations\n"
+    )
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })
+        assert "ionic_steps" in schema["tools"][0]["inputSchema"]["properties"]
+
+        def read(**options):
+            reply = call_mcp_tool(process, "chem_compute_call_tool", {
+                **example, "arguments": {**example["arguments"], "path": str(xml), "max_bytes": 128, **options},
+            })
+            assert reply["call_status"] == "ok", reply["error"]
+            return reply["result"]
+
+        good = read()
+        assert good["output_crosscheck"]["status"] == "consistent", good
+        assert good["output_crosscheck"]["active_max_force_ev_per_ang"] == .01
+        assert good["output_crosscheck"]["ionic_stop_review"]["blockers"] == []
+        assert good["executed_ionic_settings"]["NELM"] == 60
+        assert good["ordered_species"] == ["H"]
+        assert good["selected_ionic_frames"][0]["step"] == 1
+        assert good["last_complete_ionic_frame"]["electronic_steps"] == 1
+        assert good["last_complete_ionic_frame"]["max_force_atom_1based"] == 1
+        assert not read(ionic_steps=[])["selected_ionic_frames"]
+        oszicar = tmp_path / "OSZICAR"
+        original_oszicar = oszicar.read_text()
+        oszicar.write_text(original_oszicar * 2)
+        assert "oszicar_contains_restarted_segments" in read()["output_crosscheck"]["issues"]
+        oszicar.write_text(original_oszicar)
+        xml.write_text(contents.replace("<v>0.01 .5 0</v>", "<v>0.01 -.5 0</v>") + "</modeling>")
+        assert "xml_outcar_final_force_vectors_mismatch" in read()["output_crosscheck"]["issues"]
+        xml.write_text(contents.replace(">-.02<", ">0<") + "</modeling>")
+        assert read()["output_crosscheck"]["ionic_stop_review"]["step_budget_reached"]
+        xml.write_text(contents.replace(">-.02<", ">0.02<") + "</modeling>")
+        assert "adjacent_ionic_energy_change_missing_or_above_threshold" in read()[
+            "output_crosscheck"]["ionic_stop_review"]["blockers"]
+        xml.write_text(contents.replace(">-.02<", ">1.01<") + "</modeling>")
+        positive = read()["output_crosscheck"]["ionic_stop_review"]
+        assert positive["blockers"] == [] and positive["absolute_energy_change_ev"] == 1
+        xml.write_text(contents + "</modeling>")
+        contcar.write_text(body + "0 0 0 T F F\n")
+        assert "xml_contcar_final_geometry_mismatch" in read()["output_crosscheck"]["issues"]
+        contcar.write_text(body + ".25 0 0 T F F\n")
+        xml.write_text(contents + "<calculation><scstep>")
+        half = read(ionic_steps=[1, 3])
+        assert half["status"] == "BLOCK" and half["output_crosscheck"]["status"] == "incomplete"
+        assert half["last_complete_ionic_frame"]["step"] == 2 and half["missing_ionic_steps"] == [3]
+        xml.write_text(contents + "</modeling>")
+        contcar.write_text(body.replace("\nH\n1\nSelective", "\nHe\n1\nSelective") + ".25 0 0 T F F\n")
+        assert "xml_contcar_atom_order_mismatch" in read()["output_crosscheck"]["issues"]
+        contcar.write_text(body + ".25 0 0 T F F\n")
+        assert read()["output_crosscheck"]["status"] == "consistent"
+        xml.write_text("<modeling>" + settings + frames[0] * 20 + "</modeling>")
+        process_health = read(compare_local_outputs=False)["process_health"]
+        assert process_health["first_force_block"]["step"] == 1
+        assert [process_health["first_raw_force_windows"][str(n)]["window_steps"] for n in (5, 10, 20)] == [5, 10, 20]
     finally:
         process.kill()
         process.wait()
@@ -259,7 +461,7 @@ def test_cross_process_cursor_recovers_final_record(tmp_path, kind, filename):
     else:
         prefix = b"\n" * 800_000 + b"       N        E            dE          d eps\n"
         partial = b"DAV: 1 -1 1e-4 1e-4\n1 F= -1 E0= -1\nDAV: 1 -2 1e-4 1e-4\n2 F= -"
-        suffix = b"2 E0= -2\n"
+        suffix = b"2 E0= -2 mag= 1.5\n"
         field = "last_free_energy"
     path.write_bytes(prefix + partial)
     env = {"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
@@ -297,8 +499,10 @@ def test_cross_process_cursor_recovers_final_record(tmp_path, kind, filename):
             assert row["active_max_force_ev_per_ang"] == 2
             assert row["complete_force_blocks"] == 2
             assert not row["electronic_cycles"]["last_cycle_converged"]
+            assert (row["last_ionic_iteration"], row["last_electronic_iteration"]) == (2, 1)
         else:
             assert row["electronic_step_count"] == row["ionic_step_count"] == 2
+            assert row["ionic_steps"][-1]["magnetization_mu_b"] == 1.5
     if filename == "OSZICAR":
         from pymatgen.io.vasp.outputs import Oszicar
 
@@ -314,7 +518,8 @@ def test_cross_process_cursor_recovers_final_record(tmp_path, kind, filename):
     assert rewritten["read_strategy"] == "rescan" and rewritten[field] == -3
     path.write_bytes(b"1 F= -9\n" if filename == "OSZICAR" else b"free energy TOTEN = -9 eV\n")
     assert read()[field] == -9
-    next((tmp_path / "evidence").rglob("*.json")).write_text("corrupt")
+    for checkpoint in (tmp_path / "evidence").rglob("*.json"):
+        checkpoint.write_text("corrupt")
     recovered = read()
     assert not recovered["cursor_restored"] and recovered[field] == -9
 
@@ -341,17 +546,20 @@ def test_batch_isolates_deadline_missing_file_and_retargeted_link(tmp_path):
         })["tools"][0]
         assert "parse_timeout_seconds" in schema["inputSchema"]["properties"]
 
-        def poll(timeout, version=None):
+        def poll(timeout, version=None, *, changed_batch=False):
+            items = [
+                {"id": "link", "arguments": {"path": str(link / "OUTCAR"), **(
+                    {"if_observation_version": version} if version else {}
+                )}},
+                {"id": "missing", "arguments": {"path": str(missing)}},
+                {"id": "slow", "arguments": {"path": str(slow), "parse_timeout_seconds": timeout}},
+            ]
+            if changed_batch:
+                items = [items[1], items[0], {"id": "added", "arguments": {"path": str(tmp_path / "first/OUTCAR")}}]
             return call_mcp_tool(process, "chem_compute_call_tool", {
                 "server": example["server"], "tool": example["tool"], "max_workers": 2,
                 "arguments": {k: v for k, v in example["arguments"].items() if k != "path"},
-                "batch": [
-                    {"id": "link", "arguments": {"path": str(link / "OUTCAR"), **(
-                        {"if_observation_version": version} if version else {}
-                    )}},
-                    {"id": "missing", "arguments": {"path": str(missing)}},
-                    {"id": "slow", "arguments": {"path": str(slow), "parse_timeout_seconds": timeout}},
-                ],
+                "batch": items,
             })["result"]
 
         mixed = poll(1e-9)
@@ -367,6 +575,10 @@ def test_batch_isolates_deadline_missing_file_and_retargeted_link(tmp_path):
         rows = [x["result"] for x in poll(30, version)["items"]]
         assert [row["total_energy_ev"] for row in rows] == [-2, -4, -3]
         assert rows[0]["observation_version"] != version and not rows[0]["not_modified"]
+        reshaped = poll(30, rows[0]["observation_version"], changed_batch=True)["items"]
+        assert [row["id"] for row in reshaped] == ["missing", "link", "added"]
+        assert reshaped[1]["result"]["not_modified"]
+        assert reshaped[2]["result"]["total_energy_ev"] == -1
     finally:
         process.kill()
         process.wait()

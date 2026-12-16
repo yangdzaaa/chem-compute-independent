@@ -706,9 +706,15 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         review_with_wrong_lattice = review()["downhill"]
         assert review_with_wrong_lattice["reverse"]["reason"] == "downhill_executed_cell_mismatch"
         assert review_with_wrong_lattice["reverse"]["retry_from_segment"] == 1
+        assert review_with_wrong_lattice["reverse"]["retry_directory"] == str(restart)
         assert review_with_wrong_lattice["forward"]["segments"][0]["reused"]
         (restart/"OUTCAR").write_text(original.replace("reached required accuracy",""))
         assert review()["downhill"]["reverse"]["retry_from_segment"] == 1
+        (restart/"OUTCAR").write_text(original)
+        (restart/"OUTCAR").unlink()
+        missing_segment = review()["downhill"]
+        assert missing_segment["reverse"]["review_artifacts"] == [str(restart / "OUTCAR")]
+        assert missing_segment["forward"]["segments"][0]["reused"]
         (restart/"OUTCAR").write_text(original)
         (restart/"POSCAR").write_text((restart/"POSCAR").read_text().replace(
             "Cartesian","Selective Dynamics\nCartesian").replace("0 0\n5 5 5","0 0 F T T\n5 5 5 T T T"))

@@ -230,6 +230,7 @@ def live_parser_result(arguments: JsonDict, logical_name: str) -> JsonDict:
             persistent_cursor=arguments.get("persistent_cursor", False),
             parse_timeout_seconds=arguments.get("parse_timeout_seconds"),
             requested_path=Path(raw_path),
+            prefix_verification=arguments.get("prefix_verification", "sampled"),
         )
     except (OSError, ValueError, RuntimeError) as exc:
         if isinstance(exc, TimeoutError):
@@ -242,6 +243,9 @@ def live_parser_result(arguments: JsonDict, logical_name: str) -> JsonDict:
             "status": "BLOCK", "blockers": [reason], "path": raw_path,
             "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False,
         }
+    if arguments.get("changes_only") and data.get("not_modified") and data["status"] == "ok":
+        return {"status": "ok", "not_modified": True, "observation_version": data["observation_version"],
+                "can_promote_to_success": False}
     return project_local_vasp_parser_result(
         dict(data, path=str(path)), raw_path=raw_path, path=path, logical_name=logical_name
     )
