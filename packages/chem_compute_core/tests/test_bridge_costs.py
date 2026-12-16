@@ -102,6 +102,12 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         baseline = skill_example(skill, lifecycle, case="retry-baseline")
         blocked = call_mcp_tool(process, lifecycle, baseline, 6)
         assert blocked["status"] == "BLOCK" and blocked["failed"] == 2
+        inspect = skill_example(skill, lifecycle, case="inspect-attempt")
+        inspect["task"]["since_token"] = blocked["snapshot_token"]
+        diagnosis = call_mcp_tool(process, lifecycle, inspect, 17)
+        assert diagnosis["row"]["status"] == "BLOCK"
+        assert diagnosis["input"] == baseline["task"]["items"][1]
+        assert diagnosis["caveats"] == ["dependency_failed_or_missing:['parent']"]
         task = baseline["task"]
         parent = task.pop("items")[0]
         recovery = dict(
@@ -116,6 +122,10 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         recovery["task"]["since_token"] = blocked["snapshot_token"]
         recovered = call_mcp_tool(process, lifecycle, recovery, 8)
         assert recovered["status"] == "ok" and recovered["solver_invocations"] == 2
+        inspect["task"]["since_token"] = recovered["snapshot_token"]
+        recovered_detail = call_mcp_tool(process, lifecycle, inspect, 18)
+        assert recovered_detail["row"]["status"] == "ok"
+        assert recovered_detail["parent_digests"]["parent"]
         assert recovered["details"]["dependent"]["required_followups"][0]["energy_sigma0_ev"] == -2
         view = skill_example(skill, lifecycle, case="retry-page")
         assert call_mcp_tool(process, lifecycle, view, 9)["status"] == "BLOCK"

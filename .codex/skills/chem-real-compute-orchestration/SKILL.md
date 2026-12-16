@@ -259,7 +259,7 @@ This synthetic example tests observation intake. For a real source preserve the 
 
 The synthetic baseline blocks both rows. To verify recovery, keep its batch, source and project values, send the returned token as `since_token`, and replace `items` with `changes` containing only the parent with `gate_status=PASS`. Set `retry_ids` to `["parent"]` and `detail_ids` to `["dependent"]`. The recovered child exposes the observation and the batch reports two evaluations. A delta with an unavailable token requires the full inputs to establish a baseline.
 
-Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count` and `rows_truncated` before using that reply as a complete change list. To browse recorded statuses, supply the resulting token as `since_token` and keep it fixed for each page. Replace the token placeholder below with the recovered value. Copy `next_after` to `snapshot_page.after` until it is null. The page reads the saved batch and can include requested `detail_ids`. A fresh evaluation requires a separate replay.
+Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count` and `rows_truncated` before using that reply as a complete change list. To browse recorded statuses, supply the resulting token as `since_token` and keep it fixed for each page. The page reads the saved batch and can include requested `detail_ids`. A fresh evaluation requires a separate replay.
 
 The snapshot index supports summary pages even when some detail records are unavailable. Use `snapshot_page.unavailable_only=true` with the original token to find the inputs needed for recovery. Omit `detail_ids` and `compare_to_token` for this view. Include every unavailable input in `changes` or explicitly remove its ID. The replay verifies and reuses unaffected records, and reevaluates descendants if recovered parent identities change. A missing manifest requires full inputs. Read `snapshot_io` for bytes read and written separately from the solver count.
 
@@ -293,6 +293,47 @@ The snapshot index supports summary pages even when some detail records are unav
 ```
 
 Set `compare_to_token` to the original baseline to page changes only. Keep both tokens fixed across pages. Deleted IDs appear in `removed_ids`. Dependency invalidations can appear even when a summary still has the same numerical value. Omit the comparison token to browse the entire recorded result.
+
+Pass `next_cursor` back as `snapshot_page.cursor`, keeping the snapshot and comparison tokens and the view fixed. Read `removed_ids` from the first page when using this cursor. A new publication leaves earlier tokens readable. Restart an unavailable-records view from its first page if a shard was repaired or became unavailable between pages.
+
+Use `snapshot_page.inspect` with a single `task_id` to retrieve the recorded status, caveats and parent fingerprints in one call. Add `input=true` to retrieve the submitted item for replay. The returned input retains evidence references and can depend on input files and parent items. A damaged record returns `detail_status=shard_unavailable` alongside its recorded status.
+
+```json mcp=chem_compute_campaign_plan_followups case=inspect-attempt
+{
+  "task": {
+    "task_family": "bridge_batch",
+    "batch_ref": "static-retry",
+    "project_id": "isolated-example",
+    "source_ref": "synthetic",
+    "changes_only": true,
+    "since_token": "replace-with-snapshot-token",
+    "snapshot_page": {"inspect": {"task_id": "dependent", "input": true}}
+  }
+}
+```
+
+For a completed MD-backed MKM item, add `md_elapsed` to the inspection. This example uses the synthetic condition `condition-a`; replace the token with its recorded result. Use an exact layer from the saved profile and a recorded seed. Set the next `offset` to `next_offset` while keeping the token, seed and layer fixed. The default projection includes only that layer's block values. `paired=true` includes the matching kinetic condition and propagated uncertainty when that layer drove the model. Charge retains its recorded verification status, and missing charge is omitted. Concentration rederived from complete coordinates is reported in mol/L.
+
+```json mcp=chem_compute_campaign_plan_followups case=md-layer
+{
+  "task": {
+    "task_family": "bridge_batch",
+    "batch_ref": "md-inspection",
+    "project_id": "isolated-example",
+    "source_ref": "synthetic",
+    "changes_only": true,
+    "since_token": "replace-with-snapshot-token",
+    "snapshot_page": {
+      "inspect": {
+        "task_id": "condition-a",
+        "md_elapsed": {"seed": 2, "layer_nm": [0, 0.25], "limit": 1, "paired": true}
+      }
+    }
+  }
+}
+```
+
+Persistent replay rechecks MD source hashes and resolved paths for reusable open networks. Conditions with unchanged submitted inputs, sources and dependencies reuse their recorded result. Use changed task IDs as `efficiency.focus_system_ids` in `chem_compute_campaign_evidence_matrix` only when the receipt `system_id` refers to the same condition. The focused view counts observed attempts and distinguishes missing receipts from measured costs. Solver calls and cache hits describe local replay work.
 
 For conformer thermochemistry, supply `gibbs_entropy_evidence` alongside `enthalpy_evidence` using the same digest and segment keys. Each pair contains `gibbs` in kJ/mol and `entropy` in J/mol/K at the enthalpy temperature and reference state. The bridge checks both the individual and ensemble H−TS closures and applies conformer degeneracy to the mixing entropy once. For periodic frequencies, pass the producer's harmonic `temperature_rows` unchanged in the NEB receipt. The grid is an audit of the fixed-geometry vibrational contribution. Kinetic inputs remain tied to the independently checked endpoint temperature.
 
