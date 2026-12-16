@@ -191,6 +191,11 @@ def main() -> int:
         payload = json.load(sys.stdin)
         with contextlib.redirect_stdout(sys.stderr):
             result = _run_payload(payload)
+        if sys.platform in ("darwin", "linux"):
+            import resource
+
+            peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            result["worker_peak_rss_bytes"] = peak_rss * (1024 if sys.platform == "linux" else 1)
         json.dump(result, sys.stdout, allow_nan=False)
         return 0
     except Exception as exc:  # worker errors are normalized by the parent MCP process
@@ -260,6 +265,8 @@ def _surface_points(payload, records, scan, candidates):
 
 def _candidates(payload: Any, records: list[Any]) -> Any:
     """Use the loaded model for additional bisections near sampled energy minima."""
+    from itertools import groupby
+
     import numpy as np
 
     candidates = list(payload["candidates"])
@@ -276,10 +283,14 @@ def _candidates(payload: Any, records: list[Any]) -> Any:
     while len(records) < scan["budget"]:
         indices = sorted(offsets, key=offsets.get)
         intervals = []
-        for i in range(1, len(indices) - 1):
-            a, b, c = indices[i - 1 : i + 2]
-            if records[b]["energy_ev"] < min(records[a]["energy_ev"], records[c]["energy_ev"]):
-                intervals.extend([(a, b), (b, c)])
+        start = 0
+        for energy, run in groupby(indices, key=lambda index: records[index]["energy_ev"]):
+            stop = start + sum(1 for _ in run)
+            if start > 0 and stop < len(indices):
+                before, after = indices[start - 1], indices[stop]
+                if energy < min(records[before]["energy_ev"], records[after]["energy_ev"]):
+                    intervals.extend([(before, indices[start]), (indices[stop - 1], after)])
+            start = stop
         if not intervals:
             break
         a, b = max(intervals, key=lambda pair: (
