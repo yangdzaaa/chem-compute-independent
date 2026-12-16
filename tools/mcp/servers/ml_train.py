@@ -177,7 +177,7 @@ def tools() -> list[ToolSpec]:
                 " For independent intervals set coverage and specify split=train/calibration/test,"
                 " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
-                " feature_explanation_v1 explains an inline regression with an optional regression_receipt"
+                " Local batch accepts only feature_explanation_v1, which explains an inline regression with an optional regression_receipt"
                 " and explicit scope (training, out_of_fold or independent_test)."
                 " Supply adsorption_study alongside the electronic dataset to verify energy differences and infer target and labels from ml_handoff."
                 " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."

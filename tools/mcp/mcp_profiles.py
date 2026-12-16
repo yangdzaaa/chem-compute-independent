@@ -4,6 +4,7 @@ from __future__ import annotations
 # Explicit local-only operations. Never infer read-only behavior from the name
 # or trust a caller-provided hint. Each item still uses the ordinary dispatcher.
 LOCAL_BATCH_TOOLS = {
+    "ml-train": ("ml_train_evaluate_predictions",),
     "vasp": (
         "vasp_kpoints_plan", "vasp_validate_input_set", "vasp_potcar_verify_order",
         "vasp_parse_outcar_summary", "vasp_parse_oszicar", "vasp_parse_vasprun",

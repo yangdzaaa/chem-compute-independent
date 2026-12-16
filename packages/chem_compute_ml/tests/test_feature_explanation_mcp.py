@@ -58,6 +58,8 @@ def test_chon_stdio_explanation_replay_pages_and_tampering(tmp_path, monkeypatch
             ),
         )
         assert catalog["tool_count"] == 2
+        assert any(t.get("local_batch") and t["name"] == "ml_train_evaluate_predictions"
+                   for t in catalog["tools"])
         schema = next(
             tool["inputSchema"]
             for tool in catalog["tools"]
@@ -110,6 +112,19 @@ def test_chon_stdio_explanation_replay_pages_and_tampering(tmp_path, monkeypatch
             )["receipt"]
             assert warm["cache_status"] == "hit"
             assert warm["analysis_sha256"] == cold["analysis_sha256"]
+            if species == "C":
+                args = dict(server="ml-train", tool="ml_train_evaluate_predictions",
+                            arguments=dict(project_root=str(root)), max_workers=2)
+                batch = [{"id": str(i), "arguments": {"request": dict(opts, effect_offset=i)}}
+                         for i in range(2)]
+                result = call("chem_compute_call_tool", dict(args, batch=batch))["result"]
+                assert result["unsuccessful_ids"] == []
+                assert [r["id"] for r in result["items"]] == ["0", "1"]
+                assert all(r["result"]["receipt"]["analysis_sha256"] == cold["analysis_sha256"]
+                           for r in result["items"])
+                batch[1]["arguments"]["request"] = train
+                denied = call("chem_compute_call_tool", dict(args, batch=batch))
+                assert not denied["handler_executed"]
             assert warm["fold_reports"][0]["evaluation_ids"]
             comparison = ml(
                 dict(

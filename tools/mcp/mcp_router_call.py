@@ -124,6 +124,10 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
     calls = [{**common, **i["arguments"]} for i in items] if valid else []
     if not calls or any(
         a.get("backend", "local") != "local" or a.get("execute")
+        or (tool == "ml_train_evaluate_predictions" and (
+            not isinstance(a.get("request"), dict)
+            or a["request"].get("operation") != "feature_explanation_v1"
+        ))
         or any(k in a for k in ("target", "remote_root", "execution_binding", "decision_context"))
         for a in calls
     ):
