@@ -726,35 +726,34 @@ def _direction(request, result, corrections):
 def _parse_relaxation(out, digest, ts, check_frame):
     import numpy as np
     from ase.geometry import get_distances
-    from chem_compute_vasp.text_output import stream_outcar_summary
+    from chem_compute_core.log_stream import scan_text_log
+    from chem_compute_vasp.text_output import ElectronicCycleTracker, outcar_collector
     from scipy.optimize import linear_sum_assignment
 
-    raw = out.read_bytes()
-    summary = stream_outcar_summary(out, contents=raw)
-    if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
-            or not summary["electronic_cycles"]["all_cycles_converged"]):
-        raise ValueError("incomplete_relaxation")
-    text = raw.decode(errors="replace")
-    if (digest != summary["source_sha256"]
-            or len(re.findall(r"(?im)^\s*vasp\.\d",text)) > 1
-            or re.search(r"(?im)^\s*vasp\.\d", text[text.find("POSITION"):])):
-        raise ValueError("changed_or_concatenated_outcar")
-    frames = re.split(r"POSITION\s+TOTAL-FORCE[^\n]*\n", text)[1:]
-    if not frames or len(frames) != len(re.findall(r"Iteration\s+\d+\(\s*1\)",text)):
-        raise ValueError("missing_ionic_frame")
-    last = None
-    for j, frame in enumerate(frames):
-        values = np.array([line.split() for line in frame.splitlines()[1:len(ts)+1]],float)
-        if values.shape != (len(ts),6) or not np.isfinite(values).all():
+    collect_summary, snapshot = outcar_collector(out.parent / "POSCAR", history_limit=1)
+    atom_count = len(ts)
+    groups = [ts.numbers == element for element in np.unique(ts.numbers)]
+    groups = [group for group in groups if group.sum() > 1]
+    rows = []
+    start = last = values = None
+    initial = energy = None
+    cycles = frames = 0
+    reading_force = converged = terminated = False
+    effective_settings = {}
+
+    def finish_frame():
+        nonlocal start, last, values, initial, frames
+        if len(rows) != atom_count:
             raise ValueError("incomplete_force_table")
-        xyz = values[:,:3]
-        if not j:
-            start = xyz.tolist()
+        if energy is None:
+            raise ValueError("invalid_frame_energy")
+        values = np.asarray(rows)
+        xyz = values[:, :3]
+        check_frame(xyz, xyz)
+        if last is None:
+            start, initial = xyz.tolist(), energy
         else:
-            for element in np.unique(ts.numbers):
-                group = ts.numbers == element
-                if group.sum() < 2:
-                    continue
+            for group in groups:
                 _, distances = get_distances(last[group], xyz[group], cell=ts.cell, pbc=True)
                 indexed = distances.diagonal()
                 if np.any(indexed > distances.min(axis=1) + 1e-6):
@@ -762,17 +761,66 @@ def _parse_relaxation(out, digest, ts, check_frame):
                     if best + 1e-6 < indexed.sum():
                         raise ValueError("ambiguous_atom_mapping")
         last = xyz
-        check_frame(xyz, xyz)
-        records = re.findall(r"free\s+energy\s+TOTEN\s*=\s*(\S+)",frame)
-        if len(records) != 1 or not math.isfinite(float(records[0])):
-            raise ValueError("invalid_frame_energy")
-        energy = float(records[0])
-        if not j:
-            initial = energy
-    return dict(start=start, end=xyz.tolist(), initial=initial, final=energy,
-                forces=values[:,3:].tolist(), frames=len(frames),
-                converged="reached required accuracy" in frame.lower(),
-                effective_settings=dict(re.findall(r"\b(ISIF|IBRION|ICHARG|ENCUT|NELECT)\s*=\s*(\S+)", text)))
+        frames += 1
+
+    def consume(text):
+        nonlocal cycles, rows, reading_force, energy, converged, terminated
+        collect_summary(text)
+        for line in text.splitlines():
+            if re.match(r"^\s*vasp\.\d", line, re.I) and (cycles or rows):
+                raise ValueError("changed_or_concatenated_outcar")
+            if (iteration := ElectronicCycleTracker.ITERATION.search(line)) and int(iteration[2]) == 1:
+                if cycles:
+                    finish_frame()
+                cycles += 1
+                rows = []
+                energy = None
+                reading_force = converged = terminated = False
+            effective_settings.update(re.findall(r"\b(ISIF|IBRION|ICHARG|ENCUT|NELECT)\s*=\s*(\S+)", line))
+            if re.search(r"POSITION\s+TOTAL-FORCE", line):
+                if not cycles or reading_force or rows:
+                    raise ValueError("ambiguous_force_table")
+                reading_force = True
+                continue
+            if reading_force:
+                if not rows and line.strip() and set(line.strip()) == {"-"}:
+                    continue
+                tokens = line.split()
+                if len(tokens) == 6:
+                    row = [float(value) for value in tokens]
+                    if not np.isfinite(row).all():
+                        raise ValueError("incomplete_force_table")
+                    rows.append(row)
+                    if len(rows) > atom_count:
+                        raise ValueError("incomplete_force_table")
+                    continue
+                reading_force = False
+                if len(rows) != atom_count:
+                    raise ValueError("incomplete_force_table")
+            if rows and (match := re.search(r"free\s+energy\s+TOTEN\s*=\s*(\S+)", line)):
+                if len(rows) != atom_count or energy is not None or not math.isfinite(float(match[1])):
+                    raise ValueError("invalid_frame_energy")
+                energy = float(match[1])
+            if energy is not None and "reached required accuracy" in line.lower():
+                converged = True
+            if energy is not None and re.search(
+                r"general timing and accounting informations|voluntary context switches", line, re.I
+            ):
+                terminated = True
+
+    source = scan_text_log(out, consume)
+    summary = snapshot()
+    if source["source_sha256"] != digest or not source["source_unchanged"] or summary["run_header_count"] > 1:
+        raise ValueError("changed_or_concatenated_outcar")
+    if (not terminated or source["truncated"] or summary["error_markers"]
+            or not summary["electronic_cycles"]["all_cycles_converged"]):
+        raise ValueError("incomplete_relaxation")
+    if not cycles:
+        raise ValueError("missing_ionic_frame")
+    finish_frame()
+    return dict(start=start, end=last.tolist(), initial=initial, final=energy,
+                forces=values[:, 3:].tolist(), frames=frames, converged=converged,
+                effective_settings=effective_settings)
 
 
 def _mobile_force(forces, mask, cell):
@@ -804,7 +852,7 @@ def _downhill(report, spec, images, peak, mask, energies):
     if spec.get("reuse_observations") and root:
         folder = Path(root)/"neb-relaxations"
         folder.mkdir(parents=True, exist_ok=True)
-        cache = folder, "downhill-v3"
+        cache = folder, "downhill-v4"
 
     ts = images[peak]
     tol = spec["distance_tolerance_angstrom"]
