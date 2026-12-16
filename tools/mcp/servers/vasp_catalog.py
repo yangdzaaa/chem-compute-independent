@@ -417,12 +417,13 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "modeling_request": {
                         "type": "object",
-                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), or supercell. Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
+                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (repeat unit without vacuum, add vacuum_angstrom), supercell, or volume (five or more cell volumes in angstrom^3 for EOS). Preflight previews bundles. Acceptance reads point-000 onward under workdir.",
                     },
                     "analysis_parameters": {
                         "type": "object",
                         "description": (
-                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For a surface "
+                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For axis=volume "
+                            "replace the tolerance with max_fit_residual_ev and select eos_model: birchmurnaghan, vinet or murnaghan. For a surface "
                             "observable replace that tolerance and supply reference_structure and reference_kpoints. "
                             "Excess species require reservoirs with anchor element, reference_ref, chemical_potentials_ev, bounds_ev "
                             "and integer 2x2 in_plane_matrix mapping bulk to source. Thermal review needs reservoir_ref and reservoir_temperature_k. "

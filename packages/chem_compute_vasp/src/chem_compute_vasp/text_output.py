@@ -280,6 +280,7 @@ def outcar_collector(
         "nelm_reached": False,
         "error_markers": [],
         "version_line": None,
+        "run_header_count": 0,
         "total_energy_ev": None,
         "free_energy_ev": None,
         "energy_sigma0_ev": None,
@@ -335,6 +336,8 @@ def outcar_collector(
         if summary["version_line"] is None:
             summary["version_line"] = first_matching_line(text, "vasp.")
         for line in text.splitlines():
+            if re.match(r"^\s*vasp\.\d", line):
+                summary["run_header_count"] += 1
             cycles.consume_line(line)
             forces.consume_line(line)
             ionic_stop.consume_line(line, forces)

@@ -1044,8 +1044,7 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
                 retry.append(directory.name)
     if fit:
         import numpy as np
-        from ase.eos import EquationOfState
-        from ase.units import GPa
+        from chem_compute_vasp.modeling.specialized import fit_static_eos
 
         result = {"rows": rows, "row_count": len(rows), "retry_labels": retry, "status": "needs_attention",
                   "energy_kind": "TOTEN_eV", "volume_unit": "angstrom3", "stress_unit": "kbar"}
@@ -1055,20 +1054,12 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         if len(set(volumes)) != len(rows) or len(rows) < 5:
             return {**result, "blockers": ["five_or_more_distinct_volumes_required"]}
         try:
-            eos = EquationOfState(volumes, [r["energy"] for r in rows], eos=fit)
-            v, e, b = eos.fit()
-            residual = eos.func(np.asarray(volumes), *eos.eos_parameters) - np.array([r["energy"] for r in rows])
-            if not np.isfinite(residual).all():
-                raise ValueError("nonfinite_eos_residual")
-            if not min(volumes) < v < max(volumes) or b <= 0 or not np.isfinite([v, e, b]).all():
-                raise ValueError("unbracketed_or_unstable_eos")
+            fitted = fit_static_eos(volumes, [r["energy"] for r in rows], fit)
         except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as exc:
             return {**result, "blockers": [str(exc)]}
-        return {**result, "status": "review", "fit": {"model": fit, "volume_angstrom3": float(v),
-                "energy_rmse_ev": float(np.sqrt(np.mean(residual**2))),
-                "predicted_minus_observed_ev": residual.tolist(),
-                "largest_residual_label": rows[int(np.argmax(np.abs(residual)))]["label"],
-                "minimum_energy_ev": float(e), "bulk_modulus_gpa": float(b / GPa)}}
+        residual = fitted["predicted_minus_observed_ev"]
+        fitted["largest_residual_label"] = rows[int(np.argmax(np.abs(residual)))]["label"]
+        return {**result, "status": "review", "fit": fitted}
     return {
         "status": "ok",
         "workdir": str(workdir),
