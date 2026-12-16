@@ -24,6 +24,22 @@ def read_batch(raw, reference):
     if raw.get("operation") == "matrix_regression_v1":
         raw, matrix = convert(raw)
     batch = GroupedRegression.model_validate(raw)
+    if reference is not None and reference.get("matrix") is not None:
+        supplied_matrix = reference["matrix"]
+        keys = (
+            "matrix_sha256",
+            "dataset_sha256",
+            "spec",
+            "batch_hashes",
+            "study_scope",
+            "study_batches",
+        )
+        if (
+            matrix is None
+            or not isinstance(supplied_matrix, dict)
+            or any(supplied_matrix.get(key) != matrix.get(key) for key in keys)
+        ):
+            raise ValueError("reference_matrix_drift")
     names = [column.name.casefold() for column in batch.features]
     if len(names) != len(set(names)) or {
         batch.target.name.casefold(),
@@ -95,7 +111,7 @@ def _restore_reference_order(batch, reference):
     return ordered
 
 
-def evaluations(batch, groups, scope):
+def evaluations(batch, groups, scope, *, comparison=None):
     import numpy as np
 
     rows = batch.rows
@@ -115,6 +131,14 @@ def evaluations(batch, groups, scope):
 
     if scope == "out_of_fold":
         train_rows = [rows[i] for i in train]
+        if comparison is not None:
+            categories = {getattr(row, comparison) for row in train_rows}
+            if len(categories) > 64:
+                raise ValueError(
+                    f"comparison_fold_limit: {comparison} has {len(categories)} categories, maximum 64"
+                )
+            _check_groups(train_rows, comparison)
+            batch = batch.model_copy(update={"leave_out_by": comparison, "folds": None})
         splits = _cv_splits(batch, train_rows, components(train_rows))
         plans = [
             Evaluation(fold, train[fit], train[held]) for fold, (fit, held) in enumerate(splits)
@@ -137,14 +161,14 @@ def evaluations(batch, groups, scope):
     return plans
 
 
-def fit_forest(batch, values, targets, columns):
+def fit_forest(batch, values, targets, columns, *, negative_control=False):
     import numpy as np
     from sklearn.ensemble import RandomForestRegressor
     from sklearn.feature_selection import r_regression
 
     if np.unique(targets).size < 2:
         raise ValueError("insufficient_training_label_variation")
-    if np.any(np.all(values == targets[:, None], axis=0)):
+    if not negative_control and np.any(np.all(values == targets[:, None], axis=0)):
         raise ValueError("label_copy_in_training_features")
     # Match grouped_regression's ordered identity preprocessing and training Pearson selector.
     # Its fold fit is internal. Receipt replay checks both the selection and predictions.
@@ -212,7 +236,9 @@ def _match_predictions(records, rows, predictions, fold=None):
             raise ValueError(f"reference_prediction_drift: {row.sample_id}")
 
 
-def check_portable(raw, batch, spec, reference, model, selected, bounds, expected):
+def check_portable(
+    raw, batch, spec, reference, model, selected, bounds, expected, *, expected_pin=None
+):
     """Replay the existing data-only format, cross-checking tree nodes and held predictions."""
     names = [column.name for column in batch.features]
     request = batch.model_dump(mode="json")
@@ -238,6 +264,8 @@ def check_portable(raw, batch, spec, reference, model, selected, bounds, expecte
         artifact = json.loads(json.dumps(artifact, allow_nan=False))
     if not isinstance(artifact, dict) or not isinstance(pin, str) or digest(artifact) != pin:
         raise ValueError("artifact_digest_mismatch")
+    if expected_pin is not None and expected_pin != pin:
+        raise ValueError("external_artifact_pin_mismatch")
     keys = (
         "trees",
         "request_sha256",
@@ -246,6 +274,17 @@ def check_portable(raw, batch, spec, reference, model, selected, bounds, expecte
         "matrix_spec",
         "selected_features",
         "training_bounds",
+        "format",
+        "versions",
+        "preprocessing",
+        "label_context",
+        "replay_inputs",
+        "seen",
+        "training_median",
+        "identity_bound",
+        "leave_out_by",
+        "held_out_categories",
+        "feature_domain",
     )
     if any(artifact.get(key) != native[key] for key in keys):
         raise ValueError("portable_forest_refit_drift")
@@ -268,6 +307,7 @@ def check_portable(raw, batch, spec, reference, model, selected, bounds, expecte
         input="supplied_receipt" if supplied else "serialized_in_memory",
         rows=len(batch.rows),
         format=native["format"],
+        independently_pinned=expected_pin is not None,
         origin_authenticated=False,
     )
 

@@ -39,7 +39,7 @@ class BlockExchange:
             yield order
 
 
-def block_exchange(rows, groups, roles, within_element):
+def block_exchange(rows, groups, roles, within_element, *, strata=None):
     """Exchange complete blocks between different groups with matching row roles."""
     import numpy as np
 
@@ -50,6 +50,9 @@ def block_exchange(rows, groups, roles, within_element):
     excluded = defaultdict(int)
     for group in sorted(blocks):
         block = blocks[group]
+        if strata is not None and any(strata[i] is None for i in block):
+            excluded["outside_conditioning_support"] += 1
+            continue
         metals = {rows[i].element for i in block}
         if within_element and (len(metals) != 1 or None in metals):
             excluded["missing_or_mixed_element"] += 1
@@ -70,6 +73,8 @@ def block_exchange(rows, groups, roles, within_element):
             continue
         ordered = sorted(zip(row_roles, block, strict=True))
         signature = (role_source, tuple(role for role, _ in ordered), metal)
+        if strata is not None:
+            signature += (tuple(strata[index] for _, index in ordered),)
         by_signature[signature].append([index for _, index in ordered])
 
     buckets = []
@@ -92,6 +97,39 @@ def block_exchange(rows, groups, roles, within_element):
             excluded_groups=dict(excluded),
             donor_buckets=len(buckets),
         ),
+    )
+
+
+def conditioning_strata(train, held, columns, bins):
+    """Assign donor-matching bins using training quantiles and training support."""
+    import numpy as np
+
+    train = train[:, columns]
+    held = held[:, columns]
+    low, high = train.min(axis=0), train.max(axis=0)
+    inside = ((held >= low) & (held <= high)).all(axis=1)
+    cuts = []
+    for index, column in enumerate(train.T):
+        distinct = np.unique(column)
+        if len(distinct) <= bins:
+            cuts.append(distinct[:-1] * 0.5 + distinct[1:] * 0.5)
+        else:
+            candidates = np.quantile(column, np.arange(1, bins) / bins)
+            cuts.append(
+                np.unique(candidates[(low[index] < candidates) & (candidates < high[index])])
+            )
+    assignments = np.column_stack(
+        [np.searchsorted(cut, col, side="right") for cut, col in zip(cuts, held.T, strict=True)]
+    )
+    return (
+        [
+            tuple(row) if supported else None
+            for row, supported in zip(assignments, inside, strict=True)
+        ],
+        [
+            dict(minimum=float(a), maximum=float(b), cut_points=cut.tolist())
+            for a, b, cut in zip(low, high, cuts, strict=True)
+        ],
     )
 
 
@@ -122,7 +160,7 @@ def paired_effect(deltas, groups, repeats, level, seed, scope):
     values = group_means(deltas, groups)
     result = dict(rows=len(deltas), groups=len(values), delta_group_mae=None, interval=None)
     if len(values) < 2:
-        result["status"] = "insufficient_groups"
+        result.update(status="insufficient_groups", interval_status="insufficient_groups")
         return result
     result.update(status="descriptive", delta_group_mae=float(values.mean()))
     if repeats and len(values) >= 6:
