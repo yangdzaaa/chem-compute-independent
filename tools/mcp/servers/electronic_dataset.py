@@ -327,6 +327,8 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
         )
     if not np.isfinite(data).all():
         raise ValueError("nonfinite_grid")
+    if component == "elf" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
+        raise ValueError("elf_outside_unit_interval")
     meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean"}
     if component == "chgdiff":
         meta.update(
@@ -660,7 +662,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v6" if component == "bader" else "companion.v5", component, before, context], compute)
+                    cache.get(["companion.v6", component, before, context], compute)
                     if cache
                     else compute()
                 )

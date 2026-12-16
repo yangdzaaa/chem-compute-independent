@@ -317,17 +317,21 @@ def field_observation(path, options):
         atoms = []
         for i, line in enumerate(lines[2 : 2 + n], 1):
             symbol, x, y, z, q = line.split()
+            position = list(map(float, (x, y, z)))
+            charge = float(q)
+            if not all(map(math.isfinite, [*position, charge])):
+                raise ValueError("nonfinite_ddec_atom")
             atoms.append(
                 {
                     "index": i,
                     "symbol": symbol,
-                    "xyz_angstrom": list(map(float, (x, y, z))),
-                    "net_charge_e": float(q),
+                    "xyz_angstrom": position,
+                    "net_charge_e": charge,
                 }
             )
         if n < 1 or len(atoms) != n:
             raise ValueError("incomplete_ddec")
-        return {"atoms": atoms, "total_net_charge_e": sum(a["net_charge_e"] for a in atoms)}
+        return {"atoms": atoms, "total_net_charge_e": math.fsum(a["net_charge_e"] for a in atoms)}
     readers = {"LOCPOT": Locpot, "CHGDIFF": Chgcar, "ELFCAR": Elfcar}
     if path.name not in readers:
         raise ValueError("unsupported_field")
@@ -338,6 +342,8 @@ def field_observation(path, options):
     data = field.data[component]
     if not np.isfinite(data).all():
         raise ValueError("nonfinite_grid")
+    if path.name == "ELFCAR" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
+        raise ValueError("elf_outside_unit_interval")
     frac = np.arange(data.shape[2]) / data.shape[2]
     profile = data.mean(axis=(0, 1))
     result = {

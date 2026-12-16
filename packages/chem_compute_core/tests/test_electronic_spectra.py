@@ -98,6 +98,7 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
     charge = source("CHGCAR", "H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n1\nDirect\n0 0 0\n\n1 1 2\n1 1\n")
     charge.pop("id")
     band_path = "line\n10\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
+    calculations = tmp_path / "03_计算"
     items = [
         dict(
             parent,
@@ -105,7 +106,7 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
             next=dict(
                 target="scf",
                 mesh=[2, 2, 1],
-                directory="scf",
+                directory="03_计算/scf",
                 potcar=potential,
                 scf_outputs=["all_electron_density", "local_potential", "elf", "lobster"],
             ),
@@ -114,13 +115,13 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
             parent,
             id="bands",
             next=dict(
-                target="bands", kpath=band_path, directory="bands", potcar=potential, charge=charge
+                target="bands", kpath=band_path, directory="03_计算/bands", potcar=potential, charge=charge
             ),
         ),
         dict(
             parent,
             id="dos",
-            next=dict(target="dos", mesh=[4, 4, 1], nedos=101, directory="dos", potcar=potential),
+            next=dict(target="dos", mesh=[4, 4, 1], nedos=101, directory="03_计算/dos", potcar=potential),
         ),
     ]
     args = {"workdir": str(tmp_path), "analysis_batch": {"samples": items}}
@@ -160,7 +161,7 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
 
     preview = invoke(False)
     assert all(not record["blockers"] for record in preview.values()), preview
-    assert not (tmp_path / "scf").exists()
+    assert not calculations.exists()
     assert {"AECCAR0", "AECCAR2", "LOCPOT", "ELFCAR", "WAVECAR"} <= set(
         preview["scf"]["expected_artifacts"]
     )
@@ -172,17 +173,32 @@ def test_source_mcp_prepares_and_reuses_followups(tmp_path):
             second[item],
         )
         for name, digest in preview[item]["input_sha256"].items():
-            assert hashlib.sha256((tmp_path / item / name).read_bytes()).hexdigest() == digest
-    assert Incar.from_file(tmp_path / "dos" / "INCAR")["NEDOS"] == 101
-    assert Incar.from_file(tmp_path / "bands" / "INCAR")["ICHARG"] == 11
-    assert Kpoints.from_file(tmp_path / "bands" / "KPOINTS").kpts == [(0, 0, 0), (0.5, 0, 0)]
+            assert hashlib.sha256((calculations / item / name).read_bytes()).hexdigest() == digest
+    assert Incar.from_file(calculations / "dos" / "INCAR")["NEDOS"] == 101
+    assert Incar.from_file(calculations / "bands" / "INCAR")["ICHARG"] == 11
+    assert Kpoints.from_file(calculations / "bands" / "KPOINTS").kpts == [(0, 0, 0), (0.5, 0, 0)]
     assert first["bands"]["additional_project_inputs"] == ["CHGCAR"]
-    (tmp_path / "scf" / "INCAR").unlink()
-    (tmp_path / "dos" / "INCAR").write_text("conflict\n")
+    (calculations / "scf" / "INCAR").unlink()
+    (calculations / "dos" / "INCAR").write_text("conflict\n")
     recovered = invoke(True)
     assert recovered["scf"]["publication"]["written_files"] == ["INCAR"]
     assert recovered["dos"]["blockers"] == ["destination_input_conflict"]
-    assert (tmp_path / "dos" / "INCAR").read_text() == "conflict\n"
+    assert (calculations / "dos" / "INCAR").read_text() == "conflict\n"
+    handoff = first["scf"]["project_prepare"]
+    server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(server)
+        project = call_mcp_tool(
+            server,
+            "chem_compute_project_prepare",
+            {**handoff, "project_root": str(tmp_path), "task_id": "scf-readback"},
+            2,
+        )
+        assert project["status"] in {"ok", "planned"}, repr(project)[:3500]
+        assert project["execute_requested"] is False
+    finally:
+        server.kill()
+        server.wait()
 
 
 def test_fixed_density_needs_matching_scf(monkeypatch, tmp_path):

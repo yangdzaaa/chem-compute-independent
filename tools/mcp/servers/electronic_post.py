@@ -461,7 +461,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="electronic_run_tool",
-            description="Run bader, critic2, lobster, Multiwfn, sumo, phonopy, ifermi, or BoltzTraP2 wrappers.",
+            description="Run bader, critic2, chargemol, lobster, Multiwfn, sumo, phonopy, ifermi, or BoltzTraP2 wrappers.",
             input_schema=object_schema(
                 {
                     "tool_id": {"type": "string"},
@@ -530,6 +530,26 @@ def tools() -> list[ToolSpec]:
                 required=["workdir"],
             ),
             handler=critic2_run_and_parse,
+        ),
+        ToolSpec(
+            name="ddec6_run_and_parse",
+            description=(
+                "Run local Chargemol from job_control.txt and a VASP density bundle or parse "
+                "existing DDEC6 charges. Verify one-based atom order against POSCAR when present. "
+                "Supply expected_charge_e and charge_tolerance_e to check net charge balance."
+            ),
+            input_schema=object_schema(
+                {
+                    "workdir": {"type": "string"},
+                    "parse_only": {"type": "boolean", "default": True},
+                    "expected_charge_e": {"type": "number"},
+                    "charge_tolerance_e": {"type": "number", "exclusiveMinimum": 0},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
+                },
+                ["workdir"],
+            ),
+            handler=ddec6_run_and_parse,
+            annotations={"readOnlyHint": False, "destructiveHint": False},
         ),
         ToolSpec(
             name="lobster_run_and_parse",
@@ -721,6 +741,19 @@ print(json.dumps(mods, ensure_ascii=False))
 
 def electronic_run_tool(arguments: JsonDict) -> JsonDict:
     tool_id = str(arguments["tool_id"])
+    if tool_id == "chargemol":
+        if arguments.get("args") or arguments.get("stdin_text"):
+            raise ValueError("chargemol_reads_job_control_from_workdir")
+        return run_process(
+            command=[local_command_path("chargemol")],
+            workdir=arguments.get("workdir"),
+            timeout_seconds=int(arguments.get("timeout_seconds") or 120),
+            expected_outputs=["DDEC6_even_tempered_net_atomic_charges.xyz"],
+            tool_id=tool_id,
+            env_id="electronic-post",
+            side_effect_level="P2_local_science_tool",
+            qualification_boundary="DDEC6 process receipt only",
+        )
     allowed = {
         "bader": local_command_path("bader"),
         "critic2": local_command_path("critic2"),
@@ -921,6 +954,73 @@ def critic2_run_and_parse(arguments: JsonDict) -> JsonDict:
         "run_result": run_result,
         "summary": summary,
     }
+
+
+def ddec6_run_and_parse(arguments: JsonDict) -> JsonDict:
+    from chem_compute_vasp.electronic_descriptors import (
+        digest_at,
+        field_observation,
+        file_stamp,
+        unchanged,
+    )
+    from pymatgen.io.vasp.inputs import Poscar
+
+    from servers.electronic_dataset import match_positions
+
+    workdir = Path(arguments["workdir"]).resolve()
+    filename = "DDEC6_even_tempered_net_atomic_charges.xyz"
+    path = workdir / filename
+    result = {"workdir": str(workdir), "run_result": None, "scientifically_qualified": False}
+    expected = arguments.get("expected_charge_e")
+    tolerance = arguments.get("charge_tolerance_e")
+    if (expected is None) != (tolerance is None) or (
+        expected is not None and (not math.isfinite(expected) or not math.isfinite(tolerance) or tolerance <= 0)
+    ):
+        return {**result, "status": "blocked", "reason": "supply_finite_expected_charge_and_positive_tolerance"}
+    if arguments.get("parse_only", True) is False:
+        required = ["job_control.txt", "CHGCAR", "AECCAR2", "POTCAR", "POSCAR"]
+        missing = [
+            name for name in required
+            if (workdir / name).is_symlink() or not (workdir / name).is_file()
+            or not (workdir / name).stat().st_size
+        ]
+        if missing:
+            return {**result, "status": "blocked", "reason": "ddec6_input_missing", "missing": missing}
+        result["run_result"], fresh = native_postprocess(arguments, workdir, "chargemol", [], [filename])
+        if filename not in fresh:
+            return native_missing(result["run_result"], workdir)
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 8_000_000:
+        return {**result, "status": "missing_output", "reason": "local_ddec6_xyz_required"}
+    try:
+        stamp = file_stamp(path)
+        summary = field_observation(path, {})
+        summary["source_sha256"] = digest_at(path, stamp)
+        summary["geometry_status"] = "unknown"
+        poscar = workdir / "POSCAR"
+        if poscar.exists():
+            if poscar.is_symlink() or not poscar.is_file() or not 0 < poscar.stat().st_size <= 8_000_000:
+                raise ValueError("local_poscar_required")
+            pos_stamp = file_stamp(poscar)
+            geometry = Poscar.from_file(poscar, check_for_potcar=False).structure
+            if [site.specie.symbol for site in geometry] != [atom["symbol"] for atom in summary["atoms"]]:
+                raise ValueError("ddec_species_or_order_mismatch")
+            match_positions(
+                {"lattice_angstrom": geometry.lattice.matrix, "fractional": geometry.frac_coords},
+                [atom["xyz_angstrom"] for atom in summary["atoms"]],
+            )
+            summary.update(geometry_status="matched", poscar_sha256=digest_at(poscar, pos_stamp))
+            unchanged([(poscar, pos_stamp)])
+        unchanged([(path, stamp)])
+        residual = None if expected is None else summary["total_net_charge_e"] - expected
+        summary.update(
+            expected_charge_e=expected, charge_residual_e=residual, charge_tolerance_e=tolerance,
+            charge_balance_status=(
+                "unknown" if residual is None else "consistent" if abs(residual) <= tolerance else "inconsistent"
+            ),
+        )
+        return {**result, "status": "partial" if summary["charge_balance_status"] == "inconsistent" else "ok", "summary": summary}
+    except (IndexError, OSError, ValueError) as exc:
+        return {**result, "status": "partial", "reason": str(exc)[:140]}
 
 
 def lobster_run_and_parse(arguments: JsonDict) -> JsonDict:
@@ -1133,6 +1233,7 @@ def prepare_followup(root, record, *, handoff=False, write=False):
 
 def publish_followup(root, dest, record, compiled, preparation, *, write):
     from chem_compute_ops.project_authorization import assert_no_reparse_path
+    from chem_compute_ops.project_layout import directory_path
     from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
     from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
 
@@ -1168,7 +1269,10 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
         stamps.append((charge, charge_stamp))
     unchanged(stamps)
     # Any existing output indicates the directory has been used since preparation.
-    if dest.is_dir() and any(p.name not in inputs for p in dest.iterdir()):
+    if dest.is_dir() and any(
+        p.name not in inputs and not re.fullmatch(r"\.chem-publish-[a-z0-9_]{8}\.tmp", p.name)
+        for p in dest.iterdir()
+    ):
         return {"blockers": ["destination_contains_other_files"]}
     publication = None
     if write:
@@ -1176,6 +1280,18 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
             publication = _publish_vasp_compiled_inputs(dest, inputs)
         except FileExistsError:
             return {"blockers": ["destination_input_conflict"]}
+    project_prepare = None
+    project_blockers = []
+    try:
+        directory_path(root, dest, role="03_计算", existing_bundle=True)
+        if len(dest.relative_to(root).parts) < 2:
+            raise ValueError("local_bundle_dir_layout_directory_role_invalid")
+        project_prepare = {
+            "engine": "vasp", "backend": "local", "execute": False,
+            "task_family": preparation["arguments"]["task_family"], "local_bundle_dir": str(dest),
+        }
+    except ValueError as exc:
+        project_blockers.append(str(exc))
     return {
         "written": bool(publication and publication["written_files"]),
         "publication": publication,
@@ -1184,10 +1300,8 @@ def publish_followup(root, dest, record, compiled, preparation, *, write):
         "expected_artifacts": record["preview"]["expected_artifacts"],
         "potcar_identity": "declared_sha256_and_xml_titles_checked",
         "additional_project_inputs": ["CHGCAR"] if "CHGCAR" in inputs else [],
-        "project_prepare": {
-            "engine": "vasp", "backend": "local", "execute": False,
-            "task_family": preparation["arguments"]["task_family"], "local_bundle_dir": str(dest),
-        },
+        "project_prepare": project_prepare,
+        "project_prepare_blockers": project_blockers,
     }
 
 
@@ -1233,6 +1347,17 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
                 elif handoff:
                     record["preparation"] = {"blockers": ["followup_directory_required"], "written": False}
                     response["status"] = "partial"
+            if handoff:
+                ready = sum(not record["preparation"]["blockers"] for record in response["records"])
+                response["status"] = (
+                    "blocked" if not ready
+                    else "partial" if response["errors"] or ready < len(response["records"])
+                    else "ok"
+                )
+                response["ready_inputs"] = ready
+                response["files_written"] = any(
+                    record["preparation"]["written"] for record in response["records"]
+                )
             return response
         except ValueError as exc:
             return {"status": "blocked", "reason": str(exc)}
