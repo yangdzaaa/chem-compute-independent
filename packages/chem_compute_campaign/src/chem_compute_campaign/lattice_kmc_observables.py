@@ -3,7 +3,7 @@
 import math
 from collections import Counter
 from dataclasses import dataclass
-from itertools import product
+from itertools import islice, product
 from statistics import stdev
 
 from scipy.stats import t
@@ -16,6 +16,7 @@ MAX_OBSERVABLE_CELLS = 250_000
 @dataclass(frozen=True)
 class PairGroup:
     kind: str
+    orientation: str
     left_type: str
     right_type: str
     directed_count: int
@@ -29,7 +30,7 @@ class Layout:
     coverage: list[tuple[str, str]]
     coverage_index: dict[tuple[str, str], int]
     pair_groups: list[PairGroup]
-    pair_index: dict[tuple[str, str, str, str, str], int]
+    pair_index: dict[tuple[str, str, str, str, str, str], int]
     size: int
 
     @classmethod
@@ -41,21 +42,22 @@ class Layout:
             for state in sorted(model.site_types[kind])
         ]
         groups = Counter(
-            (kind, site_types[a], site_types[b])
-            for a, b, kind in compiled.edges
-            for a, b in ((a, b), (b, a))
+            (kind, orientation, site_types[left], site_types[right])
+            for edge, directed in zip(compiled.edges, compiled.directed_edges, strict=True)
+            for orientation, left, right in _observed_edges(edge, directed)
+            for kind in (edge[2],)
         )
         pair_groups = []
         pair_index = {}
         start = len(coverage)
-        for (kind, left, right), count in sorted(groups.items()):
+        for (kind, orientation, left, right), count in sorted(groups.items()):
             states_a, states_b = sorted(model.site_types[left]), sorted(model.site_types[right])
             if start + len(states_a) * len(states_b) > MAX_OBSERVABLE_CELLS:
                 raise ValueError("lattice_observable_cell_limit_exceeded")
             cells = list(product(states_a, states_b))
-            pair_groups.append(PairGroup(kind, left, right, count, cells, start))
+            pair_groups.append(PairGroup(kind, orientation, left, right, count, cells, start))
             for index, (state_a, state_b) in enumerate(cells, start=start):
-                pair_index[kind, left, right, state_a, state_b] = index
+                pair_index[kind, orientation, left, right, state_a, state_b] = index
             start += len(cells)
         if start > MAX_OBSERVABLE_CELLS:
             raise ValueError("lattice_observable_cell_limit_exceeded")
@@ -67,6 +69,11 @@ class Layout:
             pair_index,
             start,
         )
+
+
+def _observed_edges(edge, directed):
+    a, b, _ = edge
+    return (("along", a, b),) if directed else (("both", a, b), ("both", b, a))
 
 
 class Residence:
@@ -81,13 +88,14 @@ class Residence:
     def site_index(self, site: int) -> int:
         return self.layout.coverage_index[self.layout.site_types[site], self.state[site]]
 
-    def edge_indices(self, edge: int) -> tuple[int, int]:
-        a, b, kind = self.compiled.edges[edge]
+    def edge_indices(self, edge: int) -> tuple[int, ...]:
+        endpoints = self.compiled.edges[edge]
+        kind = endpoints[2]
         types, state = self.layout.site_types, self.state
         index = self.layout.pair_index
-        return (
-            index[kind, types[a], types[b], state[a], state[b]],
-            index[kind, types[b], types[a], state[b], state[a]],
+        return tuple(
+            index[kind, orientation, types[a], types[b], state[a], state[b]]
+            for orientation, a, b in _observed_edges(endpoints, self.compiled.directed_edges[edge])
         )
 
     def update(self, sites: tuple[int, ...], states: tuple[str, ...]) -> None:
@@ -203,22 +211,30 @@ def _correlation(values, critical):
     return _summary(mean, error, critical)
 
 
-def aggregate_window(model, compiled, layout, duration, replicas):
+def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None):
     count = len(replicas)
     result = {"duration_s": duration, "replica_count": count}
     if not count:
         return result
     critical = float(t.ppf(0.975, count - 1)) if count > 1 else None
     coverage, pairs, fluxes, reservoir = zip(*replicas, strict=True)
+    if row_limit is not None:
+        result["row_counts"] = {
+            "coverage": len(layout.coverage),
+            "pairs": len(pairs[0]),
+            "event_fluxes": len(model.rules),
+            "reservoir_fluxes": len(reservoir[0]),
+        }
     result["coverage"] = [
         {"site_type": site_type, "state": state, **_estimate(list(values), critical)}
-        for (site_type, state), values in zip(
-            layout.coverage, zip(*coverage, strict=True), strict=True
+        for (site_type, state), values in islice(
+            zip(layout.coverage, zip(*coverage, strict=True), strict=True), row_limit
         )
     ]
     result["pairs"] = [
         {
             "edge_kind": group.kind,
+            "edge_orientation": group.orientation,
             "left_type": group.left_type,
             "right_type": group.right_type,
             "left_state": a,
@@ -227,12 +243,21 @@ def aggregate_window(model, compiled, layout, duration, replicas):
             "probability": _estimate([row[index][0] for row in pairs], critical),
             "connected_correlation": _correlation([row[index] for row in pairs], critical),
         }
-        for group in layout.pair_groups
-        for index, (a, b) in enumerate(group.cells, start=group.start - len(layout.coverage))
+        for group, index, (a, b) in islice(
+            (
+                (group, index, cell)
+                for group in layout.pair_groups
+                for index, cell in enumerate(group.cells, start=group.start - len(layout.coverage))
+            ),
+            row_limit,
+        )
     ]
     result["event_fluxes"] = [
         {
             "rule_id": rule.id,
+            "event_sampling": "observed"
+            if any(row[index][0] or row[index][1] for row in fluxes)
+            else "zero_events",
             **{
                 field: _estimate(list(values), critical)
                 for field, values in zip(
@@ -248,7 +273,7 @@ def aggregate_window(model, compiled, layout, duration, replicas):
                 )
             },
         }
-        for index, rule in enumerate(model.rules)
+        for index, rule in islice(enumerate(model.rules), row_limit)
     ]
     result["reservoir_fluxes"] = [
         {
@@ -258,6 +283,6 @@ def aggregate_window(model, compiled, layout, duration, replicas):
                 [row[name] / compiled.tof_site_count for row in reservoir], critical
             ),
         }
-        for name in reservoir[0]
+        for name in islice(reservoir[0], row_limit)
     ]
     return result
