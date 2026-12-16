@@ -79,7 +79,29 @@ def profile(
     min_overlap=0.0,
     period=None,
     cv_unit=None,
+    colvar_windows=None,
 ):
+    if colvar_windows is not None:
+        from chem_compute_md.trajectory_sources import colvar_restraint_windows
+
+        if any(v is not None for v in (colvar, windows, metadynamics, trajectory_windows)):
+            raise ValueError("supply exactly one data source")
+        _check_windows(colvar_windows, temperature_k, cv_unit)
+        rows, sources = colvar_restraint_windows(colvar_windows, time_range_ps, cv_unit)
+        return {
+            "sources": sources,
+            "input_kind": "PLUMED_RESTRAINT_WINDOWS",
+            **profile(
+                edges,
+                temperature_k,
+                windows=rows,
+                cv_unit=cv_unit,
+                period=period,
+                blocks=blocks,
+                reference_bin=reference_bin,
+                min_overlap=min_overlap,
+            ),
+        }
     if trajectory_windows is not None:
         if period is not None or cv_unit not in (None, "nm"):
             raise ValueError("distance trajectories require nonperiodic nm")

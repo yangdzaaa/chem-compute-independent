@@ -10,6 +10,8 @@ from chem_compute_md.rdf_profile import GromacsRdfParameters
 
 
 def _gromacs_submit_command(plan: JsonDict) -> str:
+    if plan.get("pipeline"):
+        return _pipeline_submit_command(plan)
     workdir = str(plan["remote_workdir"])
     tpr_path = str(plan["tpr_path"])
     resources = dict(plan["resources"])
@@ -84,6 +86,85 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
             'sed -i "s/CHEM_TPR_SHA256_PLACEHOLDER/$expected_tpr_sha256/g" "$script_path"',
             f'job_id=$(sbatch{immediate} --parsable --chdir={quote_linux(workdir)} "$script_path")',
             'printf "%s\\n" "$job_id" > .chem-compute-gromacs-submit.lock/job-id',
+            'printf "JOB_ID=%s\\n" "$job_id"',
+        ]
+    )
+
+
+def _pipeline_submit_command(plan: JsonDict) -> str:
+    workdir = quote_linux(plan["remote_workdir"])
+    root = quote_linux(plan["remote_root"])
+    prefix = plan["deffnm"]
+    resources = plan["resources"]
+    guard = [
+        f"resolved_root=$(readlink -f -- {root})",
+        f"resolved_workdir=$(readlink -f -- {workdir})",
+        'case "$resolved_workdir" in "$resolved_root"/*) ;; *) exit 64 ;; esac',
+        f"cd -- {workdir}",
+    ]
+    for name, digest in sorted(plan["input_digests"].items()):
+        path = quote_linux(name)
+        guard.extend(
+            [
+                f"test -f {path} && test -s {path} && test ! -L {path} || exit 64",
+                f"printf '%s  %s\\n' {digest} {path} | sha256sum --status -c - "
+                "|| { echo PIPELINE_INPUT_CHANGED >&2; exit 67; }",
+            ]
+        )
+    manifest = f"{prefix}.replicas.tsv"
+    script = [
+        "#!/usr/bin/env bash",
+        f"#SBATCH --job-name={plan['job_name']}",
+        f"#SBATCH --nodes={resources['nodes']}",
+        "#SBATCH --ntasks=1",
+        f"#SBATCH --cpus-per-task={resources['cpus_per_task']}",
+        f"#SBATCH --time={resources['walltime']}",
+        f"#SBATCH --output={prefix}.slurm.out",
+        f"#SBATCH --error={prefix}.slurm.err",
+    ]
+    for key in ("partition", "mem", "nodelist"):
+        if resources.get(key):
+            script.append(f"#SBATCH --{key}={resources[key]}")
+    script.extend(
+        [
+            "set -euo pipefail",
+            *guard,
+            "exec 9< .",
+            "flock -n -x 9 || { echo PIPELINE_ALREADY_RUNNING >&2; exit 65; }",
+            "(set -o noclobber && printf 'seed\\texit_code\\n' > " + manifest + ")",
+            f"module load {quote_linux(plan['module'])}",
+            f"export OMP_NUM_THREADS={resources['cpus_per_task']}",
+            f'gmx() {{ command {quote_linux(plan["executable"])} "$@"; }}',
+            "export -f gmx",
+            "failed=0",
+        ]
+    )
+    for replica in plan["pipeline"]["replicas"]:
+        script.extend(
+            [
+                "code=0",
+                f"bash -c {quote_linux(replica['bash'])} || code=$?",
+                f"printf '%s\\t%s\\n' {replica['seed']} \"$code\" >> {manifest}",
+                "if (( code )); then failed=1; fi",
+            ]
+        )
+    script.append('exit "$failed"')
+    immediate = " --immediate" if resources.get("immediate") else ""
+    lock = f".chem-compute-gromacs-{prefix}.submit"
+    return "\n".join(
+        [
+            "set -euo pipefail",
+            *guard,
+            *(
+                f"test ! -e {file} && test ! -L {file} || exit 66"
+                for file in (manifest, f"{prefix}.slurm.out", f"{prefix}.slurm.err")
+            ),
+            f"mkdir -- {lock} || {{ echo SUBMISSION_ALREADY_ATTEMPTED >&2; exit 65; }}",
+            "script_path=$(mktemp --tmpdir=. .chem-compute-gromacs.XXXXXX.sbatch)",
+            "trap 'rm -f -- \"$script_path\"' EXIT",
+            f"printf '%s\\n' {quote_linux(chr(10).join(script))} > \"$script_path\"",
+            f'job_id=$(sbatch{immediate} --parsable --chdir={workdir} "$script_path")',
+            f'printf "%s\\n" "$job_id" > {lock}/job-id',
             'printf "JOB_ID=%s\\n" "$job_id"',
         ]
     )

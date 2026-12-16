@@ -119,6 +119,10 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
     from openmm import NonbondedForce, XmlSerializer, unit
     from openmm.app import GromacsGroFile, GromacsTopFile
 
+    def digest(path):
+        with open(path, "rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
     gro = GromacsGroFile(coordinate)
     vectors = gro.getPeriodicBoxVectors()
     if vectors is None or any(
@@ -206,7 +210,31 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
         length = d.value_in_unit(unit.nanometer)
         if a == b or not math.isfinite(length) or length <= 0:
             raise ValueError(f"invalid constraint {i} between {a} and {b}")
+    terms = {}
+    for force in system.getForces():
+        force_type = type(force).__name__
+        for kind, attribute in (
+            ("bond", "getNumBonds"),
+            ("angle", "getNumAngles"),
+            ("torsion", "getNumTorsions"),
+            ("pair_override", "getNumExceptions"),
+        ):
+            counter = getattr(force, attribute, None)
+            if counter is not None:
+                terms[f"{force_type}.{kind}"] = counter()
+    defaults = top._defaults
+    mixing = {
+        "1": "geometric_C6_C12",
+        "2": "arithmetic_sigma_geometric_epsilon",
+        "3": "geometric_sigma_epsilon",
+    }
     return dict(
+        coordinate_sha256=digest(coordinate),
+        topology_sha256=digest(topology),
+        force_terms=terms,
+        mixing_rule=mixing[defaults[1]],
+        scale_14_lj=float(defaults[3]),
+        scale_14_coulomb=float(defaults[4]),
         atom_blocks=blocks,
         volume_nm3=float(np.linalg.det(cell)),
         cell_nm=cell.tolist(),

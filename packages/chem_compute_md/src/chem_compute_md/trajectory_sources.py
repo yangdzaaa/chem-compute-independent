@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 
-def _colvar_segment(spec, path):
+def _colvar_segment(spec, path, columns):
     if path.stat().st_size > 32 * 1024**2:
         raise ValueError("COLVAR exceeds 32 MiB")
     data = path.read_bytes()
@@ -21,18 +21,15 @@ def _colvar_segment(spec, path):
         elif words and not words[0].startswith("#"):
             if not fields or len(words) != len(fields):
                 raise ValueError("missing COLVAR header or incomplete record")
-            rows.append(
-                [float(words[fields.index(key)]) for key in ("time", spec["cv"], spec["bias"])]
-            )
-    if not spec["bias"].split(".")[-1] == "rbias":
-        raise ValueError("need rbias = V-c(t), not instantaneous bias")
+            rows.append([float(words[fields.index(key)]) for key in columns])
     if len(rows) < 2 or not np.isfinite(rows).all():
         raise ValueError("invalid COLVAR values")
-    t, x, w = np.array(rows).T
+    data_matrix = np.array(rows)
+    t = data_matrix[:, 0]
     t *= dict(fs=0.001, ps=1.0, ns=1000.0)[spec["time_unit"]]
     if np.any(np.diff(t) <= 0) or not np.allclose(np.diff(t), t[1] - t[0]):
         raise ValueError("time reset or uneven COLVAR sampling")
-    return np.column_stack([t, x, w]), hashlib.sha256(data).hexdigest()
+    return data_matrix, hashlib.sha256(data).hexdigest()
 
 
 def _time_limits(request, first, last, name, dtype):
@@ -47,6 +44,14 @@ def _time_limits(request, first, last, name, dtype):
 
 
 def colvar_data(spec, time_range_ps=None):
+    if spec["bias"].split(".")[-1] != "rbias":
+        raise ValueError("need rbias = V-c(t), not instantaneous bias")
+    data, identity = _colvar_series(spec, time_range_ps, spec["bias"])
+    w = data[:, 2] * {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
+    return dict(samples=data[:, 1].tolist(), rbias_kj_mol=w.tolist()), identity
+
+
+def _colvar_series(spec, time_range_ps, bias=None):
     paths = [Path(spec["path"]), *map(Path, spec.get("continuations", []))]
     if sum(p.stat().st_size for p in paths) > 32 * 1024**2:
         raise ValueError("combined COLVAR exceeds 32 MiB")
@@ -54,7 +59,10 @@ def colvar_data(spec, time_range_ps=None):
     hashes = []
     removed = 0
     for path in paths:
-        segment, digest = _colvar_segment(spec, path)
+        columns = ["time", spec["cv"]]
+        if bias:
+            columns.append(bias)
+        segment, digest = _colvar_segment(spec, path, columns)
         if digest in hashes:
             raise ValueError("reused COLVAR segment")
         hashes.append(digest)
@@ -67,27 +75,42 @@ def colvar_data(spec, time_range_ps=None):
             segment = segment[overlap:]
             removed += overlap
         parts.append(segment)
-    t, x, w = np.concatenate(parts).T
+    data = np.concatenate(parts)
+    t = data[:, 0]
     if not np.allclose(np.diff(t), t[1] - t[0], atol=0):
         raise ValueError("gap in COLVAR restart")
-    w *= {"kJ/mol": 1.0, "kcal/mol": 4.184}[spec["energy_unit"]]
     if time_range_ps is not None:
         _time_limits(time_range_ps, t[0], t[-1], "COLVAR", float)
         keep = (t >= time_range_ps[0]) & (t <= time_range_ps[1])
         if keep.sum() < 2:
             raise ValueError("insufficient equilibrated samples")
-        t, x, w = t[keep], x[keep], w[keep]
-    return dict(samples=x.tolist(), rbias_kj_mol=w.tolist()), dict(
+        data = data[keep]
+        t = data[:, 0]
+    return data, dict(
         sha256=hashes[0]
         if len(hashes) == 1
         else hashlib.sha256("".join(hashes).encode()).hexdigest(),
         segment_sha256=hashes,
         duplicates_removed=removed,
         cv=spec["cv"],
-        cv_unit=spec["cv_unit"],
+        cv_unit=spec.get("cv_unit"),
         time_range_ps=[float(t[0]), float(t[-1])],
         samples=len(t),
     )
+
+
+def colvar_restraint_windows(specs, time_range_ps, cv_unit):
+    if not cv_unit or time_range_ps is None:
+        raise ValueError("COLVAR windows require CV units and a common equilibrated time range")
+    rows, sources, seen = [], [], set()
+    for spec in specs:
+        data, source = _colvar_series(spec, time_range_ps)
+        if seen.intersection(source["segment_sha256"]):
+            raise ValueError("reused COLVAR segment across umbrella windows")
+        seen.update(source["segment_sha256"])
+        rows.append({"center": spec["center"], "k": spec["k"], "samples": data[:, 1].tolist()})
+        sources.append({**source, "path": spec["path"], "cv_unit": cv_unit})
+    return rows, sources
 
 
 def distance_windows(specs, topology, pair, time_range):
@@ -165,6 +188,10 @@ def distance_windows(specs, topology, pair, time_range):
 def native_frames(path, topology, spec, discard, stride, seed, options, analyze):
     import mdtraj as md
     from ase.io import iread
+
+    from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
+
+    sources = observe_block_sources(topology, [path]) if options.get("joint_blocks") else None
 
     engine = spec["engine"]
     step = spec["step_interval"]
@@ -285,11 +312,17 @@ def native_frames(path, topology, spec, discard, stride, seed, options, analyze)
         result["lammps_ids"] = identity
         if crop:
             crop["lammps_ids"] = [identity[j] for j in crop["atom_indices"]]
+    if sources is not None:
+        bind_block_sources(result, sources, first + np.arange(start, len(x)) * step, seed)
     return dict(seed=seed, duplicates_removed=0, declared_time_grid=spec, **result)
 
 
 def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     from ase.io import iread
+
+    from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
+
+    sources = observe_block_sources(path, [path]) if options.get("joint_blocks") else None
 
     source = Path(path)
     fmt = "vasp-xdatcar" if source.name.startswith("XDATCAR") else "extxyz"
@@ -328,6 +361,8 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
             step=first + i * step,
             seed=seed,
         )
+    if sources is not None:
+        bind_block_sources(result, sources, first + np.arange(start, len(xyz)) * step, seed)
     return dict(
         seed=seed, duplicates_removed=0, source_format=fmt, declared_time_grid=spec, **result
     )

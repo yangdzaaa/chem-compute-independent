@@ -1,0 +1,325 @@
+"""Bounded local OpenMM runs with independently committed production segments."""
+
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class OpenMMProtocol(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    temperature_k: float = Field(gt=0)
+    pressure_bar: float = Field(gt=0)
+    dt_ps: float = Field(gt=0)
+    friction_per_ps: float = Field(gt=0)
+    cutoff_nm: float = Field(gt=0)
+    em_iterations: int = Field(ge=1, le=5000)
+    max_force_kj_mol_nm: float = Field(gt=0)
+    nvt_steps: int = Field(ge=1, le=20000)
+    npt_steps: int = Field(ge=1, le=20000)
+    barostat_interval: int = Field(ge=1)
+    production_steps: int = Field(ge=2, le=200000)
+    segment_steps: int = Field(ge=1, le=20000)
+    output_stride: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def check_sampling(self):
+        if self.segment_steps % self.output_stride or self.production_steps % self.segment_steps:
+            raise ValueError(
+                "output stride must divide segments and segments must divide production"
+            )
+        if self.production_steps < 2 * self.output_stride:
+            raise ValueError("production requires two or more saved frames")
+        if self.production_steps // self.segment_steps > 256:
+            raise ValueError("production exceeds 256 segments")
+        if self.npt_steps < self.barostat_interval:
+            raise ValueError("NPT must include a barostat attempt")
+        return self
+
+
+def _hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _read_record(directory, identity, start, stop):
+    if directory.is_symlink() or (directory / "record.json").is_symlink():
+        raise ValueError(f"symlink in checkpoint segment {directory.name}")
+    record = json.loads((directory / "record.json").read_text())
+    if (record.get("identity"), record.get("start_step"), record.get("end_step")) != (
+        identity,
+        start,
+        stop,
+    ):
+        raise ValueError(f"checkpoint identity or step mismatch at {directory.name}")
+    names = {"state.chk", "trajectory.trr", "thermo.tsv"} if start is not None else {"state.chk"}
+    if set(record.get("files", {})) != names:
+        raise ValueError(f"missing output identity at {directory.name}")
+    for name, digest in record["files"].items():
+        file = directory / name
+        if file.is_symlink() or _hash(file) != digest:
+            raise ValueError(f"output identity changed at {directory.name}/{name}")
+    return record
+
+
+def _commit(directory, sim, record, writer=None):
+    with TemporaryDirectory(prefix=".openmm-", dir=directory.parent) as temporary:
+        pending = Path(temporary)
+        if writer is not None:
+            writer(pending)
+        sim.saveCheckpoint(str(pending / "state.chk"))
+        record["files"] = {path.name: _hash(path) for path in pending.iterdir()}
+        (pending / "record.json").write_text(json.dumps(record, allow_nan=False))
+        pending.rename(directory)
+    return record
+
+
+def _build(coordinate, topology, protocol, seed):
+    import openmm as mm
+    from openmm import app
+
+    gro = app.GromacsGroFile(str(coordinate))
+    top = app.GromacsTopFile(str(topology), periodicBoxVectors=gro.getPeriodicBoxVectors())
+    system = top.createSystem(
+        nonbondedMethod=app.CutoffPeriodic, nonbondedCutoff=protocol.cutoff_nm, rigidWater=False
+    )
+    barostat = mm.MonteCarloBarostat(
+        protocol.pressure_bar, protocol.temperature_k, protocol.barostat_interval
+    )
+    barostat.setRandomNumberSeed(seed)
+    system.addForce(barostat)
+    integrator = mm.LangevinMiddleIntegrator(
+        protocol.temperature_k, protocol.friction_per_ps, protocol.dt_ps
+    )
+    integrator.setRandomNumberSeed(seed)
+    sim = app.Simulation(
+        top.topology, system, integrator, mm.Platform.getPlatformByName("Reference")
+    )
+    xml = mm.XmlSerializer.serialize(system)
+    return sim, barostat, gro.positions, hashlib.sha256(xml.encode()).hexdigest()
+
+
+def _equilibrate(sim, barostat, positions, protocol, seed):
+    import numpy as np
+    from openmm import unit
+
+    barostat.setFrequency(0)
+    sim.context.reinitialize()
+    sim.context.setPositions(positions)
+    minimizer_tolerance = protocol.max_force_kj_mol_nm / math.sqrt(3 * len(positions))
+    sim.minimizeEnergy(tolerance=minimizer_tolerance, maxIterations=protocol.em_iterations)
+    forces = sim.context.getState(forces=True).getForces(asNumpy=True)
+    force_limit = float(
+        np.linalg.norm(forces.value_in_unit(unit.kilojoule_per_mole / unit.nanometer), axis=1).max()
+    )
+    if not math.isfinite(force_limit) or force_limit > protocol.max_force_kj_mol_nm:
+        raise ValueError(
+            f"minimization maximum atom force {force_limit:g} exceeds requested tolerance"
+        )
+    sim.context.setVelocitiesToTemperature(protocol.temperature_k, seed)
+    sim.step(protocol.nvt_steps)
+    barostat.setFrequency(protocol.barostat_interval)
+    sim.context.reinitialize(preserveState=True)
+    sim.step(protocol.npt_steps)
+    return {
+        "max_force_kj_mol_nm": force_limit,
+        "nvt_end_step": protocol.nvt_steps,
+        "npt_end_step": sim.currentStep,
+    }
+
+
+def _write_segment(directory, sim, protocol, barostat, stop):
+    import mdtraj as md
+    import numpy as np
+    from openmm import unit
+
+    with (
+        md.open(str(directory / "trajectory.trr"), "w") as trajectory,
+        (directory / "thermo.tsv").open("w") as thermo,
+    ):
+        thermo.write("step\ttime_ps\tpotential_kj_mol\tkinetic_kj_mol\tpressure_bar\tvolume_nm3\n")
+        while sim.currentStep < stop:
+            sim.step(protocol.output_stride)
+            state = sim.context.getState(positions=True, energy=True)
+            step = sim.currentStep
+            time = state.getTime().value_in_unit(unit.picosecond)
+            xyz = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+            cell = state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)
+            potential = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+            kinetic = state.getKineticEnergy().value_in_unit(unit.kilojoule_per_mole)
+            pressure = barostat.computeCurrentPressure(sim.context).value_in_unit(unit.bar)
+            volume = np.linalg.det(cell)
+            if (
+                not np.isfinite([time, potential, kinetic, pressure, volume]).all()
+                or not np.isfinite(xyz).all()
+                or volume <= 0
+            ):
+                raise ValueError(f"nonfinite OpenMM production state at step {step}")
+            trajectory.write(
+                xyz[None],
+                time=np.array([time]),
+                step=np.array([step], dtype=np.int32),
+                box=cell[None],
+            )
+            thermo.write(
+                f"{step}\t{time:.12g}\t{potential:.12g}\t{kinetic:.12g}\t{pressure:.12g}\t{volume:.12g}\n"
+            )
+
+
+def _advance(seed_dir, coordinate, topology, protocol, seed, max_segments):
+    import openmm as mm
+
+    sim, barostat, positions, system_hash = _build(coordinate, topology, protocol, seed)
+    identity = {
+        "version": 1,
+        "openmm": mm.__version__,
+        "platform": "Reference",
+        "seed": seed,
+        "coordinate_sha256": _hash(coordinate),
+        "topology_sha256": _hash(topology),
+        "system_sha256": system_hash,
+        "protocol": protocol.model_dump(mode="json"),
+    }
+    warmup_step = protocol.nvt_steps + protocol.npt_steps
+    warmup = seed_dir / "equilibrated"
+    if warmup.exists():
+        warmup_record = _read_record(warmup, identity, None, warmup_step)
+    else:
+        equilibration = _equilibrate(sim, barostat, positions, protocol, seed)
+        warmup_record = _commit(
+            warmup,
+            sim,
+            dict(
+                identity=identity,
+                start_step=None,
+                end_step=warmup_step,
+                equilibration=equilibration,
+            ),
+        )
+
+    segments = []
+    latest = warmup
+    reused = 0
+    created = 0
+    missing = False
+    for offset in range(0, protocol.production_steps, protocol.segment_steps):
+        start = warmup_step + offset
+        stop = start + protocol.segment_steps
+        segment = seed_dir / f"production-{stop:09}"
+        if not segment.exists():
+            missing = True
+            continue
+        if missing:
+            raise ValueError("OpenMM production segments contain a gap")
+        record = _read_record(segment, identity, start, stop)
+        latest = segment
+        segments.append(
+            {
+                "path": str(segment / "trajectory.trr"),
+                "start_step": start,
+                "end_step": stop,
+                "files": record["files"],
+            }
+        )
+        reused += 1
+    sim.loadCheckpoint(str(latest / "state.chk"))
+    step = warmup_step + reused * protocol.segment_steps
+    if sim.currentStep != step:
+        raise ValueError("OpenMM checkpoint contains an unexpected step")
+    while step < warmup_step + protocol.production_steps and created < max_segments:
+        stop = step + protocol.segment_steps
+        segment = seed_dir / f"production-{stop:09}"
+        record = _commit(
+            segment,
+            sim,
+            dict(identity=identity, start_step=step, end_step=stop),
+            lambda parent, end=stop: _write_segment(parent, sim, protocol, barostat, end),
+        )
+        segments.append(
+            {
+                "path": str(segment / "trajectory.trr"),
+                "start_step": step,
+                "end_step": stop,
+                "files": record["files"],
+            }
+        )
+        created += 1
+        step = stop
+    return dict(
+        seed=seed,
+        last_step=step,
+        reused_segments=reused,
+        new_segments=created,
+        complete=step == warmup_step + protocol.production_steps,
+        segments=segments,
+        equilibration=warmup_record["equilibration"],
+        input_identity=identity,
+    )
+
+
+def run_openmm(arguments):
+    from chem_compute_md.solution import topology_check
+
+    protocol = OpenMMProtocol.model_validate(arguments["protocol"])
+    coordinate, topology = (
+        Path(arguments[key]).resolve(strict=True) for key in ("coordinate", "topology")
+    )
+    if coordinate.suffix.lower() != ".gro" or topology.suffix.lower() != ".top":
+        raise ValueError("OpenMM runner requires GRO coordinates and a GROMACS topology")
+    seeds = arguments["seeds"]
+    if (
+        not 1 <= len(seeds) <= 8
+        or len(set(seeds)) != len(seeds)
+        or any(type(seed) is not int or not 0 < seed < 2**31 for seed in seeds)
+    ):
+        raise ValueError("provide 1 to 8 distinct positive seeds")
+    max_segments = arguments.get("max_segments", 1)
+    if type(max_segments) is not int or not 1 <= max_segments <= 8:
+        raise ValueError("max_segments must be between 1 and 8")
+    topology_info = topology_check(str(coordinate), str(topology), cutoff_nm=protocol.cutoff_nm)
+    if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
+        raise ValueError("segment exceeds two million saved particle positions")
+    if arguments.get("execute") is not True:
+        return dict(
+            status="planned",
+            topology=topology_info,
+            protocol=protocol.model_dump(),
+            seeds=seeds,
+            execution_performed=False,
+            scientific_qualification_passed=False,
+        )
+    configured_root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if not configured_root:
+        raise ValueError("set CHEM_COMPUTE_EVIDENCE_ROOT for local execution")
+    root = Path(configured_root).resolve(strict=True)
+    output = Path(arguments["output_dir"]).resolve()
+    if not output.is_relative_to(root) or output == root:
+        raise ValueError("output_dir must be an isolated child of CHEM_COMPUTE_EVIDENCE_ROOT")
+    output.mkdir(exist_ok=True)
+    runs = []
+    for seed in seeds:
+        seed_dir = output / f"seed-{seed}"
+        if seed_dir.is_symlink():
+            raise ValueError(f"symlink in output path for seed {seed}")
+        seed_dir.mkdir(exist_ok=True)
+        fd = os.open(seed_dir, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            runs.append(_advance(seed_dir, coordinate, topology, protocol, seed, max_segments))
+        except (ValueError, OSError, RuntimeError) as exc:
+            runs.append(dict(seed=seed, complete=False, error=str(exc)))
+        finally:
+            os.close(fd)
+    complete = all(row["complete"] for row in runs)
+    return dict(
+        status="ok" if complete else "partial",
+        execution_performed=True,
+        scientific_qualification_passed=False,
+        replicas=runs,
+    )

@@ -4,7 +4,7 @@ import posixpath
 import re
 import tempfile
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from chem_compute_core.execution_mode import (
     ExecutionMode,
@@ -113,6 +113,11 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
+    from chem_compute_md.openmm_run import OpenMMProtocol
+    from chem_compute_md.plumed_input import PlumedProtocol
+
+    plumed_schema = PlumedProtocol.model_json_schema()
+    plumed_definitions = plumed_schema.pop("$defs")
     return [
         ToolSpec(
             name="md_engine_profile",
@@ -127,6 +132,32 @@ def tools() -> list[ToolSpec]:
                 {"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}}
             ),
             handler=md_engine_openmm_probe,
+        ),
+        ToolSpec(
+            name="md_engine_plumed_plan",
+            description="Render PLUMED distance or torsion restraint windows or well-tempered metadynamics and matching md_analysis_bias arguments.",
+            input_schema={
+                **object_schema({"protocol": plumed_schema}, required=["protocol"]),
+                "$defs": plumed_definitions,
+            },
+            handler=md_engine_plumed_plan,
+        ),
+        ToolSpec(
+            name="md_engine_openmm_run",
+            description="Run or resume a bounded local OpenMM EM/NVT/NPT/production protocol from GRO/TOP. Preview checks the topology. Execute commits seed-specific TRR, thermo and checkpoint segments below CHEM_COMPUTE_EVIDENCE_ROOT.",
+            input_schema=object_schema(
+                {
+                    "coordinate": {"type": "string"},
+                    "topology": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "seeds": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer"}},
+                    "protocol": OpenMMProtocol.model_json_schema(),
+                    "max_segments": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "execute": {"type": "boolean"},
+                },
+                required=["coordinate", "topology", "output_dir", "seeds", "protocol"],
+            ),
+            handler=md_engine_openmm_run,
         ),
         ToolSpec(
             name="md_system_preflight",
@@ -164,7 +195,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="md_engine_gromacs_run",
             description=(
-                "Submit one complete GROMACS TPR with operation=submit and execute=true in one call. "
+                "Submit a GROMACS TPR or an EM/NVT/NPT/production pipeline with operation=submit and execute=true. "
                 "Use preview only when a plan is requested; no prior md_system_preflight call is required. "
                 "Also inspect, collect or analyze a remote run. The local machine never runs GROMACS."
             ),
@@ -178,6 +209,22 @@ def tools() -> list[ToolSpec]:
                     "remote_workdir": {"type": "string"},
                     "remote_root": {"type": "string"},
                     "tpr_path": {"type": "string"},
+                    "pipeline": object_schema(
+                        {
+                            "coordinate": {"type": "string", "description": "Staged GRO basename"},
+                            "topology": {"type": "string", "description": "Staged TOP basename"},
+                            "mdp": object_schema(
+                                {stage: {"type": "string", "minLength": 1, "maxLength": 32768}
+                                 for stage in ("em", "nvt", "npt", "production")},
+                                required=["em", "nvt", "npt", "production"],
+                            ),
+                            "seeds": {"type": "array", "minItems": 1, "maxItems": 64,
+                                      "items": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
+                            "resume": {"type": ["string", "object"]},
+                            "equilibration": {"type": "object"},
+                        },
+                        required=["coordinate", "topology", "mdp", "seeds"],
+                    ),
                     "expected_input_identity": {"type": "object"},
                     "deffnm": {"type": "string"},
                     "job_name": {"type": "string"},
@@ -213,6 +260,19 @@ def tools() -> list[ToolSpec]:
             description="Run short remote LAMMPS module/executable smoke.",
             input_schema=remote_schema("LAMMPS/2Jul2021", "lmp"),
             handler=md_engine_lammps_remote_smoke,
+        ),
+        ToolSpec(
+            name="md_engine_lammps_protocol_preview",
+            description="Validate a linear LAMMPS project deck with staged inputs, unit style, trajectory cadence and restart outputs. Returns the contract used by project preparation.",
+            input_schema=object_schema(
+                {
+                    "deck": {"type": "string", "minLength": 1, "maxLength": 262144},
+                    "input_names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "first_step": {"type": "integer", "minimum": 0},
+                },
+                required=["deck", "input_names"],
+            ),
+            handler=md_engine_lammps_protocol_preview,
         ),
         ToolSpec(
             name="md_engine_cp2k_remote_smoke",
@@ -276,6 +336,46 @@ print(json.dumps({"openmm": getattr(openmm, "__version__", "unknown")}))
     return md_engine_boundary_payload(
         result, evidence_ceiling="developer_tool_md_import_probe_only"
     )
+
+
+def md_engine_lammps_protocol_preview(arguments: JsonDict) -> JsonDict:
+    from chem_compute_md.lammps_project import inspect_deck
+
+    try:
+        observations = inspect_deck(arguments["deck"], arguments["input_names"], arguments.get("first_step", 0))
+    except ValueError as exc:
+        return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["invalid_lammps_deck"], "diagnostic": str(exc)})
+    return md_engine_boundary_payload(
+        {"status": "planned", "protocol": observations,
+         "qualification_boundary": "Deck and staged file roles only. Native validation requires the authorized project route."},
+        evidence_ceiling="developer_tool_md_lammps_protocol_preview",
+    )
+
+
+def md_engine_plumed_plan(arguments: JsonDict) -> JsonDict:
+    from chem_compute_md.plumed_input import PlumedProtocol, render_plumed
+
+    try:
+        plan = render_plumed(PlumedProtocol.model_validate(arguments["protocol"]))
+    except ValueError as exc:
+        return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["invalid_plumed_protocol"], "diagnostic": str(exc)})
+    return md_engine_boundary_payload(
+        {"status": "planned", **plan, "execution_performed": False,
+         "qualification_boundary": "PLUMED input rendering and analysis handoff only"},
+        evidence_ceiling="developer_tool_md_plumed_plan",
+    )
+
+
+def md_engine_openmm_run(arguments: JsonDict) -> JsonDict:
+    from chem_compute_md.openmm_run import run_openmm
+
+    if arguments.get("execute") and _gromacs_execution_mode(arguments) == ExecutionMode.CONTROLLED:
+        return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["openmm_local_controlled_route_unavailable"]})
+    try:
+        result = run_openmm(arguments)
+    except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
+        result = {"status": "BLOCK", "blockers": ["openmm_local_run_blocked"], "diagnostic": str(exc)}
+    return md_engine_boundary_payload(result, evidence_ceiling="developer_tool_md_openmm_local_run")
 
 
 def md_system_preflight(arguments: JsonDict) -> JsonDict:
@@ -350,7 +450,7 @@ GROMACS_ASSIST_MAX_NODES = 1
 GROMACS_ASSIST_MAX_CPUS = 16
 GROMACS_ASSIST_MAX_WALLTIME_SECONDS = 30 * 60
 GROMACS_ASSIST_RESOURCE_KEYS = frozenset(
-    {"nodes", "cpus_per_task", "cpus", "ntasks", "mem", "walltime", "partition"}
+    {"nodes", "cpus_per_task", "cpus", "ntasks", "mem", "walltime", "time", "partition", "nodelist", "immediate"}
 )
 
 
@@ -368,7 +468,9 @@ def _gromacs_project_log_arguments(
     if not lease_path or not operation:
         return None
     remote_paths = [str(plan["remote_workdir"])]
-    if plan.get("operation") != "analyze" or plan.get("analysis_kind") in {"msd", "rdf"}:
+    if plan.get("pipeline"):
+        remote_paths.extend(str(PurePosixPath(plan["remote_workdir"]) / name) for name in plan["input_digests"])
+    elif plan.get("operation") != "analyze" or plan.get("analysis_kind") in {"msd", "rdf"}:
         remote_paths.append(str(plan["tpr_path"]))
     if plan.get("analysis_source_path"):
         remote_paths.append(str(plan["analysis_source_path"]))
@@ -610,7 +712,7 @@ def _gromacs_assist_submit_blockers(arguments: JsonDict, plan: JsonDict) -> list
 
     blockers: list[str] = []
     tpr_path = arguments.get("tpr_path")
-    if (
+    if not plan.get("pipeline") and (
         not isinstance(tpr_path, str)
         or not tpr_path.strip()
         or Path(tpr_path.strip()).suffix.lower() != ".tpr"
@@ -637,7 +739,9 @@ def _gromacs_assist_submit_blockers(arguments: JsonDict, plan: JsonDict) -> list
 def _gromacs_authorization(arguments: JsonDict, *, plan: JsonDict, operation: str) -> JsonDict:
     mode = _gromacs_execution_mode(arguments)
     remote_paths = [str(plan["remote_workdir"])]
-    if operation != "analyze" or plan.get("analysis_kind") in {"msd", "rdf"}:
+    if plan.get("pipeline"):
+        remote_paths.extend(str(PurePosixPath(plan["remote_workdir"]) / name) for name in plan["input_digests"])
+    elif operation != "analyze" or plan.get("analysis_kind") in {"msd", "rdf"}:
         remote_paths.append(str(plan["tpr_path"]))
     if plan.get("analysis_source_path"):
         remote_paths.append(str(plan["analysis_source_path"]))
@@ -856,11 +960,18 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
         lines.append(
             "if [ -f "
             + quote_linux(name)
+            + (" ] && [ ! -L " + quote_linux(name) if plan.get("pipeline") else "")
             + " ]; then sha256sum "
             + quote_linux(name)
             + "; else printf 'MISSING %s\\n' "
             + quote_linux(name)
             + "; fi"
+        )
+    if plan.get("pipeline"):
+        manifest = quote_linux(f"{plan['deffnm']}.replicas.tsv")
+        lines.append(
+            f"if [ -f {manifest} ] && [ ! -L {manifest} ]; then "
+            f"awk -F '\\t' 'NR>1 && NF==2 {{print \"REPLICA\",$1,$2}}' {manifest}; fi"
         )
     project_record = _gromacs_project_log_arguments(arguments, plan=plan, run_id=run_id)
     if project_record is not None:
@@ -896,6 +1007,24 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
         remote_workdir=str(plan.get("analysis_dir") or plan["remote_workdir"]),
     )
     status = "BLOCK" if missing else ("ok" if execution.get("status") == "completed" else "failed")
+    blockers = ["gromacs_expected_artifact_missing"] if missing else []
+    replica_results = []
+    if plan.get("pipeline"):
+        outputs = {}
+        for line in str(execution.get("stdout") or "").splitlines():
+            match = re.fullmatch(r"REPLICA ([0-9]+) ([0-9]+)", line)
+            if match:
+                seed, code = map(int, match.groups())
+                outputs[seed] = code if seed not in outputs else None
+        replica_results = [
+            {"seed": replica["seed"], "exit_code": outputs.get(replica["seed"])}
+            for replica in plan["pipeline"]["replicas"]
+        ]
+        if set(outputs) != {row["seed"] for row in replica_results} or any(
+            row["exit_code"] != 0 for row in replica_results
+        ):
+            blockers.append("gromacs_pipeline_not_complete")
+            status = "BLOCK"
     if project_record is not None:
         _record_gromacs_project_event(
             arguments,
@@ -921,7 +1050,8 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             "execution": execution,
             "submission_performed": False,
             "collection_performed": status == "ok",
-            "blockers": ["gromacs_expected_artifact_missing"] if missing else [],
+            "blockers": blockers,
+            **({"replica_results": replica_results} if plan.get("pipeline") else {}),
             "scientific_warnings": _gromacs_scientific_warnings(),
         },
         evidence_ceiling="developer_tool_md_gromacs_artifact_manifest_only",

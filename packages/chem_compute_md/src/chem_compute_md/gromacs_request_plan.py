@@ -51,6 +51,43 @@ _SAFE_MODULE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*(?:/[A-Za-z0-9][A-Za-
 _JOB_ID_RE = re.compile(r"^[0-9]+(?:_[0-9]+)?$")
 
 
+def _pipeline(arguments, operation):
+    from chem_compute_md.stage_chain import stage_plan
+
+    options = arguments["pipeline"]
+    if operation not in {"preview", "submit", "collect", "status"} or "tpr_path" in arguments:
+        raise ValueError("pipeline is exclusive with tpr_path and single-run analysis")
+    if not isinstance(options, dict):
+        raise ValueError("pipeline must be an object")
+    coordinate = options.get("coordinate")
+    topology = options.get("topology")
+    if not isinstance(coordinate, str) or not isinstance(topology, str):
+        raise ValueError("pipeline requires coordinate and topology basenames")
+    identities = arguments.get("expected_input_identity")
+    if not isinstance(identities, dict) or not {coordinate, topology} <= identities.keys():
+        raise ValueError("provide hashes for coordinates, topology and any staged includes")
+    if len(identities) > 256:
+        raise ValueError("pipeline accepts at most 256 staged input files")
+    digests = {}
+    for name, identity in identities.items():
+        if (
+            not _SAFE_BASENAME_RE.fullmatch(name)
+            or ".." in name
+            or not isinstance(identity, dict)
+            or not re.fullmatch(r"[0-9a-f]{64}", str(identity.get("sha256", "")))
+        ):
+            raise ValueError("pipeline input identities require basenames and SHA-256")
+        digests[name] = identity["sha256"]
+    workflow = stage_plan(
+        {k: v for k, v in options.items() if k not in {"coordinate", "topology"}},
+        coordinate,
+        topology,
+    )
+    if sum(len(replica["bash"].encode()) for replica in workflow["replicas"]) > 60_000:
+        raise ValueError("pipeline scripts exceed the remote command budget")
+    return workflow, digests
+
+
 def _declared_ssh_hosts() -> set[str]:
     """Concrete (non-wildcard) Host aliases from the user's SSH config."""
 
@@ -135,7 +172,7 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
 
     expected_identity = arguments.get("expected_input_identity")
     expected_tpr_sha256 = None
-    if expected_identity is not None:
+    if expected_identity is not None and "pipeline" not in arguments:
         name = PurePosixPath(tpr_path).name
         if (
             not isinstance(expected_identity, dict)
@@ -149,9 +186,32 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
 
     resource_plan, resource_blockers = _gromacs_resources(resources)
     blockers.extend(resource_blockers)
+    pipeline = None
+    input_digests = {}
+    pipeline_error = None
+    if "pipeline" in arguments:
+        try:
+            pipeline, input_digests = _pipeline(arguments, operation)
+        except (ValueError, TypeError) as exc:
+            blockers.append("gromacs_pipeline_invalid")
+            pipeline_error = str(exc)
     artifact_names = [str(item) for item in arguments.get("artifact_names") or []]
     if not artifact_names:
         artifact_names = [item.format(deffnm=deffnm) for item in GROMACS_DEFAULT_ARTIFACTS]
+        if pipeline:
+            suffix = pipeline["interface_inputs"]["paths"][0].rsplit(".", 1)[1]
+            artifact_names = [f"{deffnm}.replicas.tsv", pipeline["interface_inputs"]["topology"]]
+            for replica in pipeline["replicas"]:
+                seed = replica["seed"]
+                artifact_names.append(f"r{seed}_stages.log")
+                artifact_names.extend(
+                    f"r{seed}_{stage}.{ext}"
+                    for stage in ("em", "nvt", "npt", "production")
+                    for ext in ("log", "edr")
+                )
+                artifact_names.extend(
+                    f"r{seed}_production.{ext}" for ext in ("tpr", "cpt", "gro", suffix)
+                )
     invalid_artifacts = [name for name in artifact_names if not _SAFE_BASENAME_RE.fullmatch(name)]
     if invalid_artifacts:
         blockers.append("gromacs_artifact_name_invalid")
@@ -160,7 +220,11 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
     job_id = optional_string(arguments.get("job_id"))
     if operation == "status" and (not job_id or not _JOB_ID_RE.fullmatch(job_id)):
         blockers.append("gromacs_job_id_required")
-    if operation in {"submit", "collect"} and not requested_tpr_path:
+    if (
+        operation in {"submit", "collect"}
+        and not requested_tpr_path
+        and "pipeline" not in arguments
+    ):
         blockers.append("gromacs_tpr_path_required")
 
     analysis_kind = optional_string(arguments.get("analysis_kind"))
@@ -268,6 +332,8 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
         "remote_root": remote_root,
         "tpr_path": resolved_tpr,
         "expected_tpr_sha256": expected_tpr_sha256,
+        **({"pipeline": pipeline, "input_digests": input_digests} if pipeline else {}),
+        **({"pipeline_diagnostic": pipeline_error} if pipeline_error else {}),
         "deffnm": deffnm,
         "job_name": job_name,
         "module": module,

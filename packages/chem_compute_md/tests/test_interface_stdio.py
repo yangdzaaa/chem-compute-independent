@@ -226,6 +226,47 @@ def test_router(tmp_path):
             assert bias.structuredContent["result"]["relative_ci95_kj_mol"][1] == pytest.approx(
                 [-2, -2]
             )
+            protocol = dict(
+                cv="distance",
+                atoms=[1, 2],
+                edges=[0, 0.5, 1.0],
+                temperature_k=300.0,
+                print_stride=10,
+                windows=[dict(center=0.25, k=8.0), dict(center=0.75, k=8.0)],
+            )
+            rendered = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-engine",
+                    tool="md_engine_plumed_plan",
+                    arguments=dict(protocol=protocol),
+                ),
+            )
+            plumed = rendered.structuredContent["result"]
+            assert plumed is not None, str(rendered.structuredContent.get("error"))
+            assert "ATOMS=2,3" in plumed["windows"][0]["plumed_dat"]
+            for row in plumed["analysis_inputs"]["colvar_windows"]:
+                window = tmp_path / row["path"]
+                window.parent.mkdir()
+                samples = (
+                    [0.25, 0.25, 0.75, 0.75] if row["center"] < 0.5 else [0.75, 0.75, 0.25, 0.25]
+                )
+                window.write_text(
+                    "#! FIELDS time cv rest.bias\n"
+                    + "".join(f"{i} {x} 0.0\n" for i, x in enumerate(samples))
+                )
+                row["path"] = str(window)
+            result = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_bias",
+                    arguments=dict(plumed["analysis_inputs"], time_range_ps=[0, 3]),
+                ),
+            )
+            assert result.structuredContent["result"]["probability_mass"] == pytest.approx(
+                [0.5, 0.5]
+            )
             log = tmp_path / "log.lammps"
             head = "Per MPI rank memory allocation (min/avg/max) = 1 | 1 | 1\nStep Press Temp\n"
             end = "Loop time of 1 on 1 procs for 10 steps with 2 atoms\n"
