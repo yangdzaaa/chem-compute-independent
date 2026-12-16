@@ -23,9 +23,15 @@ def forward_source_sha256():
     )
 
 
-def digest(document):
-    encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(encoded.encode()).hexdigest()
+def digest(document, *, stream=False):
+    if not stream:
+        encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(encoded.encode()).hexdigest()
+    encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
+    hasher = hashlib.sha256()
+    for piece in encoder.iterencode(document):
+        hasher.update(piece.encode())
+    return hasher.hexdigest()
 
 
 class PredictionError(ValueError):

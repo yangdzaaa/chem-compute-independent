@@ -531,7 +531,7 @@ class _FitUnits:
                 payload = {name: checkpoint[name] for name in (*self.header, "records", "active")}
                 if (
                     any(payload[name] != value for name, value in self.header.items())
-                    or checkpoint["sha256"] != digest(payload)
+                    or checkpoint["sha256"] != digest(payload, stream=True)
                     or not isinstance(payload["records"], list)
                 ):
                     raise ValueError("checkpoint_mismatch_or_corruption")
@@ -572,7 +572,7 @@ class _FitUnits:
 
     def checkpoint(self):
         payload = deepcopy(dict(self.header, records=self.records, active=self.active))
-        return dict(payload, sha256=digest(payload))
+        return dict(payload, sha256=digest(payload, stream=True))
 
     def run(self, unit_id, operation, *args, **kwargs):
         self.budget.check()
