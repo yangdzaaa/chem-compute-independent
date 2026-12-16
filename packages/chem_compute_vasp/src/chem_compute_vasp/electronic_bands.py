@@ -326,7 +326,7 @@ def read_site_dos(path, sample, selections):
     )
 
 
-def read_band_run(path, request=None):
+def read_band_run(path, request=None, *, parse_eigen=True):
     from pymatgen.io.vasp.outputs import Vasprun
 
     class BandRun(Vasprun):
@@ -338,7 +338,10 @@ def read_band_run(path, request=None):
             if filtered.counts and filtered.counts != {len(self.atomic_symbols)}:
                 self.projection_error = "missing_projection_or_atom"
 
-    return BandRun(path, parse_potcar_file=False, parse_projected_eigen=False, parse_dos=True)
+    return BandRun(
+        path, parse_potcar_file=False, parse_projected_eigen=False,
+        parse_dos=True, parse_eigen=parse_eigen,
+    )
 
 
 def scf_reference(run, ref):
@@ -346,10 +349,11 @@ def scf_reference(run, ref):
 
     import numpy as np
 
-    parent = read_band_run(Path(ref["path"]))
+    parent = read_band_run(Path(ref["path"]), parse_eigen=False)
     p = parent.parameters
     if (
         not parent.converged_electronic
+        or not parent.converged_ionic
         or p.get("NSW") != 0
         or p.get("ICHARG", 11) >= 10
         or parent.efermi is None
@@ -366,6 +370,10 @@ def scf_reference(run, ref):
         "LDAU",
         "LHFCALC",
         "LMETAGGA",
+    ]
+    keys += [
+        key for key in ("SAXIS", "LDIPOL", "IDIPOL", "DIPOL", "IVDW", "LASPH")
+        if key in p or key in run.parameters
     ]
     if p.get("LDAU"):
         keys += ["LDAUTYPE", "LDAUU", "LDAUJ", "LDAUL"]
@@ -389,6 +397,10 @@ def scf_reference(run, ref):
         )
     ):
         raise ValueError("scf_geometry_mismatch")
+    if run.parameters.get("ICHARG", 0) < 10 and (
+        run.efermi is None or not math.isclose(run.efermi, parent.efermi, rel_tol=0, abs_tol=1e-3)
+    ):
+        raise ValueError("scf_reference_fermi_mismatch")
     return float(parent.efermi)
 
 
@@ -584,7 +596,9 @@ def batch(root, options, *, cache=None):
             )
             path = stamps[0][0]
             if "scf" in item:
-                stamps += (verified_file(root, item["scf"], 512_000_000),)
+                stamps += (verified_file(
+                    root, item["scf"], 512_000_000, incremental=options.get("incremental", False),
+                ),)
                 parent = stamps[1][0]
                 item = {**item, "scf": {**item["scf"], "path": str(parent)}}
             before = parsed.cache_info().hits
@@ -597,7 +611,7 @@ def batch(root, options, *, cache=None):
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
             raw = (
-                cache.get(["analysis.v5", item["source_sha256"], recipe], compute)
+                cache.get(["analysis.v6", item["source_sha256"], recipe], compute)
                 if cache
                 else compute()
             )
