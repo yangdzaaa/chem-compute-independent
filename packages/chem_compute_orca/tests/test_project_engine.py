@@ -147,3 +147,28 @@ def test_progress_observes_the_current_output_tail_without_inventing_percentage(
     assert progress["phase"] == "optimization"
     assert progress["percentage"] is None
     assert progress["source_file"]["truncated"]
+
+
+def test_restart_explicit_orbital_and_hessian_sources_cannot_use_output_names():
+    engine = OrcaProjectEngine(None)
+    restart = (
+        b'%scf Guess MORead MOInp "prior.gbw" end\n%geom InHess Read InHessName "prior.hess" end\n'
+        + INPUT
+    )
+    dependency_files = {"prior.gbw": b"test-gbw", "prior.hess": b"test-hessian"}
+    args = {"resources": RESOURCES}
+    audit = engine.check({"new.inp": restart, **dependency_files}, args)
+    assert audit["can_submit"], audit
+    assert audit["input_audit"]["orbital_source"] == "prior.gbw"
+    assert audit["input_audit"]["hessian_sources"] == ["prior.hess"]
+    audit = engine.check({"prior.inp": restart, **dependency_files}, args)
+    assert "orca_restart_dependency_conflicts_with_output:prior.gbw" in audit["blockers"]
+    assert "orca_restart_dependency_conflicts_with_output:prior.hess" in audit["blockers"]
+    audit = engine.check(
+        {"new.inp": restart.replace(b' InHessName "prior.hess"', b""), **dependency_files}, args
+    )
+    assert "orca_inhess_read_requires_explicit_hessian" in audit["blockers"]
+    audit = engine.check(
+        {"new.inp": restart.replace(b"Guess MORead ", b""), **dependency_files}, args
+    )
+    assert "orca_moinp_requires_moread" in audit["blockers"]

@@ -90,17 +90,24 @@ def inspect_input(text: str) -> dict[str, Any]:
                     offset += len(line)
                 if not atoms:
                     blockers.append("orca_xyz_geometry_empty")
-    for match in re.finditer(r'(?im)^\s*(?:%?moinp|%pointcharges)\s+"([^"\r\n]+)"', visible):
+    moinp = re.findall(r'(?i)(?<![\w])%?moinp\s+"([^"\r\n]+)"', visible)
+    dependencies.extend(moinp)
+    for match in re.finditer(r'(?im)^\s*%pointcharges\s+"([^"\r\n]+)"', visible):
         dependencies.append(match[1])
-    for match in re.finditer(r'(?i)\b(?:InHessName|Hess_Filename)\s+"([^"\r\n]+)"', visible):
-        dependencies.append(match[1])
+    hessians = re.findall(r'(?i)\b(?:InHessName|Hess_Filename)\s+"([^"\r\n]+)"', visible)
+    dependencies.extend(hessians)
     solvents = re.findall(r"(?i)\b(CPCM|SMD)\(([^)]+)\)", words)
     solvents.extend(("SMD", m[1]) for m in re.finditer(r'(?i)\bSMDsolvent\s+"([^"]+)"', visible))
     task_words = set(words.lower().split())
-    if ("moread" in task_words or re.search(r"(?i)\bguess\s+moread\b", visible)) and not re.search(
-        r'(?im)^\s*%?moinp\s+"[^"\r\n]+"', visible
-    ):
+    reads_orbitals = "moread" in task_words or bool(re.search(r"(?i)\bguess\s+moread\b", visible))
+    if reads_orbitals and not moinp:
         blockers.append("orca_moread_requires_explicit_moinp")
+    if len(moinp) > 1:
+        blockers.append("orca_multiple_moinp_references")
+    if moinp and not reads_orbitals:
+        blockers.append("orca_moinp_requires_moread")
+    if re.search(r"(?i)\bInHess\s+Read\b", visible) and not hessians:
+        blockers.append("orca_inhess_read_requires_explicit_hessian")
     ts = "optts" in task_words
     scan = re.search(r"(?is)%geom\b(?:(?!\bend\b).)*?\bscan\b(.*?)\bend\b", visible)
     grid = (
@@ -129,6 +136,8 @@ def inspect_input(text: str) -> dict[str, Any]:
         "atoms": atoms,
         "atom_rows": rows,
         "dependencies": list(dict.fromkeys(dependencies)),
+        "orbital_source": moinp[0] if len(moinp) == 1 else None,
+        "hessian_sources": list(dict.fromkeys(hessians)),
         "solvent_requests": [
             {"model": model.upper(), "solvent": solvent} for model, solvent in solvents
         ],
@@ -173,6 +182,8 @@ def audit_input(text: str) -> dict[str, Any]:
             "charge",
             "multiplicity",
             "dependencies",
+            "orbital_source",
+            "hessian_sources",
             "solvent_requests",
             "optimization_requested",
             "frequency_requested",

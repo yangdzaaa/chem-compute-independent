@@ -45,6 +45,7 @@ class OrcaProjectEngine(NativeProjectEngine):
             "opt_freq",
             "transition_state",
             "relaxed_scan",
+            "irc",
             "nmr",
             "tddft",
         ],
@@ -123,6 +124,10 @@ class OrcaProjectEngine(NativeProjectEngine):
         base = re.search(r'(?im)^\s*%base\s+"?([^"\s]+)"?', text)
         if base and base[1] != Path(name).stem:
             blockers.append("orca_base_must_match_input_stem")
+        output_stem = Path(name).stem
+        for dependency in (output_stem + ".gbw", output_stem + ".hess"):
+            if dependency in contents:
+                blockers.append("orca_restart_dependency_conflicts_with_output:" + dependency)
         script = self.script({**arguments, "input_file": name}) if not configuration else None
         return {
             "blockers": list(dict.fromkeys(blockers)),
