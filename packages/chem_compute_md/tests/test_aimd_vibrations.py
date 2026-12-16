@@ -142,3 +142,73 @@ def test_native_vasp_contcar_supplies_only_its_aligned_raw_velocity(tmp_path):
     report = analyze_aimd_vibrations(store, dict(velocity_source="reported", frozen_atoms=[0]))
     assert report["velocity_sample_count"] == 1
     assert report["excluded"] == {"missing_reported_velocity": 1}
+
+
+@pytest.mark.parametrize("grouping", ["element", "molecule", "interface_layer"])
+def test_group_spectra_partition_power_with_moving_atoms_and_frozen_surface(tmp_path, grouping):
+    xyz, vel = tmp_path / "groups.xyz", tmp_path / "groups-vel.xyz"
+    steps = [*range(16), *range(17, 33)]
+    with xyz.open("w") as coordinates, vel.open("w") as velocities:
+        for step in steps:
+            x = 1 if step < 8 else 4
+            coordinates.write(f"3\ni={step}, time={step}\nPt 0 0 0\nH {x} 0 0\nO 1.5 0 0\n")
+            h = cos(2 * pi * step / 8)
+            o = 0.5 * cos(2 * pi * step / 4)
+            velocities.write(f"3\ni={step}, time={step}\nPt 1000 0 0\nH {h} 0 0\nO {o} 0 0\n")
+    store = tmp_path / "groups.db"
+    receipt = ingest_aimd_trajectory(
+        store,
+        [
+            dict(
+                format="cp2k_xyz",
+                path=xyz,
+                velocity_path=vel,
+                velocity_unit="angstrom/fs",
+                fixed_cell_angstrom=[[12, 0, 0], [1, 10, 0], [0, 0, 10]],
+            )
+        ],
+    )
+    assert receipt["status"] == "ok"
+    extras = {
+        "element": {},
+        "molecule": dict(molecule_groups={"molecule-h": [0, 1], "molecule-o": [2]}),
+        "interface_layer": dict(interface_surface_atoms=[0], interface_layer_cutoff_angstrom=2),
+    }
+    request = dict(
+        velocity_source="reported",
+        sampling_interval_fs=1,
+        window="boxcar",
+        block_frames=16,
+        mass_weighted=False,
+        frozen_atoms=[0],
+        grouping=grouping,
+        **extras[grouping],
+    )
+    result = analyze_aimd_vibrations(store, request)
+    spectrum = result["spectrum"]
+    assert spectrum["complete_blocks"] == 2 and spectrum["continuity_or_cadence_breaks"] == 1
+    expected = []
+    for block in (np.arange(16), np.arange(17, 33)):
+        signal = np.column_stack((np.cos(2 * pi * block / 8), 0.5 * np.cos(2 * pi * block / 4)))
+        expected.append(np.square(np.abs(np.fft.rfft(signal, axis=0))).sum(axis=1))
+    expected = np.sum(expected, axis=0)
+    expected[1:-1] *= 2
+    np.testing.assert_allclose(
+        spectrum["density_per_thz"], expected / (expected.sum() * 62.5), atol=1e-14
+    )
+    groups = {item["label"]: item for item in spectrum["groups"]}
+    assert sum(group["fraction_of_total_power"] for group in groups.values()) == pytest.approx(1)
+    np.testing.assert_allclose(
+        np.sum([group["density_per_thz"] for group in groups.values()], axis=0),
+        spectrum["density_per_thz"],
+        atol=1e-14,
+    )
+    if grouping == "interface_layer":
+        assert {k: v["atom_blocks"] for k, v in groups.items()} == {
+            "interface": 2,
+            "outside": 1,
+            "crossing": 1,
+        }
+        assert groups["crossing"]["fraction_of_total_power"] == pytest.approx(0.4)
+    else:
+        assert [g["fraction_of_total_power"] for g in groups.values()] == pytest.approx([0.8, 0.2])
