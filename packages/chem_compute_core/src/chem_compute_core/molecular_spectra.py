@@ -1,6 +1,8 @@
 """Source-bound printed spectra. Track configurations only as candidate assignments."""
 
+import math
 import re
+from itertools import pairwise
 
 from scipy.constants import h, physical_constants
 
@@ -24,8 +26,6 @@ def magnetic(text, s, gaussian):
             raise ValueError("single_printed_g_iso_and_positive_microwave_ghz_required")
         g = num(matches[0])
         if "directions" in s:
-            import math
-
             pattern = rf"(?im)^[ \t]*(?:g\(tot\)|g principal values\s*[:=])\s+({N})\s+({N})\s+({N})"
             tensors = re.findall(pattern, text)
             if len(tensors) != 1:
@@ -91,7 +91,54 @@ def magnetic(text, s, gaussian):
     ]
     if not lines or len({r["atom_index"] for r in lines}) != len(lines):
         raise ValueError("missing_or_repeated_shielding_sites")
+    if gaussian:
+        sites = {line["atom_index"]: line for line in lines}
+        for block in re.split(r"(?m)(?=^[ \t]*\d+[ \t]+[A-Z][a-z]?[ \t]+Isotropic\s*=)", text):
+            match = re.match(r"\s*(\d+)\s+[A-Z][a-z]?\s+Isotropic", block)
+            if not match or (site := sites.get(int(match[1]) - 1)) is None:
+                continue
+            tensor = re.search(
+                rf"(?m)^[ \t]*Eigenvalues:\s*({N})\s+({N})\s+({N})[ \t]*$",
+                "\n".join(block.splitlines()[:6]),
+            )
+            if tensor:
+                values = list(map(num, tensor.groups()))
+                if not math.isclose(sum(values) / 3, site["shielding_ppm"], abs_tol=0.001):
+                    raise ValueError("shielding_trace_mismatch")
+                site["shielding_principal_ppm"] = values
     return lines
+
+
+def compare_magnetic(lines, s):
+    nmr = s["kind"] == "nmr"
+    if not s["experimental"]:
+        raise ValueError("experimental_data_required")
+    for ref in s["experimental"]:
+        if (
+            ref["unit"] != ("ppm" if nmr else "mT")
+            or not finite(ref["value"])
+            or not ref["source"].strip()
+        ):
+            raise ValueError("invalid_experimental_reference")
+        if nmr:
+            matches = [
+                v
+                for v in lines
+                if v["atom_index"] == ref["atom_index"]
+                and v["element"] == ref["element"]
+                and ref["reference_name"] == s["reference_name"]
+            ]
+        else:
+            matches = [
+                v
+                for v in lines
+                if v.get("direction") == ref.get("direction")
+                and ref["microwave_ghz"] == v["microwave_ghz"]
+            ]
+        if len(matches) != 1 or "experimental" in matches[0]:
+            raise ValueError("experimental_assignment_mismatch")
+        line = matches[0]
+        line.update(experimental=ref, residual=line["x"] - ref["value"])
 
 
 def transitions(text, gaussian):
@@ -189,6 +236,34 @@ def vibrational(text, printed, kind, gaussian):
     return {"mode_indices": ids, "vibfreqs": [modes[i] for i in ids], key: values}
 
 
+def select_sample(text, segment, s, kind):
+    gaussian = s["engine"] == "gaussian"
+    step = r"^[ \t]*SCF Done:" if gaussian else r"^[ \t]*FINAL SINGLE POINT ENERGY"
+    markers = {
+        "ir": r"Frequencies\s+--" if gaussian else "VIBRATIONAL FREQUENCIES",
+        "raman": r"Frequencies\s+--" if gaussian else "VIBRATIONAL FREQUENCIES",
+        "uv_vis": r"Excited State\s+\d+:"
+        if gaussian
+        else "ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS",
+        "nmr": r"Isotropic\s*=" if gaussian else "CHEMICAL SHIELDING SUMMARY",
+        "epr": r"g_iso\s*=" if gaussian else r"g\(tot\)",
+    }
+    bounds = sorted({0, *(m.start() for m in re.finditer(step, text, re.M)), len(text)})
+    samples = [(a, b) for a, b in pairwise(bounds) if re.search(markers[kind], text[a:b], re.I)]
+    selected = s.get("sample_index", len(samples) - 1)
+    if type(selected) is not int or not 0 <= selected < len(samples):
+        raise ValueError("spectral_sample_unavailable")
+    a, b = samples[selected]
+    first = segment.get("start_line", 1) + text.count("\n", 0, a)
+    return text[a:b], dict(
+        sample_index=selected,
+        sample_count=len(samples),
+        sample_start_line=first,
+        sample_end_line=first + len(text[a:b].splitlines()) - 1,
+        historical_segment=segment["segment_index"] + 1 < segment["segment_count"],
+    )
+
+
 def batch(p, source, readers):
     cache = {}
     snapshots = {}
@@ -232,8 +307,15 @@ def batch(p, source, readers):
                     r"(?<![\w+-])" + re.escape(s[field]) + r"(?![\w+-])", route, re.I
                 ):
                     raise ValueError("method_or_basis_not_confirmed")
+            sampled, scope = select_sample(text, segment, s, kind)
+            row.update(scope)
+            if not gaussian and kind in ("ir", "raman") and scope["sample_count"] != 1:
+                raise ValueError("ambiguous_orca_vibration_blocks")
+            text = sampled
             if kind in ("epr", "nmr"):
                 data = dict(magnetic_lines=magnetic(text, s, gaussian))
+                if "experimental" in s:
+                    compare_magnetic(data["magnetic_lines"], s)
             elif kind == "uv_vis":
                 roots = transitions(text, gaussian)
                 data = dict(
@@ -248,7 +330,10 @@ def batch(p, source, readers):
             doc = result_document(
                 data,
                 engine=engine,
-                source={k: row[k] for k in ("path", "sha256", "reader", "segment", "route")},
+                source={
+                    k: row[k]
+                    for k in ("path", "sha256", "reader", "segment", "route", "sample_index")
+                },
             )
             processing = identity([doc["analysis_id"], kind, s["fwhm"], s.get("options", {})])
             if processing not in projections:

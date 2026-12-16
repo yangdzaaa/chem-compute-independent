@@ -391,6 +391,60 @@ def reaction_batch(engine, version, p, source, reader):
                     read(conf["counterpoise"], "counterpoise") if "counterpoise" in conf else None
                 )
                 _read_energy(row, record, spec, conf, p, shift, engine, summary)
+                if "rotor" in conf:
+                    rotor = conf["rotor"]
+                    if (
+                        "qh_cutoff_cm1" in p
+                        or record.get("quasi_rrho_printed")
+                        or p.get("rrho_confirmed") is not True
+                    ):
+                        raise ValueError("rotor_requires_unmodified_rrho")
+                    if (
+                        rotor["stationary_sha256"] != row["sha256"]
+                        or rotor["segment_index"] != row["segment_index"]
+                        or rotor["temperature_k"] != temperature
+                    ):
+                        raise ValueError("rotor_reference_mismatch")
+                    index = rotor["mode_index"]
+                    modes = record["frequencies_cm1"]
+                    if (
+                        type(index) is not int
+                        or not 0 <= index < len(modes)
+                        or modes[index] <= 0
+                        or modes[index] != rotor["frequency_cm1"]
+                    ):
+                        raise ValueError("rotor_mode_mismatch")
+                    scan_path = rotor["scan_path"]
+                    if scan_path not in snapshots:
+                        snapshots[scan_path] = source(scan_path)
+                    raw_scan, scan_hash = snapshots[scan_path]
+                    if (
+                        not raw_scan
+                        or scan_hash != rotor["scan_sha256"]
+                        or scan_hash == row["sha256"]
+                        or not rotor["method"]
+                    ):
+                        raise ValueError("rotor_scan_evidence_required")
+                    lines = raw_scan.decode("utf-8-sig").splitlines()
+                    if not lines or lines[0] != "degree,kj_mol":
+                        raise ValueError("rotor_scan_units_required")
+                    points = np.array([list(map(float, line.split(","))) for line in lines[1:]])
+                    if (
+                        points.ndim != 2
+                        or points.shape[1] != 2
+                        or not np.isfinite(points).all()
+                        or not np.all(np.diff(points[:, 0]) > 0)
+                        or not math.isclose(points[-1, 0] - points[0, 0], 360)
+                        or len(points) < 4
+                    ):
+                        raise ValueError("rotor_full_scan_required")
+                    row["scan_max_step_deg"] = float(np.diff(points[:, 0]).max())
+                    row["scan_closure_kj_mol"] = float(points[-1, 1] - points[0, 1])
+                    delta = rotor["replacement_minus_rrho_kj_mol"]
+                    if not finite(delta):
+                        raise ValueError("finite_rotor_correction_required")
+                    row["external_rotor"] = rotor
+                    row["g_hartree"] += delta / KJ
                 if "single_point_model" in p or "single_point" in conf:
                     if "fragments" in conf or row["energy_scope"] != "molecular":
                         raise ValueError("composite_requires_uncorrected_molecular_reference")

@@ -23,20 +23,48 @@ from chem_compute_orca.inputs import NUMBER
 PARSER_CONTRACT = "orca.native-output.v4"
 
 
-def current_segment(text: str) -> tuple[str, dict[str, Any]]:
-    starts = [m.start() for m in re.finditer(r"^[ \t]*Program Version\s+\S+", text, re.M)]
-    jobs = [
-        m.start()
-        for m in re.finditer(r"^[ \t]*\*?[ \t]*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b", text, re.M)
-    ]
-    boundaries = sorted({0, *starts[1:], *jobs})
-    start = boundaries[-1]
-    return text[start:], {
-        "segment_index": len(boundaries) - 1,
+def starts_job(line, state):
+    version = bool(re.match(r"Program Version\s+\S+", line))
+    new = bool(
+        (version and state.get("version_seen"))
+        or re.match(r"\*?\s*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b", line)
+        or (state.get("ended")
+        and (version or line == "INPUT FILE" or re.match(r"(?:\|\s*\d+>\s*)?!", line)))
+    )
+    if new:
+        state["ended"] = False
+    if version:
+        state["version_seen"] = True
+    if re.search(
+        r"ORCA TERMINATED NORMALLY|error termination|terminated abnormally|finished by error",
+        line,
+        re.I,
+    ):
+        state["ended"] = True
+    return new
+
+
+def current_segment(text: str, segment_index=None) -> tuple[str, dict[str, Any]]:
+    state = {}
+    boundaries = [0]
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        if starts_job(line.strip(), state) and offset:
+            boundaries.append(offset)
+        offset += len(line)
+    selected = len(boundaries) - 1 if segment_index is None else segment_index
+    if type(selected) is not int or not 0 <= selected < len(boundaries):
+        raise ValueError("orca_segment_index_out_of_range")
+    start = boundaries[selected]
+    end = boundaries[selected + 1] if selected + 1 < len(boundaries) else len(text)
+    segment = text[start:end]
+    return segment, {
+        "segment_index": selected,
+        "segment_count": len(boundaries),
         "start_line": text.count("\n", 0, start) + 1,
-        "end_line": len(text.splitlines()),
-        "selection": "last_job_only",
-        "segment_sha256": hashlib.sha256(text[start:].encode()).hexdigest(),
+        "end_line": len(text[:end].splitlines()),
+        "selection": "last_job_only" if segment_index is None else "explicit",
+        "segment_sha256": hashlib.sha256(segment.encode()).hexdigest(),
     }
 
 
@@ -44,7 +72,9 @@ def without_credits(segment: str) -> str:
     """ORCA contributor lists mention QM/MM and other unrelated methods."""
     return re.sub(
         r"(?ms)^[ \t]*With contributions from \(in alphabetic order\):.*?(?=^[ \t]*INPUT FILE[ \t]*\r?$)",
-        "", segment, count=1,
+        "",
+        segment,
+        count=1,
     )
 
 
@@ -313,7 +343,9 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "scan_points": scan_points,
         "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
         "last_scf_energy_hartree": float(energy[-1]) if energy else None,
-        "energy_scope": "qmmm" if re.search(r"\bQM/?MM\b", without_credits(segment), re.I) else "molecular",
+        "energy_scope": "qmmm"
+        if re.search(r"\bQM/?MM\b", without_credits(segment), re.I)
+        else "molecular",
         "vibrations": vibrations,
         "printed_electronic": printed_electronic(segment),
         "ir_spectrum": spectrum,

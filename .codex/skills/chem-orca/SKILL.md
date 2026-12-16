@@ -36,3 +36,11 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
+
+### 末段失败与逐步复核
+
+用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"orca","path":"water.out","level":"FINAL"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
+
+在 `spectra_batch` 按 `sample_index` 选步，检查起止行。LEAN-SCF 遇 cclib 异常时对照兼容读取结果和原始 FINAL 能量。EPR 的 experimental 数组每项给 source、value、unit=mT、microwave_ghz 和与模拟一致的主轴方向 direction。各向同性时省略方向。 residual 为计算值减参照值。
+
+在 `reaction_free_energies` 使用外部受阻转子修正需确认 `rrho_confirmed=true`，禁与准谐叠加。构象 rotor 给 stationary_sha256、segment_index、temperature_k、零基 mode_index、frequency_cm1、scan_path、scan_sha256、method、replacement_minus_rrho_kj_mol。扫描 CSV 表头为 `degree,kj_mol`，角度递增且含整圈两端。检查最大步长及闭合差，程序不代做积分。

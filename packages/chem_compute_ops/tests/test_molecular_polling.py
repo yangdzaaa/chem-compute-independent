@@ -168,6 +168,21 @@ def test_sealed_review_reused(poll):
     assert run()["status"] == "blocked"
 
 
+def test_orca_restart_banner_without_second_version(poll):
+    path, run, _ = poll
+    path.write_text(
+        "Program Version 6.1\nFINAL SINGLE POINT ENERGY -2.0\n****ORCA TERMINATED NORMALLY****\n"
+    )
+    assert run("orca")["status"] == "available"
+    with path.open("a") as f:
+        f.write("INPUT FILE\n| 1> ! HF STO-3G\n")
+    assert run("orca")["status"] == "blocked"
+    with path.open("a") as f:
+        f.write("FINAL SINGLE POINT ENERGY -1.0\n****ORCA TERMINATED NORMALLY****\n")
+    assert run("orca")["energy_hartree"] == -1
+    assert run("orca", segment_index=0)["energy_hartree"] == -2
+
+
 def test_orca_opt_final_and_ambiguous_sequence(poll):
     path, run, _ = poll
     text = """Program Version 6.1

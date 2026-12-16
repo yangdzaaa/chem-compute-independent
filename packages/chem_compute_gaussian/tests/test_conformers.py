@@ -32,6 +32,24 @@ def native_installation(tmp_path, monkeypatch):
             "workdir": str(tmp_path / "prepared"), "charge": 0, "multiplicity": 1}, atoms
 
 
+def test_molden_rejects_wrong_order(native_installation, monkeypatch):
+    from chem_compute_core import multiwfn_backend
+
+    request, atoms = native_installation
+
+    def run(command, **kwargs):
+        assert "--molden" in command
+        write(kwargs["cwd"] / "xtbopt.xyz", atoms)
+        (kwargs["cwd"] / "molden.input").write_text("fixture")
+        return subprocess.CompletedProcess(command, 0, "GEOMETRY OPTIMIZATION CONVERGED", "")
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    monkeypatch.setattr(multiwfn_backend, "inspect_wavefunction",
+                        lambda _: {"atoms": [{"atomicNumber": n} for n in (1, 8, 1)]})
+    result = conformers.prepare_conformers({**request, "dry_run": False, "export_molden": True})
+    assert result["blockers"] == ["xtb_molden_atom_order_mismatch"]
+
+
 def test_native_search_deduplicates_rotations_and_preserves_gaussian_state(native_installation, monkeypatch):
     request, atoms = native_installation
     calls = []
