@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .kinetic_handoff import Input
+from .lattice_kmc_diagnostics import diagnostic_digest
 from .lattice_kmc_model import Model, PeriodicLattice, Seed, digest
 from .lattice_kmc_sampling import ReviewTolerance, compare_windows
 
@@ -73,22 +74,24 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
         if value.study_sha256 != identity or len(value.cases) != len(models):
             raise ValueError("lattice_size_checkpoint_model_mismatch")
         if any(
-            child.get("input_sha256") != digest(case.model_dump(mode="json"))
+            child.get("input_sha256") != diagnostic_digest(case, options.diagnostics)
             for case, child in zip(models, value.cases, strict=True)
         ):
             raise ValueError("lattice_size_checkpoint_case_identity_mismatch")
         checkpoints = value.cases
     comparison_only = options.model_copy(update={"include_checkpoint": True, "detail": "summary"})
-    cases = [
-        run_single(
-            case,
-            comparison_only.model_copy(update={"detail": "replicas"})
-            if index == 0 and options.detail == "replicas"
-            else comparison_only,
-            ckpt,
-        )
-        for index, (case, ckpt) in enumerate(zip(models, checkpoints, strict=True))
-    ]
+    cases = []
+    for index, (case, ckpt) in enumerate(zip(models, checkpoints, strict=True)):
+        case_options = comparison_only
+        if index == 0 and options.detail == "replicas":
+            case_options = comparison_only.model_copy(update={"detail": "replicas"})
+        try:
+            result = run_single(case, case_options, ckpt)
+        except (ValueError, ArithmeticError) as exc:
+            raise ValueError(
+                f"lattice_size_case_failed:index={index}:shape={case.lattice.shape}:{exc}"
+            ) from exc
+        cases.append(result)
     complete = all(case["status"] == "complete" for case in cases)
     result = cases[0].copy()
     result.pop("checkpoint", None)

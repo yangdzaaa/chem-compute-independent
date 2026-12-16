@@ -1061,6 +1061,177 @@ def test_competing_absorbing_products_match_small_master_equation():
     assert actual == pytest.approx(1 - single_no_hit**8, abs=0.12)
 
 
+def test_directional_competing_incidence_matches_two_causes_and_absorption():
+    document = model(seeds=range(128), end=3, equilibrate=0.25)
+    document["production_blocks"] = 4
+    document["site_types"]["A"].extend(["P", "Q"])
+    document["rules"] = [
+        supplied("p", [role("*", "P")], 2, 0, {"p": 1}),
+        supplied("q", [role("Q", "*")], 0, 1, {"q": -1}),
+        supplied("trap", [role("*", "C")], 1, 0),
+    ]
+    diagnostics = {
+        "competition": {
+            "channels": {
+                "P": {"rule_id": "p", "direction": "forward"},
+                "Q": {"rule_id": "q", "direction": "reverse"},
+            }
+        }
+    }
+    paused = run(document, budget=1, stop_time_s=0.3, diagnostics=diagnostics, detail="replicas")
+    partial_production = paused["windows"]["production"]["competition"]
+    assert partial_production["status"] == "incomplete"
+    assert all("cumulative_incidence" not in row for row in partial_production["channels"])
+    before_window = run(document, stop_time_s=0.01, diagnostics=diagnostics)
+    unknown = before_window["windows"]["production"]["competition"]
+    assert unknown["risk_set_at_start"] is None
+    assert unknown["risk_set_unknown_replica_count"] > 0
+    window_origin = copy.deepcopy(diagnostics)
+    window_origin["competition"]["origin"] = "window"
+    reset = run(document, stop_time_s=0.01, diagnostics=window_origin)
+    assert reset["windows"]["production"]["competition"]["risk_set_at_start"] == 128
+    resumed = run(
+        document,
+        checkpoint=json.loads(json.dumps(paused["checkpoint"])),
+        diagnostics=diagnostics,
+        detail="replicas",
+        include_checkpoint=True,
+    )
+    direct = run(document, diagnostics=diagnostics, detail="replicas", include_checkpoint=True)
+    assert resumed["checkpoint"] == direct["checkpoint"]
+    result = direct["windows"]["production"]["competition"]
+    assert result["outcomes"]["prior_hit"] > 0
+    assert result["outcomes"]["absorbed_without_hit"] > 0
+    assert result["channels"][1]["direction"] == "reverse"
+    # Prior absorbing traps remain in the never-hit risk set.
+    risk = (1 + 3 * math.exp(-1)) / 4
+    p = 0.5 * (math.exp(-1) - math.exp(-12)) / risk
+    assert result["channels"][0]["cumulative_incidence"][-1]["probability"] == pytest.approx(
+        p, abs=0.13
+    )
+    assert sum(result["outcomes"].values()) == 128
+
+
+def test_multisize_competition_rejects_partial_child_and_preserves_original_checkpoint():
+    document = model(8, neighbours=True, seeds=[1, 4], end=30)
+    diagnostics = {
+        "competition": {
+            "channels": {
+                "arrive": {"rule_id": "adsorb", "direction": "forward"},
+                "depart": {"rule_id": "adsorb", "direction": "reverse"},
+            }
+        }
+    }
+    study = {
+        "larger": [{"shape": [12], "seeds": [2, 5]}],
+        "tolerance": {"coverage": 0.1, "pair_probability": 0.1, "tof_per_site_s": 0.5},
+    }
+    partial = run(document, diagnostics=diagnostics, budget=1, size_study=study)
+    complete = run(document, diagnostics=diagnostics, size_study=study, include_checkpoint=True)
+    old = partial["checkpoint"]
+    broken = copy.deepcopy(old)
+    broken["cases"][1]["replicas"][0].pop("diagnostics")
+    broken["payload_sha256"] = digest({k: v for k, v in broken.items() if k != "payload_sha256"})
+    with pytest.raises(
+        ValueError,
+        match=r"size_case_failed:index=1:shape=\[12\]:lattice_checkpoint_integrity_mismatch",
+    ):
+        run(document, size_study=study, checkpoint=broken, diagnostics=diagnostics)
+    recovered = run(
+        document, size_study=study, checkpoint=old, diagnostics=diagnostics, include_checkpoint=True
+    )
+    assert recovered["checkpoint"] == complete["checkpoint"]
+    assert recovered["finite_size"] == complete["finite_size"]
+
+
+def test_local_flux_matches_pre_event_spectator_and_reports_selectivity_share():
+    document = model(9, neighbours=True, seeds=[1, 5], end=5)
+    document["production_blocks"] = 4
+    document["lattice"]["initial_overrides"] = {"0:a": "C", "1:a": "N", "2:a": "N"}
+    document["site_types"]["A"].append("N")
+    document["rules"] = [
+        supplied("take", [role("C", "*")], 100.0, 0.0, {"p": 1}),
+        supplied("empty", [role("C", "N")], 0.0, 0.0, {"q": 1}),
+    ]
+    diagnostics = {
+        "local_flux": [
+            {
+                "channel": {"rule_id": "take", "direction": "forward"},
+                "neighbor": {"site_type": "A", "state": "N", "edge_kind": "nearest"},
+            }
+        ]
+    }
+    selectivity = {"products": {"p": 1, "q": 1}, "basis": "gross_production", "source": "test"}
+    output = run(document, diagnostics=diagnostics, selectivity=selectivity, detail="replicas")
+    window = output["windows"]["production"]
+    [row] = window["local_flux"]
+    assert row["matched_events"] == row["directional_events"] == 2
+    assert row["matched_reservoir_exchange_molecules_per_s"] == {"p": 0.2}
+    assert row["selectivity_product_flux_contributions"][0]["fraction_of_product_flux"] == 1
+    assert row["selectivity_product_flux_contributions"][1]["fraction_of_product_flux"] is None
+    assert row["production_block_correlation"]["paired_block_count"] == 8
+    assert [sum(replica["matched_events"]) for replica in row["replica_blocks"]] == [1, 1]
+    assert [len(replica["neighbor_state_coverage"]) for replica in row["replica_blocks"]] == [4, 4]
+
+    document["rules"][0]["rate"]["forward_s_inv"] = 0.2
+    sparse = run(document, diagnostics=diagnostics, selectivity=selectivity)["windows"][
+        "production"
+    ]
+    assert sparse["selectivity"]["products"][0]["mean_flux_molecules_per_s"] == 0.1
+    assert (
+        sparse["selectivity"]["products"][0]["paired_flux_uncertainty"]["status"]
+        == "denominator_unresolved"
+    )
+    [row] = sparse["local_flux"]
+    assert row["matched_events"] == 1
+    assert row["selectivity_product_flux_contributions"][0]["fraction_of_product_flux"] is None
+
+
+def test_rate_study_samples_distinct_barriers_with_common_and_independent_streams():
+    network = _open_input()
+    document = model(16, seeds=[1, 2, 3, 4], end=10, equilibrate=1)
+    document["network"] = dict(
+        document=network,
+        source="base",
+        evidence_kind="synthetic",
+        site_type_pools={"A": "site_pool"},
+    )
+    document["rules"][0]["rate"] = dict(
+        mode="open_network", ts="ts-ads", factor_per_assignment=1, mapping_source="one per site"
+    )
+    moved = copy.deepcopy(network)
+    moved["species"]["C"]["g_ev"] = 0.02
+    controls = {
+        "seed_design": "common",
+        "site_type": "A",
+        "state": "C",
+        "samples": {
+            "same_a": {"network": network, "source": "raw sample A"},
+            "same_b": {"network": network, "source": "raw sample B"},
+            "different": {"network": moved, "source": "raw sample C"},
+        },
+    }
+    partial = run(document, rate_study=controls, budget=2)
+    assert partial["status"] == "partial"
+    assert partial["rate_study"]["variation"] is None
+    result = run(document, rate_study=controls, checkpoint=partial["checkpoint"])
+    variation = result["rate_study"]["variation"]
+    assert variation["estimated_parameter_variance"] > 0
+    identical = next(
+        row for row in variation["sample_comparisons"] if row["samples"] == ["same_a", "same_b"]
+    )
+    assert identical["trajectory_standard_error_of_difference"] == 0
+    assert identical["trajectory_correlation"] == pytest.approx(1)
+    controls["seed_design"] = "independent"
+    for index, row in enumerate(controls["samples"].values()):
+        row["seeds"] = list(range(index * 4 + 10, index * 4 + 14))
+    independent = run(document, rate_study=controls)["rate_study"]["variation"]
+    assert all(row["trajectory_correlation"] is None for row in independent["sample_comparisons"])
+    controls["samples"]["same_b"]["seeds"] = controls["samples"]["same_a"]["seeds"]
+    with pytest.raises(ValueError, match="disjoint_seed_sets"):
+        run(document, rate_study=controls)
+
+
 @pytest.mark.parametrize("pair_ev", [0.0, -0.018])
 def test_periodic_heterogeneous_chain_matches_two_state_master_equation(pair_ev):
     request = model(seeds=range(24), end=2.0, equilibrate=0.2)

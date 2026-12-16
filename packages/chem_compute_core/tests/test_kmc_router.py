@@ -77,3 +77,39 @@ def test_kmc_blocks_incomplete_dependency_and_invalid_requests():
     assert plan({"task": dict(task, gate_status="PENDING")})["status"] == "BLOCK"
     task["handoff"]["checkpont"] = {}
     assert plan({"task": task})["status"] == "BLOCK"
+
+
+def test_spatial_competition_skill_case_and_checkpoint_recovery():
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_competition")
+    handoff = args["task"]["handoff"]
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        schema = call_mcp_tool(
+            process, tool, {"task": {"task_family": "microkinetics", "schema": "lattice_kmc"}}, 1
+        )["schema"]
+        assert {"diagnostics", "rate_study"} <= schema["options"]["properties"].keys()
+        first = call_mcp_tool(process, tool, args, 2)
+        assert first["status"] == "partial"
+        partial = first["required_followups"][0]
+        assert partial["windows"]["production"]["competition"]["status"] == "incomplete"
+        handoff["options"].pop("stop_time_s")
+        handoff["checkpoint"] = dict(partial["checkpoint"], replicas=[])
+        failed = call_mcp_tool(process, tool, args, 3)
+        assert failed["status"] == "BLOCK"
+        assert "checkpoint_integrity_mismatch" in failed["caveats"][0]
+        handoff["checkpoint"] = partial["checkpoint"]
+        resumed = call_mcp_tool(process, tool, args, 4)
+        assert resumed["status"] == "ok"
+        result = resumed["required_followups"][0]
+        report = result["windows"]["production"]["competition"]
+        assert report["outcomes"] == {"hit": 2}
+        assert [row["direction"] for row in report["channels"]] == ["forward", "reverse"]
+        assert (
+            sum(row["cumulative_incidence"][-1]["probability"] for row in report["channels"]) == 1
+        )
+        assert result["scientific_qualification"] == "not_evaluated"
+    finally:
+        process.kill()
+        process.wait()
