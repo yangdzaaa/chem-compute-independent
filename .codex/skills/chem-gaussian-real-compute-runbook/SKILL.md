@@ -210,6 +210,12 @@ Report the requested operation and useful result, applicable technical checks, a
 
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
+用 `expected_assignment` 指定两个方向应对应的极小值。用各项的 `expected_sha256` 锁定回收文件。失败时查 `failed_source` 或 `missing_roles`，找到需要回收或重新准备的方向和段。约束路径、错误虚频方向和端点交换应先核对输入，再使用与对应引擎匹配的准备入口。
+
+```json mcp=visualization_molecular_analysis case=irc_identity
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}
+```
+
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 
 ### 末段失败与逐步复核
@@ -230,7 +236,13 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 完整摘要可经 `export_data` 导出 XLSX，Geometry 和 Vibrations 页用 `output` 对应 Outputs 的行号。振动行号以所选段为起点；需要断定该结构对应驻点频率时，继续用驻点分析检查。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
-`io.read_bytes` 记录读取的源字节，`io.progress_chunks` 是增量状态处理的块数，`io.review_passes` 和 `io.review_scanned_bytes` 是段级能量审查次数和输入字节。近期段在 24 MiB 缓冲内可复用原读字节，超出缓冲的长段及未缓冲的历史段按需重读。普通文件增长仍复核前缀。
+`io.read_bytes` 记录读取的源字节。大文件冷读时从证据目录的临时副本分块审查，写入量和回读量分别见 `spooled_source_bytes`、`review_spool_bytes`。普通文件增长仍核对完整前缀。
+
+```json mcp=visualization_molecular_analysis case=poll_page
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","workers":2,"page":{"limit":2},"sources":[{"engine":"gaussian","path":"poll.log","level":"SCF"},{"engine":"orca","path":"poll.out","level":"FINAL"},{"engine":"gaussian","path":"broken.log","level":"SCF"}]}}}
+```
+
+翻页时保持原 `sources` 顺序，把 `page.next` 放入下一次的 `page.after`。跨页期间输出可能继续写入。保存每行 `row_id` 与 `row_revision`，下一轮可传 `previous_revisions` 映射和 `changed_only=true`，仅导出变化行。失败项按原请求单独重试，重复项可用 `batch_index` 区分。
 
 `evidence.thermochemistry` 显示该段最后打印的温度、压力及热化学值，缺项时为 `partial` 或 `unavailable`。只读观察量，生成标准态自由能或速率前另走驻点证据和热化学流程。完整 Gaussian 扫描表按点号回读坐标、打印能量、Hartree 偏置及加回偏置后的能量。完整回包可导出 Scan points 页。对优化扫描，`progress.last_confirmed_scan_point` 需要完整表和每点收敛记录。坐标名称和数值沿用输出，单位由对应内坐标定义决定。
 

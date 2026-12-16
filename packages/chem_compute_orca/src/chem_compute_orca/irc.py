@@ -104,6 +104,12 @@ def endpoint_record(segment, role):
         if opt or not re.search(r"\b(?:freq|anfreq|numfreq)\b", route, re.I):
             raise ValueError("independent_orca_frequency_required")
     if role in ("forward", "reverse"):
+        if re.search(
+            r"(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?Constraints\s*(?:$|\{)|"
+            r"(?im:^[ \t]*Number of (?:active )?constraints\s*[:.]\s*[1-9])",
+            segment,
+        ):
+            raise ValueError(role + "_unconstrained_irc_required")
         steps = list(re.finditer(r"(?im)^[ *-]*IRC STEP\s+(\d+)", segment))
         points = [int(m[1]) for m in steps]
         if (

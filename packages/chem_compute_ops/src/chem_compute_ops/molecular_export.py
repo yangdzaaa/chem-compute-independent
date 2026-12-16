@@ -436,6 +436,10 @@ def molecular_sheets(book, document):
             "Outputs",
             [
                 "output",
+                "batch_index",
+                "row_id",
+                "row_revision",
+                "changed",
                 "engine",
                 "path",
                 "candidate_id",

@@ -17,7 +17,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v14"
+VERSION = "orca.scientific-reader.v15"
 
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),
@@ -58,11 +58,104 @@ def _candidate_title(segment):
     return tags.pop() if len(tags) == 1 else None
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False) -> dict[str, Any]:
+_ROUTE = re.compile(r"^[ \t]*(?:\|\s*\d+>\s*)?!([^\n]*)")
+_CONVERGED = "THE OPTIMIZATION HAS CONVERGED"
+_STATIONARY = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
+_OPTIMIZATION_DONE = "OPTIMIZATION RUN DONE"
+_REVIEW_MARKER = re.compile(
+    r"FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|"
+    r"RELAXED SURFACE SCAN|ORCA TERMINATED NORMALLY|Expectation value of <S\*\*2>|Mayer bond orders|"
+    r"THERMOCHEMISTRY\s+AT\b|" + "|".join((_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
+    re.I,
+)
+
+
+def _accepted_energy(segment, level, route):
+    from .results import single_point_reference
+
+    if level not in ("MP2", "RI-MP2", "CCSD(T)", "DLPNO-CCSD(T)", "DLPNO-CCSD(T1)", "FINAL"):
+        raise ValueError("unsupported_orca_total")
+    if level != "FINAL" and level not in route.upper().split():
+        raise ValueError("orca_method_not_confirmed")
+    if re.search(r"(?im)^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\b", segment):
+        raise ValueError("orca_relaxed_scan_requires_point_qualification")
+    markers = (_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)
+    if any(marker in segment for marker in markers):
+        if (
+            any(segment.count(marker) != 1 for marker in markers)
+            or not segment.index(_CONVERGED) < segment.index(_STATIONARY) < segment.index(_OPTIMIZATION_DONE)
+            or re.search(r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|RELAXED SURFACE SCAN", segment, re.I)
+        ):
+            raise ValueError("orca_unambiguous_optimization_required")
+        segment = segment.split(_STATIONARY, 1)[1]
+        if "FINAL SINGLE POINT ENERGY" not in segment.split(_OPTIMIZATION_DONE, 1)[0]:
+            raise ValueError("orca_stationary_energy_missing")
+    return single_point_reference(segment)["complex_energy_hartree"]
+
+
+def _summary(segment, route, energy, tag, source, include_evidence, *, original_segment=None, observations=None):
+    result = dict(echoed_candidate_id=tag, energy_hartree=energy, segment=source["segment_index"],
+                  route=route, printed_electronic=printed_electronic(segment))
+    if include_evidence:
+        from chem_compute_core.molecular_spectra import printed_summary
+
+        from .irc import endpoint_record
+
+        vibrations = printed_vibrations(segment if observations is None else observations.vibration_text())
+        if observations is not None:
+            vibrations["vibration_table_count"] = observations.vibration_table_count
+        evidence = printed_summary(original_segment, source, "orca", vibrations, endpoint_record,
+                                   observations=observations)
+        evidence["thermochemistry"] = _summary_thermochemistry(segment)
+        result["evidence"] = evidence
+    return result
+
+
+def _streamed_summary(blocks, level, include_evidence):
+    from chem_compute_core.molecular_log_evidence import LogObservations
+
+    observations = LogObservations("orca") if include_evidence else None
+    review_lines = []
+    route = []
+    tags = set()
+    mayer = False
+    credit_start = None
+    for block in blocks:
+        for line in block.decode("utf-8", errors="replace").splitlines(keepends=True):
+            stripped = line.strip()
+            if stripped == "With contributions from (in alphabetic order):":
+                credit_start = len(review_lines)
+            if stripped == "INPUT FILE" and credit_start is not None:
+                del review_lines[credit_start:]
+                credit_start = None
+            if match := _ROUTE.match(line):
+                route.append(match[1])
+            if "#" in line and len(tags) < 2 and (tag := _candidate_title(line)) is not None:
+                tags.add(tag)
+            if observations is not None:
+                observations.consume(line if credit_start is None else "\n")
+            if _REVIEW_MARKER.search(line) or (include_evidence and THERMAL_LINE.search(line)):
+                review_lines.append(line)
+                mayer = mayer or stripped.casefold().startswith("mayer bond orders")
+            elif mayer:
+                review_lines.append(line)
+                if stripped and "B(" not in stripped:
+                    mayer = False
+    segment = "".join(review_lines)
+    route_text = " ".join(route)
+    source = {"segment_index": 0}
+    return _summary(segment, route_text, _accepted_energy(segment, level, route_text),
+                    next(iter(tags)) if len(tags) == 1 else None, source, include_evidence,
+                    observations=observations)
+
+
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None) -> dict[str, Any]:
     if progress_state is not None:
         from .log_progress import advance
 
         return advance(progress_state, raw)
+    if review_blocks is not None:
+        return _streamed_summary(review_blocks, summary_level, summary_evidence)
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() == ".hess":
         if fragment_energy or summary_level is not None:
@@ -77,30 +170,10 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             raise ValueError("complete_orca_output_required")
         return segment, source, printed_vibrations(segment)
     if summary_level is not None:
-        from .results import single_point_reference
-
         original_segment = segment
-        route = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!([^\n]*)",segment))
-        if summary_level not in ("MP2","RI-MP2","CCSD(T)","DLPNO-CCSD(T)","DLPNO-CCSD(T1)","FINAL"):
-            raise ValueError("unsupported_orca_total")
-        if summary_level!="FINAL" and summary_level not in route.upper().split():
-            raise ValueError("orca_method_not_confirmed")
+        route = " ".join(match[1] for match in re.finditer(_ROUTE.pattern, segment, re.M))
         segment = without_credits(segment)
-        if re.search(r"(?im)^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\b", segment):
-            raise ValueError("orca_relaxed_scan_requires_point_qualification")
-        stationary = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
-        converged = "THE OPTIMIZATION HAS CONVERGED"
-        done = "OPTIMIZATION RUN DONE"
-        reference = segment
-        if stationary in segment or converged in segment or done in segment:
-            if (any(segment.count(marker) != 1 for marker in (stationary, converged, done))
-                    or not segment.index(converged) < segment.index(stationary) < segment.index(done)
-                    or re.search(r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|RELAXED SURFACE SCAN", segment, re.I)):
-                raise ValueError("orca_unambiguous_optimization_required")
-            reference = segment.split(stationary)[1]
-            if "FINAL SINGLE POINT ENERGY" not in reference.split(done)[0]:
-                raise ValueError("orca_stationary_energy_missing")
-        energy=single_point_reference(reference)["complex_energy_hartree"]
+        energy = _accepted_energy(segment, summary_level, route)
         if irc_role == "single_point":
             from .irc import endpoint_record
 
@@ -112,19 +185,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
                 "echoed_candidate_id": _candidate_title(segment),
                 "s2": printed_electronic(segment).get("s2"),
             }
-        result = {"echoed_candidate_id": _candidate_title(segment),
-                "energy_hartree":energy,"segment":source["segment_index"],"route":route,"printed_electronic":printed_electronic(segment)}
-        if summary_evidence:
-            from chem_compute_core.molecular_spectra import printed_summary
-
-            from .irc import endpoint_record
-
-            evidence = printed_summary(
-                original_segment, source, "orca", printed_vibrations(segment), endpoint_record,
-            )
-            evidence["thermochemistry"] = _summary_thermochemistry(segment)
-            result["evidence"] = evidence
-        return result
+        return _summary(segment, route, energy, _candidate_title(segment), source, summary_evidence,
+                        original_segment=original_segment)
     if fragment_energy:
         from .results import single_point_reference
 

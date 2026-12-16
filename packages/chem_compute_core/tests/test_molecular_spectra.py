@@ -275,6 +275,17 @@ def test_orca_dipole_table_keeps_its_columns_and_ignores_the_soc_title():
         transitions(legacy.replace("spin forbidden", "missing"), False)
 
 
+def test_orca_vibration_tables_in_one_energy_step_are_ambiguous():
+    from chem_compute_core.molecular_spectra import batch
+    from chem_compute_orca.scientific_reader import VERSION, read_scientific
+
+    block = "VIBRATIONAL FREQUENCIES\n1: 101.00 cm**-1\nNORMAL MODES\n"
+    text = "! HF def2-SVP\nFINAL SINGLE POINT ENERGY -10\n" + block * 2 + "****ORCA TERMINATED NORMALLY****\n"
+    request = dict(sources=[dict(engine="orca", kind="ir", path="mixed.out", method="HF", basis="def2-SVP", fwhm=10)])
+    row, = batch(request, lambda _: (text.encode(), "mixed"), {"orca": (VERSION, read_scientific)})["rows"]
+    assert row["status"] == "blocked" and row["reason"] == "ambiguous_orca_vibration_blocks"
+
+
 def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
     import json
 
@@ -488,6 +499,133 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             append.write("Normal termination of Gaussian\n")
         invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 308)["result"]["result"]["rows"][0]
         assert invalid["reason"] == "incomplete_scan_summary"
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from openpyxl import load_workbook
+
+    project = tmp_path / "project"
+    project.mkdir()
+    tool = "visualization_molecular_analysis"
+    request = skill_example("chem-gaussian-real-compute-runbook", tool, case="poll_page")
+    request["arguments"]["project_root"] = str(project)
+    p = request["arguments"]["parameters"]
+    p["sources"].append(p["sources"][0].copy())
+    (project / "poll.log").write_text("SCF Done: E(RHF) = -2\nNormal termination of Gaussian\n")
+    (project / "poll.out").write_text("FINAL SINGLE POINT ENERGY -3\n****ORCA TERMINATED NORMALLY****\n")
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"))
+    prior = {}
+    for phase in (0, 1):
+        process = start_mcp_server("compute", env_overrides=env)
+        try:
+            initialize_mcp(process)
+            assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+            schema = call_mcp_tool(process, "chem_compute_list_tools", {
+                "server": "visualization", "tool": tool, "detail": "full",
+            }, 3)["tools"][0]["inputSchema"]
+
+            def call(number, *, process=process, schema=schema):
+                validate(request["arguments"], schema)
+                return call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]["result"]
+
+            if phase == 0:
+                first = call(4)
+                assert [row["energy_hartree"] for row in first["rows"]] == [-2, -3]
+                p["page"]["after"] = first["page"]["next"]
+                last = call(5)
+                assert last["page"]["next"] is None
+                assert [row["status"] for row in last["rows"]] == ["blocked", "available"]
+                assert last["rows"][1]["io"]["read_bytes"] == 0
+                rows = first["rows"] + last["rows"]
+                prior = {row["row_id"]: row["row_revision"] for row in rows}
+                assert rows[0]["row_id"] == rows[3]["row_id"]
+                assert [row["batch_index"] for row in rows] == list(range(4))
+            else:
+                repaired = call(4)
+                assert repaired["rows"][0]["energy_hartree"] == -4
+                assert repaired["rows"][1]["io"]["read_bytes"] == 0
+                p.update(previous_revisions=prior, changed_only=True)
+                changed = call(5)
+                assert [row["batch_index"] for row in changed["rows"]] == [2]
+                exported = dict(project_root=str(project), operation="export_data", format="xlsx",
+                                output_path="changes.xlsx", document=changed)
+                validate(exported, schema)
+                result = call_mcp_tool(process, "chem_compute_call_tool", dict(request, arguments=exported), 6)
+                assert result["result"]["status"] == "exported"
+                book = load_workbook(project / "changes.xlsx", read_only=True)
+                header, row = book["Outputs"].values
+                assert row[header.index("batch_index")] == 2 and row[header.index("changed")] is True
+                book.close()
+                p["sources"].reverse()
+                mismatch = call_mcp_tool(process, "chem_compute_call_tool", request, 7)
+                assert "summary_cursor_inventory_mismatch" in str(mismatch)
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+        if phase == 0:
+            (project / "broken.log").write_text("SCF Done: E(RHF) = -4\nNormal termination of Gaussian\n")
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from packages.chem_compute_ops.tests.test_molecular_irc import witness
+
+    project = tmp_path / "project"
+    project.mkdir()
+    tool = "visualization_molecular_analysis"
+    request = skill_example("chem-gaussian-real-compute-runbook", tool, case="irc_identity")
+    args = request["arguments"]
+    args.update(engine=engine, project_root=str(project))
+    p = args["parameters"]
+    for role, source in p["sources"].items():
+        raw = witness(engine, role).encode()
+        (project / source["path"]).write_bytes(raw)
+        source["expected_sha256"] = hashlib.sha256(raw).hexdigest()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "visualization", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        validate(args, schema)
+
+        def run(number):
+            return call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]["result"]
+
+        accepted = run(4)
+        assert accepted["status"] == "matched" and not accepted["scientifically_qualified"]
+        assert accepted["assignment"] == p["expected_assignment"]
+        p["expected_assignment"] = {"forward": "reactant", "reverse": "product"}
+        mismatch = run(5)
+        assert mismatch["blockers"] == ["irc_endpoint_assignment_mismatch"]
+        assert mismatch["observed_assignment"] == accepted["assignment"]
+        p["expected_assignment"] = accepted["assignment"]
+        reverse = p["sources"]["reverse"]
+        path = project / reverse["path"]
+        prior = path.read_bytes()
+        path.write_bytes(prior.rsplit(b"\n", 2)[0] + b"\n")
+        failed = run(6)
+        assert failed["failed_source"]["role"] == "reverse"
+        assert "termination" in failed["blockers"][0]
+        path.write_bytes(prior + b"\n")
+        stale = run(7)
+        assert stale["blockers"] == ["reverse_source_revision_mismatch"]
+        assert stale["failed_source"]["sha256"] != reverse["expected_sha256"]
+        path.write_bytes(prior)
+        assert run(8) == accepted
     finally:
         process.terminate()
         process.wait(timeout=10)

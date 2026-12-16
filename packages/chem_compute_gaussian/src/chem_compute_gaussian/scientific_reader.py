@@ -12,7 +12,7 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v12"
+VERSION = "gaussian.scientific-reader.v13"
 
 
 def _summary_thermochemistry(parsed):
@@ -32,11 +32,80 @@ def _candidate_title(segment):
     return tags.pop() if len(tags) == 1 else None
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False) -> dict[str, Any]:
+def _accepted_energy(parsed, level):
+    if not parsed["normal_termination"] or parsed["error_termination"]:
+        raise ValueError("complete_gaussian_output_required")
+    family = parsed["family_evidence"]
+    if family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"]):
+        raise ValueError("incomplete_scan_summary")
+    if family.get("counterpoise_detected"):
+        energies = {"CP": family.get("counterpoise_corrected_energy_hartree")} if family.get("bsse_energy_hartree") is not None else {}
+    elif "oniom_gridpoints" in family:
+        energies = {"ONIOM": family.get("oniom_extrapolated_energy_hartree")} if family.get("oniom_layers_complete") else {}
+    else:
+        energies = {**parsed["printed_electronic"]["correlated_total_hartree"], "SCF": parsed["last_scf_energy_hartree"]}
+    if energies.get(level) is None:
+        raise ValueError("requested_gaussian_total_unavailable")
+    return energies[level]
+
+
+def _summary(parsed, energy, tag, segment, source, include_evidence, observations=None):
+    result = dict(
+        echoed_candidate_id=tag, energy_hartree=energy, segment=source["segment_index"],
+        printed_electronic=parsed["printed_electronic"],
+        optimization_converged=parsed["optimization_completed"],
+        imaginary_count=parsed["imaginary_frequency_count"],
+    )
+    if include_evidence:
+        from chem_compute_core.molecular_spectra import printed_summary
+
+        from .irc import endpoint_record
+
+        evidence = printed_summary(segment, source, "gaussian", {}, endpoint_record, observations=observations)
+        evidence["thermochemistry"] = _summary_thermochemistry(parsed)
+        family = parsed["family_evidence"]
+        if family["scan_summary"]:
+            tables = family["scan_segments"]
+            evidence["scan"] = dict(status="available", table_count=len(tables),
+                                    point_count=family["scan_energy_count"], tables=tables)
+        result["evidence"] = evidence
+    return result
+
+
+def _streamed_summary(blocks, level, include_evidence):
+    from chem_compute_core.molecular_log_evidence import LogObservations
+
+    from .toolkit import GaussianLogScanner
+
+    scanner = GaussianLogScanner()
+    tags = set()
+    observations = LogObservations("gaussian") if include_evidence else None
+    for block in blocks:
+        text = block.decode("utf-8", errors="replace")
+        scanner.consume(text)
+        if len(tags) < 2:
+            for match in re.finditer(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", text):
+                tags.add(match[1])
+                if len(tags) == 2:
+                    break
+        if observations is not None:
+            for line in text.splitlines(keepends=True):
+                observations.consume(line)
+    parsed = scanner.result()
+    source = parsed["log_scope"]
+    if source["segment_count"] != 1:
+        raise ValueError("multiple_jobs_in_review_window")
+    return _summary(parsed, _accepted_energy(parsed, level), next(iter(tags)) if len(tags) == 1 else None,
+                    "", source, include_evidence, observations)
+
+
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None) -> dict[str, Any]:
     if progress_state is not None:
         from .log_progress import advance
 
         return advance(progress_state, raw)
+    if review_blocks is not None:
+        return _streamed_summary(review_blocks, summary_level, summary_evidence)
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
         parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}
@@ -73,50 +142,21 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         parsed = parse_gaussian_text(segment)
         source = {**parsed["log_scope"], **source}
     if summary_level is not None:
-        if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
+        if parser is not Gaussian:
             raise ValueError("complete_gaussian_output_required")
-        family=parsed["family_evidence"]
-        if family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"]):
-            raise ValueError("incomplete_scan_summary")
-        electronic=parsed["printed_electronic"]
-        energies=electronic["correlated_total_hartree"]
-        if family.get("counterpoise_detected"):
-            energies={"CP":family.get("counterpoise_corrected_energy_hartree")} if family.get("bsse_energy_hartree") is not None else {}
-        elif "oniom_gridpoints" in family:
-            energies={"ONIOM":family.get("oniom_extrapolated_energy_hartree")} if family.get("oniom_layers_complete") else {}
-        else:
-            energies={**energies,"SCF":parsed.get("last_scf_energy_hartree")}
-        if energies.get(summary_level) is None:
-            raise ValueError("requested_gaussian_total_unavailable")
+        energy = _accepted_energy(parsed, summary_level)
         if irc_role == "single_point":
             from .irc import endpoint_record
 
             return {
                 **endpoint_record(segment, irc_role),
                 "segment": source,
-                "energy_hartree": energies[summary_level],
+                "energy_hartree": energy,
                 "energy_selection": {"level": summary_level, "segment_index": selected},
                 "echoed_candidate_id": _candidate_title(segment),
                 "s2": (parsed.get("spin_diagnostics") or {}).get("s2_after"),
             }
-        result = {"echoed_candidate_id": _candidate_title(segment),
-                "energy_hartree":energies[summary_level],"segment":selected,"printed_electronic":electronic,
-                "optimization_converged":parsed["optimization_completed"],"imaginary_count":parsed["imaginary_frequency_count"]}
-        if summary_evidence:
-            from chem_compute_core.molecular_spectra import printed_summary
-
-            from .irc import endpoint_record
-
-            evidence = printed_summary(segment, source, "gaussian", {}, endpoint_record)
-            evidence["thermochemistry"] = _summary_thermochemistry(parsed)
-            if family["scan_summary"]:
-                scan_tables = family["scan_segments"]
-                evidence["scan"] = {
-                    "status": "available", "table_count": len(scan_tables),
-                    "point_count": family["scan_energy_count"], "tables": scan_tables,
-                }
-            result["evidence"] = evidence
-        return result
+        return _summary(parsed, energy, _candidate_title(segment), segment, source, summary_evidence)
     if fragment_energy:
         if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
             raise ValueError("gaussian_normal_counterpoise_output_required")

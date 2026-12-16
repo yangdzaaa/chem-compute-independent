@@ -39,6 +39,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
+沿用[双向 IRC 身份示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)，将 `engine` 设为 `orca`，用 `expected_assignment` 锁定端点顺序。约束方向、段不完整或来源摘要变化时查 `failed_source`，准备新路径时保留原输出。
+
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 
 ### 末段失败与逐步复核
@@ -63,7 +65,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `export_data` 导出完整摘要到 XLSX，可在 Geometry 和 Vibrations 页按 `output` 行号回查坐标、频率与 IR 强度。振动行号相对于所选段，频率和末帧分别取各自最后可读的记录。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
-用 `io.read_bytes` 和 `io.final_review_bytes` 区分源读取与审查重读，用 `io.progress_chunks` 和 `io.review_passes` 核对状态处理和段审查。24 MiB 内的近期完整段通常复用原读字节。历史段和大段按需重读。正常结束后出现新能量而无作业边界时，确认是否拼接了另一份输出再重查。
+用 `io.read_bytes` 和 `io.final_review_bytes` 区分源读取与审查重读。大文件冷读后按块审查隔离临时副本，`io.review_spool_bytes` 是临时副本的回读量。正常结束后出现新能量而无作业边界时，确认是否拼接了另一份输出再重查。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
 
 `evidence.thermochemistry` 保留当段打印的 K、atm 及 Eh。温度、压力、焓或 Gibbs 自由能缺项时检查 `partial`。出现多套热化学块或同一字段有冲突时检查 `ambiguous_printed_thermochemistry`。扫描只在进度中显示已收敛点，整段 FINAL 仍需独立能量的证据。
 

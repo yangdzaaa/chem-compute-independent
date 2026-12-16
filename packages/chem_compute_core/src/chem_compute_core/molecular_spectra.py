@@ -281,6 +281,8 @@ def vibrational(text, printed, kind, gaussian):
             freqs.extend(fs)
             values.extend(vals)
         return {"vibfreqs": freqs, key: values}
+    if printed.get("vibration_table_count", 1) != 1:
+        raise ValueError("ambiguous_orca_vibration_blocks")
     if kind == "ir":
         return printed
     block = text.rsplit("RAMAN SPECTRUM", 1)[-1].strip().split("\n\n")[0]
@@ -307,10 +309,11 @@ def select_sample(text, segment, s, kind):
         "nmr": r"Isotropic\s*=" if gaussian else "CHEMICAL SHIELDING SUMMARY",
         "epr": r"g_iso\s*=" if gaussian else r"g\(tot\)",
     }
-    if not re.search(markers[kind], text, re.I):
+    pattern = re.compile(markers[kind], re.I)
+    if not pattern.search(text):
         raise ValueError("spectral_sample_unavailable")
     bounds = sorted({0, *(m.start() for m in re.finditer(step, text, re.M)), len(text)})
-    samples = [(a, b) for a, b in pairwise(bounds) if re.search(markers[kind], text[a:b], re.I)]
+    samples = [(a, b) for a, b in pairwise(bounds) if pattern.search(text, a, b)]
     selected = s.get("sample_index", len(samples) - 1)
     if type(selected) is not int or not 0 <= selected < len(samples):
         raise ValueError("spectral_sample_unavailable")
@@ -325,12 +328,13 @@ def select_sample(text, segment, s, kind):
     )
 
 
-def printed_summary(segment, source, engine, printed, geometry_reader):
+def printed_summary(segment, source, engine, printed, geometry_reader, *, observations=None):
     """Keep the observations tied to a single normally terminated segment."""
     gaussian = engine == "gaussian"
     result = {}
     try:
-        geometry = geometry_reader(segment, "observation")
+        geometry_text = segment if observations is None else observations.geometry_text()
+        geometry = geometry_reader(geometry_text, "observation")
         numbers, coordinates = geometry["frames"][-1]
         if not numbers or len(numbers) != len(coordinates) or not all(
             len(row) == 3 and all(finite(v) for v in row) for row in coordinates
@@ -346,8 +350,13 @@ def printed_summary(segment, source, engine, printed, geometry_reader):
         result["geometry"] = dict(status="unavailable", reason=str(exc) or "no_printed_frame")
 
     try:
-        text, scope = select_sample(segment, source, {"engine": engine}, "ir")
-        if not gaussian and scope["sample_count"] != 1:
+        if observations is None:
+            text, scope = select_sample(segment, source, {"engine": engine}, "ir")
+        else:
+            text, scope = observations.vibration_text(), observations.sample_scope()
+        if not gaussian and (
+            scope["sample_count"] != 1 or printed.get("vibration_table_count", 1) != 1
+        ):
             raise ValueError("ambiguous_orca_vibration_blocks")
         if gaussian:
             frequencies = [num(v) for line in re.findall(r"(?m)^[ \t]*Frequencies\s+--[ \t]*(.+)$", text)
@@ -364,7 +373,7 @@ def printed_summary(segment, source, engine, printed, geometry_reader):
             line_scope="reviewed_segment",
             **scope,
         )
-        vibration.pop("historical_segment")
+        vibration.pop("historical_segment", None)
         if not gaussian:
             vibration["mode_indices"] = printed["mode_indices"]
         try:

@@ -266,8 +266,38 @@ def test_cold_read_keeps_recent_review_bytes_for_a_short_restart(poll, monkeypat
     assert result["io"]["buffered_review_bytes"] == len(restart)
     assert result["reviewed_segment"]["sha256"] == hashlib.sha256(restart).hexdigest()
     historic = run(segment_index=0, refresh=True)
-    assert historic["io"]["final_review_bytes"] == len(prefix)
+    assert historic["io"]["final_review_bytes"] == 0
+    assert historic["io"]["review_spool_bytes"] == len(prefix)
     assert historic["energy_hartree"] == -1
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_streamed_review_matches_full_segment_with_geometry_and_thermal_records(poll, engine, monkeypatch):
+    from packages.chem_compute_ops.tests.test_molecular_irc import witness
+
+    from chem_compute_ops import molecular_polling
+
+    path, run, _ = poll
+    if engine == "gaussian":
+        original = witness(engine, "reactant")
+        original = original.replace("SCF Done:", "SCF Done: E(UHF) = -115\n Frequencies -- 4200\nSCF Done:")
+        original = original.replace("Normal termination", " AtmWgt= 12.0 16.0 1.0\nNormal termination")
+    else:
+        original = witness(engine, "reactant").replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+        original = original.replace(
+            "****ORCA", "Temperature ... 298.15 K\nPressure ... 1 atm\n"
+            "Total Enthalpy ... -112.4 Eh\nFinal Gibbs free energy ... -112.43 Eh\n****ORCA",
+        )
+    path.write_text((" comment padding\n" * 16000) + original)
+    evidence = dict(include_evidence=True)
+    ordinary = run(engine, source=evidence, refresh=True)
+    assert ordinary["status"] == "available"
+    monkeypatch.setattr(molecular_polling, "REVIEW_BUFFER_LIMIT", 512)
+    streamed = run(engine, source={**evidence, "read_budget_bytes": path.stat().st_size}, refresh=True)
+    assert streamed["io"]["read_bytes"] == path.stat().st_size
+    assert streamed["io"]["final_review_bytes"] == 0
+    for key in ordinary.keys() - {"io"}:
+        assert ordinary[key] == streamed[key], key
 
 
 def test_orca_restart_banner_without_second_version(poll):
