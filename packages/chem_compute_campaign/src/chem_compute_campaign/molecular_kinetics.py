@@ -1,16 +1,29 @@
 """Unimolecular IRC-verified paths from molecular.reaction.v1."""
 
 import math
+import re
 from collections import Counter
 
 import numpy as np
-from scipy.constants import Avogadro, Boltzmann, R, atm, elementary_charge, physical_constants
+from ase.data import atomic_numbers
+from ase.formula import Formula
+from scipy.constants import (
+    Avogadro,
+    Boltzmann,
+    Planck,
+    R,
+    atm,
+    c,
+    elementary_charge,
+    physical_constants,
+)
 from scipy.linalg import expm
 from scipy.special import logsumexp
 
 from .kinetic_handoff import eyring_pair
 
 EH = physical_constants["Hartree energy"][0]
+KJ_PER_HARTREE = EH * Avogadro / 1000
 
 
 def _receipt(report):
@@ -119,6 +132,18 @@ def bind_thermal(data):
     )
     if name not in names:
         raise ValueError("molecular_species_not_in_reaction")
+    atoms = Counter(
+        {atomic_numbers[k]: v for k, v in Formula(row["formula"], strict=True).count().items()}
+    )
+    saddle_names = {
+        r["ts"] for r in receipt["reactions"] if name in r["reactants"] or name in r["products"]
+    }
+    paths = [r["irc"] for r in receipt["conformers"] if r["species"] in saddle_names]
+    checked_formula = bool(paths) and all("atomnos" in path for path in paths)
+    if (receipt.get("reader") and not checked_formula) or any(
+        Counter(path["atomnos"]) != atoms for path in paths if "atomnos" in path
+    ):
+        raise ValueError("molecular_irc_formula_mismatch")
     molecular_transient(
         dict(molecular=receipt, initial={k: float(k == name) for k in names}, time_s=0.0),
         validate_only=True,
@@ -136,15 +161,15 @@ def bind_thermal(data):
         species=name,
         cycle=cycle,
         aligned_electronic_ev=binding["aligned_electronic_ev"],
-        components_ev={
-            k.removesuffix("_hartree"): targets[0][k] * EH / elementary_charge
-            for k in (
-                "thermal_correction_hartree",
-                "standard_shift_hartree",
-                "qh_shift_hartree",
-                "bsse_hartree",
-            )
-        },
+        components_ev=dict(
+            thermal_correction=targets[0]["thermal_correction_hartree"] * EH / elementary_charge,
+            standard_shift=targets[0]["standard_shift_hartree"] * EH / elementary_charge,
+            qh_shift=targets[0]["qh_shift_hartree"] * EH / elementary_charge,
+            bsse=targets[0]["bsse_hartree"] * EH / elementary_charge,
+            rotor=_rotor_shift(targets[0], conditions) * EH / elementary_charge,
+        ),
+        rotor_evidence=_rotor_record(targets[0]),
+        molecular_formula_verified=checked_formula,
         analysis_id=receipt["analysis_id"],
         conditions=conditions,
         correction_ev=correction,
@@ -153,17 +178,88 @@ def bind_thermal(data):
     )
 
 
+def _rotor_record(row):
+    return row.get("integrated_rotor") or row.get("external_rotor")
+
+
+def _rotor_shift(row, conditions):
+    external, integrated = row.get("external_rotor"), row.get("integrated_rotor")
+    if external is None and integrated is None:
+        return 0.0
+    rotor = _rotor_record(row)
+    index = rotor["mode_index"]
+    frequency = rotor["frequency_cm1"]
+    temperature = conditions["temperature_k"]
+    if (
+        (external is not None and integrated is not None)
+        or conditions.get("rrho_confirmed") is not True
+        or "qh_cutoff_cm1" in conditions
+        or row["qh_shift_hartree"] != 0
+        or rotor["temperature_k"] != temperature
+        or rotor["stationary_sha256"] != row["sha256"]
+        or rotor["segment_index"] != row["segment_index"]
+        or not re.fullmatch(r"[0-9a-f]{64}", rotor["scan_sha256"])
+        or rotor["scan_sha256"] == row["sha256"]
+        or not rotor["scan_path"]
+        or not rotor["method"]
+        or type(index) is not int
+        or not 0 <= index < len(row["frequencies_cm1"])
+        or not math.isfinite(frequency)
+        or frequency <= 0
+        or row["frequencies_cm1"][index] != frequency
+        or not 0 < row["scan_max_step_deg"] < 360
+        or not math.isfinite(row["scan_closure_kj_mol"])
+    ):
+        raise ValueError("inconsistent_rotor_evidence")
+    delta = rotor["replacement_minus_rrho_kj_mol"] / KJ_PER_HARTREE
+    if not math.isfinite(delta):
+        raise ValueError("inconsistent_rotor_energy")
+    if external is not None:
+        if rotor.get("model", "external") != "external":
+            raise ValueError("inconsistent_rotor_model")
+        return delta
+    x = Planck * c * 100 * frequency / (Boltzmann * temperature)
+    log_rrho = -x / 2 - math.log(-math.expm1(-x))
+    log_rotor = rotor["log_q_rotor"]
+    predicted = -(R * temperature / 1000) * (log_rotor - log_rrho) / KJ_PER_HARTREE
+    if (
+        rotor["model"] != "classical_1d_v1"
+        or any(
+            rotor[k].casefold() != conditions[k].casefold()
+            for k in ("method", "basis", "environment")
+        )
+        or rotor["separate_conformer_wells"] is not False
+        or not math.isfinite(rotor["moment_amu_angstrom2"])
+        or rotor["moment_amu_angstrom2"] <= 0
+        or type(rotor["symmetry_number"]) is not int
+        or rotor["symmetry_number"] <= 0
+        or abs(row["scan_closure_kj_mol"]) > 0.5
+        or row["scan_max_step_deg"] > 30
+        or not 0 <= rotor["reference_offset_kj_mol"] <= 0.5
+        or not math.isclose(rotor["log_q_rrho"], log_rrho, rel_tol=0, abs_tol=1e-9)
+        or not math.isclose(delta, predicted, rel_tol=0, abs_tol=1e-10)
+        or not math.isclose(
+            delta, rotor["replacement_minus_rrho_hartree"], rel_tol=0, abs_tol=1e-10
+        )
+    ):
+        raise ValueError("inconsistent_integrated_rotor")
+    return delta
+
+
 def _electronic_shift(row, conditions):
     model = conditions.get("single_point_model")
     point = row.get("single_point")
     if model is None and point is None and "electronic_shift_hartree" not in row:
         return 0.0
     if (
-        not model or not point or row.get("energy_scope") != "molecular"
+        not model
+        or not point
+        or row.get("energy_scope") != "molecular"
         or row["bsse_hartree"] != 0
         or any(point[k] != model[k] for k in ("method", "basis", "environment"))
         or point["state"] != row["state"]
-        or not point["sha256"] or point["sha256"] == row["sha256"]
+        or not point["sha256"]
+        or point["sha256"] == row["sha256"]
         or not 0 <= row["single_point_rmsd_angstrom"] <= model["max_rmsd_angstrom"]
     ):
         raise ValueError("inconsistent_single_point_evidence")
@@ -197,7 +293,10 @@ def molecular_transient(data, *, validate_only=False):
     ):
         raise ValueError("complete_molecular_analysis_required")
     rt = Boltzmann * t / EH
-    shift = rt * math.log(R * t * 1000 / atm) * ((c["target"] == "1M") - (c["reference"] == "1M"))
+    equivalent_pressure = R * t * 1000 / atm
+    shift = rt * math.log(equivalent_pressure) * ((c["target"] == "1M") - (c["reference"] == "1M"))
+    pressure = 1.0 if c["reference"] == "1atm" else equivalent_pressure
+    pressure_tol = 1e-4 if c["reference"] == "1atm" else 5e-3
     initial = data["initial"]
     idx = {k: i for i, k in enumerate(initial)}
     if not all(0 <= v <= 1 for v in initial.values()) or abs(sum(initial.values()) - 1) > 1e-10:
@@ -220,7 +319,18 @@ def molecular_transient(data, *, validate_only=False):
                 raise ValueError("invalid_conformer_source")
             seen.add(key)
             g = row["printed_g_hartree"]
+            has_observed_state = any(
+                k in row for k in ("observed_pressure_atm", "observed_temperature_k")
+            )
+            if (report.get("reader") or has_observed_state) and (
+                not math.isclose(row["observed_temperature_k"], t, rel_tol=0, abs_tol=1e-3)
+                or not math.isclose(
+                    row["observed_pressure_atm"], pressure, rel_tol=0, abs_tol=pressure_tol
+                )
+            ):
+                raise ValueError("molecular_observed_standard_state_mismatch")
             electronic_shift = _electronic_shift(row, c)
+            rotor_shift = _rotor_shift(row, c)
             if (
                 not math.isclose(row["standard_shift_hartree"], shift, abs_tol=1e-10)
                 or not math.isclose(
@@ -231,7 +341,12 @@ def molecular_transient(data, *, validate_only=False):
                 )
                 or not math.isclose(
                     row["g_hartree"],
-                    g + shift + row["qh_shift_hartree"] + row["bsse_hartree"] + electronic_shift,
+                    g
+                    + shift
+                    + row["qh_shift_hartree"]
+                    + row["bsse_hartree"]
+                    + electronic_shift
+                    + rotor_shift,
                     rel_tol=0,
                     abs_tol=1e-9,
                 )

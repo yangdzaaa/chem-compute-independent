@@ -158,6 +158,13 @@ def bind_periodic_state(data, render, free_energy):
 
     request = dict(data)
     binding = request.pop("periodic_state")
+    if (
+        binding.get("reference_energy_kind", "e_0_energy") != "e_0_energy"
+        or binding.get("reference_applied_corrections")
+        or binding.get("applied_corrections")
+        or not math.isfinite(binding["reference_static_ev"])
+    ):
+        raise ValueError("periodic_reference_requires_uncorrected_electronic_energy")
     selection = dict(binding["selection"])
     settings = selection.pop("vasp")
     if selection.get("target") != "dft" or "md_analysis" in selection:
@@ -230,6 +237,12 @@ def bind_periodic_state(data, render, free_energy):
     return request, dict(
         observation=obs,
         free_energy=receipt,
+        reference=dict(
+            energy_kind="e_0_energy",
+            energy_ev=binding["reference_static_ev"],
+            source=binding["reference_evidence"],
+            system_ref=binding.get("system_ref"),
+        ),
         adsorbate_ids=ids,
         selected_frame=selected["md_source"]["selected_frame"],
         input_sha256=plan["input_sha256"],
