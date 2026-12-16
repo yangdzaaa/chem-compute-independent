@@ -661,7 +661,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             },
                             "endpoint_comparison": {
                                 "type": "object",
-                                "description": "Compare initial and final free_energy.path_endpoint records at identical coverage and reservoir conditions. Supply tolerance_ev per cell.",
+                                "description": "Compare initial and final free_energy.path_endpoint records at identical coverage and reservoir conditions. Supply tolerance_ev per cell and a TOTEN neb_reference when the static energy uses a different convention.",
                                 "properties": {
                                     "initial": {"type": "object"}, "final": {"type": "object"},
                                     "tolerance_ev": {"type": "number", "exclusiveMinimum": 0},
