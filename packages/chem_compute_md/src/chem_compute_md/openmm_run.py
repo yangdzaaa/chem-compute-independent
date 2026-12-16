@@ -80,15 +80,12 @@ def _commit(directory, sim, record, writer=None):
     return record
 
 
-def _build(coordinate, topology, protocol, seed):
+def _build(prepared, protocol, seed):
     import openmm as mm
     from openmm import app
 
-    gro = app.GromacsGroFile(str(coordinate))
-    top = app.GromacsTopFile(str(topology), periodicBoxVectors=gro.getPeriodicBoxVectors())
-    system = top.createSystem(
-        nonbondedMethod=app.CutoffPeriodic, nonbondedCutoff=protocol.cutoff_nm, rigidWater=False
-    )
+    gro, top, system_xml = prepared
+    system = mm.XmlSerializer.deserialize(system_xml)
     barostat = mm.MonteCarloBarostat(
         protocol.pressure_bar, protocol.temperature_k, protocol.barostat_interval
     )
@@ -123,14 +120,34 @@ def _equilibrate(sim, barostat, positions, protocol, seed):
             f"minimization maximum atom force {force_limit:g} exceeds requested tolerance"
         )
     sim.context.setVelocitiesToTemperature(protocol.temperature_k, seed)
+    conversion = _temperature_conversion(sim.system)["kelvin_per_kinetic_kj_mol"]
+
+    def endpoint():
+        state = sim.context.getState(energy=True)
+        kinetic = state.getKineticEnergy().value_in_unit(unit.kilojoule_per_mole)
+        potential = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+        volume = state.getPeriodicBoxVolume().value_in_unit(unit.nanometer**3)
+        if not np.isfinite([kinetic, potential, volume]).all() or volume <= 0 or kinetic < 0:
+            raise ValueError(f"invalid OpenMM warmup state at step {sim.currentStep}")
+        return dict(
+            step=sim.currentStep,
+            temperature_k=conversion * kinetic if conversion is not None else None,
+            potential_kj_mol=potential,
+            volume_nm3=volume,
+        )
+
     sim.step(protocol.nvt_steps)
+    nvt = endpoint()
     barostat.setFrequency(protocol.barostat_interval)
     sim.context.reinitialize(preserveState=True)
     sim.step(protocol.npt_steps)
+    npt = endpoint()
     return {
         "max_force_kj_mol_nm": force_limit,
         "nvt_end_step": protocol.nvt_steps,
         "npt_end_step": sim.currentStep,
+        "endpoint_evidence": {"NVT": nvt, "NPT": npt},
+        "thermalization_status": "unassessed_from_endpoints",
     }
 
 
@@ -208,18 +225,18 @@ def _segment_output(segment, record):
     )
 
 
-def _advance(seed_dir, coordinate, topology, protocol, seed, max_segments):
+def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_segments):
     import openmm as mm
     from openmm import unit
 
-    sim, barostat, positions, system_hash = _build(coordinate, topology, protocol, seed)
+    sim, barostat, positions, system_hash = _build(prepared, protocol, seed)
     identity = {
         "version": 1,
         "openmm": mm.__version__,
         "platform": "Reference",
         "seed": seed,
-        "coordinate_sha256": _hash(coordinate),
-        "topology_sha256": _hash(topology),
+        "coordinate_sha256": topology_info["coordinate_sha256"],
+        "topology_sha256": topology_info["topology_sha256"],
         "system_sha256": system_hash,
         "protocol": protocol.model_dump(mode="json"),
     }
@@ -298,7 +315,7 @@ def _advance(seed_dir, coordinate, topology, protocol, seed, max_segments):
 
 
 def run_openmm(arguments):
-    from chem_compute_md.solution import topology_check
+    from chem_compute_md.solution import _inspect_topology
 
     protocol = OpenMMProtocol.model_validate(arguments["protocol"])
     coordinate, topology = (
@@ -316,7 +333,12 @@ def run_openmm(arguments):
     max_segments = arguments.get("max_segments", 1)
     if type(max_segments) is not int or not 1 <= max_segments <= 8:
         raise ValueError("max_segments must be between 1 and 8")
-    topology_info = topology_check(str(coordinate), str(topology), cutoff_nm=protocol.cutoff_nm)
+    topology_info, prepared = _inspect_topology(
+        str(coordinate),
+        str(topology),
+        cutoff_nm=protocol.cutoff_nm,
+        prepare_run=arguments.get("execute") is True,
+    )
     if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
         raise ValueError("segment exceeds two million saved particle positions")
     if arguments.get("execute") is not True:
@@ -344,8 +366,15 @@ def run_openmm(arguments):
         seed_dir.mkdir(exist_ok=True)
         fd = os.open(seed_dir, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            runs.append(_advance(seed_dir, coordinate, topology, protocol, seed, max_segments))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(f"OpenMM seed {seed} is active in another process") from exc
+            runs.append(
+                _advance(
+                    seed_dir, coordinate, prepared, topology_info, protocol, seed, max_segments
+                )
+            )
         except (ValueError, OSError, RuntimeError) as exc:
             runs.append(dict(seed=seed, complete=False, error=str(exc)))
         finally:
@@ -355,5 +384,6 @@ def run_openmm(arguments):
         status="ok" if complete else "partial",
         execution_performed=True,
         scientific_qualification_passed=False,
+        topology_sources=topology_info["topology_sources"],
         replicas=runs,
     )

@@ -202,23 +202,48 @@ def packing(spec, coordinate):
 
 
 def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
+    observed, _ = _inspect_topology(coordinate, topology, recipe, cutoff_nm)
+    return observed
+
+
+def _inspect_topology(coordinate, topology, recipe=None, cutoff_nm=None, *, prepare_run=False):
     import hashlib
+    from pathlib import Path
 
     import numpy as np
     from openmm import NonbondedForce, XmlSerializer, unit
-    from openmm.app import GromacsGroFile, GromacsTopFile
+    from openmm.app import CutoffPeriodic, GromacsGroFile, GromacsTopFile
 
-    def digest(path):
-        with open(path, "rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
+    def stamp(path):
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns
 
+    def verify(path, before):
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if stamp(path) != before:
+            raise ValueError(f"OpenMM input changed during preparation: {path.name}")
+        return digest
+
+    sources = {}
+
+    class TrackedTopology(GromacsTopFile):
+        def _processFile(self, file):
+            path = Path(file).absolute()
+            before = stamp(path)
+            if sources.setdefault(path, before) != before:
+                raise ValueError(f"OpenMM input changed during preparation: {path.name}")
+            super()._processFile(file)
+
+    coordinate_path, top_path = Path(coordinate).absolute(), Path(topology).absolute()
+    coordinate_stamp = stamp(coordinate_path)
     gro = GromacsGroFile(coordinate)
     vectors = gro.getPeriodicBoxVectors()
     if vectors is None or any(
         v[i].value_in_unit(unit.nanometer) <= 0 for i, v in enumerate(vectors)
     ):
         raise ValueError("missing positive periodic cell")
-    top = GromacsTopFile(topology, periodicBoxVectors=vectors)
+    top = TrackedTopology(topology, periodicBoxVectors=vectors)
     cell = np.array([v.value_in_unit(unit.nanometer) for v in vectors])
     if not np.isfinite(cell).all() or np.linalg.det(cell) <= 0:
         raise ValueError("nonfinite or singular GRO cell")
@@ -240,7 +265,8 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
                         f"coordinate and topology residue identity at atom index {atom.index} "
                         f"differs: coordinate {residue}, topology {fields[3]} ({name})"
                     )
-    system = top.createSystem(rigidWater=False)
+    setup = dict(nonbondedMethod=CutoffPeriodic, nonbondedCutoff=cutoff_nm) if prepare_run else {}
+    system = top.createSystem(rigidWater=False, **setup)
     for i in range(system.getNumParticles()):
         mass = system.getParticleMass(i).value_in_unit(unit.dalton)
         if not math.isfinite(mass) or mass < 0 or (mass == 0 and not system.isVirtualSite(i)):
@@ -328,9 +354,18 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
         "2": "arithmetic_sigma_geometric_epsilon",
         "3": "geometric_sigma_epsilon",
     }
-    return dict(
-        coordinate_sha256=digest(coordinate),
-        topology_sha256=digest(topology),
+    coordinate_hash = verify(coordinate_path, coordinate_stamp)
+    top_hashes = {path: verify(path, before) for path, before in sources.items()}
+    for path, before in [(coordinate_path, coordinate_stamp), *sources.items()]:
+        if stamp(path) != before:
+            raise ValueError(f"OpenMM input changed during preparation: {path.name}")
+    xml = XmlSerializer.serialize(system)
+    observed = dict(
+        coordinate_sha256=coordinate_hash,
+        topology_sha256=top_hashes[top_path],
+        topology_sources=[
+            dict(path=str(path.resolve()), sha256=digest) for path, digest in top_hashes.items()
+        ],
         force_terms=terms,
         mixing_rule=mixing[defaults[1]],
         scale_14_lj=float(defaults[3]),
@@ -342,11 +377,12 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
         constraints=system.getNumConstraints(),
         cutoff_nm=cutoff_nm,
         particles=system.getNumParticles(),
-        system_sha256=hashlib.sha256(XmlSerializer.serialize(system).encode()).hexdigest(),
-        fingerprint_scope="Resolved preflight System XML only, excludes integrator and checkpoint",
+        system_sha256=hashlib.sha256(xml.encode()).hexdigest(),
+        fingerprint_scope="Resolved System XML before adding the barostat and integrator",
         molecule_counts=counts,
         molecule_charges_e=charges,
         net_charge_e=charge,
         forces=[type(f).__name__ for f in system.getForces()],
         energy_evaluated=False,
     )
+    return observed, (gro, top, xml)

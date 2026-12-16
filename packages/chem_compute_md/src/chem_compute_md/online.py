@@ -39,6 +39,7 @@ def growing_blocks(
     read_stats=None,
     frame_offset=0,
     prefix_digest=None,
+    start_at=0,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -49,7 +50,7 @@ def growing_blocks(
     old = state.get("cursor", {})
     anchors = list(old.get("frame_anchors", []))
     index = frame_offset
-    pos = old.get("bytes", 0)
+    pos = old.get("bytes", start_at)
     limit = p.stat().st_size
     if pos > limit or pos < 0:
         raise ValueError("trajectory prefix truncated")
@@ -126,9 +127,10 @@ def growing_blocks(
     )
 
 
-def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors):
+def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors, *, per_frame=False):
     """Group frame pairs in bounded tiles, using the same MIC for both readers."""
-    hist = np.zeros(len(edges) - 1, dtype=np.int64)
+    bins = len(edges) - 1
+    hist = np.zeros((len(xyz), bins) if per_frame else bins, dtype=np.int64)
     pairs = len(carbon) * len(nitrogen)
     batch = max(1, 32768 // pairs)
     c, n = np.asarray(carbon), np.asarray(nitrogen)
@@ -138,11 +140,18 @@ def pair_counts(xyz, cell, carbon, nitrogen, edges, vectors):
             ids = np.arange(first, min(first + 32768, pairs))
             diffs = xyz[sl, n[ids % len(n)]] - xyz[sl, c[ids // len(n)]]
             distances = np.linalg.norm(vectors(diffs, cell[sl]), axis=-1)
-            hist += np.histogram(distances, edges)[0]
+            if per_frame:
+                region = np.searchsorted(edges, distances, side="right") - 1
+                region[distances == edges[-1]] = bins - 1
+                row, col = np.nonzero((region >= 0) & (region < bins))
+                keys = row * bins + region[row, col]
+                hist[sl] += np.bincount(keys, minlength=len(distances) * bins).reshape(-1, bins)
+            else:
+                hist += np.histogram(distances, edges)[0]
     return hist
 
 
-def observe(stats, options, xyz, cell, edges, project, vectors, bins):
+def observe(stats, options, xyz, cell, edges, project, vectors, bins, times=None):
     pairs = options.get("orientation")
     if pairs:
         a, b = zip(*pairs, strict=True)
@@ -160,11 +169,46 @@ def observe(stats, options, xyz, cell, edges, project, vectors, bins):
         r = bins(options["rdf_edges_nm"], 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=1).max())
         if r[0] != 0:
             raise ValueError("RDF must start at zero")
-        hist = pair_counts(xyz, cell, options["carbon"], options["nitrogen"], r, vectors)
-        stats["hist"] = (np.asarray(stats.get("hist", 0)) + hist).tolist()
-        stats["inverse_volume"] = stats.get("inverse_volume", 0) + float(
-            np.sum(1 / np.linalg.det(cell))
+        samples = pair_counts(
+            xyz,
+            cell,
+            options["carbon"],
+            options["nitrogen"],
+            r,
+            vectors,
+            per_frame=times is not None,
         )
+        hist = samples if times is None else samples.sum(axis=0)
+        inverse_volume = 1 / np.linalg.det(cell)
+        stats["hist"] = (np.asarray(stats.get("hist", 0)) + hist).tolist()
+        stats["inverse_volume"] = stats.get("inverse_volume", 0) + float(np.sum(inverse_volume))
+        if times is not None:
+            integrate_rdf(stats.setdefault("rdf_elapsed", {}), times, samples, inverse_volume)
+
+
+def integrate_rdf(state, times, counts, inverse_volume):
+    observations = np.column_stack((counts, inverse_volume))
+    integral = np.diff(times) @ observations[:-1]
+    if state:
+        integral += np.asarray(state["integral"])
+        integral += (times[0] - state["last_time"]) * np.asarray(state["last"])
+    state.update(
+        integral=integral.tolist(), last_time=float(times[-1]), last=observations[-1].tolist()
+    )
+
+
+def elapsed_rdf_report(integral, duration, options):
+    r = np.asarray(options["rdf_edges_nm"])
+    nc, nn = len(options["carbon"]), len(options["nitrogen"])
+    integral = np.asarray(integral)
+    observed, inverse_volume = integral[:-1], integral[-1]
+    expected = 4 * np.pi / 3 * np.diff(r**3) * nc * nn * inverse_volume
+    return dict(
+        edges_nm=r.tolist(),
+        rdf=(observed / expected).tolist() if inverse_volume > 0 else None,
+        coordination=(np.cumsum(observed) / (duration * nc)).tolist() if duration > 0 else None,
+        weighting="Left-held pair counts divided by left-held ideal pair exposure from instantaneous inverse volume",
+    )
 
 
 def report(stats, options, result):

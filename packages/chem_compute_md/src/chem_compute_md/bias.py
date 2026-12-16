@@ -18,7 +18,7 @@ def _samples(row, e, period):
     return x
 
 
-def _wham(windows, e, rt, period, min_overlap=0.0):
+def _window_support(windows, e, period):
     if not 2 <= len(windows) <= 128 or len(e) * len(windows) > 100000:
         raise ValueError("require 2-128 windows and at most 100000 grid entries")
     centers = np.asarray([w["center"] for w in windows])
@@ -39,7 +39,50 @@ def _wham(windows, e, rt, period, min_overlap=0.0):
             raise ValueError("periodic centers must lie in the half-open grid")
         overlap = np.append(overlap, np.minimum(norm[-1], norm[0]).sum())
     support = (hist > 0).astype(np.int32)
-    components, labels = connected_components((support @ support.T) > 0, directed=False)
+    _, labels = connected_components((support @ support.T) > 0, directed=False)
+    return centers, k, hist, size, support, overlap, labels
+
+
+def _overlap_report(windows, e, period, min_overlap):
+    centers, _, hist, _, support, overlap, labels = _window_support(windows, e, period)
+    next_index = (np.arange(len(overlap)) + 1) % len(centers)
+    groups = [centers[labels == label].tolist() for label in np.unique(labels)]
+    pairs = []
+    for i, fraction in enumerate(overlap):
+        j = next_index[i]
+        if fraction > 0 and fraction >= min_overlap:
+            continue
+        seam = j == 0
+        midpoint = (centers[i] + centers[j] + (period if seam else 0)) / 2
+        if period:
+            midpoint = (midpoint - e[0]) % period + e[0]
+        pairs.append(
+            dict(
+                centers=[float(centers[i]), float(centers[j])],
+                seam=bool(seam),
+                overlap=float(fraction),
+                candidate_center=float(midpoint),
+                shared_occupied_bins=np.flatnonzero(support[i] & support[j]).tolist(),
+            )
+        )
+    return dict(
+        status="disconnected"
+        if len(groups) > 1
+        else "weak_neighbor_support"
+        if pairs
+        else "connected",
+        connected_center_groups=groups,
+        neighbor_overlap=overlap.tolist(),
+        required_neighbor_overlap=min_overlap,
+        weak_pairs=pairs,
+        samples_per_window=hist.sum(axis=1).tolist(),
+        interpretation="Candidate centers are geometric midpoints for checking additional coverage; sampling and bias strength remain to be verified.",
+    )
+
+
+def _wham(windows, e, rt, period, min_overlap=0.0):
+    centers, k, hist, size, support, overlap, labels = _window_support(windows, e, period)
+    components = int(labels.max()) + 1
     if components > 1:
         groups = [centers[labels == group].tolist() for group in range(components)]
         raise ValueError(
@@ -215,8 +258,7 @@ def _bootstrap_contrast(windows, edges, rt, period, overlap, blocks, path, draws
     )
 
 
-def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, path):
-    """Solve complete, equally weighted replica grids and also pool window counts."""
+def _replicate_grids(windows, edges):
     first_center = windows[0]["center"]
     starts = [i for i, row in enumerate(windows) if row["center"] == first_center]
     starts.append(len(windows))
@@ -232,6 +274,12 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, pa
         raise ValueError(
             "require 2-16 complete replicate grids with the same ordered centers and constants"
         )
+    return starts, replicas
+
+
+def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, path):
+    """Solve complete, equally weighted replica grids and also pool window counts."""
+    starts, replicas = _replicate_grids(windows, edges)
     from scipy.stats import t
 
     if blocks is not None and (type(blocks) is not int or not 2 <= blocks <= 32):
@@ -335,10 +383,11 @@ def profile(
     contrast_path_bins=None,
     colvar_segment_state=None,
     contrast_bootstrap=None,
+    overlap_only=False,
     _histogram_cache=None,
 ):
-    if colvar_segment_state is not None and colvar_windows is None:
-        raise ValueError("colvar_segment_state requires COLVAR restraint windows")
+    if colvar_segment_state is not None and colvar_windows is None and colvar is None:
+        raise ValueError("colvar_segment_state requires timestamped COLVAR input")
     if period is not None and (not np.isfinite(period) or period <= 0):
         raise ValueError("period must be finite and positive")
     if colvar_windows is not None:
@@ -368,6 +417,7 @@ def profile(
             min_overlap=min_overlap,
             contrast_path_bins=contrast_path_bins,
             contrast_bootstrap=contrast_bootstrap,
+            overlap_only=overlap_only,
             _histogram_cache=(cache, sources) if cache is not None else None,
         )
         if cache is not None:
@@ -401,23 +451,32 @@ def profile(
                 min_overlap=min_overlap,
                 contrast_path_bins=contrast_path_bins,
                 contrast_bootstrap=contrast_bootstrap,
+                overlap_only=overlap_only,
             ),
         )
     if time_range_ps is not None and colvar is None:
         raise ValueError("time selection requires a timestamped source")
     if colvar is not None:
-        from chem_compute_md.trajectory_sources import colvar_data
+        from chem_compute_md.trajectory_sources import (
+            colvar_data,
+            colvar_segment_cache,
+            export_colvar_segment_cache,
+        )
 
-        if contrast_bootstrap is not None:
-            raise ValueError("contrast_bootstrap requires harmonic WHAM windows")
+        if contrast_bootstrap is not None or overlap_only:
+            raise ValueError("overlap_only and contrast_bootstrap require harmonic WHAM windows")
         if windows is not None or metadynamics is not None:
             raise ValueError("supply exactly one data source")
-        values, source = colvar_data(colvar, time_range_ps, period)
+        cache = (
+            colvar_segment_cache(colvar_segment_state) if colvar_segment_state is not None else None
+        )
+        values, source = colvar_data(colvar, time_range_ps, period, cache)
         if cv_unit is not None and cv_unit != source["cv_unit"]:
             raise ValueError("COLVAR CV unit mismatch")
         return dict(
             source=source,
             input_kind="PLUMED_COLVAR",
+            **({"colvar_segment_state": export_colvar_segment_cache(cache)} if cache else {}),
             **profile(
                 edges,
                 temperature_k,
@@ -464,6 +523,8 @@ def profile(
     if not np.isfinite(rt) or rt <= 0 or (windows is None) == (metadynamics is None):
         raise ValueError("require positive K and exactly one bias method")
     replica_uncertainty = None
+    if overlap_only and (windows is None or contrast_bootstrap is not None):
+        raise ValueError("overlap_only requires harmonic WHAM windows without bootstrap")
     if contrast_bootstrap is not None and (
         windows is None
         or path is None
@@ -483,7 +544,24 @@ def profile(
             if not 2 <= len(windows) <= 128 or len(e) * len(windows) > 100000:
                 raise ValueError("require 2-128 windows and at most 100000 grid entries")
             _window_histograms(windows, e, period, blocks, _histogram_cache)
-        if len({row["center"] for row in windows}) < len(windows):
+        replicated = len({row["center"] for row in windows}) < len(windows)
+        if overlap_only:
+            starts, groups = (
+                _replicate_grids(windows, e) if replicated else ([0, len(windows)], [windows])
+            )
+            return dict(
+                pmf_computed=False,
+                cv_unit=cv_unit,
+                temperature_k=temperature_k,
+                period=period,
+                overlap_diagnostics=[
+                    _overlap_report(group, e, period, min_overlap)
+                    | dict(window_indices=list(range(start, stop)))
+                    for group, (start, stop) in zip(groups, pairwise(starts), strict=True)
+                ],
+                scientific_qualification_passed=False,
+            )
+        if replicated:
             if type(reference_bin) is not int or not 0 <= reference_bin < len(e) - 1:
                 raise ValueError("replicate WHAM requires a common reference_bin")
             windows, replica_uncertainty = _replica_wham(
@@ -527,24 +605,27 @@ def profile(
 
         estimates = []
         for i in range(blocks):
-            options = (
-                dict(windows=[_row_block(w, i, blocks) for w in windows])
-                if windows is not None
-                else dict(metadynamics=_row_block(metadynamics, i, blocks))
-            )
-            pmf = np.asarray(
-                profile(
-                    edges,
-                    temperature_k,
-                    min_overlap=min_overlap,
-                    period=period,
-                    cv_unit=cv_unit,
-                    **options,
-                )["pmf_kj_mol"],
-                float,
-            )
-            if not np.isfinite(pmf[reference_bin]):
-                raise ValueError("reference bin missing from a block")
+            try:
+                options = (
+                    dict(windows=[_row_block(w, i, blocks) for w in windows])
+                    if windows is not None
+                    else dict(metadynamics=_row_block(metadynamics, i, blocks))
+                )
+                pmf = np.asarray(
+                    profile(
+                        edges,
+                        temperature_k,
+                        min_overlap=min_overlap,
+                        period=period,
+                        cv_unit=cv_unit,
+                        **options,
+                    )["pmf_kj_mol"],
+                    float,
+                )
+                if not np.isfinite(pmf[reference_bin]):
+                    raise ValueError("reference bin missing from a block")
+            except ValueError as exc:
+                raise ValueError(f"free energy block {i + 1}: {exc}") from exc
             estimates.append(pmf - pmf[reference_bin])
         from scipy.stats import t
 

@@ -108,6 +108,44 @@ def test_router(tmp_path):
             assert documented["joint_blocks"]["elapsed"]["joint_occupied_time_fraction"] == [1]
             assert documented["layer_CN"]["time_coordination"] == [[1]]
             assert documented["transport"]["block_frame_counts"] == [2, 2, 2]
+            assert documented["transport"]["C"][0]["fit_support"]["same_lag_support"]
+            assert documented["transport"]["C"][0]["diffusion_status"] == "unassessed"
+            sparse_path = str(tmp_path / "sparse-transport.trr")
+            sparse_time = np.array([0, 2, 4, 7, 8, 9, 11, 12], dtype=np.float32)
+            sparse_xyz = np.zeros((len(sparse_time), 3, 3), np.float32)
+            sparse_xyz[:, 1, 0] = 0.02 * sparse_time
+            sparse_xyz[:, 1, 1] = [-0.1, -0.1, -0.1, -0.8, -0.1, -0.8, -0.8, -0.8]
+            sparse_xyz[:, 2, 1] = -0.1
+            with md.open(sparse_path, "w") as sink:
+                sink.write(
+                    sparse_xyz,
+                    time=sparse_time,
+                    step=sparse_time.astype(np.int32),
+                    box=np.repeat(cells[:1], len(sparse_time), axis=0),
+                )
+            sparse = await stream(
+                dict(
+                    paths=[sparse_path],
+                    topology=str(top),
+                    surface=[0],
+                    carbon=[1],
+                    nitrogen=[2],
+                    discard_ps=0,
+                    stride=1,
+                    edges_nm=[0, 0.5],
+                    block_frames=2,
+                    sampling_tick_ps=1,
+                    max_interval_ps=3,
+                    transport_fit_ps=[0, 4],
+                )
+            )
+            fit = sparse["transport"]["C"][0]
+            assert fit["surviving_origins"] == [4, 0, 2, 0, 1]
+            assert fit["fit_support"]["survivor_lag_points"] == 3
+            assert fit["fit_support"]["cohort_lag_points"] == 5
+            assert fit["fit_support"]["paired_difference_status"] == "different_lag_support"
+            assert fit["candidate_diffusion_cm2_s"] == pytest.approx(4e-6, rel=2e-6)
+            assert fit["survivor_minus_cohort_cm2_s"] is None
             assert (
                 documented["joint_blocks"]["elapsed"]["joint_residence"][0]["residence_survival"][
                     "entry_events"
@@ -159,13 +197,14 @@ def test_router(tmp_path):
                 | dict(
                     resume_state=continued["resume_state"],
                     charge_segment_page=dict(offset=1, limit=1),
-                    extract=[5, 0, 4],
+                    extract=[5, 0, 4, 0],
                 )
             )
             assert charge_page["recovery"]["decoded_frames"] == 0
             assert charge_page["recovery"]["indexed_frames_decoded"] == 3
-            assert [row["source_frame"] for row in charge_page["indexed_snapshots"]] == [3, 0, 2]
-            assert [row["step"] for row in charge_page["indexed_snapshots"]] == [500, 0, 400]
+            assert [row["source_frame"] for row in charge_page["indexed_snapshots"]] == [3, 0, 2, 0]
+            assert [row["step"] for row in charge_page["indexed_snapshots"]] == [500, 0, 400, 0]
+            assert charge_page["indexed_snapshots"][1] == charge_page["indexed_snapshots"][3]
             await stream(
                 online_example
                 | dict(resume_state=continued["resume_state"], elapsed_window_ps=[-1, 5]),
@@ -179,6 +218,42 @@ def test_router(tmp_path):
             assert elapsed["decoded_frames"] == 0 and elapsed["replayed_segments"] == []
             assert elapsed["joint_occupied_time_fraction"] == [1]
             assert elapsed["charge_profile"]["cumulative_e_nm2"] == [0, 0]
+            batch_window = online_example | dict(
+                resume_state=continued["resume_state"],
+                elapsed_windows_ps=[[3.3, 4.9], [3, 5], [3.3, 4.9]],
+            )
+            window_batch = (await stream(batch_window))["elapsed_windows"]
+            assert window_batch["replayed_segments"] == [1]
+            assert window_batch["decoded_frames"] == 2
+            assert window_batch["native_batch_reads"] == 1
+            assert window_batch["windows"][0] == window_batch["windows"][2]
+            assert window_batch["windows"][1]["joint_occupied_time_fraction"] == [1]
+            selected = (
+                await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-analysis",
+                        tool="md_analysis_interface",
+                        arguments=batch_window,
+                        fields=["elapsed_windows.windows", "elapsed_windows.decoded_frames"],
+                    ),
+                )
+            ).structuredContent
+            assert selected["result"]["elapsed_windows"]["windows"] == window_batch["windows"]
+            assert "resume_state" not in selected["result"]
+            assert selected["selection"]["missing"] == []
+            await stream(batch_window | dict(elapsed_windows_ps=[[0, 6]]), expected="error")
+            radial_windows = await stream(
+                online_example
+                | dict(
+                    elapsed_rdf=True,
+                    rdf_edges_nm=[0, 0.15, 0.35],
+                    elapsed_windows_ps=[[0, 5]],
+                )
+            )
+            radial = radial_windows["elapsed_windows"]["windows"][0]["elapsed_rdf"]
+            assert radial == radial_windows["elapsed_rdf"]
+            assert radial["coordination"][1] == pytest.approx(1)
             event_args = online_example | dict(
                 residence_events={"kind": "hydrogen", "index": 0},
                 residence_event_page={"offset": 0, "limit": 1},
@@ -203,6 +278,11 @@ def test_router(tmp_path):
                 assert (
                     lag_tail["hydrogen_residence"][0]["lag_correlations"][key]
                     == (lag_full["hydrogen_bonds"][0]["dynamics"][key])
+                )
+            for key in ("mean_complete_residence_ps", "mean_complete_residence_bounds_ps"):
+                assert (
+                    lag_tail["hydrogen_residence"][0][key]
+                    == lag_full["hydrogen_bonds"][0]["dynamics"][key]
                 )
             species_events = event_args | dict(
                 residence_events={"kind": "species", "index": 0, "site_index": 0}
@@ -277,6 +357,8 @@ def test_router(tmp_path):
             )
             opened = await stream(live_args)
             assert opened["pending_bytes"] > 0
+            assert opened["recovery"]["overlap_fingerprint_frames"] == 2
+            assert opened["recovery"]["overlap_reread_frames"] == 0
             await stream(live_args | dict(extract=[5]), expected="error")
             reread = await stream(live_args | dict(resume_state=opened["resume_state"]))
             assert reread["recovery"]["decoded_frames"] == 0
@@ -351,6 +433,55 @@ def test_router(tmp_path):
             assert continued["shell_residence"]["elapsed_mean_coordination"] == pytest.approx(
                 full_shell["shell"]["elapsed_mean_coordination"]
             )
+            exchange = continued["shell_residence"]["observed_exchange"]
+            assert [exchange["entries"], exchange["exits"]] == [
+                full_shell["shell"]["entries"],
+                full_shell["shell"]["exits"],
+            ]
+            assert exchange["mean_CN_atom_counts"] == pytest.approx(
+                np.average(full_shell["shell"]["joint_counts"][:-1], weights=np.diff(t), axis=0)
+            )
+            assert exchange["intervals"] == 5
+            assert exchange["joint_CN_time_fraction"] == pytest.approx(0.4)
+            exchange_paths = [str(tmp_path / name) for name in ("shell.xtc", "shell.trr")]
+            shell_xyz = xyz.copy()
+            shell_xyz[:, 1:, 1:] = 0
+            shell_xyz[:, 1, 0] = [1.9, 1.9, 1.9, 0.5, 0.5, 0.5]
+            shell_xyz[:, 2, 0] = [0.5, 0.1, 0.5, 0.1, 0.5, 0.1]
+            shell_times = np.array([0, 1, 3, 4, 7, 8])
+            for path, part in zip(exchange_paths, [slice(0, 3), slice(2, 6)], strict=True):
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        shell_xyz[part],
+                        time=shell_times[part].astype(np.float32),
+                        step=(100 * shell_times[part]).astype(np.int32),
+                        box=cells[part],
+                    )
+            shell_args = {
+                k: v
+                for k, v in online_example.items()
+                if k not in ("species", "hbonds", "extract", "step_interval")
+            } | dict(paths=exchange_paths, max_interval_ps=3, chunk_frames=2)
+            shell_prefix = await stream(shell_args | dict(paths=exchange_paths[:1]))
+            shell_tail = await stream(shell_args | dict(resume_state=shell_prefix["resume_state"]))
+            shell = shell_tail["shell_residence"]
+            assert shell == (await stream(shell_args))["shell_residence"]
+            assert shell["observed_exchange"] | {"definition": None} == dict(
+                intervals=5,
+                entries=3,
+                exits=3,
+                turnover_intervals=1,
+                CN_atom_time_ps=[4, 5],
+                joint_CN_time_ps=2,
+                mean_CN_atom_counts=[0.5, 0.625],
+                joint_CN_time_fraction=0.25,
+                definition=None,
+            )
+            assert [r["left_censored"] for r in shell["residence"]] == [1, 0]
+            assert [r["right_censored"] for r in shell["residence"]] == [0, 1]
+            assert shell["residence"][0]["mean_complete_residence_bounds_ps"] is None
+            assert shell["residence"][1]["mean_complete_residence_bounds_ps"] == [0, 3.5]
+            assert shell["residence"][1]["mean_complete_residence_ps"] == 2.5
             assert [
                 row["residence_survival"] for row in continued["shell_residence"]["residence"]
             ] == [row["residence_survival"] for row in full_shell["shell"]["residence"]]
@@ -479,6 +610,61 @@ def test_router(tmp_path):
             )
             assert "overlap" in str(strict_overlap["error"])
             assert "centers" in str(strict_overlap["error"])
+            preview = (
+                await run_cached(
+                    window_added
+                    | dict(
+                        colvar_segment_state=expanded["colvar_segment_state"],
+                        min_overlap=1,
+                        overlap_only=True,
+                    )
+                )
+            )["result"]
+            assert preview["pmf_computed"] is False
+            assert "pmf_kj_mol" not in preview
+            overlap = preview["overlap_diagnostics"][0]
+            assert overlap["status"] == "weak_neighbor_support"
+            assert any(
+                row["seam"] and row["candidate_center"] == -180 for row in overlap["weak_pairs"]
+            )
+            disconnected = (
+                await run_cached(
+                    dict(
+                        edges=[-180, 0, 180],
+                        period=360,
+                        cv_unit="deg",
+                        temperature_k=300,
+                        overlap_only=True,
+                        windows=[
+                            dict(center=-90, k=1, samples=[-90] * 3),
+                            dict(center=90, k=1, samples=[90] * 3),
+                        ],
+                    )
+                )
+            )["result"]
+            assert disconnected["overlap_diagnostics"][0]["connected_center_groups"] == [
+                [-90.0],
+                [90.0],
+            ]
+            rows = wham_example["windows"]
+            bad_replica = wham_example | dict(
+                windows=rows[:2] + [row | dict(samples=[row["center"]] * 6) for row in rows[2:]],
+                overlap_only=True,
+            )
+            replicas = (await run_cached(bad_replica))["result"]["overlap_diagnostics"]
+            assert [row["status"] for row in replicas] == ["connected", "disconnected"]
+            assert [row["window_indices"] for row in replicas] == [[0, 1], [2, 3]]
+            block_error = wham_example | dict(
+                windows=[
+                    rows[0] | dict(samples=[0.5] * 3 + [1.5] * 3),
+                    rows[1] | dict(samples=[1.5] * 6),
+                ]
+            )
+            failed_block = await run_cached(block_error, expected="error")
+            assert "free energy block 1: disconnected" in str(failed_block["error"])
+            assert (await run_cached(wham_example | dict(windows=rows[:2])))["result"][
+                "blocks"
+            ] == 2
             full_windows = (await run_cached(window_added | dict(colvar_segment_state={})))[
                 "result"
             ]
@@ -520,6 +706,31 @@ def test_router(tmp_path):
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])
             )
+            meta = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_bias", case="periodic_reweight_resume"
+            )
+            initial_meta = tmp_path / meta["colvar"]["path"]
+            continued_meta = tmp_path / "next-meta.colvar"
+            header = "#! FIELDS time phi metad.rbias\n"
+            rbias = float(300 * 0.00831446261815324 * np.log(3))
+            initial_meta.write_text(f"{header}0 -90 0\n1 90 {rbias}\n")
+            continued_meta.write_text(f"{header}1 450 {rbias}\n2 -90 0\n3 90 {rbias}\n")
+            meta["colvar"]["path"] = str(initial_meta)
+            warm_meta = (await run_cached(meta))["result"]
+            longer = meta | dict(
+                time_range_ps=[0, 3],
+                colvar_segment_state=warm_meta["colvar_segment_state"],
+                colvar=dict(meta["colvar"], continuations=[str(continued_meta)]),
+            )
+            refreshed = (await run_cached(longer))["result"]
+            assert refreshed["source"]["duplicates_removed"] == 1
+            assert refreshed["source"]["reused_segments"] == 1
+            assert refreshed["probability_mass"] == pytest.approx([0.25, 0.75])
+            assert refreshed["weight_ess"] == pytest.approx(3.2)
+            continued_meta.write_text(
+                continued_meta.read_text().replace(f"1 450 {rbias}", "1 450 0")
+            )
+            assert "conflicting" in str((await run_cached(longer, expected="error"))["error"])
 
             thermo = dict(
                 time_ps=[1, 2, 3, 4, 5],
@@ -623,6 +834,7 @@ def test_router(tmp_path):
                     ],
                 )
             )
+            assert mixed_grids["common_observed_time_range_ps"] == [0, 4]
             assert [
                 row["hydrogen_residence"][0]["lag_correlations"]["lag_ps"][-1]
                 for row in mixed_grids["replicas"]
