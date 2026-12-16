@@ -456,6 +456,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             arguments["analysis_parameters"], arguments.get("mode") in {"preflight", "prepare"},
             arguments.get("axis_checks", {}), arguments.get("free_energy"),
             workers=arguments.get("workers", 1), reuse=arguments.get("reuse_observations", False),
+            input_sha256_by_point=arguments.get("input_sha256_by_point"),
         )
 
     if is_remote_backend(arguments.get("backend")):

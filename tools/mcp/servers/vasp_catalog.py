@@ -446,7 +446,19 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "axis_checks": {
                         "type": "object",
-                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings and max_additional_values per axis. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings, max_additional_values and input_sha256_by_point per axis. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                    },
+                    "input_sha256_by_point": {
+                        "type": "object",
+                        "description": "Bind every point in the primary convergence scan, including reference roles, to reviewed SHA-256 values for the four input files.",
+                        "additionalProperties": {
+                            "type": "object", "additionalProperties": False,
+                            "required": ["POSCAR", "INCAR", "KPOINTS", "POTCAR"],
+                            "properties": {
+                                name: {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+                                for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR")
+                            },
+                        },
                     },
                     "free_energy": {
                         "type": "object",
