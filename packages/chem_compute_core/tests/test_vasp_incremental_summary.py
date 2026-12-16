@@ -175,7 +175,9 @@ def test_thousand_directory_progress_stdio(tmp_path, record_property):
         path = directory / "OUTCAR"
         path.write_text(small + (" filler\n" * 500_000 if i == 0 else ""))
         paths.append(path)
-    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    evidence = tmp_path / "evidence"
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence)}
+    process = start_mcp_server("compute", env_overrides=env)
     try:
         initialize_mcp(process)
         assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
@@ -206,13 +208,19 @@ def test_thousand_directory_progress_stdio(tmp_path, record_property):
                 rows.extend(item["result"] for item in reply["result"]["items"])
             record_property(f"{phase}_seconds", perf_counter() - started)
             record_property(f"{phase}_source_bytes", sum(row["bytes_read"] for row in rows))
+            record_property(f"{phase}_checkpoint_read", sum(row["checkpoint_bytes_read"] for row in rows))
+            record_property(f"{phase}_checkpoint_written", sum(row["checkpoint_bytes_written"] for row in rows))
             record_property(f"{phase}_json_bytes", sum(sizes))
             return rows
 
         cold = poll("cold")
         assert all(row["complete_force_blocks"] == 1 for row in cold)
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
         warm = poll("warm", cold)
-        assert all(row["not_modified"] and row["bytes_read"] == 0 for row in warm)
+        assert all(row["not_modified"] and row["cursor_restored"] and row["bytes_read"] == 0 for row in warm)
         with paths[0].open("a") as output:
             output.write("Iteration 2( 1)\nTOTAL-FORCE\n-----\n0 0 0 0 0 1.25")
         partial = poll("partial", cold)
@@ -228,6 +236,176 @@ def test_thousand_directory_progress_stdio(tmp_path, record_property):
             **example, "arguments": {"path": str(paths[0])}, "fields": selected[-2:],
         })["result"]
         assert all(full[key] == updated[0][key] for key in selected[-2:])
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("kind,filename", [("outcar_summary", "OUTCAR"), ("oszicar", "OSZICAR")])
+def test_cross_process_cursor_recovers_final_record(tmp_path, kind, filename):
+    import os
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    path = tmp_path / filename
+    prefix = b" filler\n" * 100_000
+    if filename == "OUTCAR":
+        (tmp_path / "POSCAR").write_text("H\n1\n2 0 0\n0 2 0\n0 0 2\nH\n1\nSelective dynamics\nDirect\n0 0 0 T F F\n")
+        partial = (b"NIONS=1\nIteration 1( 1)\nEDIFF is reached\n"
+                   b"TOTAL-FORCE\n---\n0 0 0 1 2 3\n---\n"
+                   b"Iteration 2( 1)\nTOTAL-FORCE\n---\n0 0 0 2 4")
+        suffix = b" 5\n---\nfree energy TOTEN = -2 eV\n"
+        field = "total_energy_ev"
+    else:
+        prefix = b"\n" * 800_000 + b"       N        E            dE          d eps\n"
+        partial = b"DAV: 1 -1 1e-4 1e-4\n1 F= -1 E0= -1\nDAV: 1 -2 1e-4 1e-4\n2 F= -"
+        suffix = b"2 E0= -2\n"
+        field = "last_free_energy"
+    path.write_bytes(prefix + partial)
+    env = {"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+
+    def read(**options):
+        process = start_mcp_server("compute", env_overrides=env)
+        try:
+            initialize_mcp(process)
+            tool = f"vasp_parse_{kind}"
+            schema = call_mcp_tool(process, "chem_compute_list_tools", {
+                "server": "vasp", "tool": tool, "detail": "full",
+            })
+            assert "persistent_cursor" in schema["tools"][0]["inputSchema"]["properties"]
+            return call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "vasp", "tool": tool, "arguments": {
+                    "path": str(path), "incremental": True, "persistent_cursor": True, **options,
+                },
+            })["result"]
+        finally:
+            process.kill()
+            process.wait()
+
+    cold = read()
+    assert cold["cursor_persisted"] and cold["status"] == "partial"
+    assert cold["observed_at_unix_ns"] >= cold["source_modified_at_unix_ns"]
+    assert read(if_observation_version=cold["observation_version"])["bytes_read"] == 0
+    with path.open("ab") as stream:
+        stream.write(suffix)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resumed = list(pool.map(lambda _: read(), range(2)))
+    for row in resumed:
+        assert row["cursor_restored"] and row["read_strategy"] in {"append", "reuse"}
+        assert row["bytes_read"] < 4000 and row[field] == -2
+        if filename == "OUTCAR":
+            assert row["active_max_force_ev_per_ang"] == 2
+            assert row["complete_force_blocks"] == 2
+            assert not row["electronic_cycles"]["last_cycle_converged"]
+        else:
+            assert row["electronic_step_count"] == row["ionic_step_count"] == 2
+    if filename == "OSZICAR":
+        from pymatgen.io.vasp.outputs import Oszicar
+
+        independent = Oszicar(path)
+        assert [step["free_energy"] for step in resumed[0]["ionic_steps"]] == [
+            step["F"] for step in independent.ionic_steps
+        ]
+        assert resumed[0]["electronic_step_count"] == sum(map(len, independent.electronic_steps))
+    stamp = path.stat()
+    path.write_bytes(path.read_bytes().replace(b"-2", b"-3"))
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    rewritten = read()
+    assert rewritten["read_strategy"] == "rescan" and rewritten[field] == -3
+    path.write_bytes(b"1 F= -9\n" if filename == "OSZICAR" else b"free energy TOTEN = -9 eV\n")
+    assert read()[field] == -9
+    next((tmp_path / "evidence").rglob("*.json")).write_text("corrupt")
+    recovered = read()
+    assert not recovered["cursor_restored"] and recovered[field] == -9
+
+
+def test_batch_isolates_deadline_missing_file_and_retargeted_link(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="local_progress")
+    for name, energy in (("first", -1), ("second", -2)):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "OUTCAR").write_text(f"free energy TOTEN = {energy} eV\n")
+    link = tmp_path / "linked"
+    link.symlink_to(tmp_path / "first", target_is_directory=True)
+    missing = tmp_path / "missing"
+    slow = tmp_path / "slow"
+    slow.write_text("free energy TOTEN = -3 eV\n")
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")})
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })["tools"][0]
+        assert "parse_timeout_seconds" in schema["inputSchema"]["properties"]
+
+        def poll(timeout, version=None):
+            return call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": example["server"], "tool": example["tool"], "max_workers": 2,
+                "arguments": {k: v for k, v in example["arguments"].items() if k != "path"},
+                "batch": [
+                    {"id": "link", "arguments": {"path": str(link / "OUTCAR"), **(
+                        {"if_observation_version": version} if version else {}
+                    )}},
+                    {"id": "missing", "arguments": {"path": str(missing)}},
+                    {"id": "slow", "arguments": {"path": str(slow), "parse_timeout_seconds": timeout}},
+                ],
+            })["result"]
+
+        mixed = poll(1e-9)
+        assert mixed["unsuccessful_ids"] == ["missing", "slow"]
+        good, bad, timeout = [x["result"] for x in mixed["items"]]
+        assert good["total_energy_ev"] == -1
+        assert bad["blockers"] == ["incremental_source_missing"]
+        assert timeout["blockers"] == ["incremental_parser_timeout"]
+        version = good["observation_version"]
+        link.unlink()
+        link.symlink_to(tmp_path / "second", target_is_directory=True)
+        missing.write_text("free energy TOTEN = -4 eV\n")
+        rows = [x["result"] for x in poll(30, version)["items"]]
+        assert [row["total_energy_ev"] for row in rows] == [-2, -4, -3]
+        assert rows[0]["observation_version"] != version and not rows[0]["not_modified"]
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_readonly_neb_fixture_matches_pymatgen_stdio(tmp_path):
+    from pathlib import Path
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    fixture = (Path(__file__).resolve().parents[3] / "packages/chem_compute_vasp/src/chem_compute_vasp/"
+               "reference_fixtures/neb_project_qualification")
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="local_progress")
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        discovery = call_mcp_tool(process, "chem_compute_list_tools", {
+            "detail": "full", "selections": {"vasp": [example["tool"], "vasp_parse_neb"]},
+        })
+        assert discovery["status"] == "ok"
+        live = call_mcp_tool(process, "chem_compute_call_tool", {
+            **example, "arguments": {**example["arguments"], "path": str(fixture / "01/OUTCAR")},
+        })["result"]
+        observed = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "vasp", "tool": "vasp_parse_neb", "arguments": {"backend": "local", "workdir": str(fixture)},
+        })["result"]
+        from pymatgen.analysis.transition_state import NEBAnalysis
+        from pymatgen.io.vasp.inputs import Poscar
+        from pymatgen.io.vasp.outputs import Outcar
+
+        independent = NEBAnalysis.from_dir(fixture)
+        assert [image["final_energy_ev"] for image in observed["images"]] == pytest.approx(independent.energies)
+        assert live["max_force_ev_per_ang"] == pytest.approx(abs(independent.forces[1]))
+        assert live["total_energy_ev"] == pytest.approx(Outcar(fixture / "01/OUTCAR").final_fr_energy)
+        poscar = Poscar.from_file(fixture / "01/CONTCAR", check_for_potcar=False)
+        assert observed["images"][1]["structure"]["atom_count"] == len(poscar.structure)
+        assert live["electronic_cycles"]["cycles"] == 0 and not live["completed"]
+        assert not observed["scientific_qualification_performed"]
     finally:
         process.kill()
         process.wait()

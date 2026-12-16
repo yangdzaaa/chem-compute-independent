@@ -278,6 +278,7 @@ def outcar_collector(
     project_lattice_forces: bool = False,
     health_options: JsonDict | None = None,
     history_limit: int | None = None,
+    checkpoint: JsonDict | None = None,
 ):
     """Share one line parser between complete scans and local progress observations."""
     summary: JsonDict = {
@@ -305,6 +306,7 @@ def outcar_collector(
         "frequency_imaginary_mode_count": 0,
         "frequency_imaginary_modes_cm1": [],
     }
+    checkpoint_summary_fields = set(summary) | {"force_mask_warning"}
     timing: JsonDict = dict.fromkeys(_OUTCAR_TIMING_FIELDS.values())
     recent_electronic_seconds: deque[float] = deque(maxlen=20)
     loop_counts = {"LOOP": 0, "LOOP+": 0}
@@ -332,6 +334,17 @@ def outcar_collector(
     health = IonicHealth(health_options) if health_options is not None else None
     forces.track_positions = capture_relaxation_step or health is not None
     relaxation = RelaxationStep() if forces.track_positions or capture_initial_geometry else None
+    if checkpoint:
+        summary.update(checkpoint["summary"])
+        timing.update(checkpoint["timing"])
+        recent_electronic_seconds.extend(checkpoint["recent_electronic_seconds"])
+        loop_counts.update(checkpoint["loop_counts"])
+        loop_totals.update(checkpoint["loop_totals"])
+        frequency_modes.update((int(index), value) for index, value in checkpoint["frequency_modes"].items())
+        vars(cycles).update(checkpoint["cycles"])
+        vars(ionic_stop).update(checkpoint["ionic_stop"])
+        vars(forces).update(checkpoint["forces"])
+        tail, temperatures = checkpoint["tail"], checkpoint["temperatures"]
 
     def consume(text: str) -> None:
         nonlocal tail, temperatures
@@ -456,6 +469,14 @@ def outcar_collector(
         summary["ionic_stop"] = ionic_stop.result()
         summary["frequency_imaginary_mode_count"] = len(imaginary)
         summary["frequency_imaginary_modes_cm1"] = imaginary[:20]
+        if checkpoint is not None:
+            checkpoint.update(
+                summary={key: summary[key] for key in sorted(checkpoint_summary_fields & summary.keys())},
+                timing=timing, recent_electronic_seconds=list(recent_electronic_seconds),
+                loop_counts=loop_counts, loop_totals=loop_totals, frequency_modes=frequency_modes,
+                cycles=vars(cycles), ionic_stop=vars(ionic_stop), tail=tail, temperatures=temperatures,
+                forces={key: value for key, value in vars(forces).items() if key not in {"mask", "lattice"}},
+            )
         return summary
 
     return consume, snapshot
