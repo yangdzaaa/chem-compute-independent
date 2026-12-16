@@ -28,7 +28,8 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 AIMD_SCHEMA = "chem.compute.md.aimd-relabel.v1"
-DISAGREEMENT_VERSION = 1
+DISAGREEMENT_VERSION = 2
+FORCE_SCORING_CONVENTION = "raw_cartesian_ev_per_angstrom_in_input_atom_order"
 ENERGY_KINDS = {
     "potential_ev": "total_energy",
     "electronic_energy": "total_energy",
@@ -575,6 +576,7 @@ def _select_by_disagreement(
     diagnostics = {
         "model_sha256": shas,
         "scoring_version": DISAGREEMENT_VERSION,
+        "force_convention": FORCE_SCORING_CONVENTION,
         "eligible": len(eligible),
         "attempted_candidates": len(pool),
         "model_loads": 0,
@@ -587,7 +589,7 @@ def _select_by_disagreement(
         "excluded_near_duplicates": 0,
         "uncertainty_calibration": "not_assessed",
     }
-    scores = _disagreement_scores(pool, models, diagnostics, previous_scoring)
+    scores, raw_forces = _disagreement_scores(pool, models, diagnostics, previous_scoring)
     ranked = [
         {**row, "force_disagreement_ev_per_angstrom": scores[row["geometry_sha256"]]}
         for row in pool
@@ -660,7 +662,7 @@ def _select_by_disagreement(
         if len(selected) == limit:
             break
     diagnostics["selected_event_frames"] = event_count
-    return selected, diagnostics, scores
+    return selected, diagnostics, raw_forces
 
 
 def _disagreement_scores(pool, models, diagnostics, previous_scoring):
@@ -669,43 +671,68 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring):
     from chem_compute_ml.mlp_fitting import score_mlp_frames
 
     previous = previous_scoring or {}
+    geometries = {row["geometry_sha256"]: _geometry(row["geometry"]) for row in pool}
+    batches = {}
+    reused = Counter()
+    diagnostics.update(
+        reused_model_frame_predictions=0,
+        load_seconds=0.0,
+        inference_seconds=0.0,
+    )
+    for artifact, sha in models:
+        entries = previous.get(sha, {})
+        if not isinstance(entries, dict) or len(entries) > 64:
+            raise MlpError("mlp_relabel_cached_force_table_invalid", sha)
+        current = {}
+        pending = []
+        for key, geometry in geometries.items():
+            if key not in entries:
+                pending.append(key)
+                continue
+            forces = entries[key]
+            if (
+                not isinstance(forces, list)
+                or len(forces) != len(geometry.species)
+                or any(
+                    not isinstance(vector, list)
+                    or len(vector) != 3
+                    or any(
+                        type(value) not in {int, float} or not math.isfinite(value)
+                        for value in vector
+                    )
+                    for vector in forces
+                )
+            ):
+                raise MlpError("mlp_relabel_cached_force_invalid", f"{sha}/{key}")
+            current[key] = forces
+            reused[key] += 1
+        diagnostics["reused_model_frame_predictions"] += len(current)
+        if pending:
+            result = score_mlp_frames(artifact, sha, [geometries[key] for key in pending])
+            if "records" not in result:
+                raise MlpError(result.get("code", "relabel_model_load_failed"), sha)
+            diagnostics["model_loads"] += result["loads"]
+            diagnostics["load_seconds"] += result["load_seconds"]
+            diagnostics["inference_seconds"] += result["score_seconds"]
+            diagnostics["predictions_attempted"] += len(pending)
+            for key, entry in zip(pending, result["records"], strict=True):
+                if entry["status"] == "ok":
+                    current[key] = entry["forces_ev_per_angstrom"]
+                    diagnostics["predictions_evaluated"] += 1
+                else:
+                    code = entry["code"]
+                    failures = diagnostics["failures"]
+                    failures[code] = failures.get(code, 0) + 1
+        batches[sha] = current
+    diagnostics["reused_scored_candidates"] = sum(count == len(models) for count in reused.values())
     scores = {}
-    pending = []
+    ordered_batches = [batches[sha] for sha in sorted(batches)]
     for row in pool:
         key = row["geometry_sha256"]
-        if key in previous:
-            value = previous[key]
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or (not math.isfinite(value) or value < 0)
-            ):
-                raise MlpError("mlp_relabel_cached_score_invalid", key)
-            scores[key] = value
-        else:
-            pending.append(row)
-    diagnostics["reused_scored_candidates"] = len(scores)
-    if not pending:
-        return scores
-    geometries = [_geometry(row["geometry"]) for row in pending]
-    by_model = []
-    for model, sha in models:
-        result = score_mlp_frames(model, sha, geometries)
-        if "records" not in result:
-            raise MlpError(result.get("code", "relabel_model_load_failed"), sha)
-        diagnostics["model_loads"] += result["loads"]
-        by_model.append(result["records"])
-    for row, predictions in zip(pending, zip(*by_model, strict=True), strict=True):
-        diagnostics["predictions_attempted"] += len(predictions)
-        errors = Counter(item["code"] for item in predictions if item["status"] != "ok")
-        diagnostics["predictions_evaluated"] += len(predictions) - sum(errors.values())
-        if errors:
-            for code, count in errors.items():
-                diagnostics["failures"][code] = diagnostics["failures"].get(code, 0) + count
-            continue
-        forces = np.asarray([prediction["forces_ev_per_angstrom"] for prediction in predictions])
-        scores[row["geometry_sha256"]] = float(np.sqrt(np.mean(np.var(forces, axis=0))))
-    return scores
+        if all(key in batch for batch in ordered_batches):
+            forces = np.asarray([batch[key] for batch in ordered_batches])
+            scores[key] = float(np.sqrt(np.mean(np.var(forces, axis=0))))
+    return scores, batches
 
 
 def _same_trajectory_geometry(first, second, threshold):

@@ -288,7 +288,7 @@ freezing its bond. Early identity stopping is used only when requested/configure
 ```
 
 - To merge event neighborhoods with the disagreement plan below, pass the full JSON selection manifests from `md-analysis/md_analysis_aimd` (`select` with a pair or interface event). Attach each manifest's path and SHA-256, mother structure, trajectory and declared electronic state. Match the exported trajectory ID where available. Boundary candidates come first. AIMD event frames use at most `max_event_candidates` of the shared budget and retain their upstream frame IDs. Remaining slots go to scored disagreement windows. AIMD event geometry alone provides a DFT proposal. Where used, RMSD de-duplication spans the same mother structure with the same ordered species and cell. Rebind incomplete labels against the selected plan and check missing and rejected frame IDs.
-- When one segment or budget changes, set `reuse_scoring` to the prior plan's path and SHA-256. The same ordered models and runtime versions can reuse successful comparisons on exact geometries. The current plan rechecks holdouts, spacing, eligibility and budget. Read `reused_scored_candidates` and `predictions_attempted` in the comparison summary. For an incompatible or damaged prior plan, remove `reuse_scoring` and recompute from the intact sources. Pass `previous_plans` separately when previously proposed frames should be excluded.
+- When a frame, model or budget changes, set `reuse_scoring` to an original plan receipt and its independently retained SHA-256. Successful raw Cartesian forces are reusable for the same full model digest and exact ordered geometry under the same runtime and force convention. The planner loads each model with missing predictions once, rechecks eligibility and recomputes disagreement. Geometry and atom order changes require new predictions for that frame. Weights and model electronic state are bound by the model digest. Raw forces are in eV/Å without constraints. Label unit, reference and stress sign enter fit or validation provenance. Compare `reused_model_frame_predictions`, `model_loads`, `load_seconds`, `inference_seconds` and `source_read_seconds`. If the prior receipt is damaged or uses a different runtime or force convention, omit `reuse_scoring` to recompute from intact sources. Use a fresh evidence directory for a full rerun with the same request. Pass `previous_plans` separately to exclude frames previously proposed for labeling.
 
 ```json mcp=ml_train_mlp case=disagreement_plan
 {
@@ -310,6 +310,23 @@ freezing its bond. Early identity stopping is used only when requested/configure
       "trajectory_id": "<AIMD trajectory ID>",
       "electronic_state": {"charge": 0, "multiplicity": 1}
     }]
+  }
+}
+```
+
+- Call `ml-train/mlp_read_receipt` for raw force pages, which are ordered by model and geometry digest. Follow `next_offset` while retaining the original receipt digest. Read with `cold_read=true` to decode from the verified file. The default retains up to four decoded receipts of at most 1 MiB each and verifies the source bytes on every call. Restore the exact receipt bytes after a truncation, then repeat the same page.
+
+```json mcp=mlp_read_receipt case=scoring_forces
+{
+  "project_root": "<project root>",
+  "artifact_read_root": "<evidence directory>",
+  "cold_read": true,
+  "request": {
+    "operation": "inspect",
+    "receipt": {"path": "<plan receipt>", "sha256": "<plan receipt SHA-256>"},
+    "section": "scoring_forces",
+    "offset": 0,
+    "limit": 2
   }
 }
 ```
