@@ -130,6 +130,43 @@ def test_independent_optimized_geometry_and_frequency_assemble_one_qualified_ter
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_isotope_evidence_must_match_across_both_irc_directions(application, engine):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, engine)
+    for species in args["parameters"]["species"].values():
+        species["isotope_masses_amu"] = [12.0, 15.995, 2.014]
+    if engine == "gaussian":
+        masses = " AtmWgt= 12.0000000 15.9949146 2.0141018\n"
+    else:
+        masses = (
+            " NO LB ZA FRAG MASS X Y Z\n"
+            " 0 C 6.0000 0 12.000 0 0 0\n"
+            " 1 O 8.0000 0 15.999 0 0 0\n"
+            " 2 H 1.0000 0 2.014 0 0 0\n\n"
+        )
+    for source in root.glob("*.out"):
+        original = source.read_text()
+        source.write_text(masses + original)
+    report = service.execute(args)["result"]
+    assert report["status"] == "complete", report["conformers"]
+    assert report["conformers"][-1]["isotope_masses_amu"][-1] == pytest.approx(2.014, abs=0.001)
+    reverse = root / "reverse.out"
+    original = reverse.read_text()
+    reverse.write_text(original.replace("2.014", "1.008"))
+    failed = service.execute(args)["result"]
+    assert failed["conformers"][-1]["reason"] == "mapped_isotope_masses_mismatch"
+    assert failed["reactions"][0]["status"] == "blocked"
+    reverse.write_text(original[len(masses) :])
+    missing = service.execute(args)["result"]
+    assert missing["conformers"][-1]["reason"] == "printed_isotope_masses_required"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_concentration_reference_requires_the_printed_equivalent_pressure(application, engine):
     from scipy.constants import R, atm
 
