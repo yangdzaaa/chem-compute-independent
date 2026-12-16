@@ -3,6 +3,10 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - '.codex/skills/**'
+      - 'docs/MCP_PORTABLE_INSTALL.md'
+      - 'pyproject.toml'
+      - 'tools/codex_install.py'
       - 'tools/mcp/**'
       - 'tools/portable_install_smoke.py'
       - 'packages/**'

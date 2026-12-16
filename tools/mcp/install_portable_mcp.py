@@ -7,10 +7,13 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -34,12 +37,15 @@ import hashlib
 import json
 import os
 import runpy
+import stat
 import sys
+from functools import cache
 
 root = Path(__file__).resolve().parent
-verify_mode = sys.argv[1:] == ["--verify-install"]
+files_only = sys.argv[1:] == ["--verify-files"]
+verify_mode = files_only or sys.argv[1:] == ["--verify-install"]
 
-def fail(error_code, *, manifest_verified=False, installed_verified=False):
+def fail(error_code, *, manifest_verified=False, relative=None):
     if verify_mode:
         payload = {
             "status": "failed",
@@ -47,17 +53,22 @@ def fail(error_code, *, manifest_verified=False, installed_verified=False):
             "source_integrity_verified": False,
             "source_integrity_status": "not_checked",
             "manifest_integrity_verified": manifest_verified,
-            "installed_integrity_verified": installed_verified,
+            "installed_integrity_verified": False,
             "runtime_handshake_verified": False,
             "runtime_handshake_status": "not_checked",
         }
+        if relative is not None:
+            payload["affected_file"] = relative
         print(json.dumps(payload))
         print("installation_integrity_failed: " + error_code, file=sys.stderr)
         raise SystemExit(2)
-    raise SystemExit("installation_integrity_failed: " + error_code)
+    raise SystemExit("installation_integrity_failed: " + (relative or error_code))
 
 try:
-    manifest = json.loads((root / "install-manifest.json").read_text(encoding="utf-8"))
+    manifest_path = root / "install-manifest.json"
+    if manifest_path.is_symlink():
+        fail("manifest_unsafe_path")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 except FileNotFoundError:
     fail("manifest_missing")
 except (OSError, UnicodeError, json.JSONDecodeError):
@@ -79,31 +90,76 @@ if "schema_version" in manifest:
 if not isinstance(files, dict) or not files or "launch.py" not in files:
     fail("manifest_invalid_file_manifest", manifest_verified=True)
 
+runtime_files = {}
+@cache
+def safe_parent(path):
+    return path.resolve(strict=True) == path
+
 for relative, expected in files.items():
-    if not isinstance(relative, str) or not isinstance(expected, dict):
-        fail("manifest_invalid_file_manifest", manifest_verified=True)
+    if not isinstance(expected, dict) or not isinstance(expected.get("sha256"), str):
+        fail("manifest_invalid_file_manifest", manifest_verified=True, relative=relative)
     path = root / relative
     try:
         safe_path = (
-            not Path(relative).is_absolute()
-            and path.resolve() == path.absolute()
-            and path.resolve().is_relative_to(root)
-            and not path.is_symlink()
-            and path.is_file()
+            path.is_relative_to(root)
+            and path.relative_to(root).as_posix() == relative
+            and ".." not in path.parts
+            and stat.S_ISREG(path.lstat().st_mode)
+            and safe_parent(path.parent)
         )
-        matches = safe_path and hashlib.sha256(path.read_bytes()).hexdigest() == expected.get("sha256")
-    except OSError:
+        if safe_path:
+            with path.open("rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                matches = size == expected.get("bytes", size) and (
+                    hashlib.file_digest(handle, "sha256").hexdigest() == expected["sha256"]
+                )
+        else:
+            matches = False
+    except (OSError, RuntimeError, ValueError):
         matches = False
     if not matches:
-        if verify_mode:
-            fail("installed_file_integrity_failed", manifest_verified=True)
-        raise SystemExit("installation_integrity_failed: " + relative)
+        fail("installed_file_integrity_failed", manifest_verified=True, relative=relative)
+    if relative.endswith(".py"):
+        if relative.startswith("tools/mcp/"):
+            runtime_files[relative] = expected["sha256"]
+        elif relative.startswith("packages/") and Path(relative).parts[2:3] == ("src",):
+            runtime_files[relative.removeprefix("packages/")] = expected["sha256"]
+
+# Check the selectable package roots and files as well as the hashes supplied by the manifest.
+package_dirs = sorted((root / "packages").glob("*/src"))
+known_src = {
+    Path(*parts[:2])
+    for name in runtime_files
+    if (parts := Path(name).parts)[1:2] == ("src",)
+}
+for directory in package_dirs:
+    relative = directory.relative_to(root)
+    if relative.relative_to("packages") not in known_src:
+        fail("installed_package_not_in_manifest", manifest_verified=True, relative=relative.as_posix())
+
+try:
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as directory:
+            for entry in directory:
+                if entry.is_symlink() or (os.name == "nt" and Path(entry.path).is_junction()):
+                    fail("installed_file_integrity_failed", manifest_verified=True,
+                         relative=Path(entry.path).relative_to(root).as_posix())
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.name.lower().endswith((".py", ".pyc", ".pyo", ".so", ".pyd")):
+                    relative = Path(entry.path).relative_to(root).as_posix()
+                    if relative not in files:
+                        fail("installed_file_not_in_manifest", manifest_verified=True, relative=relative)
+except (OSError, RuntimeError, ValueError):
+    fail("installed_file_inventory_unavailable", manifest_verified=True)
 
 if verify_mode:
     import importlib
     try:
-        for dependency in ("mcp.server", "yaml", "jsonschema", "pydantic", "starlette", "uvicorn"):
-            importlib.import_module(dependency)
+        if not files_only:
+            for dependency in ("mcp.server", "yaml", "jsonschema", "pydantic", "starlette", "uvicorn"):
+                importlib.import_module(dependency)
     except ModuleNotFoundError as exc:
         print(json.dumps({
             "status": "failed",
@@ -119,15 +175,31 @@ if verify_mode:
             "verified_files": len(files),
         }))
         raise SystemExit(2)
+    except (ImportError, OSError) as exc:
+        print(json.dumps({
+            "status": "failed",
+            "error_code": "runtime_dependency_import_failed",
+            "dependency": dependency,
+            "exception_type": type(exc).__name__,
+            "source_integrity_verified": False,
+            "source_integrity_status": "not_checked",
+            "manifest_integrity_verified": True,
+            "installed_integrity_verified": True,
+            "runtime_imports_verified": False,
+            "runtime_handshake_verified": False,
+            "runtime_handshake_status": "not_checked",
+            "verified_files": len(files),
+        }))
+        raise SystemExit(2)
     print(json.dumps({
         "status": "ok",
-        "source_commit": manifest["source_commit"],
-        "source_tree_dirty": manifest["source_tree_dirty"],
+        "source_commit": manifest.get("source_commit"),
+        "source_tree_dirty": manifest.get("source_tree_dirty"),
         "source_integrity_verified": False,
         "source_integrity_status": "not_checked",
         "manifest_integrity_verified": True,
         "installed_integrity_verified": True,
-        "runtime_imports_verified": True,
+        "runtime_imports_verified": not files_only,
         "runtime_handshake_verified": False,
         "runtime_handshake_status": "not_checked",
         "verified_files": len(files),
@@ -136,7 +208,11 @@ if verify_mode:
 
 os.environ["CHEM_COMPUTE_INSTALL_ROOT"] = str(root)
 os.environ["CHEM_COMPUTE_REPO_ROOT"] = str(root)
-sys.path[:0] = [str(root / "tools" / "mcp"), str(root)] + [str(p) for p in sorted((root / "packages").glob("*/src"))]
+# Keep installed code immutable across starts and prevent cache files from outliving a release.
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(root / "tools" / "mcp"), str(root)] + [str(p) for p in package_dirs]
+from runtime_parity import remember_verified_runtime
+remember_verified_runtime(root / "tools" / "mcp", root / "packages", runtime_files)
 if sys.argv[1:2] == ["--workbench"]:
     sys.argv = [sys.argv[0], "--static-root", str(root / "apps" / "research_workbench"), *sys.argv[2:]]
     runpy.run_module("chem_compute_ops.workbench_runtime", run_name="__main__")
@@ -144,6 +220,8 @@ elif sys.argv[1:2] == ["--cli"]:
     sys.argv.pop(1)
     from chem_compute_cli.main import app
     app()
+elif sys.argv[1:] == ["--runtime-probe"]:
+    runpy.run_path(str(root / "tools" / "mcp" / "runtime_probe.py"), run_name="__main__")
 else:
     runpy.run_path(str(root / "tools" / "mcp" / "chem_mcp_server.py"), run_name="__main__")
 """
@@ -180,20 +258,21 @@ def _workbench_assets(source_root: Path) -> list[Path]:
     return paths
 
 
-def _copy_workbench(source_root: Path, destination_root: Path) -> None:
-    paths = _workbench_assets(source_root)
+def _copy_workbench(
+    source_root: Path, destination_root: Path, paths: list[Path], copy: Callable
+) -> None:
     destination = destination_root / "apps" / "research_workbench"
     destination.mkdir(parents=True)
     for path in paths:
         target = destination / path.relative_to(source_root / "apps" / "research_workbench")
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
+        copy(path, target)
 
 
-def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
+def _destination(install_root: Path) -> Path:
     root = install_root.expanduser().absolute()
-    if root.is_symlink() or root.exists():
-        raise ValueError("install_root_must_be_new: existing installations are never overwritten")
+    if root.is_symlink() or root.is_junction():
+        raise ValueError("install_root_must_not_be_symlink")
     root = root.resolve()
     if root.is_relative_to(SOURCE_ROOT) or SOURCE_ROOT.is_relative_to(root):
         raise ValueError("install_root_must_be_outside_source_repository")
@@ -201,19 +280,72 @@ def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
         raise ValueError(
             "installer_python_must_be_outside_source_repository: use an independent virtual environment"
         )
-    _workbench_assets(SOURCE_ROOT)
-    root.mkdir(parents=True)
-    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".*", "*.egg-info")
+    return root
+
+
+def _file_record(path: Path) -> dict:
+    with path.open("rb") as stream:
+        return {
+            "sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+            "bytes": os.fstat(stream.fileno()).st_size,
+        }
+
+
+def _copy_ignore(directory: str, names: list[str]) -> set[str]:
+    ignored = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".*", "*.egg-info")(
+        directory, names
+    )
+    for name in set(names) - ignored:
+        path = Path(directory) / name
+        metadata = path.lstat()
+        if (
+            not (stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode))
+            or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError(f"portable_source_unsafe:{path.relative_to(SOURCE_ROOT)}")
+    return ignored
+
+
+def _copy_source(path: Path, destination: Path, copy: Callable) -> None:
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f"portable_source_missing_or_unsafe:{path.relative_to(SOURCE_ROOT)}")
+    copy(path, destination)
+
+
+def _write_snapshot(root: Path, launch_root: Path) -> None:
+    workbench_assets = _workbench_assets(SOURCE_ROOT)
+    root.mkdir()
     requirements = {"mcp>=1.28.0,<2", "PyYAML>=6.0", "jsonschema>=4.23"}
     versions = {}
+    inventory = {}
+    buffer = memoryview(bytearray(256 * 1024))
+
+    def copy(path, destination):
+        # Record the source bytes during copying. The staged launcher checks the destination.
+        digest = hashlib.sha256()
+        size = 0
+        with open(path, "rb") as source, open(destination, "xb") as target:
+            while read := source.readinto(buffer):
+                data = buffer[:read]
+                digest.update(data)
+                size += target.write(data)
+        shutil.copystat(path, destination)
+        inventory[Path(destination).relative_to(root).as_posix()] = {
+            "sha256": digest.hexdigest(), "bytes": size,
+        }
+
     for package in sorted((SOURCE_ROOT / "packages").iterdir()):
-        if not (package / "src").is_dir():
+        package_metadata = package / "pyproject.toml"
+        source = package / "src"
+        if not package_metadata.exists() and not source.exists():
             continue
+        if source.resolve() != source or not source.is_dir() or not package_metadata.is_file():
+            raise ValueError(f"portable_package_incomplete:{package.name}")
         destination = root / "packages" / package.name
-        shutil.copytree(package / "src", destination / "src", ignore=ignore)
-        metadata = tomllib.loads((package / "pyproject.toml").read_text(encoding="utf-8"))
+        shutil.copytree(source, destination / "src", ignore=_copy_ignore, copy_function=copy)
+        _copy_source(package_metadata, destination / "pyproject.toml", copy)
+        metadata = tomllib.loads(package_metadata.read_text(encoding="utf-8"))
         versions[metadata["project"]["name"]] = metadata["project"]["version"]
-        shutil.copy2(package / "pyproject.toml", destination / "pyproject.toml")
         requirements.update(
             item
             for item in metadata["project"].get("dependencies", [])
@@ -227,21 +359,32 @@ def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
             declared_extra = (lock_root / f"{stem}.in").read_text(encoding="utf-8")
             if declared_extra.splitlines() != dependencies:
                 raise ValueError("portable_extra_lock_stale:" + stem)
-            shutil.copy2(lock_root / f"{stem}.lock", extras / f"{stem}.txt")
-    shutil.copytree(SOURCE_ROOT / "tools" / "mcp", root / "tools" / "mcp", ignore=ignore)
-    shutil.copy2(SOURCE_ROOT / "tools" / "design_kb.py", root / "tools" / "design_kb.py")
-    _copy_workbench(SOURCE_ROOT, root)
+            _copy_source(lock_root / f"{stem}.lock", extras / f"{stem}.txt", copy)
+    workspace_file = SOURCE_ROOT / "pyproject.toml"
+    if workspace_file.is_symlink():
+        raise ValueError("portable_source_missing_or_unsafe:pyproject.toml")
+    workspace = tomllib.loads(workspace_file.read_text(encoding="utf-8"))
+    expected = {
+        name for name, source in workspace["tool"]["uv"]["sources"].items()
+        if source.get("workspace") is True
+    }
+    if difference := expected.symmetric_difference(versions):
+        raise ValueError("portable_package_selection_mismatch:" + ",".join(sorted(difference)))
+    _copy_tree(SOURCE_ROOT / "tools" / "mcp", root / "tools" / "mcp", copy)
+    _copy_source(SOURCE_ROOT / "tools" / "design_kb.py", root / "tools" / "design_kb.py", copy)
+    _copy_workbench(SOURCE_ROOT, root, workbench_assets, copy)
     for directory in ("schemas", "fixtures"):
         if (SOURCE_ROOT / directory).is_dir():
-            shutil.copytree(SOURCE_ROOT / directory, root / directory, ignore=ignore)
+            _copy_tree(SOURCE_ROOT / directory, root / directory, copy)
     (root / "docs").mkdir()
     for name in ("MCP_USAGE.md", "MCP_PORTABLE_INSTALL.md", "advanced-molecular-analysis.md", "advanced-analysis-windows-handoff.md"):
-        shutil.copy2(SOURCE_ROOT / "docs" / name, root / "docs" / name)
+        _copy_source(SOURCE_ROOT / "docs" / name, root / "docs" / name, copy)
     reference = Path("docs/usage/VASP_INCAR_TAG_REFERENCE.md")
     (root / reference.parent).mkdir()
-    shutil.copy2(SOURCE_ROOT / reference, root / reference)
-    shutil.copytree(SOURCE_ROOT / ".codex" / "skills", root / "skills", ignore=ignore)
+    _copy_source(SOURCE_ROOT / reference, root / reference, copy)
+    _copy_tree(SOURCE_ROOT / ".codex" / "skills", root / "skills", copy)
     (root / "launch.py").write_text(LAUNCHER, encoding="utf-8")
+    inventory["launch.py"] = _file_record(root / "launch.py")
     declared = (SOURCE_ROOT / "tools" / "mcp" / "portable-requirements.in").read_text(
         encoding="utf-8"
     )
@@ -249,24 +392,27 @@ def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
         raise ValueError(
             "portable_dependency_lock_stale: regenerate portable-requirements.in and lock"
         )
-    shutil.copy2(
-        SOURCE_ROOT / "tools" / "mcp" / "portable-requirements.in", root / "requirements.in"
+    _copy_source(
+        SOURCE_ROOT / "tools" / "mcp" / "portable-requirements.in", root / "requirements.in", copy
     )
-    shutil.copy2(
-        SOURCE_ROOT / "tools" / "mcp" / "portable-requirements.lock", root / "requirements.txt"
+    _copy_source(
+        SOURCE_ROOT / "tools" / "mcp" / "portable-requirements.lock", root / "requirements.txt", copy
     )
-    shutil.copy2(SOURCE_ROOT / "tools" / "mcp" / "manage_portable_mcp.py", root / "manage.py")
+    _copy_source(
+        SOURCE_ROOT / "tools" / "mcp" / "manage_portable_mcp.py", root / "manage.py", copy
+    )
     for stem in ("gaussian-analysis", "visualization"):
-        shutil.copy2(
+        _copy_source(
             SOURCE_ROOT / "tools" / "mcp" / "portable-extras" / f"{stem}.lock",
             root / "requirements-extras" / f"{stem}.txt",
+            copy,
         )
     # This fragment belongs to the destination computer and never changes the global config.
     config = {
         "mcpServers": {
             "chem-compute": {
                 "command": sys.executable,
-                "args": ["-I", str((launch_root or root) / "launch.py")],
+                "args": ["-I", str(launch_root / "launch.py")],
             }
         }
     }
@@ -277,12 +423,10 @@ def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
-        dirty = (
-            subprocess.run(
-                ["git", "-C", str(SOURCE_ROOT), "diff", "--quiet"], check=False
-            ).returncode
-            != 0
-        )
+        dirty = bool(subprocess.check_output(
+            ["git", "-C", str(SOURCE_ROOT), "status", "--porcelain"],
+            stderr=subprocess.DEVNULL,
+        ))
     except (OSError, subprocess.CalledProcessError):
         commit, dirty = None, None
     manifest = {
@@ -291,51 +435,161 @@ def install(install_root: Path, *, launch_root: Path | None = None) -> Path:
         "source_commit": commit,
         "source_tree_dirty": dirty,
         "package_versions": versions,
-        "files": {
-            str(path.relative_to(root).as_posix()): {
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                "bytes": path.stat().st_size,
-            }
-            for path in sorted(root.rglob("*"))
-            if path.is_file()
-            and not any(part.startswith(".") for part in path.relative_to(root).parts)
-            and path.name != "mcp-config.json"
-        },
+        "files": dict(sorted(inventory.items())),
     }
     (root / "install-manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
+
+
+def _copy_tree(source: Path, target: Path, copy: Callable = shutil.copy2) -> None:
+    if source.resolve() != source or not source.is_dir():
+        raise ValueError(f"portable_source_missing_or_unsafe:{source.relative_to(SOURCE_ROOT)}")
+    shutil.copytree(source, target, ignore=_copy_ignore, copy_function=copy)
+
+
+def _verify_candidate(root: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-I", str(root / "launch.py"), "--verify-files"],
+        cwd=root, capture_output=True, text=True, timeout=120,
+        check=False,
+    )
+    try:
+        receipt = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        receipt = {}
+    if (
+        result.returncode
+        or not isinstance(receipt, dict)
+        or receipt.get("status") != "ok"
+        or receipt.get("installed_integrity_verified") is not True
+    ):
+        affected = receipt.get("affected_file") if isinstance(receipt, dict) else None
+        raise ValueError(
+            f"portable_candidate_integrity_failed:{affected or result.stderr.strip() or 'invalid_receipt'}"
+        )
+
+
+@contextmanager
+def _install_lock(root: Path):
+    """Serialize writers and release the lock automatically if an installer is interrupted."""
+    path = root.parent / f".{root.name}.install-lock"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("install_lock_unsafe")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "r+b") as stream:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("install_in_progress") from exc
+        yield
+
+
+def _publish_new(root: Path, launch_root: Path) -> Path:
+    if root.exists():
+        raise ValueError("install_root_must_be_new: existing installations are never overwritten")
+    backups = sorted(root.parent.glob(f".{root.name}.backup-*"))
+    if backups:
+        raise ValueError(f"install_recovery_required:{backups[0]}")
+    with tempfile.TemporaryDirectory(prefix=f".{root.name}.stage-", dir=root.parent) as directory:
+        staged = Path(directory) / "install"
+        _write_snapshot(staged, launch_root)
+        _verify_candidate(staged)
+        if root.exists() or root.is_symlink():
+            raise ValueError("install_root_must_be_new: install destination appeared during copy")
+        os.rename(staged, root)
     return root
+
+
+def install(install_root: Path) -> Path:
+    root = _destination(install_root)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with _install_lock(root):
+        return _publish_new(root, root)
+
+
+def _preserve_existing_resources(root: Path, staged: Path) -> None:
+    manifest_path = root / "install-manifest.json"
+    if manifest_path.is_symlink() or (root / "launch.py").is_symlink():
+        raise ValueError("install_root_not_managed_chem_compute_install")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, dict) or "launch.py" not in files:
+        raise ValueError("install_root_not_managed_chem_compute_install")
+    managed_dirs = {parent.as_posix() for name in files for parent in Path(name).parents}
+    config = root / "mcp-config.json"
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"install_root_unmanaged_resource:{name}")
+        if path in (config, manifest_path) or name in files:
+            if path.is_file():
+                continue
+            raise ValueError(f"install_root_unmanaged_resource:{name}")
+        if path.is_dir() and name in managed_dirs:
+            continue
+        # Older launchers generated bytecode in deployed Python packages.
+        cache = path if path.is_dir() else path.parent
+        if (
+            cache.name == "__pycache__"
+            and cache.parent.relative_to(root).as_posix() in managed_dirs
+            and (path.is_dir() or path.suffix == ".pyc")
+        ):
+            continue
+        raise ValueError(f"install_root_unmanaged_resource:{name}")
+    if config.is_file():
+        shutil.copy2(config, staged / config.name)
 
 
 def install_overwrite(install_root: Path) -> Path:
     """Replace an existing managed Chem Compute install safely."""
 
-    root = install_root.expanduser().absolute()
-    if root.is_symlink():
-        raise ValueError("install_root_must_not_be_symlink")
+    root = _destination(install_root)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with _install_lock(root):
+        return _replace_managed_install(root)
+
+
+def _replace_managed_install(root: Path) -> Path:
     if not root.exists():
-        return install(root)
+        return _publish_new(root, root)
     if not root.is_dir():
         raise ValueError("install_root_must_be_directory")
     if not (root / "install-manifest.json").is_file() or not (root / "launch.py").is_file():
         raise ValueError("install_root_not_managed_chem_compute_install")
 
-    root = root.resolve()
-    if root.is_relative_to(SOURCE_ROOT) or SOURCE_ROOT.is_relative_to(root):
-        raise ValueError("install_root_must_be_outside_source_repository")
     with tempfile.TemporaryDirectory(prefix=f".{root.name}.stage-", dir=root.parent) as directory:
-        staged = install(Path(directory) / "install", launch_root=root)
+        staged = Path(directory) / "install"
+        _write_snapshot(staged, root)
+        _preserve_existing_resources(root, staged)
+        _verify_candidate(staged)
         backup = Path(tempfile.mkdtemp(prefix=f".{root.name}.backup-", dir=root.parent))
         backup.rmdir()
         os.replace(root, backup)
         try:
             os.replace(staged, root)
         except BaseException:
-            os.replace(backup, root)
+            try:
+                os.replace(backup, root)
+            except OSError as exc:
+                raise RuntimeError(f"install_recovery_required:{backup}") from exc
             raise
-        shutil.rmtree(backup)
+        shutil.rmtree(backup, onexc=_remove_readonly_backup)
     return root
+
+
+def _remove_readonly_backup(operation, path, error) -> None:
+    if os.name != "nt" or not isinstance(error, PermissionError) or Path(path).is_symlink():
+        raise error
+    os.chmod(path, stat.S_IWRITE)
+    operation(path)
 
 
 def main() -> None:

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -98,14 +101,344 @@ def test_installer_keeps_current_launcher_available_while_copying_update(tmp_pat
     (root / "install-manifest.json").write_text("{}")
     (root / "launch.py").write_text("old launcher")
 
-    def interrupted_copy(_staged_root, **_kwargs):
+    def interrupted_copy(_staged_root, _launch_root):
         assert (root / "launch.py").read_text() == "old launcher"
         raise OSError("copy interrupted")
 
-    monkeypatch.setattr(installer, "install", interrupted_copy)
+    monkeypatch.setattr(installer, "_write_snapshot", interrupted_copy)
     with pytest.raises(OSError, match="copy interrupted"):
         installer.install_overwrite(root)
     assert (root / "launch.py").read_text() == "old launcher"
+
+
+def test_install_retries_after_disk_full_without_publishing_partial_copy(tmp_path, monkeypatch):
+    import errno
+
+    installer = importlib.import_module("install_portable_mcp")
+    root = tmp_path / "试验 install"
+    real_write = installer._write_snapshot
+
+    def interrupted_copy(staged, _launch_root):
+        staged.mkdir()
+        (staged / "partial").touch()
+        raise OSError(errno.ENOSPC, "simulated disk full")
+
+    with monkeypatch.context() as context:
+        context.setattr(installer, "_write_snapshot", interrupted_copy)
+        with pytest.raises(OSError, match="disk full"):
+            installer.install(root)
+        assert not root.exists() and not list(tmp_path.glob(".*.stage-*"))
+    assert installer._write_snapshot is real_write
+    assert installer.install(root) == root.resolve()
+    assert (root / "launch.py").is_file()
+
+
+def test_overwrite_preserves_local_config_and_recovers_swap_failures(tmp_path, monkeypatch):
+    installer = importlib.import_module("install_portable_mcp")
+    root = installer.install(tmp_path / "update")
+    launcher = root / "launch.py"
+    original = launcher.read_bytes()
+    config = root / "mcp-config.json"
+    config.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    user_file = root / "user-data.txt"
+    user_file.write_text("must stay")
+    with pytest.raises(ValueError, match=r"install_root_unmanaged_resource:user-data\.txt"):
+        installer.install_overwrite(root)
+    assert user_file.read_text() == "must stay" and launcher.read_bytes() == original
+    user_file.unlink()
+
+    real_write = installer._write_snapshot
+
+    def corrupted_candidate(staged, launch_root):
+        real_write(staged, launch_root)
+        path = staged / "tools" / "mcp" / "mcp_identity.py"
+        before = path.read_bytes()
+        path.write_bytes(b" " + before[1:])  # keep the length identical
+
+    with monkeypatch.context() as context:
+        context.setattr(installer, "_write_snapshot", corrupted_candidate)
+        with pytest.raises(ValueError, match="portable_candidate_integrity_failed"):
+            installer.install_overwrite(root)
+    assert launcher.read_bytes() == original
+
+    original_replace = os.replace
+
+    def failed_rename(source, target):
+        if source.name == "install":
+            raise OSError("injected publication failure")
+        original_replace(source, target)
+
+    with monkeypatch.context() as context:
+        context.setattr(installer.os, "replace", failed_rename)
+        with pytest.raises(OSError, match="injected publication failure"):
+            installer.install_overwrite(root)
+    assert launcher.read_bytes() == original
+    assert not list(tmp_path.glob(".*.backup-*"))
+    installer.install_overwrite(root)
+    assert config.read_text() == '{"mcpServers": {}}\n'
+
+
+def test_managed_installer_lock_rejects_another_process_and_allows_retry(tmp_path):
+    installer = importlib.import_module("install_portable_mcp")
+    target = tmp_path / "concurrent install"
+    command = [sys.executable, str(ROOT / "tools/mcp/install_portable_mcp.py"),
+               "--install-root", str(target)]
+    with installer._install_lock(target):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        assert result.returncode != 0 and "install_in_progress" in result.stderr
+        assert not target.exists()
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=15, check=True)
+    assert Path(json.loads(completed.stdout)["install_root"]) == target.resolve()
+
+
+def test_launcher_rejects_unlisted_modules_and_package_roots(tmp_path):
+    installer = importlib.import_module("install_portable_mcp")
+    root = installer.install(tmp_path / "inventory")
+    command = [sys.executable, "-I", str(root / "launch.py"), "--verify-install"]
+
+    def error(code, relative):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 2, result.stderr
+        payload = json.loads(result.stdout)
+        assert payload["error_code"] == code and payload["affected_file"] == relative
+
+    shadow_module = root / "yaml.py"
+    shadow_module.touch()
+    error("installed_file_not_in_manifest", "yaml.py")
+    shadow_module.unlink()
+    (root / "packages/extra/src").mkdir(parents=True)
+    error("installed_package_not_in_manifest", "packages/extra/src")
+    (root / "packages/extra/src").rmdir()
+    required = root / "skills/chem-real-compute-orchestration/references/methods.md"
+    required.unlink()
+    error("installed_file_integrity_failed", required.relative_to(root).as_posix())
+
+
+def test_install_integrity_is_separate_from_dependency_and_readonly_checks(tmp_path):
+    installer = importlib.import_module("install_portable_mcp")
+    home = tmp_path / "isolated"
+    home.mkdir()
+    root = installer.install(home / "dependency check")
+    launcher = root / "launch.py"
+    asset = root / "requirements.txt"
+    mode = asset.stat().st_mode
+    asset.chmod(0o444)
+    try:
+        def verify(*args):
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", str(launcher), *args],
+                capture_output=True, text=True, timeout=15,
+            )
+            return result.returncode, json.loads(result.stdout)
+
+        code, files = verify("--verify-files")
+        assert code == 0 and files["installed_integrity_verified"]
+        assert not files["runtime_imports_verified"]
+        code, missing = verify("--verify-install")
+        assert code == 2 and missing["installed_integrity_verified"]
+        assert missing["error_code"] == "runtime_dependency_missing"
+        assert missing["missing_dependency"] == "mcp"
+    finally:
+        asset.chmod(mode)
+
+
+def test_install_recovers_from_interrupted_exchange_without_replacing_backup(tmp_path):
+    installer = importlib.import_module("install_portable_mcp")
+    root = installer.install(tmp_path / "replace")
+    backup = root.with_name(".replace.backup-fixture")
+    root.rename(backup)
+    with pytest.raises(ValueError, match="install_recovery_required"):
+        installer.install_overwrite(root)
+    with pytest.raises(ValueError, match="install_recovery_required"):
+        installer.install(root)
+    assert not root.exists() and (backup / "launch.py").is_file()
+    backup.rename(root)
+    assert installer.install_overwrite(root) == root
+
+
+def test_install_discards_source_link_instead_of_copying_external_data(tmp_path, monkeypatch):
+    installer = importlib.import_module("install_portable_mcp")
+    source = tmp_path / "source"
+    source.mkdir()
+    external = tmp_path / "outside.txt"
+    external.write_text("user data")
+    try:
+        (source / "linked.txt").symlink_to(external)
+    except OSError:
+        pytest.skip("filesystem cannot create symlinks")
+    monkeypatch.setattr(installer, "SOURCE_ROOT", source)
+    selected = tmp_path / "selected"
+    with pytest.raises(ValueError, match=r"portable_source_unsafe:linked\.txt"):
+        installer._copy_tree(source, selected)
+    assert not selected.exists() and external.read_text() == "user data"
+
+
+def test_installed_chon_replays_descriptor_training_after_restart(tmp_path):
+    import asyncio
+
+    from mcp.client.stdio import stdio_client
+    from test_electronic_adsorption import inputs
+
+    from mcp import ClientSession, StdioServerParameters
+
+    pytest.importorskip("sklearn")
+    installer = importlib.import_module("install_portable_mcp")
+    snapshot = installer.install(tmp_path / "已安装 CHON")
+    project, evidence = tmp_path / "project", tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    env = clean_environment()
+    env.pop("PYTHONPATH", None)
+    env.update(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(evidence))
+    params = StdioServerParameters(
+        command=sys.executable, args=["-I", str(snapshot / "launch.py")], env=env, cwd=str(project)
+    )
+    producer, consumer = "sumo_band_dos_render", "ml_train_evaluate_predictions"
+
+    async def invoke(session, server, tool, arguments):
+        reply = await session.call_tool(
+            "chem_compute_call_tool", dict(server=server, tool=tool, arguments=arguments)
+        )
+        assert not reply.isError
+        assert len(reply.content) == 1 and reply.content[0].type == "text"
+        payload = reply.structuredContent
+        assert json.loads(reply.content[0].text) == payload
+        assert payload["handler_executed"], payload
+        return payload["result"]
+
+    async def exercise():
+        retained = {}
+        training_request = None
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            domains = await session.call_tool("chem_compute_list_servers", {})
+            assert {"electronic-post", "ml-train"} <= set(domains.structuredContent["servers"])
+            discovery = await session.call_tool(
+                "chem_compute_list_tools",
+                {"selections": {"electronic-post": [producer], "ml-train": [consumer]}, "detail": "full"},
+            )
+            assert {row["canonical_name"] for row in discovery.structuredContent["tools"]} == {
+                producer, consumer
+            }
+            for element in "CHON":
+                folder = project / element
+                folder.mkdir()
+                request = inputs(folder, element)
+                data = await invoke(session, "electronic-post", producer, request)
+                study = data["adsorption_study"]
+                assert [row["delta_e_ev"] for row in study["observations"]] == [-1, -2, -3, -4]
+                matrix, dataset = data["feature_matrix"], data["dataset"]
+                training = {
+                    "operation": "matrix_regression_v1",
+                    "feature_matrix": matrix,
+                    "dataset": dataset,
+                    "adsorption_study": study,
+                    "folds": 2,
+                    "seed": 3,
+                    "trees": 8,
+                    "export_model": True,
+                }
+                outcome = await invoke(
+                    session, "ml-train", consumer, {"project_root": str(project), "request": training}
+                )
+                receipt = outcome["receipt"]
+                assert all(
+                    fold["train_groups"] == fold["test_groups"] == 2 for fold in receipt["folds"]
+                )
+                retained[element] = (receipt, matrix, dataset)
+                if element == "H":
+                    training_request = training
+                    # Reproduce the cross-group geometry collision that broke the earlier CHON test.
+                    sample = request["dos_batch"]["samples"][1]
+                    paths = request["dataset"]["files"]
+                    position = folder / sample["evidence"]["structure"]["path"]
+                    original_position = position.read_text(encoding="utf-8")
+                    originals = []
+                    try:
+                        for ref in [sample, paths["2"]["energy"]["clean"]]:
+                            output = folder / ref["path"]
+                            before = output.read_bytes()
+                            originals.append((ref, output, before, ref["source_sha256"]))
+                            changed = before.replace(b"Co", b"Fe").replace(
+                                b"<v>4 0 0</v><v>0 4 0</v>", b"<v>0 4 0</v><v>-4 0 0</v>"
+                            )
+                            output.write_bytes(changed)
+                            ref["source_sha256"] = hashlib.sha256(changed).hexdigest()
+                        position.write_text(
+                            original_position.replace("Co", "Fe").replace(
+                                "4 0 0\n0 4 0\n", "0 4 0\n-4 0 0\n"
+                            ),
+                            encoding="utf-8",
+                        )
+                        collision = await invoke(session, "electronic-post", producer, request)
+                        changed_study = collision["adsorption_study"]
+                        assert any(
+                            "cross_group_same_adsorbed_geometry" in blocker
+                            for blocker in changed_study["ml_handoff"]["blockers"]
+                        )
+                        refused = await invoke(session, "ml-train", consumer, {
+                            "project_root": str(project),
+                            "request": {**training, "adsorption_study": changed_study},
+                        })
+                        assert "receipt" not in refused
+                    finally:
+                        for ref, output, before, digest in originals:
+                            output.write_bytes(before)
+                            ref["source_sha256"] = digest
+                        position.write_text(original_position, encoding="utf-8")
+                    restored = await invoke(session, "electronic-post", producer, request)
+                    assert restored["adsorption_study"] == study
+                    source = request["dataset"]["files"]["1"]["energy"]
+                    source["clean"] = request["dataset"]["files"]["2"]["energy"]["clean"]
+                    broken = await invoke(session, "electronic-post", producer, request)
+                    refused = await invoke(session, "ml-train", consumer, {
+                        "project_root": str(project),
+                        "request": {**training, "adsorption_study": broken["adsorption_study"]},
+                    })
+                    assert "receipt" not in refused
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            for receipt, matrix, dataset in retained.values():
+                replay = {
+                    "operation": "predict_grouped_v1", "feature_matrix": matrix,
+                    "dataset": dataset, "artifact": receipt["artifact"],
+                    "expected_sha256": receipt["artifact_sha256"],
+                }
+                checked = await invoke(
+                    session, "ml-train", consumer, {"project_root": str(project), "request": replay}
+                )
+                assert checked["receipt"]["predictions"] == receipt["export_check"]
+
+        # Suppress only the optional dependency in a child process. Use the actual launcher.
+        blocked_import = """
+import runpy, sys
+class MissingSklearn:
+    def find_spec(self, name, path=None, target=None):
+        if name == "sklearn" or name.startswith("sklearn."):
+            raise ModuleNotFoundError("sklearn disabled for this test", name="sklearn")
+sys.meta_path.insert(0, MissingSklearn())
+sys.argv[:] = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        without_optional = params.model_copy(update={
+            "args": ["-I", "-c", blocked_import, str(snapshot / "launch.py")],
+        })
+        async with stdio_client(without_optional) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+            assert "chem_compute_project_tasks" in {row.name for row in tools.tools}
+            availability = await session.call_tool(
+                "chem_compute_call_tool",
+                {
+                    "server": "ml-train",
+                    "tool": consumer,
+                    "arguments": {"project_root": str(project), "request": training_request},
+                },
+            )
+            assert "sklearn" in json.dumps(availability.structuredContent)
+            assert "receipt" not in (availability.structuredContent.get("result") or {})
+
+    asyncio.run(exercise())
 
 
 def test_missing_mlip_configuration_cannot_start_transport(monkeypatch: Any) -> None:
