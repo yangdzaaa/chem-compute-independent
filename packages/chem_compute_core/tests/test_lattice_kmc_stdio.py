@@ -1,8 +1,51 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 from test_kmc_router import _task
+
+
+def test_concurrent_stdio_pages_preserve_valid_checkpoint_when_one_copy_is_corrupted():
+    task = _task()
+    tool = "chem_compute_campaign_plan_followups"
+    task["handoff"]["document"]["lattice"]["shape"] = [128]
+    task["handoff"]["options"].update(event_budget=12)
+
+    def calls(requests):
+        process = start_mcp_server("compute")
+        try:
+            initialize_mcp(process)
+            return [
+                call_mcp_tool(process, tool, {"task": item}, index)
+                for index, item in enumerate(requests, 1)
+            ]
+        finally:
+            process.kill()
+            process.wait()
+
+    [partial] = calls([task])
+    assert partial["status"] == "partial"
+    checkpoint = json.loads(json.dumps(partial["required_followups"][0]["checkpoint"]))
+    task["handoff"]["checkpoint"] = checkpoint
+    task["handoff"]["options"].update(
+        event_budget=5000, detail="compact", row_limit=1, row_offset=1, include_checkpoint=True
+    )
+    corrupted = json.loads(json.dumps(task))
+    corrupted["handoff"]["checkpoint"]["replicas"][0]["state"].pop()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        clean_future = executor.submit(calls, [task, task])
+        damaged_future = executor.submit(calls, [corrupted, task])
+        first, warm = clean_future.result()
+        rejected, recovered = damaged_future.result()
+    assert rejected["status"] == "BLOCK"
+    assert "checkpoint_integrity_mismatch" in rejected["caveats"][0]
+    for result in (first, warm, recovered):
+        assert result["status"] == "ok"
+    expected = first["required_followups"][0]
+    assert expected["windows"]["production"]["coverage"][0]["state"] == "C"
+    assert warm["required_followups"][0]["checkpoint"] == expected["checkpoint"]
+    assert recovered["required_followups"][0]["windows"] == expected["windows"]
 
 
 def test_lattice_kmc_blocks_restart_between_stdio_processes():
@@ -82,11 +125,22 @@ def test_mkm_network_to_lattice_via_mcp_mass_and_rate_provenance():
     handoff = task["handoff"]
     doc = handoff["document"]
     doc["lattice"]["shape"] = [96]
+    doc["lattice"]["bonds"] = [{"basis": ["a", "a"], "offset": [1], "directed": True}]
     doc["seeds"] = [1, 9, 70, 99]
     doc["equilibration_s"] = 4.0
     doc["end_time_s"] = 12.0
     doc["track_exposure"] = ["adsorb"]
     handoff["options"].update(event_budget=10000)
+    handoff["options"]["diagnostics"] = {
+        "coordination": [
+            {
+                "central_site_type": "A",
+                "central_state": "C",
+                "orientation": "outgoing",
+                "neighbor": {"site_type": "A", "state": "C", "edge_kind": "nearest"},
+            }
+        ]
+    }
     context = dict(temperature_k=300.0, unit="eV", method_profile="test", reference_state="1bar")
 
     def species(formula, sites, activity=None):
@@ -148,6 +202,11 @@ def test_mkm_network_to_lattice_via_mcp_mass_and_rate_provenance():
             row for row in kmc["windows"]["production"]["coverage"] if row["state"] == "C"
         )
         assert abs(c_coverage["mean"] - mkm["coverage"]["C"]) < 0.03
+        [coordination] = kmc["windows"]["production"]["coordination"]
+        assert coordination["status"] == "sampled"
+        assert coordination["mean_neighbors_per_occupied_central_site"] == pytest.approx(
+            c_coverage["mean"], abs=0.065
+        )
         assert kmc["rates"][0]["forward_s_inv"] == 0.7 * mkm["rates"][0]["forward_s_inv"]
         assert kmc["rates"][0]["reverse_s_inv"] == mkm["rates"][0]["reverse_s_inv"]
         assert kmc["rates"][0]["provenance"]["reservoir_activity_exponents"] == {
@@ -162,15 +221,34 @@ def test_mkm_network_to_lattice_via_mcp_mass_and_rate_provenance():
             "seed_design": "common",
             "site_type": "A",
             "state": "C",
+            "exposure_rule": "adsorb",
+            "advance_samples": ["reference"],
             "samples": {
                 "reference": {"network": network, "source": "condition reference"},
                 "sample": {"network": sampled_network, "source": "sampled free energy"},
             },
         }
+        handoff["options"]["size_study"] = {
+            "larger": [{"shape": [128], "seeds": [10, 20, 30, 40]}],
+            "tolerance": {"coverage": 0.1, "pair_probability": 0.1, "tof_per_site_s": 1},
+        }
         request = {"task": task}
-        sampled = call_mcp_tool(process, "chem_compute_campaign_plan_followups", request, 3)
+        tool = "chem_compute_campaign_plan_followups"
+        partial = call_mcp_tool(process, tool, request, 3)
+        assert partial["status"] == "partial"
+        payload = partial["required_followups"][0]
+        assert payload["rate_study"]["sizes"][1]["samples"][1]["status"] == "pending"
+        handoff["options"]["rate_study"]["advance_samples"] = ["sample"]
+        original = payload["checkpoint"]
+        handoff["checkpoint"] = {**original, "cases": {}}
+        assert call_mcp_tool(process, tool, request, 6)["status"] == "BLOCK"
+        handoff["checkpoint"] = original
+        sampled = call_mcp_tool(process, tool, request, 7)
         assert sampled["status"] == "ok"
-        variation = sampled["required_followups"][0]["rate_study"]["variation"]
+        study = sampled["required_followups"][0]["rate_study"]
+        assert [row["shape"] for row in study["sizes"]] == [[96], [128]]
+        assert all(row["samples"][0]["events_this_call"] == 0 for row in study["sizes"])
+        variation = study["variation"]
         assert variation["sample_means"]["reference"] == pytest.approx(c_coverage["mean"])
         assert variation["sample_means"]["sample"] < variation["sample_means"]["reference"]
         assert variation["estimated_parameter_variance"] > 0
@@ -178,7 +256,9 @@ def test_mkm_network_to_lattice_via_mcp_mass_and_rate_provenance():
         invalid = call_mcp_tool(process, "chem_compute_campaign_plan_followups", request, 4)
         assert invalid["status"] == "BLOCK"
         assert "rate_sample_condition_or_network_mismatch:sample" in invalid["caveats"][0]
+        handoff.pop("checkpoint")
         handoff["options"].pop("rate_study")
+        handoff["options"].pop("size_study")
         doc["rules"][0]["roles"][0]["after"] = "*"
         blocked = call_mcp_tool(process, "chem_compute_campaign_plan_followups", {"task": batch}, 2)
         assert blocked["details"]["space"]["status"] == "BLOCK"

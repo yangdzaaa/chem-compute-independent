@@ -79,7 +79,9 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
         ):
             raise ValueError("lattice_size_checkpoint_case_identity_mismatch")
         checkpoints = value.cases
-    comparison_only = options.model_copy(update={"include_checkpoint": True, "detail": "summary"})
+    comparison_only = options.model_copy(
+        update={"include_checkpoint": True, "detail": "summary", "row_offset": 0}
+    )
     cases = []
     for index, (case, ckpt) in enumerate(zip(models, checkpoints, strict=True)):
         case_options = comparison_only
@@ -139,5 +141,5 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
         ],
     }
     if options.detail == "compact":
-        compact(result, options.row_limit, truncate_windows=True)
+        compact(result, options.row_limit, truncate_windows=True, row_offset=options.row_offset)
     return result
