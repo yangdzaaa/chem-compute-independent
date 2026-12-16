@@ -123,6 +123,8 @@ def dataset_groups(base, config, batch, survey, audit, missing):
 def survey_windows(root, config, batch, base, sources, audit, files):
     import numpy as np
 
+    from servers.electronic_dataset import grid_filename
+
     records = {}
     groups = defaultdict(list)
     blockers = []
@@ -155,7 +157,7 @@ def survey_windows(root, config, batch, base, sources, audit, files):
                         issues.append("invalid_fragment_names")
                         continue
                 for name in names:
-                    path = directory / name
+                    path = directory / grid_filename(directory, name)
                     if not path.is_file():
                         missing.append(str(path.relative_to(root)))
         if not src:

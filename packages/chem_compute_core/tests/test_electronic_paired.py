@@ -47,6 +47,8 @@ def paired_inputs(root):
 
 
 def test_reordered_equivalent_sites():
+    import numpy as np
+
     pair = load_mcp_module("servers.electronic_pairs")
     lattice = [[4, 0, 0], [1.2, 4, 0], [0.1, -0.2, 4]]
     clean = dict(
@@ -61,6 +63,12 @@ def test_reordered_equivalent_sites():
         ads, clean, [2], dict(clean_to_adsorbed=[3, 1], max_shift_angstrom=0.1)
     )
     assert shifts == [0, 0] and images[0] == [-1, 0, 0]
+    choice = dict(clean_to_adsorbed=[3, 1], max_shift_angstrom=0.1, allow_rigid_rotation=True)
+    rotated = dict(ads, lattice_angstrom=np.asarray(lattice) @ [[0, 1, 0], [-1, 0, 0], [0, 0, 1]])
+    assert pair.mapping(rotated, clean, [2], choice) == (shifts, images)
+    mirrored = dict(ads, lattice_angstrom=np.asarray(lattice) @ np.diag([-1, 1, 1]))
+    with pytest.raises(ValueError, match="improper_cell_rotation"):
+        pair.mapping(mirrored, clean, [2], choice)
     with pytest.raises(ValueError, match="displacement"):
         pair.mapping(ads, clean, [2], dict(clean_to_adsorbed=[1, 3], max_shift_angstrom=0.1))
 
@@ -136,6 +144,125 @@ def test_pair(tmp_path):
     assert b["errors"]["1"] == "substrate_mapping_not_bijective"
     assert b["records"]["2"]["changes"]["metal.bader_net"]["delta"] is None
     assert b["records"]["3"]["changes"] == a["paired_changes"]["records"]["3"]["changes"]
+
+
+def test_total_dos_pair_without_projection_or_energy_label(tmp_path):
+    import csv
+    import io
+    from xml.etree import ElementTree as ET
+
+    import numpy as np
+    from scipy.integrate import quad
+
+    args = paired_inputs(tmp_path)
+    sample = args["dos_batch"]["samples"][0]
+    args["dos_batch"].update(samples=[sample], window_ev=[-0.7, 0.8], near_fermi_ev=0.24)
+    config = args["dataset"]
+    config.pop("study")
+    config.update(
+        components=["locpot", "bader", "cohp"],
+        cell_dos_normalization="per_area",
+        dos_windows=[{"reference": "fermi", "window_ev": [-0.7, 0.8]}],
+    )
+    spec = config["files"]["1"]
+    config["files"] = {"1": spec}
+    energy = spec.pop("energy")
+    spec["pair"].update(clean=energy["clean"], material_id=energy["material_id"])
+    references = []
+    for entry, x, y, count in (
+        (spec["pair"]["clean"], [-1, -0.5, 0.2, 1], [1, 4, 1, 2], 1),
+        (sample, [-1, -0.1, 0.3, 1], [2, 1, 2, 4], 2),
+    ):
+        path = tmp_path / entry["path"]
+        root = ET.parse(path).getroot()
+        params = root.find(".//parameters")
+        params.find("i[@name='LORBIT']").text = "0"
+        rwigs = ET.SubElement(params, "v", {"name": "RWIGS", "type": "float"})
+        rwigs.text = " ".join(["-1"] * count)
+        dos = root.find(".//dos")
+        dos.remove(dos.find("partial"))
+        total = dos.find("total/array/set/set")
+        del total[:]
+        for e, d in zip(x, y, strict=True):
+            ET.SubElement(total, "r").text = f"{e} {d} 0"
+        path.write_bytes(ET.tostring(root))
+        entry["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        area = quad(np.interp, -0.7, 0.8, args=(x, y), points=x)[0]
+        near = quad(np.interp, -0.24, 0.24, args=(x, y), points=x)[0]
+        references.append((area / 16, near / 16))
+    result = load_mcp_module("servers.electronic_post").sumo_band_dos_render(args)
+    paired = result["paired_changes"]
+    assert not paired["errors"], paired
+    changes = paired["records"]["1"]["changes"]
+    for i, metric in enumerate(("states", "near_fermi_states")):
+        feature = changes[f"dos.cell.total.unpolarized.{metric}"]
+        assert feature["unit"] == "states/angstrom^2"
+        assert feature["delta"] == pytest.approx(references[1][i] - references[0][i])
+    assert changes["pdos_window.1.cell.total.unpolarized.states"]["delta"] == pytest.approx(
+        references[1][0] - references[0][0]
+    )
+    skipped = changes["dos.metal.s.unpolarized.states"]
+    assert skipped["delta"] is None
+    assert skipped["clean_reason"] == skipped["adsorbed_reason"] == "projection_missing"
+    assert changes["pdos_window.1.metal.s.unpolarized.states"]["delta"] is None
+    assert not result["dataset"]["csv"]
+    rows = list(csv.DictReader(io.StringIO(paired["csv"])))
+    row = next(r for r in rows if r["feature"] == "dos.cell.total.unpolarized.states")
+    assert float(row["delta"]) == changes[row["feature"]]["delta"]
+    assert all(None not in row for row in rows)
+
+
+def test_compressed_pair_grid_provenance_and_local_recovery(tmp_path):
+    import csv
+    import gzip
+    import io
+    import os
+
+    args = paired_inputs(tmp_path)
+    cfg = args["dataset"]
+    cfg.pop("study")
+    cfg.update(components=["bader", "chgdiff"], incremental=True, grid_profiles=True)
+    files = []
+    for key, entry in cfg["files"].items():
+        clean = tmp_path / entry["pair"]["directory"]
+        clean_xyz = f"clean\n1\n4 0 0\n0 4 0\n0 0 4\n{clean.name}\n1\nDirect\n0 0 0\n"
+        plain = tmp_path / key / "CHGDIFF"
+        path = plain.with_suffix(".gz")
+        path.write_bytes(gzip.compress(plain.read_bytes(), mtime=0))
+        plain.unlink()
+        (clean / "CHGDIFF.gz").write_bytes(
+            gzip.compress((clean_xyz + "\n1 1 2\n-2 2\n").encode(), mtime=0)
+        )
+        files.append(path)
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    cold = render(args)
+    pair = cold["paired_changes"]["records"]["1"]
+    feature = pair["changes"]["metal.chgdiff"]
+    assert feature["delta"] == pytest.approx(1 / 64)
+    assert (
+        pair["adsorbed_hashes"]["CHGDIFF.gz"] == hashlib.sha256(files[0].read_bytes()).hexdigest()
+    )
+    observations = list(csv.DictReader(io.StringIO(cold["dataset"]["observations_csv"])))
+    observed = next(
+        r for r in observations if r["sample_id"] == "1" and r["feature"] == "metal.chgdiff"
+    )
+    assert observed["source_sha256"] == pair["adsorbed_hashes"]["CHGDIFF.gz"]
+    path = files[0]
+    original = path.read_bytes()
+    stat = path.stat()
+    path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    damaged = render(args)["paired_changes"]
+    assert (
+        damaged["records"]["1"]["changes"]["metal.chgdiff"]["reason"]
+        == "compressed_grid_corrupt_or_truncated"
+    )
+    assert (
+        damaged["records"]["1"]["changes"]["metal.bader_net"] == pair["changes"]["metal.bader_net"]
+    )
+    assert damaged["records"]["2"] == cold["paired_changes"]["records"]["2"]
+    path.write_bytes(original)
+    assert render(args)["paired_changes"] == cold["paired_changes"]
 
 
 def test_spin_moment_volume_and_periodic_bond_pair(tmp_path):
@@ -246,7 +373,12 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
             {"reference": "fermi", "window_ev": [-0.5, 0.5]},
             {"reference": "vacuum_upper", "window_ev": [-5.8, -5.2]},
         ],
-        paired_training={"features": [signal, "work_function.upper"], "seed": 18, "folds": 2},
+        paired_training={
+            "features": [signal, "work_function.upper"],
+            "seed": 18,
+            "folds": 4,
+            "leave_out_by": "material_id",
+        },
         incremental=True,
         workers=3,
     )
@@ -321,6 +453,7 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         assert "receipt" in fitted, repr(fitted)
         receipt = fitted["receipt"]
         assert len({row["group"] for row in receipt["predictions"]}) == 4
+        assert all(row["held_out"] == row["material_id"] for row in receipt["predictions"])
         candidates = [{k: row[k] for k in ("sample_id", "values")} for row in request["rows"]]
         restored = ml(
             dict(

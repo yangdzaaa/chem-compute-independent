@@ -28,6 +28,15 @@ FILES = {
     "moments": ["OUTCAR"],
     "cohp": ["COHPCAR.lobster", "ICOHPLIST.lobster", "lobsterout"],
 }
+COMPRESSED_GRIDS = {"CHGCAR", "AECCAR0", "AECCAR2", "CHGDIFF", "ELFCAR", "LOCPOT"}
+
+
+def grid_filename(directory, name):
+    path = directory / name
+    gz = directory / (name + ".gz")
+    if name in COMPRESSED_GRIDS and not (path.exists() or path.is_symlink()) and gz.is_file():
+        return gz.name
+    return name
 
 
 def hashes(directory, names, incremental):
@@ -56,9 +65,9 @@ def match_positions(source, coords):
 
 def slab(path, source, options, sites=None):
     import numpy as np
-    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
+    from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
 
-    with path.open("rb") as stream:
+    with open_grid(path) as stream:
         structure, shape = read_grid_header(stream)
         verify_grid_structure(structure, source)
         reduced = reduce_grid(
@@ -399,7 +408,7 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
     from contextlib import ExitStack
 
     import numpy as np
-    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
+    from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
 
     from servers.electronic_survey import validate_fragment, validate_partition
 
@@ -407,17 +416,19 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
         raise ValueError("site_selection_required")
     parts = (spec or {}).get("density_parts", [])
     with ExitStack() as stack:
-        streams = [stack.enter_context(path.open("rb"))]
+        streams = [stack.enter_context(open_grid(path))]
         structure, shape = read_grid_header(streams[0])
         verify_grid_structure(structure, src)
         if parts:
             validate_partition(structure, parts)
         for part in parts:
-            stream = stack.enter_context((path.parent / part["file"]).open("rb"))
+            stream = stack.enter_context(open_grid(path.parent / part["file"]))
             fragment, grid = read_grid_header(stream)
             validate_fragment(structure, fragment, part["atoms"])
             if grid != shape:
                 if spec.get("grid_policy") == "periodic_fourier":
+                    if path.suffix.lower() == ".gz" or any(p["file"].lower().endswith(".gz") for p in parts):
+                        raise ValueError("compressed_grid_requires_exact_shape")
                     return resampled_site_grid(path, src, sites, component, tolerance, spec)
                 raise ValueError("grid_shape_mismatch")
             streams.append(stream)
@@ -778,7 +789,11 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     from servers.electronic_survey import grid_names
 
                     names = grid_names(spec)
+                if component in {"locpot", "elf", "chgdiff"} and not static:
+                    names = [grid_filename(directory, name) for name in names]
+                if component == "chgdiff" and "density_parts" in spec:
                     record["density_files"] = names
+                record.setdefault("component_files", {})[component] = names
                 before, stamps = hashes(directory, names, config.get("incremental", False))
                 record["hashes"].update(before)
                 if any(spec.get("sha256", {}).get(n, v).lower() != v for n, v in before.items()):
@@ -1035,6 +1050,10 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             feature_source,
             material_dataset,
             survey,
+            {
+                key: dict(zip(export["feature_columns"], reasons, strict=True))
+                for key, reasons in zip(matrix["samples"], matrix["missing_reasons"], strict=True)
+            },
         )
         summary["pairs"] = paired["summary"]
         summary["disk_hits"] = cache.hits if cache else 0
@@ -1109,9 +1128,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 audit[key]["source_sha256"]
                 if component in ("dos", "bands", "occupied")
                 else audit[key]["hashes"].get(
-                    "CHGCAR"
-                    if component == "chgdiff" and "density_files" in audit[key]
-                    else FILES[component][0]
+                    audit[key].get("component_files", {}).get(component, FILES[component])[0]
                 )
             )
             writer.writerow(
@@ -1142,7 +1159,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                             for f in (
                                 audit[key].get("density_files", FILES["chgdiff"])
                                 if component == "chgdiff"
-                                else FILES.get(component, ())
+                                else audit[key].get("component_files", {}).get(component, FILES.get(component, ()))
                             )
                         },
                         sort_keys=True,

@@ -1,5 +1,8 @@
 """Bounded reduction of VASP volumetric data in x-fastest file order."""
 
+import gzip
+import zlib
+from contextlib import contextmanager
 from itertools import islice, product
 from math import prod
 
@@ -12,6 +15,33 @@ from chem_compute_core.project_field import (
 )
 
 BLOCK_POINTS = 65536
+MAX_EXPANDED_BYTES = 512_000_000
+
+
+class BoundedGridStream:
+    def __init__(self, stream):
+        self.stream = stream
+        self.expanded_bytes = 0
+
+    def readline(self, size=-1):
+        line = self.stream.readline(size)
+        self.expanded_bytes += len(line)
+        if self.expanded_bytes > MAX_EXPANDED_BYTES:
+            raise ValueError("expanded_grid_byte_limit")
+        return line
+
+
+@contextmanager
+def open_grid(path):
+    if path.suffix.lower() == ".gz":
+        try:
+            with gzip.open(path, "rb") as stream:
+                yield BoundedGridStream(stream)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise ValueError("compressed_grid_corrupt_or_truncated") from exc
+    else:
+        with path.open("rb") as stream:
+            yield stream
 
 
 def read_grid_header(stream):

@@ -8,6 +8,23 @@ import math
 from urllib.parse import quote
 
 
+def cell_geometry(ads, clean, allow_rotation):
+    import numpy as np
+
+    a, b = (np.asarray(s["lattice_angstrom"], dtype=float) for s in (ads, clean))
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        raise ValueError("invalid_pair_cell")
+    if not np.allclose(a, b, atol=1e-5, rtol=0):
+        if not allow_rotation or not np.allclose(a @ a.T, b @ b.T, atol=1e-5, rtol=1e-8):
+            raise ValueError("clean_lattice_mismatch")
+        if np.linalg.det(a) * np.linalg.det(b) <= 0:
+            raise ValueError("improper_cell_rotation")
+    areas = [float(np.linalg.norm(np.cross(*cell[:2]))) for cell in (b, a)]
+    if min(areas) <= 0 or min(abs(np.linalg.det(cell)) for cell in (b, a)) <= 0:
+        raise ValueError("invalid_pair_cell")
+    return areas
+
+
 def mapping(ads, clean, atoms, pair):
     import numpy as np
     from pymatgen.core import Lattice
@@ -17,8 +34,7 @@ def mapping(ads, clean, atoms, pair):
         set(range(1, len(ads["symbols"]) + 1)) - set(atoms)
     ):
         raise ValueError("substrate_mapping_not_bijective")
-    if not np.allclose(ads["lattice_angstrom"], clean["lattice_angstrom"], atol=1e-5, rtol=0):
-        raise ValueError("clean_lattice_mismatch")
+    cell_geometry(ads, clean, pair.get("allow_rigid_rotation", False))
     lattice = Lattice(clean["lattice_angstrom"])
     shifts = []
     images = []
@@ -35,13 +51,43 @@ def mapping(ads, clean, atoms, pair):
     return shifts, images
 
 
-def one(root, batch, config, cache, ads, row, audit, units, components, render, ads_survey):
+def pair_method(source):
+    method = dict(source["method"])
+    radii = method.get("RWIGS")
+    # VASP prints inactive negative radii for every species even without projections.
+    # These entries do not define the total DOS basis.
+    if (
+        method.get("LORBIT") == 0
+        and isinstance(radii, list)
+        and radii
+        and all(isinstance(value, (int, float)) and value < 0 for value in radii)
+    ):
+        method.pop("RWIGS")
+        if not method.get("LDAU"):
+            method.pop("species_order", None)
+    return method
+
+
+def one(
+    root, batch, config, cache, ads, row, audit, units, components, render, ads_survey, ads_missing
+):
     key = ads["id"]
     spec = config["files"][key]
     pair = spec["pair"]
-    energy = spec["energy"]
+    energy = spec.get("energy", {})
+    if "clean" in pair and "clean" in energy and pair["clean"] != energy["clean"]:
+        raise ValueError("conflicting_clean_sources")
+    sample = pair.get("clean") or energy.get("clean")
+    material_id = pair.get("material_id") or energy.get("material_id")
+    if not sample or not material_id:
+        raise ValueError("clean_source_and_material_required")
+    if energy.get("material_id", material_id) != material_id:
+        raise ValueError("conflicting_pair_material_id")
     meta = spec["adsorption"]
-    if "adsorption" in audit["issues"] or "mapping" in audit["issues"]:
+    if (
+        audit["issues"].get("adsorption") not in (None, "site_label_unresolved")
+        or "mapping" in audit["issues"]
+    ):
         raise ValueError("adsorbed_site_conflict")
     if "static_evidence" in audit["issues"]:
         raise ValueError("adsorbed_static_evidence_unverified")
@@ -49,14 +95,38 @@ def one(root, batch, config, cache, ads, row, audit, units, components, render, 
     site = pair["site"]
     if sorted(ids) != sorted(set(range(1, len(ads["symbols"]) + 1)) - set(meta["atoms"])):
         raise ValueError("substrate_mapping_not_bijective")
-    mapped = [s for s in audit["resolved_sites"] if s["site"] == site and s["atoms"]]
-    if not mapped or any(j not in ids for j in mapped[0]["atoms"]):
-        raise ValueError("missing_or_unmapped_projection")
-    if any(s["atoms"] != mapped[0]["atoms"] for s in mapped):
+    declared = [s for s in batch["selections"] if s["site"] == site and s["orbital"] != "total"]
+    site_ids = []
+    selections = [dict(s) for s in batch["selections"] if s["orbital"] == "total"]
+    cell_sites = {s["site"] for s in selections}
+    for selection in declared:
+        selected = selection.get("atoms")
+        if selection.get("mapped"):
+            selected = ads.get("site_atoms", {}).get(site)
+        if selected is None and "element" in selection:
+            selected = [
+                i for i, symbol in enumerate(ads["symbols"], 1) if symbol == selection["element"]
+            ]
+        if selected is None:
+            selected = list(range(1, len(ads["symbols"]) + 1))
+        if not selected or any(i not in ids for i in selected):
+            continue
+        if selection.get("element") and any(
+            ads["symbols"][i - 1] != selection["element"] for i in selected
+        ):
+            continue
+        site_ids.append(selected)
+        selections.append(
+            dict(
+                site=site, atoms=[ids.index(i) + 1 for i in selected], orbital=selection["orbital"]
+            )
+        )
+    if site_ids and any(items != site_ids[0] for items in site_ids):
         raise ValueError("inconsistent_orbital_site_mapping")
-    before = [ids.index(j) + 1 for j in mapped[0]["atoms"]]
-    selections = [dict(site=site, atoms=before, orbital=s["orbital"]) for s in mapped]
-    sample = energy["clean"]
+    adsorbed_atoms = site_ids[0] if site_ids else []
+    before = [ids.index(j) + 1 for j in adsorbed_atoms]
+    if not selections:
+        raise ValueError("missing_or_unmapped_projection")
     cid = sample["id"]
     if sample["source_sha256"].lower() == ads["source_sha256"].lower():
         raise ValueError("duplicate_pair_source")
@@ -82,13 +152,15 @@ def one(root, batch, config, cache, ads, row, audit, units, components, render, 
         raise ValueError(result["errors"][0]["reason"])
     clean = result["sources"][0]
     shifts, images = mapping(ads, clean, meta["atoms"], pair)
+    areas = cell_geometry(ads, clean, pair.get("allow_rigid_rotation", False))
+    normalize = config.get("cell_dos_normalization", "per_cell")
     if any(
         s["method_issues"] or not s["electronic_converged"] or not s["ionic_converged"]
         for s in (ads, clean)
     ):
         raise ValueError("method_or_convergence_unconfirmed")
     if (
-        ads["method"] != clean["method"]
+        pair_method(ads) != pair_method(clean)
         or ads["corrections"] != clean["corrections"]
         or any(ads["potential_titles"].get(el) != t for el, t in clean["potential_titles"].items())
     ):
@@ -118,19 +190,31 @@ def one(root, batch, config, cache, ads, row, audit, units, components, render, 
         )
     changes = {}
     prefix = quote(site, safe="").replace(".", "%2E") + "."
+    cell_prefixes = tuple(
+        "dos." + quote(s, safe="").replace(".", "%2E") + ".total." for s in cell_sites
+    )
+    clean_missing = dict(zip(data["feature_columns"], data["missing_reasons"][0], strict=True))
     for name, unit in units.items():
         kind = components[name]
-        if not name.startswith((prefix, "dos." + prefix)) and kind not in (
-            "cohp",
-            "coop",
-            "locpot",
-            "bands",
+        cell_dos = name.startswith(cell_prefixes)
+        if (
+            not cell_dos
+            and not name.startswith((prefix, "dos." + prefix))
+            and kind
+            not in (
+                "cohp",
+                "coop",
+                "locpot",
+                "bands",
+            )
         ):
             continue
         value = row.get(name)
         original = data["rows"][0].get(name)
-        reason = audit["issues"].get(kind) or old["issues"].get(kind)
-        if data["feature_units"].get(name) != unit:
+        clean_reason = clean_missing.get(name) or old["issues"].get(kind)
+        ads_reason = ads_missing.get(name) or audit["issues"].get(kind)
+        reason = ads_reason or clean_reason
+        if name in data["feature_units"] and data["feature_units"][name] != unit:
             reason = reason or "unit_mismatch"
         elif value is None or original is None:
             reason = reason or (
@@ -174,20 +258,45 @@ def one(root, batch, config, cache, ads, row, audit, units, components, render, 
             actual = [current["indices"], current["translation"]]
             if actual not in ([endpoints, image], [endpoints[::-1], [-value for value in image]]):
                 reason = "bond_identity_mismatch"
+        if cell_dos and unit == "states" and normalize == "per_area":
+            original = None if original is None else original / areas[0]
+            value = None if value is None else value / areas[1]
+            unit = "states/angstrom^2"
         changes[name] = dict(
             clean=original,
             adsorbed=value,
             unit=unit,
             delta=None if reason else value - original,
             reason=reason,
+            clean_reason=clean_reason,
+            adsorbed_reason=ads_reason,
         )
     for name, change in window_changes(
         site,
         config.get("dos_windows", ()),
         ads_survey,
         result.get("survey", {}).get("records", {}).get(cid, {}),
+        expected=[(s["orbital"], channel) for s in declared for channel in ads["spin_channels"]],
+        vacuum_conflict=bool(
+            clean_static and clean_static["local_potential"] != ads_static["local_potential"]
+        ),
     ).items():
         changes[name] = change
+    for cell_site in sorted(cell_sites):
+        changes.update(
+            window_changes(
+                cell_site,
+                config.get("dos_windows", ()),
+                ads_survey,
+                result.get("survey", {}).get("records", {}).get(cid, {}),
+                expected=[("total", channel) for channel in ads["spin_channels"]],
+                areas=areas if normalize == "per_area" else None,
+                vacuum_conflict=bool(
+                    clean_static
+                    and clean_static["local_potential"] != ads_static["local_potential"]
+                ),
+            )
+        )
     if axis_check == "mapped_sign_reversal":
         for name, change in changes.items():
             spin_resolved = ".up." in name or ".down." in name or name.endswith((".up", ".down"))
@@ -195,18 +304,23 @@ def one(root, batch, config, cache, ads, row, audit, units, components, render, 
                 change.update(delta=None, reason="spin_channel_sign_alignment_unverified")
     clean_structure = data["source_checks"].get(cid, {}).get("structure", {})
     return dict(
-        material_id=energy["material_id"],
+        material_id=material_id,
         parent_id=meta["parent_id"],
         facet=pair["facet"],
         site=site,
         adsorbate=meta["species"],
         clean_atoms=before,
-        adsorbed_atoms=mapped[0]["atoms"],
+        adsorbed_atoms=adsorbed_atoms,
+        surface_area_angstrom2=areas,
+        cell_dos_normalization=normalize,
         clean_to_adsorbed=ids,
         shifts_angstrom=shifts,
         images=images,
         charge_residual_e=checks,
         changes=changes,
+        available_features=[
+            name for name, change in changes.items() if change["delta"] is not None
+        ],
         clean_sha256=clean["source_sha256"],
         adsorbed_sha256=ads["source_sha256"],
         clean_task_id=clean.get("task_id"),
@@ -216,6 +330,10 @@ def one(root, batch, config, cache, ads, row, audit, units, components, render, 
         static_evidence=[clean_static, ads_static],
         clean_hashes=old["hashes"],
         adsorbed_hashes=audit["hashes"],
+        expected_files={
+            "clean": old.get("component_files", {}),
+            "adsorbed": audit.get("component_files", {}),
+        },
         sampled_edges=[r.get("sampled_edges") for r in (old, audit)],
         fermi_ev=[clean["fermi_ev"], ads["fermi_ev"]],
         spin_alignment=axis_check,
@@ -235,12 +353,12 @@ def spin_alignment(clean, adsorbed, mapping, threshold):
     return "mapped_signs_observed" if products else "no_resolved_mapped_moments"
 
 
-def window_changes(site, windows, adsorbed, clean):
+def window_changes(site, windows, adsorbed, clean, *, expected, vacuum_conflict, areas=None):
     def index(record):
         return {
             (value["reference"], tuple(value["window_ev"]), value["orbital"], value["spin"]): value
             for value in record.get("moments", ())
-            if value["site"] == site and value["spin"]
+            if value["site"] == site
         }
 
     a, b = index(clean), index(adsorbed)
@@ -248,33 +366,46 @@ def window_changes(site, windows, adsorbed, clean):
     prefix = quote(site, safe="").replace(".", "%2E")
     for i, request in enumerate(windows, 1):
         selected = request["reference"], tuple(request["window_ev"])
-        for key in sorted(a.keys() | b.keys()):
-            if key[:2] != selected:
-                continue
-            clean_value, ads_value = a.get(key, {}), b.get(key, {})
-            reason = (
-                clean_value.get("reason")
-                or ads_value.get("reason")
-                or (None if clean_value and ads_value else "missing_orbital_or_spin_projection")
+        for orbital, spin in sorted(set(expected)):
+            key = (*selected, orbital, spin)
+            missing_spin = (*selected, orbital, None)
+            clean_value = a.get(key, a.get(missing_spin, {}))
+            ads_value = b.get(key, b.get(missing_spin, {}))
+            clean_reason = clean_value.get("reason") or (
+                None if clean_value else "missing_orbital_or_spin_projection"
             )
+            ads_reason = ads_value.get("reason") or (
+                None if ads_value else "missing_orbital_or_spin_projection"
+            )
+            reason = clean_reason or ads_reason
+            if not reason and request["reference"] != "fermi" and vacuum_conflict:
+                reason = "pair_potential_definition_mismatch"
             for metric, unit in (("states", "states"), ("center_ev", "eV"), ("width_ev", "eV")):
                 old, new = clean_value.get(metric), ads_value.get(metric)
                 missing = reason or (
                     None if old is not None and new is not None else "unavailable_side"
                 )
-                changes[f"pdos_window.{i}.{prefix}.{key[2]}.{key[3]}.{metric}"] = {
+                if areas and unit == "states":
+                    old = None if old is None else old / areas[0]
+                    new = None if new is None else new / areas[1]
+                    unit = "states/angstrom^2"
+                changes[f"pdos_window.{i}.{prefix}.{orbital}.{spin}.{metric}"] = {
                     "clean": old,
                     "adsorbed": new,
                     "delta": None if missing else new - old,
                     "unit": unit,
                     "reason": missing,
+                    "clean_reason": clean_reason,
+                    "adsorbed_reason": ads_reason,
                     **request,
                     "zero_ev": [clean_value.get("zero_ev"), ads_value.get("zero_ev")],
                 }
     return changes
 
 
-def compare(root, batch, config, cache, sources, rows, audit, units, components, render, survey):
+def compare(
+    root, batch, config, cache, sources, rows, audit, units, components, render, survey, missing
+):
     records = {}
     errors = {}
     out = io.StringIO(newline="")
@@ -307,6 +438,9 @@ def compare(root, batch, config, cache, sources, rows, audit, units, components,
             "zero_ev",
             "clean_hashes",
             "adsorbed_hashes",
+            "clean_reason",
+            "adsorbed_reason",
+            "surface_area_angstrom2",
         ]
     )
     for item, row in zip(batch["samples"], rows, strict=True):
@@ -326,6 +460,7 @@ def compare(root, batch, config, cache, sources, rows, audit, units, components,
                 components,
                 render,
                 (survey or {}).get("records", {}).get(key, {}),
+                missing[key],
             )
             records[key] = record
             for name, change in record["changes"].items():
@@ -340,11 +475,14 @@ def compare(root, batch, config, cache, sources, rows, audit, units, components,
                         json.dumps(change.get("zero_ev")),
                         json.dumps(record["clean_hashes"], sort_keys=True),
                         json.dumps(record["adsorbed_hashes"], sort_keys=True),
+                        change.get("clean_reason"),
+                        change.get("adsorbed_reason"),
+                        json.dumps(record["surface_area_angstrom2"]),
                     ]
                 )
         except Exception as exc:
             errors[key] = str(exc)[:160]
-            writer.writerow([key, *([None] * (len(fields) + 5)), errors[key], *([None] * 5)])
+            writer.writerow([key, *([None] * (len(fields) + 5)), errors[key], *([None] * 8)])
     content = out.getvalue()
     incomplete = len(errors) + sum(
         any(c["reason"] for c in r["changes"].values()) for r in records.values()
@@ -352,7 +490,14 @@ def compare(root, batch, config, cache, sources, rows, audit, units, components,
     return dict(
         records=records,
         errors=errors,
-        summary=dict(paired=len(records), incomplete=incomplete, errors=errors),
+        summary=dict(
+            paired=len(records),
+            incomplete=incomplete,
+            errors=errors,
+            available_features={
+                key: len(record["available_features"]) for key, record in records.items()
+            },
+        ),
         csv=content,
         sha256=hashlib.sha256(content.encode()).hexdigest(),
         reference="adsorbed minus clean; DOS windows use the declared origin in each state",
@@ -430,10 +575,11 @@ def training_handoff(paired, analysis, options, config, batch):
         )
     if len(contexts) > 1:
         blockers.append("mixed_pair_facet_adsorbate_or_site")
-    if (
-        len({tuple(row["values"]) for row in rows}) < 2
-        or len({row["material_id"] for row in rows}) < options["folds"]
-    ):
+    materials = {row["material_id"] for row in rows}
+    leave_material = options.get("leave_out_by") == "material_id"
+    if leave_material and (len(materials) < 3 or len(materials) != options["folds"]):
+        blockers.append("leave_material_out_requires_at_least_three_matching_folds")
+    if len({tuple(row["values"]) for row in rows}) < 2 or len(materials) < options["folds"]:
         blockers.append("insufficient_paired_training_variation_or_groups")
     recipe = {
         "features": conventions,
@@ -442,6 +588,7 @@ def training_handoff(paired, analysis, options, config, batch):
         "surface": config.get("surface"),
         "bond_window_ev": config.get("bond_window_ev"),
         "grid_policy": config.get("grid_policy", "exact"),
+        "cell_dos_normalization": config.get("cell_dos_normalization", "per_cell"),
         "dos_window_ev": batch["window_ev"],
         "near_fermi_ev": batch["near_fermi_ev"],
         "matrix_spin": batch.get("matrix_spin"),
@@ -469,6 +616,7 @@ def training_handoff(paired, analysis, options, config, batch):
             "rows": rows,
             "seed": options["seed"],
             "folds": options["folds"],
+            **({"leave_out_by": "material_id"} if leave_material else {}),
             "export_model": True,
         },
     }
