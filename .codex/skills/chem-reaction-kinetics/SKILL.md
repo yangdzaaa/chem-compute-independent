@@ -69,7 +69,7 @@ Discover the fit document by calling `chem_compute_campaign_plan_followups` dire
             {"id":"late","observable":{"kind":"coverage","species":"X*","unit":"amount_per_reference_site"},"time":{"mode":"instantaneous","end_s":1.0},"value":0.3827852665421718,"noise":{"model":"gaussian","sigma":0.005}}
           ]
         }],
-        "settings":{"starts":1,"holdout_intervals":true},
+        "settings":{"starts":1,"holdout_intervals":true,"profiles":[{"parameter":"barrier","values_ev":[-0.04,0.04],"refinement_steps":3}]},
         "output":{"detail":"full","include_checkpoint":true}
       }
     }
@@ -79,7 +79,13 @@ Discover the fit document by calling `chem_compute_campaign_plan_followups` dire
 
 On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.checkpoint` and a sufficient forward-solve budget for the next call. Keep the document and runtime identity matched. A completed checkpoint can be reopened with a different `output.detail`. On `BLOCK`, inspect `caveats` for invalid or missing input. A changed model, observation or incompatible checkpoint calls for a fresh fit and validation.
 
+To retain a bounded collection of integrations, set `output.forward_cache_entries` and request a checkpoint. For a revised fit, `output.reuse_forward_cache_only=true` reuses matching solver inputs and starts a new optimizer run. The cache requires a matching runtime and checksum. Clear the cache-only flag when resuming the revised fit's checkpoint. Compare `forward_solves` and `reused_forward_solves` to audit reuse.
+
 For research provide independently sourced holdout groups, a consistent network and energy standard state, each condition's temperature and reservoir activity or pressure standard, and both potential references and pH for CHE. Keep the exact observation order in a symmetric positive definite `observation_correlation` with a unit diagonal. The matrix describes standardized errors in the declared linear or natural-log spaces within a condition. State the TOF denominator and sampling window. Check provenance, `independent_validation`, `sensitivity`, parameter bounds, and `profiles`. A lower objective found in a profile requires reconsidering the main fit before replay. Read pointwise coverage and complete-condition joint checks under `holdout_interval_check` as diagnostics under the declared error model. A training-only example leaves independent validation absent and scientific qualification `not_assessed`.
+
+Use an observation's optional `conversion` to report a positive multiplicative unit conversion with a source, such as a factor of 100 to convert fractions to percent. Supply the observed value and Gaussian sigma in the reported unit, or the log-Gaussian sigma in natural-log space. Profile refinement subdivides resolved threshold brackets on both sides of the optimum. Inspect the reported attempts, failed neighbors and bound-limited edges. The identifiable combinations describe the local directions of the whitened sensitivity matrix in box-width-scaled parameter coordinates.
+
+To propagate converged bootstrap samples, set `settings.sample_replay` with known condition IDs, a sample count limit and a holdout weighted-RMSE limit. Inspect nonlinear empirical quantiles alongside the local intervals. With optional `sample_replay.lattice`, supply a lattice document with only open-network rate rules, the site-pool mapping, the event budget and named net products. The returned sample networks bind the fitted rates. Forward and lattice rankings use their separately reported observation windows. Finite-sample reversals and marginal extrapolation flags require sampling and applicability review. A partial lattice receipt contains a `resume_handoff` for the direct kMC operation.
 
 For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. Check the returned condition identity, forward and reverse rates, and site balance. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 

@@ -11,6 +11,7 @@ The optimizer replays its decisions using completed integrations before spending
 another solve. Completed checkpoints support either result view on later calls.
 """
 
+import json
 import math
 import sys
 from collections.abc import Callable, Mapping
@@ -21,6 +22,7 @@ import numpy as np
 import scipy
 from pydantic import ValidationError
 from scipy.optimize import least_squares
+from scipy.stats import chi2
 
 from .kinetics_inference_forward import (
     PredictionError,
@@ -31,6 +33,12 @@ from .kinetics_inference_forward import (
 )
 from .kinetics_inference_inputs import INPUT_VERSION, InferenceInput
 from .kinetics_inference_profiles import profile_specs, summarize_profile
+from .kinetics_inference_replay import (
+    extrapolation,
+    forward_sample,
+    lattice_sample,
+    summarize_samples,
+)
 from .kinetics_inference_uncertainty import (
     joint_prediction_check,
     observation_interval,
@@ -38,7 +46,7 @@ from .kinetics_inference_uncertainty import (
 )
 
 RESULT_VERSION = "chem.compute.kinetics-inference-result.v1"
-CHECKPOINT_VERSION = "chem.compute.kinetics-inference-checkpoint.v2"
+CHECKPOINT_VERSION = "chem.compute.kinetics-inference-checkpoint.v3"
 RUNTIME = {
     "optimizer": "SciPy least_squares TRF",
     "scipy": scipy.__version__,
@@ -52,6 +60,7 @@ RUNTIME = {
                 f"{__package__}.kinetics_inference_forward",
                 f"{__package__}.kinetics_inference_inputs",
                 f"{__package__}.kinetics_inference_profiles",
+                f"{__package__}.kinetics_inference_replay",
                 f"{__package__}.kinetics_inference_uncertainty",
             )
         }
@@ -69,7 +78,7 @@ class _Paused(Exception):
 
 
 class _Budget:
-    def __init__(self, limit, cancelled):
+    def __init__(self, limit, cancelled, cache_limit=0):
         if type(limit) is not int or limit < 1:
             raise ValueError("positive_integer_forward_solve_budget_required")
         self.limit = limit
@@ -77,6 +86,17 @@ class _Budget:
         self.used = 0
         self.cache = {}
         self.reused = 0
+        self.memo = {}
+        self.cache_limit = cache_limit
+
+    def memoize(self, key, result):
+        if not self.cache_limit:
+            return
+        if len(json.dumps(result, allow_nan=False)) > 65536:
+            return
+        self.memo[key] = result
+        if len(self.memo) > self.cache_limit:
+            del self.memo[next(iter(self.memo))]
 
     def check(self):
         if self.cancelled is not None and self.cancelled():
@@ -93,9 +113,14 @@ class _Budget:
         if key in self.cache:
             self.reused += 1
             return self.cache[key]
+        if key in self.memo:
+            self.reused += 1
+            self.cache[key] = self.memo[key]
+            return self.cache[key]
         self.forward()
         result = integrate()
         self.cache[key] = result
+        self.memoize(key, result)
         return result
 
 
@@ -172,6 +197,8 @@ def _assess(prepared, ids, parameters, values, budget):
                     ),
                     sigma_basis="natural_log"
                     if row.noise.model == "log_gaussian"
+                    else row.conversion.unit
+                    if row.conversion
                     else row.observable.unit,
                     weighted_residual=residual,
                     effective_sigma=row.noise.mean_sigma,
@@ -410,6 +437,14 @@ def _sensitivity(prepared, counts, specification, best, budget):
         weighted_jacobian_per_ev=jac.tolist(),
         box_width_scaled_singular_values=singular.tolist(),
         box_width_scaled_null_directions=directions[rank:].tolist(),
+        identifiable_combinations=[
+            dict(
+                normalized_direction=dict(zip(names, direction.tolist(), strict=True)),
+                coefficients_per_ev=dict(zip(names, (direction / widths).tolist(), strict=True)),
+                value=float(direction @ ((values - lower) / widths)),
+            )
+            for direction in directions[:rank]
+        ],
         rank=rank,
         parameter_count=len(names),
         rank_rtol=settings.rank_rtol,
@@ -471,7 +506,7 @@ def _holdout_condition_intervals(entry, parameters, settings, values, matrix, bu
             continue
         intervals[row.id] = dict(
             status="estimated",
-            unit=row.observable.unit,
+            unit=row.conversion.unit if row.conversion else row.observable.unit,
             gradient_in_error_space_per_ev=grad.tolist(),
             **result,
         )
@@ -681,7 +716,7 @@ def _fit_fold(prepared, training_groups, group, specification, sequence, budget,
 
 
 class _FitUnits:
-    def __init__(self, problem_hash, budget, checkpoint, callback):
+    def __init__(self, problem_hash, budget, checkpoint, callback, *, cache_only=False):
         self.header = dict(version=CHECKPOINT_VERSION, problem_sha256=problem_hash, runtime=RUNTIME)
         self.budget = budget
         self.callback = callback
@@ -690,13 +725,31 @@ class _FitUnits:
         self.active = None
         if checkpoint is not None:
             try:
-                payload = {name: checkpoint[name] for name in (*self.header, "records", "active")}
+                payload = {
+                    name: checkpoint[name]
+                    for name in (*self.header, "records", "active", "forward_cache")
+                }
                 if (
-                    any(payload[name] != value for name, value in self.header.items())
+                    any(
+                        payload[name] != value
+                        for name, value in self.header.items()
+                        if name != "problem_sha256" or not cache_only
+                    )
                     or checkpoint["sha256"] != digest(payload, stream=True)
                     or not isinstance(payload["records"], list)
+                    or not isinstance(payload["forward_cache"], list)
                 ):
                     raise ValueError("checkpoint_mismatch_or_corruption")
+                memo = payload["forward_cache"]
+                if len(memo) > 64 or any(
+                    not isinstance(pair, list)
+                    or len(pair) != 2
+                    or not isinstance(pair[0], str)
+                    or len(pair[0]) != 64
+                    or not isinstance(pair[1], dict)
+                    for pair in memo
+                ):
+                    raise ValueError("invalid_checkpoint_forward_cache")
                 for record in payload["records"]:
                     if (
                         not isinstance(record["id"], str)
@@ -710,7 +763,7 @@ class _FitUnits:
                     not isinstance(active["id"], str)
                     or not isinstance(active["solves"], dict)
                     or type(active["forward_solves"]) is not int
-                    or active["forward_solves"] < len(active["solves"])
+                    or active["forward_solves"] < 0
                     or any(
                         len(key) != 64
                         or not isinstance(value, dict)
@@ -729,11 +782,21 @@ class _FitUnits:
                     raise ValueError("invalid_checkpoint_active_unit")
             except (KeyError, TypeError) as exc:
                 raise ValueError("invalid_checkpoint") from exc
-            self.records = deepcopy(payload["records"])
-            self.active = deepcopy(payload["active"])
+            for key, result in deepcopy(memo):
+                self.budget.memoize(key, result)
+            if not cache_only:
+                self.records = deepcopy(payload["records"])
+                self.active = deepcopy(payload["active"])
 
     def checkpoint(self):
-        payload = deepcopy(dict(self.header, records=self.records, active=self.active))
+        payload = deepcopy(
+            dict(
+                self.header,
+                records=self.records,
+                active=self.active,
+                forward_cache=[[key, result] for key, result in self.budget.memo.items()],
+            )
+        )
         return dict(payload, sha256=digest(payload, stream=True))
 
     def run(self, unit_id, operation, *args, **kwargs):
@@ -894,14 +957,15 @@ def _profiles(prepared, counts, specification, specs, best, diagnostics, nearby,
     parameters, settings = specification.parameters, specification.settings
     profiles = []
     for index, profile in specs:
-        points = []
         optimum = best["values_ev"][index]
-        for value in sorted(set([*profile.values_ev, optimum])):
-            if value == optimum:
-                selected = best
-            else:
-                starts = [best["values_ev"], *_starts(settings, parameters)[1:]]
-                fitted = [
+        points = {optimum: dict(value_ev=optimum, estimate=best, attempts=[])}
+        retries = _starts(settings, parameters, sequence=index + 1)
+
+        def sample(value, warm, index=index, points=points, retries=retries):
+            starts = [warm, *retries[1:]]
+            fitted = []
+            for start, initial in enumerate(starts):
+                fitted.append(
                     units.run(
                         f"profile/{index}/{value.hex()}/{start}",
                         _fit_start,
@@ -913,12 +977,65 @@ def _profiles(prepared, counts, specification, specs, best, diagnostics, nearby,
                         budget,
                         fixed=(index, value),
                     )
-                    for start, initial in enumerate(starts)
-                ]
+                )
+            selected = _best(fitted)
+            if selected is None or selected["status"] != "converged":
+                recovered = units.run(
+                    f"profile/{index}/{value.hex()}/retry",
+                    _fit_start,
+                    prepared,
+                    counts,
+                    settings,
+                    parameters,
+                    retries[0],
+                    budget,
+                    fixed=(index, value),
+                )
+                fitted.append(recovered)
                 selected = _best(fitted)
-            points.append(dict(value_ev=value, estimate=selected))
+            points[value] = dict(
+                value_ev=value,
+                estimate=selected,
+                attempts=[
+                    {"status": row["status"], "diagnostic": row.get("error")} for row in fitted
+                ],
+            )
+            return selected
+
+        for values in (
+            sorted((x for x in profile.values_ev if x < optimum), reverse=True),
+            sorted(x for x in profile.values_ev if x > optimum),
+        ):
+            warm = best["values_ev"]
+            for value in values:
+                selected = sample(value, warm)
+                if selected is not None and selected["status"] == "converged":
+                    warm = selected["values_ev"]
+
+        threshold = best["chi_squared"] + float(chi2.ppf(profile.level, 1))
+        for _ in range(profile.refinement_steps):
+            brackets = []
+            for left, right in zip(sorted(points), sorted(points)[1:], strict=False):
+                a, b = points[left]["estimate"], points[right]["estimate"]
+                if not a or not b or a["status"] != "converged" or b["status"] != "converged":
+                    continue
+                if (a["chi_squared"] <= threshold) != (b["chi_squared"] <= threshold):
+                    midpoint = left + (right - left) / 2
+                    if left < midpoint < right:
+                        brackets.append((midpoint, min((a, b), key=lambda x: x["chi_squared"])))
+            if not brackets:
+                break
+            for value, warm in brackets:
+                sample(value, warm["values_ev"])
         profiles.append(
-            summarize_profile(profile, parameters[index], points, best, diagnostics, nearby)
+            summarize_profile(
+                profile,
+                parameters[index],
+                [points[x] for x in sorted(points)],
+                best,
+                diagnostics,
+                nearby,
+            )
         )
     return profiles
 
@@ -953,6 +1070,8 @@ def _result_view(result, output, units):
         result["holdout_intervals"] = {
             k: v for k, v in result["holdout_intervals"].items() if k != "conditions"
         }
+        for replay in result["sample_replay"].get("conditions", {}).values():
+            replay.pop("samples")
         interval_check = result["holdout_interval_check"]
         if interval_check is not None:
             blocks = interval_check["joint_condition_checks"].values()
@@ -968,6 +1087,76 @@ def _result_view(result, output, units):
     if output.include_checkpoint:
         result["checkpoint"] = units.checkpoint()
     return result
+
+
+def _sample_replay(prepared, specification, replicates, validation, local, units, budget):
+    settings = specification.settings
+    config = settings.sample_replay
+    if config is None:
+        return dict(status="not_requested")
+    metrics = (validation or {}).get("metrics") or {}
+    if (
+        local["status"] != "available"
+        or (validation or {}).get("status") != "complete"
+        or metrics.get("weighted_rmse", math.inf) > config.max_holdout_weighted_rmse
+    ):
+        return dict(status="independent_validation_or_local_fit_unresolved")
+    usable = [r for r in replicates if r["estimate"]["status"] == "converged"]
+    if len(usable) < 2:
+        return dict(status="insufficient_converged_bootstrap_samples", eligible=len(usable))
+    positions = np.linspace(0, len(usable) - 1, min(config.max_samples, len(usable)), dtype=int)
+    selected = [usable[i] for i in positions]
+    train = [entry for entry in prepared.values() if entry.specification.partition == "training"]
+    conditions = {}
+    for identifier in config.condition_ids:
+        entry = prepared[identifier]
+        rows = []
+        for sample in selected:
+            index = sample["index"]
+            values = np.asarray(sample["estimate"]["values_ev"])
+            forward = units.run(
+                f"sample_replay/{identifier}/{index}",
+                forward_sample,
+                entry,
+                specification.parameters,
+                values,
+                budget,
+            )
+            row = dict(
+                bootstrap_index=index,
+                parameter_values_ev=dict(
+                    zip((p.id for p in specification.parameters), values.tolist(), strict=True)
+                ),
+                forward=forward,
+            )
+            mapping = config.lattice
+            if (
+                mapping is not None
+                and mapping.condition_id == identifier
+                and forward["status"] == "evaluated"
+            ):
+                row["lattice"] = units.run(
+                    f"sample_lattice/{identifier}/{index}",
+                    lattice_sample,
+                    mapping,
+                    forward,
+                    index,
+                )
+            rows.append(row)
+        conditions[identifier] = dict(
+            sample_count=len(rows),
+            extrapolation=extrapolation(entry, train),
+            samples=rows,
+            **summarize_samples(rows, settings.interval_level),
+        )
+    return dict(
+        status="sampled",
+        bootstrap_method=settings.bootstrap_method,
+        eligible=len(usable),
+        level=settings.interval_level,
+        scope="empirical_model_predictions_from_selected_bootstrap_samples",
+        conditions=conditions,
+    )
 
 
 def fit_kinetics(
@@ -988,9 +1177,22 @@ def fit_kinetics(
     try:
         specification, problem_hash = bind_inference_document(document)
         prepared = prepare(specification)
-        budget = _Budget(max_forward_solves, cancelled)
-        units = _FitUnits(problem_hash, budget, checkpoint, on_checkpoint)
+        budget = _Budget(max_forward_solves, cancelled, specification.output.forward_cache_entries)
+        units = _FitUnits(
+            problem_hash,
+            budget,
+            checkpoint,
+            on_checkpoint,
+            cache_only=specification.output.reuse_forward_cache_only,
+        )
         parameters, settings = specification.parameters, specification.settings
+        if settings.sample_replay:
+            replay = settings.sample_replay
+            ids = set(replay.condition_ids)
+            if len(ids) != len(replay.condition_ids) or ids - prepared.keys():
+                raise ValueError("sample_replay_requires_distinct_known_conditions")
+            if replay.lattice and replay.lattice.condition_id not in ids:
+                raise ValueError("sample_lattice_condition_must_be_selected_for_replay")
         specs = profile_specs(parameters, settings.profiles)
         training_groups: dict[str, list[str]] = {}
         holdout_ids = []
@@ -1082,6 +1284,9 @@ def fit_kinetics(
                 )
                 for i in range(settings.bootstrap_replicates)
             ]
+        sample_replay = _sample_replay(
+            prepared, specification, replicates, validation, local, units, budget
+        )
         if units.position != len(units.records) or units.active is not None:
             raise ValueError("checkpoint_has_unexpected_work_units")
     except (KeyboardInterrupt, _Paused) as exc:
@@ -1133,6 +1338,7 @@ def fit_kinetics(
         ),
         uncertainty=uncertainty,
         profiles=profiles,
+        sample_replay=sample_replay,
         forward_solves=budget.used,
         reused_forward_solves=budget.reused,
         total_committed_forward_solves=sum(x["forward_solves"] for x in units.records),

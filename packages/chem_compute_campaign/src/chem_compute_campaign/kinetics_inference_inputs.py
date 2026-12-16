@@ -6,6 +6,8 @@ from pydantic import Field, model_validator
 
 from .kinetic_conditions import Conditions, PotentialResponse
 from .kinetic_handoff import Input, Name
+from .lattice_kmc_model import Model as LatticeModel
+from .lattice_kmc_products import ProductSelectivity
 from .open_kinetics import OpenNetwork
 
 INPUT_VERSION = "chem.compute.kinetics-inference-input.v1"
@@ -137,6 +139,7 @@ class Observation(Input):
     value: float
     noise: Noise
     source: DataSource | None = None
+    conversion: "ObservationConversion | None" = None
 
     @model_validator(mode="after")
     def validate_observation(self):
@@ -150,6 +153,12 @@ class Observation(Input):
         ):
             raise ValueError("flux_drift_tolerance_requires_a_product_observable")
         return self
+
+
+class ObservationConversion(Input):
+    unit: Name
+    units_per_model_unit: Positive
+    source: Name
 
 
 class FitCondition(Input):
@@ -182,6 +191,34 @@ class Profile(Input):
     parameter: Name
     values_ev: list[float] = Field(min_length=2, max_length=41)
     level: float = Field(default=0.95, gt=0, lt=1)
+    refinement_steps: int = Field(default=0, ge=0, le=12)
+
+
+class ReplayLattice(Input):
+    condition_id: Name
+    document: LatticeModel
+    site_type_pools: dict[Name, Name] = Field(min_length=1)
+    event_budget: int = Field(ge=1, le=20_000)
+    selectivity: ProductSelectivity
+
+    @model_validator(mode="after")
+    def validate_mapping(self):
+        if self.document.network is not None or any(
+            rule.rate.mode != "open_network" for rule in self.document.rules
+        ):
+            raise ValueError("sample_lattice_requires_unbound_open_network_rules")
+        if len(self.document.seeds) > 8:
+            raise ValueError("sample_lattice_allows_up_to_eight_seeds")
+        if self.selectivity.basis != "net_production":
+            raise ValueError("sample_lattice_requires_net_product_selectivity")
+        return self
+
+
+class SampleReplay(Input):
+    condition_ids: list[Name] = Field(min_length=1, max_length=8)
+    max_samples: int = Field(default=8, ge=2, le=32)
+    max_holdout_weighted_rmse: Positive
+    lattice: ReplayLattice | None = None
 
 
 class Settings(Input):
@@ -199,11 +236,20 @@ class Settings(Input):
         default=False,
         description="Estimate pointwise parameter and future observation intervals from the training Jacobian.",
     )
+    sample_replay: SampleReplay | None = None
 
 
 class Output(Input):
     detail: Literal["full", "summary"] = "full"
     include_checkpoint: bool = False
+    forward_cache_entries: int = Field(default=0, ge=0, le=64)
+    reuse_forward_cache_only: bool = False
+
+    @model_validator(mode="after")
+    def validate_cache_request(self):
+        if self.reuse_forward_cache_only and not self.forward_cache_entries:
+            raise ValueError("forward_cache_entries_required_for_cache_only_refit")
+        return self
 
 
 class InferenceInput(Input):
