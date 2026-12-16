@@ -155,6 +155,25 @@ def test_sealed_chunks(poll):
     assert read()["reason"] == "part_digest_mismatch"
 
 
+def test_sealed_restart_finishes_split_line_without_rereading_old_part(poll):
+    import hashlib
+
+    path, run, _ = poll
+    first = b"SCF Done: E(RHF) = -1\nNormal termination of Gaussian\n--Link1--\nSCF Done: E(RHF) = -"
+    second = b"2\nNormal termination of Gaussian\n"
+    tail = path.with_name("tail")
+    path.write_bytes(first)
+    tail.write_bytes(second)
+    parts = [{"path": path.name, "sha256": hashlib.sha256(first).hexdigest()}]
+    pending = run(source=dict(parts=parts))
+    assert pending["reason"] == "partial_line_pending"
+    parts.append({"path": tail.name, "sha256": hashlib.sha256(second).hexdigest()})
+    result = run(source=dict(parts=parts, read_budget_bytes=len(second)))
+    assert result["energy_hartree"] == -2
+    assert result["io"]["read_bytes"] == len(second)
+    assert result["reviewed_segment"] == run(source=dict(parts=parts), refresh=True)["reviewed_segment"]
+
+
 def test_sealed_review_reused(poll):
     path, run, _ = poll
     original = "SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"

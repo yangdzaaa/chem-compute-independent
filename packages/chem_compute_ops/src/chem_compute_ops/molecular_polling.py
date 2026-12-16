@@ -14,6 +14,7 @@ from chem_compute_core.molecular_analysis import identity
 from .project_field_store import ProjectFieldStore
 
 REVIEW_BUFFER_LIMIT = 24 * 1024 * 1024
+PENDING_REVIEW_LIMIT = 16 * 1024
 
 
 def stamp(stream):
@@ -125,7 +126,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
             spec.get("include_evidence", False),
-            "poll.v8",
+            "poll.v9",
         ]
     )
     target = cache / (key + ".json")
@@ -239,6 +240,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                             spool_start = 0
                         stream.seek(0)
             pending = bytes.fromhex(state.pop("partial", ""))
+            saved_review = state.pop("pending_review_bytes", "")
             checkpoint_offset = stream.starts[-1] if isinstance(stream, Parts) else 0
             # Sealed prefixes can be reused without any source reads.
             if not review_buffer:
@@ -269,6 +271,16 @@ def snapshot(files, cache, reader, version, spec, refresh):
             if mode == "same_size_recheck" and h.hexdigest() != old["row"]["sha256"]:
                 mode = "prefix_changed"
             p = state.get("progress", {"termination": "pending", "segment": 0})
+            current_start = state.get("start", 0)
+            # Only unchanged sealed parts can reuse the bytes of an unfinished review.
+            if mode == "append" and isinstance(stream, Parts) and saved_review and buffer_start == previous[2]:
+                prefix = bytes.fromhex(saved_review)
+                prefix_start = buffer_start - len(prefix)
+                if size - prefix_start <= REVIEW_BUFFER_LIMIT:
+                    review_buffer = bytearray(prefix) + review_buffer
+                    buffer_start = prefix_start
+            if p["termination"] == "pending" and current_start >= buffer_start and size - current_start <= PENDING_REVIEW_LIMIT:
+                state["pending_review_bytes"] = bytes(review_buffer[current_start - buffer_start:]).hex()
             row = dict(
                 sha256=h.hexdigest(),
                 bytes=size,

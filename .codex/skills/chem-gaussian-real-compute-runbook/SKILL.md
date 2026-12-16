@@ -208,6 +208,8 @@ Report the requested operation and useful result, applicable technical checks, a
 
 普通增长文件自动复核前缀。已经分别保存且核对过的分片可在单个 source 加 `parts=[{"path":"run.log","sha256":"首片完整摘要"},{"path":"next.part","sha256":"次片完整摘要"}]`，按顺序追加，首片与 path 一致。摘要不符时先核对来源。读取期间变化则重试该项，必要时用 `parameters.refresh=true` 冷读复验。
 
+已核对的分片若在短重启段中间断行，补齐新片后可复用缓存里的旧段起始字节。`io.read_bytes` 只计实际读取的源字节，`parsed_bytes` 也计入为补齐跨片断行而重新解析的缓存字节。
+
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
 用 `expected_assignment` 指定两个方向应对应的极小值。用各项的 `expected_sha256` 锁定回收文件。失败时查 `failed_source` 或 `missing_roles`，找到需要回收或重新准备的方向和段。约束路径、错误虚频方向和端点交换应先核对输入，再使用与对应引擎匹配的准备入口。
