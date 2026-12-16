@@ -1,6 +1,7 @@
 """Invoke the source router, including overlap removal and replica handoff."""
 
 import asyncio
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -567,6 +568,42 @@ def test_router(tmp_path):
                 )
                 assert answer.structuredContent["status"] == expected, answer.structuredContent
                 return answer.structuredContent
+
+            if importlib.util.find_spec("pymbar") is not None:
+                mbar_example = skill_example(
+                    "chem-md-real-compute-runbook", "md_analysis_bias", case="periodic_mbar"
+                )
+                mbar_rows = mbar_example["windows"]
+                edge_gap = mbar_example | dict(
+                    windows=[
+                        mbar_rows[0] | dict(samples=[240] * 7),
+                        mbar_rows[1] | dict(samples=[120] * 5),
+                    ]
+                )
+                assert "disconnected" in str(
+                    (await run_cached(edge_gap, expected="error"))["error"]
+                )
+                inferred = (await run_cached(mbar_example))["result"]
+                assert inferred["method"] == "unbinned_mbar"
+                assert inferred["probability_mass"] == pytest.approx([0.75, 0, 0, 0.25])
+                assert inferred["path_contrast"]["barrier_kj_mol"] == pytest.approx(
+                    300 * 0.00831446261815324 * np.log(3)
+                )
+                midpoint = (await run_cached(mbar_example | dict(estimator="wham")))["result"]
+                assert abs(midpoint["probability_mass"][0] - 0.75) > 0.001
+                replicated_mbar = (
+                    await run_cached(
+                        mbar_example
+                        | dict(
+                            windows=[w | dict(samples=w["samples"] * 2) for w in mbar_rows * 2],
+                            reference_bin=0,
+                            blocks=2,
+                        )
+                    )
+                )["result"]
+                assert replicated_mbar["replica_uncertainty"]["relative_ci95_kj_mol"][
+                    3
+                ] == pytest.approx([inferred["pmf_kj_mol"][3]] * 2)
 
             header = "#! FIELDS time phi\n"
             for i, row in enumerate(cached_example["colvar_windows"]):

@@ -80,7 +80,52 @@ def _overlap_report(windows, e, period, min_overlap):
     )
 
 
-def _wham(windows, e, rt, period, min_overlap=0.0):
+def _harmonic_energy(points, centers, k, rt, period):
+    displacement = points - centers[:, None]
+    if period:
+        displacement -= period * np.rint(displacement / period)
+    with np.errstate(over="ignore", invalid="ignore"):
+        u = k[:, None] * displacement**2 / (2 * rt)
+    if not np.isfinite(u).all():
+        raise ValueError("nonfinite dimensionless harmonic bias")
+    return u
+
+
+def _unbinned_mbar(windows, e, rt, period, centers, k, size):
+    try:
+        from pymbar import MBAR
+        from pymbar.utils import BoundsError, ConvergenceError, ParameterError
+    except ImportError as exc:
+        raise ValueError("MBAR requires the existing MD sampling extra with PyMBAR") from exc
+
+    sample_count = int(size.sum())
+    if sample_count * (len(windows) + 1) > 2_000_000:
+        raise ValueError("MBAR exceeds two million reduced-energy entries")
+    x = np.concatenate([_samples(row, e, period) for row in windows])
+    u = np.zeros((len(windows) + 1, len(x)))
+    u[:-1] = _harmonic_energy(x, centers, k, rt, period)
+    counts = np.r_[size.ravel(), 0].astype(int)
+    try:
+        model = MBAR(u, counts, maximum_iterations=5000, relative_tolerance=1e-10)
+        weights = model.weights()
+    except (BoundsError, ConvergenceError, ParameterError, FloatingPointError, RuntimeError) as exc:
+        raise ValueError(f"MBAR solver failed: {exc}") from exc
+    if not np.isfinite(weights).all() or not np.allclose(weights.sum(axis=0), 1, atol=1e-6, rtol=0):
+        raise ValueError("MBAR failed normalized-state weight check")
+    # Compute in log space so finite log probability survives weight underflow.
+    log_weights = -logsumexp(np.log(size) + model.f_k[:-1, None] - u[:-1], axis=0)
+    log_weights -= logsumexp(log_weights)
+    bins = np.minimum(np.searchsorted(e, x, side="right") - 1, len(e) - 2)
+    logp = np.full(len(e) - 1, -np.inf)
+    np.logaddexp.at(logp, bins, log_weights)
+    return logp, dict(
+        method="unbinned_mbar",
+        weight_ess=float(np.exp(-logsumexp(2 * log_weights))),
+        correlation_treatment="Raw supplied samples; check time correlation separately",
+    )
+
+
+def _solve_harmonic(windows, e, rt, period, min_overlap=0.0, *, estimator="wham"):
     centers, k, hist, size, support, overlap, labels = _window_support(windows, e, period)
     components = int(labels.max()) + 1
     if components > 1:
@@ -96,19 +141,22 @@ def _wham(windows, e, rt, period, min_overlap=0.0):
             f"{overlap[weakest]:.6g} < {min_overlap:g}"
         )
     grid = (e[1:] + e[:-1]) / 2
-    displacement = grid - centers[:, None]
-    if period:
-        displacement -= period * np.rint(displacement / period)
-    with np.errstate(over="ignore", invalid="ignore"):
-        u = k[:, None] * displacement**2 / (2 * rt)
-    if not np.isfinite(u).all():
-        raise ValueError("nonfinite dimensionless WHAM bias on the grid")
     counts = hist.sum(axis=0)
-    coverage = dict(
-        occupied_bins=int(np.count_nonzero(counts)),
-        connected_windows=len(windows),
-        windows_per_bin=support.sum(axis=0).tolist(),
+    evidence = dict(
+        neighbor_overlap=overlap.tolist(),
+        coverage=dict(
+            occupied_bins=int(np.count_nonzero(counts)),
+            connected_windows=len(windows),
+            windows_per_bin=support.sum(axis=0).tolist(),
+        ),
+        counts=counts.tolist(),
+        centers=centers.tolist(),
+        force_constants_kj_mol_per_cv2=k.tolist(),
     )
+    if estimator == "mbar":
+        logp, details = _unbinned_mbar(windows, e, rt, period, centers, k, size)
+        return logp, details | evidence
+    u = _harmonic_energy(grid, centers, k, rt, period)
     logcounts = np.full(len(grid), -np.inf)
     np.log(counts, out=logcounts, where=counts > 0)
     offsets = np.zeros(len(windows))
@@ -117,15 +165,7 @@ def _wham(windows, e, rt, period, min_overlap=0.0):
         logp -= logsumexp(logp)
         updated = -logsumexp(logp - u, axis=1)
         if np.max(abs(updated - offsets)) < 1e-9:
-            return logp, dict(
-                method="binned_wham",
-                iterations=iteration,
-                neighbor_overlap=overlap.tolist(),
-                coverage=coverage,
-                counts=counts.tolist(),
-                centers=centers.tolist(),
-                force_constants_kj_mol_per_cv2=k.tolist(),
-            )
+            return logp, dict(method="binned_wham", iterations=iteration, **evidence)
         offsets = updated
     raise ValueError("WHAM did not converge within 5000 iterations")
 
@@ -232,7 +272,7 @@ def _bootstrap_contrast(windows, edges, rt, period, overlap, blocks, path, draws
             for window, counts in zip(windows, window_histograms, strict=True)
         ]
         try:
-            logp, _ = _wham(trial, edges, rt, period, overlap)
+            logp, _ = _solve_harmonic(trial, edges, rt, period, overlap)
         except ValueError:
             failures += 1
             continue
@@ -277,7 +317,7 @@ def _replicate_grids(windows, edges):
     return starts, replicas
 
 
-def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, path):
+def _replica_profiles(windows, edges, rt, period, reference, min_overlap, blocks, path, estimator):
     """Solve complete, equally weighted replica grids and also pool window counts."""
     starts, replicas = _replicate_grids(windows, edges)
     from scipy.stats import t
@@ -286,7 +326,7 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, pa
         raise ValueError("provide 2-32 time blocks per replica")
 
     def solve(group):
-        logp, details = _wham(group, edges, rt, period, min_overlap)
+        logp, details = _solve_harmonic(group, edges, rt, period, min_overlap, estimator=estimator)
         free_energy = -rt * (logp - np.log(np.diff(edges)))
         if not np.isfinite(free_energy[reference]):
             raise ValueError("reference bin has no observations")
@@ -298,7 +338,7 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, pa
         try:
             delta, overlap = solve(group)
         except ValueError as exc:
-            raise ValueError(f"WHAM replicate {i + 1}: {exc}") from exc
+            raise ValueError(f"{estimator.upper()} replicate {i + 1}: {exc}") from exc
         relative.append(delta)
         summary = dict(
             window_indices=list(range(starts[i], starts[i + 1])),
@@ -313,7 +353,9 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, pa
                     samples = [_row_block(row, j, blocks) for row in group]
                     estimates.append(solve(samples)[0])
                 except ValueError as exc:
-                    raise ValueError(f"WHAM replicate {i + 1} block {j + 1}: {exc}") from exc
+                    raise ValueError(
+                        f"{estimator.upper()} replicate {i + 1} block {j + 1}: {exc}"
+                    ) from exc
             matrix = np.asarray(estimates)
             supported = np.isfinite(matrix).all(axis=0)
             mean, sem = np.full((2, len(edges) - 1), np.nan)
@@ -343,7 +385,7 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, pa
         row = dict(group[0])
         if "_histogram" in row:
             row["_histogram"] = np.sum([item["_histogram"] for item in group], axis=0)
-        else:
+        if "_histogram" not in row or estimator == "mbar":
             row["samples"] = np.concatenate([item["samples"] for item in group])
         pooled.append(row)
     uncertainty = dict(
@@ -384,8 +426,14 @@ def profile(
     colvar_segment_state=None,
     contrast_bootstrap=None,
     overlap_only=False,
+    estimator="wham",
     _histogram_cache=None,
 ):
+    if estimator not in ("wham", "mbar") or (
+        estimator == "mbar"
+        and (metadynamics is not None or colvar is not None or contrast_bootstrap is not None)
+    ):
+        raise ValueError("MBAR is for harmonic windows; contrast_bootstrap applies to WHAM")
     if colvar_segment_state is not None and colvar_windows is None and colvar is None:
         raise ValueError("colvar_segment_state requires timestamped COLVAR input")
     if period is not None and (not np.isfinite(period) or period <= 0):
@@ -418,6 +466,7 @@ def profile(
             contrast_path_bins=contrast_path_bins,
             contrast_bootstrap=contrast_bootstrap,
             overlap_only=overlap_only,
+            estimator=estimator,
             _histogram_cache=(cache, sources) if cache is not None else None,
         )
         if cache is not None:
@@ -452,6 +501,7 @@ def profile(
                 contrast_path_bins=contrast_path_bins,
                 contrast_bootstrap=contrast_bootstrap,
                 overlap_only=overlap_only,
+                estimator=estimator,
             ),
         )
     if time_range_ps is not None and colvar is None:
@@ -563,11 +613,11 @@ def profile(
             )
         if replicated:
             if type(reference_bin) is not int or not 0 <= reference_bin < len(e) - 1:
-                raise ValueError("replicate WHAM requires a common reference_bin")
-            windows, replica_uncertainty = _replica_wham(
-                windows, e, rt, period, reference_bin, min_overlap, blocks, path
+                raise ValueError("replicate harmonic estimation requires a common reference_bin")
+            windows, replica_uncertainty = _replica_profiles(
+                windows, e, rt, period, reference_bin, min_overlap, blocks, path, estimator
             )
-        logp, details = _wham(windows, e, rt, period, min_overlap)
+        logp, details = _solve_harmonic(windows, e, rt, period, min_overlap, estimator=estimator)
     else:
         x = _samples(metadynamics, e, period)
         logw = np.asarray(metadynamics["rbias_kj_mol"], float) / rt
@@ -618,6 +668,7 @@ def profile(
                         min_overlap=min_overlap,
                         period=period,
                         cv_unit=cv_unit,
+                        estimator=estimator,
                         **options,
                     )["pmf_kj_mol"],
                     float,
@@ -664,5 +715,5 @@ def profile(
         probability_mass=np.exp(logp).tolist(),
         normalization="Unit probability on supplied bins; PMF of probability density per CV unit, minimum shifted to zero",
         scientific_qualification_passed=False,
-        limitations="PMF and confidence intervals omit correlation and Jacobian corrections. Numerical WHAM convergence and connected histogram support do not establish sampling convergence.",
+        limitations="PMF and confidence intervals omit correlation and Jacobian corrections. Solver convergence and connected histogram support do not establish sampling convergence.",
     )

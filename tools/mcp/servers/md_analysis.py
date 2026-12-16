@@ -36,7 +36,7 @@ def tools() -> list[ToolSpec]:
         _aimd_tool(),
         ToolSpec(
             name="md_analysis_bias",
-            description="1D PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
+            description="1D PMF from equilibrated samples. Supply harmonic umbrella windows (k in kJ/mol/CV²) for WHAM or MBAR, or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
                 **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
                 "period":{"type":"number","exclusiveMinimum":0,"description":"Wrap samples into one full period. Use shortest harmonic distances and check overlap across seam."},
@@ -44,6 +44,7 @@ def tools() -> list[ToolSpec]:
                 "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
                 "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
                 "min_overlap":{"type":"number","minimum":0,"maximum":1},
+                "estimator":{"enum":["wham","mbar"],"description":"Harmonic windows only for MBAR. WHAM is the default. Unbinned MBAR requires PyMBAR and up to two million reduced-energy entries per solve."},
                 "overlap_only": {
                     "type": "boolean",
                     "description": "Harmonic WHAM preflight. Return per-replica overlap gaps, zero-based input window indices and candidate centers without solving a PMF.",
