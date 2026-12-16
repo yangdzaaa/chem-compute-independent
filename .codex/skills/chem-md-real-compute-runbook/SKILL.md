@@ -71,6 +71,12 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "step_interval": 100,
   "expected_last_step": 500,
   "joint_blocks": true,
+  "charge_profile": {"charges_e": [0, 1, -1], "source_ref": "signed three-site fixture"},
+  "species": [
+    {"name": "orientation probe", "sites": [1], "tips": [[0, 2]],
+     "condition": {"neighbors": [2], "cutoff_nm": 0.3}}
+  ],
+  "hbonds": {"triples": [[1, 2, 0]], "max_da_nm": 0.3, "min_angle_deg": 0},
   "layer_rdf_edges_nm": [0, 0.35],
   "sampling_tick_ps": 1,
   "max_interval_ps": 1,
@@ -95,11 +101,16 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "sampling_tick_ps": 1,
   "max_interval_ps": 1,
   "detail": "density",
+  "charge_profile": {"charges_e": [0, 1, -1], "source_ref": "signed three-site fixture"},
   "joint_blocks": true
 }
 ```
 
 核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的中间段变更时先核对来源，再用 `rebuild_changed=true` 重算受影响副本。桥接核验使用完整坐标和来源哈希。
+
+`charge_profile.charges_e` 按拓扑原子顺序给出整盒力场部分电荷，`source_ref` 记录参数来源。核对 `net_cell_charge_e`、`cell_neutral` 和积分范围外电荷。以 `a×b` 为法向，每帧按瞬时分箱体积计算 `density_e_nm3`，`cumulative_e_nm2` 从第一个箱边界置零。计算电势还需要独立的电静力模型和边界条件。密度模式的电荷均值纳入所有已选帧，标准误采用已完成的帧块。启用时间格时还返回观测时长加权的电荷均值。
+
+在水的 `species` 项加 `condition={"neighbors":[...],"cutoff_nm":...}`，并给每个氧位点提供 `tips` 和对应的 `hbonds.triples`。上例用三位点夹具演示，实际水样应按力场核对 O、H、受体和氢键角度。按层检查配位数、是否参与指定氢键、取向分布及同一联合状态的驻留。末帧用于删失标记，观测间隔按前一状态计时。用 `response_detail=full` 读取 `joint_blocks.elapsed.blocks` 中连续等时长窗口内的平均原子数、瞬时体积均值、共同占据比例和浓度协方差。桥接继续核验完整坐标和来源哈希。
 
 先查 `duplicates_removed` 和快照的 `step`。截断输出可用 `expected_last_step` 识别。恢复后保留新的轨迹和来源哈希。对非均匀采样，`transport_fit_ps` 使用实际存在的滞后端点并按等时长区间分块。检查 `block_frame_counts`、各滞后的 `surviving_origins` 和成功拟合块数。`image_sampling` 标记接近晶胞最小半高的跳跃，长间隔的实际跨盒次数仍需更密记录。用 `response_detail=full` 读队列随滞后的变化。`layer_CN.time_coordination` 以观测时长加权配对数和 C 位点暴露量，缺暴露层留空。`time_rdf` 同时按每帧有效几何体积加权参考计数。配位须声明层厚、截断半径和面内或薄层体积归一化。
 
@@ -116,6 +127,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "temperature_k": 300,
   "reference_bin": 0,
   "blocks": 2,
+  "contrast_path_bins": [0, 1],
   "windows": [
     {"center": 0.5, "k": 1, "samples": [0.5, 0.5, 1.5, 0.5, 0.5, 1.5]},
     {"center": 1.5, "k": 1, "samples": [0.5, 1.5, 1.5, 0.5, 1.5, 1.5]},
@@ -126,6 +138,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 ```
 
 主 `pmf_kj_mol` 合并同窗样本。查看 `replica_uncertainty` 获取等权副本估计、逐箱贡献数和 Student t 区间。副本内的 `time_blocks` 给出分块区间。检查文件输入的 `effective_samples` 与自相关，并评估块长敏感性。缺箱时相应区间留空。窗覆盖不连通、参考箱缺失或数值未收敛时查看报错副本和块，核对对应来源、单位、重叠与选定的平衡后区间。相同合成占据数仅用于验收调用。
+
+`contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
 
 ### 界面复验和恢复
 

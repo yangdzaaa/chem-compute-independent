@@ -184,6 +184,7 @@ def analyze_frames(
     thermo=None,
     sampling_tick_ps=None,
     max_interval_ps=None,
+    charge_profile=None,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -376,30 +377,11 @@ def analyze_frames(
         result["joint_blocks"] = exposure_blocks(
             t, z, edges, area, carbon, nitrogen, block_frames, elapsed=bool(tick)
         )
-    if species:
-        from chem_compute_md.double_layer import observables
+    if charge_profile is not None:
+        from chem_compute_md.charge_profile import analyze_charge
 
-        if stride != 1:
-            raise ValueError("species residence requires stride=1")
-        result.update(
-            observables(
-                species,
-                x,
-                box,
-                t,
-                z,
-                edges,
-                area,
-                normal,
-                carbon,
-                nitrogen,
-                block_frames,
-                sampling_diagnostics,
-                indices,
-                _vectors,
-                _profile,
-                elapsed=bool(tick),
-            )
+        result["charge_profile"] = analyze_charge(
+            charge_profile, z, edges, area, block_frames, t if tick else None
         )
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
@@ -509,10 +491,10 @@ def analyze_frames(
             rmsd_nm=np.sqrt(((fitted - fitted[0]) ** 2).sum(axis=2).mean(axis=1)).tolist(),
             rmsf_nm=np.sqrt(fitted.var(axis=0).sum(axis=1)).tolist(),
         )
+    contacts = {}
     if hbonds:
         import networkx as nx
 
-        contacts = {}
         if hlag is None:
             hx, hbox = x, box
         else:
@@ -580,6 +562,32 @@ def analyze_frames(
                 largest_component_block_sem=float(errors[1]),
                 observed_duration_ps=float(t[-1] - t[0]),
             )
+    if species:
+        from chem_compute_md.double_layer import observables
+
+        if stride != 1:
+            raise ValueError("species residence requires stride=1")
+        result.update(
+            observables(
+                species,
+                x,
+                box,
+                t,
+                z,
+                edges,
+                area,
+                normal,
+                carbon,
+                nitrogen,
+                block_frames,
+                sampling_diagnostics,
+                indices,
+                _vectors,
+                _profile,
+                elapsed=bool(tick),
+                contacts=contacts,
+            )
+        )
     if thermo:
         result["equilibration"] = balance
     if shell:
@@ -743,6 +751,20 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 extra["joint_elapsed"][field] = combine_values(
                     [run["joint_elapsed"][field] or empty for run in runs]
                 )
+        if "charge_profile" in runs[0]:
+            profiles = [run["charge_profile"] for run in runs]
+            extra["charge_profile"] = {
+                key: combine_values([row[key] for row in profiles])
+                for key in ("density_e_nm3", "cumulative_e_nm2")
+            }
+            elapsed_profiles = [
+                row["elapsed"] for row in profiles if row.get("elapsed") is not None
+            ]
+            if len(elapsed_profiles) == len(profiles):
+                extra["charge_profile"]["elapsed"] = {
+                    key: combine_values([row[key] for row in elapsed_profiles])
+                    for key in ("density_e_nm3", "cumulative_e_nm2")
+                }
 
         for field in ("layer_CN", "CN"):
             if field in runs[0]:

@@ -327,6 +327,19 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
             assert [r["reused_segments"] for r in resumed["replicas"]] == [1, 1]
             atoms = checked["openmm"]["atom_blocks"]
             sites = {row["name"]: row["start_index"] for row in atoms}
+            from openmm import NonbondedForce, app, unit
+
+            coordinates = app.GromacsGroFile(str(gro))
+            system = app.GromacsTopFile(
+                str(top), periodicBoxVectors=coordinates.getPeriodicBoxVectors()
+            ).createSystem()
+            nonbonded = next(
+                force for force in system.getForces() if isinstance(force, NonbondedForce)
+            )
+            charges = [
+                nonbonded.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge)
+                for i in range(system.getNumParticles())
+            ]
             args = a | dict(
                 replicas=[dict(seed=b["seed"], paths=b["paths"])],
                 surface=[0],
@@ -335,6 +348,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                 edges_nm=[-1.5, 0, 1.5],
                 block_frames=4,
                 joint_blocks=True,
+                charge_profile=dict(charges_e=charges, source_ref="OpenMM resolved cell.top"),
                 extract=[7],
             )
             from MDAnalysis.lib.distances import calc_bonds
@@ -346,7 +360,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                 )
                 for replica, source in zip(observed["replicas"], (a, b), strict=True):
                     universe = mda.Universe(str(gro), source["paths"])
-                    times, concentration = [], []
+                    times, concentration, density, integrated = [], [], [], []
                     for frame in universe.trajectory:
                         times.append(frame.time)
                         cell = frame.triclinic_dimensions * 0.1
@@ -357,6 +371,11 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                         concentration.append(
                             np.histogram([z], args["edges_nm"])[0] / (area * 1.5 * 0.602214076)
                         )
+                        heights = (frame.positions[:, 2] - frame.positions[surface, 2]) * 0.1
+                        heights -= height * np.rint(heights / height)
+                        slab_charge = np.histogram(heights, args["edges_nm"], weights=charges)[0]
+                        density.append(slab_charge / (area * 1.5))
+                        integrated.append(np.cumsum(slab_charge) / area)
                         lengths = calc_bonds(
                             frame.positions[oxygen],
                             frame.positions[oxygen + 1],
@@ -368,5 +387,13 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path):
                         replica["C"]["mol_L"], rel=1e-6
                     )
                     assert replica["snapshots"][0]["step"] == 24
+                    charge = replica["charge_profile"]
+                    assert charge["cell_neutral"]
+                    assert charge["density_e_nm3"] == pytest.approx(
+                        np.mean(density, axis=0), abs=1e-7
+                    )
+                    assert charge["cumulative_e_nm2"] == pytest.approx(
+                        np.r_[0, np.mean(integrated, axis=0)], abs=1e-7
+                    )
 
     asyncio.run(invoke())
