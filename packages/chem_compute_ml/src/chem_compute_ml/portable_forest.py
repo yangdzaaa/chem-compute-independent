@@ -188,6 +188,7 @@ def predict(raw):
     if artifact.get("versions") != versions():
         raise ValueError("dependency_version_mismatch")
     provenance = []
+    candidate_context = {}
     if request.feature_matrix is not None or request.feature_matrices:
         if request.features is not None or request.candidates is not None:
             raise ValueError("ambiguous_prediction_input")
@@ -207,6 +208,8 @@ def predict(raw):
             ids.extend(matrix.samples)
             values.extend(vectors)
             provenance.extend(matrix.provenance)
+            if request.acquisition and data:
+                candidate_context.update(data["sample_metadata"])
         bindings = artifact.get("replay_inputs", {})
         for src, vector in zip(provenance, values, strict=True):
             key = src["id"]
@@ -391,6 +394,7 @@ def predict(raw):
             result["domain"],
             scale,
             np.asarray(values, dtype=float) - center,
+            candidate_context,
         )
     if request.compact:
         result.update(count=len(predictions), prediction_sha256=digest(predictions))

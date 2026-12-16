@@ -467,7 +467,7 @@ def electronic_features(matrix, data):
     )
 
 
-def _study_request(raw):
+def _study_request(raw, *, partial_labels=False):
     from math import fsum, isclose
 
     request = dict(raw)
@@ -519,7 +519,10 @@ def _study_request(raw):
         from collections import Counter
 
         counts = Counter(r["sample_id"] for r in records)
-        if counts.keys() != expected or len(counts) != len(records):
+        selected_subset = (
+            partial_labels and field == "labels" and counts and counts.keys() <= expected
+        )
+        if (counts.keys() != expected and not selected_subset) or len(counts) != len(records):
             raise ValueError(
                 f"adsorption_sample_mismatch {field} missing={sorted(expected - counts.keys())[:5]} "
                 f"extra={sorted(counts.keys() - expected)[:5]} "
@@ -533,7 +536,7 @@ def _study_request(raw):
     references = {}
     for line, obs, label in zip(lines, study["observations"], handoff["labels"], strict=True):
         key = obs["sample_id"]
-        supplied = labels[key]
+        supplied = labels.get(key, label)
         ads, clean, gas = obs["terms_ev"]
         sha = obs["clean"]["source_sha256"]
         metadata = request["dataset"]["sample_metadata"][key] if request.get("dataset") else {}
@@ -589,10 +592,6 @@ def _study_request(raw):
             or obs["delta_e_ev"] != label["label"]
         ):
             raise ValueError("adsorption_evidence_mismatch:" + key)
-    if len(labels) != len(handoff["labels"]) or set(labels) != {
-        o["sample_id"] for o in study["observations"]
-    }:
-        raise ValueError("adsorption_sample_mismatch")
     return request
 
 
@@ -658,7 +657,9 @@ def convert(raw, *, partial_from=None, partial_labels=False):
         return batch, info
     if "adsorption_study" in raw:
         study = raw["adsorption_study"]
-        batch, info = convert(_study_request(raw), partial_labels=partial_labels)
+        batch, info = convert(
+            _study_request(raw, partial_labels=partial_labels), partial_labels=partial_labels
+        )
         info["study_scope"] = dict(
             sha256=study["sha256"],
             parent_verified=all(o.get("parent_verified") is True for o in study["observations"]),

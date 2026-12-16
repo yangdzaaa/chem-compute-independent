@@ -35,7 +35,7 @@ class Acquisition(_Record):
     outside: Literal["explore", "exclude"]
 
 
-def propose(request, predictions, input_links, domain, scale, vectors):
+def propose(request, predictions, input_links, domain, scale, vectors, context):
     import numpy as np
 
     from chem_compute_ml.matrix_regression import digest
@@ -62,6 +62,13 @@ def propose(request, predictions, input_links, domain, scale, vectors):
         key = row.sample_id
         identity = row.model_dump()
         identity.update(links[key])
+        metadata = context.get(key, {})
+        if any(
+            metadata[field] != identity[field]
+            for field in ("parent_id", "material_id", "rotation_group", "element", "species")
+            if metadata.get(field) is not None and identity.get(field) is not None
+        ):
+            raise ValueError("acquisition_candidate_metadata_mismatch:" + key)
         if not identity["task_id"] or any(
             str(identity[field]).strip().lower() in {"", "?", "unknown", "none", "n/a"}
             for field in ("material_id", "parent_id", "rotation_group")
