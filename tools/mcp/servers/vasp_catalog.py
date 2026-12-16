@@ -651,6 +651,15 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                             "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 64,
                                                "items": {"type": "number", "exclusiveMinimum": 0}},
+                            "fixed_cell_enthalpy": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Opt-in E + U_vib + pV at a common fixed cell, with each bound POSCAR beside its frequency OUTCAR.",
+                                "properties": {
+                                    "pressure_gpa": {"type": "number", "minimum": 0},
+                                    "reference_state": {"type": "string", "minLength": 1},
+                                },
+                                "required": ["pressure_gpa", "reference_state"],
+                            },
                             "minimum_frequency_cm1": {"type": "number", "exclusiveMinimum": 0},
                             "expected_mode_count": {"type": "integer", "minimum": 2},
                             "initial_outcar": {"type": "string"},

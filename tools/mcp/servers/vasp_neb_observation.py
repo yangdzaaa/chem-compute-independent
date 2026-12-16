@@ -675,6 +675,8 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
             result["harmonic_barriers"] = _neb_harmonic_barriers(result, corrections)
             if "frequency_structures" in corrections:
                 _bind_frequency_structures(request, result, corrections["frequency_structures"])
+            if "fixed_cell_enthalpy" in corrections:
+                _bind_neb_enthalpy(result, corrections)
             if "direction" in corrections:
                 try:
                     result["harmonic_barriers"]["direction"] = _direction(request, result, corrections)
@@ -1097,6 +1099,13 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
     kt = Boltzmann * harmonic["temperature_k"]
     tst = {"status": "review", "transmission_coefficient": 1.0, "scope": "unimolecular_harmonic",
            "mode_direction_verified": bool(direction_check), "direction": direction_check}
+    if not direction_check or not direction_check.get("downhill_relaxations_verified"):
+        tst["downhill_evidence_status"] = "unavailable"
+    elif all(segment["observed_lattice_count"] for side in direction_check["downhill"].values()
+             for segment in side["segments"]):
+        tst["downhill_evidence_status"] = "verified_with_executed_cell"
+    else:
+        tst["downhill_evidence_status"] = "verified_geometry_and_energy_executed_cell_unknown"
     for direction in ("forward", "reverse"):
         barrier = harmonic[direction]["harmonic_free_energy_barrier_ev"]
         if barrier < 0 or not math.isfinite(barrier):
@@ -1267,6 +1276,62 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
                          - terms["reverse"]["harmonic_free_energy_barrier_ev"]})
         result_payload["temperature_rows"] = rows
     return result_payload
+
+
+def _bind_neb_enthalpy(result: JsonDict, correction: JsonDict) -> None:
+    """Export absolute fixed-cell E + U_vib + pV on the bound NEB energy zero."""
+    import numpy as np
+    from pymatgen.io.vasp.inputs import Poscar
+    from scipy.constants import electron_volt
+
+    harmonic = result["harmonic_barriers"]
+    if harmonic["state_frequency_binding"] != "observed_frequency_poscar":
+        raise ValueError("enthalpy_requires_bound_frequency_geometries")
+    settings = correction["fixed_cell_enthalpy"]
+    reference = settings["reference_state"]
+    pressure = settings["pressure_gpa"]
+    if not reference.strip() or not math.isfinite(pressure) or pressure < 0:
+        raise ValueError("enthalpy_requires_reference_and_finite_nonnegative_pressure")
+    states = harmonic["states"]
+    cells = []
+    for role, state in states.items():
+        path = Path(correction["frequency_structures"][role])
+        collected = Path(state["outcar"]).with_name("POSCAR")
+        if (collected.is_symlink() or not collected.is_file()
+                or not collected.samefile(path)):
+            raise ValueError("enthalpy_requires_frequency_poscar_beside_outcar:" + role)
+        raw = collected.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != state["frequency_poscar_sha256"]:
+            raise ValueError("enthalpy_frequency_poscar_changed:" + role)
+        cells.append(Poscar.from_str(raw.decode("utf-8")).structure.lattice.matrix)
+    if not all(np.allclose(cells[0], cell, atol=1e-6, rtol=0) for cell in cells[1:]):
+        raise ValueError("enthalpy_requires_common_cell")
+    pv = pressure * abs(float(np.linalg.det(cells[0]))) * 1e-21 / electron_volt
+    energies = result["absolute_energies_ev"]
+    electronic = {"initial": energies[0], "transition": energies[0] + result["forward_barrier_ev"],
+                  "final": energies[-1]}
+
+    def evaluate(output, t, terms):
+        values = {role: electronic[role] + terms[role]["vibrational_internal_energy_ev"] + pv for role in states}
+        if not all(map(math.isfinite, values.values())):
+            raise ValueError("nonfinite_fixed_cell_enthalpy")
+        output["enthalpy_evidence"] = {
+            role: {"kind": "standard_enthalpy", "temperature_k": t, "reference_state": reference,
+                   "source_sha256": state["outcar_sha256"], "unit": "eV", "value": values[role],
+                   "evidence_ref": f"vasp-neb:{result['qualification_id']}:{role}:{t:g}K:{pressure:g}GPa"}
+            for role, state in states.items()
+        }
+        output["forward"]["fixed_cell_activation_enthalpy_ev"] = values["transition"] - values["initial"]
+        output["reverse"]["fixed_cell_activation_enthalpy_ev"] = values["transition"] - values["final"]
+        output["fixed_cell_reaction_enthalpy_ev"] = values["final"] - values["initial"]
+
+    evaluate(harmonic, harmonic["temperature_k"], states)
+    for index, row in enumerate(harmonic.get("temperature_rows", [])):
+        evaluate(row, row["temperature_k"], {role: state["temperature_rows"][index] for role, state in states.items()})
+    harmonic["fixed_cell_enthalpy_conditions"] = {
+        "scope": "absolute_neb_toten_plus_vibrational_internal_energy_and_common_pv",
+        "reference_state": reference, "pressure_gpa": pressure, "pressure_volume_ev": pv,
+    }
 
 
 def vasp_neb_qualify_project(arguments: JsonDict) -> JsonDict:

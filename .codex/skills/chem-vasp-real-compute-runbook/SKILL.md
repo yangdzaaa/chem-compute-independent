@@ -302,6 +302,14 @@ Use minimum-image displacements for paths that cross the cell. For a bent path, 
 
 Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
 
+For fixed-cell activation enthalpies, populate this request with the qualified NEB request, three bound frequency POSCARs beside their corresponding OUTCARs, and the mode count for the common vibrational subspace.
+
+```json mcp=vasp_neb_qualify_barrier case=neb_enthalpy
+{"server":"vasp","tool":"vasp_neb_qualify_barrier","arguments":{"request":{},"harmonic_correction":{"temperature_k":300,"temperatures_k":[200,300,400],"expected_mode_count":2,"initial_outcar":"/path/to/initial/OUTCAR","transition_outcar":"/path/to/transition/OUTCAR","final_outcar":"/path/to/final/OUTCAR","frequency_structures":{"initial":"/path/to/initial/POSCAR","transition":"/path/to/transition/POSCAR","final":"/path/to/final/POSCAR"},"fixed_cell_enthalpy":{"pressure_gpa":1,"reference_state":"fixture:fixed-cell"}}}}
+```
+
+The enthalpy uses absolute NEB TOTEN, harmonic vibrational internal energy and the declared common `pV`. At fixed cell the pressure term cancels from activation and reaction differences. This scope covers the supplied fixed geometry and vibrational subspace. For the periodic kinetics handoff, use the `enthalpy_evidence` map at the matching temperature and reference state. It already includes ZPE. A TST estimate with `downhill_evidence_status="unavailable"` carries endpoint closure and any independently reported mode-direction evidence. Review both downhill trajectories for connected-path evidence and inspect the executed cell status.
+
 ## Monitoring Rule
 
 Report scheduler state directly for an ordinary status request. Use bounded file evidence when diagnosing scientific progress, checkpoint freshness or convergence. For live Slurm step usage, `remote_scheduler` accepts `scheduler_command="sstat"` with one job or step ID and returns per-step AllocCPUS, MaxRSS, AveRSS and AveCPU. Check `usage_status` and `missing_metrics`; unavailable values are not zero and step metrics are not node capacity. Scientific progress diagnosis can use:

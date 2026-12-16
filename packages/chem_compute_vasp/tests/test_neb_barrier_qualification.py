@@ -398,10 +398,14 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
 
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     binding = {"tolerance_ev": 1e-5}
-    correction = {"expected_mode_count": 2, "temperature_k": 300, "endpoint_comparison": binding}
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_qualify_barrier", case="neb_enthalpy")
+    correction = example["arguments"]["harmonic_correction"]
+    enthalpy = correction.pop("fixed_cell_enthalpy")
+    temperatures = correction.pop("temperatures_k")
+    correction["endpoint_comparison"] = binding
     from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
 
     obs = _observation()
@@ -415,9 +419,14 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         images.append(image.model_copy(update={"structure": fingerprint}))
     req = _request(observation=obs.model_copy(update={"images": tuple(images)}))
     correction["direction"] = dict(image_structures=structures, min_overlap=.9, displacement_angstrom=.05)
-    correction["frequency_structures"] = dict(zip(("initial", "transition", "final"), structures, strict=True))
-    for state, image in zip(("initial", "transition", "final"), req.observation.images, strict=True):
-        path = tmp_path / state
+    frequency_structures = correction["frequency_structures"]
+    for state, image, geometry in zip(frequency_structures, req.observation.images, structures, strict=True):
+        directory = tmp_path / "frequency" / state
+        directory.mkdir(parents=True)
+        poscar = directory / "POSCAR"
+        poscar.write_bytes(Path(geometry).read_bytes())
+        frequency_structures[state] = str(poscar)
+        path = directory / "OUTCAR"
         label = "f/i" if state == "transition" else "f"
         path.write_text("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
                         f"1 {label} = 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n"
@@ -449,7 +458,7 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
 
         def run():
             reply = call_mcp_tool(process, "chem_compute_call_tool", {
-                "server": "vasp", "tool": "vasp_neb_qualify_barrier", "arguments": args,
+                **example, "arguments": args,
             })
             assert reply["call_status"] == "ok" and not reply["can_promote_to_success"], reply
             return reply["result"]
@@ -467,15 +476,35 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         assert report["endpoint_comparison"]["reaction_free_energy_ev"] == pytest.approx(.2)
         rates = report["endpoint_comparison"]["tst"]
         assert rates["mode_direction_verified"]
+        assert rates["downhill_evidence_status"] == "unavailable"
         assert rates["direction"]["forward_displacement_angstrom"][0] == pytest.approx([.05,0,0])
         assert [row["image_id"] for row in rates["direction"]["image_bindings"]] == ["00", "01", "02"]
-        correction["temperatures_k"] = [200, 300, 400]
-        grid = run()["harmonic_barriers"]["temperature_rows"]
+        correction["temperatures_k"] = temperatures
+        correction["fixed_cell_enthalpy"] = enthalpy
+        assert run()["harmonic_barriers"]["reason"] == "enthalpy_requires_frequency_poscar_beside_outcar:initial"
+        correction["frequency_structures"]["initial"] = str(tmp_path / "frequency/initial/POSCAR")
+        thermal_report = run()["harmonic_barriers"]
+        grid = thermal_report["temperature_rows"]
+        from chem_compute_campaign.bridge_thermochemistry import EV_TO_KJ_MOL, checked_enthalpy
+        from scipy.constants import electron_volt
+
+        assert thermal_report["fixed_cell_enthalpy_conditions"]["pressure_volume_ev"] == pytest.approx(
+            1000 * 1e-21 / electron_volt)
+        for row in grid:
+            evidence = row["enthalpy_evidence"]
+            h = {role: checked_enthalpy(
+                source, temperature=row["temperature_k"], reference=enthalpy["reference_state"],
+                source=thermal_report["states"][role]["outcar_sha256"],
+            ) / EV_TO_KJ_MOL for role, source in evidence.items()}
+            assert row["forward"]["fixed_cell_activation_enthalpy_ev"] == pytest.approx(h["transition"] - h["initial"])
+            assert row["reverse"]["fixed_cell_activation_enthalpy_ev"] == pytest.approx(h["transition"] - h["final"])
+            assert row["fixed_cell_reaction_enthalpy_ev"] == pytest.approx(.2)
         for side in ("forward", "reverse"):
             assert grid[1][side]["harmonic_free_energy_barrier_ev"] == pytest.approx(
                 report["harmonic_barriers"][side]["harmonic_free_energy_barrier_ev"])
         assert all(row["reaction_harmonic_free_energy_ev"] == pytest.approx(.2) for row in grid)
         del correction["temperatures_k"]
+        del correction["fixed_cell_enthalpy"]
         for state in ("initial", "final"):
             endpoint = binding[state]
             endpoint["neb_reference"] = {"energy_convention": "toten", "energy_ev": endpoint["energy_ev"]}
@@ -516,6 +545,9 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         def review():
             return run()["harmonic_barriers"]["direction"]
         assert review()["downhill_relaxations_verified"]
+        assert run()["endpoint_comparison"]["tst"]["downhill_evidence_status"] == (
+            "verified_geometry_and_energy_executed_cell_unknown"
+        )
         reverse = Path(runs["reverse"][0]) / "OUTCAR"
         reverse_bytes = reverse.read_bytes()
         reverse.unlink()
@@ -614,7 +646,7 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         assert render_plot(diagram, format="png").startswith(b"\x89PNG")
         binding["final"]["adsorption_free_energy_ev_per_cell"] += .2
         assert "reaction_barriers_do_not_close" in run()["endpoint_comparison"]["blockers"]
-        (tmp_path / "transition").write_text((tmp_path / "initial").read_text())
+        Path(correction["transition_outcar"]).write_text(Path(correction["initial_outcar"]).read_text())
         assert run()["harmonic_barriers"]["status"] == "unavailable"
     finally:
         process.kill()
