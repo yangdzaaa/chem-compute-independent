@@ -70,7 +70,7 @@ def molecular_sheets(book, document):
         rows = document["rows"]
         table(
             "Sources",
-            ["case", "path", "sha256", "status", "reason", "parameters"],
+            ["case", "path", "sha256", "status", "reason", "wavefunction_state", "parameters"],
             ({**r, "parameters": document["parameters"]["sources"][r["case"]]} for r in rows),
         )
         table(
@@ -112,6 +112,7 @@ def molecular_sheets(book, document):
                     "source_sha256",
                     "analysis_ids",
                     "delta_e",
+                    "geometry_rmsd_angstrom",
                     "request",
                 ],
                 ({"comparison": i, **row} for i, row in enumerate(comparisons)),
@@ -162,6 +163,9 @@ def molecular_sheets(book, document):
                 "parameters",
                 "request",
                 "omitted",
+                "missing_roots",
+                "unexpected_roots",
+                "observed_stick_count",
                 "processing_id",
             ],
             rows,

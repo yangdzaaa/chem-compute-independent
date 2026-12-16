@@ -4,10 +4,12 @@ import math
 
 import numpy as np
 from ase.data import chemical_symbols
+from ase.units import Bohr
 from chem_compute_core.molecular_analysis import finite, identity
+from chem_compute_core.molecular_irc import _rmsd
 
 
-def _charge_comparison(rows, spec):
+def _charge_comparison(rows, spec, metadata):
     result = {"status": "blocked", "request": spec}
     try:
         left, right = spec["left"], spec["right"]
@@ -53,6 +55,23 @@ def _charge_comparison(rows, spec):
                     "delta_e": atom_b["value"] - atom_a["value"],
                 }
             )
+        if "max_geometry_rmsd_angstrom" in spec:
+            limit = spec["max_geometry_rmsd_angstrom"]
+            if not finite(limit) or limit <= 0:
+                raise ValueError("positive_charge_geometry_limit_required")
+            a_atoms, b_atoms = (metadata[row["path"]]["atoms"] for row in sources)
+            b_atoms = [b_atoms[i] for i in mapping]
+            numbers = [atom["atomicNumber"] for atom in a_atoms]
+            if numbers != [atom["atomicNumber"] for atom in b_atoms]:
+                raise ValueError("mapped_wavefunction_elements_differ")
+            coords = [
+                np.asarray([atom["positionBohr"] for atom in atoms]) * Bohr
+                for atoms in (a_atoms, b_atoms)
+            ]
+            distance = _rmsd(numbers, *coords)
+            result["geometry_rmsd_angstrom"] = distance
+            if not finite(distance) or distance > limit:
+                raise ValueError("mapped_charge_geometry_mismatch")
         result.update(
             status="compared",
             source_sha256=hashes,
@@ -66,12 +85,36 @@ def _charge_comparison(rows, spec):
     return result
 
 
+def _source_inventory(service, path, snapshot):
+    document = service._wavefunction(
+        dict(operation="wavefunction", source_path=path), source_snapshot=snapshot
+    )["result"]
+    if document["sourceSha256"] != snapshot[1]:
+        raise ValueError("native_wavefunction_metadata_revision_mismatch")
+    totals = {}
+    for orbital in document["orbitals"]:
+        totals.setdefault(orbital["spin"], []).append(orbital["occupation"])
+    return {
+        "atoms": document["atoms"],
+        "charge": document.get("charge"),
+        "occupations": {channel: math.fsum(values) for channel, values in totals.items()},
+    }
+
+
 def batch(service, request):
     detail = request["parameters"].get("detail", "full")
     if detail not in ("full", "compact"):
         raise ValueError("native_batch_detail_must_be_full_or_compact")
     rows = []
-    for index, spec in enumerate(request["parameters"]["sources"]):
+    sources = request["parameters"]["sources"]
+    pairs = request["parameters"].get("charge_comparisons", [])
+    geometry_cases = {
+        pair[key] for pair in pairs if isinstance(pair, dict) and "max_geometry_rmsd_angstrom" in pair
+        for key in ("left", "right") if type(pair.get(key)) is int
+    }
+    metadata = {}
+    revisions = {}
+    for index, spec in enumerate(sources):
         row = dict(case=index, status="blocked")
         rows.append(row)
         try:
@@ -89,6 +132,32 @@ def batch(service, request):
             row["sha256"] = expected
             if "sha256" in spec and spec["sha256"] != expected:
                 raise ValueError("native_wavefunction_revision_mismatch")
+            if revisions.setdefault(path, expected) != expected:
+                raise ValueError("native_wavefunction_changed_during_batch")
+            if index in geometry_cases or {"represented_electron_count", "alpha_minus_beta"} & spec.keys():
+                if path not in metadata:
+                    metadata[path] = _source_inventory(service, path, snapshot)
+                inventory = metadata[path]
+                printed_charge = inventory["charge"]
+                if printed_charge is not None and printed_charge != charge:
+                    raise ValueError("wavefunction_printed_charge_mismatch")
+                occupations = inventory["occupations"]
+                total_electrons = math.fsum(occupations.values())
+                if "represented_electron_count" in spec and not math.isclose(
+                    spec["represented_electron_count"], total_electrons, rel_tol=0, abs_tol=1e-5
+                ):
+                    raise ValueError("represented_wavefunction_electron_count_mismatch")
+                row["wavefunction_state"] = {
+                    "represented_electron_count": total_electrons,
+                    "channels": sorted(occupations),
+                }
+                if "alpha_minus_beta" in spec:
+                    if occupations.keys() != {"alpha", "beta"}:
+                        raise ValueError("independent_wavefunction_spin_channels_required")
+                    spin = occupations["alpha"] - occupations["beta"]
+                    row["wavefunction_state"]["alpha_minus_beta"] = spin
+                    if not math.isclose(spec["alpha_minus_beta"], spin, rel_tol=0, abs_tol=1e-5):
+                        raise ValueError("wavefunction_spin_electron_count_mismatch")
             method = spec["charge_method"]
             ids = spec["orbital_ids"]
             if not ids or len(ids) != len(set(ids)):
@@ -193,7 +262,7 @@ def batch(service, request):
             row["reason"] = str(exc)
     parameters = {key: value for key, value in request["parameters"].items() if key != "detail"}
     comparisons = [
-        _charge_comparison(rows, spec) for spec in parameters.get("charge_comparisons", [])
+        _charge_comparison(rows, spec, metadata) for spec in pairs
     ]
     analysis_id = (
         identity([parameters, rows, comparisons]) if comparisons else identity([parameters, rows])

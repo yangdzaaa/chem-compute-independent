@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 from collections import Counter
 from copy import deepcopy
 
@@ -13,7 +12,7 @@ from scipy.special import logsumexp
 
 from .molecular_analysis import finite, identity
 from .molecular_fragments import Energy, analyze_fragments
-from .molecular_irc import _rmsd, assess_paths, check_spin
+from .molecular_irc import _rmsd, assess_paths, check_model, check_spin
 from .molecular_thermochemistry import (
     EH,
     classical_rotor,
@@ -24,19 +23,6 @@ from .molecular_thermochemistry import (
 
 KJ = EH * Avogadro / 1000
 ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError)
-
-
-def _route(route, p):
-    def has(word):
-        return re.search(r"(?<![\w+-])" + re.escape(word) + r"(?![\w+-])", route, re.I)
-
-    if not has(p["method"]) or not has(p["basis"]):
-        raise ValueError("method_or_basis_not_confirmed")
-    if p["environment"] == "gas":
-        if re.search(r"scrf|cpcm|smd|cosmo|solvent", route, re.I):
-            raise ValueError("unexpected_solvation")
-    elif not has(p["environment"]):
-        raise ValueError("solvation_keywords_not_confirmed")
 
 
 def _read_energy(row, record, spec, conf, p, shift, engine, summary):
@@ -393,7 +379,7 @@ def reaction_batch(engine, version, p, source, reader):
                         irc_role=kind,
                         summary_level=model["method"],
                     )
-                    _route(rec["route"], model)
+                    check_model(rec["route"], model)
                     selection = rec["energy_selection"]
                     if (
                         selection["segment_index"] != rec["segment"]["segment_index"]
@@ -402,7 +388,7 @@ def reaction_batch(engine, version, p, source, reader):
                         raise ValueError("single_point_energy_geometry_segment_mismatch")
                 else:
                     rec = reader(path, raw, segment_index=segment, irc_role=kind)
-                    _route(rec["route"], p)
+                    check_model(rec["route"], p)
                     if rec.get("energy_scope", "molecular") != p.get("energy_scope", "molecular"):
                         raise ValueError("incompatible_energy_scope")
                     if rec.get("energy_scope") == "oniom" and (
@@ -660,13 +646,15 @@ def reaction_batch(engine, version, p, source, reader):
                             "basis": model["basis"],
                             "environment": model["environment"],
                             "atom_map": mapping,
+                            "spin_check": check_spin(point, model.get("spin_tolerance", p.get("spin_tolerance"))),
                         },
                         single_point_rmsd_angstrom=distance,
                         electronic_shift_hartree=delta,
                     )
                     row["g_hartree"] += delta
                 if spec["role"] == "ts":
-                    path = assess_paths(conf["irc"], read)
+                    path_parameters = {"spin_tolerance": p.get("spin_tolerance"), **conf["irc"]}
+                    path = assess_paths(path_parameters, read)
                     row["irc"] = path
                     if (
                         path["status"] != "matched"

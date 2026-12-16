@@ -85,14 +85,23 @@ def test_path(application, engine):
         readers={engine: (reader.VERSION, reader.read_scientific)},
     )
     args = request(engine)
+    header = "! HF def2-SVP\n" if engine == "orca" else "#p HF/def2-SVP\n"
     for role in args["parameters"]["sources"]:
-        (root / (role + ".out")).write_text(witness(engine, role))
+        (root / (role + ".out")).write_text(header + witness(engine, role))
     result = service.execute(args)["result"]
     assert result["status"] == "matched" and result["assignment"]["forward"] == "product"
     assert not result["scientifically_qualified"]
     args["parameters"]["spin_tolerance"] = 0.05
     assert service.execute(args)["result"]["status"] == "blocked"
     args["parameters"].pop("spin_tolerance")
+    args["parameters"]["electronic_model"] = dict(method="HF", basis="def2-SVP", environment="gas")
+    assert service.execute(args)["result"]["status"] == "matched"
+    reverse = root / "reverse.out"
+    reverse.write_text(header.replace("def2-SVP", "STO-3G") + witness(engine, "reverse"))
+    mismatch = service.execute(args)["result"]
+    assert mismatch["blockers"] == ["reverse_method_or_basis_not_confirmed"]
+    reverse.write_text(header + witness(engine, "reverse"))
+    assert service.execute(args)["result"]["status"] == "matched"
 
     joined = request(engine)
     boundary = "--Link1--\n" if engine == "gaussian" else "JOB NUMBER 2\n"
