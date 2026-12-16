@@ -26,6 +26,11 @@ LOCAL_FIELDS = {
     "solvent_reference": {"type": "string", "enum": ["vacuum", "cpcm_thf"]},
     "charge": {"type": "integer"},
     "multiplicity": {"type": "integer", "minimum": 1},
+    "magnetic_state": {
+        "type": "string",
+        "enum": ["unknown", "nonmagnetic", "ferromagnetic", "antiferromagnetic"],
+        "description": "Requested periodic electronic state. Only unknown is accepted by local workers.",
+    },
     "head": {"type": "string"},
     "external_field": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
     "all_frames": {"type": "boolean"},
@@ -430,6 +435,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         row["constraints_sha256"] = hashlib.sha256(constraints(atoms).encode()).hexdigest()
         row["weight_ref"] = recipe["weight_ref"]
         row["weights_sha256"] = identity["weights_sha256"]
+        row["applicability"] = recipe["applicability"]
         row["model"] = recipe["model_id"]
         row["status"] = "ok"
         cast(Any, atoms.set_positions)(geometry["positions_angstrom"], apply_constraint=False)
@@ -497,6 +503,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 )
             )
         row["active_force_max_ev_per_angstrom"] = float(np.linalg.norm(active_forces, axis=1).max())
+        row["active_forces_ev_per_angstrom"] = active_forces.tolist()
         row["force_max_scope"] = "all_atoms_raw"
         row["geometry_sha256"] = hashlib.sha256(
             json.dumps(geometry, sort_keys=True).encode()
@@ -641,6 +648,7 @@ def _compact_records(result: dict[str, Any], evidence: Path) -> None:
                 "geometry",
                 "active_mask",
                 "forces_ev_per_angstrom",
+                "active_forces_ev_per_angstrom",
                 "fractional_coordinates",
                 "force_metrics",
                 "initial_force_metrics",

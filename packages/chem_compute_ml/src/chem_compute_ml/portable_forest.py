@@ -8,10 +8,12 @@ from pydantic import Field
 
 from chem_compute_ml.grouped_regression import Candidate, Column, _Record
 from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, electronic_features
+from chem_compute_ml.regression_acquisition import Acquisition, propose
 from chem_compute_ml.regression_screen import Screen, evaluate_screen
 
 
 class PredictGrouped(_Record):
+    acquisition: Acquisition | None = None
     grid_rows: list[dict] | None = Field(default=None, min_length=1)
     dataset: dict | None = None
     datasets: list[dict] | None = None
@@ -36,6 +38,8 @@ def versions():
 
 
 def export(model, result, batch, spec):
+    from chem_compute_ml.feature_domain import fit_feature_domain
+
     names = [f.name for f in batch.features]
     selected = [names.index(n) for n in result["selected_features"]]
     trees = []
@@ -60,6 +64,7 @@ def export(model, result, batch, spec):
         preprocessing="ordered_float32",
         selected_features=result["selected_features"],
         training_bounds=result["training_bounds"],
+        feature_domain=fit_feature_domain([r for r in batch.rows if r.split in (None, "train")]),
         features=result["request"]["features"],
         target=result["request"]["target"],
         matrix_spec=spec,
@@ -98,6 +103,13 @@ def export(model, result, batch, spec):
             )
         },
         leave_out_by=batch.leave_out_by,
+        held_out_categories=sorted(
+            {
+                getattr(r, batch.leave_out_by)
+                for r in batch.rows
+                if batch.leave_out_by and r.split in ("calibration", "test")
+            }
+        ),
         request_sha256=result["request_sha256"],
         trees=trees,
     )
@@ -176,6 +188,7 @@ def predict(raw):
     if artifact.get("versions") != versions():
         raise ValueError("dependency_version_mismatch")
     provenance = []
+    candidate_context = {}
     if request.feature_matrix is not None or request.feature_matrices:
         if request.features is not None or request.candidates is not None:
             raise ValueError("ambiguous_prediction_input")
@@ -195,6 +208,8 @@ def predict(raw):
             ids.extend(matrix.samples)
             values.extend(vectors)
             provenance.extend(matrix.provenance)
+            if request.acquisition and data:
+                candidate_context.update(data["sample_metadata"])
         bindings = artifact.get("replay_inputs", {})
         for src, vector in zip(provenance, values, strict=True):
             key = src["id"]
@@ -239,6 +254,7 @@ def predict(raw):
     if not isinstance(trees, list) or not 1 <= len(trees) <= 256:
         raise ValueError("invalid_forest_size")
     sums = np.zeros(len(x))
+    square_sums = np.zeros(len(ids)) if request.acquisition else None
     for tree in trees:
         if not isinstance(tree, list) or not tree:
             raise ValueError("invalid_tree")
@@ -268,6 +284,8 @@ def predict(raw):
                 left, right, f, t, _ = tree[i]
                 i = left if float(row[f]) <= t else right
             sums[j] += tree[i][4]
+            if square_sums is not None and j < len(ids):
+                square_sums[j] += tree[i][4] ** 2
     if not np.isfinite(sums).all():
         raise ValueError("nonfinite_prediction")
     predictions = [
@@ -334,6 +352,8 @@ def predict(raw):
             "Only DOS states, center and width perturbed. No independent convergence or prediction interval."
         )
     if "training_bounds" in artifact:
+        from chem_compute_ml.feature_domain import feature_support
+
         low, high = artifact["training_bounds"]
         result["domain"] = [
             dict(
@@ -347,8 +367,9 @@ def predict(raw):
             )
             for k, row in zip(ids, values, strict=True)
         ]
+        feature_support(artifact.get("feature_domain", {}), values, result["domain"])
         result["domain_scope"] = (
-            "Marginal training ranges only. No joint support or coverage guarantee."
+            "Training range and joint nearest-neighbor support. Exploratory and unrelated to interval coverage."
         )
     if request.screen:
         result.update(
@@ -358,16 +379,34 @@ def predict(raw):
                 provenance,
             )
         )
+    if request.acquisition:
+        variability = square_sums / len(trees) - (sums[: len(ids)] / len(trees)) ** 2
+        for row, value in zip(predictions, np.sqrt(np.maximum(variability, 0)), strict=True):
+            row["tree_std"] = float(value)
+        domain = artifact.get("feature_domain", {})
+        low, high = artifact["training_bounds"]
+        scale = domain.get("scale", [b - a or 1 for a, b in zip(low, high, strict=True)])
+        center = domain.get("center", low)
+        result["acquisition"] = propose(
+            request,
+            predictions,
+            result.get("input_links", []),
+            result["domain"],
+            scale,
+            np.asarray(values, dtype=float) - center,
+            candidate_context,
+        )
     if request.compact:
         result.update(count=len(predictions), prediction_sha256=digest(predictions))
         result.pop("input_links", None)
         if "domain" in result:
             domain = result.pop("domain")
             result["domain_summary"] = dict(
-                outside_count=sum(bool(item["outside_features"]) for item in domain),
+                outside_count=sum(item["status"] == "outside" for item in domain),
+                unverified_count=sum(item["status"] == "unverified" for item in domain),
                 seen_count=sum(item["seen_id"] for item in domain),
                 sha256=digest(domain),
             )
-        if request.screen:
+        if request.screen or request.acquisition:
             result.pop("predictions")
     return result

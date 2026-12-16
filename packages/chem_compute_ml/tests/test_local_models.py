@@ -11,8 +11,6 @@ from chem_compute_ml.local_runtime import local_inference
 
 @pytest.fixture
 def local_models(tmp_path, monkeypatch):
-    weight = tmp_path / "weight"
-    weight.write_bytes(b"local checkpoint")
     entries = []
     for name, family, subfamily in [
         ("aimnet2-0", "aimnet", "generic"),
@@ -27,6 +25,8 @@ def local_models(tmp_path, monkeypatch):
         ("chgnet-r2scan", "chgnet", "generic"),
         ("pet-mad-m-v1.6.0", "upet", "generic"),
     ]:
+        weight = tmp_path / (name.replace("/", "-") + ".model")
+        weight.write_text("local checkpoint " + name)
         entries.append(
             {
                 "id": name,
@@ -104,6 +104,42 @@ def test_explicit_chgnet_reference_never_falls_back_to_the_family_default(local_
             symbols=["Cu"],
             pbc=[True] * 3,
         )
+
+
+def test_surface_applicability_limits(local_models):
+    args = {"weight_ref": "chgnet-0.3.0", "purpose": "surface"}
+    kwargs = dict(symbols=["Cu"], pbc=[True] * 3)
+    report = select_local_model(args, **kwargs)["applicability"]
+    assert report["element_coverage"] == "supported"
+    assert report["decision_weight"] is None
+    assert "surface_configurations_unvalidated" in report["limitations"]
+    with pytest.raises(ValueError, match="cannot_enforce_magnetic_state"):
+        select_local_model(dict(args, magnetic_state="antiferromagnetic"), **kwargs)
+    with pytest.raises(ValueError, match="periodic_worker_cannot_condition"):
+        select_local_model(dict(args, charge=1), **kwargs)
+
+
+def test_model_scan_matches_reordered_perturbations_and_preserves_unmatched_ids():
+    from chem_compute_ml.mlip_comparison import joint_score_agreement
+
+    def model(ref, geometries):
+        return dict(
+            status="ok", input_sha256="input", weight_ref=ref,
+            records=[
+                dict(candidate_id=f"frame-{i}", geometry_sha256=geometry,
+                     constraints_sha256="mask", weight_ref=ref, status="ok",
+                     energy_ev=float(i), forces_ev_per_angstrom=[[0, 0, 1]])
+                for i, geometry in enumerate(geometries)
+            ],
+        )
+
+    first = model("m1", ["g1", "g2", "g3"])
+    second = model("m2", ["g1", "g4", "g2"])
+    report = joint_score_agreement([first, second], {"dry_run": False})
+    assert [r["candidate_id"] for r in report["physical_agreement"]] == ["frame-0", "frame-1"]
+    assert [(r["weight_ref"], r["geometry_sha256"]) for r in report["unmatched_candidate_refs"]] == [
+        ("m1", "g3"), ("m2", "g4"),
+    ]
 
 
 def test_local_relaxation_binds_geometry_state_and_protects_output(local_models, monkeypatch):

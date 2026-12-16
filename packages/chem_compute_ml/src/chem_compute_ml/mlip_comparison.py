@@ -609,29 +609,47 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
     }
     if len(scores) < 2:
         return report
+    fingerprints = [model.get("model_identity", {}).get("weights_sha256") for model in scores]
+    known_weights = [value for value in fingerprints if value]
+    if len(set(known_weights)) != len(known_weights):
+        return {**report, "blockers": ["duplicate_joint_weight_fingerprint"]}
     if len({m["input_sha256"] for m in scores}) != 1:
         return {**report, "blockers": ["joint_input_changed_between_models"]}
     # A model-specific adaptive scan may visit different heights at the same frame index.
     # Do not combine ranks from differing grids or compare those frames' forces.
-    common = []
-    unmatched = []
-    for i, candidate in enumerate(ids):
-        rows = [
-            {
-                **model["records"][i],
-                "model": model["weight_ref"],
-                "comparison_group": model["input_sha256"],
-            }
-            for model in scores
-            if i < len(model["records"])
-        ]
-        keys = {(r["candidate_id"], r["geometry_sha256"], r["constraints_sha256"]) for r in rows}
-        if len(rows) != len(scores) or len(keys) != 1:
-            unmatched.append(candidate)
-        else:
-            common.append(rows)
+    def geometry_key(row):
+        return row["geometry_sha256"], row["constraints_sha256"]
+
+    from collections import defaultdict
+
+    by_geometry = defaultdict(dict)
+    for model in scores:
+        for row in model["records"]:
+            matches = by_geometry[geometry_key(row)]
+            matches.setdefault(model["weight_ref"], []).append(
+                {
+                    **row,
+                    "model": model["weight_ref"],
+                    "weight_ref": model["weight_ref"],
+                    "comparison_group": model["input_sha256"],
+                }
+            )
+    common, unmatched, unmatched_refs = [], set(), []
+    for matches in by_geometry.values():
+        rows = [row for same_geometry in matches.values() for row in same_geometry]
+        if len(matches) != len(scores) or len(rows) != len(scores):
+            unmatched.update(row["candidate_id"] for row in rows)
+            unmatched_refs.extend(
+                dict(weight_ref=row["weight_ref"], candidate_id=row["candidate_id"],
+                     geometry_sha256=row["geometry_sha256"])
+                for row in rows
+            )
+            continue
+        canonical_id = rows[0]["candidate_id"]
+        common.append([dict(row, candidate_id=canonical_id) for row in rows])
+    report["unmatched_candidate_refs"] = unmatched_refs
     if not common:
-        return {**report, "unmatched_candidate_ids": unmatched}
+        return {**report, "unmatched_candidate_ids": sorted(unmatched)}
     if len(common) > 1 and not unmatched:
         report.update(
             mlip_compare_model_agreement(
@@ -652,7 +670,7 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
     else:
         report.update(
             status="partial" if unmatched else "ok",
-            unmatched_candidate_ids=unmatched,
+            unmatched_candidate_ids=sorted(unmatched),
             physical_agreement=[
                 {"candidate_id": rows[0]["candidate_id"], **_agreement(rows, arguments)}
                 for rows in common
@@ -666,12 +684,19 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
         if r.get("agreement", {}).get("net_normal_sign") is False
     }
     report["opposite_normal_ids"] = sorted(conflicts)
+    conflicting_geometries = {
+        geometry_key(rows[0]) for rows in common if rows[0]["candidate_id"] in conflicts
+    }
     for model in scores:
         scan = model.get("height_scan")
-        if scan and conflicts:
-            scan["retain_alternatives"] = sorted(set(scan["retain_alternatives"]) | conflicts)
+        model_conflicts = {
+            row["candidate_id"] for row in model["records"]
+            if geometry_key(row) in conflicting_geometries
+        }
+        if scan and model_conflicts:
+            scan["retain_alternatives"] = sorted(set(scan["retain_alternatives"]) | model_conflicts)
             for minimum in scan["local_minima"]:
-                if scan["points"][minimum["index"]]["candidate_id"] in conflicts:
+                if scan["points"][minimum["index"]]["candidate_id"] in model_conflicts:
                     minimum.update(
                         candidate_for_review=False,
                         well_depth_eV=None,
