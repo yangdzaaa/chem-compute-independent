@@ -1,0 +1,157 @@
+"""Serializable experimental design for fitting an open mean-field network."""
+
+from typing import Annotated, Literal
+
+from pydantic import Field, model_validator
+
+from .kinetic_conditions import Conditions
+from .kinetic_handoff import Input, Name
+from .open_kinetics import OpenNetwork
+
+INPUT_VERSION = "chem.compute.kinetics-inference-input.v1"
+Positive = Annotated[float, Field(gt=0)]
+Time = Annotated[float, Field(ge=0)]
+
+
+class DataSource(Input):
+    kind: Literal["experimental", "synthetic", "replay", "native", "unknown"]
+    ref: Name
+    sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
+
+
+class Parameter(Input):
+    id: Name
+    kind: Literal["transition_state_shift", "species_energy_shift"]
+    targets: list[Name] = Field(min_length=1, max_length=256)
+    lower_ev: float
+    upper_ev: float
+    initial_ev: float
+
+    @model_validator(mode="after")
+    def validate_parameter(self):
+        if len(set(self.targets)) != len(self.targets):
+            raise ValueError("parameter_targets_must_be_distinct")
+        if not self.lower_ev < self.upper_ev or not (
+            self.lower_ev <= self.initial_ev <= self.upper_ev
+        ):
+            raise ValueError("parameter_initial_must_be_within_ordered_bounds")
+        return self
+
+
+class ObservationTime(Input):
+    mode: Literal["instantaneous", "window_mean", "steady"]
+    end_s: Positive
+    start_s: Time | None = None
+    coverage_drift_tolerance_per_site: Positive | None = None
+
+    @model_validator(mode="after")
+    def validate_window(self):
+        if self.mode == "instantaneous":
+            if self.start_s is not None or self.coverage_drift_tolerance_per_site is not None:
+                raise ValueError("instantaneous_observation_requires_only_end_time")
+        elif self.start_s is None or self.start_s >= self.end_s:
+            raise ValueError("observation_requires_positive_window_duration")
+        if (self.mode == "steady") != (self.coverage_drift_tolerance_per_site is not None):
+            raise ValueError("coverage_drift_tolerance_required_only_for_steady_observation")
+        return self
+
+
+class Noise(Input):
+    model: Literal["gaussian", "log_gaussian"]
+    sigma: Positive
+
+
+class Coverage(Input):
+    kind: Literal["coverage"]
+    species: Name
+    unit: Literal["amount_per_reference_site", "fraction_of_pool_sites"]
+    pool: Name | None = None
+
+    @model_validator(mode="after")
+    def validate_basis(self):
+        if (self.unit == "fraction_of_pool_sites") != (self.pool is not None):
+            raise ValueError("site_fraction_requires_one_pool")
+        return self
+
+
+class ProductFlux(Input):
+    kind: Literal["flux"]
+    product: Name
+    unit: Literal["per_reference_site_s"]
+
+
+class SiteCount(Input):
+    kind: Literal["declared_site_count"]
+    label: Name
+    sites_per_reference_site: Positive
+
+
+class Pool(Input):
+    kind: Literal["pool_capacity"]
+    pool: Name
+
+
+class TOF(Input):
+    kind: Literal["tof"]
+    product: Name
+    unit: Literal["s^-1"]
+    denominator: Annotated[SiteCount | Pool, Field(discriminator="kind")]
+
+
+class Selectivity(Input):
+    kind: Literal["selectivity"]
+    product: Name
+    products: list[Name] = Field(min_length=2, max_length=128)
+    unit: Literal["fraction"]
+
+    @model_validator(mode="after")
+    def validate_products(self):
+        if len(set(self.products)) != len(self.products) or self.product not in self.products:
+            raise ValueError("selectivity_requires_distinct_products_including_numerator")
+        return self
+
+
+class Observation(Input):
+    id: Name
+    observable: Annotated[Coverage | ProductFlux | TOF | Selectivity, Field(discriminator="kind")]
+    time: ObservationTime
+    value: float
+    noise: Noise
+    source: DataSource | None = None
+
+    @model_validator(mode="after")
+    def validate_observation(self):
+        if self.noise.model == "log_gaussian" and self.value <= 0:
+            raise ValueError("log_gaussian_observation_requires_positive_value")
+        if isinstance(self.observable, Coverage) and self.time.mode == "window_mean":
+            raise ValueError("window_mean_available_for_flux_tof_and_selectivity")
+        return self
+
+
+class FitCondition(Input):
+    id: Name
+    group: Name
+    partition: Literal["training", "holdout"]
+    source: DataSource
+    network: OpenNetwork
+    che: Conditions | None = None
+    observations: list[Observation] = Field(min_length=1, max_length=256)
+
+
+class Settings(Input):
+    starts: int = Field(default=4, ge=1, le=64)
+    seed: int = Field(default=0, ge=0, le=2**32 - 1)
+    max_nfev_per_start: int = Field(default=80, ge=1, le=2000)
+    difference_step_ev: Positive = 1e-5
+    rank_rtol: float = Field(default=1e-6, gt=0, lt=1)
+    cross_validate: bool = False
+    bootstrap_replicates: int = Field(default=0, ge=0, le=2000)
+    bootstrap_method: Literal["parametric", "condition_groups"] = "parametric"
+    interval_level: float = Field(default=0.95, gt=0, lt=1)
+
+
+class InferenceInput(Input):
+    version: Literal[INPUT_VERSION] = INPUT_VERSION
+    parameters: list[Parameter] = Field(min_length=1, max_length=32)
+    conditions: list[FitCondition] = Field(min_length=1, max_length=128)
+    settings: Settings = Field(default_factory=Settings)
