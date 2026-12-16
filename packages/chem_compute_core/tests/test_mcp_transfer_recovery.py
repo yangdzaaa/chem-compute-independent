@@ -7,6 +7,8 @@ import json
 import os
 import random
 import shlex
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -56,6 +58,142 @@ def test_read_retry_budget_and_permissions(monkeypatch):
     calls.clear()
     assert retry.attempt_read(transient, remaining, retry_timeouts=True)["status"] == "timeout"
     assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local Bash source guard")
+def test_truncated_batch_frame_and_source_change_isolate_files(monkeypatch, tmp_path):
+    plan = load_mcp_module("mcp_transfer_plan")
+    root = tmp_path.resolve() / "source"
+    local = tmp_path.resolve() / "received"
+    root.mkdir()
+    local.mkdir()
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", json.dumps({"fixture": str(root)}))
+    for name in ("before", "changed", "after"):
+        (root / name).write_bytes(b"published bytes\n")
+    requests = []
+    transports = []
+
+    def probe(**kwargs):
+        command = shlex.split(kwargs["remote_command"])
+        script_args = shlex.split(command[-1]) if command[:2] == ["bash", "-lc"] else []
+        is_fast = script_args[:4] == ["exec", "python3", "-I", "-c"]
+        if is_fast:
+            names, payload_limits = json.loads(script_args[-3]), json.loads(script_args[-1])
+            requests.append(names)
+            if names == ["before", "changed", "after"] and not payload_limits:
+                return {"status": "completed", "stdout": "chem_transfer truncated"}
+            if payload_limits and "changed" in names:
+                (root / "changed").write_bytes(b"rewritten source bytes\n")
+        response = subprocess.run(
+            command, capture_output=True, text=True, timeout=kwargs["timeout_seconds"], check=True
+        )
+        return {"status": "completed", "stdout": response.stdout}
+
+    def transport(**kwargs):
+        transports.append(kwargs)
+        pytest.fail("the unaffected files should be read in the guarded payload batch")
+
+    receipt = plan.collect_transfer_plan(
+        {
+            "target": "fixture",
+            "remote_root": str(root),
+            "remote_path": str(root),
+            "allowed_local_root": str(local),
+            "local_path": ".",
+            "files": ["before", "changed", "after"],
+            "batch_small_files": True,
+        },
+        process_executor=transport,
+        remote_executor=probe,
+    )
+    assert requests == [
+        ["before", "changed", "after"],
+        ["before"],
+        ["changed", "after"],
+        ["before", "changed", "after"],
+    ]
+    assert receipt["status"] == "partial"
+    assert [row["logical_name"] for row in receipt["parser_inputs"]] == ["before", "after"]
+    assert receipt["failures"][0]["failure_class"] == "source_changed"
+    assert not (local / "changed").exists() and not transports
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local Bash and pinned publication")
+@pytest.mark.parametrize("source_edit", ["unchanged", "replace", "truncate", "range_disconnect"])
+def test_batched_file_recovery_skill_repairs_only_damaged_block(
+    transfer_stdio_fixture, tmp_path, source_edit
+):
+    remote, local, _, env = transfer_stdio_fixture
+    (remote / "OSZICAR").write_text(" 1 F= -.12345E+02 E0= -.12340E+02 d E =-.100E-03\n")
+    chunk_size = 4 << 20
+    original = b"a" * chunk_size + b"b" * chunk_size + b"c" * chunk_size
+    (remote / "vasprun.xml").write_bytes(original)
+    request = skill_example(
+        "chem-real-compute-orchestration",
+        "remote_transfer_get",
+        case="batched_file_recovery",
+    )
+    request["arguments"].update(
+        remote_root=str(remote),
+        remote_path=str(remote),
+        allowed_local_root=str(local),
+    )
+    first = start_mcp_server("compute", env_overrides=env)
+    second = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(first)
+        initialize_mcp(second)
+        calls = "chem_compute_call_tool"
+        schema = call_mcp_tool(
+            first,
+            "chem_compute_list_tools",
+            {
+                "server": "remote-transfer",
+                "tool": "remote_transfer_get",
+                "detail": "full",
+            },
+            1,
+        )
+        fields = schema["tools"][0]["inputSchema"]["properties"]
+        assert {"batch_small_files", "repair_ranges"} <= fields.keys()
+        partial = call_mcp_tool(first, calls, request, 2)["result"]
+        assert partial["status"] == "partial"
+        assert [row["name"] for row in partial["artifacts"]] == ["OSZICAR"]
+        assert partial["transfer_summary"]["small_file_batches"] == 1
+        assert not (local / "vasprun.xml").exists()
+        [stage] = local.glob(".chem-xml-*/vasprun.xml")
+        stage.write_bytes(original[:chunk_size] + b"x" * chunk_size + original[2 * chunk_size :])
+        expected = original
+        source = remote / "vasprun.xml"
+        if source_edit == "replace":
+            stamp = source.stat()
+            expected = original[:chunk_size] + b"d" * chunk_size + original[2 * chunk_size :]
+            replacement = source.with_suffix(".new")
+            replacement.write_bytes(expected)
+            os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            replacement.replace(source)
+        if source_edit == "truncate":
+            expected = original[: (9 << 20)]
+            with source.open("r+b") as stream:
+                stream.truncate(len(expected))
+        if source_edit == "range_disconnect":
+            (tmp_path / "fail-range").touch()
+        recovered = call_mcp_tool(second, calls, request, 1)["result"]
+        assert recovered["status"] == "completed", recovered.get("failures")
+        summary = recovered["transfer_summary"]
+        if source_edit == "range_disconnect":
+            assert summary["transport_attempts"] == 1
+            assert summary["range_read_bytes"] == 0
+            assert summary["bytes_received"] == 2 * chunk_size
+        else:
+            assert summary["range_read_bytes"] == chunk_size
+            assert summary["transport_attempts"] == 0
+        assert (local / "vasprun.xml").read_bytes() == expected
+        assert recovered["artifacts"][1]["sha256"] == hashlib.sha256(expected).hexdigest()
+    finally:
+        for process in (first, second):
+            process.kill()
+            process.wait()
 
 
 def test_corrupted_partial_and_existing_data_never_get_published_over(tmp_path):
@@ -156,11 +294,25 @@ def transfer_stdio_fixture(tmp_path):
         "        assert source.is_relative_to(home / 'remote')\n"
         "    else:\n"
         "        assert command[:2] == ['bash', '-lc']\n"
+        "        program = shlex.split(command[-1])\n"
+        "        if (home / 'fail-range').exists() and len(program) > 4 and 'def _emit_range' in program[4]:\n"
+        "            sys.stderr.write('Connection reset by fixture peer port 22\\n'); sys.exit(255)\n"
+        "        if program[:4] == ['exec', 'python3', '-I', '-c'] and (home / 'stall-inline-port').exists():\n"
+        "            import json, socket\n"
+        "            if 'shared.log' in json.loads(program[-1]):\n"
+        "                port = int((home / 'stall-inline-port').read_text())\n"
+        "                with socket.create_connection(('127.0.0.1', port)) as stalled: stalled.recv(1)\n"
+        "                sys.exit(1)\n"
         "    sys.exit(subprocess.run(command, check=False).returncode)\n"
         "verb, source, destination = shlex.split(sys.stdin.read())\n"
         "assert verb in ('get', 'reget') and args[-1] == 'fixture'\n"
         "source, destination = pathlib.Path(source), pathlib.Path(destination)\n"
         "assert source.is_relative_to(home / 'remote') and destination.is_relative_to(home / 'local')\n"
+        "if (home / 'stall-port').exists() and source.name == 'slow.log':\n"
+        "    import socket\n"
+        "    with socket.create_connection(('127.0.0.1', int((home / 'stall-port').read_text()))) as stalled:\n"
+        "        stalled.recv(1)\n"
+        "    sys.exit(1)\n"
         "size = destination.stat().st_size if destination.exists() else 0\n"
         "data = source.read_bytes()[size:]\n"
         "if not size and (not (home / 'plan').exists() or destination.name == 'OSZICAR'):\n"
@@ -300,7 +452,7 @@ def test_multifile_skill_transfer_isolates_and_resumes_middle_member(
             },
             1,
         )
-        assert discovery["tools"][0]["inputSchema"]["properties"]["files"]["maxItems"] == 4096
+        assert discovery["tools"][0]["inputSchema"]["properties"]["files"]["maxItems"] == 10000
         denied = {
             **request,
             "arguments": {**request["arguments"], "remote_path": str(tmp_path / "outside")},
@@ -425,6 +577,13 @@ def test_multifile_skill_transfer_isolates_and_resumes_middle_member(
         assert [failure["name"] for failure in changed["failures"]] == ["OSZICAR"]
         assert changed["transfer_summary"]["reused_files"] == 2
         assert changed["page_sha256"] != warm["page_sha256"]
+        [conflict] = changed["failures"]
+        assert conflict["local_sha256"] == parser_input["sha256"]
+        assert conflict["source_sha256"] != conflict["local_sha256"]
+        source.write_bytes(source.read_bytes().replace(b"12346", b"12347"))
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        revised = call_mcp_tool(second, tool, compact, 11)["result"]
+        assert revised["page_sha256"] != changed["page_sha256"]
         pinned = {
             **compact,
             "arguments": {
@@ -453,8 +612,10 @@ def test_multifile_skill_transfer_isolates_and_resumes_middle_member(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="local Bash guard")
-@pytest.mark.parametrize("file_budget", [False, True])
-def test_transfer_plan_shared_budget_defers_later_files(tmp_path, monkeypatch, file_budget):
+@pytest.mark.parametrize("file_budget, disconnect", [(False, False), (True, False), (True, True)])
+def test_transfer_plan_shared_budget_defers_later_files(
+    tmp_path, monkeypatch, file_budget, disconnect
+):
     from types import SimpleNamespace
 
     plan = load_mcp_module("mcp_transfer_plan")
@@ -497,6 +658,8 @@ def test_transfer_plan_shared_budget_defers_later_files(tmp_path, monkeypatch, f
         if staged.name != "proxy-interrupted":
             staged.write_bytes((remote / staged.name).read_bytes())
             return {"status": "completed"}
+        if disconnect:
+            raise ConnectionResetError
         if attempts.count(staged.name) == 1:
             staged.write_bytes(b"verified")
             raise ConnectionResetError
@@ -517,13 +680,16 @@ def test_transfer_plan_shared_budget_defers_later_files(tmp_path, monkeypatch, f
     assert result["status"] == "partial"
     expected = ["done", "deferred"] if file_budget else ["done"]
     assert [row["logical_name"] for row in result["parser_inputs"]] == expected
-    assert result["failures"][0]["failure_class"] == "timeout"
+    assert result["failures"][0]["failure_class"] == (
+        "temporarily_unavailable" if disconnect else "timeout"
+    )
     assert result["failures"][0]["retryable"]
     assert result["deferred"] == ([] if file_budget else ["deferred"])
     assert attempts == [
         "done",
         "proxy-interrupted",
         "proxy-interrupted",
+        *(["proxy-interrupted"] if disconnect else []),
         *(["deferred"] if file_budget else []),
     ]
     if file_budget:
@@ -634,14 +800,24 @@ def test_transfer_plan_append_replacement_and_single_segment_corruption(tmp_path
             raise TimeoutError
         return {"status": "completed"}
 
-    request = {**args, "files": [compressed_name]}
+    request = {**args, "files": [compressed_name], "repair_ranges": True}
+
+    def unexpected_range_read(**_):
+        pytest.fail("compressed stream must use the sequential resume path")
+
     stopped = plan.collect_transfer_plan(
-        request, process_executor=fetch_compressed, remote_executor=probe
+        request,
+        process_executor=fetch_compressed,
+        remote_executor=probe,
+        range_executor=unexpected_range_read,
     )
     assert stopped["status"] == "partial" and stopped["parser_inputs"] == []
     enabled = False
     done = plan.collect_transfer_plan(
-        request, process_executor=fetch_compressed, remote_executor=probe
+        request,
+        process_executor=fetch_compressed,
+        remote_executor=probe,
+        range_executor=unexpected_range_read,
     )
     assert done["status"] == "completed" and not done["failures"]
     assert compressed_offsets == [0, 5 * 1024 * 1024]
@@ -759,3 +935,315 @@ def test_transfer_client_ends_when_parent_exits(tmp_path):
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=3)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local Bash and process-group deadlines")
+def test_silent_loopback_client_times_out_without_starving_next_file(
+    tmp_path, transfer_stdio_fixture
+):
+    remote, local, _, env = transfer_stdio_fixture
+    (tmp_path / "plan").touch()
+    (remote / "slow.log").write_bytes(b"slow source")
+    (remote / "fast.log").write_bytes(b"fast source")
+    request = skill_example(
+        "chem-real-compute-orchestration",
+        "remote_transfer_get",
+        case="batched_file_recovery",
+    )
+    request["arguments"].update(
+        remote_root=str(remote),
+        remote_path=str(remote),
+        allowed_local_root=str(local),
+        files=["slow.log", "fast.log"],
+        batch_small_files=False,
+        file_timeout_seconds=1,
+        timeout_seconds=6,
+    )
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(5)
+            (tmp_path / "stall-port").write_text(str(listener.getsockname()[1]))
+
+            def stalled_connection_ends():
+                connection, _ = listener.accept()
+                with connection:
+                    connection.settimeout(3)
+                    return connection.recv(1)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                ended = pool.submit(stalled_connection_ends)
+                result = call_mcp_tool(process, "chem_compute_call_tool", request, 1)["result"]
+                assert ended.result(timeout=5) == b""
+        assert [row["name"] for row in result["artifacts"]] == ["fast.log"]
+        assert result["failures"][0]["failure_class"] == "timeout"
+        assert not (local / "slow.log").exists()
+        (tmp_path / "stall-port").unlink()
+        recovered = call_mcp_tool(process, "chem_compute_call_tool", request, 2)["result"]
+        assert recovered["status"] == "completed"
+        assert recovered["transfer_summary"]["reused_files"] == 1
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local read-only transfer fixture")
+def test_batched_small_file_client_exit_releases_overlapping_plan(transfer_stdio_fixture, tmp_path):
+    remote, local, _, env = transfer_stdio_fixture
+    for name in ("shared.log", "other.log"):
+        (remote / name).write_text(name + "\n")
+    request = skill_example(
+        "chem-real-compute-orchestration", "remote_transfer_get", case="batched_file_recovery"
+    )
+    request["arguments"].update(
+        remote_root=str(remote),
+        remote_path=str(remote),
+        allowed_local_root=str(local),
+        files=["shared.log"],
+    )
+    first = start_mcp_server("compute", env_overrides=env)
+    second = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(first)
+        initialize_mcp(second)
+        discovery = call_mcp_tool(
+            second, "chem_compute_list_tools", {"detail": "full", "server": "remote-transfer"}
+        )
+        assert discovery["status"] == "ok"
+        invoke = "chem_compute_call_tool"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(8)
+            stall_port = tmp_path / "stall-inline-port"
+            stall_port.write_text(str(listener.getsockname()[1]))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                running = pool.submit(call_mcp_tool, first, invoke, request, 2)
+                try:
+                    accepted, _ = listener.accept()
+                    with accepted:
+                        overlap = {
+                            **request,
+                            "arguments": {
+                                **request["arguments"],
+                                "files": ["shared.log", "other.log"],
+                            },
+                        }
+                        partial = call_mcp_tool(second, invoke, overlap, 3)["result"]
+                        assert partial["status"] == "partial"
+                        assert [row["name"] for row in partial["artifacts"]] == ["other.log"]
+                        assert partial["failures"][0]["status"] == "in_progress"
+                        assert not (local / "shared.log").exists()
+                        first.kill()
+                        first.wait()
+                        accepted.settimeout(5)
+                        assert accepted.recv(1) == b""
+                finally:
+                    if first.poll() is None:
+                        first.kill()
+                        first.wait()
+                with pytest.raises(AssertionError):
+                    running.result(timeout=5)
+            stall_port.unlink()
+        complete = call_mcp_tool(second, invoke, overlap, 4)["result"]
+        assert complete["status"] == "completed", complete["failures"]
+        assert complete["transfer_summary"]["reused_files"] == 1
+        assert complete["transfer_summary"]["transport_attempts"] == 0
+    finally:
+        for process in (first, second):
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local read-only transfer fixture")
+def test_verified_plan_handoff_to_xml_trajectory_and_gaussian(transfer_stdio_fixture, tmp_path):
+    remote, local, _, env = transfer_stdio_fixture
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    env["CHEM_COMPUTE_EVIDENCE_ROOT"] = str(evidence)
+    (tmp_path / "plan").touch()
+    (remote / "sample.log").write_text(
+        " SCF Done: E(RHF) = -12.34 A.U. after 5 cycles\n Normal termination of Gaussian 16\n",
+    )
+    (remote / "XDATCAR").write_text(
+        "AIMD\n1\n10 0 0\n0 10 0\n0 0 10\nH\n1\n"
+        "Direct configuration= 0\n0.5 0 0\nDirect configuration= 1\n0.6 0 0\n",
+    )
+    xml = (
+        Path(__file__).resolve().parents[2]
+        / "chem_compute_vasp/tests/fixtures/vasprun_minimal_converged.xml"
+    )
+    shutil.copyfile(xml, remote / "vasprun.xml")
+    request = skill_example(
+        "chem-real-compute-orchestration",
+        "remote_transfer_get",
+        case="batched_file_recovery",
+    )
+    request["arguments"].update(
+        remote_root=str(remote),
+        remote_path=str(remote),
+        allowed_local_root=str(local),
+        files=["vasprun.xml", "XDATCAR", "sample.log", "missing.log"],
+    )
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        tool = "chem_compute_call_tool"
+        result = call_mcp_tool(process, tool, request, 1)["result"]
+        assert result["status"] == "partial"
+        assert result["failures"][0]["failure_class"] == "source_missing"
+        parser = {row["logical_name"]: row for row in result["parser_inputs"]}
+        assert set(parser) == {"vasprun.xml", "XDATCAR", "sample.log"}
+        for artifact in parser.values():
+            assert (
+                hashlib.sha256(Path(artifact["path"]).read_bytes()).hexdigest()
+                == artifact["sha256"]
+            )
+        xml_result = call_mcp_tool(
+            process,
+            tool,
+            {
+                "server": "vasp",
+                "tool": "vasp_parse_vasprun",
+                "arguments": {"path": parser["vasprun.xml"]["path"], "backend": "local"},
+            },
+            2,
+        )["result"]
+        assert xml_result["source_sha256"] == parser["vasprun.xml"]["sha256"]
+        assert xml_result["free_energy_ev"] == pytest.approx(-12.3456)
+        gaussian_request = {
+            "project_root": str(local),
+            "task_id": "transfer-fixture-parse",
+            "engine": "gaussian",
+            "backend": "local",
+            "log_path": parser["sample.log"]["path"],
+            "execute": True,
+            "execution_mode": "assist",
+            "analyze_arguments": {"use_cclib": False, "checks": ["minimum"]},
+        }
+        first = call_mcp_tool(process, "chem_compute_project_analyze", gaussian_request, 3)
+        warm = call_mcp_tool(process, "chem_compute_project_analyze", gaussian_request, 4)
+        assert first["analysis_result"]["last_scf_energy_hartree"] == pytest.approx(-12.34)
+        assert warm["parse_reused"], (warm["parser_parameters"], warm["execution_mode"])
+        assert warm["analysis_result"] == first["analysis_result"]
+        trajectory_request = {
+            "server": "md-analysis",
+            "tool": "md_analysis_aimd",
+            "arguments": {
+                "project_root": str(local),
+                "execute": True,
+                "request": {
+                    "operation": "ingest",
+                    "store_path": "run.db",
+                    "segments": [
+                        {
+                            "format": "vasp_xdatcar",
+                            "path": parser["XDATCAR"]["path"],
+                            "trajectory_id": "synthetic-two-frames",
+                            "timestep_fs": 1,
+                            "first_native_step": 0,
+                            "expected_last_step": 1,
+                        }
+                    ],
+                },
+            },
+        }
+        trajectory = call_mcp_tool(process, tool, trajectory_request, 5)["result"]
+        assert trajectory["status"] == "ok", trajectory.get("blockers")
+        assert trajectory["frame_count"] == 2
+        (remote / "missing.log").write_text("recovered independent file\n")
+        request["arguments"]["report"] = "changes"
+        recovery = call_mcp_tool(process, tool, request, 6)["result"]
+        assert recovery["status"] == "completed"
+        assert [art["logical_name"] for art in recovery["parser_inputs"]] == ["missing.log"]
+        assert recovery["transfer_summary"]["reused_files"] == 3
+        trajectory_warm = call_mcp_tool(process, tool, trajectory_request, 7)["result"]
+        assert trajectory_warm["cached_segments"] == 1
+        assert trajectory_warm["frame_count"] == 2 and trajectory_warm["files_written"] is False
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local read-only transfer fixture")
+def test_verified_plan_recovers_one_neb_image_and_preserves_parser_identity(
+    transfer_stdio_fixture, tmp_path
+):
+    remote, local, _, env = transfer_stdio_fixture
+    (tmp_path / "plan").touch()
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "chem_compute_vasp/src/chem_compute_vasp/reference_fixtures/neb_project_qualification"
+    )
+    names = sorted(
+        p.relative_to(fixture).as_posix()
+        for p in fixture.rglob("*")
+        if p.is_file() and p.suffix not in {".md", ".txt"}
+    )
+    withheld = "01/OUTCAR"
+    for name in names:
+        destination = remote / name
+        destination.parent.mkdir(exist_ok=True)
+        (local / name).parent.mkdir(exist_ok=True)
+        if name != withheld:
+            shutil.copyfile(fixture / name, destination)
+    request = skill_example(
+        "chem-real-compute-orchestration", "remote_transfer_get", case="batched_file_recovery"
+    )
+    request["arguments"].update(
+        remote_root=str(remote), remote_path=str(remote), allowed_local_root=str(local), files=names
+    )
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        discovery = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            {"detail": "full", "selections": {"remote-transfer": ["remote_transfer_get"]}},
+        )
+        assert discovery["status"] == "ok"
+        invoke = "chem_compute_call_tool"
+        first = call_mcp_tool(process, invoke, request, 2)["result"]
+        assert first["status"] == "partial"
+        assert first["failures"] == [
+            {"name": withheld, "status": "blocked", "failure_class": "source_missing"}
+        ]
+        assert not (local / withheld).exists()
+        shutil.copyfile(fixture / withheld, remote / withheld)
+        complete = call_mcp_tool(process, invoke, request, 3)["result"]
+        assert complete["status"] == "completed", complete["failures"]
+        assert complete["transfer_summary"]["reused_files"] == len(names) - 1
+        assert complete["transfer_summary"]["bytes_received"] == (fixture / withheld).stat().st_size
+        analysis = call_mcp_tool(
+            process,
+            "chem_compute_project_analyze",
+            {
+                "project_root": str(local),
+                "task_id": "transfer-neb-fixture",
+                "engine": "vasp",
+                "backend": "local",
+                "vasp_output_dir": str(local),
+                "analysis_kind": "neb",
+                "execute": True,
+            },
+            4,
+        )
+        assert analysis["status"] == "ok", analysis.get("blockers")
+        for artifact in complete["parser_inputs"]:
+            assert (
+                analysis["output_identity"][artifact["logical_name"]]["sha256"]
+                == artifact["sha256"]
+            )
+        images = analysis["analysis_result"]["images"]
+        assert [row["image_id"] for row in images] == ["00", "01", "02"]
+        assert [row["final_energy_ev"] for row in images] == pytest.approx(
+            [-255.97992669, -255.65472488, -255.98097765]
+        )
+        assert analysis["scientific_qualification_passed"] is False
+    finally:
+        process.kill()
+        process.wait()

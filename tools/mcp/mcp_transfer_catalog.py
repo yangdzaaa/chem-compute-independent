@@ -70,6 +70,16 @@ def remote_transfer_tools() -> list[ToolSpec]:
             "default": "full",
             "description": "For a file plan, changes omits reused artifacts and retains counts, new artifacts and failures.",
         }
+        properties["batch_small_files"] = {
+            "type": "boolean",
+            "default": False,
+            "description": "Group guarded reads of files through 3072 bytes with source Python and pinned atomic publication. An explicit per-file timeout uses individual transfers.",
+        }
+        properties["repair_ranges"] = {
+            "type": "boolean",
+            "default": False,
+            "description": "Repair damaged blocks of large staged regular files using guarded random reads and verify the assembled SHA-256.",
+        }
         properties["file_page"] = {
             "type": "object",
             "additionalProperties": False,
