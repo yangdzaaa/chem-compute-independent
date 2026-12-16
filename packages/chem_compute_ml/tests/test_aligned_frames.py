@@ -109,6 +109,62 @@ def test_uncontrolled_worker_cannot_be_promoted_by_copying_dft_state(call):
     assert result["summary"]["qualification"]["comparable"] == 0
 
 
+def test_trajectory_candidate_label_receipt(call):
+    from chem_compute_ml.mlp_fitting_data import MlpGeometry, geometry_key
+
+    row = deepcopy(batch()["aligned_frames"][0])
+    ml, dft = row["ml"], row.pop("dft")
+    ml["geometry"]["pbc"] = dft["geometry"]["pbc"] = [True] * 3
+    ml["weights_sha256"] = "a" * 64
+    candidate = dict(
+        candidate_id=row["candidate_id"], parent_id=row["parent_id"], trajectory_id="t0",
+        model_sha256=ml["weights_sha256"], label_status="unlabeled", geometry=ml["geometry"],
+        fixed_indices=[1],
+        geometry_sha256=geometry_key(MlpGeometry.model_validate(ml["geometry"]).to_ase()),
+    )
+    label = dict(
+        frame_id=row["candidate_id"], parent_id=row["parent_id"], trajectory_id="t0",
+        split="test", geometry=dft["geometry"], force_basis="raw", energy=0, energy_unit="eV",
+        forces=dft["forces_ev_per_angstrom"], force_unit="eV/angstrom",
+        source=dict(
+            evidence_kind="replay", source_ref="aimd-local", source_sha256="b" * 64,
+            source_frame_index=2, source_version="vasp.ionic-health.v1",
+            method_ref="pbe", energy_reference="same_composition", energy_kind="free_energy",
+            electronic_converged=True,
+        ),
+    )
+    state = {key: dft[key] for key in ("charge", "magnetic_state", "active_mask")}
+    score = None
+
+    def invoke():
+        bundle = dict(candidate=candidate, label=label, state=state)
+        if score is not None:
+            bundle["score"] = score
+        row["trajectory_reference"] = dict(bundle, expected_sha256=digest(bundle))
+        return call(dict(result_rows=[], aligned_frames=[row], compact=True))["aligned"]
+
+    result = invoke()
+    assert result["frames"][0]["trajectory_ref"]["source_frame_index"] == 2
+    assert result["frames"][0]["reason"] == "reference_observation_only"
+    assert result["summary"]["qualification"]["comparable"] == 0
+    label["source"]["evidence_kind"] = "native"
+    assert invoke()["summary"]["qualification"]["comparable"] == 1
+    label["trajectory_id"] = "wrong"
+    assert invoke()["frames"][0]["reason"] == "trajectory_candidate_or_label_identity_mismatch"
+    label["trajectory_id"] = "t0"
+    row.pop("ml")
+    score = dict(
+        model_sha256=candidate["model_sha256"],
+        record=dict(status="ok", geometry_sha256=candidate["geometry_sha256"],
+                    energy_ev=ml["energy_ev"], forces_ev_per_angstrom=ml["forces_ev_per_angstrom"]),
+    )
+    direct = invoke()
+    assert direct["frames"][0]["reason"] == "unverified_magnetic_state"
+    assert direct["frames"][0]["weight_ref"] == candidate["model_sha256"]
+    score["record"]["geometry_sha256"] = "0" * 64
+    assert invoke()["frames"][0]["reason"] == "trajectory_prediction_score_mismatch"
+
+
 def test_time_order_and_panel(call):
     args = batch()
     for row in args["aligned_frames"]:
@@ -232,6 +288,10 @@ def test_unequal_strata(call):
     for i, item in enumerate(draw):
         rows[int(item["candidate_id"])]["valid"] = bool(i % 2)
     report = call(req)["screens"][0]
+    assert report["pool_counts"] == {
+        "kept": 1, "rejected": 12, "kept_validated": 1, "rejected_validated": 4,
+    }
+    assert report["sampling_evidence"] == "replayed_seeded_draw"
     assert {r["inclusion_probability"] for r in draw} == {0.5, 0.25}
     assert report["false_elimination_rate"] == pytest.approx(6 / 7)
     # One success per two draws leaves 1..3 and 1..7 possible successes.
@@ -239,6 +299,7 @@ def test_unequal_strata(call):
     assert report["false_elimination_interval"]["upper"] == pytest.approx(10 / 11)
     assert report["top_k_recall"] is None
     screen["expected_design_sha256"] = report["design_sha256"]
+    assert call(req)["screens"][0]["design_pinned"]
     rows[2]["stratum"] = "b"
     assert call(req)["status"] == "blocked"
 

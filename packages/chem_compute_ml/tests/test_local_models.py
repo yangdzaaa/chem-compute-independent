@@ -467,6 +467,42 @@ def test_pending_weights_are_resumable(monkeypatch):
     assert out["status"]=="partial" and not out["execution_completed"]
 
 
+def test_joint_budget_redistributes_unused_frames_and_preserves_pin(monkeypatch):
+    from chem_compute_ml import local_runtime
+
+    calls = []
+
+    def infer(request):
+        calls.append(request)
+        return dict(status="partial", new_frames=1, reused_frames=1)
+
+    monkeypatch.setattr(local_runtime, "local_inference", infer)
+    args = dict(weight_refs=["a", "b", "c"], dry_run=False, checkpoint=True,
+                max_new_frames_total=7, expected_weight_sha256={k: k * 64 for k in "abc"})
+    outcome = local_runtime.local_score_many(args)
+    assert [request["max_new_frames"] for request in calls] == [3, 3, 5]
+    assert [request["expected_weight_sha256"] for request in calls] == [k * 64 for k in "abc"]
+    assert outcome["frame_budget"] == {"limit": 7, "charged": 3, "remaining": 4}
+    assert outcome["pending_weight_refs"] == ["a", "b", "c"]
+    assert local_runtime.local_score_many(dict(args, checkpoint=False))["status"] == "blocked"
+
+
+def test_stale_weight_pin_stops_before_model_launch(local_models, monkeypatch):
+    from ase import Atoms
+    from ase.io import write
+
+    from chem_compute_ml import local_runtime
+
+    source = local_models / "Cu.extxyz"
+    write(source, Atoms("Cu", positions=[[0, 0, 0]], cell=[5, 5, 5], pbc=True))
+    monkeypatch.setattr(local_runtime, "run_local_process", lambda *a, **kw: pytest.fail("loaded"))
+    result = local_runtime.local_inference(dict(
+        structure=str(source), weight_ref="chgnet-0.3.0", dry_run=False,
+        expected_weight_sha256="0" * 64,
+    ))
+    assert result["blockers"] == ["selected_weight_fingerprint_mismatch"]
+
+
 def test_joint_score_only_matches_identical_geometry_and_input():
     from chem_compute_ml.mlip_comparison import joint_score_agreement
 
