@@ -12,7 +12,13 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v15"
+VERSION = "gaussian.scientific-reader.v16"
+
+_NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
+_POST_END_RESULT = re.compile(
+    r"(?im)^[ \t]*(?:SCF Done:|Frequencies\s+--|Excited State\s+\d+|"
+    r"\d+\s+[A-Z][a-z]?\s+Isotropic\s*=|g_iso\s*=)"
+)
 
 
 def _summary_thermochemistry(parsed):
@@ -144,8 +150,11 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         parser = Gaussian
     if spectral:
         lower = segment.lower()
-        if parser is not Gaussian or "normal termination of gaussian" not in lower or "error termination" in lower:
+        ending = _NORMAL_END.search(segment)
+        if parser is not Gaussian or ending is None or "error termination" in lower:
             raise ValueError("complete_gaussian_log_required")
+        if _POST_END_RESULT.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
+            raise ValueError("gaussian_spectral_data_after_termination")
         return segment, source, {}
     if parser is Gaussian and not scoped_segment:
         parsed = parse_gaussian_text(segment)

@@ -310,6 +310,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 独立光谱批次可设 `cache_projections=true`，按源摘要和展宽设置复用网格。重新调用仍核对谱线、参考及实验匹配。改动一份输出只重算其受影响的谱，缓存异常时按 `reused_spectra` 检查重建结果。
 
+正常终止行之后继续出现新的 SCF、振动或光谱记录，且缺少独立作业边界时，光谱行会阻断。按原始作业文件恢复后重试，或选用可核验的历史段。
+
 ```json mcp=visualization_molecular_analysis case=five_spectra
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"cache_projections":true,"detail":"compact","sources":[{"engine":"gaussian","path":"vib.log","method":"B3LYP","basis":"def2-SVP","kind":"ir","fwhm":10},{"engine":"gaussian","path":"vib.log","method":"B3LYP","basis":"def2-SVP","kind":"raman","fwhm":10,"options":{"temperature_k":298.15,"laser_wavelength_nm":532,"activity_convention":"static"}},{"engine":"orca","path":"visible.out","method":"B3LYP","basis":"def2-SVP","kind":"uv_vis","fwhm":0.1},{"engine":"gaussian","path":"magnetic.log","method":"B3LYP","basis":"def2-SVP","kind":"nmr","fwhm":0.1,"element":"H","reference_name":"TMS","reference_ppm":31,"reference_method":"B3LYP","reference_basis":"def2-SVP"},{"engine":"orca","path":"magnetic.out","method":"B3LYP","basis":"def2-SVP","kind":"epr","fwhm":0.1,"microwave_ghz":9.5}]}}}
 ```

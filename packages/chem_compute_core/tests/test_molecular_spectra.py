@@ -987,6 +987,18 @@ def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
                 assert partial["rows"][3]["reason"] == "shielding_trace_mismatch"
                 magnetic.write_text(before)
                 assert run(7)["result"]["analysis_id"] == report["analysis_id"]
+                with magnetic.open("a") as stream:
+                    stream.write(" 2 H Isotropic = 23.0 Anisotropy = 0.2\n")
+                orca = project / "visible.out"
+                original = orca.read_text()
+                with orca.open("a") as stream:
+                    stream.write("FINAL SINGLE POINT ENERGY -5\n")
+                mixed = run(8)["result"]["rows"]
+                assert mixed[2]["reason"] == "orca_spectral_data_after_termination"
+                assert mixed[3]["reason"] == "gaussian_spectral_data_after_termination"
+                magnetic.write_text(before)
+                orca.write_text(original)
+                assert run(9)["result"]["analysis_id"] == report["analysis_id"]
         finally:
             process.terminate()
             process.wait(timeout=10)

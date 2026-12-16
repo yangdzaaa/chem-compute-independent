@@ -65,6 +65,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 `printed_wavenumber_cm1` 保留原表的波数，可在 XLSX 的 Sticks 页与原始波长、振子强度及 eV 值交叉核对。用热化学结果加权时，程序以给定温度、简并度和 G 复核布居。Raman 展宽的强度温度须与所选布居温度一致。
 
+正常终止行之后若出现新的能量、振动、吸收、NMR 或 EPR 表，且没有明确的新作业边界，谱线解析会返回 `orca_spectral_data_after_termination`。保留当前作业末段，另用独立段回查新增数据。
+
 ```json mcp=visualization_molecular_analysis case=uv_vis
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"run.out","method":"B3LYP","basis":"def2-SVP","kind":"uv_vis","fwhm":0.1,"expected_roots":[1,2]}]}}}
 ```
