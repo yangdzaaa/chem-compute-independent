@@ -874,19 +874,6 @@ def _parse_relaxation(out, ts, check_frame):
                 outcar_size_bytes=source["consumed_bytes"])
 
 
-def _mobile_force(forces, mask, cell):
-    """Selective dynamics flags refer to lattice vectors even for Cartesian input."""
-    import numpy as np
-
-    projected = np.asarray(forces, dtype=float).copy()
-    flags = np.asarray(mask, dtype=bool)
-    projected[~flags.any(axis=1)] = 0
-    for i in np.flatnonzero(flags.any(axis=1) & ~flags.all(axis=1)):
-        basis = np.linalg.qr(np.asarray(cell)[flags[i]].T)[0]
-        projected[i] = basis @ (basis.T @ projected[i])
-    return float(max(np.linalg.norm(projected, axis=1)))
-
-
 def _downhill(report, spec, images, peak, mask, energies):
     import os
     from functools import partial
@@ -895,7 +882,7 @@ def _downhill(report, spec, images, peak, mask, energies):
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.calculation_analysis import incar_values
-    from chem_compute_vasp.force_metrics import poscar_free_mask
+    from chem_compute_vasp.force_metrics import max_mobile_force, poscar_free_mask
     from chem_compute_vasp.modeling.specialized import replay_observation
 
     cache = None
@@ -991,7 +978,7 @@ def _downhill(report, spec, images, peak, mask, energies):
                     raise ValueError("initial_energy_above_saddle")
                 energy = data["final"]
                 previous, previous_energy = atoms.positions, energy
-                force = _mobile_force(data["forces"], mask, ts.cell)
+                force = max_mobile_force(data["forces"], mask, ts.cell)
                 rows.append(dict(outcar_sha256=data["outcar_sha256"], frames=data["frames"], reused=reused,
                                  outcar_bytes_read=0 if reused else data["outcar_size_bytes"],
                                  initial_toten_ev=data["initial"], final_toten_ev=energy,

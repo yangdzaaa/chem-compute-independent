@@ -575,12 +575,11 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         process.wait()
 
 
-def test_downhill_force_in_skew_cell(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]/"tools"/"mcp"))
-    from servers.vasp_neb_observation import _mobile_force
+def test_projected_force_in_skew_cell():
+    from chem_compute_vasp.force_metrics import max_mobile_force
 
-    assert _mobile_force([[0,2,0],[5,5,5]], [[True,False,False],[False]*3],
-                         [[1,1,0],[0,1,0],[0,0,1]]) == pytest.approx(2**.5)
+    assert max_mobile_force([[0,2,0],[5,5,5]], [[True,False,False],[False]*3],
+                            [[1,1,0],[0,1,0],[0,0,1]]) == pytest.approx(2**.5)
 
 
 def test_neb_barrier_installed_acceptance_reissues_drift_evidence(

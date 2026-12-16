@@ -959,7 +959,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     from pymatgen.io.vasp.inputs import Poscar
     from pymatgen.io.vasp.outputs import Vasprun
 
-    from chem_compute_vasp.force_metrics import poscar_mask_text
+    from chem_compute_vasp.force_metrics import max_mobile_force
 
     root = Path(directory)
     expected = LocalStructureSnapshot.model_validate(entry["structure"])
@@ -970,7 +970,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             or outcar["truncated"] or not outcar["source_unchanged"] or outcar["error_markers"]):
         raise ValueError("specialized_outcar_incomplete_or_multiple_runs")
     _check_final_calculation_xml(root / "vasprun.xml")
-    poscar = Poscar.from_file(root / "POSCAR", check_for_potcar=False).structure
+    poscar = Poscar.from_file(root / "POSCAR", check_for_potcar=False)
     run = Vasprun(root / "vasprun.xml", parse_dos=False, parse_eigen=False,
                   parse_projected_eigen=False, parse_potcar_file=False,
                   exception_on_bad_xml=True)
@@ -987,11 +987,17 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     expected_mesh = metadata.get("reference_kpoints", metadata.get("value") if metadata.get("axis") == "kpoints" else None)
     if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
         raise ValueError("convergence_actual_mesh_mismatch")
-    contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False).structure
-    mask = poscar_mask_text(entry["poscar"])
-    if any(poscar_mask_text((root / filename).read_text()) != mask for filename in ("POSCAR", "CONTCAR")):
+    contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False)
+
+    def constraint_mask(structure_file):
+        if structure_file.selective_dynamics is None:
+            return np.ones((len(structure_file.structure), 3), dtype=bool)
+        return np.asarray(structure_file.selective_dynamics, dtype=bool)
+
+    mask = constraint_mask(Poscar.from_str(entry["poscar"]))
+    if any(not np.array_equal(mask, constraint_mask(structure_file)) for structure_file in (poscar, contcar)):
         raise ValueError("specialized_output_constraint_mismatch")
-    for structure in (poscar, contcar, run.initial_structure, last.get("structure"), run.final_structure):
+    for structure in (poscar.structure, contcar.structure, run.initial_structure, last.get("structure"), run.final_structure):
         if structure is None or [str(site.specie) for site in structure] != list(expected.species):
             raise ValueError("specialized_output_atom_order_mismatch")
         if not np.allclose(structure.lattice.matrix, expected.lattice_angstrom, atol=2e-6, rtol=0):
@@ -1012,10 +1018,9 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
         raise ValueError("specialized_final_sigma0_energy_missing_or_invalid")
     evidence = {}
     if metadata["role"] == "relaxed_clean":
-        if not any(any(flags) for flags in mask):
+        if not mask.any():
             raise ValueError("clean_reference_no_active_atoms")
-        # Mixed constraints here are axis-aligned, as checked by poscar_mask_text.
-        maximum = float(np.linalg.norm(np.where(mask, forces, 0.0), axis=1).max())
+        maximum = max_mobile_force(forces, mask, expected.lattice_angstrom)
         if maximum >= metadata["force_threshold"]:
             raise ValueError("relaxed_clean_residual_force_too_large")
         evidence["active_max_force_ev_per_ang"] = maximum

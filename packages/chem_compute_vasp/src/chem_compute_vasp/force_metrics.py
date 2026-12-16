@@ -144,6 +144,19 @@ def parse_force_metrics(text: str, mask: Sequence[Sequence[bool]] | None = None)
     return parser.result()
 
 
+def max_mobile_force(forces: Any, mask: Any, cell: Any) -> float:
+    """Measure the force projected into each atom's allowed lattice directions."""
+    import numpy as np
+
+    projected = np.asarray(forces, dtype=float).copy()
+    flags = np.asarray(mask, dtype=bool)
+    projected[~flags.any(axis=1)] = 0
+    for index in np.flatnonzero(flags.any(axis=1) & ~flags.all(axis=1)):
+        basis = np.linalg.qr(np.asarray(cell)[flags[index]].T)[0]
+        projected[index] = basis @ (basis.T @ projected[index])
+    return float(np.linalg.norm(projected, axis=1).max())
+
+
 def poscar_free_mask(path: Path) -> tuple[tuple[bool, bool, bool], ...]:
     # Read only the existing VASP mask contract; geometry remains owned by ASE.
     return poscar_mask_text(path.read_text(encoding="utf-8"))
