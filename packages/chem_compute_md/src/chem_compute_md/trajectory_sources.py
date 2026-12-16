@@ -154,6 +154,7 @@ def _colvar_series(spec, time_range_ps, bias=None, period=None, cache=None):
         duplicates_removed=removed,
         cv=spec["cv"],
         cv_unit=spec.get("cv_unit"),
+        time_unit=spec["time_unit"],
         time_range_ps=[float(t[0]), float(t[-1])],
         samples=len(t),
         **({"reused_segments": reused} if cache is not None else {}),
@@ -211,7 +212,18 @@ def colvar_segment_cache(state):
     entries = state.get("entries", {})
     if not isinstance(entries, dict) or state.get("sha256") != _cache_digest(entries):
         entries = {}
-    return dict(previous=entries, entries={}, remaining=COLVAR_CACHE_ROWS)
+    histograms = state.get("histograms", {})
+    if not isinstance(histograms, dict) or state.get("histograms_sha256") != _cache_digest(
+        histograms
+    ):
+        histograms = {}
+    return dict(
+        previous=entries,
+        entries={},
+        remaining=COLVAR_CACHE_ROWS,
+        previous_histograms=histograms,
+        histograms={},
+    )
 
 
 def _cache_digest(entries):
@@ -219,10 +231,12 @@ def _cache_digest(entries):
 
 
 def export_colvar_segment_cache(cache):
+    histograms = cache["histograms"]
+    out = dict(histograms=histograms, histograms_sha256=_cache_digest(histograms))
     if cache["remaining"] < 0:
-        return dict(status="sample_limit_exceeded")
+        return dict(status="sample_limit_exceeded", **out)
     entries = cache["entries"]
-    return dict(entries=entries, sha256=_cache_digest(entries))
+    return dict(entries=entries, sha256=_cache_digest(entries), **out)
 
 
 def distance_windows(specs, topology, pair, time_range):

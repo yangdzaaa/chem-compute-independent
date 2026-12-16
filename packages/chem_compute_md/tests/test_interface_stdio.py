@@ -145,6 +145,7 @@ def test_router(tmp_path):
             prefix = await stream(online_example | dict(paths=online_example["paths"][:1]))
             continued = await stream(online_example | dict(resume_state=prefix["resume_state"]))
             assert continued["new_frames"] == continued["duplicates_removed"] == 2
+            assert [row["step"] for row in continued["indexed_snapshots"]] == [0, 300]
             assert continued["charge_segment_page"]["next_offset"] == 1
             assert continued["charge_segment_page"]["segments"][0]["frames"] == 4
             charge_page = await stream(
@@ -152,9 +153,13 @@ def test_router(tmp_path):
                 | dict(
                     resume_state=continued["resume_state"],
                     charge_segment_page=dict(offset=1, limit=1),
+                    extract=[5, 0, 4],
                 )
             )
             assert charge_page["recovery"]["decoded_frames"] == 0
+            assert charge_page["recovery"]["indexed_frames_decoded"] == 3
+            assert [row["source_frame"] for row in charge_page["indexed_snapshots"]] == [3, 0, 2]
+            assert [row["step"] for row in charge_page["indexed_snapshots"]] == [500, 0, 400]
             assert charge_page["charge_segment_page"]["next_offset"] is None
             assert charge_page["charge_segment_page"]["segments"][0]["frames"] == 2
             replacement = str(tmp_path / "repaired.xtc")
@@ -173,6 +178,12 @@ def test_router(tmp_path):
             repaired = await stream(recovery | dict(rebuild_changed=True))
             assert repaired["recovery"]["processed_segments"] == [1]
             assert repaired["recovery"]["reused_closed_segments"] == 1
+            assert repaired["recovery"]["invalidated_previous_time_ps"] == [4, 5]
+            assert repaired["recovery"]["replayed_time_ps"] == [4, 5]
+            assert (
+                sum(row["decoded_frames"] for row in repaired["recovery"]["segment_reads"])
+                == repaired["recovery"]["decoded_frames"]
+            )
             rebuilt = await stream(changed)
             for key in (
                 "charge_profile",
@@ -199,6 +210,9 @@ def test_router(tmp_path):
                 )
             )
             assert continued["hydrogen_residence"][0]["time_occupancy"] == pytest.approx(0.8)
+            assert continued["hydrogen_network"]["elapsed"]["mean_edges"] == pytest.approx(
+                documented["hydrogen_network"]["elapsed"]["mean_edges"]
+            )
             assert continued["shell_residence"]["elapsed_mean_coordination"] == pytest.approx(
                 full_shell["shell"]["elapsed_mean_coordination"]
             )
@@ -294,6 +308,7 @@ def test_router(tmp_path):
             updated_window = warmed | dict(colvar_segment_state=added["colvar_segment_state"])
             changed_pmf = (await run_cached(updated_window))["result"]
             assert [s["reused_segments"] for s in changed_pmf["sources"]] == [1, 2]
+            assert [s["histograms_reused"] for s in changed_pmf["sources"]] == [0, 1]
             assert changed_pmf["probability_mass"] != added["probability_mass"]
             uncached = (
                 await run_cached({k: v for k, v in warmed.items() if k != "colvar_segment_state"})
@@ -312,11 +327,37 @@ def test_router(tmp_path):
             )
             expanded = (await run_cached(window_added))["result"]
             assert [s["reused_segments"] for s in expanded["sources"]] == [2, 0, 2]
+            assert [s["histograms_reused"] for s in expanded["sources"]] == [1, 0, 1]
+            strict_overlap = await run_cached(
+                window_added
+                | dict(colvar_segment_state=expanded["colvar_segment_state"], min_overlap=1),
+                expected="error",
+            )
+            assert "overlap" in str(strict_overlap["error"])
             full_windows = (await run_cached(window_added | dict(colvar_segment_state={})))[
                 "result"
             ]
             assert expanded["path_contrast"] == full_windows["path_contrast"]
             assert expanded["probability_mass"] == full_windows["probability_mass"]
+            damaged_histograms = expanded["colvar_segment_state"] | dict(
+                histograms_sha256="corrupt"
+            )
+            rebuilt_histograms = (
+                await run_cached(window_added | dict(colvar_segment_state=damaged_histograms))
+            )["result"]
+            assert [s["reused_segments"] for s in rebuilt_histograms["sources"]] == [2, 1, 2]
+            assert [s["histograms_reused"] for s in rebuilt_histograms["sources"]] == [0, 0, 0]
+            assert rebuilt_histograms["path_contrast"] == full_windows["path_contrast"]
+            rebound = (
+                await run_cached(
+                    window_added
+                    | dict(
+                        colvar_segment_state=expanded["colvar_segment_state"],
+                        edges=[-180, -45, 180],
+                    )
+                )
+            )["result"]
+            assert [s["histograms_reused"] for s in rebound["sources"]] == [0, 0, 0]
             assert pmf["path_contrast"]["barrier_kj_mol"] == pytest.approx(0)
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])

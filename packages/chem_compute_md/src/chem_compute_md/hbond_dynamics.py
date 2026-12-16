@@ -5,6 +5,21 @@ import numpy as np
 from chem_compute_md.time_statistics import residence_bounds, residence_error, residence_survival
 
 
+def network_counts(contacts, frames):
+    """Count edges and largest components of the observed donor-acceptor graph."""
+    import networkx as nx
+
+    values = np.zeros((frames, 2), dtype=int)
+    for i in range(frames):
+        graph = nx.Graph()
+        graph.add_edges_from(edge for edge, mask in contacts.items() if mask[i])
+        values[i] = (
+            graph.number_of_edges(),
+            max(map(len, nx.connected_components(graph)), default=0),
+        )
+    return values
+
+
 def bond_present(x, box, triple, spec, vectors):
     donor, hydrogen, acceptor = triple
     dh = vectors(x[:, donor] - x[:, hydrogen], box)

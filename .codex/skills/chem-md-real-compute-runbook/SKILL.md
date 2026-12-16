@@ -101,6 +101,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "sampling_tick_ps": 1,
   "max_interval_ps": 1,
   "detail": "density",
+  "extract": [0, 3],
   "charge_profile": {"charges_e": [0, 1, -1], "source_ref": "signed three-site fixture"},
   "charge_segment_page": {"offset": 0, "limit": 1},
   "joint_blocks": true,
@@ -118,7 +119,9 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 }
 ```
 
-核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。保留每个副本自己的 `resume_state`。检查 `recovery` 的复用段数、重算段索引、解码帧数、增长前缀读取字节和状态体积。解码帧数包括重叠和完整性校验，不计仅为索引扫描的字节。检查点达到 2 MiB 预算时，缺失的检查点会退回更早的前缀，缺少任何前缀时从头重算。桥接核验使用完整坐标和来源哈希。
+核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。保留每个副本自己的 `resume_state`。查看 `recovery.segment_reads` 中每个重算段的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps` 两个区间。解码帧数包括重叠和完整性校验，索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
+
+密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。有残帧的增长尾会顺序读到最后一个请求的完整帧，实际解码数见 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。升级后首次计算带氢键的轨迹时从原文件建立含网络统计的新状态。
 
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 
@@ -175,6 +178,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   ]
 }
 ```
+
+同一 CV、时间窗、分箱和分块设置下，`sources[].histograms_reused` 标记已复用的窗直方图。改变数据的窗重新分箱。全部窗仍一起检查重叠并求解 WHAM。提高 `min_overlap` 后若报重叠不足，核查窗间覆盖并用完整的窗列表重试。
 
 ### 界面复验和恢复
 

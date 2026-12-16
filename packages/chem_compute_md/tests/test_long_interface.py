@@ -165,6 +165,56 @@ def test_absent_prefix_checkpoint_replays_and_reports_scope(series, monkeypatch)
     assert replay["new_frames"] == 12
 
 
+def test_insert_overlapping_segment_restores_nearest_available_checkpoint(series, monkeypatch):
+    import chem_compute_md.trajectory_stream as stream
+
+    args, write = series
+    paths = [
+        write("insert-prefix.xtc", range(4)),
+        write("insert-left.trr", range(4, 8)),
+        write("insert-right.xtc", range(10, 14)),
+    ]
+    full_options = args | dict(
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.75,
+        joint_blocks=True,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="analytic"),
+        hbonds=dict(triples=[[0, 1, 2]], min_angle_deg=0, max_da_nm=0.62),
+    )
+    density = full_options | dict(detail="density", stream_joint_residence=True)
+    available = analyze_segments(paths, **density)["resume_state"]["checkpoints"]
+    monkeypatch.setattr(stream, "CHECKPOINT_BYTES", len(available["1"]))
+    old = analyze_segments(paths, **density)
+    inserted = write("insert-middle.trr", range(6, 11))
+    new_paths = [*paths[:2], inserted, paths[-1]]
+    run = analyze_segments(
+        new_paths,
+        resume_state=old["resume_state"],
+        rebuild_changed=True,
+        extract=[3, 7, 10],
+        **density,
+    )
+    expected = analyze_segments(new_paths, extract=[3, 7, 10], **full_options)
+    evidence = run["recovery"]
+    assert evidence["reason"] == "checkpoint_unavailable"
+    assert evidence["reused_closed_segments"] == 1
+    assert evidence["first_changed_segment"] == 2
+    assert evidence["invalidated_previous_time_ps"] == [2.5, 3.25]
+    assert evidence["replayed_time_ps"] == [1, 3.25]
+    assert [row["index"] for row in evidence["segment_reads"]] == [1, 2, 3]
+    assert run["duplicates_removed"] == 3
+    for a, b in zip(run["indexed_snapshots"], expected["snapshots"], strict=True):
+        for key in ("xyz_nm", "source_frame", "step", "time_ps"):
+            assert a[key] == b[key]
+    assert run["charge_profile"]["elapsed"]["density_e_nm3"] == pytest.approx(
+        expected["charge_profile"]["elapsed"]["density_e_nm3"]
+    )
+    for field in ("mean_edges", "mean_largest_component"):
+        assert run["hydrogen_network"]["elapsed"][field] == pytest.approx(
+            expected["hydrogen_network"]["elapsed"][field]
+        )
+
+
 def test_triclinic_replica_residence_at_nonuniform_times(series, tmp_path):
     from pathlib import Path
 
@@ -179,7 +229,13 @@ def test_triclinic_replica_residence_at_nonuniform_times(series, tmp_path):
         charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="analytic neutral cell"),
         isolate_failures=True,
     )
-    density = options | dict(detail="density", growing=True, stream_joint_residence=True)
+    density = options | dict(
+        detail="density",
+        growing=True,
+        stream_joint_residence=True,
+        replica_workers=2,
+        extract=[0, 1],
+    )
     replicas = []
     for seed, times, active, side, ext in (
         (17, [0, 1, 3, 6, 7, 11], [1, 0, 1, 0, 1, 1], 1, "xtc"),
@@ -429,6 +485,12 @@ def test_growth(series, tmp_path, suffix):
     )
     a = analyze_segments([str(path)], **opts)
     assert a["frames"] == 6 and a["pending_bytes"] == 12
+    sampled = opts | dict(stride=2, discard_ps=0.25)
+    page = analyze_segments([str(path)], extract=[2, 0], **sampled)
+    assert [row["source_frame"] for row in page["indexed_snapshots"]] == [5, 1]
+    assert page["recovery"]["indexed_frames_decoded"] == 6
+    with pytest.raises(ValueError, match="invalid frame index"):
+        analyze_segments([str(path)], extract=[3], resume_state=page["resume_state"], **sampled)
     with path.open("ab") as f:
         f.write(raw[path.stat().st_size :])
     b = analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
