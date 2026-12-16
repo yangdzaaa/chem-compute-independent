@@ -212,3 +212,58 @@ def paired_effect(deltas, groups, repeats, level, seed, scope, *, weights=None):
         else "disabled"
     )
     return result
+
+
+def rank_stability(effects, comparisons):
+    """Compare signed loss-increase ranks on common supported effects within one method."""
+    from itertools import combinations
+
+    from scipy.stats import spearmanr
+
+    def compare(left, right):
+        keys = sorted(left.keys() & right.keys())
+        scores = [[order[key] for key in keys] for order in (left, right)]
+        if len(keys) < 3 or any(len(set(values)) < 2 for values in scores):
+            return dict(shared_effects=len(keys), spearman=None)
+        return dict(shared_effects=len(keys), spearman=float(spearmanr(*scores).statistic))
+
+    methods = sorted({effect["kind"] for effect in effects if effect["features"]})
+    stability = {}
+    for method in methods:
+        primary = [effect for effect in effects if effect["kind"] == method]
+        fold_scores = defaultdict(dict)
+        for effect in primary:
+            for fold in effect["by_fold"]:
+                if fold["status"] == "descriptive":
+                    fold_scores[fold["fold"]][tuple(effect["features"])] = fold["delta_group_mae"]
+        ranked_folds = list(fold_scores.values())
+        fold_count = len(ranked_folds)
+        if fold_count > 12:
+            ranked_folds = [ranked_folds[index * (fold_count - 1) // 11] for index in range(12)]
+        pairs = [compare(left, right) for left, right in combinations(ranked_folds, 2)]
+        valid = [pair for pair in pairs if pair["spearman"] is not None]
+        scores = [pair["spearman"] for pair in valid]
+        stability[method] = dict(
+            folds_with_scores=fold_count,
+            folds_used=len(ranked_folds),
+            evaluated_fold_pairs=len(pairs),
+            supported_fold_pairs=len(valid),
+            minimum_common_effects=min((pair["shared_effects"] for pair in valid), default=None),
+            spearman_range=[min(scores), max(scores)] if scores else None,
+            holdout_comparisons={
+                axis: compare(
+                    _supported_scores(primary, method), _supported_scores(report["effects"], method)
+                )
+                for axis, report in comparisons.items()
+                if "effects" in report
+            },
+        )
+    return stability
+
+
+def _supported_scores(effects, method):
+    return {
+        tuple(effect["features"]): effect["delta_group_mae"]
+        for effect in effects
+        if effect["kind"] == method and effect["status"] == "descriptive"
+    }

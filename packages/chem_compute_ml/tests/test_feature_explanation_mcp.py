@@ -1,5 +1,6 @@
 """Source stdio validation from the CHON producer to explanation readback."""
 
+from contextlib import ExitStack
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -283,7 +284,11 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
             ),
         )
         assert any(tool.get("local_batch") for tool in discovery["tools"])
-        example = skill_example("chem-ml-real-compute-runbook", "ml_train_evaluate_predictions")
+        example = skill_example(
+            "chem-ml-real-compute-runbook",
+            "ml_train_evaluate_predictions",
+            case="grouped-explanation",
+        )
         assert example["request"]["operation"] == "feature_explanation_v1"
         options = {}
         for species in "CHON":
@@ -471,3 +476,173 @@ def test_chon_ordered_batch_isolates_tampering_and_reuses_cold_pages(tmp_path, m
                 expected_page_sha256=records[row["id"]]["page_sha256"],
             )
             assert imported["analysis_sha256"] == records[row["id"]]["analysis_sha256"]
+
+
+def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    from test_regression_chain import matrix, training
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        mcp_notification,
+        skill_example,
+        start_mcp_server,
+    )
+
+    example = skill_example(
+        "chem-ml-real-compute-runbook",
+        "ml_train_evaluate_predictions",
+        case="candidate-explanation",
+    )
+    regression = training()
+    regression["feature_matrix"] = matrix(0, 4)
+    regression["additional_batches"] = [
+        dict(feature_matrix=matrix(4, 5), labels=regression["labels"][4:])
+    ]
+    regression["labels"] = regression["labels"][:4]
+    candidates = [matrix(10, 2), matrix(50, 2)]
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+
+    def server_call(stack):
+        server = stack.enter_context(start_mcp_server("compute", env_overrides=env))
+        stack.callback(server.terminate)
+        initialize_mcp(server)
+        ids = iter(range(3, 100))
+
+        def call(tool, arguments):
+            return call_mcp_tool(server, tool, arguments, next(ids))
+
+        assert "ml-train" in call("chem_compute_list_servers", {"compact": True})["servers"]
+        discovered = call(
+            "chem_compute_list_tools",
+            dict(server="ml-train", tool="ml_train_evaluate_predictions", detail="full"),
+        )
+        assert discovered["tools"][0]["local_batch"]
+        assert "candidate_explanation" in str(discovered["tools"][0]["inputSchema"])
+        return server, call
+
+    def ml(call, request):
+        return call(
+            "chem_compute_call_tool",
+            dict(
+                server="ml-train",
+                tool="ml_train_evaluate_predictions",
+                arguments=dict(project_root=str(tmp_path), request=request),
+            ),
+        )
+
+    with ExitStack() as stack:
+        server, call = server_call(stack)
+        trained = ml(call, regression)["result"]["receipt"]
+        assert len(trained["matrix"]["batch_hashes"]) == 2
+        request = example["request"]
+        assert request["operation"] == "feature_explanation_v1"
+        request.update(
+            regression=regression,
+            regression_receipt=trained,
+            expected_regression_receipt_sha256=digest(trained),
+            expected_artifact_sha256=trained["artifact_sha256"],
+            candidate_explanation=dict(feature_matrices=candidates),
+            show_cache_status=True,
+        )
+        outcome = ml(call, request)
+        assert outcome["result_status"] == "ok", outcome["result"].get("message")
+        first = outcome["result"]["receipt"]
+        candidates_report = first["portable_replay"]["candidates"]
+        assert candidates_report["scope"] == "unlabelled_candidate_prediction"
+        predicted = ml(
+            call,
+            dict(
+                operation="predict_grouped_v1",
+                feature_matrices=candidates,
+                artifact=trained["artifact"],
+                expected_sha256=trained["artifact_sha256"],
+                expected_dataset_sha256=trained["dataset_version"]["sha256"],
+            ),
+        )["result"]["receipt"]
+        assert candidates_report["input_links_sha256"] == predicted["input_links_sha256"]
+        for candidate, expected in zip(
+            candidates_report["records"], predicted["predictions"], strict=True
+        ):
+            assert candidate["sample_id"] == expected["sample_id"]
+            assert candidate["prediction"] == expected["prediction"]
+            assert candidate["unit"] == "eV" and candidate["domain"]["status"] == "outside"
+            assert candidate["label_evidence"] == "unavailable"
+            assert abs(candidate["additivity_residual"]) <= candidate["additivity_tolerance"]
+        bad_label = deepcopy(regression)
+        bad_label["additional_batches"][0]["labels"][-1]["label"] += 0.01
+        bad_columns = deepcopy(candidates)
+        bad_columns[0]["columns"].reverse()
+        missing_columns = deepcopy(candidates)
+        missing_columns[0]["columns"].pop()
+        duplicate = dict(
+            request, candidate_explanation=dict(feature_matrices=[regression["feature_matrix"]])
+        )
+        contaminated = deepcopy(regression)
+        contaminated["additional_batches"][0]["labels"][-1]["parent_id"] = regression["labels"][0][
+            "parent_id"
+        ]
+        forged = deepcopy(trained)
+        forged["dataset_version"]["sha256"] = "8" * 64
+        for tampered, diagnostic in (
+            (dict(request, regression=bad_label), "reference_request_drift"),
+            (dict(request, candidate_explanation=dict(feature_matrices=bad_columns)), ""),
+            (dict(request, candidate_explanation=dict(feature_matrices=missing_columns)), ""),
+            (duplicate, "candidate_overlaps_regression_evidence"),
+            (dict(request, regression=contaminated), ""),
+            (
+                dict(
+                    request,
+                    regression_receipt=forged,
+                    expected_regression_receipt_sha256=digest(forged),
+                ),
+                "reference_dataset_version_drift",
+            ),
+        ):
+            failure = ml(call, tampered)
+            assert failure["result_status"] != "ok" and "receipt" not in (failure["result"] or {})
+            if diagnostic:
+                assert diagnostic in failure["result"]["message"]
+        pending = dict(
+            request,
+            export_format="json",
+            expected_analysis_sha256=first["analysis_sha256"],
+            expected_page_sha256=first["page_sha256"],
+        )
+        mcp_notification(
+            server,
+            dict(
+                jsonrpc="2.0",
+                id=500,
+                method="tools/call",
+                params=dict(
+                    name="chem_compute_call_tool",
+                    arguments=dict(
+                        server="ml-train",
+                        tool="ml_train_evaluate_predictions",
+                        arguments=dict(project_root=str(tmp_path), request=pending),
+                    ),
+                ),
+            ),
+        )
+
+    with ExitStack() as stack:
+        _, call = server_call(stack)
+        retried = ml(
+            call,
+            dict(
+                request,
+                export_format="json",
+                expected_analysis_sha256=first["analysis_sha256"],
+                expected_page_sha256=first["page_sha256"],
+            ),
+        )["result"]["receipt"]
+        assert retried["cache_status"] == "miss"
+        page = read_explanation_export(
+            retried,
+            expected_sha256=retried["export"]["sha256"],
+            expected_page_sha256=first["page_sha256"],
+        )
+        assert page["portable_replay"]["candidates"] == candidates_report

@@ -3,8 +3,17 @@
 import json
 from dataclasses import dataclass
 
-from chem_compute_ml.grouped_regression import GroupedRegression, _check_groups, _cv_splits
-from chem_compute_ml.matrix_regression import convert, digest
+from pydantic import Field, model_validator
+
+from chem_compute_ml.grouped_regression import (
+    Candidate,
+    GroupedRegression,
+    _check_groups,
+    _cv_splits,
+    _dataset_version,
+    _Record,
+)
+from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest, electronic_features
 from chem_compute_ml.portable_forest import export, predict, versions
 from chem_compute_ml.split_calibration import components
 
@@ -14,6 +23,29 @@ class Evaluation:
     name: int | str
     train: object
     held: object
+
+
+class CandidateExplanation(_Record):
+    candidates: list[Candidate] | None = Field(default=None, min_length=1, max_length=64)
+    feature_matrices: list[DescriptorMatrix] | None = Field(
+        default=None, min_length=1, max_length=8
+    )
+    datasets: list[dict] | None = Field(default=None, min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def check_input(self):
+        if (self.candidates is None) == (self.feature_matrices is None):
+            raise ValueError("candidate_explanation_requires_one_input_mode")
+        if self.datasets is not None and (
+            self.feature_matrices is None or len(self.datasets) != len(self.feature_matrices)
+        ):
+            raise ValueError("candidate_explanation_dataset_count_mismatch")
+        if (
+            self.feature_matrices
+            and sum(len(matrix.samples) for matrix in self.feature_matrices) > 64
+        ):
+            raise ValueError("candidate_explanation_maximum_64_rows")
+        return self
 
 
 def read_batch(raw, reference):
@@ -70,6 +102,8 @@ def read_batch(raw, reference):
     if reference is not None:
         batch = _restore_reference_order(batch, reference)
         rows = batch.rows
+        if reference.get("dataset_version") != _dataset_version(batch):
+            raise ValueError("reference_dataset_version_drift")
     contexts = {(row.settings_hash, row.reference) for row in rows}
     if len(contexts) != 1 or any(
         bool(settings) != bool(reference) for settings, reference in contexts
@@ -260,7 +294,18 @@ def _match_predictions(records, rows, predictions, fold=None):
 
 
 def check_portable(
-    raw, batch, spec, reference, model, selected, bounds, expected, *, expected_pin=None, local=()
+    raw,
+    batch,
+    spec,
+    reference,
+    model,
+    selected,
+    bounds,
+    expected,
+    *,
+    expected_pin=None,
+    local=(),
+    candidates=None,
 ):
     """Replay the existing data-only format, cross-checking tree nodes and held predictions."""
     names = [column.name for column in batch.features]
@@ -291,6 +336,7 @@ def check_portable(
         raise ValueError("external_artifact_pin_mismatch")
     keys = (
         "trees",
+        "dataset_version",
         "request_sha256",
         "features",
         "target",
@@ -311,7 +357,12 @@ def check_portable(
     )
     if any(artifact.get(key) != native[key] for key in keys):
         raise ValueError("portable_forest_refit_drift")
-    query = dict(operation="predict_grouped_v1", artifact=artifact, expected_sha256=pin)
+    query = dict(
+        operation="predict_grouped_v1",
+        artifact=artifact,
+        expected_sha256=pin,
+        expected_dataset_sha256=native["dataset_version"]["sha256"],
+    )
     if spec is None:
         query.update(
             features=request["features"],
@@ -347,8 +398,80 @@ def check_portable(
         rows=len(batch.rows),
         local_paths_checked=len(local),
         format=native["format"],
+        dataset_sha256=native["dataset_version"]["sha256"],
         independently_pinned=expected_pin is not None,
         origin_authenticated=False,
+        candidates=_explain_candidates(candidates, artifact, names, query) if candidates else None,
+    )
+
+
+def _explain_candidates(request, artifact, names, replay_query):
+    query = {
+        key: replay_query[key]
+        for key in ("operation", "artifact", "expected_sha256", "expected_dataset_sha256")
+    }
+    sources = {}
+    if request.candidates is not None:
+        query.update(
+            features=artifact["features"],
+            candidates=[row.model_dump() for row in request.candidates],
+        )
+        vectors = {row.sample_id: row.values for row in request.candidates}
+    else:
+        matrices = request.feature_matrices
+        datasets = request.datasets or [None] * len(matrices)
+        vectors = {}
+        query["feature_matrices"] = matrices
+        if request.datasets is not None:
+            query["datasets"] = request.datasets
+        for matrix, dataset in zip(matrices, datasets, strict=True):
+            _, _, values = electronic_features(matrix, dataset)
+            vectors.update(zip(matrix.samples, values, strict=True))
+            for source in matrix.provenance:
+                sample_id = source["id"]
+                metadata = dataset["sample_metadata"][sample_id] if dataset else {}
+                sources[sample_id] = dict(
+                    source_sha256=source["source_sha256"],
+                    task_id=source.get("task_id"),
+                    material_id=metadata.get("material_id"),
+                    parent_id=metadata.get("parent_id"),
+                )
+    seen = artifact["seen"]
+    seen_ids = set(seen["sample_id"])
+    seen_links = {
+        key: set(seen[key]) for key in ("source_sha256", "task_id", "material_id", "parent_id")
+    }
+    for sample_id in vectors:
+        if sample_id in seen_ids or any(
+            (value.lower() if key == "source_sha256" else value) in seen_links[key]
+            for key, value in sources.get(sample_id, {}).items()
+            if value
+        ):
+            raise ValueError(f"candidate_overlaps_regression_evidence: {sample_id}")
+    predicted = predict(query)
+    records = []
+    for row, domain in zip(predicted["predictions"], predicted["domain"], strict=True):
+        sample_id = row["sample_id"]
+        path = portable_contributions(artifact["trees"], vectors[sample_id], row["prediction"])
+        path["contributions"] = dict(zip(names, path["contributions"], strict=True))
+        source = sources.get(sample_id, {})
+        records.append(
+            dict(
+                sample_id=sample_id,
+                **path,
+                unit=predicted["target"]["unit"],
+                source=source,
+                material_identity="declared_unseen" if source.get("material_id") else "unverified",
+                domain=domain,
+                label_evidence="unavailable",
+                feature_vector_sha256=digest(vectors[sample_id]),
+            )
+        )
+    return dict(
+        scope="unlabelled_candidate_prediction",
+        records=records,
+        input_links_sha256=predicted.get("input_links_sha256"),
+        applicability="Training descriptor range and nearest-neighbor distance; new-material error is unassessed.",
     )
 
 

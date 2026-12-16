@@ -142,7 +142,7 @@ freezing its bond. Early identity stopping is used only when requested/configure
 
 - Use `ml-train/ml_train_evaluate_predictions` with `request.operation="feature_explanation_v1"` for grouped interpretation. Pass the original grouped or matrix regression, its receipt and the independently retained `expected_regression_receipt_sha256`. Use `out_of_fold` for grouped validation. Use `independent_test` only with the original distinct `train`, `calibration` and `test` groups. The example uses the out-of-fold scope. Replace `project_root`, `regression`, `regression_receipt` and its digest with values from your run.
 
-```json mcp=ml_train_evaluate_predictions
+```json mcp=ml_train_evaluate_predictions case=grouped-explanation
 {
   "project_root": "<project_root>",
   "request": {
@@ -157,6 +157,28 @@ freezing its bond. Early identity stopping is used only when requested/configure
 ```
 
 - Check `delta_group_mae` in target units alongside eligible groups, `distinct_orders`, and `cross_fold_consistency.interval_directions`. Positive permutation deltas indicate greater held-out error after the perturbation. `evaluation_weights` sets relative weights within each evaluated group, with weight one for unspecified rows. Groups retain equal weight. Use `permutation_donors="within_element"` to keep donors in the same metal and `conditional_on` for training-defined feature bins. Leave sparse or nonexchangeable strata unresolved. Set `negative_control_repeats` to refit with grouped training-label shuffles and score against original held-out labels. `negative_control_donors` can set the training-label donor restriction independently. These are predictive diagnostics for the stated split and reference, with scientific qualification unevaluated.
+- Read `ranking_stability` separately for each perturbation method. Spearman agreement uses common supported effects and requires at least three contrasts with variation. Its fold summary samples at most twelve folds. Pointwise group-bootstrap intervals leave familywise error and false discovery unassessed. Correlated columns can share signal, so compare their joint perturbation and joint refit alongside individual effects.
+- To explain an unlabelled candidate, use the supplied final forest and its independently retained artifact hash. Replace the placeholders and pass inline `candidates` for a numeric regression or `feature_matrices` with matching `datasets` for an electronic regression. Keep `scope="training"` for the fitted forest replay in this example. The candidate records appear under `portable_replay.candidates` with signed contributions, baseline, prediction and additivity residual in target units. Review `domain`, source hashes and `material_identity` before interpretation. Missing candidate labels leave error and scientific qualification unevaluated.
+
+```json mcp=ml_train_evaluate_predictions case=candidate-explanation
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "feature_explanation_v1",
+    "scope": "training",
+    "regression": {},
+    "regression_receipt": {},
+    "expected_regression_receipt_sha256": "<receipt_sha256>",
+    "expected_artifact_sha256": "<artifact_sha256>",
+    "replay_model": true,
+    "candidate_explanation": {"feature_matrices": []},
+    "permutation_repeats": 0,
+    "ablate": false,
+    "bootstrap_repeats": 0
+  }
+}
+```
+
 - When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` to continue, pin `expected_analysis_sha256` across pages, and pin `expected_page_sha256` when rereading or exporting a selected page. Retain `export.sha256` alongside the JSON or CSV content. Recover digest mismatches from the trusted inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.
