@@ -89,7 +89,8 @@ def test_spatial_competition_skill_case_and_checkpoint_recovery():
         schema = call_mcp_tool(
             process, tool, {"task": {"task_family": "microkinetics", "schema": "lattice_kmc"}}, 1
         )["schema"]
-        assert {"diagnostics", "rate_study"} <= schema["options"]["properties"].keys()
+        assert {"diagnostics", "rate_study", "row_offset"} <= schema["options"]["properties"].keys()
+        assert "pathway" in schema["document"]["$defs"]["Rule"]["properties"]
         first = call_mcp_tool(process, tool, args, 2)
         assert first["status"] == "partial"
         partial = first["required_followups"][0]
@@ -105,11 +106,19 @@ def test_spatial_competition_skill_case_and_checkpoint_recovery():
         result = resumed["required_followups"][0]
         report = result["windows"]["production"]["competition"]
         assert report["outcomes"] == {"hit": 2}
-        assert [row["direction"] for row in report["channels"]] == ["forward", "reverse"]
+        assert [[path["direction"] for path in row["paths"]] for row in report["channels"]] == [
+            ["forward", "forward"],
+            ["reverse"],
+        ]
+        assert sum(row["observed_events"] for row in report["channels"]) == 2
         assert (
             sum(row["cumulative_incidence"][-1]["probability"] for row in report["channels"]) == 1
         )
         assert result["scientific_qualification"] == "not_evaluated"
+        handoff["options"].update(detail="compact", row_offset=1, row_limit=1)
+        paged = call_mcp_tool(process, tool, args, 5)["required_followups"][0]
+        assert paged["rates"][0]["pathway"] == "alternative"
+        assert paged["windows"]["production"]["row_counts"]["event_fluxes"] == 3
     finally:
         process.kill()
         process.wait()

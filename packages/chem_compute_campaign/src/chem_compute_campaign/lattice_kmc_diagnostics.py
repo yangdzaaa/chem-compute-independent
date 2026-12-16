@@ -2,14 +2,15 @@
 
 import math
 from collections import Counter
-from typing import Literal
+from statistics import stdev
+from typing import Annotated, Literal
 
 from pydantic import Field
 from scipy.stats import t
 
 from .kinetic_handoff import Input, Name
 from .lattice_kmc_model import Seconds, digest
-from .lattice_kmc_observables import _estimate
+from .lattice_kmc_observables import _correlation, _estimate
 from .lattice_kmc_sampling import _binomial_interval, _combine_block_errors
 
 Direction = Literal["forward", "reverse"]
@@ -21,7 +22,9 @@ class EventChannel(Input):
 
 
 class Competition(Input):
-    channels: dict[Name, EventChannel] = Field(min_length=2, max_length=16)
+    channels: dict[
+        Name, EventChannel | Annotated[list[EventChannel], Field(min_length=1, max_length=16)]
+    ] = Field(min_length=2, max_length=16)
     origin: Literal["trajectory", "window"] = "trajectory"
 
 
@@ -36,9 +39,17 @@ class LocalFlux(Input):
     neighbor: NeighborState
 
 
+class Coordination(Input):
+    central_site_type: Name
+    central_state: Name
+    neighbor: NeighborState
+    orientation: Literal["undirected", "outgoing", "incoming"]
+
+
 class Diagnostics(Input):
     competition: Competition | None = None
     local_flux: list[LocalFlux] = Field(default_factory=list, max_length=16)
+    coordination: list[Coordination] = Field(default_factory=list, max_length=16)
 
 
 class Hit(Input):
@@ -100,6 +111,18 @@ def local_flux_report(
             "fraction_of_directional_events": matched / total if total else None,
             "matched_reservoir_exchange_molecules_per_s": exchange,
         }
+        changed_types = options[4][rule]
+        row["active_site_contributions"] = [
+            {
+                "site_type": kind,
+                "changed_sites_per_event": n,
+                "site_count": compiled.site_counts[kind],
+                "allocated_events_per_site_s": rate
+                * (n / changed_types.total())
+                / compiled.site_counts[kind],
+            }
+            for kind, n in changed_types.items()
+        ]
         if selectivity is not None:
             row["selectivity_product_flux_contributions"] = []
             for product in selectivity["products"]:
@@ -197,16 +220,17 @@ def _within_replica_block_correlation(samples):
 
 def prepare_diagnostics(model, compiled, options):
     if options is None:
-        return {}, {}, [], []
+        return {}, {}, [], [], []
     rules = {rule.id: index for index, rule in enumerate(model.rules)}
     channels = {}
-    for index, (_, channel) in enumerate(
+    for index, (_, group) in enumerate(
         sorted(options.competition.channels.items()) if options.competition else ()
     ):
-        key = rules.get(channel.rule_id), channel.direction == "forward"
-        if key[0] is None or key in channels:
-            raise ValueError("lattice_competition_requires_distinct_declared_channels")
-        channels[key] = index
+        for channel in group if isinstance(group, list) else [group]:
+            key = rules.get(channel.rule_id), channel.direction == "forward"
+            if key[0] is None or key in channels:
+                raise ValueError("lattice_competition_requires_distinct_declared_channels")
+            channels[key] = index
     local = {}
     for index, entry in enumerate(options.local_flux):
         channel, neighbor = entry.channel, entry.neighbor
@@ -216,11 +240,15 @@ def prepare_diagnostics(model, compiled, options):
         if not any(kind == neighbor.edge_kind for _, _, kind in compiled.edges):
             raise ValueError("lattice_local_flux_requires_declared_edge_kind")
         local.setdefault((rule_index, channel.direction == "forward"), []).append((index, neighbor))
-    return channels, local, list(rules), options.local_flux
+    changed_types = [
+        Counter(role.site_type for role in rule.roles if role.before != role.after)
+        for rule in model.rules
+    ]
+    return channels, local, list(rules), options.local_flux, changed_types
 
 
 def record_event(history, rows, event_time, instance, forward, state, compiled, prepared):
-    channels, local, _, _ = prepared
+    channels, local, *_ = prepared
     key = instance.rule_index, forward
     if key in channels:
         for row in rows:
@@ -249,8 +277,10 @@ def validate_history(history, record, sampling, options, prepared):
         or len(history.local_matches) != sampling.row_count
     ):
         raise ValueError("lattice_diagnostic_checkpoint_shape_mismatch")
-    channels, local, _, _ = prepared
-    reverse = {value: key for key, value in channels.items()}
+    channels, local, *_ = prepared
+    columns = {}
+    for (rule, forward), cause in channels.items():
+        columns.setdefault(cause, []).append(2 * rule + int(not forward))
     for index, (start, end) in enumerate(sampling.windows()):
         hit = history.first[index]
         counts = record.counts[index]
@@ -260,10 +290,10 @@ def validate_history(history, record, sampling, options, prepared):
         if hit is not None:
             time, channel = hit.time_s, hit.channel_index
             if (
-                channel not in reverse
+                channel not in columns
                 or not start <= time < end
                 or time > record.last_event_time_s
-                or not counts[2 * reverse[channel][0] + int(not reverse[channel][1])]
+                or not any(counts[column] for column in columns[channel])
             ):
                 raise ValueError("lattice_competition_checkpoint_hit_mismatch")
         row = history.local_matches[index]
@@ -344,14 +374,40 @@ def competition_report(
         "risk_set_unknown_replica_count": unknown_at_start,
         "outcomes": dict(counts),
         "channels": [
-            dict(id=name, **channel.model_dump())
-            for name, channel in sorted(definition.channels.items())
+            dict(id=name, paths=[path.model_dump() for path in group])
+            if isinstance(group, list)
+            else dict(id=name, **group.model_dump(), paths=[group.model_dump()])
+            for name, group in sorted(definition.channels.items())
         ],
     }
+    first_in_window = Counter(
+        row.diagnostics.first[index].channel_index
+        for row in records
+        if row.diagnostics.first[index] is not None
+    )
     for (rule, forward), column in prepared[0].items():
-        channel = result["channels"][column]
+        path = next(
+            path
+            for path in result["channels"][column]["paths"]
+            if path["rule_id"] == prepared[2][rule]
+            and path["direction"] == ("forward" if forward else "reverse")
+        )
         base = compiled.rates[rule].forward if forward else compiled.rates[rule].reverse
-        channel["rate_status"] = "enabled" if base else "zero_directional_rate"
+        path["rate_status"] = "enabled" if base else "zero_directional_rate"
+        path["observed_events"] = sum(
+            row.counts[index][2 * rule + int(not forward)] for row in records
+        )
+        path["events_per_replica_s"] = (
+            path["observed_events"] / len(records) / (end - start) if complete else None
+        )
+    for column, channel in enumerate(result["channels"]):
+        enabled = any(path["rate_status"] == "enabled" for path in channel["paths"])
+        channel["rate_status"] = "enabled" if enabled else "zero_directional_rate"
+        channel["observed_events"] = sum(path["observed_events"] for path in channel["paths"])
+        channel["first_in_window_events"] = first_in_window[column]
+        channel["events_after_first_in_window"] = (
+            channel["observed_events"] - first_in_window[column]
+        )
         if complete and risk:
             times = [
                 row["wait_s"]
@@ -367,9 +423,64 @@ def competition_report(
                         "elapsed_s": elapsed,
                         "hits": hits,
                         "probability": hits / risk,
-                        "ci95": list(_binomial_interval(hits, risk)) if risk > 1 and base else None,
+                        "ci95": list(_binomial_interval(hits, risk))
+                        if risk > 1 and enabled
+                        else None,
                     }
                 )
     if details:
         result["replicas"] = observations
     return result
+
+
+def coordination_report(definitions, model, compiled, layout, windows=()):
+    """Use the pair and single-site residence integrals for conditional mean degree."""
+    groups = {(g.kind, g.orientation, g.left_type, g.right_type): g for g in layout.pair_groups}
+    reports = []
+    for spec in definitions:
+        neighbor = spec.neighbor
+        central = spec.central_site_type, spec.central_state
+        partner = neighbor.site_type, neighbor.state
+        if any(state not in model.site_types.get(kind, ()) for kind, state in (central, partner)):
+            raise ValueError("lattice_coordination_requires_declared_site_types_and_states")
+        left, right = (partner, central) if spec.orientation == "incoming" else (central, partner)
+        direction = "both" if spec.orientation == "undirected" else "along"
+        group_key = neighbor.edge_kind, direction, left[0], right[0]
+        group = groups.get(group_key)
+        if not windows:
+            continue
+        occupied = [
+            row[0][layout.coverage_index[central]] * compiled.site_counts[central[0]]
+            for row in windows
+        ]
+        contacts = [0.0] * len(windows)
+        correlation = None
+        if group is not None:
+            index = layout.pair_index[(*group_key, left[1], right[1])] - len(layout.coverage)
+            contacts = [row[1][index][0] * group.directed_count for row in windows]
+            critical = float(t.isf(0.025, len(windows) - 1)) if len(windows) > 1 else None
+            correlation = _correlation([row[1][index] for row in windows], critical)
+        exposure = math.fsum(occupied)
+        estimate = math.fsum(contacts) / exposure if exposure else None
+        error = None
+        if len(windows) > 1 and all(exposure > value for value in occupied):
+            total = math.fsum(contacts)
+            leave_one = [
+                (total - a) / (exposure - b) for a, b in zip(contacts, occupied, strict=True)
+            ]
+            error = stdev(leave_one) * (len(windows) - 1) / math.sqrt(len(windows))
+        reports.append(
+            {
+                **spec.model_dump(),
+                "status": "no_central_exposure"
+                if not exposure
+                else "no_matching_edges"
+                if group is None
+                else "sampled",
+                "central_occupied_sites_mean": exposure / len(windows),
+                "mean_neighbors_per_occupied_central_site": estimate,
+                "standard_error": error,
+                "connected_correlation": correlation,
+            }
+        )
+    return reports

@@ -122,6 +122,10 @@ class NetworkRate(Input):
 
 class Rule(Input):
     id: Name
+    pathway: Name | None = Field(
+        default=None,
+        description="Distinct physical pathway when multiple rules share one transition.",
+    )
     roles: list[Role] = Field(min_length=1, max_length=3)
     edge_kind: Name | None = None
     motif: Literal["open_chain", "triangle"] | None = Field(
@@ -446,6 +450,8 @@ def _chemical_balance(model, rates):
 def _instances(model, site_types, site_groups, edge_groups, rates, offsets):
     instances = []
     seen = {}
+    labeled = {}
+    first_labeled = {}
     for index, (rule, rate) in enumerate(zip(model.rules, rates, strict=True)):
         arity = len(rule.roles)
         if (arity == 1) != (rule.edge_kind is None):
@@ -487,21 +493,37 @@ def _instances(model, site_types, site_groups, edge_groups, rates, offsets):
             flipped = tuple((i, right, left) for i, left, right in slots)
             key = (slots, changes)
             reverse_key = (flipped, tuple((name, -n) for name, n in changes))
-            if key in seen or reverse_key in seen:
-                owner = seen[key] if key in seen else seen[reverse_key]
+            assigned = seen
+            if rule.pathway is not None:
+                owner = seen.get(key, seen.get(reverse_key))
+                if owner is not None:
+                    raise ValueError(
+                        f"duplicate_lattice_transition:{model.rules[owner].id}:{rule.id}"
+                    )
+                first_labeled.setdefault(min(key, reverse_key), index)
+                assigned = labeled
+                key, reverse_key = (key, rule.pathway), (reverse_key, rule.pathway)
+            else:
+                owner = first_labeled.get(min(key, reverse_key)) if first_labeled else None
+                if owner is not None:
+                    raise ValueError(
+                        f"duplicate_lattice_transition:{model.rules[owner].id}:{rule.id}"
+                    )
+            if key in assigned or reverse_key in assigned:
+                owner = assigned[key] if key in assigned else assigned[reverse_key]
                 if owner != index:
                     raise ValueError(
                         f"duplicate_lattice_transition:{model.rules[owner].id}:{rule.id}"
                     )
                 split = rule.local_balance.barrier_split if rule.local_balance else 0.5
-                if key not in seen and (rate.forward != rate.reverse or split != 0.5):
+                if key not in assigned and (rate.forward != rate.reverse or split != 0.5):
                     raise ValueError(
                         f"asymmetric_rates_on_unoriented_reverse_assignments:{rule.id}"
                     )
                 continue
             if len(instances) == MAX_INSTANCES:
                 raise ValueError("lattice_event_instance_limit_exceeded")
-            seen[key] = index
+            assigned[key] = index
             changed = tuple(
                 site
                 for site, left, right in zip(assignment, before, after, strict=True)

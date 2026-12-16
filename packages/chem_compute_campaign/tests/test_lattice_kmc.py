@@ -1144,6 +1144,145 @@ def test_multisize_competition_rejects_partial_child_and_preserves_original_chec
     assert recovered["finite_size"] == complete["finite_size"]
 
 
+def test_parallel_first_paths_differ_from_reversible_production_selectivity():
+    document = model(seeds=range(96), end=30, equilibrate=4)
+    document["production_blocks"] = 4
+    document["rules"] = [
+        supplied("a", [role("*", "C")], 2, 1, {"P": -1}),
+        supplied("b", [role("*", "C")], 1, 5, {"Q": -1}),
+        supplied("c", [role("*", "C")], 1, 2, {"P": -1}),
+    ]
+    for rule in document["rules"]:
+        rule["pathway"] = rule["id"]
+    duplicate = copy.deepcopy(document)
+    duplicate["rules"][-1]["pathway"] = "a"
+    with pytest.raises(ValueError, match="duplicate_lattice_transition:a:c"):
+        run(duplicate)
+    duplicate["rules"][0].pop("pathway")
+    with pytest.raises(ValueError, match="duplicate_lattice_transition:a:c"):
+        run(duplicate)
+    document["chemistry"] = {
+        "source": "carbon conservation",
+        "surface": {"*": {"formula": "", "charge": 0}, "C": {"formula": "C", "charge": 0}},
+        "reservoirs": {"P": {"formula": "C", "charge": 0}, "Q": {"formula": "C", "charge": 0}},
+    }
+    selection = {"products": {"P": 1, "Q": 1}, "basis": "gross_production", "source": "carbon"}
+    diagnostics = {
+        "competition": {
+            "channels": {
+                "P": [
+                    {"rule_id": "a", "direction": "forward"},
+                    {"rule_id": "c", "direction": "forward"},
+                ],
+                "Q": {"rule_id": "b", "direction": "forward"},
+            }
+        }
+    }
+    result = run(document, diagnostics=diagnostics, selectivity=selection, detail="replicas")
+    assert result["chemical_balance"]["status"] == "checked"
+    first_p, _ = result["windows"]["equilibration"]["competition"]["channels"]
+    assert first_p["cumulative_incidence"][0]["probability"] == pytest.approx(
+        0.75 * (1 - math.exp(-4)), abs=0.13
+    )
+    production = result["windows"]["production"]
+    assert production["competition"]["outcomes"] == {"prior_hit": 96}
+    assert production["competition"]["channels"][0]["events_after_first_in_window"] > 100
+    assert production["selectivity"]["products"][0]["fraction"] == pytest.approx(3 / 8, abs=0.035)
+    assert find_coverage(production, "C")["mean"] == pytest.approx(1 / 3, abs=0.025)
+    for replica in result["replicas"]:
+        net = sum(
+            row["forward_events"]["mean"] - row["reverse_events"]["mean"]
+            for window in replica["windows"].values()
+            for row in window["event_fluxes"]
+        )
+        assert net == int(replica["site_state"]["0:a"] == "C")
+    diagnostics["competition"]["origin"] = "window"
+    restarted = run(document, diagnostics=diagnostics)["windows"]["production"]["competition"]
+    assert restarted["risk_set_at_start"] == 96
+    assert restarted["outcomes"] == {"hit": 96}
+
+
+def test_directed_coordination_conditions_on_occupied_sites_and_pages():
+    document = model(2, seeds=[2, 4])
+    document["lattice"].update(
+        basis=[
+            {"id": "t", "site_type": "top", "initial": "C"},
+            {"id": "b", "site_type": "bridge", "initial": "*"},
+        ],
+        bonds=[{"basis": ["t", "b"], "offset": [1], "directed": True}],
+        initial_overrides={"0:b": "N"},
+    )
+    document["site_types"] = {"top": ["*", "C"], "bridge": ["*", "N"]}
+    document["rules"] = [supplied("blocked", [role("*", "C", "top")], 0, 0)]
+
+    def probe(orientation, central, cs, neighbor, ns):
+        return {
+            "orientation": orientation,
+            "central_site_type": central,
+            "central_state": cs,
+            "neighbor": {"site_type": neighbor, "state": ns, "edge_kind": "nearest"},
+        }
+
+    diagnostics = {
+        "coordination": [
+            probe("outgoing", "top", "C", "bridge", "N"),
+            probe("incoming", "bridge", "N", "top", "C"),
+            probe("outgoing", "top", "*", "bridge", "N"),
+            probe("outgoing", "bridge", "N", "top", "C"),
+        ]
+    }
+    _prepare.cache_clear()
+    first = run(document, stop_time_s=0.5, diagnostics=diagnostics)
+    summary = run(
+        document, diagnostics=diagnostics, checkpoint=first["checkpoint"], include_checkpoint=True
+    )
+    window = summary["windows"]["production"]
+    assert summary["lattice"]["directed_edge_count"] == 2
+    assert [row["mean_neighbors_per_occupied_central_site"] for row in window["coordination"]] == [
+        0.5,
+        1,
+        None,
+        0,
+    ]
+    assert [row["status"] for row in window["coordination"]] == [
+        "sampled",
+        "sampled",
+        "no_central_exposure",
+        "no_matching_edges",
+    ]
+    assert window["coordination"][0]["connected_correlation"]["mean"] == 0
+    page = run(
+        document,
+        diagnostics=diagnostics,
+        detail="compact",
+        row_limit=2,
+        row_offset=2,
+        checkpoint=summary["checkpoint"],
+    )
+    paged = page["windows"]["production"]
+    assert paged["row_counts"]["coordination"] == 4
+    for table in ("coverage", "pairs", "coordination"):
+        assert paged[table] == window[table][2:4]
+    edited = copy.deepcopy(document)
+    edited["lattice"]["initial_overrides"]["0:b"] = "*"
+    assert (
+        run(edited, diagnostics=diagnostics)["windows"]["production"]["coordination"][0][
+            "mean_neighbors_per_occupied_central_site"
+        ]
+        == 0
+    )
+    assert _prepare.cache_info().misses == 1
+    assert run(document, diagnostics=diagnostics)["windows"] == summary["windows"]
+    with pytest.raises(ValueError, match="lattice_checkpoint_model_mismatch"):
+        run(edited, diagnostics=diagnostics, checkpoint=first["checkpoint"])
+    edited["lattice"]["initial_overrides"] = {"9:b": "*"}
+    with pytest.raises(ValueError, match="unknown_initial_override_site"):
+        run(edited, diagnostics=diagnostics)
+    document["lattice"]["bonds"].append({"basis": ["t", "b"], "offset": [-1], "directed": True})
+    with pytest.raises(ValueError, match="duplicate_edge_or_periodic_image_alias"):
+        run(document, diagnostics=diagnostics)
+
+
 def test_local_flux_matches_pre_event_spectator_and_reports_selectivity_share():
     document = model(9, neighbours=True, seeds=[1, 5], end=5)
     document["production_blocks"] = 4
@@ -1170,6 +1309,9 @@ def test_local_flux_matches_pre_event_spectator_and_reports_selectivity_share():
     assert row["selectivity_product_flux_contributions"][0]["fraction_of_product_flux"] == 1
     assert row["selectivity_product_flux_contributions"][1]["fraction_of_product_flux"] is None
     assert row["production_block_correlation"]["paired_block_count"] == 8
+    assert row["active_site_contributions"][0]["allocated_events_per_site_s"] == pytest.approx(
+        0.2 / 9
+    )
     assert [sum(replica["matched_events"]) for replica in row["replica_blocks"]] == [1, 1]
     assert [len(replica["neighbor_state_coverage"]) for replica in row["replica_blocks"]] == [4, 4]
 
@@ -1230,6 +1372,82 @@ def test_rate_study_samples_distinct_barriers_with_common_and_independent_stream
     controls["samples"]["same_b"]["seeds"] = controls["samples"]["same_a"]["seeds"]
     with pytest.raises(ValueError, match="disjoint_seed_sets"):
         run(document, rate_study=controls)
+
+
+def test_rate_study_crossed_sizes_incremental_and_corrupt_child_recovery():
+    network = _open_input()
+    document = model(4, neighbours=True, seeds=[1, 2, 3], end=6)
+    document["network"] = dict(
+        document=network,
+        source="base",
+        evidence_kind="synthetic",
+        site_type_pools={"A": "site_pool"},
+    )
+    document["rules"][0]["rate"] = {
+        "mode": "open_network",
+        "ts": "ts-ads",
+        "factor_per_assignment": 1,
+        "mapping_source": "unit",
+    }
+    document["rules"].append(supplied("off", [role("C", "*"), role("*", "C")], 0, 0))
+    document["track_exposure"] = ["off", "adsorb"]
+    modified = copy.deepcopy(network)
+    modified["species"]["C"]["g_ev"] = 0.025
+    study = {
+        "seed_design": "common",
+        "site_type": "A",
+        "state": "C",
+        "exposure_rule": "adsorb",
+        "samples": {
+            "a": {"network": network, "source": "a"},
+            "b": {"network": modified, "source": "b"},
+        },
+        "advance_samples": ["a"],
+    }
+    sizes = {
+        "larger": [{"shape": [6], "seeds": [4, 5, 6]}],
+        "tolerance": {"coverage": 0.1, "pair_probability": 0.1, "tof_per_site_s": 1},
+    }
+    first = run(document, rate_study=study, size_study=sizes)
+    assert first["status"] == "partial"
+    assert first["rate_study"]["sizes"][1]["samples"][1]["status"] == "pending"
+    corrupted = copy.deepcopy(first["checkpoint"])
+    corrupted["cases"]["a"]["children"][1]["replicas"][0]["rng_state"] = "bad"
+    corrupted["payload_sha256"] = digest(
+        {k: v for k, v in corrupted.items() if k != "payload_sha256"}
+    )
+    study["advance_samples"] = ["b"]
+    with pytest.raises(ValueError, match="sample=a:size=1"):
+        run(document, rate_study=study, size_study=sizes, checkpoint=corrupted)
+    resumed = run(
+        document,
+        rate_study=study,
+        size_study=sizes,
+        checkpoint=first["checkpoint"],
+        include_checkpoint=True,
+    )
+    study.pop("advance_samples")
+    direct = run(document, rate_study=study, size_study=sizes, include_checkpoint=True)
+    assert resumed["checkpoint"] == direct["checkpoint"]
+    for replay, full in zip(
+        resumed["rate_study"]["sizes"], direct["rate_study"]["sizes"], strict=True
+    ):
+        assert replay["variation"] == full["variation"]
+        assert replay["samples"][0]["events_this_call"] == 0
+        assert all(sample["exposure_status"] == "exposed" for sample in replay["samples"])
+    study["exposure_rule"] = "off"
+    zero = run(document, rate_study=study, size_study=sizes)["rate_study"]["sizes"]
+    assert all(
+        row["uncertainty_status"] == "zero_exposure" and row["variation"] is None for row in zero
+    )
+    study.update(seed_design="independent", exposure_rule="adsorb")
+    study["samples"]["a"].update(seeds=[21, 22], larger_seeds=[[23, 24]])
+    study["samples"]["b"].update(seeds=[31, 32], larger_seeds=[[33, 34]])
+    independent = run(document, rate_study=study, size_study=sizes)
+    assert all(
+        row["variation"]["sample_comparisons"][0]["trajectory_correlation"] is None
+        for row in independent["rate_study"]["sizes"]
+    )
 
 
 @pytest.mark.parametrize("pair_ev", [0.0, -0.018])

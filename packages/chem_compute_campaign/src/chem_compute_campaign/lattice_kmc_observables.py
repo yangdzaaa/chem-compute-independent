@@ -227,13 +227,14 @@ def _correlation(values, critical):
     return _summary(mean, error, critical)
 
 
-def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None):
+def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None, *, row_offset=0):
     count = len(replicas)
     result = {"duration_s": duration, "replica_count": count}
     if not count:
         return result
     critical = float(t.ppf(0.975, count - 1)) if count > 1 else None
     coverage, pairs, fluxes, reservoir, gross = zip(*replicas, strict=True)
+    stop = row_offset + row_limit if row_limit is not None else None
     if row_limit is not None:
         result["row_counts"] = {
             "coverage": len(layout.coverage),
@@ -244,7 +245,7 @@ def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None
     result["coverage"] = [
         {"site_type": site_type, "state": state, **_estimate(list(values), critical)}
         for (site_type, state), values in islice(
-            zip(layout.coverage, zip(*coverage, strict=True), strict=True), row_limit
+            zip(layout.coverage, zip(*coverage, strict=True), strict=True), row_offset, stop
         )
     ]
     result["pairs"] = [
@@ -265,7 +266,8 @@ def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None
                 for group in layout.pair_groups
                 for index, cell in enumerate(group.cells, start=group.start - len(layout.coverage))
             ),
-            row_limit,
+            row_offset,
+            stop,
         )
     ]
     result["event_fluxes"] = [
@@ -289,7 +291,7 @@ def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None
                 )
             },
         }
-        for index, rule in islice(enumerate(model.rules), row_limit)
+        for index, rule in islice(enumerate(model.rules), row_offset, stop)
     ]
     result["reservoir_fluxes"] = [
         {
@@ -301,6 +303,6 @@ def aggregate_window(model, compiled, layout, duration, replicas, row_limit=None
                 [row[name] / compiled.tof_site_count for row in reservoir], critical
             ),
         }
-        for name in islice(reservoir[0], row_limit)
+        for name in islice(reservoir[0], row_offset, stop)
     ]
     return result

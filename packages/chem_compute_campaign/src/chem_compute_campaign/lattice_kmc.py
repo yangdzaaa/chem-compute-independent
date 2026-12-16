@@ -15,6 +15,7 @@ from .lattice_kmc_diagnostics import (
     DiagnosticHistory,
     Diagnostics,
     competition_report,
+    coordination_report,
     diagnostic_digest,
     local_flux_report,
     prepare_diagnostics,
@@ -22,7 +23,16 @@ from .lattice_kmc_diagnostics import (
     validate_history,
 )
 from .lattice_kmc_interactions import compile_interactions, corrected_rate
-from .lattice_kmc_model import Model, Positive, Seconds, Seed, canonical_json, compile_model, digest
+from .lattice_kmc_model import (
+    Model,
+    PeriodicLattice,
+    Positive,
+    Seconds,
+    Seed,
+    canonical_json,
+    compile_model,
+    digest,
+)
 from .lattice_kmc_observables import (
     Layout,
     Residence,
@@ -53,6 +63,7 @@ class Options(Input):
     rate_update: Literal["local", "full"] = "local"
     detail: Literal["compact", "summary", "replicas"] = "summary"
     row_limit: Annotated[int, Field(ge=1, le=256)] = 24
+    row_offset: Annotated[int, Field(ge=0, le=1_000_000)] = 0
     include_checkpoint: bool = False
     sampling_tolerance: ReviewTolerance | None = None
     size_study: SizeStudy | None = None
@@ -222,14 +233,14 @@ def _bit_generator(seed, record):
     return generator
 
 
-def _initial_record(seed, compiled, layout, sampling, tracked):
+def _initial_record(seed, initial, compiled, layout, sampling, tracked):
     bits = _bit_generator(seed, None).state["state"]
     return ReplicaCheckpoint(
         seed=seed,
         time_s=0.0,
         last_event_time_s=0.0,
         pending_hazard=None,
-        state=[site.initial for site in compiled.sites],
+        state=initial.copy(),
         residence=[[0.0] * layout.size for _ in range(sampling.row_count)],
         counts=[[0] * (2 * len(compiled.rates)) for _ in range(sampling.row_count)],
         exposure=[[0.0] * len(tracked) for _ in range(sampling.row_count)],
@@ -240,7 +251,7 @@ def _initial_record(seed, compiled, layout, sampling, tracked):
     )
 
 
-def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling, tracked):
+def _load_checkpoint(value, fingerprint, model, initial, compiled, layout, sampling, tracked):
     if isinstance(value, dict) and value.get("contract_version") != CHECKPOINT_VERSION:
         raise ValueError(
             "lattice_checkpoint_version_mismatch_rerun_original_document_without_checkpoint"
@@ -287,7 +298,7 @@ def _load_checkpoint(value, fingerprint, model, compiled, layout, sampling, trac
             )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
-        _check_checkpoint_history(record, model, compiled, sampling, groups)
+        _check_checkpoint_history(record, model, initial, compiled, sampling, groups)
         for index, (start_s, end_s) in enumerate(sampling.windows()):
             for column, (rule, _, _) in enumerate(tracked):
                 time = record.first_hits[index][column]
@@ -313,18 +324,28 @@ def _checkpoint_payload(checkpoint):
     return payload
 
 
-def _check_checkpoint_history(record, model, compiled, sampling, groups):
-    if not record.event_count and (
-        record.last_event_time_s != 0
-        or any(
-            state != site.initial for state, site in zip(record.state, compiled.sites, strict=True)
+def _save_checkpoint(records, fingerprint):
+    payload = _checkpoint_payload(
+        Checkpoint(
+            contract_version=CHECKPOINT_VERSION,
+            solver=SOLVER,
+            input_sha256=fingerprint,
+            replicas=records,
+            payload_sha256="",
         )
-    ):
+    )
+    return {**payload, "payload_sha256": digest(payload)}
+
+
+def _check_checkpoint_history(record, model, initial, compiled, sampling, groups):
+    if not record.event_count and (record.last_event_time_s != 0 or record.state != initial):
         raise ValueError("invalid_lattice_checkpoint_initial_history")
     if record.event_count and record.last_event_time_s == 0:
         raise ValueError("invalid_lattice_checkpoint_time")
     if record.event_count:
-        inventory = Counter((site.site_type, site.initial) for site in compiled.sites)
+        inventory = Counter(
+            (site.site_type, state) for site, state in zip(compiled.sites, initial, strict=True)
+        )
         final = Counter(
             (site.site_type, state)
             for site, state in zip(compiled.sites, record.state, strict=True)
@@ -481,13 +502,6 @@ def _prepare(canonical_document):
         if rule.id in tracked_ids:
             tracked.append((index, start, stop))
         start = stop
-    if (
-        len(model.seeds)
-        * sampling.row_count
-        * (layout.size + 2 * len(compiled.rates) + 2 * len(tracked))
-        > 4_000_000
-    ):
-        raise ValueError("lattice_replica_observation_storage_limit_exceeded")
     return compiled, layout, sampling, compile_interactions(model, compiled), tracked, counts
 
 
@@ -501,27 +515,60 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
     """
     model = Model.model_validate(document)
     controls = Options.model_validate(options)
+    if controls.row_offset and controls.detail != "compact":
+        raise ValueError("lattice_row_offset_requires_compact_detail")
     if controls.rate_study is not None:
-        if controls.size_study is not None:
-            raise ValueError("lattice_rate_and_size_studies_require_separate_calls")
         return run_rate_study(model, controls, checkpoint, _run_single)
     if controls.size_study is not None:
         return run_size_study(model, controls, checkpoint, _run_single, _compact)
     return _run_single(model, controls, checkpoint)
 
 
-def _run_single(model, controls, checkpoint, *, coverage_probe=None):
+def _run_single(
+    model, controls, checkpoint, *, coverage_probe=None, exposure_probe=None, advance=True
+):
     horizon = controls.stop_time_s if controls.stop_time_s is not None else model.end_time_s
     if horizon > model.end_time_s:
         raise ValueError("stop_time_exceeds_lattice_end_time")
     normalized = model.model_dump(mode="json")
     diagnostic_options = controls.diagnostics
     fingerprint = diagnostic_digest(model, diagnostic_options)
+    if len(set(model.seeds)) != len(model.seeds):
+        raise ValueError("replica_seeds_must_be_unique")
+    normalized["seeds"] = [0]
+    overrides = {}
+    if isinstance(model.lattice, PeriodicLattice) and all(
+        site.initial in model.site_types.get(site.site_type, ()) for site in model.lattice.basis
+    ):
+        # Seeds and initial overrides do not change the compiled topology.
+        overrides = model.lattice.initial_overrides
+        normalized["lattice"]["initial_overrides"] = {}
     compiled, layout, sampling, interactions, tracked, instances_by_rule = _prepare(
         canonical_json(normalized)
     )
+    if (
+        len(model.seeds)
+        * sampling.row_count
+        * (layout.size + 2 * len(compiled.rates) + 2 * len(tracked))
+        > 4_000_000
+    ):
+        raise ValueError("lattice_replica_observation_storage_limit_exceeded")
+    initial = []
+    unmatched = set(overrides)
+    for site in compiled.sites:
+        state = site.initial
+        if site.id in overrides:
+            state = overrides[site.id]
+            if state not in model.site_types[site.site_type]:
+                raise ValueError(f"undeclared_lattice_site_type_or_state:{site.id}")
+            unmatched.remove(site.id)
+        initial.append(state)
+    if unmatched:
+        raise ValueError("unknown_initial_override_site")
     definition = controls.selectivity
     prepared_diagnostics = prepare_diagnostics(model, compiled, diagnostic_options)
+    if diagnostic_options and diagnostic_options.coordination:
+        coordination_report(diagnostic_options.coordination, model, compiled, layout)
     if definition is not None:
         reservoirs = {name for rate in compiled.rates for name in rate.reservoir_change}
         unknown = definition.products.keys() - reservoirs
@@ -530,10 +577,17 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
     if controls.sampling_tolerance is not None and not sampling.boundaries:
         raise ValueError("lattice_sampling_tolerance_requires_production_blocks")
     row_limit = controls.row_limit if controls.detail == "compact" else None
+    row_offset = controls.row_offset
+    page = slice(row_offset, row_offset + row_limit) if row_limit is not None else slice(None)
     records = (
-        [_initial_record(seed, compiled, layout, sampling, tracked) for seed in model.seeds]
+        [
+            _initial_record(seed, initial, compiled, layout, sampling, tracked)
+            for seed in model.seeds
+        ]
         if checkpoint is None
-        else _load_checkpoint(checkpoint, fingerprint, model, compiled, layout, sampling, tracked)
+        else _load_checkpoint(
+            checkpoint, fingerprint, model, initial, compiled, layout, sampling, tracked
+        )
     )
     if diagnostic_options is not None:
         for record in records:
@@ -560,7 +614,7 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
             tracked,
             controls,
             record,
-            horizon,
+            horizon if advance else record.time_s,
             prepared_diagnostics,
         )
         for record in records
@@ -577,9 +631,32 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
         )
 
     complete = all(record.time_s == model.end_time_s for record in records)
-    if coverage_probe is not None and complete:
-        column = layout.coverage_index[coverage_probe]
-        coverage_samples = [values[1][0][column] for values, _, _ in observations]
+    if coverage_probe is not None:
+        probe = {
+            "status": "complete" if complete else "partial",
+            "completed_replicas": sum(record.time_s == model.end_time_s for record in records),
+            "events_this_call": sum(
+                metadata["events_this_call"] for _, _, metadata in observations
+            ),
+            "checkpoint": _save_checkpoint(records, fingerprint),
+        }
+        if complete:
+            column = layout.coverage_index[coverage_probe]
+            probe["coverage_probe_samples"] = [
+                values[1][0][column] for values, _, _ in observations
+            ]
+            if exposure_probe is not None:
+                column = next(
+                    index
+                    for index, (rule, _, _) in enumerate(tracked)
+                    if model.rules[rule].id == exposure_probe
+                )
+                probe["coverage_probe_exposure_status"] = (
+                    "exposed"
+                    if any(exposure[1][column] for _, exposure, _ in observations)
+                    else "zero_exposure"
+                )
+        return probe
     metadata_rows = [metadata for _, _, metadata in observations]
     required_durations = [duration for _, duration in sampling.spans(0.0, model.end_time_s)][:2]
     windows = {}
@@ -594,7 +671,9 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
         # Event-budget stops depend on the trajectory. Finalising just the faster
         # replicas would condition the ensemble on their elapsed physical time.
         usable = eligible if len(eligible) == len(records) else []
-        windows[window] = aggregate_window(model, compiled, layout, duration, usable, row_limit)
+        windows[window] = aggregate_window(
+            model, compiled, layout, duration, usable, row_limit, row_offset=row_offset
+        )
         start = 0.0 if index == 0 else model.equilibration_s
         windows[window].update(start_s=start, end_s=end)
         if definition is not None:
@@ -614,7 +693,10 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
                 start,
                 end,
                 row_limit,
+                row_offset=row_offset,
             )
+            if row_limit is not None:
+                windows[window]["row_counts"]["event_exposure"] = len(tracked)
         windows[window]["completed_replica_count"] = len(eligible)
         windows[window]["absorbed_at_window_start_count"] = sum(
             metadata["absorbed_at_s"] is not None and metadata["absorbed_at_s"] <= start
@@ -659,7 +741,15 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
             if row_limit is not None:
                 rows = windows[window]["local_flux"]
                 windows[window]["row_counts"]["local_flux"] = len(rows)
-                windows[window]["local_flux"] = rows[:row_limit]
+                windows[window]["local_flux"] = rows[page]
+        if usable and diagnostic_options and diagnostic_options.coordination:
+            rows = coordination_report(
+                diagnostic_options.coordination, model, compiled, layout, usable
+            )
+            windows[window]["coordination"] = rows
+            if row_limit is not None:
+                windows[window]["row_counts"]["coordination"] = len(rows)
+                windows[window]["coordination"] = rows[page]
     if sampling.boundaries:
         windows["production"]["block_sampling"] = {
             "status": "complete" if complete else "incomplete",
@@ -672,6 +762,7 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
                 [values[2:] for values, _, _ in observations],
                 compiled,
                 definition,
+                row_offset=row_offset,
             )
         if controls.sampling_tolerance is not None:
             review = {"status": "incomplete"}
@@ -728,6 +819,7 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
         "rates": [
             {
                 "rule_id": rule.id,
+                "pathway": rule.pathway,
                 "instance_count": instances_by_rule[index],
                 "forward_s_inv": rate.forward,
                 "reverse_s_inv": rate.reverse,
@@ -743,8 +835,6 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
     }
     if interactions is not None:
         summary["local_detailed_balance"] = deepcopy(interactions.report)
-    if coverage_probe is not None and complete:
-        summary["coverage_probe_samples"] = coverage_samples
     if model.network is not None:
         summary["open_network"] = {
             "input_sha256": digest(model.network.document.model_dump(mode="json")),
@@ -834,38 +924,39 @@ def _run_single(model, controls, checkpoint, *, coverage_probe=None):
                             compiled=compiled,
                             prepared=prepared_diagnostics,
                         )
-    if row_limit is not None:
-        _compact(summary, row_limit)
+    if controls.detail == "compact":
+        _compact(
+            summary,
+            controls.row_limit,
+            row_offset=controls.row_offset,
+        )
     if controls.include_checkpoint or not complete:
-        replica_payloads = [row.model_dump() for row in records]
-        for replica_payload in replica_payloads:
-            if replica_payload["diagnostics"] is None:
-                replica_payload.pop("diagnostics")
-        payload = {
-            "contract_version": CHECKPOINT_VERSION,
-            "solver": SOLVER,
-            "input_sha256": fingerprint,
-            "replicas": replica_payloads,
-        }
-        summary["checkpoint"] = {**payload, "payload_sha256": digest(payload)}
+        summary["checkpoint"] = _save_checkpoint(records, fingerprint)
     return summary
 
 
-def _compact(summary, row_limit, *, truncate_windows=False):
+def _compact(summary, row_limit, *, truncate_windows=False, row_offset=0):
+    page = slice(row_offset, row_offset + row_limit)
+    summary["row_offset"] = row_offset
+    summary["row_limit"] = row_limit
     summary["rate_row_count"] = len(summary["rates"])
-    summary["rates"] = summary["rates"][:row_limit]
+    summary["rates"] = summary["rates"][page]
     if "local_detailed_balance" in summary:
         report = summary["local_detailed_balance"]
         report["rule_row_count"] = len(report["rules"])
-        report["rules"] = report["rules"][:row_limit]
+        report["rules"] = report["rules"][page]
     if truncate_windows:
         for window in summary["windows"].values():
             tables = ("coverage", "pairs", "event_fluxes", "reservoir_fluxes")
             if "coverage" in window:
                 tables = (
                     *tables,
-                    *(name for name in ("event_exposure", "local_flux") if name in window),
+                    *(
+                        name
+                        for name in ("event_exposure", "local_flux", "coordination")
+                        if name in window
+                    ),
                 )
                 window["row_counts"] = {table: len(window[table]) for table in tables}
                 for table in tables:
-                    window[table] = window[table][:row_limit]
+                    window[table] = window[table][page]
