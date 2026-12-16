@@ -295,6 +295,27 @@ def test_router(tmp_path):
                         box=boxes[part],
                     )
             observed_contact = (await stream(contact_example))["joint_blocks"]["elapsed"]
+            thermo = dict(
+                time_ps=contact_times.tolist(),
+                temperature_k=[300, 310, 300, 300, 300, 300, 300, 600],
+                pressure_bar=[1] * 8,
+                temperature_limits=[295, 310, 5],
+                pressure_limits=[0, 2, 1],
+            )
+            frame_check = (await stream(contact_example | dict(thermo=thermo)))["equilibration"]
+            assert not frame_check["within_limits"]
+            elapsed_thermo = thermo | dict(weighting="elapsed_time", elapsed_blocks=4)
+            time_check = (await stream(contact_example | dict(thermo=elapsed_thermo)))[
+                "equilibration"
+            ]
+            assert time_check["within_limits"] and not time_check["sufficient_samples"]
+            assert time_check["temperature_k"]["mean"] == pytest.approx(302)
+            assert time_check["temperature_k"]["half_drift"] == pytest.approx(-4)
+            assert time_check["temperature_k"]["block_sem"] == pytest.approx(np.sqrt(2))
+            await stream(
+                contact_example | dict(thermo=elapsed_thermo | dict(time_ps=list(range(8)))),
+                expected="error",
+            )
             detail_contact = observed_contact["contact"]
             assert detail_contact["contact_time_ps"] == [3, 0, 4]
             assert detail_contact["coexposure_time_ps"] == [4, 0, 6]

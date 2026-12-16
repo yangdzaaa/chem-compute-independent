@@ -218,6 +218,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 `joint_contact_nm` 在相同空间层中按三维最短镜像判断 C/N 接触。用 `contact_time_ps` 除以 `coexposure_time_ps` 得到共同出现时的接触比例，并查看接触条件下的浓度、电荷密度及 C 的配位。分母为各层接触为真的观测期间所有选定 C 的原子时间。分别用两侧分箱解释结果，保留原始条件定义和力场电荷来源。整读提供等时长块和删除一块的标准误，移除任何一块后无暴露时区间留空。密度模式支持续读及时间窗回查，后者见 `elapsed_window.contact`。输入改变后按重建规则复验。
 
+完整分析可在 `joint_contact` 示例追加 `thermo`。逐副本提供与轨迹对齐的 `time_ps`、`temperature_k`、`pressure_bar` 及各自的均值范围与半程漂移上限。选择 `weighting="elapsed_time"` 按真实时间积分，末帧之后没有观测时长。可选 `elapsed_blocks=4` 给出等时长块的标准误及每块覆盖的观测数。检查 `within_limits`、`sufficient_samples` 和块依赖性，短轨上通过人为限值只说明本次轨迹落在该范围。
+
 ```json mcp=md_analysis_interface case=joint_contact
 {
   "paths": ["contact0.xtc", "contact1.trr"],

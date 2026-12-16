@@ -430,6 +430,29 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             recovered = await call("md-engine", "md_engine_openmm_run", run)
             assert recovered["status"] == "ok"
             assert [row["new_segments"] for row in recovered["replicas"]] == [0, 0]
+            thermo = []
+            for replica in recovered["replicas"]:
+                trace = []
+                for segment in replica["segments"]:
+                    with Path(segment["thermo_path"]).open() as handle:
+                        trace.extend(csv.DictReader(handle, delimiter="\t"))
+                thermo.append(
+                    dict(
+                        time_ps=[float(item["time_ps"]) for item in trace],
+                        temperature_k=[
+                            float(item["kinetic_kj_mol"])
+                            * replica["temperature"]["kelvin_per_kinetic_kj_mol"]
+                            for item in trace
+                        ],
+                        pressure_bar=[float(item["pressure_bar"]) for item in trace],
+                        potential_kj_mol=[float(item["potential_kj_mol"]) for item in trace],
+                        temperature_limits=[0, 10000, 10000],
+                        pressure_limits=[-1e8, 1e8, 1e8],
+                        potential_limits=[-1e8, 1e8, 1e8],
+                        weighting="elapsed_time",
+                        elapsed_blocks=3,
+                    )
+                )
             atoms = checked["openmm"]["atom_blocks"]
             sites = {row["name"]: row["start_index"] for row in atoms}
             from openmm import NonbondedForce, app, unit
@@ -463,6 +486,8 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 args
                 | markers
                 | dict(
+                    thermo=thermo[0],
+                    replicas=[dict(seed=b["seed"], paths=b["paths"], thermo=thermo[1])],
                     sampling_tick_ps=0.002,
                     max_interval_ps=0.0021,
                     joint_contact_nm=0.95,
@@ -470,6 +495,13 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                     response_detail="full",
                 ),
             )
+            for replica, trace in zip(bridge_trace["replicas"], thermo, strict=True):
+                assessment = replica["equilibration"]
+                expected = np.average(
+                    trace["temperature_k"][:-1], weights=np.diff(trace["time_ps"])
+                )
+                assert assessment["temperature_k"]["mean"] == pytest.approx(expected, rel=1e-6)
+                assert not assessment["sufficient_samples"]
             bridge = "chem_compute_campaign_plan_followups"
             bridge_schema = await session.call_tool(
                 "chem_compute_list_tools", dict(server="chem-compute", tool=bridge, detail="full")
