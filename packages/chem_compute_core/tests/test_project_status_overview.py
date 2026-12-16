@@ -72,7 +72,7 @@ def test_manifest_running_only_and_change_detection(overview, tmp_path, monkeypa
     assert len(calls) == 4 and [j["job_id"] for j in delta["jobs"]] == ["2"]
     assert delta["counts"]["pending"] == 1076 and delta["changes"] == {"pending->running": 1}
     stale = mod.project_status_overview(dict(args, page_token=result["page_token"], offset=2))
-    assert stale["status"] == "blocked" and len(calls) == 4
+    assert stale["status"] == "ok" and stale["counts"] == result["counts"] and len(calls) == 4
 
 
 def test_task_selection_is_scoped_and_preserves_unknowns(overview, monkeypatch):
@@ -710,6 +710,181 @@ def test_bad_snapshot_row_does_not_hide_other_jobs(overview, monkeypatch):
     assert report["jobs"][0]["warnings"] == ["invalid_job_snapshot_evidence"]
 
 
+def test_exact_task_reuses_only_fresh_bound_monitor_evidence(overview, monkeypatch):
+    from datetime import timedelta
+
+    mod, args = overview
+    now = mod.datetime.now(mod.UTC)
+    started = (now - timedelta(minutes=1)).isoformat()
+    path = "/calc/run"
+    target = "offline-status-fixture"
+    args.update(task_ids=["task-a"], target=target)
+    record = dict(
+        task_id="task-a",
+        project_root=args["project_root"],
+        job_ids=["77"],
+        background_monitor={"monitor_id": "worker"},
+        context=dict(engine="vasp", remote_workdir=path, target=target, remote_root="/calc"),
+    )
+    evidence = dict(
+        schema="chem.compute.vasp.monitor-convergence.v1",
+        status="observed",
+        workdir=path,
+        outcar_mtime=now.timestamp(),
+        input_texts={"INCAR": "EDIFFG=-0.02"},
+        forces=dict(
+            active_max_force_ev_per_ang=0.04,
+            complete_force_blocks=1,
+            latest_force_block_complete=True,
+        ),
+        electronic=dict(cycles=1, last_cycle_converged=True),
+    )
+    allocation = dict(JobId="77", JobState="RUNNING", WorkDir=path, StartTime=started)
+    snapshot = dict(
+        status="ok",
+        target=target,
+        observed_at=now.isoformat(),
+        jobs={"lookup_by_job": {"77": allocation}},
+        transport_receipt={"status": "fixture"},
+        queue={
+            "completeness": "complete",
+            "jobs": [dict(job_id="77", state="RUNNING", workdir=path)],
+        },
+        progress=[
+            dict(
+                workdir=path,
+                resolved_workdir=path,
+                path_status="observed",
+                recent_outcar_forces="FORCES: max atom, RMS 0.04 0.004",
+            )
+        ],
+    )
+    calls = []
+
+    def probe(*, server, tool, arguments):
+        calls.append(tool)
+        assert server == "remote-cluster" and tool == "remote_vasp_monitor_snapshot"
+        assert arguments["status_only"] and arguments["workdirs"] == [path]
+        return {"result": snapshot}
+
+    def worker(arguments, *, read_only):
+        assert read_only
+        if arguments["action"] == "status":
+            return dict(
+                monitor=dict(
+                    project_root=args["project_root"],
+                    status="running",
+                    settings=dict(
+                        target=target,
+                        job_ids=["77"],
+                        workdirs=[path],
+                    ),
+                ),
+                worker_heartbeat=dict(status="recent", expected_within_seconds=60),
+                latest_snapshot_ref="latest",
+            )
+        return dict(
+            snapshot=dict(snapshot, convergence_evidence={path: evidence}), snapshot_sha256="a" * 64
+        )
+
+    monkeypatch.setattr(mod, "selected_latest_tasks", lambda _: [record])
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", probe)
+    monkeypatch.setattr(mod, "background_monitor_control", worker)
+    first = mod.project_status_overview(args)
+    (row,) = first["jobs"]
+    assert first["reads"] == 1 and row["monitor_health"]["status"] == "recent"
+    assert row["numerical_evidence"]["force_to_threshold_ratio"] == 2
+    assert row["numerical_evidence"]["snapshot_sha256"] == "a" * 64
+    assert row["numerical_evidence"]["observed_at"] == snapshot["observed_at"]
+    evidence["outcar_mtime"] = (now - timedelta(minutes=2)).timestamp()
+    second = mod.project_status_overview(dict(args, receipt_detail="full"))
+    (row,) = second["jobs"]
+    assert row["numerical_evidence"]["force_to_threshold_ratio"] is None
+    planned = row["read_evidence"]
+    assert planned["tool"] == "remote_vasp_monitor_snapshot"
+    assert planned["arguments"]["job_ids"] == ["77"] and planned["arguments"]["workdirs"] == [path]
+    assert planned["arguments"]["timeout_seconds"] == 30
+    assert len(calls) == 2
+
+
+def test_local_vasp_status_skill_incremental_and_restarts(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_project_status"
+    args = skill_example("chem-real-compute-orchestration", tool, case="local_vasp_progress")
+    args["project_root"] = str(tmp_path)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    run = tmp_path / args["workdir"]
+    run.mkdir()
+    outcar = run / "OUTCAR"
+    (run / "POSCAR").write_text(
+        "Cu\n1\n1 0 0\n0 1 0\n0 0 1\nCu\n2\nSelective dynamics\nDirect\n0 0 0 T T T\n.5 .5 .5 F F F\n"
+    )
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert (
+            call_mcp_tool(process, "chem_compute_list_servers", {"compact": True})["status"] == "ok"
+        )
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            {
+                "server": "compute",
+                "tool": tool,
+                "detail": "full",
+            },
+        )["tools"][0]["inputSchema"]
+        assert args.keys() <= schema["properties"].keys()
+        pending = call_mcp_tool(process, tool, args, 2)
+        assert (
+            pending["status"] == "partial" and pending["numerical_evidence"]["status"] == "missing"
+        )
+        outcar.write_text(
+            "vasp.6.4\nNIONS = 2\nEDIFFG = -.03\nIteration 1(1)\nEDIFF is reached\n"
+            + " filler\n" * 1000
+            + "TOTAL-FORCE\n-----\n0 0 0 .06 0 0\n.5 .5 .5 0 0 40\n-----\n"
+        )
+        cold = call_mcp_tool(process, tool, args, 3)
+        assert cold["status"] == "ok", cold
+        assert cold["numerical_evidence"]["active_max_force_ev_per_ang"] == pytest.approx(0.06)
+        assert cold["numerical_evidence"]["force_to_threshold_ratio"] == pytest.approx(2)
+        assert cold["numerical_evidence"]["electronic_status"] == "criterion_observed"
+        assert cold["progress"]["recent_active_forces_ev_per_ang"] == [0.06]
+        warm = call_mcp_tool(process, tool, dict(args, receipt_detail="full"), 4)
+        assert warm["progress"]["bytes_read"] == 0
+        assert warm["progress"]["observation_version"] == cold["progress"]["observation_version"]
+        with outcar.open("a") as stream:
+            stream.write("Iteration 2(1)\nTOTAL-FORCE\n-----\n0 0 0 .045 0 0\n.5 .5 .5 0 0 50")
+        partial = call_mcp_tool(process, tool, args, 5)
+        assert partial["status"] == "partial" and partial["progress"]["read_strategy"] == "append"
+        assert partial["progress"]["bytes_read"] < cold["progress"]["bytes_read"]
+        assert partial["numerical_evidence"]["force_to_threshold_ratio"] == pytest.approx(2)
+        assert partial["numerical_evidence"]["newer_force_block_incomplete"]
+        with outcar.open("a") as stream:
+            stream.write("\n-----\nGeneral timing and accounting informations\n")
+        final = call_mcp_tool(process, tool, args, 6)
+        assert final["numerical_evidence"]["force_to_threshold_ratio"] == pytest.approx(1.5)
+        assert final["numerical_evidence"]["status"] == "criterion_not_met_at_terminal_output"
+        with outcar.open("a") as stream:
+            stream.write("vasp.6.5\nIteration 1(1)\n")
+        restarted = call_mcp_tool(process, tool, args, 7)
+        assert restarted["progress"]["segment"] == 2 and not restarted["progress"]["completed"]
+        assert restarted["numerical_evidence"]["force_to_threshold_ratio"] is None
+        assert not restarted["scientific_qualification_passed"]
+    finally:
+        process.kill()
+        process.communicate(timeout=10)
+
+
 def _offline_status_transport(control):
     """Inject synthetic reads into a source server while leaving its router intact."""
     import json
@@ -742,6 +917,10 @@ def _offline_status_transport(control):
                     dependency="afterok:17",
                     dependency_status="present",
                 )
+            if case.get("membership"):
+                queue["jobs"][201] = dict(
+                    job_id=str(case["count"]), workdir=f"/calc/{case['count']}", state="PENDING"
+                )
             return {"result": queue}
         assert tool == "remote_vasp_monitor_snapshot"
         assert arguments["status_only"]
@@ -756,7 +935,13 @@ def _offline_status_transport(control):
                 target="offline-fixture",
                 jobs={
                     "lookup_by_job": {
-                        job: dict(JobId=job, JobState="RUNNING", WorkDir=f"/calc/{job}")
+                        job: dict(
+                            JobId=job,
+                            JobState="RUNNING",
+                            WorkDir=f"/calc/{job}",
+                            StartTime=f"2026-01-01T0{case.get('restart', 0) if job == '1' else 0}:00:00+00:00",
+                            SubmitTime=f"2025-12-{case.get('submission', 22) if job == '2' else 22}T00:00:00+00:00",
+                        )
                         for job in jobs
                     }
                 },
@@ -806,11 +991,13 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     spec = tmp_path / "case.json"
-    manifest = tmp_path / "receipts.tsv"
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = project / "receipts.tsv"
     manifest.write_text("job_id\tworkdir\n" + "".join(f"{i}\t{i}\n" for i in range(size)))
     args = dict(
         target="offline-fixture",
-        project_root=str(tmp_path),
+        project_root=str(project),
         remote_root="/calc",
         status_scope="project",
         manifest_path=manifest.name,
@@ -947,6 +1134,52 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
         recovered = call_mcp_tool(second, tool, args, 6)
         assert recovered["status"] == "ok" and recovered["reads"] == 3
         assert recovered["counts"] == refreshed["counts"]
+
+        manifest.write_text(
+            "job_id\tworkdir\n"
+            + "".join(f"{i}\t{i}\n" for i in reversed(range(size + 1)) if i != 201)
+        )
+        write_case(change=True, membership=True, restart=1, submission=23)
+        membership_args = dict(
+            args, changes_only=True, since_token=recovered["page_token"], limit=10
+        )
+        membership = call_mcp_tool(first, tool, membership_args, 7)
+        report_metrics("binding_delta", membership)
+        assert membership["changes"] == {
+            "added": 1,
+            "removed": 1,
+            "allocation_restarted": 1,
+            "job_id_reused": 1,
+        }
+        assert membership["total"] == size and membership["counts"] == recovered["counts"]
+        assert {row["job_id"] for row in membership["jobs"]} == {"1", "2", "201", str(size)}
+        assert membership["selected_count"] == 4 and membership["next_offset"] is None
+        older = call_mcp_tool(
+            second,
+            tool,
+            dict(args, page_token=recovered["page_token"], receipt_detail="full", offset=0),
+            7,
+        )
+        assert older["reads"] == 0 and older["page_token"] == recovered["page_token"]
+        assert older["counts"] == recovered["counts"]
+        unrelated = tmp_path / "unrelated" / project.name
+        unrelated.mkdir(parents=True)
+        (unrelated / manifest.name).write_bytes(manifest.read_bytes())
+        refusal = call_mcp_tool(
+            second,
+            tool,
+            dict(args, project_root=str(unrelated), page_token=recovered["page_token"]),
+            8,
+        )
+        assert refusal["blockers"] == ["overview_changed_restart_pagination"]
+        manifest.write_text("job_id\tworkdir\n")
+        dropped = call_mcp_tool(
+            first, tool, dict(membership_args, since_token=membership["page_token"]), 9
+        )
+        assert dropped["total"] == 0 and dropped["changes"] == {"removed": size}
+        assert dropped["reads"] == 0 and dropped["selected_count"] == size
+        assert not dropped["execution_performed"]
+        assert all(row["status"] == "removed" for row in dropped["jobs"])
     finally:
         for process in (first, second):
             process.kill()

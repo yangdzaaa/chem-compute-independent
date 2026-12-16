@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import posixpath
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 from mcp_lifecycle_status import _project_advice
 
@@ -78,6 +78,8 @@ class SnapshotRows:
             row["allocation_epoch"] = allocation.get("allocation_epoch") or allocation.get(
                 "StartTime"
             )
+            if allocation.get("SubmitTime") not in (None, "Unknown", "N/A"):
+                row["allocation_submit_time"] = allocation["SubmitTime"]
             if allocation.get("ExitCode") is not None:
                 row["exit_code"] = allocation["ExitCode"]
             if outdated:
@@ -85,7 +87,7 @@ class SnapshotRows:
                 row["stale_progress_files"] = outdated
         if not include_progress:
             row.update(progress_status="not_requested")
-        elif row["status"] not in {"pending", "unknown"}:
+        elif row.get("identity") == "matched" and row["status"] not in {"pending", "unknown"}:
             task = progress[0] if len(progress) == 1 else {}
             try:
                 row["numerical_evidence"] = _vasp_evidence(row, task, candidate, allocation)
@@ -215,10 +217,22 @@ def _vasp_evidence(row, task, candidate, allocation):
                 electronic_source = "bounded_outcar_tail"
     if electronic_status == "unknown":
         reasons["electronic_convergence"] = "complete_cycle_evidence_unavailable"
+    force_complete = forces.get("latest_force_block_complete")
+    if ratio is None:
+        force_criterion = "unknown"
+    elif not force_complete:
+        force_criterion = "last_complete_step_only"
+    elif ratio < 1:
+        force_criterion = "below_threshold"
+    elif evidence.get("normal_termination"):
+        force_criterion = "criterion_not_met_at_terminal_output"
+    else:
+        force_criterion = "above_or_at_threshold_at_observation"
     return dict(
         active_max_force_ev_per_ang=force,
         force_threshold_ev_per_ang=threshold,
         force_to_threshold_ratio=ratio,
+        force_criterion_status=force_criterion,
         force_source="last_complete_outcar_force_with_poscar_constraints"
         if force is not None
         else None,
@@ -245,4 +259,189 @@ def advise(row):
     result = _project_advice(row)
     if "progress_output_predates_allocation" in row["anomalies"]:
         result["next_step"] = "核对分配开始时间及本次运行的输出文件。"
+    return result
+
+
+def status_row(row, *, full, target, root):
+    row = advise(row)
+    row.pop("binding_revision", None)
+    if not full:
+        for key in ("warnings", "anomalies", "progress", "resources"):
+            if not row.get(key):
+                row.pop(key, None)
+    evidence = row.get("numerical_evidence") or {}
+    if (
+        root
+        and target
+        and row.get("identity") == "matched"
+        and (
+            (row["status"] == "running" and evidence.get("missing"))
+            or (row.get("scheduler_terminal_confirmed") and not evidence)
+        )
+    ):
+        row["evidence_status"] = "native_evidence_missing"
+        if full:
+            row["read_evidence"] = dict(
+                status="available_if_native_marker_present",
+                server="remote-cluster",
+                tool="remote_vasp_monitor_snapshot",
+                arguments=dict(
+                    target=target,
+                    remote_root=root,
+                    job_ids=[row["job_id"]],
+                    workdirs=[row["workdir"]],
+                    include_convergence_evidence=True,
+                    queue_workdir_prefix=root.rstrip("/") + "/",
+                    timeout_seconds=30,
+                    lines=12,
+                ),
+                scope="exact_allocation_and_directory",
+            )
+    if row["status"] == "removed":
+        row["next_step"] = "原绑定可在对应历史快照中核对。"
+    return row
+
+
+def local_vasp_status(args, base, delegate, resolve_path):
+    """Read one explicitly selected local VASP directory through the existing parser."""
+    if (
+        args["engine"] != "vasp"
+        or args.get("status_scope") != "project"
+        or not args.get("project_root")
+        or not args.get("workdir")
+        or args.get("require_authenticated_source")
+        or args.get("include_progress") is False
+        or any(
+            key in args
+            for key in (
+                "expected_jobs",
+                "task_id",
+                "task_ids",
+                "job_ids",
+                "target",
+                "remote_root",
+                "remote_workdir",
+                "manifest_path",
+                "monitor_id",
+                "since_token",
+                "page_token",
+            )
+        )
+    ):
+        raise ValueError("local_vasp_status_requires_project_and_workdir")
+    from pathlib import Path
+
+    path, error = resolve_path(
+        args["workdir"], project_root=Path(args["project_root"]).resolve(), field="workdir"
+    )
+    if error or not path:
+        raise ValueError("local_vasp_workdir_outside_project")
+    if not base["execute_requested"]:
+        return dict(base, status="planned", workdir=str(path), execution_performed=False)
+    poscar = path / "POSCAR"
+    if poscar.is_symlink() or (path / "OUTCAR").is_symlink():
+        raise ValueError("local_vasp_status_symlink_source")
+    response = delegate(
+        server="vasp",
+        tool="vasp_parse_outcar_summary",
+        arguments=dict(
+            path=str(path / "OUTCAR"),
+            backend="local",
+            incremental=True,
+            execution_mode=args["execution_mode"],
+        ),
+    )
+    data = response.get("result") or {}
+    valid = data.get("source_unchanged") is True and data.get("path") == str(path / "OUTCAR")
+    observed = datetime.now(UTC).isoformat()
+    evidence = dict(
+        status="missing",
+        missing=data.get("blockers") or data.get("warnings") or ["outcar_evidence_unavailable"],
+    )
+    if valid:
+        force = data.get("active_max_force_ev_per_ang")
+        settings = data.get("executed_optimization_settings") or {}
+        ediffg = settings.get("EDIFFG")
+        threshold = (
+            -ediffg
+            if type(ediffg) in (int, float) and math.isfinite(ediffg) and ediffg < 0
+            else None
+        )
+        electronic = data.get("electronic_cycles") or {}
+        missing = {}
+        if force is None:
+            missing["active_force"] = "complete_force_table_and_poscar_constraints_required"
+        if threshold is None:
+            missing["force_threshold"] = (
+                "ediffg_uses_energy"
+                if ediffg and ediffg > 0
+                else "executed_force_criterion_unavailable"
+            )
+        if not electronic.get("cycles"):
+            missing["electronic_convergence"] = "complete_cycle_evidence_unavailable"
+        ratio = force / threshold if force is not None and threshold else None
+        criterion_missed = (
+            ratio is not None
+            and ratio >= 1
+            and data.get("latest_force_block_complete")
+            and data.get("completed")
+        )
+        evidence = dict(
+            status="criterion_not_met_at_terminal_output" if criterion_missed else "observed",
+            active_max_force_ev_per_ang=force,
+            force_threshold_ev_per_ang=threshold,
+            force_to_threshold_ratio=ratio if ratio is not None and math.isfinite(ratio) else None,
+            force_source="last_complete_outcar_force_with_poscar_constraints"
+            if force is not None
+            else None,
+            threshold_source="OUTCAR.EDIFFG" if threshold is not None else None,
+            electronic_status="criterion_observed"
+            if electronic.get("last_cycle_converged")
+            else "criterion_not_confirmed"
+            if electronic.get("cycles")
+            else "unknown",
+            electronic_source="incremental_outcar",
+            missing=missing,
+            newer_force_block_incomplete=bool(data.get("force_table_pending")),
+        )
+    result = dict(
+        base,
+        status="ok"
+        if valid and data.get("status") == "ok" and not evidence["missing"]
+        else "partial",
+        source="local_vasp_incremental",
+        observed_at=observed,
+        workdir=str(path),
+        scheduler_status="not_applicable",
+        monitor_status="not_applicable",
+        execution_performed=True,
+        numerical_evidence=evidence,
+        progress={
+            key: data[key]
+            for key in (
+                "observation_version",
+                "segment",
+                "bytes_read",
+                "read_strategy",
+                "complete_force_blocks",
+                "completed",
+                "pending_bytes",
+                "force_history",
+                "error_markers",
+            )
+            if valid and key in data
+        },
+        next_step="核对 OUTCAR 与本次运行的 POSCAR。"
+        if not valid
+        else "结合已完成的末步与力阈值核对收敛。"
+        if data.get("completed")
+        else "继续观察完整的电子循环与离子步。",
+    )
+    if args.get("receipt_detail") != "full":
+        history = result["progress"].pop("force_history", [])
+        result["progress"]["recent_active_forces_ev_per_ang"] = [
+            row["active_max_force_ev_per_ang"]
+            for row in history[-5:]
+            if row.get("active_max_force_ev_per_ang") is not None
+        ]
     return result

@@ -535,13 +535,25 @@ Use precise status language:
 | `mlip_screening` | `final DFT evidence` |
 | `authorization_ticket_valid=true` | `safe forever` |
 
-Use `chem_compute_project_status` for a batch overview. The summary includes counts, pending reasons and dependency coverage, with anomalies and changes first. `receipt_detail="full"` includes unchanged pending jobs. Page with `page_token` and `next_offset` using the same selectors. To isolate changes, use the previous observation's token as `since_token` with `changes_only=true`. Inspect `anomaly_jobs`, `issues`, and each row's `observed_at`, `scheduler_source`, identity, warnings and next step. When `resume_token` is present, pass it as `since_token` with `changes_only=true` and a nonzero `max_age_seconds` to retry unresolved batches within the accepted observation age. The result labels mixed observation times. A fresh read uses `max_age_seconds=0`. If the saved observation is missing, corrupt or superseded, restart from the original selectors without a token.
+Use `chem_compute_project_status` for a batch overview. The summary includes counts, pending reasons and dependency coverage, with anomalies and changes first. `receipt_detail="full"` includes unchanged pending jobs. Page with `page_token` and `next_offset` using the same selectors and view. A page remains available across one refresh of the same scope. For changes, pass the latest token as `since_token` with `changes_only=true`. A project list can change between observations. Read `binding_change` for additions, removals, job ID reuse or allocation restarts. Reuse and restart detection require dated allocation evidence. A removed binding describes cohort membership. Inspect each job's `observed_at`, scheduler source, identity and warnings. With `resume_token`, use `since_token`, `changes_only=true` and a nonzero `max_age_seconds` to retry only unresolved batches within the accepted observation age. Resume results carry mixed observation times. Set `max_age_seconds=0` for a fresh read. Restart from the original selectors without a token after a missing, corrupt or superseded observation.
 
 For VASP, `progress` reports bounded iteration and trend evidence. Read `numerical_evidence` for the latest complete active force and explicit force threshold in eV/Å, the dimensionless ratio, and the scope of electronic convergence. These values depend on the allocation, complete force table, POSCAR constraints and INCAR criterion. Check `missing` and `newer_force_block_incomplete` before interpreting the ratio. A bounded optimizer summary can show a force trend while exact active forces and the criterion remain unknown. When the snapshot carries native convergence evidence, its output digest identifies the source. For other supported remote engines, set `include_progress=false` for a scheduler overview and use the single-task engine status when its progress reader is available.
 
 Read a saved VASP monitor through this same status tool. Supply your project path and monitor ID. This reads the saved snapshot and worker heartbeat. Check `age_seconds`, `worker_heartbeat`, `monitor_status`, and `snapshot_sha256` before relying on the evidence. A stale snapshot or unhealthy monitor leaves current progress unconfirmed. Use a fresh status query against the exact job binding to recheck it.
 
 For a saved Slurm-only monitor, set `include_progress=false`. Its `identity_scope` confirms the scheduler allocation. The work directory is reported by Slurm and carries no independent project path binding.
+
+Use `task_ids` with one ID to narrow the same overview to a recorded task. Its monitor health is read from the recorded worker when the scope matches. A recent monitor's force evidence can fill a missing live field when the allocation epoch and work directory match. Full detail provides a bounded `read_evidence` request for native VASP evidence at the matching job and directory. Its terminal scan requires a native output marker. When local output is available under the project, this single call uses the incremental OUTCAR parser. The exact ratio requires the executed negative EDIFFG and a complete force table with verified POSCAR constraints. Read `progress.read_strategy` and `bytes_read` to distinguish a cold scan, append or reuse. A run header resets the observed segment.
+
+```json mcp=chem_compute_project_status case=local_vasp_progress
+{
+  "project_root": "/absolute/project",
+  "backend": "local",
+  "engine": "vasp",
+  "status_scope": "project",
+  "workdir": "run"
+}
+```
 
 ```json mcp=chem_compute_project_status case=saved_status_overview
 {
