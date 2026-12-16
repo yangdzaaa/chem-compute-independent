@@ -212,6 +212,28 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     assert limited["snapshot_token"] == token
     assert limited["rows_truncated"] and limited["matching_row_count"] == size
     assert limited["snapshot_io"]["written_bytes"] == 0 and limited_reply < cold_reply / 50
+    from hashlib import sha256
+
+    shard = sha256(b"0").hexdigest()[0]
+    snapshot_root = tmp_path / "bridge-snapshots"
+    manifest = json.loads((snapshot_root / f"{token}.json").read_bytes())
+    (snapshot_root / "records" / f"{manifest['shards'][shard]}.json").write_bytes(b"{}")
+    replacements = [
+        row for row in (new, *items[1:]) if sha256(row["task_id"].encode()).hexdigest()[0] == shard
+    ]
+    audit_rows, *_ = call(
+        "unavailable",
+        since_token=token,
+        snapshot_page={"limit": 500, "unavailable_only": True},
+    )
+    assert {row["task_id"] for row in audit_rows["rows"]} == {
+        row["task_id"] for row in replacements
+    }
+    restored, *_ = call("restore-shard", since_token=token, changes=replacements, summary_limit=0)
+    assert restored["snapshot_token"] == token and restored["baseline"] == "restored"
+    assert restored["solver_invocations"] == len(replacements)
+    assert restored["reused"] + len(replacements) == size
+    assert restored["snapshot_io"]["written_bytes"] < cold["snapshot_io"]["written_bytes"] / 5
     if size == 1079:
         invalid = dict(item("extra"), gate_status="PENDING")
         rejected, *_ = call("failed-added-item", since_token=token, changes=[invalid])

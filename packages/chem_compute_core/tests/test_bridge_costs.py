@@ -129,6 +129,34 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         view["task"]["snapshot_page"]["after"] = page["next_after"]
         final_page = call_mcp_tool(process, lifecycle, view, 11)
         assert final_page["rows"][0]["task_id"] == "parent" and final_page["next_after"] is None
+
+        import hashlib
+        import json
+
+        audit = skill_example(skill, lifecycle, case="unavailable-records")
+        token = recovered["snapshot_token"]
+        audit["task"]["since_token"] = token
+        assert call_mcp_tool(process, lifecycle, audit, 12)["rows"] == []
+        directory = tmp_path / "bridge-snapshots"
+        manifest = json.loads((directory / f"{token}.json").read_bytes())
+        shard = hashlib.sha256(b"parent").hexdigest()[0]
+        (directory / "records" / f"{manifest['shards'][shard]}.json").write_bytes(b"{}")
+        unavailable = call_mcp_tool(process, lifecycle, audit, 13)
+        assert [row["task_id"] for row in unavailable["rows"]] == ["parent"]
+        replay = {k: v for k, v in audit["task"].items() if k != "snapshot_page"}
+        failed = call_mcp_tool(process, lifecycle, dict(task=dict(replay, changes=[])), 14)
+        assert failed["caveats"] == ["snapshot_shard_recovery_requires_missing_inputs"]
+        repaired = call_mcp_tool(
+            process,
+            lifecycle,
+            dict(
+                task=dict(replay, changes=[dict(parent, gate_status="PASS")]),
+            ),
+            15,
+        )
+        assert repaired["status"] == "ok" and repaired["reused"] == 1
+        assert repaired["snapshot_token"] == token
+        assert call_mcp_tool(process, lifecycle, audit, 16)["rows"] == []
     finally:
         process.terminate()
         process.communicate(timeout=10)

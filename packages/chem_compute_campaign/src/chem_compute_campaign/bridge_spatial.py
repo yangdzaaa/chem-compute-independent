@@ -99,6 +99,10 @@ def bind_spatial(item, prediction):
         products=products,
         mean_field_window_selectivity=net_product_selectivity(window, products, resolution),
         joint_exposure=prediction["joint_exposure_observation"],
+        md_profile_refs=[
+            dict(seed=row.get("seed"), profile_sha256=row["profile_sha256"])
+            for row in (source.get("replicas") or [source])
+        ],
         periodic_outcar_sha256=periodic["observation"]["outcar_sha256"],
         neb_qualifications={
             row["ts"]: row["neb_evidence"]["qualification_id"]

@@ -314,6 +314,8 @@ def _joint_exposure_uncertainty(source, cfg, layer, elapsed=None, groups=None):
     multi = len(replicas) > 1
     independent = source.get("independent_replicas_ref") if multi else cfg.independent_blocks_ref
     unit = "replica" if multi else "block"
+    if any(run.get("elapsed") and not run["coordinates_verified"] for run in replicas):
+        return dict(status="insufficient_evidence", reason="elapsed_coordinates_incomplete")
 
     def vector(rows):
         frames = sum(row["frames"] for row in rows)
@@ -396,7 +398,9 @@ def _profile_transient(data):
         temperature = analysis["temperature_k"]
         multi = len(source["replicas"]) > 1
     else:
-        runs, source = checked_runs(analysis)
+        runs, source = checked_runs(
+            analysis, allow_partial_elapsed=cfg.weighting == "sampled_frames" and not cfg.exposure
+        )
         md = runs[0]
         temperature = md.temperature_k
         multi = len(runs) > 1
@@ -469,6 +473,8 @@ def _profile_transient(data):
     if cfg.exposure:
         if "sensitivity_ev" in data or net.sample_times_s:
             raise ValueError("use_exposure_windows_without_static_sensitivity")
+        if any(len(run.result.snapshots) != run.result.frames for run in runs):
+            raise ValueError("exposure_windows_require_complete_coordinates")
         return propagate(runs, source, cfg, net, open_transient)
 
     def evaluate(mean, ts=None, shift=0.0, *, activity=cfg):
@@ -544,6 +550,13 @@ def _profile_transient(data):
                     **averages,
                 )
             )
+            if elapsed is not None:
+                observation = replica["elapsed"]
+                pairs[-1]["elapsed_evidence"] = dict(
+                    verification=observation["verification"],
+                    charge=observation["charge"],
+                    residence=replica["residence"][layer],
+                )
         result["joint_exposure_observation"] = dict(
             bin_nm=cfg.bin_nm,
             weighting="equal_group" if groups is not None else "equal_replica",
@@ -590,6 +603,15 @@ def _profile_transient(data):
                 np.column_stack((row, counts))
                 for row, counts in zip(geometric, molecule_counts, strict=True)
             ]
+        charge = [row["elapsed"] for row in source["joint_blocks"]]
+        if all(row["charge"]["status"] == "recomputed" for row in charge):
+            fields.append("charge_density_e_nm3")
+            geometric = [
+                np.column_stack(
+                    (row, [block["charge_density_e_nm3"][bins[0]] for block in evidence["blocks"]])
+                )
+                for row, evidence in zip(geometric, charge, strict=True)
+            ]
         geometry = np.asarray([rows.mean(0) for rows in geometric]) if multi else geometric[0]
         if groups is not None:
             geometry = _group_means(geometry, groups)
@@ -616,6 +638,12 @@ def _profile_transient(data):
         )
     if elapsed is not None and not multi and runs[0].elapsed_blocks_share_samples:
         info["reason"] = "elapsed_blocks_share_samples"
+        return result
+    if any(
+        row.get("elapsed") and not row["coordinates_verified"]
+        for row in source.get("joint_blocks", [])
+    ):
+        info["reason"] = "elapsed_coordinates_incomplete"
         return result
     if not independent or n < 3 or np.any((blocks > 0).sum(axis=0) < 2):
         info["reason"] = f"need_independence_reference_three_{unit}s_two_occupied_per_marker"

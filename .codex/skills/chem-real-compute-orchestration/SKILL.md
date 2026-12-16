@@ -261,7 +261,21 @@ The synthetic baseline blocks both rows. To verify recovery, keep its batch, sou
 
 Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count` and `rows_truncated` before using that reply as a complete change list. To browse recorded statuses, supply the resulting token as `since_token` and keep it fixed for each page. Replace the token placeholder below with the recovered value. Copy `next_after` to `snapshot_page.after` until it is null. The page reads the saved batch and can include requested `detail_ids`. A fresh evaluation requires a separate replay.
 
-The snapshot index supports summary pages even when some detail records are unavailable. If a requested detail or delta replay blocks because the stored records are damaged, resend the complete inputs to restore the baseline. Read `snapshot_io` for bytes read and written separately from the solver count. A novel delta writes the index and the affected record shards.
+The snapshot index supports summary pages even when some detail records are unavailable. Use `snapshot_page.unavailable_only=true` with the original token to find the inputs needed for recovery. Omit `detail_ids` and `compare_to_token` for this view. Include every unavailable input in `changes` or explicitly remove its ID. The replay verifies and reuses unaffected records, and reevaluates descendants if recovered parent identities change. A missing manifest requires full inputs. Read `snapshot_io` for bytes read and written separately from the solver count.
+
+```json mcp=chem_compute_campaign_plan_followups case=unavailable-records
+{
+  "task": {
+    "task_family": "bridge_batch",
+    "batch_ref": "static-retry",
+    "project_id": "isolated-example",
+    "source_ref": "synthetic",
+    "changes_only": true,
+    "since_token": "replace-with-snapshot-token",
+    "snapshot_page": {"limit": 25, "unavailable_only": true}
+  }
+}
+```
 
 ```json mcp=chem_compute_campaign_plan_followups case=retry-page
 {
@@ -283,6 +297,10 @@ Set `compare_to_token` to the original baseline to page changes only. Keep both 
 For conformer thermochemistry, supply `gibbs_entropy_evidence` alongside `enthalpy_evidence` using the same digest and segment keys. Each pair contains `gibbs` in kJ/mol and `entropy` in J/mol/K at the enthalpy temperature and reference state. The bridge checks both the individual and ensemble H−TS closures and applies conformer degeneracy to the mixing entropy once. For periodic frequencies, pass the producer's harmonic `temperature_rows` unchanged in the NEB receipt. The grid is an audit of the fixed-geometry vibrational contribution. Kinetic inputs remain tied to the independently checked endpoint temperature.
 
 For elapsed profiles, `conditional_concentration_mol_L` is the time-weighted concentration given joint occupancy. Zero occupancy leaves it undefined. The paired delete-one covariance also includes signed net elementary-step fluxes. The conditional concentrations are diagnostics alongside the marginal concentrations used by the declared activity model.
+
+Pass the MD request's `charge_profile` input as `md_analysis.charge_mapping` when verifying charge from full coordinates. Keep the signed topology-order `charges_e` and `source_ref`. The bridge checks signed charge density in e/nm³, cumulative charge in e/nm² and the C/N paired volume and occupancy in each elapsed window. Complete and right-censored residence entries belong to the block where the entry was observed, even when the residence crosses a block boundary. The left-censored initial episode has no observed entry.
+
+Read `md_source.joint_blocks[].elapsed` for blocks and verification status. With full coordinates and the charge mapping, charge is recomputed. Missing charge stays missing. Without the mapping, a supplied charge profile can be checked for internal consistency. Partial coordinate extracts support a sampled-frame MKM point estimate and summary checks. Elapsed-time kinetics and spatial mappings require complete verified coordinates. Verified charge can enter the paired covariance as an observed quantity. Electrostatic potential and activity require their own model and evidence.
 
 Use `local_activity.activity_scenarios` for named activity-coefficient scenarios at the same solution 1 M standard state. Each scenario supplies a `gamma`, concentration range and evidence for both markers. The bridge applies the same omitted trajectory group across scenarios to estimate covariance of activities, elementary-step fluxes, product fluxes and resolved selectivities. Covariance is conditional on the specified coefficients. When independence among the sampling units is unverified, the scenario points remain available and covariance is withheld.
 
