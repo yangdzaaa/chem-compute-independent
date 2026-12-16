@@ -283,6 +283,10 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
         from chem_compute_campaign.lattice_kmc import lattice_kmc_schema
 
         return {"status": "ok", "schema": lattice_kmc_schema(), "can_promote_to_success": False}
+    if task == {"task_family": "microkinetics", "schema": "fit_kinetics"}:
+        from chem_compute_campaign.kinetics_inference import kinetics_inference_schema
+
+        return {"status": "ok", "schema": kinetics_inference_schema(), "can_promote_to_success": False}
     family = str(task.get("task_family") or task.get("family") or "").lower()
     gate = dict(task.get("gate") or {})
     status = str(gate.get("status") or task.get("gate_status") or "PENDING").upper()
@@ -319,6 +323,29 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                     )
                 followups.append(selected)
                 caveats.append("sample_mode_only_not_sampling_convergence")
+            elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "fit_kinetics":
+                from chem_compute_campaign.kinetics_inference import fit_kinetics
+
+                data = task["handoff"]
+                if set(data) - {"model", "document", "max_forward_solves", "checkpoint"}:
+                    raise ValueError("unexpected_fit_kinetics_field")
+                fit = fit_kinetics(
+                    data["document"], max_forward_solves=data["max_forward_solves"],
+                    checkpoint=data.get("checkpoint"),
+                )
+                if fit["status"] == "invalid_input":
+                    raise ValueError(fit["error"])
+                if fit["status"] != "converged":
+                    paused = fit["status"] == "paused"
+                    return {
+                        "status": "partial" if paused else "BLOCK",
+                        "gate_status": status if paused else "BLOCK",
+                        "task_id": task["task_id"], "required_followups": [fit],
+                        "can_promote_to_success": False,
+                        "caveats": ["resume_fit_with_checkpoint" if paused else fit["status"]],
+                    }
+                followups.append(fit)
+                caveats.append("check_identifiability_and_independent_validation")
             elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "lattice_kmc":
                 from chem_compute_campaign.lattice_kmc import run_lattice_kmc
 

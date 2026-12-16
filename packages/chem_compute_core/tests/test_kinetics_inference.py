@@ -194,6 +194,33 @@ def problem():
     )
 
 
+def test_fit_mcp_resume(problem):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+
+        def call(task, index):
+            return call_mcp_tool(process, "chem_compute_campaign_plan_followups", {"task": task}, index)
+
+        schema = call({"task_family": "microkinetics", "schema": "fit_kinetics"}, 1)
+        assert "parameters" in schema["schema"]["properties"]
+        handoff = dict(model="fit_kinetics", document=problem, max_forward_solves=1)
+        task = dict(task_family="microkinetics", task_id="fit", gate_status="PASS", handoff=handoff)
+        paused = call(task, 2)
+        assert paused["status"] == "partial"
+        handoff.update(checkpoint=paused["required_followups"][0]["checkpoint"], max_forward_solves=2000)
+        result = call(task, 3)
+        assert result["status"] == "ok" and not result["can_promote_to_success"]
+        assert result["required_followups"][0]["parameter_values_ev"] == pytest.approx(TRUTH, abs=1e-8)
+        handoff["document"]["conditions"] = []
+        assert call(task, 4)["status"] == "BLOCK"
+    finally:
+        process.kill()
+        process.wait()
+
+
 def test_closed_form_and_fit_across_reversible_conditions(problem):
     exact = evaluate_kinetics(problem, TRUTH, condition_ids=["withheld"])
     assert exact["status"] == "complete", exact
