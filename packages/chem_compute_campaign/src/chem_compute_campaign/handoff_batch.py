@@ -260,13 +260,14 @@ def replay(task, invoke):
                 and task.get("refresh", False) is False
             )
         )
-        snapshot = Snapshot(task, index_only=unchanged_query or "snapshot_page" in task)
+        snapshot = Snapshot(task, index_only=True)
         if unchanged_query:
             unchanged = snapshot.validate_unchanged()
             if unchanged is not None:
                 if summary_limit is not None:
                     unchanged.update(matching_row_count=0, rows_truncated=False)
                 return unchanged
+        if "snapshot_page" not in task and not snapshot.try_scoped_delta(task):
             snapshot.load_previous()
     elif "changes" in task or "removed_ids" in task:
         raise ValueError("delta_inputs_require_batch_ref")
@@ -329,7 +330,7 @@ def replay(task, invoke):
     details = {}
     rows = []
     hits = failures = pending = attempts = 0
-    requires_replay = False
+    replay_ids = set()
     md_digests = {}
     by_id = {item["task_id"]: item for item in items}
     resume_ids = set(resume)
@@ -493,7 +494,6 @@ def replay(task, invoke):
         item = by_id[identifier]
         stored_item = item
         dynamic = _uses_dynamic_evidence(item)
-        requires_replay |= dynamic
         parents = {k: fingerprints.get(k) for k in graph[identifier]}
         try:
             if system is not None and (
@@ -573,6 +573,8 @@ def replay(task, invoke):
         ) as exc:
             result = dict(status="BLOCK", caveats=[str(exc)], required_followups=[])
         results[identifier] = result
+        if snapshot and (dynamic or result["status"] != "ok"):
+            replay_ids.add(identifier)
         row = dict(task_id=identifier, status=result["status"])
         if result["status"] == "ok":
             if identifier in upstream:
@@ -626,7 +628,7 @@ def replay(task, invoke):
         if identifier in requested:
             details[identifier] = result
     delta = (
-        snapshot.finish(rows, since, requires_replay=requires_replay or bool(failures or pending))
+        snapshot.finish(rows, since, replay_ids=replay_ids)
         if snapshot
         else _delta(rows, current, since)
         if changes_only
@@ -636,8 +638,13 @@ def replay(task, invoke):
         delta["matching_row_count"] = len(delta["rows"])
         delta["rows_truncated"] = len(delta["rows"]) > summary_limit
         delta["rows"] = delta["rows"][:summary_limit]
+    untouched = len(snapshot.untouched) if snapshot else 0
     return dict(
-        status="partial" if pending or 0 < failures < len(rows) else "BLOCK" if failures else "ok",
+        status="partial"
+        if pending or 0 < failures < len(rows) + untouched
+        else "BLOCK"
+        if failures
+        else "ok",
         **delta,
         **(
             {
@@ -653,7 +660,7 @@ def replay(task, invoke):
         pending=pending,
         solver_invocations=attempts,
         recomputed=len(rows) - hits,
-        reused=hits,
+        reused=hits + untouched,
         details=details,
         can_promote_to_success=False,
     )
