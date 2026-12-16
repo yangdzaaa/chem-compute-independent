@@ -167,6 +167,9 @@ def sample_rows(root, sample, options, *, verified=None):
         "version": getattr(run, "vasp_version", None),
         "electronic_converged": getattr(run, "converged_electronic", None),
         "ionic_converged": getattr(run, "converged_ionic", None),
+        "output_parameters": {
+            key: params.get(key) for key in ("NSW", "ICHARG", "LAECHG", "LVHAR", "LVTOT", "LELF")
+        },
         **method_evidence(run),
         "symbols": run.atomic_symbols,
         "fractional": run.final_structure.frac_coords.tolist(),
@@ -309,7 +312,8 @@ def projected_bands(path, options):
 
 def field_observation(path, options):
     import numpy as np
-    from pymatgen.io.vasp.outputs import Chgcar, Elfcar, Locpot
+
+    from chem_compute_vasp.electronic_field import read_grid_header, reduce_grid
 
     if path.name == "DDEC6_even_tempered_net_atomic_charges.xyz":
         lines = path.read_text().splitlines()
@@ -332,36 +336,48 @@ def field_observation(path, options):
         if n < 1 or len(atoms) != n:
             raise ValueError("incomplete_ddec")
         return {"atoms": atoms, "total_net_charge_e": math.fsum(a["net_charge_e"] for a in atoms)}
-    readers = {"LOCPOT": Locpot, "CHGDIFF": Chgcar, "ELFCAR": Elfcar}
-    if path.name not in readers:
+    charge = path.name in {"CHGCAR", "CHGDIFF", "AECCAR0", "AECCAR2"}
+    if not charge and path.name not in {"LOCPOT", "ELFCAR"}:
         raise ValueError("unsupported_field")
-    field = readers[path.name].from_file(str(path))
     component = options.get("component", "total")
-    if component not in field.data or (path.name == "LOCPOT" and len(field.data) > 2):
-        raise ValueError(f"component_unavailable:{list(field.data)}")
-    data = field.data[component]
-    if not np.isfinite(data).all():
-        raise ValueError("nonfinite_grid")
-    if path.name == "ELFCAR" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
-        raise ValueError("elf_outside_unit_interval")
-    frac = np.arange(data.shape[2]) / data.shape[2]
-    profile = data.mean(axis=(0, 1))
+    with path.open("rb") as stream:
+        structure, shape = read_grid_header(stream)
+        reduced = reduce_grid([stream], shape, elf=path.name == "ELFCAR")
+    (count,) = reduced["component_counts"]
+    profile = reduced["profile"]
+    if component != "total" or (not charge and count != 1):
+        from pymatgen.io.vasp.outputs import Chgcar, Elfcar, Locpot
+
+        reader = Chgcar if charge else Elfcar if path.name == "ELFCAR" else Locpot
+        field = reader.from_file(str(path))
+        if component not in field.data or (path.name == "LOCPOT" and len(field.data) > 2):
+            raise ValueError(f"component_unavailable:{list(field.data)}")
+        data = field.data[component]
+        if not np.isfinite(data).all():
+            raise ValueError("nonfinite_grid")
+        if path.name == "ELFCAR" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
+            raise ValueError("elf_outside_unit_interval")
+        profile = data.mean(axis=(0, 1))
+    frac = np.arange(shape[2]) / shape[2]
     result = {
-        "shape": list(data.shape),
+        "shape": list(shape),
         "component": component,
         "fractional_c": frac.tolist(),
-        "lattice_angstrom": field.structure.lattice.matrix.tolist(),
+        "lattice_angstrom": structure.lattice.matrix.tolist(),
+        "component_count": count,
         "unit": "dimensionless",
     }
-    if path.name == "CHGDIFF":
-        result.update(integral_e=float(data.mean()), unit="e/angstrom^3", derivation_verified=False)
-        profile = profile / field.structure.volume
+    if charge:
+        result.update(integral_e=float(profile.mean()), unit="e/angstrom^3")
+        if path.name == "CHGDIFF":
+            result["derivation_verified"] = False
+        profile = profile / structure.volume
     if path.name == "LOCPOT":
         result.update(unit="eV")
         if "vacuum_fraction" in options or "fermi_ev" in options:
             lo, hi = options["vacuum_fraction"]
             points = profile[(frac >= lo) & (frac < hi)]
-            if not 0 <= lo < hi <= 1 or len(points) < 2 or len(field.data) != 1:
+            if not 0 <= lo < hi <= 1 or len(points) < 2 or count != 1:
                 raise ValueError("scalar_vacuum_window_requires_two_planes")
             vacuum = float(points.mean())
             result.update(
@@ -379,9 +395,9 @@ def observation(root, options, *, bands):
 
     sample = options["source"]
     try:
-        path = checked_path(root, sample)
+        path, stamp = verified_file(root, sample, 512_000_000 if not bands else 128_000_000)
         result = (projected_bands if bands else field_observation)(path, options)
-        checked_path(root, sample)
+        unchanged([(path, stamp)])
         json.dumps(result, allow_nan=False)
     except Exception as exc:
         return {"status": "blocked", "source": sample, "reason": str(exc)[:300]}
@@ -594,7 +610,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v3", sample, recipe], compute) if cache else compute()
+                    cache.get(["dos.v4", sample, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if reuse is not None and cache_activity.dos_hit:
