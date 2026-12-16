@@ -333,9 +333,13 @@ def open_transient(data, *, integrate_flux=False):
     stoich = (right - left).T
     fixed = np.array(list(external.values()))
 
-    def flux(x):
+    def directional(x):
         activities = np.concatenate((x, fixed))
-        return kf * np.prod(activities**left, axis=1) - kr * np.prod(activities**right, axis=1)
+        return kf * np.prod(activities**left, axis=1), kr * np.prod(activities**right, axis=1)
+
+    def flux(x):
+        forward, reverse = directional(x)
+        return forward - reverse
 
     with np.errstate(over="raise", invalid="raise"):
 
@@ -362,7 +366,8 @@ def open_transient(data, *, integrate_flux=False):
         if not np.allclose(weights @ surface, capacity[:, None], atol=1e-11, rtol=1e-8):
             raise ValueError("integrated_site_balance_failure")
         x = np.maximum(surface[:, -1], 0.0)
-        net_flux = flux(x)
+        forward, reverse = directional(x)
+        net_flux = forward - reverse
         change = stoich @ net_flux
     if not np.isfinite(change).all():
         raise ValueError("nonfinite_flux")
@@ -386,8 +391,14 @@ def open_transient(data, *, integrate_flux=False):
                 ),
             )
         )
-    for rate, value in zip(rates, net_flux.tolist(), strict=True):
-        rate["net_flux_per_site_s"] = value
+    for rate, value, fwd, rev in zip(
+        rates, net_flux.tolist(), forward.tolist(), reverse.tolist(), strict=True
+    ):
+        rate.update(
+            net_flux_per_site_s=value, forward_flux_per_site_s=fwd, reverse_flux_per_site_s=rev
+        )
+    gross = np.abs(stoich[len(x) :]) @ (forward + reverse)
+    resolution = np.maximum(net.residual_tolerance_s_inv, np.spacing(gross) * len(rates))
     return {
         "type": "open_mass_action",
         "kind": "prediction",
@@ -410,6 +421,7 @@ def open_transient(data, *, integrate_flux=False):
         "coverage": dict(zip(net.initial, x.tolist(), strict=True)),
         "pool_totals": dict(zip(net.pools, (weights @ x).tolist(), strict=True)),
         "reservoir_activities": external,
+        "flux_resolution_per_site_s": dict(zip(external, resolution.tolist(), strict=True)),
         "reservoir_production_per_site_s": dict(
             zip(external, change[len(x) :].tolist(), strict=True)
         ),

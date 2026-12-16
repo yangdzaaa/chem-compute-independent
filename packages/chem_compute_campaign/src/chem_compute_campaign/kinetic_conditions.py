@@ -154,6 +154,16 @@ def steady_review(data, solve):
     def production(out):
         return np.asarray([out["reservoir_production_per_site_s"][k] for k in cfg.products])
 
+    def resolved(out):
+        return all(
+            out["reservoir_production_per_site_s"][k] > out["flux_resolution_per_site_s"][k]
+            for k in set(cfg.products) | ({cfg.product} if cfg.product else set())
+        )
+
+    if status == "consistent_sampled_endpoints" and not all(map(resolved, results)):
+        review["control_unavailable"] = "net_flux_below_resolution"
+        return dict(results[0], steady_review=review)
+
     if cfg.products and status == "consistent_sampled_endpoints":
         base = production(results[0])
         if min(base) < 0 or base.sum() <= 0:
@@ -173,7 +183,7 @@ def steady_review(data, solve):
                 )
                 perturbed, check = assess(steps)
                 rate = perturbed[0]["reservoir_production_per_site_s"][cfg.product]
-                if check != "consistent_sampled_endpoints" or rate <= 0:
+                if check != "consistent_sampled_endpoints" or not all(map(resolved, perturbed)):
                     review["control_unavailable"] = (
                         "nonpositive_product_rate_or_unresolved_perturbation"
                     )

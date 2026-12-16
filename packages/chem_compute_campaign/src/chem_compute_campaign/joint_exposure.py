@@ -187,7 +187,10 @@ def propagate(runs, source, cfg, net, solve):
                     ),
                 )
             )
-    rates = [{k: v for k, v in rate.items() if k != "net_flux_per_site_s"} for rate in out["rates"]]
+    rates = [
+        {k: v for k, v in rate.items() if not k.endswith("_flux_per_site_s")}
+        for rate in out["rates"]
+    ]
     for rate in rates:
         rate["unit_activity_forward_time_s"] = 1 / rate["forward_s_inv"]
         rate["horizon_over_forward_time"] = net.time_s * rate["forward_s_inv"]
