@@ -102,6 +102,15 @@ def test_control(competition):
     data["time_s"] = 150.0
     out = check(data)["steady_review"]
     assert sum(out["degree_of_rate_control"].values()) == pytest.approx(1, abs=1e-4)
+    data["steady_review"]["step_ev"] = 1.0
+    base = check(data)
+    partial = base["steady_review"]
+    assert partial["status"] == "consistent_sampled_endpoints"
+    assert partial["control_unavailable"] == "invalid_barrier_perturbation"
+    assert partial["perturbation_failure"]["shift_ev"] == -1.0
+    assert "degree_of_rate_control" not in partial
+    data["steady_review"]["step_ev"] = 0.0001
+    assert check(data)["steady_review"] == out
 
 
 def test_double_count():
@@ -117,6 +126,7 @@ def test_distinct(competition):
     )
     r = check(competition)["steady_review"]
     assert r["status"] == "distinct_stationary_candidates" and not r["uniqueness_proven"]
+    assert r["same_conservation_class"] is False
 
 
 def thermal(data):

@@ -56,7 +56,7 @@ def test_fit_pause_review_and_forward_replay(problem, tmp_path, monkeypatch):
     problem["settings"]["experiment_design"] = dict(
         candidates=[
             dict(
-                id="transient-plan", training_template="low", observation_times_s={"coverage": 0.17}
+                id="transient-plan", training_template="low", observation_times_s={"coverage": 2.0}
             )
         ]
     )
@@ -120,10 +120,15 @@ def test_fit_pause_review_and_forward_replay(problem, tmp_path, monkeypatch):
     assert designed["solver_invocations"] == 1 and designed["reused"] == 4
     point = designed["details"]["design"]["required_followups"][0]
     evidence = point["fit_evidence"]
+    assert evidence["model_applicability"]["status"] == "outside_marginal_training_range"
+    assert evidence["model_applicability"]["holdout_includes_output_endpoint"] is False
+    assert (
+        evidence["model_applicability"]["outside"]["observation_end_s"]["value"] == point["time_s"]
+    )
     early = point["time_s"]
     template = next(row["network"] for row in problem["conditions"] if row["id"] == "low")
     assert evidence["experiment_design"]["validation_at_design"] is False
-    assert 0.17 in evidence["experiment_design"]["conditions"]["observation_time_s"]
+    assert 2.0 in evidence["experiment_design"]["conditions"]["observation_time_s"]
     reference = analytic(template, evidence["parameters_ev"])
     assert point["coverage"]["X*"] == pytest.approx(reference[0](early), abs=1e-8)
     cov = evidence["forward_uncertainty"]["joint_parameter_output"]
@@ -150,6 +155,23 @@ def test_fit_pause_review_and_forward_replay(problem, tmp_path, monkeypatch):
         since_token=failed_design["snapshot_token"], changes=[plan], detail_ids=["design"]
     )
     assert recovered_design["snapshot_token"] == designed["snapshot_token"]
+    limited = deepcopy(plan)
+    limited["fit_from_task"]["require_training_marginal_support"] = True
+    refused_domain = batch(
+        since_token=recovered_design["snapshot_token"], changes=[limited], detail_ids=["design"]
+    )
+    assert refused_domain["details"]["design"]["caveats"] == [
+        "fit_replay_outside_or_unassessed_training_marginal_support"
+    ]
+    limited["handoff"]["time_s"] = 1.0
+    within = batch(
+        since_token=refused_domain["snapshot_token"], changes=[limited], detail_ids=["design"]
+    )
+    domain = within["details"]["design"]["required_followups"][0]["fit_evidence"][
+        "model_applicability"
+    ]
+    assert domain["status"] == "within_marginal_training_ranges"
+    assert domain["joint_support_assessed"] is False
     bad = deepcopy(child)
     bad["fit_from_task"]["max_validation_weighted_rmse"] = -1.0
     rejected = batch(since_token=result["snapshot_token"], changes=[bad])
@@ -158,6 +180,93 @@ def test_fit_pause_review_and_forward_replay(problem, tmp_path, monkeypatch):
     altered_held["gate_status"] = "BLOCK"
     blocked = batch(since_token=result["snapshot_token"], changes=[altered_held])
     assert blocked["failed"] == 3 and blocked["reused"] == 1
+
+
+def test_fit_replay_blocks_poor_holdout_hidden_by_pooled_score(problem, tmp_path, monkeypatch):
+    from test_kinetics_inference import make_condition
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    bad = make_condition("noisy-held-condition", 1.1, 305, "holdout")
+    bad["observations"] = bad["observations"][:1]
+    bad["observations"][0]["value"] += 5 * bad["observations"][0]["noise"]["sigma"]
+    problem["conditions"].append(bad)
+    problem["output"] = {"detail": "summary"}
+    fit = task("fit", dict(document=problem, model="fit_kinetics", max_forward_solves=5000))
+    forward = task(
+        "forward",
+        {"model": "open"},
+        depends_on=["fit"],
+        fit_from_task=dict(task_id="fit", condition_id="low", max_validation_weighted_rmse=3.0),
+    )
+    envelope = dict(
+        project_id="fixture",
+        source_ref="analytic",
+        batch_ref="holdout-row-guard",
+        task_family="bridge_batch",
+        changes_only=True,
+        detail_ids=["fit", "forward"],
+    )
+    process = start_mcp_server("compute")
+    campaign = "chem_compute_campaign_plan_followups"
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=campaign, detail="full"),
+            3,
+        )
+        assert schema["tools"][0]["inputSchema"]
+        result = call_mcp_tool(
+            process, campaign, dict(task=envelope | {"items": [fit, forward]}), 4
+        )
+        validation = result["details"]["fit"]["required_followups"][0]["independent_validation"]
+        assert "conditions" not in validation
+        assert validation["metrics"]["weighted_rmse"] == pytest.approx(5 / np.sqrt(6))
+        assert validation["condition_metrics"]["noisy-held-condition"][
+            "weighted_rmse"
+        ] == pytest.approx(5)
+        assert result["details"]["forward"]["caveats"] == [
+            "fit_replay_requires_each_holdout_condition_to_pass"
+        ]
+        # Revised held-out evidence leaves the training estimate unchanged.
+        bad["observations"][0]["value"] -= 5 * bad["observations"][0]["noise"]["sigma"]
+        fixed = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(envelope, since_token=result["snapshot_token"], changes=[fit])),
+            5,
+        )
+        assert fixed["status"] == "ok", fixed
+        accepted = fixed["details"]["forward"]["required_followups"][0]["fit_evidence"]
+        assert accepted["scientific_qualification"] == "not_assessed"
+        assert accepted["data_origin_verified"] is False
+        assert max(accepted["validation_weighted_rmse_by_condition"].values()) < 1e-5
+        collinear = deepcopy(fit)
+        parameters = collinear["handoff"]["document"]["parameters"]
+        parameters.append(dict(parameters[0], id="duplicated_transition_shift"))
+        rank = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(envelope, since_token=fixed["snapshot_token"], changes=[collinear])),
+            6,
+        )
+        fit_report = rank["details"]["fit"]["required_followups"][0]
+        assert fit_report["sensitivity"]["status"] == "rank_deficient"
+        assert rank["details"]["forward"]["caveats"] == [
+            "fit_replay_requires_identifiable_fit_and_passing_holdout"
+        ]
+        recovered = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(envelope, since_token=rank["snapshot_token"], changes=[fit])),
+            7,
+        )
+        assert recovered["snapshot_token"] == fixed["snapshot_token"]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_fit_interval_withholds_nonphysical_barriers_and_unresolved_selectivity(problem):
@@ -2275,7 +2384,8 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
         replica_covariances.append(np.cov(matrix.T, ddof=1) / len(matrix))
     joint = design["joint_variance"]
     np.testing.assert_allclose(
-        joint["conditional_simulation_covariance_per_site_s2"], np.mean(replica_covariances, axis=0),
+        joint["conditional_simulation_covariance_per_site_s2"],
+        np.mean(replica_covariances, axis=0),
     )
     if joint["status"] == "estimated":
         np.testing.assert_allclose(
@@ -2284,6 +2394,18 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
         )
     else:
         assert joint["estimated_parameter_covariance_per_site_s2"] is None
+    ratio = joint["selectivity"]
+    if all(row["status"] == "bounded" for row in design["paired_flux_uncertainty"]):
+        product_c, product_n = kmc.mean(axis=0)
+        numerator_gradient = np.array([product_n, -product_c]) / (product_c + product_n) ** 2
+        noise = np.mean(replica_covariances, axis=0)
+        expected = float(numerator_gradient @ noise @ numerator_gradient)
+        assert ratio["status"] == "first_order_at_mean_product_flux"
+        assert ratio["conditional_simulation_covariance"] == pytest.approx(
+            np.array([[expected, -expected], [-expected, expected]])
+        )
+    else:
+        assert ratio["status"] == "unresolved_selectivity_denominator"
     projected["spatial_bootstrap"]["first_passage_rules"] = ["missing"]
     denied_projection = call_mcp_tool(
         process,
@@ -2342,7 +2464,9 @@ def test_spatial_joint_covariance_requires_paired_replica_fluxes():
                     "production": dict(
                         replica_count=2,
                         reservoir_fluxes=[
-                            dict(reservoir="P", tof_per_site_s=dict(mean=center, standard_error=0.5))
+                            dict(
+                                reservoir="P", tof_per_site_s=dict(mean=center, standard_error=0.5)
+                            )
                         ],
                     )
                 },
@@ -2374,6 +2498,10 @@ def test_spatial_joint_covariance_requires_paired_replica_fluxes():
     resolved = report([1.0, 2.0, 3.0])
     assert resolved["status"] == "estimated"
     assert resolved["estimated_parameter_covariance_per_site_s2"] == [[0.75]]
+    assert resolved["selectivity"]["status"] == "unresolved_selectivity_denominator"
+    single = report([101.0, 102.0, 103.0])
+    assert single["selectivity"]["conditional_simulation_covariance"] == [[0.0]]
+    assert single["selectivity"]["parameter_covariance"] == [[0.0]]
     unresolved = report([1.0, 1.0, 1.0])
     assert unresolved["status"] == "unresolved_below_simulation_noise"
     assert unresolved["estimated_parameter_covariance_per_site_s2"] is None

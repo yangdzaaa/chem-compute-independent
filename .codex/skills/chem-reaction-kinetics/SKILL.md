@@ -39,6 +39,8 @@ For tracked rules, `first_passage.checkpoints` reports the empirical chance of a
 
 Use `options.diagnostics.competition` for mutually exclusive first outcomes. Give each channel one rule ID and direction or a list of distinct directional paths. Give parallel rules sharing the same surface transition and reservoir exchange distinct, physically sourced `pathway` names. The compiler rejects accidental duplicates. With `origin="trajectory"`, earlier hits leave the risk set for later windows or blocks. With `origin="window"`, every window poses a new first-hit question. At a complete horizon, cumulative incidence divides first hits of each cause by the initial risk set, including absorptions without a hit. Budget stops withhold incidence until the horizon is sampled. When a truncated trajectory may have missed the start, `risk_set_at_start` is null and `risk_set_unknown_replica_count` counts the unresolved replicas.
 
+For incidence conditional on still being able to evolve at the window start, set `condition_on_nonabsorbed_start=true` in that competition definition. Inspect `nonabsorbed_start` and the conditional incidence alongside the original cohort incidence. The conditional denominator removes prior absorptions; an absorption during the window remains an observed nonhit. Both estimates require a sampled horizon. The conditional calculation is unavailable for an empty or unresolved active cohort.
+
 The following synthetic example groups two irreversible forward paths and one irreversible reverse path into two first-outcome channels.
 
 ```json mcp=chem_compute_campaign_plan_followups case=spatial_competition
@@ -58,7 +60,7 @@ The following synthetic example groups two irreversible forward paths and one ir
         "seeds":[1,3], "equilibration_s":0, "end_time_s":4, "production_blocks":4
       },
       "options":{"event_budget":1,"stop_time_s":0.05,"detail":"replicas",
-        "diagnostics":{"competition":{"channels":{"P":[{"rule_id":"p","direction":"forward"},{"rule_id":"p2","direction":"forward"}],"Q":{"rule_id":"q","direction":"reverse"}}}}}
+        "diagnostics":{"competition":{"condition_on_nonabsorbed_start":true,"channels":{"P":[{"rule_id":"p","direction":"forward"},{"rule_id":"p2","direction":"forward"}],"Q":{"rule_id":"q","direction":"reverse"}}}}}
     }
   }
 }
@@ -69,6 +71,32 @@ Continue with the returned checkpoint, remove the short `stop_time_s`, and prese
 For selectivity supply `handoff.options.selectivity` with named reservoir products and positive weights in `products`, a `basis` of `gross_production` or `net_production`, and the `source` of the weighting. Inspect `mean_flux_molecules_per_s`, the weight and the fraction for each product in `windows.production.selectivity`. The ratio uses ensemble fluxes. Use gross production when reporting all formation events, and net production for signed reservoir exchange with nonnegative production for every selected species. Zero total product flux or net consumption leaves fractions undefined. Inspect the defined block count and lag-1 correlation before using block errors.
 
 Check `paired_flux_uncertainty` for the approximate Fieller interval and paired standard error. Compare `standard_error_ignoring_product_covariance` to quantify the effect of shared fluctuations between products. If the total weighted flux cannot be distinguished from zero, the bounded interval is withheld. `paired_block_flux_uncertainty` uses contemporaneous product fluxes and assumes weak correlation between the blocks. For independent size ensembles, add `options.size_study.tolerance.selectivity` to compare like-for-like fractions.
+
+For a controlled synthetic lattice with no MD or representative periodic-frame parent, bind an open MKM task using `spatial_from_task`, its exact system reference and named reservoir products. Supply an explicit lattice with matching source, `network.evidence_kind="synthetic"` and a complete map of lattice site types to MKM site pools. Complete the example with the site states in `site_types` and the elementary-step mappings in `rules`. The bridge restores the standard-state rates and applies reservoir activities once. This route tests kinetic agreement on caller-defined sites. An MD-linked geometry still requires its verified frame and particle map.
+
+```json mcp=chem_compute_campaign_plan_followups case=synthetic-sites-from-mkm
+{
+  "task": {
+    "task_id": "geometry", "task_family": "microkinetics", "gate_status": "PASS",
+    "depends_on": ["mkm"],
+    "spatial_from_task": {
+      "task_id": "mkm", "mapping_ref": "controlled-lattice", "products": ["product", "alternative"]
+    },
+    "handoff": {
+      "model": "lattice_kmc",
+      "document": {
+        "network": {"site_type_pools": {"A": "M"}, "evidence_kind": "synthetic"},
+        "lattice": {
+          "mode": "explicit", "source": "controlled-lattice",
+          "sites": [{"id": "first", "site_type": "A", "initial": "*"}]
+        },
+        "seeds": [6, 18, 31, 48], "equilibration_s": 1.0, "end_time_s": 8.0
+      },
+      "options": {"event_budget": 10000, "detail": "replicas"}
+    }
+  }
+}
+```
 
 Use `options.diagnostics.local_flux` to count an event direction when at least one external neighboring site matches a declared type, occupation and edge kind immediately before the event. Read the matched count and signed reservoir flux alongside residence-time coverage, block errors and paired-block correlation. Predicates may overlap. `active_site_contributions` allocates each matched event equally to the sites whose occupations change, then divides by the number of sites of each type. With `detail="replicas"`, `replica_blocks` gives matched counts and neighbor-state coverage in production-block order. A product contribution fraction needs a positive product flux resolved by an approximate 95% t interval across independent replicas and a bounded overall Fieller interval.
 
@@ -81,6 +109,58 @@ Use `rate_study.advance_samples` to advance a subset while retaining other sampl
 For size sensitivity, set `options.size_study.larger` to successively larger periodic shapes with disjoint replica seeds and `size_study.tolerance` to the physical tolerances for coverage, pair probability and TOF. Inspect `finite_size.adjacent_comparisons`. Each observable family reports the largest point difference and separate uncertainty evidence from approximate Welch intervals with a Bonferroni adjustment within that family. Sparse replicas, zero estimated variance and intervals crossing the tolerance boundary can leave the comparison unresolved. Adjacent comparisons share ensembles. Resume a partial size study by passing the entire returned checkpoint and the same study definition. The event budget applies to each replica on each call, and `stop_time_s` is an absolute time. Once any replica has passed a proposed stop time, use a later stop time.
 
 ## Fit and replay kinetic conditions
+
+For a stiff fixed-reservoir network, use `steady_review` with distinct nonnegative starts, matched site capacities and a horizon long enough to verify the last half of each trajectory. `same_conservation_class` checks additional conserved amounts implied by surface stoichiometry. Each candidate reports the dominant real eigenvalue in the stoichiometrically reachable subspace, in s⁻¹. The stability label applies at interior candidates with a resolved residual. It describes the local linearization, with global uniqueness and attraction basins unassessed. Extend the horizon for unresolved drift and correct the initial amounts when site balance fails. For `potential_response`, both bracketing energy samples need nonnegative forward and reverse barriers. Read `interpolation_bracket_v` to check the interval. A contradictory saddle energy requires corrected evidence before interpolating that interval. The grid alone leaves constant-potential qualification unverified.
+
+When requesting a degree of rate control, inspect `perturbation_failure` if the symmetric barrier probe cannot be evaluated. The unperturbed stationary review remains available. Choose a smaller physically valid step and check finite-difference convergence before reporting sensitivities.
+
+`residual_resolution_s_inv` reports the floating-point resolution scale implied by gross surface flux. Even exactly cancelling computed fluxes leave a requested tolerance below this scale unresolved. Inspect the original tolerance and the gross forward and reverse rates before interpreting an unresolved steady window or a fit score that uses steady data.
+
+Supply the species, reservoirs and reaction steps for the energy table when using this potential-response fragment. The stated potential scale and standard state must match the energy data.
+
+```json mcp=chem_compute_campaign_plan_followups case=potential-interpolation-review
+{
+  "task": {
+    "task_id": "potential-response-fixture", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "potential_response": {
+        "model": "linear_grand_free_energy_interpolation",
+        "potential_v": 0.5, "reference_potential_v": 0.0, "potential_scale": "SHE",
+        "temperature_k": 300.0, "method_profile": "test", "reference_state": "fixture-1bar",
+        "points": [
+          {"potential_v": 0.0, "surface_ev": {"*": 0.0, "CO*": 0.0, "N2*": 0.0},
+           "transition_ev": {"tsC": 0.76, "tsN": 0.76}, "evidence": "synthetic at zero V"},
+          {"potential_v": 1.0, "surface_ev": {"*": 0.0, "CO*": 0.08, "N2*": 0.0},
+           "transition_ev": {"tsC": 0.86, "tsN": 0.76}, "evidence": "synthetic at one V"}
+        ]
+      }
+    }
+  }
+}
+```
+
+Supply the complete species and reaction steps for the pools in this review fragment.
+
+```json mcp=chem_compute_campaign_plan_followups case=stiff-steady-review
+{
+  "task": {
+    "task_id": "stiff-review", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open", "pools": {"M": 1.0, "fast": 1.0}, "time_s": 300.0,
+      "residual_tolerance_s_inv": 1e-8,
+      "initial": {"*": 1.0, "X*": 0.0, "F": 1.0, "FX": 0.0},
+      "steady_review": {
+        "initials": [
+          {"*": 0.78, "X*": 0.22, "F": 1.0, "FX": 0.0},
+          {"*": 0.1, "X*": 0.9, "F": 1.0, "FX": 0.0}
+        ],
+        "coverage_tolerance": 1e-5
+      }
+    }
+  }
+}
+```
 
 Discover the fit document by calling `chem_compute_campaign_plan_followups` directly with `{"task":{"task_family":"microkinetics","schema":"fit_kinetics"}}`. The following synthetic example fits one transition-state shift using two transient coverages with specified correlated errors. It uses a 1 bar standard state, a unit reservoir activity and one site per reference site. The supplied observation times are in seconds and the energy inputs are in eV.
 
@@ -149,9 +229,9 @@ For a temperature model, add a transition-state shift with `entropy_reference_te
 
 To propagate converged bootstrap samples, set `settings.sample_replay` with known condition IDs, a sample count limit and a holdout weighted-RMSE limit. Inspect nonlinear empirical quantiles alongside the local intervals. Supply one lattice mapping or a list keyed by condition ID in `sample_replay.lattice`. Each mapping needs a lattice document with open-network rate rules, the site-pool mapping, the event budget and named net products. The sample networks bind the fitted rates. `lattice_uncertainty` reports between-parameter sample spread and conditional replica estimator variance. Enable `independent_sample_streams` to estimate a descriptive between-parameter variance after correcting for replica uncertainty where both components are available. Forward and lattice rankings use their separately reported observation windows. Finite-sample reversals and marginal extrapolation flags require sampling and applicability review. A partial lattice receipt contains a `resume_handoff` for the direct kMC operation.
 
-For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. Check the returned condition identity, forward and reverse rates, and site balance. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
+For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. The weighted RMSE limit applies to the aggregate and each independent held-out condition, using its declared measurement error model. The bridge also requires full local parameter rank with a stable finite-difference check. Inspect `validation_weighted_rmse_by_condition` before accepting the prediction. A passing synthetic validation leaves scientific qualification unassessed. Resolve the held-out discrepancy or provide suitable independent observations before replay. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 
-To replay an evaluated experiment design, bind its `design_id` and set `condition_id` to its original fixed-network training template. The bridge rebuilds the evaluated candidate and checks its coordinates against the fit receipt. This is a prospective prediction under the design assumptions, with template free energies held fixed. Candidate replay is unavailable for an MD-bound template whose activity and thermal evidence would need rebinding. With `propagate_bootstrap=true`, set `joint_outputs=true` to obtain the parameter, coverage and product-flux covariance in a named order from the same fitted draws. It is conditional on the specified design and excludes new measurement error.
+To replay an evaluated experiment design, bind its `design_id` and set `condition_id` to its original fixed-network training template. The bridge rebuilds the evaluated candidate and checks its coordinates against the fit receipt. This is a prospective prediction under the design assumptions, with template free energies held fixed. Check `model_applicability` for marginal training support at the requested kinetic endpoint, temperature, activities and any potential coordinates. Set `require_training_marginal_support=true` to withhold a prediction when a marginal axis is out of range or unassessed. Marginal coverage leaves joint support unassessed. Candidate replay is unavailable for an MD-bound template whose activity and thermal evidence would need rebinding. With `propagate_bootstrap=true`, set `joint_outputs=true` to obtain the parameter, coverage and product-flux covariance in a named order from the same fitted draws. It is conditional on the specified design and excludes new measurement error.
 
 ```json mcp=chem_compute_campaign_plan_followups case=fit-design-forward
 {
@@ -182,7 +262,7 @@ Use this fragment on a spatial bootstrap reducer to keep different lattice desig
 
 For `competition_channels`, enable the same `options.diagnostics.competition` definition on every spatial item in the comparison. Each draw retains risk set, censoring, directional event counts and cumulative incidences. Forward and reverse paths remain explicit. A diagnostic definition or window mismatch blocks the joint report even when the flux estimates share units.
 
-With `joint_simulation_covariance=true`, use `options.detail="replicas"` for each kMC draw. The reducer estimates the covariance of the mean product flux across independent seeds within each draw. It reports the remaining parameter covariance only when subtracting the mean simulation covariance leaves a positive-semidefinite matrix within numerical tolerance. Missing paired replica fluxes or insufficient separation from simulation noise withholds the parameter covariance.
+With `joint_simulation_covariance=true`, use `options.detail="replicas"` for each kMC draw. The reducer estimates the covariance of the mean product flux across independent seeds within each draw. It reports between-draw parameter contributions separately for spatial flux and the paired spatial-minus-MKM difference when removing mean simulation covariance leaves a positive-semidefinite matrix within numerical tolerance. For a bounded Fieller denominator, it propagates seed and parameter contributions to selectivity via the first derivative of the ratio at the mean flux. Missing paired replica fluxes or insufficient separation from simulation noise withholds the parameter covariance.
 
 For an MD interface handoff, preserve the source selection and time grid. Check `temporal_weighting` when using `occupied_fraction`. If `elapsed_blocks_share_samples` is reported, retain the point estimate and withhold independent error bars. Do not convert exposure to activity without an explicit physical model.
 

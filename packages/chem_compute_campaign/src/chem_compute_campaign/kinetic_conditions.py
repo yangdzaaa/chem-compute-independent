@@ -1,6 +1,7 @@
 """Conditional CHE kinetics and convergence diagnostics for open networks."""
 
 import math
+from bisect import bisect_left
 from typing import Annotated, Literal
 
 import numpy as np
@@ -84,10 +85,10 @@ def potential_response(data):
     ):
         raise ValueError("incomplete_potential_energy_grid")
 
-    def reactants_ev(row, values):
+    def side_ev(side, values):
         return math.fsum(
             count * (values[name] if name in surface else species[name]["g_ev"])
-            for name, count in row["reactants"].items()
+            for name, count in side.items()
         )
 
     ref = cfg.points[potentials.index(cfg.reference_potential_v)]
@@ -96,7 +97,7 @@ def potential_response(data):
         for key in surface
     ) or any(
         not math.isclose(
-            ref.transition_ev[step["ts"]] - reactants_ev(step, ref.surface_ev),
+            ref.transition_ev[step["ts"]] - side_ev(step["reactants"], ref.surface_ev),
             step["forward_barrier_ev"],
             rel_tol=0,
             abs_tol=1e-9,
@@ -104,6 +105,16 @@ def potential_response(data):
         for step in steps
     ):
         raise ValueError("potential_reference_energy_mismatch")
+    upper = bisect_left(potentials, cfg.potential_v)
+    lower = upper if potentials[upper] == cfg.potential_v else upper - 1
+    bracket = (cfg.points[lower], cfg.points[upper])
+    for point in cfg.points[lower : upper + 1]:
+        for step in steps:
+            saddle = point.transition_ev[step["ts"]]
+            if any(
+                saddle < side_ev(step[side], point.surface_ev) for side in ("reactants", "products")
+            ):
+                raise ValueError(f"negative_directional_barrier_in_potential_interval:{step['ts']}")
 
     def interpolate(field, key):
         return float(
@@ -118,11 +129,15 @@ def potential_response(data):
         dict(
             step,
             forward_barrier_ev=interpolate("transition_ev", step["ts"])
-            - reactants_ev(step, active),
+            - side_ev(step["reactants"], active),
         )
         for step in steps
     ]
-    return request, dict(cfg.model_dump(), constant_potential_verified=False)
+    return request, dict(
+        cfg.model_dump(),
+        interpolation_bracket_v=[point.potential_v for point in bracket],
+        constant_potential_verified=False,
+    )
 
 
 def condition(data):
@@ -218,13 +233,14 @@ def steady_review(data, solve):
     horizon = request["time_s"]
     times = sorted(set([*request.get("sample_times_s", []), horizon / 2, horizon]))
 
-    def assess(steps):
+    def assess(steps, *, linearize=False):
         results = [
-            solve(dict(request, initial=s, sample_times_s=times, steps=steps)) for s in starts
+            solve(dict(request, initial=s, sample_times_s=times, steps=steps), linearize=linearize)
+            for s in starts
         ]
         for r in results:
             if any(
-                h["residual_s_inv"] > r["residual_tolerance_s_inv"]
+                not h["residual_within_tolerance"]
                 or max(abs(v - r["coverage"][k]) for k, v in h["coverage"].items())
                 > cfg.coverage_tolerance
                 for h in r["history"]
@@ -237,14 +253,33 @@ def steady_review(data, solve):
                 return results, "distinct_stationary_candidates"
         return results, "consistent_sampled_endpoints"
 
-    results, status = assess(request["steps"])
+    results, status = assess(request["steps"], linearize=True)
+    linearizations = [r.pop("_steady_linearization") for r in results]
+    projections = [row.pop("conservation_projection") for row in linearizations]
+    conservation = [[row[name] for name in starts[0]] for row in projections]
     review = dict(
         status=status,
         uniqueness_proven=False,
-        starts=[{k: r[k] for k in ("initial", "coverage", "residual_s_inv")} for r in results],
+        starts=[
+            {k: r[k] for k in ("initial", "coverage", "residual_s_inv")} | {"stability": local}
+            for r, local in zip(results, linearizations, strict=True)
+        ],
+        same_conservation_class=bool(
+            np.allclose(conservation, conservation[0], atol=1e-11, rtol=1e-10)
+        ),
     )
     if status == "unresolved":
-        review["recovery"] = "extend_time_and_recheck_residual_and_coverage_drift"
+        floor_above_target = any(
+            h["residual_resolution_s_inv"] > r["residual_tolerance_s_inv"]
+            for r in results
+            for h in r["history"]
+            if h["time_s"] >= horizon / 2
+        )
+        review["recovery"] = (
+            "requested_steady_tolerance_below_flux_resolution"
+            if floor_above_target
+            else "extend_time_and_recheck_residual_and_coverage_drift"
+        )
 
     def production(out):
         return np.asarray([out["reservoir_production_per_site_s"][k] for k in cfg.products])
@@ -276,7 +311,16 @@ def steady_review(data, solve):
                 steps[i] = dict(
                     step, forward_barrier_ev=step["forward_barrier_ev"] + sign * cfg.step_ev
                 )
-                perturbed, check = assess(steps)
+                try:
+                    perturbed, check = assess(steps)
+                except (ValueError, ArithmeticError) as exc:
+                    review["control_unavailable"] = "invalid_barrier_perturbation"
+                    review["perturbation_failure"] = dict(
+                        ts=step["ts"],
+                        shift_ev=sign * cfg.step_ev,
+                        reason=str(exc),
+                    )
+                    return dict(results[0], steady_review=review)
                 rate = perturbed[0]["reservoir_production_per_site_s"][cfg.product]
                 if check != "consistent_sampled_endpoints" or not all(map(resolved, perturbed)):
                     review["control_unavailable"] = (

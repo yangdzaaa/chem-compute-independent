@@ -101,47 +101,73 @@ def test_coverage_barrier_preserves_detailed_balance(competition):
     assert plan(competition, "microkinetics")["status"] == "BLOCK"
 
 
-def test_potential_interpolation(competition):
-    from copy import deepcopy
+def test_exactly_cancelled_fast_flux_withholds_unresolved_steady_claim(competition):
+    data = competition
+    data["initial"] = {"*": 0.25, "CO*": 0.5, "N2*": 0.25}
+    for step in data["steps"]:
+        step["forward_barrier_ev"] = 0.10
+    data.update(time_s=1e-4, sample_times_s=[2e-5, 8e-5])
+    result = run(data)
+    assert result["coverage"] == pytest.approx(data["initial"])
+    assert result["residual_s_inv"] == 0.0
+    assert result["residual_resolution_s_inv"] > result["residual_tolerance_s_inv"]
+    assert not result["residual_within_tolerance"] and result["steady_window"] == "unresolved"
+    data["residual_tolerance_s_inv"] = 1e-3
+    assert run(data)["steady_window"] == "within_tolerance"
 
-    first = dict(
-        potential_v=0.0,
-        surface_ev={key: 0.0 for key in competition["initial"]},
-        transition_ev={step["ts"]: step["forward_barrier_ev"] for step in competition["steps"]},
-        evidence="grand energy at zero",
-    )
-    second = deepcopy(first)
-    second.update(potential_v=1.0, evidence="grand energy at one volt")
-    second["surface_ev"]["CO*"] = 0.08
-    second["transition_ev"]["tsC"] = 0.86
-    config = dict(
-        model="linear_grand_free_energy_interpolation",
-        potential_v=0.5,
-        reference_potential_v=0.0,
-        potential_scale="SHE",
-        temperature_k=300.0,
-        method_profile="test",
-        reference_state="fixture-1bar",
-        points=[first, second],
-    )
-    competition["potential_response"] = config
-    out = run(competition)
-    ratio = 2 * math.exp(-0.04 / (8.617333262e-5 * 300))
-    assert out["coverage"]["CO*"] == pytest.approx(ratio / (2 + ratio))
-    assert out["rates"][0]["forward_barrier_ev"] == pytest.approx(0.81)
-    assert out["rates"][0]["reverse_barrier_ev"] == pytest.approx(0.77)
-    assert out["potential_response"]["constant_potential_verified"] is False
-    config["require_verified_constant_potential"] = True
-    blocked = plan(competition, "microkinetics")
-    assert blocked["caveats"] == [
-        "caller_potential_grid_has_no_verified_constant_potential_evidence"
-    ]
-    del config["require_verified_constant_potential"]
-    config["potential_v"] = 1.1
-    assert plan(competition, "microkinetics")["status"] == "BLOCK"
-    config["potential_v"] = 0.5
-    first["transition_ev"]["tsC"] += 0.01
-    assert plan(competition, "microkinetics")["status"] == "BLOCK"
+
+def test_potential_interpolation(competition):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    campaign = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", campaign, case="potential-interpolation-review")
+    config = args["task"]["handoff"]["potential_response"]
+    first, second = config["points"]
+    args["task"]["handoff"] = dict(competition, potential_response=config)
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        listing = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=campaign, detail="full"),
+            3,
+        )
+        assert listing["tools"][0]["inputSchema"]
+
+        def evaluate(index):
+            return call_mcp_tool(process, campaign, args, index)
+
+        original = evaluate(4)
+        out = original["required_followups"][0]
+        ratio = 2 * math.exp(-0.04 / (8.617333262e-5 * 300))
+        assert out["coverage"]["CO*"] == pytest.approx(ratio / (2 + ratio))
+        assert out["rates"][0]["forward_barrier_ev"] == pytest.approx(0.81)
+        assert out["rates"][0]["reverse_barrier_ev"] == pytest.approx(0.77)
+        assert out["potential_response"]["constant_potential_verified"] is False
+        assert out["potential_response"]["interpolation_bracket_v"] == [0.0, 1.0]
+        config["require_verified_constant_potential"] = True
+        assert evaluate(5)["caveats"] == [
+            "caller_potential_grid_has_no_verified_constant_potential_evidence"
+        ]
+        del config["require_verified_constant_potential"]
+        config["potential_v"] = 1.1
+        assert evaluate(6)["status"] == "BLOCK"
+        config["potential_v"] = 0.5
+        second["transition_ev"]["tsC"] = 0.05
+        assert evaluate(7)["caveats"] == ["negative_directional_barrier_in_potential_interval:tsC"]
+        config["potential_v"] = 0.0
+        endpoint = evaluate(8)["required_followups"][0]
+        assert endpoint["potential_response"]["interpolation_bracket_v"] == [0.0, 0.0]
+        second["transition_ev"]["tsC"] = 0.86
+        config["potential_v"] = 0.5
+        assert evaluate(9) == original
+        first["transition_ev"]["tsC"] += 0.01
+        assert evaluate(10)["caveats"] == ["potential_reference_energy_mismatch"]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_two_pools(competition):
@@ -156,6 +182,105 @@ def test_two_pools(competition):
     assert result["pool_totals"] == pytest.approx({"X": 0.2, "M": 1})
     assert result["coverage"]["CO*"] < 0.2
     assert result["residual_within_tolerance"]
+
+
+def test_stiff_bistable_review_matches_reduced_polynomial(competition):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from scipy.constants import Boltzmann, Planck, elementary_charge
+
+    campaign = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", campaign, case="stiff-steady-review")
+    data = args["task"]["handoff"]
+    cfg = data["steady_review"]
+    root1, root2, root3 = 0.04, 0.22, 0.60
+    coefficient = root1 + root2 + root3
+    input_b = root1 * root2 * root3
+    desorb = root1 * root2 + root2 * root3 + root1 * root3 - input_b
+    thermal = Boltzmann * 300 / elementary_charge
+    attempt = Boltzmann * 300 / Planck
+
+    def bf(rate):
+        return thermal * math.log(attempt / rate)
+
+    original = competition["species"]
+    species = {
+        "*": original["*"],
+        "X*": original["CO*"],
+        "A": dict(
+            original["CO"],
+            pressure_bar=None,
+            standard_pressure_bar=None,
+            activity=coefficient / (1 - coefficient),
+        ),
+        "B": dict(
+            original["CO"], pressure_bar=None, standard_pressure_bar=None, activity=input_b / desorb
+        ),
+        "F": dict(original["*"], sites={"fast": 1}),
+        "FX": dict(original["CO*"], sites={"fast": 1}),
+    }
+    template = competition["steps"][0]
+    steps = [
+        dict(
+            template,
+            ts="autocatalysis",
+            reactants={"A": 1, "*": 1, "X*": 2},
+            products={"X*": 3},
+            forward_barrier_ev=bf(1 - coefficient),
+        ),
+        dict(
+            template,
+            ts="background",
+            reactants={"B": 1, "*": 1},
+            products={"X*": 1},
+            forward_barrier_ev=bf(desorb),
+        ),
+        dict(
+            template,
+            ts="fast",
+            reactants={"B": 1, "F": 1},
+            products={"FX": 1},
+            forward_barrier_ev=bf(2e7),
+        ),
+    ]
+    data.update(species=species, steps=steps)
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        listing = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=campaign, detail="full"),
+            3,
+        )
+        assert listing["tools"][0]["inputSchema"]
+        response = call_mcp_tool(process, campaign, args, 4)
+        assert response["status"] == "ok", response
+        out = response["required_followups"][0]
+        review = out["steady_review"]
+        assert review["same_conservation_class"]
+        assert review["status"] == "distinct_stationary_candidates"
+        assert not review["uniqueness_proven"]
+        for i, (row, root) in enumerate(zip(review["starts"], (root1, root2, root3), strict=True)):
+            assert row["coverage"]["X*"] == pytest.approx(root, abs=1e-7)
+            assert row["coverage"]["FX"] == pytest.approx(input_b / (desorb + input_b), abs=1e-10)
+            assert row["stability"]["status"] == (
+                "locally_unstable" if i == 1 else "locally_attracting"
+            )
+            expected = -math.prod(root - other for other in (root1, root2, root3) if other != root)
+            assert row["stability"]["dominant_real_eigenvalue_s_inv"] == pytest.approx(
+                expected, abs=1e-7
+            )
+        assert out["pool_totals"] == pytest.approx({"M": 1, "fast": 1})
+        assert all(r["forward_s_inv"] == r["reverse_s_inv"] for r in out["rates"])
+        cfg["initials"][0]["X*"] = 0.25
+        blocked = call_mcp_tool(process, campaign, args, 5)
+        assert blocked["caveats"] == ["initial_site_balance_failure"]
+        cfg["initials"][0]["X*"] = root2
+        assert call_mcp_tool(process, campaign, args, 6) == response
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 @pytest.mark.parametrize(

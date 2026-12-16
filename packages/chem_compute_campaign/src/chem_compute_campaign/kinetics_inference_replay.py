@@ -48,15 +48,22 @@ def condition_coordinates(entry):
     return values
 
 
-def extrapolation(entry, training):
+def extrapolation(entry, training, *, observation_end_s=None):
     coordinates = condition_coordinates(entry)
+    if observation_end_s is not None:
+        coordinates["observation_end_s"] = observation_end_s
     reference = [condition_coordinates(row) for row in training]
     outside, unavailable = {}, []
     for key, value in coordinates.items():
         if any(key not in row for row in reference):
             unavailable.append(key)
             continue
-        axis = [row[key] for row in reference]
+        if key == "observation_end_s" and observation_end_s is not None:
+            axis = [
+                o.time.end_s for condition in training for o in condition.specification.observations
+            ]
+        else:
+            axis = [row[key] for row in reference]
         lo, hi = min(axis), max(axis)
         if (value < lo and not math.isclose(value, lo, abs_tol=1e-12)) or (
             value > hi and not math.isclose(value, hi, abs_tol=1e-12)

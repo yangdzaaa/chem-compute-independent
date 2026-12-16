@@ -285,6 +285,7 @@ def _predict_row(row, outputs, network):
         if len(samples) != len(times):
             raise ValueError("incomplete_steady_window_samples")
         residual = max(s["residual_s_inv"] for s in samples)
+        numerical_resolution = max(s["residual_resolution_s_inv"] for s in samples)
         drift = max(
             max(s["coverage"][n] for s in samples) - min(s["coverage"][n] for s in samples)
             for n in result["coverage"]
@@ -300,11 +301,12 @@ def _predict_row(row, outputs, network):
             )
         steady = dict(
             status="within_tolerance"
-            if residual <= result["residual_tolerance_s_inv"]
+            if max(residual, numerical_resolution) <= result["residual_tolerance_s_inv"]
             and drift <= when.coverage_drift_tolerance_per_site
             and (flux_tolerance is None or flux_drift <= flux_tolerance)
             else "unresolved",
             max_residual_s_inv=residual,
+            max_residual_resolution_s_inv=numerical_resolution,
             max_coverage_drift_per_site=drift,
             residual_tolerance_s_inv=result["residual_tolerance_s_inv"],
             coverage_drift_tolerance_per_site=when.coverage_drift_tolerance_per_site,
