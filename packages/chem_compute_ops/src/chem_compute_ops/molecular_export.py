@@ -35,12 +35,20 @@ def molecular_sheets(book, document):
         runs = document["runs"]
         table("Conditions", ["id", "engine", "status", "reason", "conditions", "analysis_id"], runs)
         table(
+            "Ensembles",
+            ["id", "temperature_k", "species", "status", "used", "requested", "g_hartree",
+             "h_hartree", "s_j_mol_k", "enthalpy_status", "missing_weight_upper"],
+            (dict(id=run["id"], temperature_k=run["conditions"]["temperature_k"], species=name, **row)
+             for run in runs for name, row in run.get("ensembles", {}).items()),
+        )
+        table(
             "Cycles",
             [
                 "id",
                 "label",
                 "status",
                 "reason",
+                "observable_reason",
                 "stoichiometry",
                 "cycle_energy_kj_mol",
                 "species_sigma_kj_mol",
@@ -60,7 +68,7 @@ def molecular_sheets(book, document):
         )
         table(
             "Closure",
-            ["id", "terms", "residual_kj_mol", "scope"],
+            ["id", "terms", "status", "reason", "residual_kj_mol", "scope"],
             ({"id": run["id"], **r} for run in runs for r in run.get("closures", [])),
         )
         table(
@@ -73,7 +81,7 @@ def molecular_sheets(book, document):
         rows = document["rows"]
         table(
             "Sources",
-            ["case", "path", "sha256", "status", "reason", "wavefunction_state", "parameters"],
+            ["case", "path", "sha256", "status", "reason", "wavefunction_state", "geometry", "parameters"],
             ({**r, "parameters": document["parameters"]["sources"][r["case"]]} for r in rows),
         )
         table(
@@ -256,7 +264,8 @@ def molecular_sheets(book, document):
             table(
                 "Weighted spectra",
                 ["ensemble", "species", "status", "reason", "reaction_sha256", "ensemble_analysis_id",
-                 "kind", "x_unit", "y_unit", "members", "request"],
+                 "spectral_ensemble_analysis_id",
+                 "temperature_k", "kind", "x_unit", "y_unit", "members", "request"],
                 ({"ensemble": i, **row} for i, row in enumerate(weighted)),
             )
             table(
@@ -475,6 +484,7 @@ def molecular_sheets(book, document):
             "ts",
             "delta_g_kj_mol",
             "delta_h_kj_mol",
+            "observable_reason",
             "forward_barrier_kj_mol",
             "reverse_barrier_kj_mol",
             "kind",

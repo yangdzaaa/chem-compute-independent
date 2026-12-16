@@ -312,6 +312,11 @@ def _exchange(row, reaction, p, ensembles, conformers):
             temperature_k=p["temperature_k"],
         )
         values["analysis_ids"] = [d["analysis_id"] for d in docs.values()]
+        # A declared computational reservoir still supports a model cycle energy.
+        experimental = args["reference"].get("experimental_source")
+        if not isinstance(experimental, str) or not experimental.strip():
+            values[quantity] = None
+            values["observable_reason"] = "experimental_absolute_reference_unavailable"
     else:
         values = relative_exchange(
             **docs, **args, solvent=p["environment"], standard_state=p["target"]
@@ -566,6 +571,14 @@ def reaction_batch(engine, version, p, source, reader):
                     read(conf["counterpoise"], "counterpoise") if "counterpoise" in conf else None
                 )
                 _read_energy(row, record, spec, conf, p, shift, engine, summary)
+                numbers, coordinates = record["frames"][-1]
+                atom_map = row.get("atom_map", list(range(len(numbers))))
+                printed_masses = record.get("isotope_masses_amu")
+                row["stationary_identity"] = identity([
+                    numbers, coordinates, record["state"], record["frequencies_cm1"],
+                    [printed_masses[i] for i in atom_map] if printed_masses is not None else None,
+                    spec.get("smiles"), row.get("isotope_masses_amu"),
+                ])
                 if "rotor" in conf:
                     rotor = conf["rotor"]
                     if (
@@ -764,7 +777,7 @@ def reaction_batch(engine, version, p, source, reader):
         if any(r["status"] != "complete" for r in [*reactions, *ensembles.values()])
         else "complete"
     )
-    return {
+    result = {
         "schema_version": "molecular.reaction.v1",
         "status": status,
         "engine": engine,
@@ -777,3 +790,17 @@ def reaction_batch(engine, version, p, source, reader):
         "reactions": reactions,
         "scientifically_qualified": False,
     }
+    if p.get("include_enthalpy_evidence") is True:
+        evidence = {}
+        for row in conformers:
+            if row["status"] != "used" or "h_hartree" not in row:
+                continue
+            evidence.setdefault(row["sha256"], {})[str(row["segment_index"])] = dict(
+                kind="standard_enthalpy", temperature_k=temperature, reference_state=p["target"],
+                source_sha256=row["sha256"], unit="hartree", value=row["h_hartree"],
+                evidence_ref=f"{row['path']}@{row['segment_index']}:printed_enthalpy_and_declared_corrections",
+            )
+        complete = status == "complete" and sum(map(len, evidence.values())) == len(conformers)
+        result["enthalpy_evidence_status"] = "complete" if complete else "insufficient"
+        result["enthalpy_evidence"] = evidence if complete else None
+    return result

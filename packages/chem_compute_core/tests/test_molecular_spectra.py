@@ -373,12 +373,15 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
 
 
 def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
+    import copy
     import hashlib
+    import math
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
     from openpyxl import load_workbook
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Boltzmann, physical_constants
 
     project = tmp_path / "project"
     project.mkdir()
@@ -390,6 +393,7 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
         ).replace(" Frequencies -- 400\n", " Frequencies -- 400\n IR Inten -- 0\n"))
     tool = "visualization_molecular_analysis"
     request = skill_example("chem-gaussian-real-compute-runbook", tool, case="ensemble_ir")
+    temperature_request = skill_example("chem-gaussian-real-compute-runbook", tool, case="temperature_ir")
     arguments = request["arguments"]
     arguments["project_root"] = str(project)
     environments = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"))
@@ -440,6 +444,67 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 rebuilt = call(arguments, 9)["result"]
                 assert rebuilt["reused_spectra"] == 0
                 assert rebuilt["analysis_id"] == report["analysis_id"]
+
+                ambient = copy.deepcopy(thermal["parameters"])
+                ambient["species"].pop("ts")
+                ambient["reactions"][0].pop("ts")
+                for conformers in ambient["species"].values():
+                    for conf in conformers["conformers"]:
+                        original = project / conf["path"]
+                        original.write_text(original.read_text().replace(
+                            "Normal termination", " AtmWgt= 12.000000 15.994915 1.007825\n"
+                            "Sum of electronic and thermal Enthalpies= -112.42\nNormal termination"
+                        ))
+                other = copy.deepcopy(ambient)
+                other["temperature_k"] = 350
+                for conformers in other["species"].values():
+                    for conf in conformers["conformers"]:
+                        original = project / conf["path"]
+                        conf["path"] = "warm-" + original.name
+                        modified = original.read_text().replace("298.15", "350.00")
+                        if original.name == "second.out":
+                            modified = modified.replace("-112.46", "-112.459")
+                        (project / conf["path"]).write_text(modified)
+                cases = [dict(id="ambient", engine="gaussian", parameters=ambient),
+                         dict(id="warm", engine="gaussian", parameters=other),
+                         dict(id="replica", engine="gaussian", parameters=ambient)]
+                cycle_args = dict(project_root=str(project), operation="reaction_free_energies",
+                                  parameters={"cases": cases}, output_path="temperatures.json")
+                receipt = call(cycle_args, 10)
+                cycles = call({key: value for key, value in cycle_args.items() if key != "output_path"}, 15)["result"]
+                assert cycles["parsed_sources"] == 6
+                low, high, replica = cycles["runs"]
+                assert low["ensembles"] == replica["ensembles"]
+                assert high["ensembles"]["reactant"]["h_hartree"] == pytest.approx(-112.42)
+                assert high["ensembles"]["reactant"]["s_j_mol_k"] != low["ensembles"]["reactant"]["s_j_mol_k"]
+                temp = temperature_request["arguments"]
+                temp["project_root"] = str(project)
+                binding = temp["parameters"]["weighted"][0]
+                binding["reaction_sha256"] = receipt["sha256"]
+                weighted_report = call(temp, 11)["result"]
+                selected = weighted_report["weighted"][0]
+                assert selected["status"] == "available", selected
+                assert selected["temperature_k"] == 350
+                ratio = 3 * math.exp(-0.001 * physical_constants["Hartree energy"][0] / (Boltzmann * 350))
+                assert selected["members"][1]["weight"] == pytest.approx(ratio / (1 + ratio))
+                binding["case_id"] = "ambient"
+                assert call(temp, 12)["result"]["reused_spectra"] == 2
+                other["species"]["reactant"]["conformers"][1]["degeneracy"] = 2
+                revised = call({**cycle_args, "output_path": "changed-temperatures.json"}, 13)
+                binding.update(case_id="warm", reaction_path="changed-temperatures.json", reaction_sha256=revised["sha256"])
+                blocked = call(temp, 14)["result"]["weighted"][0]
+                assert blocked["reason"] == "spectral_temperature_conformer_inventory_mismatch"
+                other["species"]["reactant"]["conformers"][1]["degeneracy"] = 3
+                changed = project / "warm-second.out"
+                before = changed.read_text()
+                changed.write_text(before.replace("1.007825", "2.014102"))
+                revised = call({**cycle_args, "output_path": "isotope-temperatures.json"}, 16)
+                binding.update(reaction_path="isotope-temperatures.json", reaction_sha256=revised["sha256"])
+                assert call(temp, 17)["result"]["weighted"][0]["reason"] == blocked["reason"]
+                changed.write_text(before)
+                binding.update(reaction_path="temperatures.json", reaction_sha256=receipt["sha256"])
+                restored = call(temp, 18)["result"]
+                assert restored["analysis_id"] == weighted_report["analysis_id"]
         finally:
             process.terminate()
             process.wait(timeout=10)
