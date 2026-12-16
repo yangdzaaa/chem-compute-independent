@@ -929,6 +929,13 @@ def test_skill_atomic_page_through_stdio(tmp_path, monkeypatch):
         args["current"]["index_sha256"] = single["index_sha256"]
         rejected = call_mcp_tool(process, "chem_compute_call_tool", delta, 14)["result"]
         assert rejected["blockers"] == ["atomic_archive_index_binding_mismatch"]
+        trimmed = {**frame, "geometry": dict(species=["Cu"] * 511, positions_angstrom=numbers[:-1]),
+                   "forces_ev_per_angstrom": numbers[:-1] / 2, "active_forces_ev_per_angstrom": numbers[:-1] / 3}
+        straddled = write_atomic_results([trimmed] * 8 + [frame], tmp_path)
+        page.pop("candidate_id")
+        page.update(sha256=straddled["sha256"], index_sha256=straddled["index_sha256"], offset=4095)
+        across_blocks = call_mcp_tool(process, "chem_compute_call_tool", request, 15)["result"]
+        assert across_blocks["positions_angstrom"] == numbers[7:9].tolist()
     finally:
         process.terminate()
         process.communicate(timeout=10)
