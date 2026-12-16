@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .aimd_models import EXPORT_SCHEMA, SamplingOptions, SelectionOptions
 from .aimd_sampling import _analyze, frame_observables
+from .aimd_sampling_events import collect_pair_events, event_at, pair_geometry
 from .aimd_sampling_interface import InterfaceAnalysis, _distances, _indices
 from .aimd_trajectory import (
     _json,
@@ -102,11 +103,26 @@ def _selection(connection, metadata, request, feedback):
         request.observable == "volume_angstrom3"
         or request.interface is not None
         or request.local_environment is not None
+        or request.pair_event is not None
     )
     fields = "step, time_fs, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
     if varying:
         fields += ", structure"
     query = f"SELECT {fields} FROM frames WHERE step BETWEEN ? AND ? ORDER BY step"
+    event = request.pair_event
+    events = (
+        collect_pair_events(
+            connection.execute(query, request.sql_args()),
+            event,
+            metadata["symbols"],
+            metadata["pbc"],
+            request.converged_only,
+        )
+        if event is not None
+        else []
+    )
+    event_times = [item["time_fs"] for item in events]
+    event_block = 0
     sampling = None
     if request.minimum_spacing_fs is None:
         analysis = SamplingOptions(
@@ -115,6 +131,7 @@ def _selection(connection, metadata, request, feedback):
             interface=request.interface,
             observable=request.observable,
             maximum_lag_frames=request.maximum_lag_frames,
+            scf_policy="converged_only" if request.converged_only else "exclude_failed",
         )
         estimate = _analyze(
             metadata, analysis, connection.execute(query, request.sql_args()), varying
@@ -172,15 +189,28 @@ def _selection(connection, metadata, request, feedback):
     if novelty is not None:
         novelty *= np.sqrt(len(descriptor_species))
     retry_candidates = defaultdict(list)
+    reset_interface = False
     for row in connection.execute(query, request.sql_args()):
         time = row["time_fs"]
         step = row["step"]
-        if request.converged_only and row["scf"] != "converged":
+        invalid_scf = row["scf"] not in {"unknown", "converged"} or (
+            request.converged_only and row["scf"] != "converged"
+        )
+        if row["gap_before"] or time is None or invalid_scf:
+            event_block += 1
+        if invalid_scf:
             omitted["scf_not_verified"] += 1
+            reset_interface = True
             continue
         if time is None:
             omitted["missing_time"] += 1
+            reset_interface = True
             continue
+        event_context = (
+            event_at(events, event_times, time, event_block, event.before_fs, event.after_fs)
+            if event
+            else None
+        )
         cell = None
         if varying:
             structure = json.loads(row["structure"])
@@ -195,9 +225,13 @@ def _selection(connection, metadata, request, feedback):
                     cell,
                     step,
                     time,
-                    reset=bool(row["gap_before"]),
+                    reset=bool(row["gap_before"]) or reset_interface,
                 )
             )
+        reset_interface = False
+        if event is not None and event_context is None:
+            omitted["outside_pair_event_window"] += 1
+            continue
         retry = feedback is not None and step in feedback["retries"]
         if feedback and (
             step in feedback["accepted"] or (step in feedback["history"] and not retry)
@@ -246,11 +280,19 @@ def _selection(connection, metadata, request, feedback):
             omitted["spacing"] += 1
             continue
         previous_time = time
+        sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
+        if event_context is not None:
+            distance, image = pair_geometry(structure, event.atoms, metadata["pbc"])
+            sample["pair_event"] = {
+                **event_context,
+                "selected_distance_angstrom": distance,
+                "selected_second_atom_image_shift": image,
+                "relative_time_fs": time - event_context["time_fs"],
+            }
+        if descriptor_species:
+            sample["environment_descriptor_angstrom"] = descriptor
         for key in keys:
             eligible[key] += 1
-            sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
-            if descriptor_species:
-                sample["environment_descriptor_angstrom"] = descriptor
             if retry:
                 retry_candidates[key].append(sample)
                 continue
@@ -303,6 +345,7 @@ def _selection(connection, metadata, request, feedback):
         spacing_basis="conditional_autocorrelation" if sampling else "caller_declared",
         sampling=sampling,
         selected=selected,
+        pair_event_count=len(events) if event is not None else None,
         environment_descriptor_species=descriptor_species or None,
         omitted=dict(omitted),
         strata=[

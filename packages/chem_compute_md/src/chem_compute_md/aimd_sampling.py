@@ -8,12 +8,14 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
+from ase import units
+from ase.data import atomic_masses, atomic_numbers
 
 from .aimd_models import SamplingOptions
 from .aimd_sampling_interface import InterfaceAnalysis
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
 
-PROFILE = "chem.compute.md.aimd-sampling.v1"
+PROFILE = "chem.compute.md.aimd-sampling.v2"
 OBSERVABLE_UNITS = dict(
     temperature_k="K",
     potential_ev="eV",
@@ -26,6 +28,10 @@ OBSERVABLE_UNITS = dict(
     hydrostatic_pressure_from_stress_gpa="GPa",
     reported_hydrostatic_pressure_gpa="GPa",
     reported_thermodynamic_pressure_gpa="GPa",
+    mass_density_g_cm3="g/cm^3",
+    velocity_kinetic_ev="eV",
+    velocity_temperature_k="K",
+    velocity_total_ev="eV",
 )
 
 
@@ -181,8 +187,16 @@ def analyze_aimd_trajectory(
             raise ValueError("trajectory has no committed frames")
         needs_geometry = (
             request.interface is not None
-            or request.observable == "volume_angstrom3"
+            or request.observable
+            in {
+                "volume_angstrom3",
+                "mass_density_g_cm3",
+                "velocity_temperature_k",
+                "velocity_total_ev",
+            }
             or request.ensemble == "NPT"
+            or request.nve_kinetic_source == "velocities"
+            or request.kinetic_degrees_of_freedom is not None
         )
         fields = "step, time_fs, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
         if needs_geometry:
@@ -196,6 +210,16 @@ def analyze_aimd_trajectory(
 
 def _analyze(metadata, request, rows, geometry):
     natoms = len(metadata["symbols"])
+    masses = np.array([atomic_masses[atomic_numbers[symbol]] for symbol in metadata["symbols"]])
+    for atom, mass in request.mass_overrides_amu.items():
+        if atom >= natoms:
+            raise ValueError("mass override index is outside the trajectory")
+        masses[atom] = mass
+    dof = request.kinetic_degrees_of_freedom
+    if dof is not None and dof > 3 * natoms:
+        raise ValueError("kinetic degrees of freedom exceed 3N")
+    total_mass_density_factor = float(masses.sum() * units._amu * 1e27)
+    kinetic_masses = masses * (0.5 / units.fs**2)
     interface = (
         InterfaceAnalysis(request.interface, metadata["symbols"], metadata["pbc"])
         if request.interface
@@ -208,6 +232,8 @@ def _analyze(metadata, request, rows, geometry):
     }.get(request.ensemble)
     if request.ensemble in {"NVT", "NPT"} and not request.extended_energy_applicable:
         drift_key = None
+    if request.ensemble == "NVE" and request.nve_kinetic_source == "velocities":
+        drift_key = "velocity_total_ev"
     moments = {name: _Moments() for name in OBSERVABLE_UNITS}
     block = _Moments()
     correlation = _Correlation(request.maximum_lag_frames)
@@ -216,6 +242,9 @@ def _analyze(metadata, request, rows, geometry):
     n, force_frames, gaps, variable_cell = 0, 0, 0, None
     time_observations = 0
     initial_cell, scf = None, Counter()
+    last_cell, volume = None, None
+    excluded = 0
+    reset_interface = False
 
     def finish_block(stats):
         nonlocal drift, drift_blocks
@@ -227,6 +256,17 @@ def _analyze(metadata, request, rows, geometry):
 
     for row in rows:
         step, time = row["step"], row["time_fs"]
+        scf[row["scf"]] += 1
+        if row["scf"] not in {"unknown", "converged"} or (
+            request.scf_policy == "converged_only" and row["scf"] != "converged"
+        ):
+            excluded += 1
+            finish_block(block)
+            block = _Moments()
+            correlation.end_block()
+            reset_interface = True
+            previous_step, previous_time = None, None
+            continue
         break_before = bool(row["gap_before"]) and previous_step is not None
         if break_before:
             gaps += 1
@@ -248,9 +288,21 @@ def _analyze(metadata, request, rows, geometry):
             cell = structure["cell_angstrom"]
             if initial_cell is None:
                 initial_cell, variable_cell = cell, False
-            elif not variable_cell:
+            elif not variable_cell and cell != initial_cell:
                 variable_cell = not np.allclose(cell, initial_cell, rtol=0, atol=2e-6)
-        values = frame_observables(thermo, float(np.linalg.det(cell)) if cell is not None else None)
+            if cell != last_cell:
+                volume = float(np.linalg.det(cell))
+                last_cell = cell
+        values = frame_observables(thermo, volume)
+        if volume is not None and all(metadata["pbc"]):
+            values["mass_density_g_cm3"] = total_mass_density_factor / volume
+        if geometry and (velocities := structure.get("velocities_angstrom_per_fs")) is not None:
+            kinetic = float(np.dot(kinetic_masses, np.square(velocities).sum(axis=1)))
+            values["velocity_kinetic_ev"] = kinetic
+            if dof is not None:
+                values["velocity_temperature_k"] = 2 * kinetic / (dof * units.kB)
+            if values["potential_ev"] is not None:
+                values["velocity_total_ev"] = values["potential_ev"] + kinetic
         if interface is not None:
             values.update(
                 interface.frame(
@@ -258,7 +310,7 @@ def _analyze(metadata, request, rows, geometry):
                     cell,
                     step,
                     time,
-                    reset=break_before,
+                    reset=break_before or reset_interface,
                 )
             )
         for key, stats in moments.items():
@@ -280,9 +332,11 @@ def _analyze(metadata, request, rows, geometry):
         last, previous_step, previous_time = step, step, time
         n += 1
         time_observations += int(time is not None)
-        scf[row["scf"]] += 1
+        reset_interface = False
         force_frames += row["has_forces"]
     if not n:
+        if excluded:
+            raise ValueError("analysis window contains no frames meeting the SCF evidence policy")
         raise ValueError("analysis window contains no frames")
     finish_block(block)
     sampling = correlation.result(None if nonuniform else uniform_interval)
@@ -294,6 +348,20 @@ def _analyze(metadata, request, rows, geometry):
     )
     limit = request.max_abs_drift_ev_per_atom_ps
     temp_limit = request.temperature_tolerance_k
+    pressure = moments["reported_thermodynamic_pressure_gpa"]
+    density = moments["mass_density_g_cm3"]
+
+    def within(stats, target, tolerance):
+        if (
+            stats.n == n
+            and target is not None
+            and tolerance is not None
+            and not excluded
+            and not gaps
+        ):
+            return abs(stats.mean - target) <= tolerance
+        return None
+
     if variable_cell is None and first == metadata["first_step"] and last == metadata["last_step"]:
         variable_cell = metadata["variable_cell"]
     return dict(
@@ -303,6 +371,7 @@ def _analyze(metadata, request, rows, geometry):
         settings=request.model_dump(mode="json"),
         source_segments=metadata["segments"],
         frames=n,
+        excluded_scf_frames=excluded,
         first_step=first,
         last_step=last,
         discontinuities=gaps,
@@ -315,11 +384,8 @@ def _analyze(metadata, request, rows, geometry):
             temperature_target_applicable=request.ensemble in {"NVT", "NPT"},
             mean_temperature_offset_k=mean_offset,
             temperature_within_limit=(
-                abs(mean_offset) <= temp_limit
-                if mean_offset is not None
-                and temp_limit is not None
-                and request.ensemble in {"NVT", "NPT"}
-                and temperature.n == n
+                within(temperature, request.target_temperature_k, temp_limit)
+                if request.ensemble in {"NVT", "NPT"}
                 else None
             ),
             drift_energy=drift_key,
@@ -331,11 +397,27 @@ def _analyze(metadata, request, rows, geometry):
                 and limit is not None
                 and drift_blocks == 1
                 and gaps == 0
+                and not excluded
                 and time_observations == n
                 and moments[drift_key].n == n
                 else None
             ),
             pressure_equilibration="not_evaluated",
+            velocity_temperature_mean_within_limit=(
+                within(moments["velocity_temperature_k"], request.target_temperature_k, temp_limit)
+                if request.ensemble in {"NVT", "NPT"}
+                else None
+            ),
+            pressure_mean_within_limit=within(
+                pressure, request.target_pressure_gpa, request.pressure_tolerance_gpa
+            ),
+            density_mean_within_limit=within(
+                density, request.target_density_g_cm3, request.density_tolerance_g_cm3
+            ),
+            kinetic_degrees_of_freedom=dof,
+            velocity_temperature_basis="cartesian_lab_velocities_with_declared_dof"
+            if dof is not None
+            else None,
         ),
         sampling=dict(observable=request.observable, **sampling),
         interface=interface.result() if interface is not None else None,

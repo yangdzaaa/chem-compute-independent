@@ -37,6 +37,7 @@ class SourceFrame:
     calculation_mode: str = "unknown"
     stress: np.ndarray | None = None
     stress_source: str | None = None
+    velocities: np.ndarray | None = None
 
 
 def _number(text: str) -> float:
@@ -216,6 +217,23 @@ def _indexed_csv(path, header, *, growing):
 
 def _attach_indexed_evidence(frame, segment, companions):
     step = frame.native_step
+    if "velocity" in companions:
+        row = companions["velocity"].frame_at(step, segment.allow_partial_tail)
+        if row is None:
+            raise ValueError(f"missing velocity at saved step {step}")
+        _, symbols, vectors, metadata = row
+        if symbols != frame.symbols:
+            raise ValueError("velocity atom order disagrees with the trajectory")
+        if "time" not in metadata:
+            raise ValueError("velocity companion requires an explicit physical time")
+        frame.time_fs = _check_time(frame.time_fs, _number(metadata["time"]))
+        factor = {
+            "angstrom/fs": 1.0,
+            "angstrom/ps": 0.001,
+            "bohr/atomic_time": units.Bohr / (units.AUT / units.fs),
+            "m/s": 1e-5,
+        }[segment.velocity_unit]
+        frame.velocities = vectors * factor
     if "time" in companions:
         row = companions["time"].frame_at(step, segment.allow_partial_tail)
         if row is None:
@@ -597,6 +615,9 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
     try:
         companions = {}
         growing = segment.allow_partial_tail
+        if segment.velocity_path is not None:
+            path = segment.velocity_path
+            companions["velocity"] = _Companion(_cp2k_xyz(path, growing=growing), path)
         for role, columns in (
             ("time", ["step", "time_fs"]),
             ("stress", ["step", "time_fs", "xx", "yy", "zz", "yz", "xz", "xy"]),

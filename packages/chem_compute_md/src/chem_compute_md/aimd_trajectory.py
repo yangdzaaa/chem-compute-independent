@@ -30,6 +30,7 @@ UNITS = dict(
     temperature="K",
     stress="eV/angstrom^3",
     pressure="GPa",
+    velocities="angstrom/fs",
     stress_sign="tensile_positive",
     stress_order=["xx", "yy", "zz", "yz", "xz", "xy"],
 )
@@ -86,6 +87,7 @@ def _check_store(connection: sqlite3.Connection, *, allow_create: bool = False) 
     connection.execute("""
         CREATE TABLE atom_identity (id INTEGER PRIMARY KEY CHECK (id=1), symbols TEXT, pbc TEXT)
     """)
+    connection.execute("CREATE INDEX frames_by_segment ON frames(segment, step)")
 
 
 def _create_store_exclusively(path: Path) -> None:
@@ -256,6 +258,18 @@ def _check_overlap(old, incoming: SourceFrame, pbc) -> None:
         raise ValueError("overlap stress differs")
     if "unknown" not in (old["scf"], incoming.scf_status) and old["scf"] != incoming.scf_status:
         raise ValueError("overlap SCF evidence disagrees")
+    old_velocity = structure.get("velocities_angstrom_per_fs")
+    if (
+        old_velocity is not None
+        and incoming.velocities is not None
+        and not np.allclose(
+            old_velocity,
+            incoming.velocities,
+            rtol=0,
+            atol=1e-6,
+        )
+    ):
+        raise ValueError("overlap velocities differ")
 
 
 def _insert(connection, index: int, step: int, frame: SourceFrame, gap: bool) -> None:
@@ -265,6 +279,8 @@ def _insert(connection, index: int, step: int, frame: SourceFrame, gap: bool) ->
         "stress_ev_per_angstrom3": frame.stress.tolist() if frame.stress is not None else None,
         "stress_source": frame.stress_source,
     }
+    if frame.velocities is not None:
+        structure["velocities_angstrom_per_fs"] = frame.velocities.tolist()
     force_blob = (
         frame.forces.astype("<f8", copy=False).tobytes() if frame.forces is not None else None
     )
@@ -570,10 +586,14 @@ def _replace_open_segment(connection, index, segment):
         lost_stress = previous.get(stress_key) is not None and previous[stress_key] != frame.get(
             stress_key
         )
-        if lost_fields or lost_forces or lost_scf or lost_stress:
+        velocity_key = "velocities_angstrom_per_fs"
+        lost_velocity = previous.get(velocity_key) is not None and previous[
+            velocity_key
+        ] != frame.get(velocity_key)
+        if lost_fields or lost_forces or lost_scf or lost_stress or lost_velocity:
             raise TrajectorySourceError(
                 "tail_prefix_changed",
-                "rewritten tail changed committed electronic evidence",
+                "rewritten tail changed committed frame evidence",
                 path=segment.path,
                 step=old["native_step"],
             )

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -125,6 +126,8 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
 
     async def run():
         async with _router(project) as client:
+            servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
             schema = await client.call_tool(
                 "chem_compute_list_tools", dict(server="md-analysis", detail="full", tool=TOOL)
             )
@@ -139,6 +142,9 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 "bind",
             }
             assert description["$defs"]["Segment"]["additionalProperties"] is False
+            assert "velocity_unit" in description["$defs"]["Segment"]["properties"]
+            assert "pair_event" in description["$defs"]["SelectionOptions"]["properties"]
+            assert "check_integrity" in description["$defs"]["Inspect"]["properties"]
 
             denied = await _call(client, project, "ingest", store_path="run.db", segments=segments)
             assert denied["status"] != "ok"
@@ -320,7 +326,7 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             assert loaded[0]["stress"][3] == pytest.approx(-0.3 / 160.21766208)
             from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 
-            example = skill_example("chem-md-real-compute-runbook", TOOL)
+            example = skill_example("chem-md-real-compute-runbook", TOOL, case="feedback")
             request = example["request"]
             assert request["operation"] == "select"
             assert not example.get("execute")
@@ -356,6 +362,105 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 feedback=dict(feedback, retry_steps=[selected["frames"][0]["step"]]),
             )
             assert "without accepted labels" in accepted_retry["result"]["message"]
+            second = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    store_path="run.db",
+                    options=request["options"],
+                    feedback=feedback,
+                    destination="selected-2",
+                    execute=True,
+                )
+            )
+            successful, failed = second["frames"]
+            second_bind = await _call(
+                client,
+                project,
+                "bind",
+                **(
+                    spec
+                    | dict(
+                        selection_manifest_path="selected-2/manifest.json",
+                        selection_manifest_sha256=second["manifest_sha256"],
+                    )
+                ),
+                labels=[
+                    dict(loc, frame_id=successful["frame_id"], source_to_label_atom_index=[0]),
+                    dict(loc, frame_id=failed["frame_id"], source_to_label_atom_index=[1]),
+                ],
+                mlp_backfill=dict(
+                    split="train",
+                    energy_reference="vasp-electronic-free-energy",
+                    previous_manifest_path="training/manifest.json",
+                    previous_manifest_sha256=trained["manifest_sha256"],
+                ),
+                destination="training-2",
+                execute=True,
+            )
+            assert second_bind["status"] == "partial"
+            second_training = second_bind["result"]
+            assert second_training["accepted_count"] == 1
+            assert second_training["rejected"][0]["frame_id"] == failed["frame_id"]
+            assert not (project / "training-2" / failed["filename"]).exists()
+            third = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    store_path="run.db",
+                    options=request["options"],
+                    feedback=dict(
+                        selection_manifest_path="selected-2/manifest.json",
+                        selection_manifest_sha256=second["manifest_sha256"],
+                        training_manifest_path="training-2/manifest.json",
+                        training_manifest_sha256=second_training["manifest_sha256"],
+                        split="train",
+                        retry_steps=[failed["step"]],
+                    ),
+                    destination="selected-3",
+                    execute=True,
+                )
+            )
+            assert third["feedback"]["selected_retry_steps"] == [failed["step"]]
+            third_bind = await _call(
+                client,
+                project,
+                "bind",
+                **(
+                    spec
+                    | dict(
+                        selection_manifest_path="selected-3/manifest.json",
+                        selection_manifest_sha256=third["manifest_sha256"],
+                    )
+                ),
+                labels=[dict(loc, frame_id=failed["frame_id"], source_to_label_atom_index=[0])],
+                mlp_backfill=dict(
+                    split="train",
+                    energy_reference="vasp-electronic-free-energy",
+                    previous_manifest_path="training-2/manifest.json",
+                    previous_manifest_sha256=second_training["manifest_sha256"],
+                ),
+                destination="training-3",
+                execute=True,
+            )
+            third_training = third_bind["result"]
+            assert third_training["accepted_count"] == 1
+            for folder, receipt, row in (
+                ("training-2", second_training, successful),
+                ("training-3", third_training, failed),
+            ):
+                item = receipt["mlp_bindings"][row["filename"]]
+                readback = labeled_frames_from_extxyz(
+                    (project / folder / row["filename"]).read_text(),
+                    item["source"]["source_sha256"],
+                    [item],
+                )
+                assert (
+                    readback[0]["trajectory_id"] == "mother-1" and readback[0]["split"] == "train"
+                )
+                assert readback[0]["frame_id"] == row["frame_id"]
             for split, reason in (
                 ("test", "different MLP split"),
                 ("train", "previous MLP iteration"),
@@ -497,21 +602,67 @@ def test_aimd_vasp_mcp_truncated_restart_and_concurrent_recovery(tmp_path):
 
 def test_aimd_long_mcp_reply_and_warm_hash_check(tmp_path):
     project = tmp_path.resolve()
-    source = project / "long.xyz"
-    count = 20_000
-    _cp2k(source, range(count))
+    first, source = project / "first.xyz", project / "restart.xyz"
+    tail, pressure = project / "tail.xyz", project / "tail-pressure.csv"
+    half = 50_000
+    _cp2k(first, range(half))
+    _cp2k(source, range(half + 1))
+    _cp2k(tail, range(4))
+    pressure.write_text("step,time_fs,pressure\n0,0,1000\n1,1,1000\n2,2,1000\n")
+    base = [
+        _segment(first, last=half - 1),
+        _segment(source, last=half, step_offset=half - 1, time_offset_fs=half - 1),
+    ]
+    suffix = _segment(
+        tail,
+        last=3,
+        step_offset=2 * half - 1,
+        time_offset_fs=2 * half - 1,
+        pressure_path=pressure.name,
+        pressure_unit="bar",
+        pressure_kind="thermodynamic",
+    )
 
     async def run():
         async with _router(project) as client:
-            args = dict(
-                store_path="long.db", segments=[_segment(source, last=count - 1)], execute=True
-            )
+            args = dict(store_path="long.db", segments=base, execute=True)
             cold = _ok(await _call(client, project, "ingest", **args))
             warm = _ok(await _call(client, project, "ingest", **args))
+            assert cold["frame_count"] == warm["frame_count"] == 100_000
+            assert warm["cached_segments"] == 2 and warm["files_written"] is False
+            partial = await _call(
+                client,
+                project,
+                "ingest",
+                **dict(args, start_segment=2, segments=[dict(suffix, allow_partial_tail=True)]),
+            )
+            assert partial["status"] == "partial"
+            assert partial["result"]["pending_tail"]["code"] == "incomplete_companion_tail"
+            with pressure.open("a") as handle:
+                handle.write("3,3,1000\n")
+            sealed = _ok(
+                await _call(
+                    client, project, "ingest", **dict(args, start_segment=2, segments=[suffix])
+                )
+            )
+            assert sealed["frame_count"] == 100_003 and sealed["committed_segments_updated"] == 1
             result = _ok(await _call(client, project, "analyze", store_path="long.db"))
-            assert cold["frame_count"] == warm["frame_count"] == result["frames"] == count
-            assert warm["cached_segments"] == 1 and warm["files_written"] is False
-            assert len(json.dumps(result).encode()) < 5000
+            assert result["frames"] == 100_003
+            assert result["observables"]["reported_thermodynamic_pressure_gpa"] == dict(
+                observations=3, mean=pytest.approx(0.1), sample_sd=0
+            )
+            assert len(json.dumps(result).encode()) < 6000
+            selected = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    store_path="long.db",
+                    options=dict(minimum_spacing_fs=25, per_stratum=5, seed=11),
+                )
+            )
+            assert selected["selected_frame_count"] == 5
+            assert len(json.dumps(selected).encode()) < 5000
             old = source.stat()
             with source.open("r+b") as handle:
                 offset = source.stat().st_size - len(b"H 3 0 0\n")
@@ -520,6 +671,103 @@ def test_aimd_long_mcp_reply_and_warm_hash_check(tmp_path):
             os.utime(source, ns=(old.st_atime_ns, old.st_mtime_ns))
             stale = await _call(client, project, "analyze", store_path="long.db")
             assert stale["result"]["blockers"] == ["committed_source_changed"]
+
+    asyncio.run(run())
+
+
+def test_aimd_skill_velocity_health_and_index_recovery(tmp_path):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    _cp2k(project / "run-pos.xyz", range(3))
+    velocity = project / "run-vel.xyz"
+    velocity.write_text("".join(f"1\ni={step}, time={step}\nH 10 0 0\n" for step in range(3)))
+    (project / "pressure.csv").write_text("step,time_fs,pressure\n0,0,1000\n1,1,1000\n2,2,1000\n")
+    interface = project / "interface.xyz"
+    interface.write_text(
+        "".join(
+            f"2\ni={step}, time={step}, E=-2\nO 0 0 0\nH {distance} 0 0\n"
+            for step, distance in enumerate((2.4, 5.8, 5.7, 2.4))
+        )
+    )
+    cases = {
+        case: skill_example("chem-md-real-compute-runbook", TOOL, case=case)
+        for case in ("ingest-velocity", "npt-health", "pair-neighborhood")
+    }
+    assert cases["ingest-velocity"]["request"]["operation"] == "ingest"
+    assert cases["npt-health"]["request"]["operation"] == "analyze"
+
+    async def invoke(client, case, *, store=None):
+        example = cases[case]
+        arguments = {**example, "project_root": str(project)}
+        if store is not None:
+            arguments["request"] = {**example["request"], "store_path": store}
+        reply = await client.call_tool(
+            "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=arguments)
+        )
+        return reply.structuredContent
+
+    async def run():
+        async with _router(project) as client:
+            original = velocity.read_text()
+            velocity.write_text(original.replace("i=1, time=1", "i=1, time=1.25"))
+            invalid = await invoke(client, "ingest-velocity")
+            assert "companion time differs" in invalid["result"]["error"]["message"]
+            velocity.write_text(original)
+            assert _ok(await invoke(client, "ingest-velocity"))["frame_count"] == 3
+            frame = _ok(await _call(client, project, "frame", store_path="run.db", step=1))
+            assert frame["velocities_angstrom_per_fs"] == [[0.01, 0.0, 0.0]]
+            health = _ok(await invoke(client, "npt-health"))
+            assert health["schema_version"] == "chem.compute.md.aimd-sampling.v2"
+            assert health["ensemble_health"]["pressure_mean_within_limit"] is True
+            assert health["ensemble_health"]["drift_energy"] is None
+            from ase import units
+            from ase.data import atomic_masses
+
+            energy = 0.5 * atomic_masses[1] * (0.01 / units.fs) ** 2
+            assert health["observables"]["velocity_temperature_k"]["mean"] == pytest.approx(
+                2 * energy / (3 * units.kB)
+            )
+            assert health["observables"]["mass_density_g_cm3"]["mean"] == pytest.approx(
+                atomic_masses[1] * units._amu * 1e27 / 512
+            )
+            with sqlite3.connect(project / "run.db") as connection:
+                connection.execute("PRAGMA writable_schema=ON")
+                connection.execute(
+                    "UPDATE sqlite_schema SET sql=? WHERE name='frames_by_segment'",
+                    (
+                        "CREATE INDEX frames_by_segment ON frames(segment, native_step, source_frame)",
+                    ),
+                )
+            corrupted = await _call(
+                client, project, "inspect", store_path="run.db", check_integrity=True
+            )
+            assert corrupted["result"]["integrity"] == "failed", corrupted
+            assert (
+                _ok(await invoke(client, "ingest-velocity", store="rebuilt.db"))["frame_count"] == 3
+            )
+            checked = _ok(
+                await _call(
+                    client, project, "inspect", store_path="rebuilt.db", check_integrity=True
+                )
+            )
+            assert checked["integrity"] == "ok"
+            rebuilt = _ok(await invoke(client, "npt-health", store="rebuilt.db"))
+            assert rebuilt["observables"] == health["observables"]
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="interface.db",
+                    segments=[_segment(interface, last=3)],
+                    execute=True,
+                )
+            )
+            selected = _ok(await invoke(client, "pair-neighborhood"))
+            assert selected["pair_event_count"] == 2
+            assert [item["step"] for item in selected["frames"]] == [0, 1, 2, 3]
+            assert selected["frames"][1]["pair_event"]["second_atom_image_shift"] == [-1, 0, 0]
 
     asyncio.run(run())
 

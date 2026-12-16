@@ -54,6 +54,11 @@ class Segment(BaseModel):
     pressure_kind: Literal["hydrostatic_stress", "thermodynamic"] | None = None
     trajectory_id: str | None = Field(default=None, min_length=1, max_length=256)
     force_path: Path | None = None
+    velocity_path: Path | None = Field(
+        default=None,
+        description="Step-indexed XYZ with i=, time= and ordered species. Valid for either engine.",
+    )
+    velocity_unit: Literal["angstrom/fs", "angstrom/ps", "bohr/atomic_time", "m/s"] | None = None
     cell_path: Path | None = None
     fixed_cell_angstrom: list[tuple[float, float, float]] | None = Field(
         default=None, min_length=3, max_length=3, description="Three Cartesian row vectors in Å."
@@ -73,6 +78,8 @@ class Segment(BaseModel):
 
     @model_validator(mode="after")
     def check_format(self) -> Segment:
+        if (self.velocity_path is None) != (self.velocity_unit is None):
+            raise ValueError("velocity_path and velocity_unit must be declared together")
         if self.stress_path is not None and (self.stress_unit is None or self.stress_sign is None):
             raise ValueError("stress CSV requires explicit stress_unit and stress_sign")
         if self.stress_path is None and (
@@ -108,6 +115,7 @@ class Segment(BaseModel):
                 "path",
                 "thermo_path",
                 "force_path",
+                "velocity_path",
                 "cell_path",
                 "log_path",
                 "time_path",
@@ -170,6 +178,14 @@ class SamplingOptions(SamplingWindow):
     temperature_tolerance_k: float | None = Field(default=None, ge=0)
     max_abs_drift_ev_per_atom_ps: float | None = Field(default=None, ge=0)
     extended_energy_applicable: bool = False
+    scf_policy: Literal["exclude_failed", "converged_only"] = "exclude_failed"
+    kinetic_degrees_of_freedom: int | None = Field(default=None, ge=1)
+    nve_kinetic_source: Literal["reported", "velocities"] = "reported"
+    mass_overrides_amu: dict[int, float] = Field(default_factory=dict)
+    target_pressure_gpa: float | None = None
+    pressure_tolerance_gpa: float | None = Field(default=None, ge=0)
+    target_density_g_cm3: float | None = Field(default=None, gt=0)
+    density_tolerance_g_cm3: float | None = Field(default=None, ge=0)
     observable: Literal[
         "temperature_k",
         "potential_ev",
@@ -179,9 +195,27 @@ class SamplingOptions(SamplingWindow):
         "surface_coordination_sum",
         "interfacial_water_count",
         "volume_angstrom3",
+        "mass_density_g_cm3",
+        "velocity_temperature_k",
+        "velocity_total_ev",
+        "reported_thermodynamic_pressure_gpa",
     ] = "potential_ev"
     maximum_lag_frames: int = Field(default=128, ge=4, le=4096)
     interface: InterfaceOptions | None = None
+
+    @model_validator(mode="after")
+    def check_ensemble_targets(self) -> SamplingOptions:
+        for target, tolerance in (
+            (self.target_pressure_gpa, self.pressure_tolerance_gpa),
+            (self.target_density_g_cm3, self.density_tolerance_g_cm3),
+        ):
+            if target is None and tolerance is not None:
+                raise ValueError("pressure and density tolerances require a corresponding target")
+            if target is not None and self.ensemble != "NPT":
+                raise ValueError("pressure and density target checks require NPT")
+        if any(index < 0 or mass <= 0 for index, mass in self.mass_overrides_amu.items()):
+            raise ValueError("mass overrides require zero-based indices and positive masses")
+        return self
 
 
 class LocalEnvironment(BaseModel):
@@ -190,6 +224,25 @@ class LocalEnvironment(BaseModel):
     centers: list[int] = Field(min_length=1, max_length=1024)
     neighbors: list[int] = Field(min_length=1, max_length=10000)
     cutoff_angstrom: float = Field(gt=0)
+
+
+class PairEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    atoms: tuple[int, int] = Field(description="Two distinct zero-based atom indices.")
+    enter_angstrom: float = Field(gt=0)
+    leave_angstrom: float = Field(gt=0)
+    before_fs: float = Field(ge=0)
+    after_fs: float = Field(ge=0)
+    direction: Literal["enter", "leave", "both"] = "both"
+
+    @model_validator(mode="after")
+    def check_pair(self) -> PairEvent:
+        if min(self.atoms) < 0 or self.atoms[0] == self.atoms[1]:
+            raise ValueError("pair event requires distinct zero-based atom indices")
+        if self.enter_angstrom >= self.leave_angstrom:
+            raise ValueError("pair event exit threshold must exceed entry threshold")
+        return self
 
 
 class SelectionOptions(SamplingWindow):
@@ -216,6 +269,7 @@ class SelectionOptions(SamplingWindow):
         description="Minimum RMS distance between selected per-species mean nearest-neighbor descriptors.",
     )
     converged_only: bool = False
+    pair_event: PairEvent | None = None
 
     @model_validator(mode="after")
     def check_bins(self) -> SelectionOptions:
