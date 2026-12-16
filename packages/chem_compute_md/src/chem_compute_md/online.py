@@ -16,7 +16,16 @@ def validate_header(raw, pos, suffix, remaining):
 
 
 def growing_blocks(
-    path, atoms, chunk, interval, target, state, cursor, overlap=0, max_interval_ps=None
+    path,
+    atoms,
+    chunk,
+    interval,
+    target,
+    state,
+    cursor,
+    overlap=0,
+    max_interval_ps=None,
+    read_stats=None,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -41,6 +50,8 @@ def growing_blocks(
                 digest.update(part)
 
         advance(pos)
+        if read_stats is not None:
+            read_stats["hashed_prefix_bytes"] += pos
         if old and digest.hexdigest() != old["sha256"]:
             raise ValueError("trajectory prefix changed")
         with cls(str(p)) as stream:
@@ -50,6 +61,8 @@ def growing_blocks(
             for _ in range(overlap):
                 validate_header(headers, pos, p.suffix.lower(), limit - pos)
                 stream.read()
+                if read_stats is not None:
+                    read_stats["decoded_frames"] += 1
                 pos = stream._bytes_tell()
             frames = []
             while pos < limit:
@@ -58,6 +71,8 @@ def growing_blocks(
                     frame = stream.read()
                 except (EOFError, StopIteration, OSError):
                     break
+                if read_stats is not None:
+                    read_stats["decoded_frames"] += 1
                 end = stream._bytes_tell()
                 if end > limit:
                     break

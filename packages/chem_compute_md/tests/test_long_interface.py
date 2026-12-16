@@ -90,7 +90,8 @@ def test_charge_resume_rejects_reverse_time_and_recovers(series, suffix):
     )
 
 
-def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_path):
+@pytest.mark.parametrize("growing", [False, True])
+def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_path, growing):
     import os
 
     import mdtraj as md
@@ -98,7 +99,7 @@ def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_pat
     args, write = series
     paths = [write(f"joint-{i}.xtc", range(i * 4, i * 4 + 4)) for i in range(3)]
     config = args | dict(sampling_tick_ps=0.25, max_interval_ps=0.25, joint_blocks=True)
-    density = config | dict(detail="density", stream_joint_residence=True)
+    density = config | dict(detail="density", stream_joint_residence=True, growing=growing)
     before = analyze_segments(paths, **density)
     with md.open(paths[1]) as stream:
         xyz, times, steps, boxes = stream.read()
@@ -114,6 +115,10 @@ def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_pat
     )
     full = analyze_segments(paths, **config)
     assert refreshed["rebuilt_changed_segments"]
+    assert refreshed["new_frames"] == 8
+    assert refreshed["recovery"]["reused_closed_segments"] == 1
+    assert refreshed["recovery"]["first_changed_segment"] == 1
+    assert refreshed["recovery"]["processed_segments"] == [1, 2]
     assert (
         refreshed["joint_elapsed"]["joint_occupied_time_fraction"]
         != (before["joint_elapsed"]["joint_occupied_time_fraction"])
@@ -125,6 +130,39 @@ def test_joint_density_changed_middle_segment_reconciles_to_full(series, tmp_pat
     assert [row["residence_survival"] for row in refreshed["joint_elapsed"]["joint_residence"]] == [
         row["residence_survival"] for row in full["joint_blocks"]["elapsed"]["joint_residence"]
     ]
+    truncated = analyze_segments(
+        paths[:1], resume_state=refreshed["resume_state"], rebuild_changed=True, **density
+    )
+    assert truncated["recovery"]["decoded_frames"] == 0
+    assert truncated["joint_elapsed"] == analyze_segments(paths[:1], **density)["joint_elapsed"]
+    readded = analyze_segments(paths, resume_state=truncated["resume_state"], **density)
+    assert readded["joint_elapsed"] == refreshed["joint_elapsed"]
+
+
+def test_absent_prefix_checkpoint_replays_and_reports_scope(series, monkeypatch):
+    import chem_compute_md.trajectory_stream as stream
+
+    args, write = series
+    paths = [write(f"limited-{i}.trr", range(i * 4, i * 4 + 4)) for i in range(3)]
+    monkeypatch.setattr(stream, "CHECKPOINT_BYTES", 1)
+    options = args | dict(
+        detail="density",
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="analytic"),
+        charge_segment_page=dict(offset=1, limit=2),
+    )
+    old = analyze_segments(paths, **options)
+    assert old["recovery"]["checkpoint_bytes"] == 0
+    assert [row["status"] for row in old["charge_segment_page"]["segments"]] == [
+        "checkpoint_unavailable",
+        "checkpoint_unavailable",
+    ]
+    write("limited-1.trr", range(4, 8))
+    replay = analyze_segments(
+        paths, **options, resume_state=old["resume_state"], rebuild_changed=True
+    )
+    assert replay["recovery"]["reason"] == "checkpoint_unavailable"
+    assert replay["recovery"]["processed_segments"] == [0, 1, 2]
+    assert replay["new_frames"] == 12
 
 
 def test_triclinic_replica_residence_at_nonuniform_times(series, tmp_path):

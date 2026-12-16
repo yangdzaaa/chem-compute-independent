@@ -1,18 +1,25 @@
 """Bounded raw XTC/TRR blocks with validated temporal joins."""
 
+import hashlib
+import json
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 
+CHECKPOINT_BYTES = 2 * 1024**2
 
-def _read(stream, count, atoms):
+
+def _read(stream, count, atoms, read_stats=None):
     xyz, t, s, box = stream.read(n_frames=count)[:4]
+    if read_stats is not None:
+        read_stats["decoded_frames"] += len(t)
     if len(t) != count or xyz.shape[1] != atoms or box is None or not np.isfinite(t).all():
         raise ValueError("incomplete frames, invalid periodic cell or atom count mismatch")
     return xyz, t.astype(float), s.astype(np.int64), box
 
 
-def _overlap(md, prior, current, t, atoms, chunk, step_interval):
+def _overlap(md, prior, current, t, atoms, chunk, step_interval, read=_read):
     # Re-read just the overlapping suffix. Avoid keeping all previous coordinates.
     matched = 0
     for path, offset, count, first, last in prior:
@@ -24,16 +31,16 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval):
                 while lo < hi:
                     mid = (lo + hi) // 2
                     previous.seek(mid)
-                    if _read(previous, 1, atoms)[1][0] < t:
+                    if read(previous, 1, atoms)[1][0] < t:
                         lo = mid + 1
                     else:
                         hi = mid
             previous.seek(lo)
             for i in range(lo, offset + count, chunk):
                 size = min(chunk, offset + count - i)
-                a = _read(previous, size, atoms)
+                a = read(previous, size, atoms)
                 try:
-                    b = _read(current, size, atoms)
+                    b = read(current, size, atoms)
                 except (ValueError, OSError, EOFError, RuntimeError) as exc:
                     raise ValueError("conflicting overlap or truncated restart") from exc
                 if any(
@@ -45,7 +52,7 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval):
     return matched
 
 
-def _check_tail(path, offset):
+def _check_tail(path, offset, read_stats=None):
     """An XDR index can silently stop at a damaged frame before EOF."""
     try:
         from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
@@ -59,6 +66,8 @@ def _check_tail(path, offset):
             stream.read()
         except (OSError, EOFError, StopIteration) as exc:
             raise ValueError(f"incomplete final frame in {source.name}") from exc
+        if read_stats is not None:
+            read_stats["decoded_frames"] += 1
         if stream._bytes_tell() != source.stat().st_size:
             raise ValueError(f"unread bytes after last indexed frame in {source.name}")
 
@@ -72,12 +81,14 @@ def blocks(
     history,
     prior=None,
     max_interval_ps=None,
+    read_stats=None,
 ):
     import mdtraj as md
 
     if not 1 <= chunk_frames <= 65536 or (step_interval is not None and step_interval < 1):
         raise ValueError("invalid chunk size or step interval")
     chunk = min(chunk_frames, max(1, 500000 // atoms))
+    read = partial(_read, read_stats=read_stats)
     previous = last_step = dt = None
     if prior:
         previous = history[-1][-1]
@@ -90,16 +101,16 @@ def blocks(
             count = len(f)
             if not count:
                 raise ValueError("empty segment")
-            _check_tail(path, f.offsets[-1])
-            first = _read(f, 1, atoms)[1][0]
+            _check_tail(path, f.offsets[-1], read_stats)
+            first = read(f, 1, atoms)[1][0]
             f.seek(0)
             overlap = 0
             if previous is not None and first <= previous:
-                overlap = _overlap(md, history, f, first, atoms, chunk, step_interval)
+                overlap = _overlap(md, history, f, first, atoms, chunk, step_interval, read)
             if overlap >= count:
                 raise ValueError("segment contributes no new frames")
             for i in range(overlap, count, chunk):
-                xyz, t, s, box = _read(f, min(chunk, count - i), atoms)
+                xyz, t, s, box = read(f, min(chunk, count - i), atoms)
                 if i == overlap:
                     first = t[0]
                 times = t if previous is None else np.r_[previous, t]
@@ -121,6 +132,8 @@ def blocks(
                 previous, last_step = t[-1], s[-1]
                 yield xyz, t, s, box
             history.append((path, overlap, count - overlap, float(first), float(previous)))
+            if read_stats is not None:
+                yield None
     if expected_last_step is not None and last_step != expected_last_step:
         raise ValueError("trajectory final step differs from requested step")
 
@@ -136,12 +149,14 @@ def _rolling(
     history,
     terminal_unchanged,
     max_interval_ps=None,
+    read_stats=None,
 ):
     import mdtraj as md
 
     from chem_compute_md.online import growing_blocks
 
     prior = state
+    read = partial(_read, read_stats=read_stats)
     dt = state.get("interval")
     previous = state.get("cursor", {}).get("time")
     last = state.get("last_step")
@@ -162,15 +177,15 @@ def _rolling(
             skip = 0
             if history:
                 with md.open(path, "r") as stream:
-                    start = _read(stream, 1, atoms)[1][0]
+                    start = read(stream, 1, atoms)[1][0]
                     if start <= previous:
                         stream.seek(0)
-                        skip = _overlap(md, history, stream, start, atoms, chunk, interval)
+                        skip = _overlap(md, history, stream, start, atoms, chunk, interval, read)
                         offset = skip
             prior = {"interval": dt, "last_step": last}
         cursor.clear()
         for batch in growing_blocks(
-            path, atoms, chunk, interval, None, prior, cursor, skip, max_interval_ps
+            path, atoms, chunk, interval, None, prior, cursor, skip, max_interval_ps, read_stats
         ):
             times = batch[1]
             if first is None:
@@ -198,6 +213,8 @@ def _rolling(
         if not count or (cursor["pending_bytes"] and i < len(paths) - 1):
             raise ValueError("empty segment or incomplete nonterminal frame")
         history.append((path, offset, count, first, previous))
+        if read_stats is not None:
+            yield None
     if target is not None and (last != target or cursor["pending_bytes"]):
         raise ValueError("incomplete production or pending tail")
 
@@ -265,14 +282,50 @@ def _integrate_joint(bins, area, widths, split, times, state, residence=None):
     state.update(integral=integral.tolist(), last_time=float(times[-1]), last=values[-1].tolist())
 
 
+def _charge_page(page, state, describe):
+    """Read frame-weighted moments from adjacent cumulative segment checkpoints."""
+    start = page["offset"]
+    stop = min(start + page["limit"], len(state["files"]))
+    rows = []
+    checkpoints = state["checkpoints"]
+
+    def boundary(index):
+        if index == len(state["files"]):
+            return state
+        if index == 0:
+            return {"selected": 0}
+        encoded = checkpoints.get(str(index))
+        return json.loads(encoded) if encoded is not None else None
+
+    before = boundary(start) if start < stop else None
+    for index in range(start, stop):
+        after = boundary(index + 1)
+        row = dict(index=index, path=state["files"][index][0], status="checkpoint_unavailable")
+        if before is not None and after is not None:
+            count = after["selected"] - before["selected"]
+            row.update(status="no_selected_frames", frames=count)
+            if count:
+                moments = np.asarray(after["charge"]["sum"])
+                if before["selected"]:
+                    moments -= np.asarray(before["charge"]["sum"])
+                row.update(status="ok", profile=describe(moments / count))
+        rows.append(row)
+        before = after
+    return dict(
+        total_segments=len(state["files"]),
+        next_offset=stop if stop < len(state["files"]) else None,
+        weighting="equal selected frames, excluding repeated restart frames",
+        segments=rows,
+    )
+
+
 def density(paths, topology, atoms, discard, stride, seed, state, options, project):
     """Resume over closed segments. Welford moments require storage only per bin."""
-    import hashlib
-    import json
     from copy import deepcopy
 
     chunk = options.pop("chunk_frames", 256)
     rebuild_changed = options.pop("rebuild_changed", False)
+    charge_page = options.pop("charge_segment_page", None)
     from chem_compute_md.online import observe, report
     from chem_compute_md.time_statistics import tick_indices
 
@@ -310,6 +363,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if joint_residence and not joint:
         raise ValueError("stream_joint_residence requires joint_blocks")
     charge_spec = options.get("charge_profile")
+    if charge_page is not None and (
+        charge_spec is None or charge_page["offset"] < 0 or not 1 <= charge_page["limit"] <= 32
+    ):
+        raise ValueError(
+            "charge_segment_page requires charge_profile, nonnegative offset and limit 1-32"
+        )
     species = options.get("species") or []
     hbonds = options.get("hbonds")
     shell = options.get("shell")
@@ -388,31 +447,47 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             rebuilt = True
     done = len(state.get("files", []))
     growing = options.get("growing", False)
-    changed = False
-    if (
-        rebuild_changed
-        and done
-        and not growing
-        and state.get("config") == config
-        and files[:done] != state["files"]
-    ):
-        state = {}
-        done = 0
-        changed = True
-    if (
+    if state and state["config"] != config:
+        raise ValueError("resume state does not match analysis settings")
+    old_files = state.get("files", [])
+    matching = 0
+    for old, current in zip(old_files, files, strict=False):
+        if old != current:
+            break
+        matching += 1
+    grows_in_place = (
         growing
-        and done
+        and done > 0
+        and matching == done - 1
+        and len(files) >= done
+        and files[matching][0] == old_files[matching][0]
+        and files[matching][1] >= old_files[matching][1]
         and (
-            done > len(files)
-            or files[: done - 1] != state["files"][:-1]
-            or files[done - 1][0] != state["files"][-1][0]
+            not rebuild_changed
+            or (
+                files[matching][1] > old_files[matching][1]
+                and files[matching][-2:] == old_files[matching][-2:]
+            )
         )
-    ):
-        raise ValueError("resume state differs from prior sources")
-    if state and (
-        state.get("config") != config or (not growing and files[:done] != state["files"])
-    ):
-        raise ValueError("resume state does not match closed segments or settings")
+    )
+    changed = matching < done and not grows_in_place
+    reason = "corrupt_state" if rebuilt else "cold"
+    checkpoints = dict(state.get("checkpoints", {}))
+    if changed:
+        if not rebuild_changed:
+            raise ValueError(
+                "resume state does not match closed segments; confirm sources before rebuilding"
+            )
+        done = max((int(i) for i in checkpoints if int(i) <= matching), default=0)
+        state = json.loads(checkpoints[str(done)]) if done else {}
+        reason = "changed_segments" if done == matching else "checkpoint_unavailable"
+        checkpoints = {key: value for key, value in checkpoints.items() if int(key) < done}
+    elif state:
+        reason = (
+            "growing_append"
+            if grows_in_place
+            else ("added_segments" if len(files) > done else "unchanged")
+        )
     history = [(str(paths[i]), *row) for i, row in enumerate(state.get("segments", []))]
     if not growing and len(history) != done:
         raise ValueError("invalid state segment count")
@@ -447,7 +522,58 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     last_observed = history[-1][-1] if history else None
     if growing:
         total = state.get("total", 0)
-    terminal_unchanged = growing and done > 0 and files[done - 1] == state["files"][-1]
+    read_stats = dict(decoded_frames=0, hashed_prefix_bytes=0)
+    checkpoint_size = sum(len(row) for row in checkpoints.values())
+
+    def snapshot():
+        summary = dict(
+            cursor=cursor,
+            total=total,
+            observables=stats,
+            segments=[row[1:] for row in history],
+            raw=raw,
+            selected=selected,
+            first_time=first,
+            last_step=last,
+            interval=dt,
+            mean=mean.tolist(),
+            m2=m2.tolist(),
+            pending=pending.tolist(),
+        )
+        if tick:
+            summary["elapsed"] = elapsed
+        if joint:
+            summary["joint"] = joint_state
+        if joint_residence:
+            summary["joint_residence"] = joint_spell_state
+        if solvent:
+            summary["solvent"] = solvent_state
+        if charge_spec is not None:
+            summary["charge"] = charge_state | dict(
+                block_mean=charge_mean.tolist(),
+                block_m2=charge_m2.tolist(),
+                block_pending=charge_pending.tolist(),
+            )
+        return summary
+
+    def save_checkpoint():
+        nonlocal checkpoint_size
+        key = str(len(history))
+        if (
+            not 0 < len(history) < len(files)
+            or key in checkpoints
+            or checkpoint_size >= CHECKPOINT_BYTES
+        ):
+            return
+        saved = json.dumps(snapshot(), separators=(",", ":"))
+        if checkpoint_size + len(saved) <= CHECKPOINT_BYTES:
+            checkpoints[key] = saved
+            checkpoint_size += len(saved)
+
+    terminal_unchanged = growing and done > 0 and not grows_in_place
+    if done and (not growing or terminal_unchanged):
+        cursor.update(state.get("cursor", {}))
+        save_checkpoint()
     reader = (
         _rolling(
             paths,
@@ -460,11 +586,19 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             history,
             terminal_unchanged,
             max_interval,
+            read_stats,
         )
         if growing
-        else blocks(paths[done:], atoms, chunk, interval, target, history, state, max_interval)
+        else blocks(
+            paths[done:], atoms, chunk, interval, target, history, state, max_interval, read_stats
+        )
     )
-    for xyz, t, s, box in reader:
+    reused_selected = selected
+    for batch in reader:
+        if batch is None:
+            save_checkpoint()
+            continue
+        xyz, t, s, box = batch
         last = int(s[-1])
         if first is None:
             first = float(t[0])
@@ -564,40 +698,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     count = selected // width
     if not count:
         raise ValueError("at least one complete density block required")
-    summary = dict(
-        cursor=cursor,
-        total=total,
-        observables=stats,
-        config=config,
-        files=files,
-        segments=[row[1:] for row in history],
-        raw=raw,
-        selected=selected,
-        first_time=first,
-        last_step=last,
-        interval=dt,
-        mean=mean.tolist(),
-        m2=m2.tolist(),
-        pending=pending.tolist(),
-    )
-    if tick:
-        summary["elapsed"] = elapsed
-    if joint:
-        summary["joint"] = joint_state
-    if joint_residence:
-        summary["joint_residence"] = joint_spell_state
-    if solvent:
-        summary["solvent"] = solvent_state
-    if charge_spec is not None:
-        charge_state.update(
-            block_mean=charge_mean.tolist(),
-            block_m2=charge_m2.tolist(),
-            block_pending=charge_pending.tolist(),
-        )
-        summary["charge"] = charge_state
-    summary["state_sha256"] = hashlib.sha256(
-        json.dumps(summary, sort_keys=True).encode()
-    ).hexdigest()
+    summary = dict(**snapshot(), config=config, files=files, checkpoints=checkpoints)
+    encoded_state = json.dumps(summary, sort_keys=True).encode()
+    summary["state_sha256"] = hashlib.sha256(encoded_state).hexdigest()
     result = dict(
         rebuilt_corrupt_state=rebuilt,
         rebuilt_changed_segments=changed,
@@ -609,6 +712,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         seed=seed,
         duplicates_removed=sum(r[1] for r in history),
         resume_state=summary,
+        recovery=dict(
+            reason=reason,
+            **read_stats,
+            reused_selected_frames=reused_selected,
+            reused_closed_segments=done - int(grows_in_place),
+            first_changed_segment=matching if changed else None,
+            processed_segments=list(range(done - int(grows_in_place), len(files))),
+            checkpoint_count=len(checkpoints),
+            checkpoint_bytes=checkpoint_size,
+            state_bytes=len(encoded_state) + len(', "state_sha256": ""') + 64,
+        ),
         scientific_qualification_passed=False,
         limitations="Concentrations use complete blocks. RDF and orientation include pending frames. SEM assumes independent blocks.",
     )
@@ -677,5 +791,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 else None
             )
         result["charge_profile"] = profile
+        if charge_page is not None:
+            result["charge_segment_page"] = _charge_page(
+                charge_page, summary, partial(describe_charge, charge_spec, charges, edges)
+            )
     report(stats, options, result)
     return result
