@@ -35,7 +35,7 @@ from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 6
+_REVISION = 7
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -49,6 +49,8 @@ _VIEW_FIELDS = {
     "expected_analysis_sha256",
     "expected_page_sha256",
     "max_output_bytes",
+    "candidate_offset",
+    "candidate_limit",
 }
 
 
@@ -106,6 +108,8 @@ class FeatureExplanation(_Record):
     interval_level: float = Field(default=0.95, gt=0, lt=1)
     local_sample_ids: list[str] = Field(default_factory=list, max_length=64)
     candidate_explanation: CandidateExplanation | None = None
+    candidate_offset: int = Field(default=0, ge=0, le=1000)
+    candidate_limit: int = Field(default=32, ge=1, le=128)
     replay_model: bool = False
     compact: bool = True
     detail_fold: int | Literal["train", "test"] | None = Field(
@@ -171,6 +175,12 @@ class FeatureExplanation(_Record):
             raise ValueError("missing_pinned_portable_artifact")
         if self.candidate_explanation and not (self.replay_model and self.expected_artifact_sha256):
             raise ValueError("candidate_explanation_requires_pinned_final_forest")
+        if (
+            self.candidate_explanation
+            and self.candidate_explanation.ranking
+            and self.scope != "training"
+        ):
+            raise ValueError("candidate_ranking_requires_training_scope")
         return self
 
 
@@ -259,6 +269,7 @@ class Effect:
     changed: object | None
     selected: bool
     fold: int | str = "all"
+    failure: str | None = None
 
 
 def explain_grouped_regression(raw, *, cache=None):
@@ -326,7 +337,12 @@ def _work_budget(batch, request, plans, count, columns):
     )
     resamples = (
         1
-        + contrasts * (permutation_modes + int(request.ablate))
+        + contrasts
+        * (
+            permutation_modes
+            + int(request.ablate)
+            + int(request.ablate and bool(request.permutation_repeats))
+        )
         + int(bool(request.negative_control_repeats))
     )
     estimated = sum(
@@ -343,6 +359,12 @@ def _work_budget(batch, request, plans, count, columns):
             else sum(len(m.samples) for m in candidate.feature_matrices)
         )
         estimated += count * batch.trees * 4
+        if candidate.ranking:
+            estimated += (
+                batch.trees * (len(plans[0].train) * columns + count)
+                + request.bootstrap_repeats * count
+            )
+            fits += 1
     return dict(
         estimated_work=estimated, max_work=request.max_work, max_fit_count=len(plans) * fits
     )
@@ -575,6 +597,12 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         )
         if request.scope == "out_of_fold" and leave_out_by:
             fold_report["held_out_category"] = getattr(held_rows[0], leave_out_by)
+            fold_report["descriptor_support"] = dict(
+                evaluated_rows=len(held_rows),
+                outside_marginal_rows=int(outside[plan.held].any(axis=1).sum()),
+                outside_selected_marginal_rows=int(outside_selected[plan.held].sum()),
+                scope="Training marginal ranges for this fold.",
+            )
         if conditioning is not None:
             fold_report.update(
                 conditional_exchange=conditional_exchange.coverage,
@@ -603,6 +631,25 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
                     )
                 )
         if request.replay_model:
+
+            def ranking_fit(ranking, vectors, train_indices=plan.train, training_median=baseline):
+                removed = set(ranking.removed_features)
+                if len(removed) != len(ranking.removed_features) or removed - set(names):
+                    raise ValueError("invalid_candidate_ranking_removed_features")
+                kept = [index for index, name in enumerate(names) if name not in removed]
+                if kept:
+                    reduced, selected_kept = fit_forest(
+                        batch, values[train_indices], targets[train_indices], kept
+                    )
+                    alternate = reduced.predict(np.array(list(vectors.values()))[:, selected_kept])
+                else:
+                    alternate = [training_median] * len(vectors)
+                return dict(zip(vectors, map(float, alternate), strict=True)), (
+                    request.bootstrap_repeats,
+                    request.interval_level,
+                    batch.seed,
+                )
+
             portable = check_portable(
                 raw,
                 batch,
@@ -615,6 +662,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
                 expected_pin=request.expected_artifact_sha256,
                 local=local,
                 candidates=request.candidate_explanation,
+                ranking_fit=ranking_fit,
             )
 
     elements = np.array([row.element if atomic_numbers.get(row.element) else "" for row in rows])
@@ -790,6 +838,7 @@ def _measure_effects(
             if column in model_positions
         ]
         affected = bool(affected_columns)
+        matched = None
         for kind, eligible, orders in designs:
             if kind == "conditional_permutation" and condition_indices.intersection(contrast):
                 continue
@@ -814,17 +863,42 @@ def _measure_effects(
                     plan.name,
                 )
             )
+            if kind == "permutation" and len(contrast) > 1:
+                matched = (eligible, deltas / request.permutation_repeats)
         if request.ablate:
             columns = sorted(available.difference(contrast))
-            if columns:
-                reduced, kept = fit_forest(batch, values[plan.train], targets[plan.train], columns)
-                prediction = reduced.predict(held_x[:, kept])
-            else:
-                prediction = baseline
+            try:
+                if columns:
+                    reduced, kept = fit_forest(
+                        batch, values[plan.train], targets[plan.train], columns
+                    )
+                    prediction = reduced.predict(held_x[:, kept])
+                else:
+                    prediction = baseline
+            except ValueError as exc:
+                failure = Effect(
+                    plan.held[:0], losses[:0], len(held_y), None, affected, plan.name, str(exc)
+                )
+                effects[("ablation", contrast)].append(failure)
+                if matched is not None:
+                    effects[("ablation_minus_permutation", contrast)].append(failure)
+                continue
             delta = np.abs(prediction - held_y) - losses
             effects[("ablation", contrast)].append(
                 Effect(plan.held, delta, len(held_y), None, affected, plan.name)
             )
+            if matched is not None:
+                eligible, permuted = matched
+                effects[("ablation_minus_permutation", contrast)].append(
+                    Effect(
+                        plan.held[eligible],
+                        (delta - permuted)[eligible],
+                        len(held_y),
+                        None,
+                        affected,
+                        plan.name,
+                    )
+                )
 
 
 def _negative_control(request, batch, plan, fold, groups, values, targets, losses, weights):
@@ -929,7 +1003,9 @@ def _fold_stability(pieces, groups, request, seed, weights):
         score = None
         interval = None
         interval_status = "insufficient_groups"
-        if not len(values):
+        if piece.failure:
+            status = "fit_failed"
+        elif not len(values):
             status = "no_eligible_groups"
         elif piece.changed is not None and not piece.changed.any():
             status = "no_perturbation_variation"
@@ -973,6 +1049,7 @@ def _fold_stability(pieces, groups, request, seed, weights):
                 selected=piece.selected,
                 interval=interval,
                 interval_status=interval_status,
+                failure=piece.failure,
             )
         )
     support = sum(signs.values())
@@ -1055,6 +1132,7 @@ def _effect_reports(
                 total_evaluation_rows=len(evaluated),
                 covered_fits=len(pieces),
                 total_fits=fold_count,
+                failed_fits=sum(piece.failure is not None for piece in pieces),
                 selected_fits=sum(piece.selected for piece in pieces),
                 by_element=strata,
                 cross_element_consistency=consistency,

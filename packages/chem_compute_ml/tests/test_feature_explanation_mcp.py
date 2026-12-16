@@ -5,6 +5,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
 from chem_compute_ml.feature_explanation_output import read_explanation_export
 from chem_compute_ml.matrix_regression import digest
 
@@ -539,12 +540,36 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
         assert len(trained["matrix"]["batch_hashes"]) == 2
         request = example["request"]
         assert request["operation"] == "feature_explanation_v1"
+        pair_options = request["candidate_explanation"]
+        assert len(pair_options["pairs"]) == 1
+        pair_options.update(
+            feature_matrices=candidates,
+            pairs=[dict(left="s10", right="s50")],
+            contexts={
+                sample: dict(
+                    material_id="material-" + sample,
+                    parent_id="parent-" + sample,
+                    composition="FeO",
+                    species="O",
+                    coverage_ml=coverage,
+                    reference="clean+O",
+                    settings_hash="pbe-450",
+                )
+                for sample, coverage in (("s10", 0.25), ("s50", 0.5))
+            },
+            ratios=[
+                dict(
+                    numerator=trained["artifact"]["features"][0]["name"],
+                    denominator=trained["artifact"]["features"][1]["name"],
+                    minimum_abs_denominator=0.01,
+                )
+            ],
+        )
         request.update(
             regression=regression,
             regression_receipt=trained,
             expected_regression_receipt_sha256=digest(trained),
             expected_artifact_sha256=trained["artifact_sha256"],
-            candidate_explanation=dict(feature_matrices=candidates),
             show_cache_status=True,
         )
         outcome = ml(call, request)
@@ -552,6 +577,12 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
         first = outcome["result"]["receipt"]
         candidates_report = first["portable_replay"]["candidates"]
         assert candidates_report["scope"] == "unlabelled_candidate_prediction"
+        (pair,) = candidates_report["pairs"]
+        assert pair["unit"] == "eV" and pair["status"] == "model_only_incomparable"
+        assert "heterogeneous_coverage_ml" in pair["comparability_reasons"]
+        assert "descriptor_support_incomplete" in pair["comparability_reasons"]
+        assert pair["descriptor_ratios"][0]["left"]["reason"] == "denominator_below_limit"
+        assert abs(pair["additivity_residual"]) <= pair["additivity_tolerance"]
         predicted = ml(
             call,
             dict(
@@ -646,3 +677,141 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
             expected_page_sha256=first["page_sha256"],
         )
         assert page["portable_replay"]["candidates"] == candidates_report
+
+
+def test_candidate_ranking_recomputes_top_k_and_reports_no_signal(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    features = [
+        dict(name=name, unit="1", source="analytic") for name in ("signal", "copy", "constant")
+    ]
+    rows = [
+        dict(
+            sample_id=f"train-{i}",
+            material_id=f"train-{i}",
+            parent_id=f"parent-{i}",
+            values=[float(i), float(i), 1.0],
+            label=1.0 + i * 2,
+            reference="model-ref",
+            settings_hash="model-settings",
+        )
+        for i in range(14)
+    ]
+    regression = dict(
+        operation="grouped_regression_v1",
+        rows=rows,
+        features=features,
+        target=dict(name="energy", unit="eV", source="analytic"),
+        trees=8,
+        seed=31,
+        folds=2,
+        export_model=True,
+    )
+    candidates = [dict(sample_id=f"c{i}", values=[float(i), float(i), 1.0]) for i in range(1, 9)]
+    contexts = {
+        row["sample_id"]: dict(
+            material_id="m-" + row["sample_id"],
+            parent_id="p-" + row["sample_id"],
+            composition="FeO",
+            species="O",
+            coverage_ml=0.25,
+            reference="model-ref",
+            settings_hash="model-settings",
+        )
+        for row in candidates
+    }
+    with ExitStack() as stack:
+        server = stack.enter_context(
+            start_mcp_server(
+                "compute",
+                env_overrides={
+                    "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+                    "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+                },
+            )
+        )
+        stack.callback(server.terminate)
+        initialize_mcp(server)
+        seq = iter(range(3, 20))
+
+        def call(tool, arguments):
+            return call_mcp_tool(server, tool, arguments, next(seq))
+
+        assert "ml-train" in call("chem_compute_list_servers", {"compact": True})["servers"]
+        schema = call(
+            "chem_compute_list_tools",
+            dict(server="ml-train", tool="ml_train_evaluate_predictions", detail="full"),
+        )
+        assert schema["tools"][0]["local_batch"]
+        common = dict(
+            server="ml-train",
+            tool="ml_train_evaluate_predictions",
+            arguments=dict(project_root=str(tmp_path)),
+        )
+        trained_args = dict(common, arguments=dict(common["arguments"], request=regression))
+        trained = call("chem_compute_call_tool", trained_args)["result"]["receipt"]
+        base = dict(
+            operation="feature_explanation_v1",
+            scope="training",
+            regression=regression,
+            regression_receipt=trained,
+            expected_artifact_sha256=trained["artifact_sha256"],
+            replay_model=True,
+            ablate=False,
+            permutation_repeats=0,
+            bootstrap_repeats=80,
+            candidate_limit=3,
+        )
+
+        def item(id_, removed):
+            return dict(
+                id=id_,
+                arguments={
+                    "request": dict(
+                        base,
+                        candidate_explanation=dict(
+                            candidates=candidates,
+                            contexts=contexts,
+                            pairs=[dict(left="c1", right="c8")],
+                            ranking=dict(removed_features=removed, k=1, degeneracy=0.0),
+                        ),
+                    )
+                },
+            )
+
+        response = call(
+            "chem_compute_call_tool",
+            dict(
+                common,
+                max_workers=2,
+                batch=[
+                    item("signal", ["signal", "copy"]),
+                    item("constant", ["constant"]),
+                    item("unknown", ["missing"]),
+                ],
+            ),
+        )
+        assert response["result_status"] == "partial"
+        assert response["result"]["unsuccessful_ids"] == ["unknown"]
+        signal, constant = [
+            row["result"]["receipt"]["portable_replay"]["candidates"]
+            for row in response["result"]["items"][:2]
+        ]
+        pair = signal["pairs"][0]
+        assert pair["status"] == "prediction_contrast" and pair["prediction_delta"] > 0
+        assert pair["prediction_delta"] == pytest.approx(sum(pair["contributions"].values()))
+        ranking = signal["ranking"]
+        cohort = ranking["cohorts"][0]
+        assert cohort["top_k_before"] == cohort["top_k_after"] == ["c1"]
+        assert cohort["near_degenerate_before"] == ["c1"]
+        assert cohort["near_degenerate_after"] == [f"c{i}" for i in range(1, 9)]
+        assert ranking["material_membership_change"]["fraction_changed"] == pytest.approx(7 / 8)
+        assert ranking["material_top_k_membership_change"]["fraction_changed"] == 0
+        assert cohort["boundary_tied_after"]
+        assert (
+            ranking["material_membership_change"]["interval"]["status"]
+            == "descriptive_resampling_range"
+        )
+        assert constant["ranking"]["material_membership_change"]["fraction_changed"] == 0
+        assert signal["page"]["next_offset"] == 3
