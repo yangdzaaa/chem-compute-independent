@@ -58,6 +58,8 @@ class Profile(Input):
     mol_L: list[float]
     block_means_mol_L: list[list[float]]
     block_sem_mol_L: list[float]
+    time_mean_mol_L: list[float] | None = None
+    time_block_sem_mol_L: list[float] | None = None
 
 
 class Molecule(Input):
@@ -77,6 +79,16 @@ def _correlation(series):
     stop = int(positive[0]) if len(positive) else len(rho)
     g = 1 + 2 * float(rho[:stop].sum())
     return {"effective_frames": n / g, "lag_one": float(rho[0]), "statistical_inefficiency": g}
+
+
+def _uniform_time_grid(times):
+    times = np.asarray(times)
+    return np.allclose(
+        times - times[0],
+        np.linspace(0, times[-1] - times[0], len(times)),
+        rtol=0,
+        atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(times).max())))),
+    )
 
 
 class Result(Input):
@@ -112,6 +124,8 @@ class Result(Input):
 
 class Analysis(Input):
     _correlation: dict = PrivateAttr(default_factory=dict)
+    _elapsed_blocks: np.ndarray | None = PrivateAttr(default=None)
+    _elapsed_blocks_share_samples: bool = PrivateAttr(default=False)
     result: Result
     paths: list[Name] = Field(min_length=1)
     topology: Name
@@ -140,6 +154,7 @@ class Analysis(Input):
             raise ValueError("topology_selection_mismatch")
         t = np.array(r.time_ps)
         edges = np.array(r.edges_nm)
+        has_elapsed = r.joint_blocks is not None and "elapsed" in r.joint_blocks
         if (
             r.blockers
             or (r.equilibration is not None and r.equilibration.get("within_limits") is not True)
@@ -147,12 +162,7 @@ class Analysis(Input):
             or len(t) != r.frames
             or r.frames % r.blocks
             or np.any(np.diff(t) <= 0)
-            or not np.allclose(
-                t - t[0],
-                np.linspace(0, t[-1] - t[0], len(t)),
-                rtol=0,
-                atol=max(1e-7, 2 * float(np.spacing(np.float32(abs(t).max())))),
-            )
+            or (not has_elapsed and not _uniform_time_grid(t))
             or np.any(np.diff(edges) <= 0)
         ):
             raise ValueError("invalid_sampling_or_bins")
@@ -300,9 +310,13 @@ class Analysis(Input):
             )
         paired = np.array(densities).reshape(r.blocks, -1, 2, len(edges) - 1) / 0.602214076
         blocks = paired.mean(1)
+        uniform = _uniform_time_grid(r.time_ps)
         for i, p in enumerate((r.C, r.N)):
             self._correlation[("C", "N")[i]] = [
-                _correlation(x) for x in np.asarray(densities)[:, i, :].T
+                _correlation(x)
+                if uniform
+                else {"effective_frames": None, "reason": "irregular_time_grid"}
+                for x in np.asarray(densities)[:, i, :].T
             ]
             if not np.allclose(blocks[:, i], p.block_means_mol_L, rtol=1e-8, atol=1e-12):
                 raise ValueError("snapshot_density_mismatch")
@@ -363,6 +377,64 @@ class Analysis(Input):
                     or row["last_step"] != r.snapshots[last].step
                 ):
                     raise ValueError("joint_block_snapshot_mismatch")
+        if "elapsed" in joint:
+            self._verify_elapsed(joint["elapsed"], paired)
+
+    def _verify_elapsed(self, elapsed, paired):
+        if paired is None:
+            raise ValueError("elapsed_joint_blocks_require_complete_coordinates")
+        result = self.result
+        times = np.asarray(result.time_ps)
+        duration = (times[-1] - times[0]) / result.blocks
+        if (
+            elapsed["weighting"]
+            != "left-held samples in equal-duration blocks over the observed time span"
+            or [elapsed["first_time_ps"], elapsed["last_time_ps"]] != [times[0], times[-1]]
+            or not math.isclose(elapsed["block_duration_ps"], duration, rel_tol=1e-10)
+        ):
+            raise ValueError("elapsed_joint_window_mismatch")
+        carbon, nitrogen = paired.reshape(result.frames, 2, -1).transpose(1, 0, 2)
+        raw = np.column_stack((carbon, nitrogen, carbon * nitrogen, (carbon > 0) & (nitrogen > 0)))
+        # Integrate on the observed span, then interpolate the cumulative area at block edges.
+        cumulative = np.vstack(
+            (np.zeros(raw.shape[1]), np.cumsum(raw[:-1] * np.diff(times)[:, None], axis=0))
+        )
+        boundaries = np.linspace(times[0], times[-1], result.blocks + 1)
+        idx = np.searchsorted(times, boundaries[1:-1])
+        distance = np.minimum(
+            abs(times[idx] - boundaries[1:-1]), abs(times[idx - 1] - boundaries[1:-1])
+        )
+        self._elapsed_blocks_share_samples = bool(
+            np.any(distance > 8 * np.finfo(float).eps * max(abs(times).max(), duration))
+        )
+        edges = np.column_stack([np.interp(boundaries, times, col) for col in cumulative.T])
+        blocks = np.diff(edges, axis=0).reshape(result.blocks, 4, -1) / duration
+        fields = (
+            (result.C.time_mean_mol_L, result.C.time_block_sem_mol_L),
+            (result.N.time_mean_mol_L, result.N.time_block_sem_mol_L),
+            (elapsed["CN_mean_product_mol_L2"], elapsed["CN_product_block_sem_mol_L2"]),
+            (elapsed["joint_occupied_time_fraction"], elapsed["joint_occupied_time_block_sem"]),
+        )
+        for i, (mean, sem) in enumerate(fields):
+            values = blocks[:, i]
+            if (
+                np.shape(mean) != values.shape[1:]
+                or np.shape(sem) != values.shape[1:]
+                or not np.allclose(mean, values.mean(0), rtol=1e-8, atol=1e-12)
+                or not np.allclose(
+                    sem, values.std(0, ddof=1) / np.sqrt(len(values)), rtol=1e-8, atol=1e-12
+                )
+            ):
+                raise ValueError("elapsed_joint_statistics_mismatch")
+        self._elapsed_blocks = blocks
+
+    @property
+    def elapsed_blocks(self):
+        return self._elapsed_blocks
+
+    @property
+    def elapsed_blocks_share_samples(self):
+        return self._elapsed_blocks_share_samples
 
     def joint_sources(self):
         joint = self.result.joint_blocks
@@ -416,6 +488,7 @@ def checked_runs(data):
             dict(
                 seed=run.result.seed,
                 coordinates_verified=bool(run.result.snapshots),
+                elapsed_blocks_share_samples=run.elapsed_blocks_share_samples,
                 moments=run.result.joint_blocks["blocks"],
             )
             for run in joint_runs

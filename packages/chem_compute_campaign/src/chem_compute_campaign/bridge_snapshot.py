@@ -37,7 +37,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v7", uid, str(project), *refs]
+        self.scope = ["bridge.v8", uid, str(project), *refs, task.get("system_ref")]
         self.previous = None
         self.bytes_read = self.bytes_written = 0
         token = task.get("since_token")
@@ -95,13 +95,24 @@ class Snapshot:
             return old["result"], True
         return invoke({"task": item}), False
 
-    def resume_input(self, item):
-        old = self.previous.get(item["task_id"])
-        if not old or old["result"]["status"] != "partial":
-            raise ValueError("resume_requires_a_paused_item")
-        followups = old["result"]["required_followups"]
-        if len(followups) != 1 or "checkpoint" not in followups[0]:
+    def checkpoint_record(self, task_id):
+        old = (self.previous or {}).get(task_id)
+        if old is None:
+            return None
+        if old["result"]["status"] == "partial":
+            followups = old["result"]["required_followups"]
+            if len(followups) == 1 and "checkpoint" in followups[0]:
+                return dict(
+                    item=old["item"], parents=old["parents"], checkpoint=followups[0]["checkpoint"]
+                )
+        return old.get("saved_checkpoint")
+
+    def resume_input(self, item, parents):
+        old = self.checkpoint_record(item["task_id"])
+        if old is None:
             raise ValueError("resume_requires_a_committed_checkpoint")
+        if parents != old["parents"]:
+            raise ValueError("resume_checkpoint_dependencies_changed")
         original = old["item"]["handoff"]
         handoff = item["handoff"]
         model = handoff.get("model")
@@ -126,7 +137,7 @@ class Snapshot:
             != {k: v for k, v in handoff["options"].items() if k != "event_budget"}
         ):
             raise ValueError("resume_checkpoint_options_changed")
-        return dict(handoff, checkpoint=followups[0]["checkpoint"])
+        return dict(handoff, checkpoint=old["checkpoint"])
 
     def finish(self, rows, since):
         if (

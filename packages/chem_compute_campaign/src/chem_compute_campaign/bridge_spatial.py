@@ -138,4 +138,9 @@ def compare_spatial(result, evidence):
         evidence,
         kmc_flux_per_site_s={name: spatial[name] for name in products},
         kmc_minus_mkm_per_site_s={name: spatial[name]["mean"] - mean[name] for name in products},
+        difference_uncertainty={
+            "status": "joint_covariance_unavailable",
+            "standard_error": None,
+            "ci95": None,
+        },
     )

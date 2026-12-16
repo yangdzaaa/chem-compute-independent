@@ -112,7 +112,7 @@ def test_fit_pause_review_and_forward_replay(problem, tmp_path, monkeypatch):
     assert blocked["failed"] == 3 and blocked["reused"] == 1
 
 
-def _md_receipt(process, workdir, aimd=False):
+def _md_receipt(process, workdir, aimd=False, irregular=False):
     top = workdir / "top.gro"
     top.write_text(
         "sample\n3\n    1ELE     PT    1   0.000   0.000   0.000\n"
@@ -125,6 +125,9 @@ def _md_receipt(process, workdir, aimd=False):
     coords[:, 1, 2] = np.where(times % 3 == 0, 0.4, 0.1)
     coords[:, 2, 2] = 0.15
     source_options = {}
+    if irregular:
+        times = np.array([0, 1, 3, 4, 6, 8], dtype=np.float32)
+        source_options.update(sampling_tick_ps=1.0, max_interval_ps=2.0)
     if aimd:
         from ase import Atoms
         from ase.io import write
@@ -226,6 +229,53 @@ def _spatial_task(predictor, frame):
             mapping_ref="fixture",
         ),
     )
+
+
+def test_elapsed_joint_profile_matches_left_held_integral(tmp_path, monkeypatch):
+    from test_md_profile_handoff import coupled
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        call = "chem_compute_campaign_plan_followups"
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(
+                server="chem-compute",
+                tool=call,
+                detail="full",
+            ),
+            2,
+        )["tools"][0]["inputSchema"]
+        md = _md_receipt(process, tmp_path, irregular=True)
+        network = coupled(md)
+        network["local_activity"]["weighting"] = "elapsed_time"
+        item = task("elapsed", network)
+        response = call_mcp_tool(process, call, dict(task=item), 5)
+        assert response["status"] == "ok", response
+        out = response["required_followups"][0]["joint_exposure_observation"]
+        assert out["occupied_fraction"] == pytest.approx(5 / 8)
+        assert out["temporal_weighting"] == "elapsed_time"
+        assert out["uncertainty"]["reason"] == "elapsed_blocks_share_samples"
+        assert (
+            response["required_followups"][0]["uncertainty"]["reason"]
+            == "elapsed_blocks_share_samples"
+        )
+        network["local_activity"].pop("independent_blocks_ref")
+        independent = call_mcp_tool(process, call, dict(task=item), 6)["required_followups"][0]
+        assert (
+            independent["joint_exposure_observation"]["uncertainty"]["status"]
+            == "insufficient_evidence"
+        )
+        md["result"]["joint_blocks"]["elapsed"]["joint_occupied_time_fraction"][0] = 0.7
+        rejected = call_mcp_tool(process, call, dict(task=item), 7)
+        assert rejected["caveats"] == ["elapsed_joint_statistics_mismatch"]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_energy_parents_withhold_conflicting_evidence(multi, tmp_path, monkeypatch):
@@ -344,6 +394,7 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
         vasp = view["required_followups"][0]["vasp"]
         parent["handoff"]["vasp_result"] = assessment(vasp)
         net = linked(md, vasp)
+        molecule = _rotor_molecular_parent(net)
         report = neb_receipt()
         net["species"]["C_bridge*"] = dict(net["species"]["C*"], g_ev=0.21)
         net["initial"]["C_bridge*"] = 0.0
@@ -367,18 +418,29 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
         net["sample_times_s"] = [2.0]
         del net["md_analysis"]
         del net["periodic_state"]["selection"], net["periodic_state"]["assessment"]
-        mean = task("mean", net, depends_on=["frame"], md_from_task_id="frame")
+        mean = task(
+            "mean",
+            net,
+            depends_on=["frame", "molecule"],
+            md_from_task_id="frame",
+            molecular_from_task_id="molecule",
+        )
         spatial = _spatial_task("mean", vasp["frame_ref"])
+        system_ref = "controlled-Pt-interface"
+        for member in (spatial, mean, parent, molecule):
+            member["system_ref"] = system_ref
         options = dict(
             task_family="bridge_batch",
-            items=[spatial, mean, parent],
+            items=[spatial, mean, parent, molecule],
             detail_ids=["mean", "spatial"],
+            system_ref=system_ref,
         )
         result = call_mcp_tool(process, call, dict(task=options), 6)
         assert result["status"] == "ok", result["details"]["spatial"].get("caveats")
         compared = result["details"]["spatial"]["required_followups"][0]["mean_field_comparison"]
         assert compared["window_s"] == [2.0, 20.0]
         assert set(compared["kmc_flux_per_site_s"]) == {"Cout", "Nout"}
+        assert compared["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
         assert compared["joint_exposure"]["occupied_fraction"] == pytest.approx(2 / 3)
         joint_error = compared["joint_exposure"]["uncertainty"]
         assert joint_error["status"] == "paired_delete_one_block"
@@ -389,6 +451,8 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
         assert window_error["production_sem"]["Cout"] > 0.0
         assert compared["neb_qualifications"] == {"C_hop": report["qualification_id"]}
         solved = result["details"]["mean"]["required_followups"][0]
+        assert solved["molecular_thermal"]["components_ev"]["rotor"] != 0.0
+        assert solved["molecular_thermal"]["molecular_formula_verified"]
         mapped_rate = next(row for row in solved["rates"] if row["ts"] == "C_hop")
         assert mapped_rate["neb_evidence"]["qualification_id"] == report["qualification_id"]
         by_rule = {
@@ -419,7 +483,7 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
         )
         short = deepcopy(spatial)
         short["handoff"]["options"]["event_budget"] = 1
-        durable["items"] = [short, mean, parent]
+        durable["items"] = [short, mean, parent, molecule]
         paused = call_mcp_tool(process, call, dict(task=durable), 10)
         assert paused["pending"] == 1 and paused["failed"] == 0
         token = paused["snapshot_token"]
@@ -441,6 +505,61 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, aimd):
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def _rotor_molecular_parent(network):
+    from chem_compute_core.molecular_thermochemistry import classical_rotor
+    from test_campaign_molecular_kinetics import model
+
+    molecule = model()
+    report = molecule["molecular"]
+    molecule["initial"] = {"Cout": 1.0, "B": 0.0}
+    report["conditions"].update(target="1M", reference="1M", rrho_confirmed=True)
+    row = report["conformers"][0]
+    row.update(
+        species="Cout", frequencies_cm1=[100.0], scan_max_step_deg=15.0, scan_closure_kj_mol=0.0
+    )
+    rotor = dict(
+        mode_index=0,
+        frequency_cm1=100.0,
+        stationary_sha256=row["sha256"],
+        segment_index=0,
+        temperature_k=300.0,
+        scan_path="synthetic.csv",
+        scan_sha256="e" * 64,
+        method="HF",
+        basis="fixture",
+        environment="gas",
+        moment_amu_angstrom2=12.0,
+        symmetry_number=1,
+        separate_conformer_wells=False,
+    )
+    flat_scan = np.column_stack((np.arange(0, 361, 15), np.zeros(25)))
+    rotor.update(classical_rotor(flat_scan, 100.0, 300.0, rotor))
+    row["integrated_rotor"] = rotor
+    row["g_hartree"] += rotor["replacement_minus_rrho_hartree"]
+    ensemble = report["ensembles"].pop("A")
+    report["ensembles"]["Cout"] = dict(ensemble, g_hartree=row["g_hartree"])
+    reaction = report["reactions"][0]
+    reaction["reactants"] = {"Cout": 1}
+    for key in ("forward_barrier_kj_mol", "delta_g_kj_mol"):
+        reaction[key] -= rotor["replacement_minus_rrho_kj_mol"]
+    report["conformers"][-1]["irc"]["atomnos"] = [6, 8, 1, 1, 1, 1]
+    product = network["species"]["Cout"]
+    for species, formula in (("H2", "H2"), ("O", "O")):
+        network["species"][species] = dict(product, formula=formula, activity=1.0)
+    product["formula"] = "CH4O"
+    del product["g_ev"]
+    network["steps"][2]["reactants"].update(H2=2, O=1)
+    network["molecular_thermal"] = dict(
+        species="Cout",
+        sha256=row["sha256"],
+        method_profile="test",
+        formula="CH4O",
+        alignment_ref="synthetic shared electronic zero",
+        aligned_electronic_ev=0.0,
+    )
+    return task("molecule", molecule)
 
 
 def _check_calibrated_spatial_chain(process, call, options, solved):
@@ -523,6 +642,8 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
         depends_on=["fit"],
         fit_from_task=dict(task_id="fit", condition_id="source", max_validation_weighted_rmse=1e-4),
     )
+    for member in (fit, predicted):
+        member["system_ref"] = options["system_ref"]
     spatial = deepcopy(options["items"][0])
     spatial["depends_on"] = ["fitted"]
     spatial["spatial_from_task"]["task_id"] = "fitted"
