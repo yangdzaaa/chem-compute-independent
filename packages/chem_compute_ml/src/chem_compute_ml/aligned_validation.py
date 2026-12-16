@@ -271,7 +271,8 @@ def plan_branches(plan):
             identity = health.get("identity", trajectory_summary.get("identity", "unknown"))
             endpoint_path = {
                 field: health.get(field, trajectory_summary.get(field))
-                for field in ("endpoint_contact_state", "endpoint_graph_matches_initial", "endpoint_has_more_fragments")
+                for field in ("endpoint_contact_state", "endpoint_graph_matches_initial",
+                              "endpoint_has_more_fragments", "contact_history_complete")
                 if field in health or field in trajectory_summary
             }
             if endpoint_path.get("endpoint_has_more_fragments") is True:
@@ -318,6 +319,7 @@ def plan_branches(plan):
                     original_label_retained=label_retained,
                     retain_as_alternative=bool(
                         r.get("dissociated") or label_retained is not True or contact_loss
+                        or endpoint_path.get("contact_history_complete") is False
                         or denticity_changed or "anchor_switch" in changes or "site_migration" in changes
                         or first["status"] == "conflict"
                         or any(check["exceeds_limit"] is not False for check in pose_changes.values())
@@ -1136,7 +1138,8 @@ def paired_export(args, comparisons, aligned, abc=None):
                 row["candidate_id"]: _paired_branch(branch_index, row, arm, settings)
                 for row in rows
             } if branch_index is not None else {}
-            kept.update(key for key, link in links.items() if link["retain_reasons"])
+            review_candidates = {key for key, link in links.items() if link["retain_reasons"]}
+            kept.update(review_candidates)
             candidates = []
             for r in rows:
                 dft = r.get("dft") or {}
@@ -1196,6 +1199,18 @@ def paired_export(args, comparisons, aligned, abc=None):
                 design["budget_comparison"] = {k: v for k, v in budget.items() if k != "candidate_costs"}
                 checked_budgets.add((group, arm))
             audit = screening(design)
+            if "budget_comparison" in audit and review_candidates:
+                report = audit["budget_comparison"]
+                priority = design["budget_comparison"]["priority"]
+                last_required = max(i for i, key in enumerate(priority, 1) if key in review_candidates)
+                for strategy in report["budgets"]:
+                    strategy["covers_review_candidates"] = strategy["retained_count"] >= last_required
+                report["required_review_candidates"] = sorted(review_candidates)
+                report["first_review_and_target_budget"] = next((
+                    item["budget"] for item in report["budgets"]
+                    if item["covers_review_candidates"] and item["top_k_recall"] is not None
+                    and item["top_k_recall"] >= report["target_recall"]
+                ), None)
             audit.update(
                 missed_ids=sorted(set(audit["target_ids"]) - kept)
                 if "target_ids" in audit

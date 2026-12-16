@@ -554,6 +554,33 @@ def test_joint_score_preserves_failures_and_compares_per_weight(local_models, mo
     assert not insufficient["agreement"]["physical_agreement"]
 
 
+def test_parallel_weights_wait_for_both_and_preserve_request_order(monkeypatch):
+    from threading import Barrier, Event
+
+    from chem_compute_ml import local_runtime as runtime
+
+    entered = Barrier(2, timeout=3)
+    fail = Event()
+
+    def worker(request):
+        entered.wait()
+        if request["weight_ref"] == "first":
+            assert fail.wait(3)
+            raise subprocess.TimeoutExpired("worker", 1)
+        fail.set()
+        return dict(status="ok", records=[], process_started=True)
+
+    monkeypatch.setattr(runtime, "local_inference", worker)
+    request = dict(weight_refs=["first", "second"], model_workers=2, threads=1, dry_run=False)
+    result = runtime.local_score_many(request)
+    assert result["status"] == "partial"
+    assert result["model_workers"] == 2
+    assert [model["weight_ref"] for model in result["models"]] == ["first", "second"]
+    assert result["failed_weight_refs"] == ["first"]
+    blocked = runtime.local_score_many(dict(request, max_new_frames_total=1, checkpoint=True))
+    assert blocked["blockers"] == ["parallel_models_require_threads_and_no_total_frame_budget"]
+
+
 def test_grouped_frames_keep_per_group_rankings_and_summary_details(local_models, monkeypatch):
     import chem_compute_ml.local_runtime as runtime
     from ase import Atoms
@@ -640,7 +667,8 @@ def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
         catalog = call_mcp_tool(process, "chem_compute_list_tools",
             dict(server=request["server"], tool=request["tool"], detail="full"), 3)
         properties = catalog["tools"][0]["inputSchema"]["properties"]
-        assert {"result_view", "candidate_groups", "expected_input_sha256"} <= properties.keys()
+        assert {"result_view", "candidate_groups", "expected_input_sha256", "model_workers"} <= properties.keys()
+        assert properties["height_scan"]["properties"]["minimum_tie_tolerance_eV"]["minimum"] == 0
         arguments["candidate_groups"] = ["Cu-slab"] * 3
         invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
         assert invalid["status"] == "failed"
@@ -664,6 +692,21 @@ def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
         conflict = call_mcp_tool(process, "chem_compute_call_tool", request, 8)["result"]
         assert all(m["blockers"] == ["declare_structure_electronic_state_explicitly:spin"]
                    for m in conflict["models"])
+
+        pose = skill_example("chem-ml-real-compute-runbook", "mlip_score_structure", case="pose")
+        pose_source = local_models / "candidate.vasp"
+        write(pose_source, Atoms("Cu3", positions=[[0, 0, 2], [1, 0, 2], [0, 0, 0]],
+                                 cell=[6, 6, 10], pbc=True))
+        pose["arguments"].update(structure=str(pose_source), weight_refs=arguments["weight_refs"], dry_run=True)
+        scan = pose["arguments"]["height_scan"]
+        offsets = scan["offsets_A"]
+        scan["offsets_A"] = [0, 0, 0.1]
+        incompatible = call_mcp_tool(process, "chem_compute_call_tool", pose, 9)["result"]
+        assert all(m["blockers"] == ["require_3_to_128_strictly_increasing_offsets_A"] for m in incompatible["models"])
+        scan["offsets_A"] = offsets
+        replay = call_mcp_tool(process, "chem_compute_call_tool", pose, 10)["result"]
+        assert replay["status"] == "preview"
+        assert [m["frame_count"] for m in replay["models"]] == [5, 5]
     finally:
         process.terminate()
         process.communicate(timeout=10)

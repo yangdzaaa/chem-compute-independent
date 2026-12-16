@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.constraints import FixAtoms, FixCartesian
-from chem_compute_ml.adsorption import describe, force_metrics, trajectory
+from ase.geometry import find_mic
+from chem_compute_ml.adsorption import describe, force_metrics, trajectory, unwrap
 
 
 def sample():
@@ -226,8 +227,8 @@ def test_coupled_pose_preserves_internal_geometry_and_uses_tilt_torque():
     positions = scan_positions(atoms, policy, scan)
     original, tilted = np.asarray(positions[1]), np.asarray(positions[3])
     assert tilted[:2] == pytest.approx(original[:2])
-    assert np.linalg.norm(tilted[3] - tilted[2]) == pytest.approx(
-        np.linalg.norm(original[3] - original[2])
+    assert find_mic(tilted[3] - tilted[2], atoms.cell, atoms.pbc)[1] == pytest.approx(
+        find_mic(original[3] - original[2], atoms.cell, atoms.pbc)[1]
     )
     assert abs(tilted[3, 2] - tilted[2, 2]) == pytest.approx(0.6)
     rows = [
@@ -354,6 +355,64 @@ def test_rigid_moments_against_direct_sum():
     ) == pytest.approx(forces[2:])
 
 
+def test_scan_uses_one_force_energy_convention_and_retains_tied_grid_points():
+    from chem_compute_ml.adsorption_scan import evaluate_scan
+
+    geometry = describe(sample(), policy)
+    rows = [
+        dict(
+            candidate_id=str(i), energy_ev=total, free_energy_ev=z**2, adsorption=geometry,
+            force_metrics={"raw": {"normal": -2*z, "parallel": [0, 0, 0], "torque_eV": [0, 0, 0]}},
+        )
+        for i, (z, total) in enumerate(zip([-1, 0, 1], [1.003, 0, 0.002], strict=True))
+    ]
+    scan = dict(offsets_A=[-1, 0, 1], budget=3, minimum_tie_tolerance_eV=0.003)
+    reviewed = evaluate_scan(rows, scan)
+    assert reviewed["derivative_energy_basis"] == "calculator_free_energy"
+    assert reviewed["height_interval_work_residual_eV"] == pytest.approx([0, 0])
+    assert reviewed["grid_minimum_candidates"] == ["1", "2"]
+    assert {"1", "2"} <= set(reviewed["retain_alternatives"])
+    del rows[-1]["free_energy_ev"]
+    fallback = evaluate_scan(rows, scan)
+    assert fallback["derivative_energy_basis"] == "reported_energy"
+    assert fallback["height_interval_work_residual_eV"] != pytest.approx([0, 0])
+
+
+def test_scan_curvature_uses_force_consistent_energy_basis():
+    from chem_compute_ml.adsorption_scan import evaluate_scan
+
+    geometry = describe(sample(), policy)
+    rows = [
+        dict(
+            candidate_id=str(i),
+            energy_ev=2 + z**2,
+            free_energy_ev=4 * z**2,
+            adsorption=geometry,
+            force_metrics={
+                "raw": {"normal": -8 * z, "parallel": [0, 0, 0], "torque_eV": [0, 0, 0]}
+            },
+        )
+        for i, z in enumerate((-1, 0, 1))
+    ]
+    result = evaluate_scan(rows, {"offsets_A": [-1, 0, 1], "budget": 3})
+    assert result["derivative_energy_basis"] == "calculator_free_energy"
+    assert result["local_minima"][0]["curvature_eV_A2"] == pytest.approx(8)
+    assert result["height_interval_work_residual_eV"] == pytest.approx([0, 0])
+
+
+def test_zero_offset_preserves_ordered_periodic_images():
+    from chem_compute_ml.adsorption_scan import scan_positions
+
+    atoms = sample()
+    negative, original, positive = np.asarray(scan_positions(
+        atoms, policy, {"offsets_A": [-0.1, 0, 0.1], "budget": 3},
+    ))
+    np.testing.assert_array_equal(original, atoms.positions)
+    for frame, dz in ((negative, -0.1), (positive, 0.1)):
+        assert frame[:2] == pytest.approx(original[:2])
+        assert frame[2:] - original[2:] == pytest.approx(np.array([[0, 0, dz], [0, 0, dz]]))
+
+
 def test_coadsorbate_plateau_rejects_opposing_fragment_forces():
     from chem_compute_ml.adsorption_scan import evaluate_scan
 
@@ -436,6 +495,23 @@ def test_reconstruction_and_drift():
     assert not trajectory(a, b, p, [])["events"]
     b.positions[1, 1] += 2
     assert "possible_reconstruction" in trajectory(a, b, p, [])["events"][0]["changes"]
+
+
+def test_contact_evidence_and_changed_lattice_are_separate_from_bonds():
+    atoms = sample()
+    bond_only = dict(policy, ranges={"N-O": [0.7, 1.2]}, required_contacts=[])
+    observation = trajectory(atoms, atoms, bond_only, [])
+    assert observation["retain_original_label"] and observation["endpoint_graph_matches_initial"]
+    assert observation["endpoint_contact_state"] == "unknown"
+    assert observation["contact_history_complete"] is False
+    changed = atoms.copy()
+    changed.pbc[1] = False
+    with pytest.raises(ValueError, match="periodicity"):
+        trajectory(atoms, changed, policy, [])
+    changed = atoms.copy()
+    changed.cell[0, 0] += 0.00001
+    with pytest.raises(ValueError, match="cell"):
+        trajectory(atoms, changed, policy, [])
 
 
 def test_periodic_symmetry_does_not_merge_changed_endpoint():
@@ -521,13 +597,20 @@ def test_surface_refinement_preserves_rigid_geometry():
     )
     payload = dict(
         adaptive_scan=scan,
-        rigid=dict(indices=[2, 3], normal=[0, 0, 1], masses=a.get_masses()[2:].tolist()),
+        rigid=dict(indices=[2, 3], normal=[0, 0, 1], masses=a.get_masses()[2:].tolist(),
+                   image_shifts=(a.positions[2:] - unwrap(a, [2, 3])).tolist()),
         candidates=[dict(positions=x) for x in scan_positions(a, policy, scan)],
     )
     rows = []
     for c in _candidates(payload, rows):
         x = np.array(c["positions"])
-        assert np.linalg.norm(x[2] - x[3]) == pytest.approx(1.2)
+        assert find_mic(x[2] - x[3], a.cell, a.pbc)[1] == pytest.approx(1.2)
+        if len(rows) == 5:
+            expected = scan_positions(a, policy, dict(
+                offsets_A=[-1, 0, 1], budget=4,
+                perturbations=[dict(z_A=0, angle_deg=45)],
+            ))[-1]
+            assert x == pytest.approx(np.asarray(expected))
         rows.append(dict(energy_ev=float(x[2, 0])))
     assert len(rows) == 8
     assert payload["refined"][0]["angle_deg"] == 45

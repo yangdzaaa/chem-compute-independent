@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import sys
 import tempfile
@@ -29,6 +30,25 @@ def _package_version(model_id: str) -> str:
     if distribution is None:
         raise ValueError("local_mlip_model_not_supported")
     return importlib.metadata.version(distribution)
+
+
+def _observed_graph_cutoffs(calculator, model_id):
+    if model_id == "sevennet":
+        values = {"atom": getattr(calculator, "cutoff", None)}
+    elif model_id == "chgnet":
+        converter = getattr(getattr(calculator, "model", None), "graph_converter", None)
+        values = {
+            "atom": getattr(converter, "atom_graph_cutoff", None),
+            "three_body": getattr(converter, "bond_graph_cutoff", None),
+        }
+    elif model_id == "mattersim":
+        model = getattr(getattr(calculator, "potential", None), "model", None)
+        config = getattr(model, "model_args", {})
+        values = {"atom": config.get("cutoff"), "three_body": config.get("threebody_cutoff")}
+    else:
+        return {}
+    return {key: value for key, value in values.items()
+            if type(value) in (float, int) and value > 0 and math.isfinite(value)}
 
 
 def _calculator(payload: Any) -> Any:
@@ -195,6 +215,7 @@ def _surface_points(payload, records, scan, candidates):
 
     rigid = payload["rigid"]
     ids = rigid["indices"]
+    image_shifts = np.asarray(rigid["image_shifts"])
     paths = scan["perturbations"]
     offsets = scan["offsets_A"]
     grids = [{0.0: offsets.index(p["z_A"]), 1.0: len(offsets) + j} for j, p in enumerate(paths)]
@@ -214,7 +235,8 @@ def _surface_points(payload, records, scan, candidates):
             break
         base = candidates[grid[0.0]]
         positions = np.array(base["positions"], float)
-        center = np.average(positions[ids], axis=0, weights=rigid["masses"])
+        unwrapped = positions[ids] - image_shifts
+        center = np.average(unwrapped, axis=0, weights=rigid["masses"])
         lateral = t * np.array(p.get("lateral_A", [0.0, 0.0, 0.0]))
         if "rotation_vector_deg" in p:
             rotvec = t * np.asarray(p["rotation_vector_deg"], float)
@@ -223,7 +245,10 @@ def _surface_points(payload, records, scan, candidates):
             angle = t * p.get("angle_deg", 0)
             rotvec = angle * np.asarray(rigid["normal"])
             angle_fields = {"angle_deg": angle}
-        positions[ids] = Rotation.from_rotvec(rotvec, degrees=True).apply(positions[ids] - center) + center + lateral
+        positions[ids] = (
+            Rotation.from_rotvec(rotvec, degrees=True).apply(unwrapped - center)
+            + center + lateral + image_shifts
+        )
         grid[t] = len(records)
         payload["refined"].append(
             dict(
@@ -342,6 +367,7 @@ def _evaluate(payload: Any) -> Any:
 
     calculator = None
     resources = None
+    graph_cutoffs = {}
     load_seconds = 0.0
     package_version = (
         _package_version(payload["model_id"]) if payload.get("checkpoint_dir") else None
@@ -440,6 +466,7 @@ def _evaluate(payload: Any) -> Any:
             package_version = loaded_version
             load_seconds = time.monotonic() - load_start
             resources = runtime_resources()
+            graph_cutoffs = _observed_graph_cutoffs(calculator, payload.get("model_id"))
             started = time.monotonic()
             cpu_start = time.process_time()
         structure = candidate.get("structure")
@@ -573,6 +600,8 @@ def _evaluate(payload: Any) -> Any:
         }
         if optimizer_id == "none" and calculator.results.get("free_energy") is not None:
             record["free_energy_ev"] = float(calculator.results["free_energy"])
+        if graph_cutoffs:
+            record["graph_cutoffs_angstrom"] = graph_cutoffs
         if optimizer_id != "none":
             record.update(
                 {
