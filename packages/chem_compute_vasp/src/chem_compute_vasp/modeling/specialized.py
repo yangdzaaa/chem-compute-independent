@@ -513,6 +513,8 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                 "details": {}, "points": [], "can_promote_to_success": False,
                 "scientific_qualification_status": "not_evaluated"}
     points = []
+    ready_points = []
+    retry_points = []
     blockers = []
     observations = []
     cache = None
@@ -575,7 +577,9 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                          fixed_settings=observed["fixed_settings"])
             return point, observed, hit, None, hashed_bytes
         except (OSError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
-            return point, None, False, f"{key}:{exc}", hashed_bytes
+            reason = str(exc) or type(exc).__name__
+            point.update(blocker=reason, input_bundle_arguments={"poscar_content": entry["poscar"], **point_input(entry)})
+            return point, None, False, f"{key}:{reason}", hashed_bytes
     if workers > 1 and not preflight:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(evaluate, series))
@@ -588,8 +592,10 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         hashed_bytes += point_bytes
         if error:
             blockers.append(error)
+            retry_points.append(point["key"])
         if observation:
             observations.append(observation)
+            ready_points.append(point["key"])
     report = {}
     if not blockers and not preflight:
         report = convergence_report(observations, parameters, series)
@@ -598,6 +604,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
     replay = {"replay": {"enabled": cache is not None, "hits": hits, "workers": workers,
                          "artifact_hash_bytes_read": hashed_bytes}} if reuse else {}
     return {**replay, "task_family": "convergence", "workdir": str(root), "points": points,
+            "ready_points": ready_points, "retry_points": retry_points,
             "details": report, "status": "needs_attention" if blockers else "ok",
             "blockers": blockers, "scientific_qualification_status": "not_evaluated",
             "can_promote_to_success": False}
@@ -956,7 +963,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     elastic analyzer consumes tensile GPa, hence the explicit -0.1 conversion.
     All v1 calculations are static and must retain their prescribed geometry.
     """
-    from pymatgen.io.vasp.inputs import Poscar
+    from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
     from pymatgen.io.vasp.outputs import Vasprun
 
     from chem_compute_vasp.force_metrics import max_mobile_force
@@ -969,6 +976,9 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     if (not outcar["completed"] or outcar["run_header_count"] != 1
             or outcar["truncated"] or not outcar["source_unchanged"] or outcar["error_markers"]):
         raise ValueError("specialized_outcar_incomplete_or_multiple_runs")
+    if outcar["nelm_reached"] or (outcar["electronic_cycles"]["cycles"]
+                                and not outcar["electronic_cycles"]["all_cycles_converged"]):
+        raise ValueError("specialized_outcar_electronic_unconverged")
     _check_final_calculation_xml(root / "vasprun.xml")
     poscar = Poscar.from_file(root / "POSCAR", check_for_potcar=False)
     run = Vasprun(root / "vasprun.xml", parse_dos=False, parse_eigen=False,
@@ -987,6 +997,17 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
     expected_mesh = metadata.get("reference_kpoints", metadata.get("value") if metadata.get("axis") == "kpoints" else None)
     if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
         raise ValueError("convergence_actual_mesh_mismatch")
+    if "axis" in metadata:
+        written = Incar.from_file(root / "INCAR")
+        for tag in ("NSW", "IBRION", "ENCUT"):
+            if tag in written and written[tag] != run.parameters.get(tag):
+                raise ValueError("convergence_collected_incar_mismatch:" + tag)
+        planned_mesh = Kpoints.from_file(root / "KPOINTS")
+        if (planned_mesh.style.name not in {"Gamma", "Monkhorst"}
+                or planned_mesh.style != run.kpoints.style
+                or not np.array_equal(planned_mesh.kpts, run.kpoints.kpts)
+                or not np.allclose(planned_mesh.kpts_shift, run.kpoints.kpts_shift, rtol=0, atol=1e-10)):
+            raise ValueError("convergence_collected_kpoints_mismatch")
     contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False)
 
     def constraint_mask(structure_file):
@@ -1007,15 +1028,18 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             raise ValueError("specialized_output_prescribed_geometry_mismatch")
     forces = np.asarray(last.get("forces"), dtype=float)
     stress = np.asarray(last.get("stress"), dtype=float)
-    energy = last.get("e_0_energy")
+    energy = float(run.final_energy)
     if forces.shape != (len(expected.species), 3) or not np.isfinite(forces).all():
         raise ValueError("specialized_final_forces_missing_or_invalid")
     if stress.shape != (3, 3) or not np.isfinite(stress).all():
         raise ValueError("specialized_final_stress_missing_or_invalid")
     if not np.allclose(stress, stress.T, rtol=0, atol=1e-5):
         raise ValueError("specialized_final_stress_tensor_not_symmetric")
-    if energy is None or not np.isfinite(energy):
+    if not np.isfinite(energy):
         raise ValueError("specialized_final_sigma0_energy_missing_or_invalid")
+    sigma0 = outcar["energy_sigma0_ev"]
+    if sigma0 is not None and not np.isclose(sigma0, energy, rtol=0, atol=1e-6):
+        raise ValueError("specialized_outcar_xml_sigma0_mismatch")
     evidence = {}
     if metadata["role"] == "relaxed_clean":
         if not mask.any():
@@ -1049,7 +1073,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             "forces": forces.tolist(), "force_unit": "eV/angstrom",
             "stress": (-0.1 * stress).tolist(), "stress_unit": "GPa",
             "stress_conversion": "vasp_compressive_kbar_to_tensile_GPa:-0.1.v1",
-            "energy_ev": float(energy), "energy_kind": "e_0_energy", "energy_unit": "eV"}
+            "energy_ev": energy, "energy_kind": "e_0_energy", "energy_unit": "eV"}
 
 
 def specialized_analysis_calls(kind: str, request: dict[str, Any], parameters: dict[str, Any],

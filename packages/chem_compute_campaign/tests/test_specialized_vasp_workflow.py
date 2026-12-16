@@ -181,6 +181,26 @@ def test_final_step_observation_uses_real_pymatgen_and_explicit_units(tmp_path, 
     assert observed["structure_sha256"] == entry["structure"]["content_sha256"]
 
 
+def test_final_sigma0_uses_pymatgen_correction_and_cross_checks_outcar(tmp_path):
+    inputs = inputs_for(tmp_path, "elastic")
+    entry = build_specialized_series("elastic", inputs["modeling_request"], inputs["analysis_parameters"])[0]
+    write_outputs(tmp_path, entry)
+    xml = tmp_path / "vasprun.xml"
+    complete = xml.read_text()
+    # The last scstep reports E0 - F = +0.25 eV while the ionic e_0_energy is stale.
+    old_pair = '<i name="e_0_energy">-12</i><i name="e_fr_energy">-12</i>'
+    xml.write_text(complete.replace(old_pair, '<i name="e_0_energy">-11.75</i><i name="e_fr_energy">-12</i>', 1))
+    outfile = tmp_path / "OUTCAR"
+    footer = "General timing and accounting informations\n"
+    outcar = ("vasp.6.test\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+              "free energy TOTEN = -12 eV\nenergy without entropy = -11.6 energy(sigma->0) = ")
+    outfile.write_text(outcar + "-11.75\n" + footer)
+    assert read_specialized_observation(str(tmp_path), entry)["energy_ev"] == pytest.approx(-11.75)
+    outfile.write_text(outcar + "-11.5\n" + footer)
+    with pytest.raises(ValueError, match="specialized_outcar_xml_sigma0_mismatch"):
+        read_specialized_observation(str(tmp_path), entry)
+
+
 @pytest.mark.parametrize("damage", ["forces", "stress", "partial", "unit", "geometry", "order",
                                     "incomplete", "asymmetric_stress", "constraint"])
 def test_missing_or_mismatched_final_output_never_borrows_prior_step(tmp_path, damage):
@@ -210,9 +230,11 @@ def test_missing_or_mismatched_final_output_never_borrows_prior_step(tmp_path, d
         read_specialized_observation(str(tmp_path), entry)
 
 
-@pytest.mark.parametrize("kind", ["phonon", "elastic", "defect", "convergence"])
-@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled", "unknown"])
-def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path, kind, terminal):
+@pytest.mark.parametrize(("kind", "terminal", "converged"), [
+    (kind, terminal, True) for kind in ("phonon", "elastic", "defect", "convergence")
+    for terminal in ("completed", "failed", "cancelled", "unknown")
+] + [("convergence", "completed", False)])
+def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path, kind, terminal, converged):
     from chem_compute_vasp.modeling import (
         DefectFormationEnergyRequest,
         ElasticAnalysisRequest,
@@ -227,6 +249,14 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
     by_key = {item["key"]: item for item in series}
     calls = []
     running = [True]
+
+    def input_text(key, name):
+        if kind != "convergence":
+            return name
+        return {
+            "INCAR": f"NSW=0; IBRION=-1; ENCUT={by_key[key]['metadata']['value']}\n",
+            "KPOINTS": "Gamma\n0\nGamma\n1 1 1\n0 0 0\n",
+        }.get(name, name)
 
     def invoke(tool, args):
         calls.append((tool, args))
@@ -248,7 +278,8 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
             return {"status": "planned", "execution_performed": True, "blockers": [],
                     "prepare_stages": {"readback_verified": True, "input_identity": {
                         "POSCAR": {"sha256": hashlib.sha256(by_key[key]["poscar"].encode()).hexdigest()},
-                        **{name: {"sha256": hashlib.sha256(name.encode()).hexdigest()} for name in ("INCAR", "KPOINTS", "POTCAR")}}}}
+                        **{name: {"sha256": hashlib.sha256(input_text(key, name).encode()).hexdigest()}
+                           for name in ("INCAR", "KPOINTS", "POTCAR")}}}}
         if tool == "chem_compute_project_submit":
             return {"status": "submitted", "submit_executed": True, "job_id": "123"}
         if tool == "chem_compute_project_status":
@@ -257,6 +288,9 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
         if tool == "chem_compute_project_collect":
             directory = Path(args["local_dir"])
             write_outputs(directory, by_key[key])
+            if not converged and key == "point-001":
+                xml = directory / "vasprun.xml"
+                xml.write_text(xml.read_text().replace(">-12<", ">-11<"))
             if kind == "elastic":
                 strain = np.asarray(by_key[key]["structure"]["lattice_angstrom"]) / 5.43 - np.eye(3)
                 stress = -10 * (100 * strain + 50 * np.trace(strain) * np.eye(3))
@@ -266,7 +300,7 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
                 text = text.replace('<varray name="stress"><v>10 4 5</v><v>4 20 6</v><v>5 6 30</v></varray>', stress_xml)
                 (directory / "vasprun.xml").write_text(text)
             for name in ("INCAR", "KPOINTS"):
-                (directory / name).write_text(name)
+                (directory / name).write_text(input_text(key, name))
             # Transport may return artifacts in arbitrary order.
             return {"status": "completed", "collect_executed": True, "vasp_collection": {
                 "collection_status": "completed", "artifacts": [
@@ -295,6 +329,12 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
         assert result.status in {"failed", "blocked", "cancelled"}
         assert sum(tool == "chem_compute_project_submit" for tool, _ in calls) == 1
         assert not any(tool == "chem_compute_project_collect" for tool, _ in calls)
+        return
+    if not converged:
+        statuses = {r.stage_id: r for r in result.stage_receipts}
+        assert result.status == "blocked"
+        assert statuses["analyze"].state == "completed"
+        assert statuses["qualification"].blockers == ("specialized_convergence:extend_series",)
         return
     assert result.status == "completed", (result.blockers, [(r.stage_id, r.blockers) for r in result.stage_receipts if r.blockers])
     assert sum(tool == "chem_compute_project_submit" for tool, _ in calls) == len(series)
@@ -417,15 +457,18 @@ def test_specialized_records_survive_overlapping_retries_and_reject_tampering(tm
 def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     inputs = inputs_for(tmp_path, "convergence")
     volumes = [140, 145, 150, 160, 170, 175, 180]
     request = dict(inputs["modeling_request"], axis="volume", values=volumes)
     params = {"policy": "static-specialized-series.v1", "eos_model": "birchmurnaghan",
               "max_fit_residual_ev": 1e-5}
-    args = {"backend": "local", "workdir": str(tmp_path / "outputs"), "task_family": "convergence",
-            "modeling_request": request, "analysis_parameters": params}
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_convergence_review")
+    args = example["arguments"]
+    args.update(workdir=str(tmp_path / "outputs"), modeling_request=dict(
+        args["modeling_request"], source_structure=request["source_structure"]))
+    assert args["modeling_request"]["values"] == volumes and args["analysis_parameters"] == params
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     process = start_mcp_server("compute", env_overrides={
@@ -445,7 +488,7 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
 
         def review(mode, **options):
             call = call_mcp_tool(process, "chem_compute_call_tool", {
-                "server": "vasp", "tool": "vasp_task_family_check",
+                **example,
                 "arguments": {**args, "mode": mode, **options},
             })
             assert call["call_status"] == "ok", call.get("error")
@@ -454,14 +497,28 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         preview = review("preflight")
         assert preview["status"] == "ok", preview["blockers"]
         assert [row["value"] for row in preview["points"]] == volumes
+        research_schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "chem-compute", "tool": "chem_compute_research_orchestrate", "detail": "full",
+        })
+        assert "vasp.convergence-lifecycle.v1" in research_schema["tools"][0]["inputSchema"]["properties"]["recipe_id"]["enum"]
+        research = call_mcp_tool(process, "chem_compute_research_orchestrate", {
+            "research_question": "Preview the static silicon volume series",
+            "project_root": str(tmp_path), "available_resources": {"project_root": str(tmp_path)},
+            "recipe_id": "vasp.convergence-lifecycle.v1", "execute": False,
+            "recipe_inputs": {**inputs, "modeling_request": request, "analysis_parameters": params},
+        })
+        assert research["status"] == "planned" and not research["side_effects_executed"], research
+        assert [row["stage_id"] for row in research["stage_receipts"] if row["stage_id"].endswith("-parse")] == [
+            row["key"] + "-parse" for row in preview["points"]
+        ]
         entries = build_specialized_series("convergence", request, params)
         for entry, volume, point in zip(entries, volumes, preview["points"], strict=True):
             assert entry["poscar"] == point["input_bundle_arguments"]["poscar_content"]
             assert np.linalg.det(entry["structure"]["lattice_angstrom"]) == pytest.approx(volume)
             directory = Path(args["workdir"]) / entry["key"]
             write_outputs(directory, entry)
-            for name in ("INCAR", "KPOINTS"):
-                (directory / name).write_text(name)
+            (directory / "INCAR").write_text("ENCUT=400\nNSW=0; IBRION=-1\n")
+            (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
             # Third-order Birch-Murnaghan with V0=160 Å³, B0=0.5 eV/Å³ and B'=4.
             energy = -12 + 9 * 160 * 0.5 / 8 * ((160 / volume) ** (2 / 3) - 1) ** 2
             raw = (directory / "vasprun.xml").read_text().replace(">-12<", f">{energy:.12f}<")
@@ -483,6 +540,23 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert hot["replay"]["hits"] == len(volumes)
         assert hot["replay"]["artifact_hash_bytes_read"] == 0
         assert hot["points"] == cold["points"]
+        outcar = Path(args["workdir"]) / "point-003/OUTCAR"
+        original_outcar = outcar.read_text()
+        outcar.write_text(original_outcar + "energy without entropy = -11 energy(sigma->0) = -11\n")
+        bad_energy = review("acceptance", reuse_observations=True)
+        assert bad_energy["retry_points"] == ["point-003"]
+        assert bad_energy["points"][3]["blocker"] == "specialized_outcar_xml_sigma0_mismatch"
+        outcar.write_text(original_outcar)
+        assert review("acceptance", reuse_observations=True)["status"] == "ok"
+        bad_kpoints = Path(args["workdir"]) / "point-004/KPOINTS"
+        correct_mesh = bad_kpoints.read_text()
+        bad_kpoints.write_text(correct_mesh.replace("1 1 1", "2 2 2"))
+        wrong_mesh = review("acceptance", reuse_observations=True)
+        assert wrong_mesh["retry_points"] == ["point-004"]
+        assert wrong_mesh["points"][4]["blocker"] == "convergence_collected_kpoints_mismatch"
+        assert wrong_mesh["replay"]["hits"] == len(volumes) - 1
+        bad_kpoints.write_text(correct_mesh)
+        assert review("acceptance", reuse_observations=True)["status"] == "ok"
         changed = Path(args["workdir"]) / entries[3]["key"] / "vasprun.xml"
         before = changed.stat()
         changed.write_text(changed.read_text().replace('ENCUT">400', 'ENCUT">450'))
@@ -490,14 +564,23 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
 
         os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
         mixed = review("acceptance", reuse_observations=True, workers=4)
-        assert mixed["details"]["status"] == "incomparable_settings"
+        assert mixed["points"][3]["blocker"] == "convergence_collected_incar_mismatch:ENCUT"
+        assert mixed["retry_points"] == ["point-003"]
         assert mixed["replay"]["hits"] == len(volumes) - 1
         assert mixed["replay"]["artifact_hash_bytes_read"] == sum(
             path.stat().st_size for path in changed.parent.iterdir())
+        valid_output = changed.read_text().replace('ENCUT">450', 'ENCUT">400')
         changed.write_text("<modeling>")
         missing = review("acceptance", reuse_observations=True)
         assert missing["status"] == "needs_attention"
         assert missing["blockers"][0].startswith("point-003:")
+        assert missing["retry_points"] == ["point-003"]
+        assert missing["ready_points"] == [entry["key"] for index, entry in enumerate(entries) if index != 3]
+        assert missing["points"][3]["input_bundle_arguments"] == preview["points"][3]["input_bundle_arguments"]
+        changed.write_text(valid_output)
+        restored = review("acceptance", reuse_observations=True)
+        assert restored["status"] == "ok" and restored["retry_points"] == []
+        assert restored["details"] == cold["details"] and restored["replay"]["hits"] == len(volumes) - 1
     finally:
         process.kill()
         process.wait()

@@ -725,7 +725,7 @@ def _direction(request, result, corrections):
         ) != image.structure:
             raise ValueError("direction_structure_mismatch:" + image.image_id)
         atoms = read_vasp(StringIO(text))
-        masks.append(poscar_mask_text(text))
+        masks.append(poscar_mask_text(text, project_lattice=True))
         if masks[-1] != masks[0]:
             raise ValueError("direction_fixed_dof_mismatch")
         if geometries and (not np.array_equal(geometries[0].numbers, atoms.numbers)
@@ -789,6 +789,8 @@ def _parse_relaxation(out, ts, check_frame):
     collect_summary, snapshot = outcar_collector(out.parent / "POSCAR", history_limit=1)
     atom_count = len(ts)
     rows = []
+    lattice_rows = None
+    lattice_count = 0
     start = last = values = None
     initial = energy = None
     cycles = frames = 0
@@ -813,10 +815,25 @@ def _parse_relaxation(out, ts, check_frame):
 
     def consume(text):
         nonlocal cycles, rows, reading_force, energy, converged, terminated
+        nonlocal lattice_rows, lattice_count
         collect_summary(text)
         for line in text.splitlines():
             if re.match(r"^\s*vasp\.\d", line, re.I) and (cycles or rows):
                 raise ValueError("changed_or_concatenated_outcar")
+            if lattice_rows is not None:
+                tokens = line.split()[:3]
+                if len(tokens) != 3:
+                    raise ValueError("downhill_executed_cell_incomplete")
+                lattice_rows.append([float(token) for token in tokens])
+                if len(lattice_rows) == 3:
+                    if not np.allclose(lattice_rows, ts.cell, rtol=0, atol=2e-5):
+                        raise ValueError("downhill_executed_cell_mismatch")
+                    lattice_rows = None
+                    lattice_count += 1
+                continue
+            if "direct lattice vectors" in line.lower() and "reciprocal lattice vectors" in line.lower():
+                lattice_rows = []
+                continue
             if (iteration := ElectronicCycleTracker.ITERATION.search(line)) and int(iteration[2]) == 1:
                 if int(iteration[1]) != cycles + 1:
                     raise ValueError("nonconsecutive_ionic_iterations")
@@ -860,6 +877,8 @@ def _parse_relaxation(out, ts, check_frame):
 
     source = scan_text_log(out, consume)
     summary = snapshot()
+    if lattice_rows is not None:
+        raise ValueError("downhill_executed_cell_incomplete")
     if not source["source_unchanged"] or summary["run_header_count"] > 1:
         raise ValueError("changed_or_concatenated_outcar")
     if (not terminated or source["truncated"] or summary["error_markers"]
@@ -870,7 +889,8 @@ def _parse_relaxation(out, ts, check_frame):
     finish_frame()
     return dict(start=start, end=last.tolist(), initial=initial, final=energy,
                 forces=values[:, 3:].tolist(), frames=frames, converged=converged,
-                effective_settings=effective_settings, outcar_sha256=source["source_sha256"],
+                effective_settings=effective_settings, observed_lattice_count=lattice_count,
+                outcar_sha256=source["source_sha256"],
                 outcar_size_bytes=source["consumed_bytes"])
 
 
@@ -892,7 +912,7 @@ def _downhill(report, spec, images, peak, mask, energies):
         try:
             folder.mkdir(parents=True, exist_ok=True)
             if not folder.is_symlink():
-                cache = folder, "downhill-v5"
+                cache = folder, "downhill-v6"
         except OSError:
             pass
 
@@ -950,7 +970,7 @@ def _downhill(report, spec, images, peak, mask, energies):
                     atoms = read_vasp(directory/file)
                     if (not np.array_equal(atoms.numbers, ts.numbers)
                             or not np.allclose(atoms.cell, ts.cell, rtol=0, atol=1e-6)
-                            or poscar_free_mask(directory/file) != mask):
+                            or poscar_free_mask(directory/file, project_lattice=True) != mask):
                         raise ValueError("cell_species_or_mask_mismatch")
                     if file == "POSCAR":
                         check_frame(atoms.positions, previous)
@@ -981,6 +1001,7 @@ def _downhill(report, spec, images, peak, mask, energies):
                 force = max_mobile_force(data["forces"], mask, ts.cell)
                 rows.append(dict(outcar_sha256=data["outcar_sha256"], frames=data["frames"], reused=reused,
                                  outcar_bytes_read=0 if reused else data["outcar_size_bytes"],
+                                 observed_lattice_count=data["observed_lattice_count"],
                                  initial_toten_ev=data["initial"], final_toten_ev=energy,
                                  effective_settings=data["effective_settings"], max_force_ev_ang=force,
                                  threshold_ev_ang=threshold))
