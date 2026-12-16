@@ -9,6 +9,50 @@ from .molecular_analysis import identity
 from .molecular_irc import _rmsd
 
 
+def _bonds(molecule):
+    return {
+        tuple(sorted((bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())))
+        for bond in molecule.GetBonds()
+    }
+
+
+def _check_frame(atoms, order, molecule, canonical, numbers, charge, multiplicity):
+    from rdkit import Chem
+    from rdkit.Chem import rdDetermineBonds
+
+    if (
+        len(atoms) != len(numbers)
+        or any(type(j) is not int for j in order)
+        or sorted(order) != list(range(len(numbers)))
+    ):
+        raise ValueError("candidate_atom_mapping_invalid")
+    atoms = atoms[order]
+    if atoms.numbers.tolist() != numbers or any(atoms.pbc) or not np.isfinite(atoms.positions).all():
+        raise ValueError("candidate_atom_mapping_invalid")
+    if atoms.info.get("charge", charge) != charge or atoms.info.get("spin", multiplicity) != multiplicity:
+        raise ValueError("candidate_electronic_state_mismatch")
+
+    test = Chem.Mol(molecule)
+    conformer = Chem.Conformer(len(numbers))
+    for atom_index, xyz in enumerate(atoms.positions):
+        conformer.SetAtomPosition(atom_index, xyz.tolist())
+    test.AddConformer(conformer)
+    measured = Chem.MolFromXYZBlock(Chem.MolToXYZBlock(test))
+    if measured is None:
+        raise ValueError("candidate_connectivity_unavailable")
+    try:
+        rdDetermineBonds.DetermineConnectivity(measured)
+    except (RuntimeError, ValueError) as exc:
+        raise ValueError("candidate_connectivity_unavailable") from exc
+    if _bonds(measured) != _bonds(molecule):
+        raise ValueError("candidate_connectivity_changed")
+
+    Chem.AssignStereochemistryFrom3D(test, replaceExistingTags=True)
+    if Chem.MolToSmiles(Chem.RemoveHs(test), isomericSmiles=True) != canonical:
+        raise ValueError("candidate_stereochemistry_changed")
+    return atoms
+
+
 def candidates(raw, parameters):
     from ase.io import iread
     from rdkit import Chem
@@ -36,34 +80,26 @@ def candidates(raw, parameters):
     kept = []
     maps = parameters.get("atom_maps")
     degeneracies = parameters.get("degeneracies")
+    skip_invalid = parameters.get("skip_invalid_frames", False)
+    if type(skip_invalid) is not bool:
+        raise ValueError("skip_invalid_frames_requires_boolean")
+    count = 0
     for i, atoms in enumerate(iread(io.StringIO(raw.decode()), format="extxyz", index=":")):
-        order = list(range(len(z)))
-        if maps is not None:
-            if (
-                i >= len(maps)
-                or len(atoms) != len(z)
-                or any(type(j) is not int for j in maps[i])
-                or sorted(maps[i]) != order
-            ):
-                raise ValueError("candidate_atom_mapping_invalid")
-            order = maps[i]
-            atoms = atoms[order]
+        count += 1
+        if maps is not None and i >= len(maps):
+            raise ValueError("per_frame_metadata_count_mismatch")
         if degeneracies is not None and (
             i >= len(degeneracies) or type(degeneracies[i]) is not int or degeneracies[i] < 1
         ):
             raise ValueError("positive_degeneracy_per_frame_required")
-        if atoms.numbers.tolist() != z or any(atoms.pbc) or not np.isfinite(atoms.positions).all():
-            raise ValueError("candidate_atom_mapping_invalid")
-        if atoms.info.get("charge", q) != q or atoms.info.get("spin", m) != m:
-            raise ValueError("candidate_electronic_state_mismatch")
-        test = Chem.Mol(mol)
-        conf = Chem.Conformer(len(z))
-        for j, xyz in enumerate(atoms.positions):
-            conf.SetAtomPosition(j, xyz.tolist())
-        test.AddConformer(conf)
-        Chem.AssignStereochemistryFrom3D(test, replaceExistingTags=True)
-        if Chem.MolToSmiles(Chem.RemoveHs(test), isomericSmiles=True) != canonical:
-            raise ValueError("candidate_stereochemistry_changed")
+        order = list(range(len(z))) if maps is None else maps[i]
+        try:
+            atoms = _check_frame(atoms, order, mol, canonical, z, q, m)
+        except (TypeError, ValueError) as exc:
+            if not skip_invalid:
+                raise
+            yield dict(frame_index=i, status="blocked", reason=str(exc))
+            continue
         coords = atoms.positions.tolist()
         candidate_id = identity([canonical, q, m, z, coords])
         row = dict(
@@ -89,7 +125,7 @@ def candidates(raw, parameters):
                 for s, (x, y, v) in zip(atoms.symbols, coords, strict=True)
             )
         yield row
-    if not kept:
+    if not count:
         raise ValueError("no_candidates")
-    if any(v is not None and len(v) != i + 1 for v in (maps, degeneracies)):
+    if any(v is not None and len(v) != count for v in (maps, degeneracies)):
         raise ValueError("per_frame_metadata_count_mismatch")

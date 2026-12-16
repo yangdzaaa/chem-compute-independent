@@ -57,3 +57,14 @@ def test_mapped_stereo_and_spin():
     assert check_spin(dict(state=[2, 5], s2=6.01), 0.05)["expected"] == 6
     with pytest.raises(ValueError):
         check_spin(dict(state=[2, 5], s2=6.4), 0.05)
+
+
+def test_connectivity_failure_can_be_isolated_from_other_frames():
+    params = dict(smiles="O", charge=0, multiplicity=1, rmsd_angstrom=0.1)
+    good = b"3\nwater\nO 0 0 0\nH 0.96 0 0\nH -0.24 0.93 0\n"
+    broken = good.replace(b"H 0.96", b"H 7.96")
+    with pytest.raises(ValueError, match="candidate_connectivity_changed"):
+        list(candidates(good + broken, params))
+    first, failed, last = candidates(good + broken + good, dict(params, skip_invalid_frames=True))
+    assert failed == {"frame_index": 1, "status": "blocked", "reason": "candidate_connectivity_changed"}
+    assert last["duplicate_of"] == first["candidate_id"]

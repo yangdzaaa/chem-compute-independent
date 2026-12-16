@@ -46,13 +46,17 @@ class ProjectAnalysisService:
         engine=request["engine"]
         suffix={"gaussian":"gjf","orca":"inp"}[engine]
         rows=list(candidates(raw,params))
+        rejected = 0
         for row in rows:
-            if "duplicate_of" not in row:
+            if row.get("status") == "blocked":
+                rejected += 1
+            elif "duplicate_of" not in row:
                 text=writers[engine](row,params)
                 stem=request["output_stem"]+"-"+row["candidate_id"][:16]
                 row["artifact"]=self._binary(stem+"."+suffix,text.encode())
                 del row["coordinates"]
-        return {"status":"ok","result":{"engine":engine,"source_sha256":digest,
+        status = "blocked" if rejected == len(rows) else "partial" if rejected else "complete"
+        return {"status":"ok","result":{"engine":engine,"source_sha256":digest,"status":status,
                 "source_path":request["source_path"],"candidates":rows,"scientifically_qualified":False}}
 
     def _load(self, path):
