@@ -489,14 +489,20 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         process.wait()
         process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT":str(tmp_path/"cache")})
         initialize_mcp(process)
-        assert review()["downhill"]["forward"]["segments"][0]["reused"]
+        warm = review()["downhill"]
+        assert all(row["segments"][0]["reused"] for row in warm.values())
+        assert all(row["segments"][0]["outcar_bytes_read"] == 0 for row in warm.values())
         next((tmp_path/"cache"/"neb-relaxations").glob("*.json")).unlink()
         assert sum(row["segments"][0]["reused"] for row in review()["downhill"].values()) == 1
         original = (directory/"OUTCAR").read_text()
         (directory/"OUTCAR").write_text(original+"\n")
         changed = review()["downhill"]
         assert changed["forward"]["segments"][0]["reused"]
+        assert changed["forward"]["segments"][0]["outcar_bytes_read"] == 0
         assert not changed["reverse"]["segments"][0]["reused"]
+        assert changed["reverse"]["segments"][0]["outcar_bytes_read"] == (directory/"OUTCAR").stat().st_size
+        (directory/"OUTCAR").write_text(original.replace("Iteration 2", "Iteration 3"))
+        assert review()["downhill"]["reverse"]["reason"] == "nonconsecutive_ionic_iterations"
         for endpoint in ("initial","final"):
             binding[endpoint]["fixed_settings"]["ENCUT"] = 520
         assert run()["endpoint_comparison"]["status"] == "blocked"
@@ -537,6 +543,9 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         final.write_bytes((directory/"POSCAR").read_bytes())
         correction["direction"]["downhill"]["reverse"].append(str(restart))
         assert review()["downhill_relaxations_verified"]
+        correction["direction"]["downhill"]["reverse"].reverse()
+        assert review()["downhill"]["reverse"]["reason"] == "geometry_or_index_mismatch"
+        correction["direction"]["downhill"]["reverse"].reverse()
         (restart/"OUTCAR").write_text(original.replace("TOTEN = -9.", "TOTEN = -8.",1))
         broken = review()["downhill"]
         assert broken["reverse"]["reason"] == "restart_energy_mismatch"
@@ -566,12 +575,11 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         process.wait()
 
 
-def test_downhill_force_in_skew_cell(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]/"tools"/"mcp"))
-    from servers.vasp_neb_observation import _mobile_force
+def test_projected_force_in_skew_cell():
+    from chem_compute_vasp.force_metrics import max_mobile_force
 
-    assert _mobile_force([[0,2,0],[5,5,5]], [[True,False,False],[False]*3],
-                         [[1,1,0],[0,1,0],[0,0,1]]) == pytest.approx(2**.5)
+    assert max_mobile_force([[0,2,0],[5,5,5]], [[True,False,False],[False]*3],
+                            [[1,1,0],[0,1,0],[0,0,1]]) == pytest.approx(2**.5)
 
 
 def test_neb_barrier_installed_acceptance_reissues_drift_evidence(
