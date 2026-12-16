@@ -1176,6 +1176,11 @@ def test_pair_group_skill_example_stdio(tmp_path):
         listed.write_text(expected)
         assert run(20)["paired_changes"] == result
         config["components"] = ["bader", "ddec"]
+        clean_poscar = tmp_path / "Fe" / "POSCAR"
+        clean_poscar.write_text("Fe\n1\n4 0 0\n0 4 0\n0 0 4\nFe\n1\nDirect\n0 0 0\n")
+        config["files"]["1"]["pair"]["structure"] = {
+            "path": "Fe/POSCAR", "sha256": hashlib.sha256(clean_poscar.read_bytes()).hexdigest(),
+        }
         full = run(21)["paired_changes"]
         ads = args["dos_batch"]["samples"][0]
         original_xml = (tmp_path / ads["path"]).read_bytes()
@@ -1186,7 +1191,10 @@ def test_pair_group_skill_example_stdio(tmp_path):
         (tmp_path / ads["path"]).write_bytes(no_partial)
         ads["source_sha256"] = hashlib.sha256(no_partial).hexdigest()
         output = run(22)
-        changes = output["paired_changes"]["records"]["1"]["changes"]
+        assert output["source_checks"]["1"]["structure"]["status"] == "matched"
+        record = output["paired_changes"]["records"]["1"]
+        assert record["clean_structure_status"] == "matched"
+        changes = record["changes"]
         assert changes["dos.metal.s.unpolarized.states"]["reason"] == "projection_missing"
         for name in ("metal.bader_net", "metal.ddec_net"):
             assert changes[name]["delta"] == full["records"]["1"]["changes"][name]["delta"]

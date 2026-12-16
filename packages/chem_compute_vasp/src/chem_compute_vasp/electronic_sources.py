@@ -7,6 +7,25 @@ from functools import lru_cache
 from chem_compute_core.local_engine_files import local_reference_path
 
 
+def verified_site_atoms(source, row):
+    """Check that the site selector resolves even if the orbital is unavailable."""
+    from chem_compute_vasp.electronic_descriptors import selected_atom_indices
+
+    if row["orbital"] == "total":
+        if row.get("projection_error"):
+            raise ValueError("unresolved_site")
+        return []
+    if not row.get("projection_error"):
+        return row.get("atoms", [])
+    selection = row
+    if selection.get("mapped"):
+        indices = source.get("site_atoms", {}).get(row["site"])
+        if not indices:
+            raise ValueError("unresolved_site")
+        selection = dict(selection, atoms=indices)
+    return selected_atom_indices(source["symbols"], selection)
+
+
 def structure_check(raw, source, rows):
     import numpy as np
     from pymatgen.io.vasp.inputs import Poscar
@@ -33,8 +52,9 @@ def structure_check(raw, source, rows):
         return {**result, "status": "conflict", "reason": "ordered_positions_mismatch"}
     sites = {}
     for row in rows:
-        ids = row.get("atoms")
-        if row["spin"] is None:
+        try:
+            ids = verified_site_atoms(source, row)
+        except ValueError:
             return {**result, "status": "unknown", "reason": "unresolved_site"}
         if not ids:
             continue
@@ -78,9 +98,13 @@ def receipt_check(raw, source, path, evidence, rows):
         if "site_atoms" in receipt.metadata:
             sites = receipt.metadata["site_atoms"]
             for row in rows:
-                if row["orbital"] != "total" and (
-                    not row.get("atoms") or sites.get(row["site"]) != row["atoms"]
-                ):
+                if row["orbital"] == "total":
+                    continue
+                try:
+                    ids = verified_site_atoms(source, row)
+                except ValueError:
+                    ids = None
+                if not ids or sites.get(row["site"]) != ids:
                     return {"status": "conflict", "reason": "receipt_site_mapping_mismatch"}
         declared = evidence.get("potcar_sha256")
         recorded = receipt.metadata.get("potcar_sha256")
