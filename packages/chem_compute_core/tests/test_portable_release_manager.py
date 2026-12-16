@@ -103,6 +103,33 @@ def test_manager_rejects_empty_manifest_without_executing_launcher(tmp_path):
     assert not (tmp_path / "missing").exists()
 
 
+def test_activation_rename_failure_preserves_previous_pointer(monkeypatch, tmp_path):
+    load_chem_mcp_server()
+    manager = importlib.import_module("manage_portable_mcp")
+    root = tmp_path / "manager"
+    first, second = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setattr(
+        manager, "diagnose", lambda release, python: {"status": "ok", "release": str(release)}
+    )
+    manager.activate(root, first, Path(sys.executable))
+    state_path = root / "active-release.json"
+    state = state_path.read_bytes()
+    original_replace = manager.os.replace
+
+    def fail_activation(source, target):
+        if target == state_path:
+            raise OSError("simulated failed active pointer rename")
+        original_replace(source, target)
+
+    with monkeypatch.context() as context:
+        context.setattr(manager.os, "replace", fail_activation)
+        with pytest.raises(OSError, match="failed active pointer rename"):
+            manager.activate(root, second, Path(sys.executable))
+    assert state_path.read_bytes() == state
+    assert not list(root.glob(".activate-*"))
+    assert manager.activate(root, second, Path(sys.executable))["previous"]["release"] == str(first)
+
+
 def test_manager_cli_returns_json_for_missing_release_without_traceback(tmp_path):
     missing = tmp_path / "private-name" / "absent-release"
     result = _manager_cli("diagnose", "--release", str(missing))

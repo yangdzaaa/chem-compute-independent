@@ -67,6 +67,7 @@ def build_check_report(source_root: Path = ROOT) -> dict[str, Any]:
             "tools/mcp/install_portable_mcp.py",
             "tools/mcp/portable-requirements.in",
             "tools/mcp/portable-requirements.lock",
+            "pyproject.toml",
             "packages",
             "apps/research_workbench/index.html",
             "apps/research_workbench/app.js",
@@ -265,7 +266,7 @@ def install_project(
         "-r",
         str(installed_requirements),
     ]
-    result = build_check_report(source_root)
+    result = report.copy()
     result["next_actions"] = [
         action
         for action in _next_actions(

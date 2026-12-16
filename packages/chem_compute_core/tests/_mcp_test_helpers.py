@@ -15,9 +15,15 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def skill_example(skill: str, example: str, *, case: str | None = None) -> dict[str, Any]:
+def skill_example(
+    skill: str,
+    example: str,
+    *,
+    case: str | None = None,
+    skills_root: Path = ROOT / ".codex" / "skills",
+) -> dict[str, Any]:
     """Read only the named JSON arguments. The test chooses the allowed MCP operation."""
-    path = ROOT / ".codex" / "skills" / skill / "SKILL.md"
+    path = skills_root / skill / "SKILL.md"
     marker = f"```json mcp={example}"
     if case is not None:
         marker += f" case={case}"
@@ -29,6 +35,19 @@ def skill_example(skill: str, example: str, *, case: str | None = None) -> dict[
     if "server" in arguments and "tool" in arguments:
         assert arguments["tool"] == example, f"{path} tool does not match {marker}"
     return arguments
+
+
+def skill_example_keys(skills_root: Path) -> list[tuple[str, str, str | None]]:
+    """Locate fenced JSON examples. Reading markers never dispatches their tools."""
+    pattern = re.compile(r"```json mcp=([a-zA-Z0-9_-]+)(?: case=([a-zA-Z0-9_-]+))?")
+    markers = []
+    for path in sorted(skills_root.glob("*/SKILL.md")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("```json mcp="):
+                match = pattern.fullmatch(line)
+                assert match is not None, f"{path}: malformed MCP example marker {line}"
+                markers.append((path.parent.name, *match.groups()))
+    return markers
 
 
 def persistent_authority_fixture(root: Path) -> tuple[Path, dict[str, object]]:

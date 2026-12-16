@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import chem_mcp_server as mcp_server
+from mcp_paths import PROJECT_ROOT, RUNTIME_ROOT
+
+import chem_compute_core
 
 
 def main() -> int:
+    router = Path(mcp_server.__file__).resolve()
+    core = Path(chem_compute_core.__file__).resolve()
+    if not router.is_relative_to(RUNTIME_ROOT) or not core.is_relative_to(PROJECT_ROOT / "packages"):
+        raise SystemExit("runtime_probe_imported_external_checkout")
     print(
         json.dumps(
             {
@@ -15,6 +23,8 @@ def main() -> int:
                 "mcp_entrypoint": "chem-compute",
                 "internal_domains": mcp_server.compute_domain_servers(),
                 "router_tools": sorted(mcp_server.build_tools("compute")),
+                "router_module": router.relative_to(PROJECT_ROOT).as_posix(),
+                "core_module": core.relative_to(PROJECT_ROOT).as_posix(),
             },
             ensure_ascii=True,
         )
