@@ -569,10 +569,11 @@ def verify_project_scheduler_job(
             'case "$path" in "$root"/*) ;; *) exit 64;; esac',
             'test -d "$scheduler_path"',
             'case "$scheduler_path" in "$root"/*) ;; *) exit 64;; esac',
-            f"if ! rows=$(squeue --local --noheader --array --jobs={job} --format='%i|%u|%Z|%T|%V'); then rows=''; fi",
+            f"if ! rows=$(squeue --local --noheader --array --jobs={job} --format='%i|%u|%Z|%T|%V|%F|%K'); then rows=''; fi",
             "source=squeue",
             f'if test -z "$rows"; then source=sacct; rows=$(sacct -n -P -j {job} --local --duplicates '
-            '--format=JobID%64,User%128,WorkDir%4096,State%32,ExitCode,Submit%32); fi',
+            '--format=JobID%64,User%128,WorkDir%4096,State%32,ExitCode,Submit%32,'
+            'ArrayJobID,ArrayTaskID,Cluster,SLUID,OriginalSLUID,Restarts,HetJobID,HetJobOffset); fi',
             'printf "OWNER=%s\\nWORKDIR=%s\\nSCHEDULER_WORKDIR=%s\\nSOURCE=%s\\n%s\\n" "$(id -un)" "$path" "$scheduler_path" "$source" "$rows"',
             *(
                 f'file="$path"/{quote_linux(name)}; '
@@ -634,6 +635,16 @@ def verify_project_scheduler_job(
     row = matches[0]
     submit_time_index = 5 if source == "sacct" else 4
     submit_time = row[submit_time_index] if len(row) > submit_time_index else None
+    identity_metadata = {
+        "array_job_id": row[6] if source == "sacct" and len(row) > 6 else row[5] if source == "squeue" and len(row) > 5 else None,
+        "array_task_id": row[7] if source == "sacct" and len(row) > 7 else row[6] if source == "squeue" and len(row) > 6 else None,
+        "cluster": row[8] if source == "sacct" and len(row) > 8 else None,
+        "sluid": row[9] if source == "sacct" and len(row) > 9 else None,
+        "original_sluid": row[10] if source == "sacct" and len(row) > 10 else None,
+        "restarts": row[11] if source == "sacct" and len(row) > 11 else None,
+        "het_job_id": row[12] if source == "sacct" and len(row) > 12 else None,
+        "het_job_offset": row[13] if source == "sacct" and len(row) > 13 else None,
+    }
     return {
         "status": "verified",
         "job_id": job,
@@ -650,6 +661,7 @@ def verify_project_scheduler_job(
                 r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", submit_time
             ) else {}),
             "history_is_authorization": False,
+            **{key: value for key, value in identity_metadata.items() if value not in {None, "", "Unknown"}},
         },
         "scheduler_state": matches[0][3],
         **({"scheduler_exit_code": row[4]} if source == "sacct" and len(row) >= 5 else {}),

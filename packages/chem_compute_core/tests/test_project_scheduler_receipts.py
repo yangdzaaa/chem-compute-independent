@@ -413,6 +413,41 @@ def test_reconciliation_executes_generated_slurm_probe_against_loopback(project,
     assert terminal["scheduler_terminal_confirmed"] and terminal["persistence_status"] == "saved"
 
 
+def test_reconciliation_binds_array_cluster_and_sluid_metadata(project):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, args, _ = project
+    identity = {
+        "owner": "fixture", "job_id": "123_4", "array_job_id": "123",
+        "array_task_id": "4", "cluster": "site-a", "sluid": "s-2",
+        "original_sluid": "s-1", "submit_time": "2026-12-16T10:05:01",
+    }
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "123_4", "scheduler_identity": identity,
+    })
+    path = args["remote_workdir"]
+
+    def scheduler(**kwargs):
+        return {"status": "completed", "stdout": (
+            f"WORKDIR={path}\nACCOUNT_USER=fixture\n"
+            "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,ArrayJobID,ArrayTaskID,Cluster,SLUID,OriginalSLUID,Restarts\n"
+            "ACCOUNT|123_4|COMPLETED|0:0|fixture|" + path
+            + "|2026-12-16T10:05:01|123|4|site-a|s-2|s-1|1\n"
+        )}
+
+    result = tool("reconcile", scheduler)({**args, "execute": True})
+    assert result["scheduler_terminal_confirmed"]
+    assert result["accounting"]["123_4"]["sluid"] == "s-2"
+    assert result["accounting"]["123_4"]["restarts"] == "1"
+    changed = identity | {"sluid": "s-3"}
+    save_task_event(args, action="status", result={
+        "status": "running", "job_ids": ["123_4"], "scheduler_identity": changed,
+    })
+    conflict = tool("reconcile", scheduler)({**args, "execute": True})
+    assert conflict["scheduler_terminal_confirmed"] is False
+    assert conflict["allocation_conflict_job_ids"] == ["123_4"]
+
+
 def test_unbound_lock_job_without_matching_observation_remains_unknown(project):
     from chem_compute_ops import project_task_store as tasks
 

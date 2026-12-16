@@ -50,6 +50,37 @@ from chem_compute_ops.task_record_storage import (
     task_record_ref,
 )
 
+SLURM_ACCOUNTING_IDENTITY = (
+    "Cluster", "Restarts", "SLUID", "OriginalSLUID", "HetJobID", "HetJobOffset",
+)
+
+
+def scheduler_accounting_format(fields: str) -> str:
+    """Request optional columns only when the target's sacct advertises them."""
+    requested = " ".join(SLURM_ACCOUNTING_IDENTITY)
+    return "\n".join((
+        f"account_fields={quote_linux(fields)}",
+        'account_supported=$(sacct --helpformat 2>/dev/null || true)',
+        f"for field in {requested}; do",
+        '''  if printf '%s\\n' "$account_supported" | tr -s '[:space:]' '\\n' | grep -Fxq -- "$field"; then''',
+        '    account_fields="$account_fields,$field"',
+        '  fi',
+        'done',
+    ))
+
+
+def scheduler_accounting_metadata(columns: str, row: list[str]) -> dict[str, str]:
+    names = {"Cluster": "cluster", "Restarts": "restarts",
+             "SLUID": "sluid", "OriginalSLUID": "original_sluid",
+             "HetJobID": "het_job_id", "HetJobOffset": "het_job_offset"}
+    names_list = columns.split(",")
+    if names_list and names_list[0] == "JobID":
+        names_list = names_list[1:]
+    return {
+        names[column]: value for column, value in zip(names_list[5:], row[5:], strict=False)
+        if column in names and value not in {"", "Unknown", "N/A"}
+    }
+
 
 def task_integrations() -> Any:
     return _store.task_integrations()
@@ -210,6 +241,22 @@ class _ProjectTaskActions:
         ):
             return value
         return None
+
+    @staticmethod
+    def scheduler_identity_matches(record: dict[str, Any], job: str, metadata: dict[str, str]) -> bool:
+        identity = record.get("scheduler_identity") or record.get("historical_job") or {}
+        identity_job = identity.get("job_id")
+        if identity_job is not None and str(identity_job) != job:
+            return False
+        for name in (
+            "array_job_id", "array_task_id", "cluster", "sluid", "original_sluid",
+            "het_job_id", "het_job_offset",
+        ):
+            expected = identity.get(name)
+            observed = metadata.get(name)
+            if expected is not None and observed not in {None, "", str(expected)}:
+                return False
+        return True
 
     def listing(self, arguments: dict[str, Any]) -> Any:
         results = arguments.get("view") == "results"
@@ -495,7 +542,7 @@ class _ProjectTaskActions:
                 marker = directory / f"{action}-{job}.reservation"
                 if receipt := _recovery_receipt(marker, job, action):
                     reservations[(job, action)] = (marker, receipt)
-        queue = 'squeue --local --noheader --array --user="$(id -un)" --format="%i|%Z|%V"'
+        queue = 'squeue --local --noheader --array --user="$(id -un)" --format="%i|%Z|%V|%F|%K"'
         if search_jobs:
             queue += f" --jobs={search_jobs}"
         command += "\n" + "\n".join((
@@ -514,7 +561,9 @@ class _ProjectTaskActions:
                     )
             command += "\n" + "\n".join(
                 [
-                    f"if accounting=$(sacct -n -P -j {search_jobs} --local --duplicates --format={accounting_fields}); then",
+                    scheduler_accounting_format(accounting_fields),
+                    'printf "ACCOUNT_FIELDS=%s\\n" "$account_fields"',
+                    f'if accounting=$(sacct -n -P -j {search_jobs} --local --duplicates --format="$account_fields"); then',
                     "printf '%s\\n' \"$accounting\" | sed 's/^/ACCOUNT|/'",
                     "else echo ACCOUNTING_UNAVAILABLE; fi",
                 ]
@@ -522,7 +571,9 @@ class _ProjectTaskActions:
         else:
             command += '\nif test -n "$lock_job"; then\n' + "\n".join(
                 [
-                    f'if accounting=$(sacct -n -P -j "$lock_job" --local --duplicates --format={accounting_fields}); then',
+                    scheduler_accounting_format(accounting_fields),
+                    'printf "ACCOUNT_FIELDS=%s\\n" "$account_fields"',
+                    'if accounting=$(sacct -n -P -j "$lock_job" --local --duplicates --format="$account_fields"); then',
                     "printf '%s\\n' \"$accounting\" | sed 's/^/ACCOUNT|/'",
                     "else echo ACCOUNTING_UNAVAILABLE; fi\nfi",
                 ]
@@ -547,12 +598,17 @@ class _ProjectTaskActions:
         accounting_rows = {}
         observed_settings = {}
         queue_rows = []
+        account_columns = ""
         actual = None
         for line in str(execution.get("stdout") or "").splitlines():
             if line.startswith("WORKDIR="):
                 actual = line.removeprefix("WORKDIR=")
             elif line.startswith("ACCOUNT_USER="):
                 owner = line.removeprefix("ACCOUNT_USER=")
+            elif line.startswith("ACCOUNT_FIELDS="):
+                account_columns = re.sub(
+                    r"%\d+", "", line.removeprefix("ACCOUNT_FIELDS=")
+                )
             elif hint and line.startswith("LOCK_JOB=") and line.removeprefix("LOCK_JOB=") != hint:
                 return {**self.blocked("scheduler_reconciliation_job_conflict"), "submission_uncertain": True}
             elif line.startswith("LOCK_JOB=") and not indexed_jobs:
@@ -570,7 +626,7 @@ class _ProjectTaskActions:
             elif line.startswith("ACCOUNT|"):
                 fields = line.split("|")
                 if len(fields) >= 6 and fields[1] in indexed_jobs:
-                    accounting_rows.setdefault(fields[1], []).append(fields[2:7])
+                    accounting_rows.setdefault(fields[1], []).append(fields[2:])
             elif "|" in line:
                 queue_rows.append(line.split("|", 1))
         if execution.get("status") != "completed":
@@ -597,17 +653,37 @@ class _ProjectTaskActions:
                 **self.blocked("scheduler_reconciliation_ambiguous_accounting"),
                 "job_ids": conflicting_jobs, "submission_uncertain": True, "next_action": "reconcile",
             }
-        accounting = {
-            job: {"state": row[0], "exit_code": row[1]}
-            for job, rows in accounting_rows.items()
-            if rows and (row := rows[0]) and expected_owner and row[2:4] == [expected_owner, scheduler_workdir]
-        }
+        accounting = {}
+        accounting_identity_conflicts = set()
+        for job, rows in accounting_rows.items():
+            if not rows:
+                continue
+            row = rows[0]
+            metadata = scheduler_accounting_metadata(account_columns, row)
+            if "_" in job:
+                metadata["array_job_id"], metadata["array_task_id"] = job.split("_", 1)
+            if (not expected_owner or row[2:4] != [expected_owner, scheduler_workdir]
+                    or not self.scheduler_identity_matches(record, job, metadata)):
+                accounting_identity_conflicts.add(job)
+                continue
+            accounting[job] = {"state": row[0], "exit_code": row[1], **(
+                metadata if account_columns else {}
+            )}
         replaced_active_jobs = set()
         for job, raw in queue_rows:
-            scheduler_path, _, submit_time = raw.partition("|")
+            parts = raw.split("|")
+            scheduler_path = parts[0] if parts else ""
+            submit_time = parts[1] if len(parts) > 1 else ""
+            metadata = {
+                "array_job_id": parts[2] if len(parts) > 2 else "",
+                "array_task_id": parts[3] if len(parts) > 3 else "",
+            }
             if scheduler_path != scheduler_workdir or not re.fullmatch(r"\d+(?:_\d+)?", job):
                 continue
             if (expected_time := self.submit_time(record, job)) and expected_time != submit_time:
+                replaced_active_jobs.add(job)
+                continue
+            if not self.scheduler_identity_matches(record, job, metadata):
                 replaced_active_jobs.add(job)
                 continue
             if indexed_jobs and job not in indexed_jobs:
@@ -638,7 +714,10 @@ class _ProjectTaskActions:
             "job_ids": indexed_jobs or matches,
             "matching_active_job_ids": matches,
             "accounting": accounting,
-            "allocation_conflict_job_ids": sorted(replaced_active_jobs),
+            "allocation_conflict_job_ids": sorted(replaced_active_jobs | accounting_identity_conflicts),
+            **({"next_action": "reconcile", "identity_evidence_required": [
+                "submit_time", "cluster", "original_sluid",
+            ]} if replaced_active_jobs or accounting_identity_conflicts else {}),
             "queue_unavailable": queue_unavailable,
             "accounting_unavailable": accounting_unavailable,
             "released_unsent_actions": released,

@@ -119,6 +119,9 @@ task's recorded site. A truncated response leaves reconciliation pending. If the
 result is `submission_not_dispatched`, the local reservation proves dispatch had
 not begun. A fresh submission can then use the same task. Cancel and queue
 adjustment share the same task/job reservation while either outcome is pending.
+For arrays, match `ArrayJobID`, `ArrayTaskID`, cluster, `SLUID`,
+`OriginalSLUID` and `Restarts` when the scheduler returns them. A matching
+numeric job ID with a different array or allocation identity remains unresolved.
 Continue only the independent items permitted by the batch failure policy.
 
 ```json mcp=chem_compute_project_reconcile case=scheduler_receipt
