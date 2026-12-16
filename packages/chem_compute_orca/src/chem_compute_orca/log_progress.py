@@ -27,6 +27,8 @@ def advance(state, raw):
             state.pop("scan_step", None)
         offset += len(data)
         if m := re.fullmatch(rf"FINAL SINGLE POINT ENERGY\s+({NUMBER})", line):
+            if p["termination"] == "normal":
+                p.update(termination="error", reason="ambiguous_restart_after_termination")
             value = float(m[1].replace("D", "E").replace("d", "e"))
             if math.isfinite(value):
                 trend = p.setdefault("energy_trend_hartree", [])

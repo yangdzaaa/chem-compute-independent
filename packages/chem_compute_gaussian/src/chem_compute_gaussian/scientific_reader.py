@@ -12,7 +12,19 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v11"
+VERSION = "gaussian.scientific-reader.v12"
+
+
+def _summary_thermochemistry(parsed):
+    values = {
+        key: value for key, value in {**parsed["conditions"], **parsed["thermochemistry"]}.items()
+        if value is not None
+    }
+    complete = {
+        "temperature_kelvin", "pressure_atm", "sum_electronic_thermal_gibbs_hartree",
+        "sum_electronic_thermal_enthalpy_hartree",
+    } <= values.keys()
+    return dict(status="available" if complete else "partial" if values else "unavailable", **values)
 
 
 def _candidate_title(segment):
@@ -20,7 +32,7 @@ def _candidate_title(segment):
     return tags.pop() if len(tags) == 1 else None
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False) -> dict[str, Any]:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False) -> dict[str, Any]:
     if progress_state is not None:
         from .log_progress import advance
 
@@ -28,6 +40,12 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
         parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}
+    elif scoped_segment:
+        parser, segment, selected = Gaussian, text, 0
+        parsed = parse_gaussian_text(segment)
+        source = parsed["log_scope"]
+        if source["segment_count"] != 1:
+            raise ValueError("multiple_jobs_in_review_window")
     else:
         from chem_compute_gaussian.log_segments import GaussianLogBoundary
 
@@ -43,14 +61,17 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         end = starts[selected + 1] if selected + 1 < len(starts) else len(lines)
         segment = text if selected == 0 and len(starts) == 1 else "".join(lines[starts[selected]:end])
         del lines
-        parsed = parse_gaussian_text(segment)
-        source = {**parsed["log_scope"], "segment_index": selected,
+        source = {"policy": "current_segment_only", "segment_index": selected,
             "segment_count": len(starts), "start_line": starts[selected] + 1, "end_line": end}
         parser = Gaussian
     if spectral:
-        if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
+        lower = segment.lower()
+        if parser is not Gaussian or "normal termination of gaussian" not in lower or "error termination" in lower:
             raise ValueError("complete_gaussian_log_required")
         return segment, source, {}
+    if parser is Gaussian and not scoped_segment:
+        parsed = parse_gaussian_text(segment)
+        source = {**parsed["log_scope"], **source}
     if summary_level is not None:
         if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
             raise ValueError("complete_gaussian_output_required")
@@ -86,7 +107,15 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
 
             from .irc import endpoint_record
 
-            result["evidence"] = printed_summary(segment, source, "gaussian", {}, endpoint_record)
+            evidence = printed_summary(segment, source, "gaussian", {}, endpoint_record)
+            evidence["thermochemistry"] = _summary_thermochemistry(parsed)
+            if family["scan_summary"]:
+                scan_tables = family["scan_segments"]
+                evidence["scan"] = {
+                    "status": "available", "table_count": len(scan_tables),
+                    "point_count": family["scan_energy_count"], "tables": scan_tables,
+                }
+            result["evidence"] = evidence
         return result
     if fragment_energy:
         if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:

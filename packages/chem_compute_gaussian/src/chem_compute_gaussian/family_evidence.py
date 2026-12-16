@@ -237,25 +237,42 @@ class FamilyEvidenceScanner:
                 table["invalid_row"] = True
                 return
             table["malformed"] = table["offset_hartree"] is None
-        elif re.match(r"^\d+\s+", line):
-            values = finite_numbers(line)
-            if len(values) < 3 or re.sub(NUMBER, "", line).strip():
+        elif row := re.fullmatch(r"(\d+)\s+(.+)", line):
+            tokens = row[2].split()
+            values = finite_numbers(row[2])
+            if (
+                len(values) < 2 or len(values) != len(tokens)
+                or any(not re.fullmatch(NUMBER, token) for token in tokens)
+                or ("coordinate_labels" in table and len(values) != len(table["coordinate_labels"]) + 1)
+            ):
                 table["invalid_row"] = True
                 return
-            ids = [int(values[0])]
-            coordinates = values[1:-1]
+            ids = [int(row[1])]
+            coordinates = values[:-1]
             values = values[-1:]
+        elif re.match(r"^[-+.\d]", line):
+            table["invalid_row"] = True
+            return
         else:
+            fields = line.split()
+            if not table["points"] and len(fields) >= 3 and fields[0] == "n" and fields[-1] in ("energy", "scf"):
+                labels = [name.upper() for name in fields[1:-1]]
+                if "coordinate_labels" in table or len(set(labels)) != len(labels):
+                    table["invalid_row"] = True
+                else:
+                    table["coordinate_labels"] = labels
             if table["points"]:
                 self._table = None
             return
         for number, value in zip(ids, values, strict=True):
+            total = value + table["offset_hartree"] if table["offset_hartree"] is not None else None
+            if total is not None and not math.isfinite(total):
+                total = None
+                table["invalid_row"] = True
             point = {
                 "point": number,
                 "raw_hartree": value,
-                "energy_hartree": value + table["offset_hartree"]
-                if table["offset_hartree"] is not None
-                else None,
+                "energy_hartree": total,
                 "converged": True if number in self._convergence and coordinates is None else None,
             }
             if coordinates is not None:
@@ -336,6 +353,7 @@ class FamilyEvidenceScanner:
                         row["coordinates"].keys() == rows[0]["coordinates"].keys() for row in rows
                     )
                 )
+                and all(len(row["coordinates"]) == len(rows[0]["coordinates"]) for row in rows)
             )
             energies.extend(row["energy_hartree"] for row in rows)
         result.update(

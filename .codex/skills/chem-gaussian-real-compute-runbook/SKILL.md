@@ -230,6 +230,10 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 完整摘要可经 `export_data` 导出 XLSX，Geometry 和 Vibrations 页用 `output` 对应 Outputs 的行号。振动行号以所选段为起点；需要断定该结构对应驻点频率时，继续用驻点分析检查。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
+`io.read_bytes` 记录读取的源字节，`io.progress_chunks` 是增量状态处理的块数，`io.review_passes` 和 `io.review_scanned_bytes` 是段级能量审查次数和输入字节。近期段在 24 MiB 缓冲内可复用原读字节，超出缓冲的长段及未缓冲的历史段按需重读。普通文件增长仍复核前缀。
+
+`evidence.thermochemistry` 显示该段最后打印的温度、压力及热化学值，缺项时为 `partial` 或 `unavailable`。只读观察量，生成标准态自由能或速率前另走驻点证据和热化学流程。完整 Gaussian 扫描表按点号回读坐标、打印能量、Hartree 偏置及加回偏置后的能量。完整回包可导出 Scan points 页。对优化扫描，`progress.last_confirmed_scan_point` 需要完整表和每点收敛记录。坐标名称和数值沿用输出，单位由对应内坐标定义决定。
+
 同尺寸改写后可用 `io.mode` 确认重新核验，必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
 在 `reaction_free_energies` 用同温度的构象 Gibbs 能和简并度计算配分权重。`h_hartree` 是这些权重下的集合焓，`s_j_mol_k` 由同一标准态的 H 与 G 得出。焓证据不足时，集合 H、S 和反应 ΔH 留空，检查 `enthalpy_status` 与构象的 `enthalpy_reason`。绝对 pKa 或还原电位缺少对应质子或电子化学势时结果留空。提供 `proton_sigma_ev` 或 `electron_sigma_ev` 后，可在循环批次中与独立物种误差合成。

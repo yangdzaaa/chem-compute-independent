@@ -12,7 +12,7 @@ from chem_compute_core.molecular_analysis import identity
 
 from .project_field_store import ProjectFieldStore
 
-REVIEW_BUFFER_LIMIT = 4 * 1024 * 1024
+REVIEW_BUFFER_LIMIT = 24 * 1024 * 1024
 
 
 def stamp(stream):
@@ -106,7 +106,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
             spec.get("include_evidence", False),
-            "poll.v6",
+            "poll.v7",
         ]
     )
     target = cache / (key + ".json")
@@ -125,13 +125,25 @@ def snapshot(files, cache, reader, version, spec, refresh):
     with opened(files, spec) as stream:
         before = stamp(stream)
         size = before[2]
-        io = dict(read_bytes=0, parsed_bytes=0, final_review_bytes=0)
+        io = dict(
+            read_bytes=0, parsed_bytes=0, final_review_bytes=0,
+            progress_chunks=0, review_passes=0, review_scanned_bytes=0,
+        )
+        buffer_start = max(0, size - REVIEW_BUFFER_LIMIT)
+        review_buffer = bytearray()
 
         def read_block(length):
             if budget is not None and io["read_bytes"] + length > budget:
                 raise InterruptedError("molecular_read_budget_exhausted")
             block = stream.read(length)
             io["read_bytes"] += len(block)
+            return block
+
+        def read_for_progress(length):
+            offset = stream.tell()
+            block = read_block(length)
+            if stream.tell() > buffer_start:
+                review_buffer.extend(block[max(0, buffer_start - offset):])
             return block
 
         if before == old.get("stamp"):
@@ -169,7 +181,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 else:
                     remaining = previous[2]
                     while remaining:
-                        block = read_block(min(remaining, 1024 * 1024))
+                        block = read_for_progress(min(remaining, 1024 * 1024))
                         if not block:
                             raise ValueError("source_changed_during_analysis_read")
                         h.update(block)
@@ -180,12 +192,13 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     else:
                         mode = "prefix_changed"
                         h = hashlib.sha256()
+                        review_buffer.clear()
                         stream.seek(0)
             pending = bytes.fromhex(state.pop("partial", ""))
             checkpoint_offset = stream.starts[-1] if isinstance(stream, Parts) else 0
-            # A short final segment can follow a long completed job in the same read.
-            buffer_start = max(stream.tell(), size - REVIEW_BUFFER_LIMIT)
-            review_buffer = bytearray()
+            # Sealed prefixes can be reused without any source reads.
+            if not review_buffer:
+                buffer_start = max(stream.tell(), buffer_start)
             while stream.tell() < size:
                 offset = stream.tell()
                 if checkpoint_offset and offset == checkpoint_offset:
@@ -195,12 +208,10 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         "state": {**deepcopy(state), "partial": pending.hex()},
                     }
                 stop = checkpoint_offset if offset < checkpoint_offset else size
-                block = read_block(min(stop - offset, 262144))
+                block = read_for_progress(min(stop - offset, 262144))
                 if not block:
                     raise ValueError("source_changed_during_analysis_read")
                 h.update(block)
-                if stream.tell() > buffer_start:
-                    review_buffer.extend(block[max(0, buffer_start - offset) :])
                 data = pending + block
                 cut = data.rfind(b"\n") + 1
                 pending = data[cut:]
@@ -209,6 +220,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 if cut:
                     state = reader(path, data[:cut], progress_state=state)
                     io["parsed_bytes"] += cut
+                    io["progress_chunks"] += 1
             state["partial"] = pending.hex()
             if mode == "same_size_recheck" and h.hexdigest() != old["row"]["sha256"]:
                 mode = "prefix_changed"
@@ -262,8 +274,12 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     else:
                         raw = read_block(stop - start)
                         io["final_review_bytes"] = len(raw)
+                    if len(raw) != stop - start:
+                        raise ValueError("source_changed_during_analysis_read")
                     options = {"summary_evidence": True} if spec.get("include_evidence") else {}
-                    result = reader(path, raw, summary_level=spec["level"], **options)
+                    io["review_passes"] += 1
+                    io["review_scanned_bytes"] += len(raw)
+                    result = reader(path, raw, summary_level=spec["level"], scoped_segment=True, **options)
                     result["segment"] = p["segment"] if selected is None else selected
                     result["reviewed_segment"] = {
                         "start_byte": start,

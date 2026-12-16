@@ -357,11 +357,29 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             sample = arguments["parameters"]["sources"][0]
             if case == "uv_vis":
                 complete = witness("orca", "reactant").replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+                energy_line = "FINAL SINGLE POINT ENERGY -112.5\n"
+                complete = (
+                    "Program Version 6.1.1\n With contributions from (in alphabetic order):\n"
+                    " Developer : QM/MM\n INPUT FILE\n"
+                    + complete.replace(energy_line, "").replace(
+                        "VIBRATIONAL FREQUENCIES\n", energy_line + "VIBRATIONAL FREQUENCIES\n",
+                    )
+                )
+                complete = complete.replace(
+                    "****ORCA TERMINATED", "Temperature ... 310 K\nPressure ... 1.25 atm\n"
+                    "Total Enthalpy ... -112.4 Eh\nTotal enthalpy ... -112.40 Eh\n"
+                    "Final Gibbs free energy ... -112.45 Eh\n****ORCA TERMINATED",
+                )
             else:
                 complete = witness("gaussian", "reactant")
                 complete = complete.replace(
                     " Frequencies -- 100 200 300\n Frequencies -- 400\n",
                     " Frequencies -- 100 200 300\n IR Inten -- 1 2 3\n Frequencies -- 400\n IR Inten -- 4\n",
+                )
+                complete = complete.replace(
+                    "Normal termination", "Temperature 310 Kelvin. Pressure 1.25 Atm.\n"
+                    "Sum of electronic and thermal Enthalpies= -112.4\n"
+                    "Sum of electronic and thermal Free Energies= -112.45\nNormal termination",
                 )
             log = project / sample["path"]
             half, end = complete.rsplit("\n", 2)[:2]
@@ -374,8 +392,18 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             row = available["result"]["result"]["rows"][0]
             assert row["status"] == "available" and row["energy_hartree"] == -112.5
             assert row["io"]["mode"] == "append"
+            assert row["io"]["final_review_bytes"] == 0
+            assert row["io"]["read_bytes"] == log.stat().st_size
+            assert row["io"]["review_passes"] == 1 and row["io"]["progress_chunks"] == 1
             assert row["evidence"]["geometry"]["atom_count"] == 3
             assert row["evidence"]["vibrations"]["frequency_count"] == 4
+            if case == "uv_vis":
+                assert row["evidence"]["vibrations"]["sample_start_line"] == complete.splitlines().index(energy_line.strip()) + 1
+            assert row["evidence"]["thermochemistry"] == {
+                "status": "available", "temperature_kelvin": 310, "pressure_atm": 1.25,
+                "sum_electronic_thermal_enthalpy_hartree": -112.4,
+                "sum_electronic_thermal_gibbs_hartree": -112.45,
+            }
             assert "atomnos" not in row["evidence"]["geometry"]
             assert "coordinates_angstrom" not in row["evidence"]["geometry"]
             arguments["parameters"]["detail"] = "full"
@@ -390,6 +418,14 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             assert "energy_hartree" not in stale
             sample.pop("expected_segment_sha256")
             poll_sources.append(sample.copy())
+            if case == "uv_vis":
+                log.write_text(complete.replace("Total enthalpy ... -112.40", "Total enthalpy ... -112.41"))
+                conflicting = call_mcp_tool(
+                    process, "chem_compute_call_tool", request, 299
+                )["result"]["result"]["rows"][0]
+                assert conflicting["evidence"]["thermochemistry"]["reason"] == "ambiguous_printed_thermochemistry"
+                assert conflicting["energy_hartree"] == -112.5
+                log.write_text(complete)
             if case == "ir":
                 with log.open("a", encoding="utf-8") as append:
                     append.write("--Link1--\n" + witness("gaussian", "forward").rsplit("\n", 2)[0] + "\n")
@@ -420,6 +456,38 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
         arguments["parameters"]["sources"][0].pop("read_budget_bytes")
         recovered = call_mcp_tool(process, "chem_compute_call_tool", request, 304)["result"]["result"]["rows"]
         assert recovered[0]["status"] == "available"
+        sample = poll_sources[1]
+        log = project / sample["path"]
+        head = "SCF Done: E(RHF) = -8221.5\n"
+        scan = (
+            "on scan point 1 out of 2\nOptimization completed.\n"
+            "on scan point 2 out of 2\nOptimization completed.\n"
+            "Summary of Optimized Potential Surface Scan (add -8221.0 to energies):\n"
+            " 1 2\n Eigenvalues -- -0.5 -0.52\n R1 1.0 1.2\n"
+            " Alpha occ. eigenvalues -- -0.4 -0.2\n"
+        )
+        log.write_text(head + scan + "Normal termination of Gaussian\n", encoding="utf-8")
+        arguments["parameters"].update(sources=[sample], refresh=False)
+        confirmed = call_mcp_tool(process, "chem_compute_call_tool", request, 305)["result"]["result"]
+        row = confirmed["rows"][0]
+        point = row["progress"]["last_confirmed_scan_point"]
+        assert (point["point"], point["coordinates"], point["energy_hartree"]) == (2, {"R1": 1.2}, -8221.52)
+        assert row["evidence"]["scan"]["point_count"] == 2
+        exported.update(document=confirmed, output_path="scan.xlsx")
+        assert call_mcp_tool(
+            process, "chem_compute_call_tool", dict(request, arguments=exported), 306
+        )["result"]["status"] == "exported"
+        book = load_workbook(project / "scan.xlsx", read_only=True)
+        assert list(book["Scan points"].values)[-1][-3:] == (-0.52, -8221, -8221.52)
+        book.close()
+        with log.open("a", encoding="utf-8") as append:
+            append.write("--Link1--\n" + head + scan.replace(" 1 2\n", " 1 3\n"))
+        partial = call_mcp_tool(process, "chem_compute_call_tool", request, 307)["result"]["result"]["rows"][0]
+        assert partial["status"] == "blocked" and "last_confirmed_scan_point" not in partial["progress"]
+        with log.open("a", encoding="utf-8") as append:
+            append.write("Normal termination of Gaussian\n")
+        invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 308)["result"]["result"]["rows"][0]
+        assert invalid["reason"] == "incomplete_scan_summary"
     finally:
         process.terminate()
         process.wait(timeout=10)
