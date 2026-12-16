@@ -283,6 +283,26 @@ def test_composite_barrier(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["conformers"][-1]["electronic_shift_hartree"] == pytest.approx(-0.3)
+    spin = (
+        " S**2 before annihilation     0.7600, after     0.7500\n"
+        if engine == "gaussian"
+        else " Expectation value of <S**2>     :     0.7500\n"
+    )
+    for file in root.glob("*.out"):
+        text = file.read_text()
+        term = "Normal termination" if engine == "gaussian" else "****ORCA TERMINATED"
+        file.write_text(text.replace(term, spin + term))
+    p["spin_tolerance"] = 0.05
+    checked = service.execute(args)["result"]
+    assert checked["status"] == "complete", [r.get("reason") for r in checked["conformers"]]
+    assert checked["conformers"][-1]["single_point"]["spin_check"]["observed"] == pytest.approx(0.75)
+    bad_spin = root / "sp-ts.out"
+    spin_text = bad_spin.read_text()
+    bad_spin.write_text(spin_text.replace("0.7500", "1.3500"))
+    blocked_spin = service.execute(args)["result"]
+    assert blocked_spin["conformers"][-1]["reason"] == "spin_missing_or_outside_tolerance"
+    bad_spin.write_text(spin_text)
+    p.pop("spin_tolerance")
     from chem_compute_campaign.molecular_kinetics import molecular_transient
 
     transient = dict(molecular=result, initial={"reactant": 1, "product": 0}, time_s=1e-6)
