@@ -427,10 +427,13 @@ def _workflow_cost(spec, rows, reuse):
         raise ValueError("workflow_currency_mismatch")
     fees = _stats(billed, "fee")
     total = None if missing or fees["unknown"] else fees["sum"]
+    cpu_hours = _stats(billed, "dft_core_hours")
+    final_cpu_hours = None if missing or cpu_hours["unknown"] else cpu_hours["sum"]
     return dict(id=spec["id"], incomplete=missing, reused=reused, retries=retries,
                 elapsed_s=elapsed, currency=currency, observed_fees=fees,
                 elapsed_s_bounds=[span, elapsed], fee_bounds=[fees["sum"] or 0, total],
-                total_fee=total)
+                total_fee=total, observed_dft_core_hours=cpu_hours,
+                dft_core_hours_bounds=[cpu_hours["sum"] or 0, final_cpu_hours])
 
 
 def evaluate_efficiency(tasks, options):
