@@ -730,7 +730,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                 nonlocal hashed_bytes
                 digests = {}
                 for name, stamp in stamps.items():
-                    if name == "OUTCAR":
+                    if name in ("OUTCAR", xml_name):
                         continue
                     with (directory / name).open("rb") as stream:
                         opened = os.fstat(stream.fileno())
@@ -740,8 +740,13 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                         digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
                         hashed_bytes += stamp[1]
                 hashed_bytes += stamps["OUTCAR"][1]
-                observation = read_specialized_observation(str(directory), entry)
+                def count_xml_bytes(count):
+                    nonlocal hashed_bytes
+                    hashed_bytes += count
+
+                observation = read_specialized_observation(str(directory), entry, observe_xml_read=count_xml_bytes)
                 digests["OUTCAR"] = observation["outcar_sha256"]
+                digests[xml_name] = observation["xml_sha256"]
                 return {"artifact_sha256": digests, "observation": observation}
 
             record, hit = replay_observation(
@@ -838,6 +843,7 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
             if axis == "layers":
                 model["vacuum_angstrom"] = spec["vacuum_angstrom"]
             params = dict(parameters)
+            params.pop("interaction_tolerance_ev_per_atom", None)
             expected = dict(params.get("expected_settings", {}))
             expected.pop({"encut": "ENCUT", "kpoints": "mesh"}.get(axis), None)
             expected.update(spec.get("expected_settings", {}))
@@ -847,6 +853,8 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
                 params.pop("expected_settings", None)
             key = next(k for k in params if k.startswith("tolerance_ev_per_"))
             params[key] = spec["tolerance"]
+            if "max_additional_values" in spec:
+                params["max_additional_values"] = spec["max_additional_values"]
             if "relaxed_clean_references" in params:
                 params["relaxed_clean_references"] = spec["relaxed_clean_references"]
             scan = inspect_convergence(directory, model, params, preflight, workers=workers, reuse=reuse)
@@ -1224,12 +1232,28 @@ def _static_xml_name(root: Path) -> str:
     return archive.name if archive.exists() else plain.name
 
 
-def _check_final_calculation_xml(path: Path) -> None:
+def _check_final_calculation_xml(path: Path, observe_read=None) -> str:
     import gzip
+    import hashlib
 
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rb") as stream:
-        _check_final_xml_records(stream)
+    digest = hashlib.sha256()
+
+    class HashingReader:
+        def read(self, size=-1):
+            data = stream.read(size)
+            digest.update(data)
+            if observe_read is not None:
+                observe_read(len(data))
+            return data
+
+    with path.open("rb") as stream:
+        reader = HashingReader()
+        if path.suffix == ".gz":
+            with gzip.GzipFile(fileobj=reader) as archive:
+                _check_final_xml_records(archive)
+        else:
+            _check_final_xml_records(reader)
+    return digest.hexdigest()
 
 
 def _check_final_xml_records(stream) -> None:
@@ -1269,7 +1293,7 @@ def _check_final_xml_records(stream) -> None:
         raise ValueError("specialized_final_energy_value_or_unit_invalid")
 
 
-def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[str, Any]:
+def read_specialized_observation(directory: str, entry: dict[str, Any], *, observe_xml_read=None) -> dict[str, Any]:
     """Read complete final-step data, never borrow a prior step's missing array.
 
     VASP XML forces are eV/Angstrom; XML stress is compressive kbar. The existing
@@ -1293,7 +1317,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
                                 and not outcar["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError("specialized_outcar_electronic_unconverged")
     xml_path = root / _static_xml_name(root)
-    _check_final_calculation_xml(xml_path)
+    xml_sha256 = _check_final_calculation_xml(xml_path, observe_xml_read)
     poscar = Poscar.from_file(root / "POSCAR", check_for_potcar=False)
     run = Vasprun(xml_path, parse_dos=False, parse_eigen=False,
                   parse_projected_eigen=False, parse_potcar_file=False,
@@ -1400,7 +1424,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             "stress": (-0.1 * stress).tolist(), "stress_unit": "GPa",
             "stress_conversion": "vasp_compressive_kbar_to_tensile_GPa:-0.1.v1",
             "energy_ev": energy, "energy_kind": "e_0_energy", "energy_unit": "eV",
-            "outcar_sha256": outcar["source_sha256"],
+            "outcar_sha256": outcar["source_sha256"], "xml_sha256": xml_sha256,
             "electronic_free_energy_ev": electronic_free_energy}
 
 

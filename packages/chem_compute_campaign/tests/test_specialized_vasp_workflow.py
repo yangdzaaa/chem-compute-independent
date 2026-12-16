@@ -221,8 +221,8 @@ def test_convergence_rejects_xml_changed_during_review(tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
     original = specialized.read_specialized_observation
 
-    def mutate_after_read(directory, entry):
-        observation = original(directory, entry)
+    def mutate_after_read(directory, entry, **options):
+        observation = original(directory, entry, **options)
         if entry["key"] == "point-001":
             with (Path(directory) / "vasprun.xml").open("a") as handle:
                 handle.write("\n")
@@ -492,9 +492,10 @@ def test_specialized_records_survive_overlapping_retries_and_reject_tampering(tm
         _load(invocation(4), refs[0])
 
 
-def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, monkeypatch):
+def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, monkeypatch, record_property):
     import gzip
     import shutil
+    from time import perf_counter
 
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
@@ -571,16 +572,25 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
                               '</rc></set></array></atominfo>')
             if volume == 160:
                 raw = raw.replace("</modeling>", "<!--" + "x"*1_000_000 + "--></modeling>")
+                outcar = directory / "OUTCAR"
+                outcar.write_text(outcar.read_text().replace(
+                    "General timing", ("test padding " + "x" * 4000 + "\n") * 1000 + "General timing"
+                ))
             (directory / "vasprun.xml").write_text(raw)
 
+        started = perf_counter()
         cold = review("acceptance", reuse_observations=True, workers=4)
+        record_property("convergence_cold_seconds", perf_counter() - started)
+        record_property("convergence_cold_hash_bytes", cold["replay"]["artifact_hash_bytes_read"])
         assert cold["status"] == "ok", cold.get("blockers")
         assert cold["details"]["fit"]["volume_angstrom3"] == pytest.approx(160)
         assert cold["details"]["fit"]["bulk_modulus_gpa"] == pytest.approx(80.1088)
         assert cold["details"]["fit"]["max_abs_residual_ev"] < 1e-7
         assert cold["replay"]["artifact_hash_bytes_read"] >= sum(
             (Path(args["workdir"]) / entry["key"] / "vasprun.xml").stat().st_size for entry in entries)
+        started = perf_counter()
         hot = review("acceptance", reuse_observations=True, workers=1)
+        record_property("convergence_hot_seconds", perf_counter() - started)
         assert hot["details"] == cold["details"]
         assert hot["replay"]["hits"] == len(volumes)
         assert hot["replay"]["artifact_hash_bytes_read"] == 0
@@ -594,6 +604,8 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert compact["details"]["fit"] == cold["details"]["fit"]
         assert compact["replay"]["artifact_hash_bytes_read"] == 0
         assert len(json.dumps(compact)) < len(json.dumps(hot)) / 2
+        record_property("convergence_full_json_bytes", len(json.dumps(hot).encode()))
+        record_property("convergence_compact_json_bytes", len(json.dumps(compact).encode()))
         tightened = review("acceptance", reuse_observations=True,
                            analysis_parameters=dict(params, max_fit_residual_ev=1e-6,
                                                     expected_settings={"ENCUT": 400, "mesh": [1, 1, 1]}))
@@ -641,7 +653,10 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert missing["points"][3]["input_bundle_arguments"] == preview["points"][3]["input_bundle_arguments"]
         assert missing["points"][3]["review_artifacts"] == ["vasprun.xml"]
         changed.write_text(valid_output)
+        started = perf_counter()
         restored = review("acceptance", reuse_observations=True)
+        record_property("convergence_single_change_seconds", perf_counter() - started)
+        record_property("convergence_single_change_hash_bytes", restored["replay"]["artifact_hash_bytes_read"])
         assert restored["status"] == "ok" and restored["retry_points"] == []
         assert restored["details"] == cold["details"] and restored["replay"]["hits"] == len(volumes) - 1
         compressed = changed.with_suffix(".xml.gz")
@@ -652,6 +667,7 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         archived = review("acceptance", reuse_observations=True)
         assert archived["details"] == restored["details"]
         assert archived["replay"]["hits"] == len(volumes) - 1
+        assert archived["points"][3]["artifact_sha256"]["vasprun.xml.gz"] == hashlib.sha256(packed).hexdigest()
         compressed.write_bytes(packed[:-8])
         broken = review("acceptance", reuse_observations=True)
         assert broken["points"][3]["review_artifacts"] == ["vasprun.xml.gz"]
@@ -685,31 +701,32 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
                 '<c>2</c><c>Si</c><c>28</c><c>4</c><c>PAW_PBE Si</c></rc></set></array></atominfo>')
             (folder / "vasprun.xml").write_text(fixture)
         corner = coupled_root / "point-003/vasprun.xml"
+        corner_fixture = corner.read_text()
         corner.unlink()
         incomplete = review("acceptance", **coupled_args)
         assert incomplete["retry_points"] == ["point-003"]
         assert incomplete["details"]["completion"] == {
             "minimum_missing_observations": 1, "max_additional_values": 1, "fits_budget": True,
         }
-        corner.write_text(fixture)
+        corner.write_text(corner_fixture)
         complete = review("acceptance", **coupled_args)
         assert complete["details"]["interaction_ev_per_atom"] == pytest.approx(0, abs=1e-12)
         assert complete["points"][3]["executed_scan_settings"] == {"ENCUT": 500.0, "mesh": [4, 4, 1]}
         assert complete["details"]["mesh_shifts_ev_per_atom"] == pytest.approx([-.00025] * 2)
         assert complete["points"][1]["reciprocal_mesh_spacing_inv_angstrom"] == pytest.approx(
             2*np.pi / (5.43 * np.asarray([4, 4, 1])))
-        corner.write_text(fixture.replace(">-12.0015<", ">-12.004<"))
+        corner.write_text(corner_fixture.replace(">-12.0015<", ">-12.004<"))
         interaction = review("acceptance", **coupled_args)
         assert interaction["details"]["status"] == "extend_series"
         assert interaction["details"]["interaction_ev_per_atom"] == pytest.approx(-.00125)
         assert interaction["details"]["completion"]["minimum_missing_observations"] is None
-        corner.write_text(fixture.replace("</parameters>", '<i name="SIGMA">0.2</i></parameters>'))
+        corner.write_text(corner_fixture.replace("</parameters>", '<i name="SIGMA">0.2</i></parameters>'))
         mixed_method = review("acceptance", **coupled_args)
         assert mixed_method["details"]["differing_settings"] == ["SIGMA"]
         assert mixed_method["details"]["comparable_point_groups"] == [
             ["point-000", "point-001", "point-002"], ["point-003"],
         ]
-        corner.write_text(fixture)
+        corner.write_text(corner_fixture)
         with (corner.parent / "INCAR").open("a") as stream:
             stream.write("LSOL = .TRUE.\n")
         wrong_input = review("acceptance", **coupled_args)
@@ -755,6 +772,30 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
             assert accepted["details"]["refinement"]["minimum_additional_values"] == 0
             axis_request["values"] = values[::-1]
             assert review("preflight", **settings)["blockers"] == ["convergence_values_must_increase"]
+
+        coupled_check = {**coupled_args, "axis_checks": {
+            "encut": {"values": [400, 500, 600], "tolerance": .001},
+            "vacuum": {"values": [12, 15, 18], "tolerance": .001, "max_additional_values": 0},
+        }}
+        assert review("preflight", **coupled_check)["missing_steps"] == []
+        corner.write_text(corner_fixture)
+        (corner.parent / "INCAR").write_text("ENCUT=500\n")
+        for axis in ("encut", "vacuum"):
+            shutil.copytree(tmp_path / axis, coupled_root / axis)
+        whole = review("acceptance", **coupled_check)
+        assert whole["status"] == "ok", whole["blockers"]
+        assert whole["axis_checks"]["vacuum"]["details"]["recommended_value"] == 12
+        assert whole["axis_checks"]["vacuum"]["details"]["refinement"]["max_additional_values"] == 0
+        missing = coupled_root / "vacuum/point-001/vasprun.xml"
+        lost = missing.read_bytes()
+        missing.unlink()
+        partial = review("acceptance", **coupled_check, reuse_observations=True)
+        assert partial["missing_steps"] == ["vacuum"]
+        assert partial["axis_checks"]["vacuum"]["details"]["recovery"] == {
+            "planned_values": [15], "required_artifact_sets": 1,
+        }
+        missing.write_bytes(lost)
+        assert review("acceptance", **coupled_check, reuse_observations=True)["status"] == "ok"
 
         # Three static states and a separately relaxed clean state per cutoff.
         reference = LocalStructureSnapshot.from_payload(
