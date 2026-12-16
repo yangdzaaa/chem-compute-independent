@@ -36,7 +36,7 @@ from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 8
+_REVISION = 9
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",

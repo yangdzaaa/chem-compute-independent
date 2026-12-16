@@ -545,6 +545,7 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
     }
     trees = artifact["trees"]
     background = fsum(tree[0][4] for tree in trees) / len(trees)
+    thermal_unverified = training_label_basis(artifact)["basis"] == "thermal_reference_unverified"
     for row, domain in zip(predicted["predictions"], predicted["domain"], strict=True):
         sample_id = row["sample_id"]
         path = portable_contributions(
@@ -564,10 +565,11 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
             and context.reference == reference["reference"]
             and context.settings_hash == reference["settings_hash"]
         )
-        show_interval = calibrated and in_support and same_reference
+        show_interval = calibrated and in_support and same_reference and not thermal_unverified
         interval = dict(
             status="empirical" if show_interval
             else "descriptor_support_incomplete" if not in_support
+            else "training_thermal_reference_unverified" if calibrated and thermal_unverified
             else "candidate_calibration_reference_unverified" if calibrated
             else "calibration_unavailable",
             lower=row["lower"] if show_interval else None,
