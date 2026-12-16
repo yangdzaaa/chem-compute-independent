@@ -248,7 +248,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 `evidence.thermochemistry` 显示该段最后打印的温度、压力及热化学值，缺项时为 `partial` 或 `unavailable`。只读观察量，生成标准态自由能或速率前另走驻点证据和热化学流程。完整 Gaussian 扫描表按点号回读坐标、打印能量、Hartree 偏置及加回偏置后的能量。完整回包可导出 Scan points 页。对优化扫描，`progress.last_confirmed_scan_point` 需要完整表和每点收敛记录。坐标名称和数值沿用输出，单位由对应内坐标定义决定。
 
-同尺寸改写后可用 `io.mode` 确认重新核验，必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
+同尺寸改写后可用 `io.mode` 确认重新核验。若已缓存前一版，`io.changed_window` 给出检测到变化的 1 MiB 块范围，起点含、终点不含。追加或截断改变长度的尾块无法按同长度比较。必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
 在 `reaction_free_energies` 用同温度的构象 Gibbs 能和简并度计算配分权重。`h_hartree` 是这些权重下的集合焓，`s_j_mol_k` 由同一标准态的 H 与 G 得出。焓证据不足时，集合 H、S 和反应 ΔH 留空，检查 `enthalpy_status` 与构象的 `enthalpy_reason`。绝对 pKa 或还原电位缺少对应质子或电子化学势时结果留空。提供 `proton_sigma_ev` 或 `electron_sigma_ev` 后，可在循环批次中与独立物种误差合成。
 

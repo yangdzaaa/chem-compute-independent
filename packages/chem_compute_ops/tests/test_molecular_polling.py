@@ -239,8 +239,30 @@ def test_same_size_early_rewrite_cold_parity_without_a_second_prefix_read(poll):
     current = run()
     assert current["io"]["mode"] == "prefix_changed"
     assert current["io"]["read_bytes"] == len(old)
+    assert current["io"]["changed_window"] == {"start_byte": 0, "end_byte_exclusive": len(old)}
     assert current["progress"] == run(refresh=True)["progress"]
     assert current["progress"]["energy_trend_hartree"] == [-2.0]
+
+
+def test_revision_window_bounds_a_mid_file_edit(poll, monkeypatch):
+    from chem_compute_ops import molecular_polling
+
+    monkeypatch.setattr(molecular_polling, "REVISION_BLOCK_BYTES", 16)
+    path, run, _ = poll
+    text = b"#p HF/STO-3G\n\n" + b"comment\n" * 20 + b"SCF Done: E(RHF) = -1\nNormal termination of Gaussian\n"
+    path.write_bytes(text)
+    before = run()
+    modified = 89
+    with path.open("r+b") as stream:
+        stream.seek(modified)
+        stream.write(b"x")
+    after = run()
+    assert after["io"]["changed_window"] == {"start_byte": 80, "end_byte_exclusive": 96}
+    assert after["reviewed_segment"]["sha256"] != before["reviewed_segment"]["sha256"]
+    assert after["energy_hartree"] == before["energy_hartree"] == -1
+    with path.open("ab") as stream:
+        stream.write(b"\n")
+    assert "changed_window" not in run()["io"]
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])

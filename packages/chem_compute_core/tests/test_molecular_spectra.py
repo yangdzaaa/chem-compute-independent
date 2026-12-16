@@ -549,9 +549,17 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
                 repaired = call(4)
                 assert repaired["rows"][0]["energy_hartree"] == -4
                 assert repaired["rows"][1]["io"]["read_bytes"] == 0
+                path = project / "broken.log"
+                original = path.read_text()
+                path.write_text(original.replace("-4", "-5"))
                 p.update(previous_revisions=prior, changed_only=True)
                 changed = call(5)
                 assert [row["batch_index"] for row in changed["rows"]] == [2]
+                row, = changed["rows"]
+                assert row["energy_hartree"] == -5
+                assert row["io"]["changed_window"] == {
+                    "start_byte": 0, "end_byte_exclusive": path.stat().st_size,
+                }
                 exported = dict(project_root=str(project), operation="export_data", format="xlsx",
                                 output_path="changes.xlsx", document=changed)
                 validate(exported, schema)
