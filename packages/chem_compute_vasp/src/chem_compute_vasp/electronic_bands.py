@@ -555,10 +555,10 @@ def bands(path, item):
 
 @lru_cache(maxsize=8)
 def parsed(path, digest, recipe, stamps):
-    from chem_compute_vasp.electronic_spectra import gw, optics, wannier
+    from chem_compute_vasp.electronic_spectra import bse, gw, optics, wannier
 
     item = json.loads(recipe)
-    reader = {"bands": bands, "optics": optics, "gw": gw, "wannier_eig": wannier}[
+    reader = {"bands": bands, "optics": optics, "gw": gw, "bse": bse, "wannier_eig": wannier}[
         item.get("kind", "bands")
     ]
     data = reader(path, item)
@@ -597,7 +597,7 @@ def batch(root, options, *, cache=None):
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
             raw = (
-                cache.get(["analysis.v4", item["source_sha256"], recipe], compute)
+                cache.get(["analysis.v5", item["source_sha256"], recipe], compute)
                 if cache
                 else compute()
             )
@@ -613,6 +613,7 @@ def batch(root, options, *, cache=None):
                 data.pop("path_distance_inverse_angstrom", None)
                 for field in (
                     "quasiparticles",
+                    "transitions",
                     "photon_ev",
                     "real",
                     "imag",

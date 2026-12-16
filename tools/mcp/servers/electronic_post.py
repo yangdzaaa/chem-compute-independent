@@ -141,8 +141,8 @@ def analysis_schema():
         scf=source_schema(),
         kind={
             "type": "string",
-            "enum": ["bands", "optics", "gw", "wannier_eig"],
-            "description": "Default bands. XML for bands/optics, OUTCAR for GW and .eig for Wannier.",
+            "enum": ["bands", "optics", "gw", "bse", "wannier_eig"],
+            "description": "Default bands. XML for bands, optics or BSE transitions, OUTCAR for GW and .eig for Wannier.",
         },
         response={
             "type": "string",
@@ -630,8 +630,15 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="wannier90_postprocess_check",
-            description="Check Wannier90 win/wout files for postprocess readiness and spread summary.",
-            input_schema=object_schema({"workdir": {"type": "string"}}, required=["workdir"]),
+            description="Check Wannier90 spread and optionally validate formatted .eig, .amn and .mmn input completeness against .win.",
+            input_schema=object_schema(
+                {
+                    "workdir": {"type": "string"},
+                    "seed": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$"},
+                    "check_inputs": {"type": "boolean"},
+                },
+                required=["workdir"],
+            ),
             handler=wannier90_postprocess_check,
         ),
     ]
@@ -1306,21 +1313,45 @@ def pyprocar_band_dos_render(arguments: JsonDict) -> JsonDict:
 
 
 def wannier90_postprocess_check(arguments: JsonDict) -> JsonDict:
+    from chem_compute_vasp.electronic_descriptors import digest_at, file_stamp, unchanged
+    from chem_compute_vasp.electronic_spectra import wannier_inputs
+
     workdir = Path(str(arguments["workdir"])).resolve()
-    win = workdir / "wannier90.win"
-    wout = workdir / "wannier90.wout"
+    seed = arguments.get("seed", "wannier90")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", seed):
+        raise ValueError("invalid_wannier_seed")
+    win = workdir / f"{seed}.win"
+    wout = workdir / f"{seed}.wout"
     summary = parse_wannier_summary(win, wout)
-    missing = [
-        name
-        for name, path in {"wannier90.win": win, "wannier90.wout": wout}.items()
-        if not path.exists()
-    ]
-    return {
+    missing = [p.name for p in (win, wout) if not p.exists()]
+    result = {
         "status": "ok" if not missing else "missing_input",
         "workdir": str(workdir),
         "missing": missing,
         "summary": summary,
     }
+    if arguments.get("check_inputs"):
+        files = {"win": win, **{ext: workdir / f"{seed}.{ext}" for ext in ("eig", "amn", "mmn")}}
+        try:
+            stamps = {}
+            for ext, path in files.items():
+                if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 256_000_000:
+                    raise ValueError(f"missing_or_unusable_wannier_{ext}")
+                stamps[ext] = file_stamp(path)
+            # Read the dimensions again within the same verified snapshot.
+            settings = parse_wannier_summary(win, None)
+            observed = wannier_inputs(files, settings["num_wann"], settings["num_bands"])
+            digests = {files[ext].name: digest_at(files[ext], stamp) for ext, stamp in stamps.items()}
+            unchanged((files[ext], stamp) for ext, stamp in stamps.items())
+            result["inputs"] = {
+                "status": "validated", **observed, "source_sha256": digests,
+                "same_run_verified": False,
+            }
+            result["status"] = "ok"
+        except (ValueError, OSError) as exc:
+            result["status"] = "partial"
+            result["inputs"] = {"status": "unavailable", "reason": str(exc)}
+    return result
 
 
 def first_existing(workdir: Path, names: list[str]) -> Path:
@@ -1596,16 +1627,25 @@ def parse_procar_summary(path: Path) -> JsonDict:
     }
 
 
-def parse_wannier_summary(win: Path, wout: Path) -> JsonDict:
+def parse_wannier_summary(win: Path, wout: Path | None) -> JsonDict:
     num_wann = None
+    num_bands = None
     if win.exists():
-        match = re.search(
-            r"\bnum_wann\s*=\s*(\d+)", win.read_text(encoding="utf-8", errors="replace"), flags=re.I
-        )
-        if match:
-            num_wann = int(match.group(1))
+        if win.is_symlink() or not win.is_file() or win.stat().st_size > 2_000_000:
+            raise ValueError("unusable_wannier_win")
+        text = win.read_text(encoding="utf-8", errors="replace")
+        for key in ("num_wann", "num_bands"):
+            vals = re.findall(rf"(?im)^\s*{key}\s*(?:=|:)\s*(\d+)\s*(?:[!#].*)?$", text)
+            if len(set(vals)) > 1:
+                raise ValueError("conflicting_wannier_dimensions")
+            if key == "num_wann" and vals:
+                num_wann = int(vals[0])
+            elif vals:
+                num_bands = int(vals[0])
     total_spread = None
-    if wout.exists():
+    if wout is not None and wout.exists():
+        if wout.is_symlink() or not wout.is_file() or wout.stat().st_size > 16_000_000:
+            raise ValueError("unusable_wannier_wout")
         text = wout.read_text(encoding="utf-8", errors="replace")
         values = re.findall(
             r"(?im)^\s*(?:Total spread|Omega Total|Total Spread \(Ang\^2\))\s*[:=]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)\s*$",
@@ -1615,9 +1655,10 @@ def parse_wannier_summary(win: Path, wout: Path) -> JsonDict:
             total_spread = float(values[-1].upper().replace("D", "E"))
     return {
         "num_wann": num_wann,
+        "num_bands": num_bands,
         "total_spread": total_spread,
         "win_exists": win.exists(),
-        "wout_exists": wout.exists(),
+        "wout_exists": wout is not None and wout.exists(),
     }
 
 
