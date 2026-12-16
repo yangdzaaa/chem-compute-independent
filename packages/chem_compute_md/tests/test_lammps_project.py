@@ -51,6 +51,9 @@ def test_project_route_reuses_prepared_contract(tmp_path):
             assert outputs == ["log.lammps", "final.restart", "trace.lammpstrj", "stdout", "stderr"]
             return {"status": "planned", "submit_executed": False}
 
+        def analyze(self, arguments, parser):
+            return parser(tmp_path, arguments)
+
     engine = MdProjectEngine(Runtime())
     checked = engine.call("prepare", args)
     assert checked["can_submit"]
@@ -62,6 +65,13 @@ def test_project_route_reuses_prepared_contract(tmp_path):
     assert engine.call("submit", args | dict(_project_preparation_plan=plan))["status"] == "planned"
     edited = args | dict(_project_preparation_plan=plan, module="LAMMPS/other")
     assert engine.call("submit", edited)["blockers"] == ["submission_script_changed_check_stale"]
+    (tmp_path / "log.lammps").write_text(
+        "units real\nPer MPI rank memory allocation (min/avg/max) = 1 | 1 | 1\n"
+        "Step Temp\n0 298\n100 302\nLoop time of 1 on 1 procs for 100 steps with 2 atoms\n"
+    )
+    analyzed = engine.call("analyze", args | dict(_project_preparation_plan=plan))
+    assert analyzed["runs"][0]["converted"]["mean"] == 300
+    assert analyzed["expected_last_step"] == 100
 
 
 @pytest.mark.parametrize(

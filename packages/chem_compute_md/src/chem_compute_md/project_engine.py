@@ -32,10 +32,15 @@ class MdProjectEngine(NativeProjectEngine):
     engine_id = "md"
     adapter_version = "chem.compute.md.prepared-tpr.v1"
     capabilities: ClassVar[dict[str, Any]] = {
-        "input_mode": "already_prepared_tpr",
-        "supported_task_families": ["gromacs_prepared_run", "existing_energy_msd_rdf_analysis"],
+        "input_mode": "prepared_tpr_or_staged_md_inputs",
+        "supported_task_families": [
+            "gromacs_prepared_run",
+            "gromacs_staged_pipeline",
+            "lammps_linear_deck",
+            "existing_energy_msd_rdf_analysis",
+        ],
         "limitations": [
-            "Does not build a system or recompile MDP/topology changes into a TPR.",
+            "Requires supplied coordinates, force-field inputs and explicit protocol parameters.",
             "Uses the existing bounded GROMACS project route; statistical qualification remains separate.",
             "The selected remote GROMACS module/executable must be configured and probed.",
         ],

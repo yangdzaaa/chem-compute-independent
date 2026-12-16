@@ -254,6 +254,26 @@ class LammpsProjectEngine(NativeProjectEngine):
     def log_names(self, arguments):
         return ["log.lammps", "stdout", "stderr"]
 
+    def parse(self, workdir, arguments):
+        from chem_compute_md.thermo_log import thermo_runs
+
+        observation = self._observations(arguments)
+        options = arguments["parameters"]["lammps_protocol"]
+        column = options.get("thermo_column", "Temp")
+        style = observation["native"]["engine"].removeprefix("lammps_")
+        runs = thermo_runs(workdir / "log.lammps", column, observation["last_step"], style)
+        return {
+            "status": "ok",
+            "output_parsed": True,
+            "parser_contract": "chem.compute.md.lammps.thermo.v1",
+            "column": column,
+            "native_units": style,
+            "runs": runs,
+            "trajectory": str(workdir / observation["trajectory"]),
+            "native": observation["native"],
+            "expected_last_step": observation["last_step"],
+        }
+
     def progress(self, logs, arguments):
         errors = [
             row.get("name")
