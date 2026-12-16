@@ -642,8 +642,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("charge_segment_page requires density detail")
     if options.get("detail", "full") != "density" and "observable_segment_page" in options:
         raise ValueError("observable_segment_page requires density detail")
-    if options.get("detail", "full") != "density" and "elapsed_window_ps" in options:
-        raise ValueError("elapsed_window_ps requires density detail")
+    if options.get("detail", "full") != "density" and (
+        "elapsed_window_ps" in options or "elapsed_windows_ps" in options
+    ):
+        raise ValueError("elapsed window queries require density detail")
     if options.get("detail", "full") != "density" and "msd_block_max_lag_frames" in options:
         raise ValueError("msd_block_max_lag_frames requires density detail")
     if options.get("detail", "full") != "density" and (
@@ -749,6 +751,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 }
         extra = {}
         from chem_compute_md.layer_pairs import combine as combine_values
+
+        if all("observed_time_range_ps" in run for run in runs):
+            left = max(run["observed_time_range_ps"][0] for run in runs)
+            right = min(run["observed_time_range_ps"][1] for run in runs)
+            extra["common_observed_time_range_ps"] = [left, right] if left < right else None
 
         if "species" in runs[0]:
             from chem_compute_md.double_layer import ensemble as combine_species

@@ -179,6 +179,16 @@ def test_router(tmp_path):
             assert elapsed["decoded_frames"] == 0 and elapsed["replayed_segments"] == []
             assert elapsed["joint_occupied_time_fraction"] == [1]
             assert elapsed["charge_profile"]["cumulative_e_nm2"] == [0, 0]
+            batch_window = online_example | dict(
+                resume_state=continued["resume_state"],
+                elapsed_windows_ps=[[3.3, 4.9], [3, 5], [3.3, 4.9]],
+            )
+            window_batch = (await stream(batch_window))["elapsed_windows"]
+            assert window_batch["replayed_segments"] == [1]
+            assert window_batch["decoded_frames"] == 2
+            assert window_batch["windows"][0] == window_batch["windows"][2]
+            assert window_batch["windows"][1]["joint_occupied_time_fraction"] == [1]
+            await stream(batch_window | dict(elapsed_windows_ps=[[0, 6]]), expected="error")
             event_args = online_example | dict(
                 residence_events={"kind": "hydrogen", "index": 0},
                 residence_event_page={"offset": 0, "limit": 1},
@@ -623,6 +633,7 @@ def test_router(tmp_path):
                     ],
                 )
             )
+            assert mixed_grids["common_observed_time_range_ps"] == [0, 4]
             assert [
                 row["hydrogen_residence"][0]["lag_correlations"]["lag_ps"][-1]
                 for row in mixed_grids["replicas"]

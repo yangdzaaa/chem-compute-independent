@@ -241,6 +241,29 @@ def test_elapsed_window_reuses_middle_integral_and_clips_nonuniform_ends(series)
     assert window["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
 
 
+def test_elapsed_window_in_one_segment_decodes_each_frame_once(series):
+    args, write = series
+    paths = [write("window-head.trr", range(8)), write("window-tail.trr", range(8, 24))]
+    settings = args | dict(
+        detail="density",
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.25,
+        joint_blocks=True,
+    )
+    cold = analyze_segments(paths, **settings)
+    window = analyze_segments(
+        paths, **settings, resume_state=cold["resume_state"], elapsed_window_ps=[2.6, 4.65]
+    )["elapsed_window"]
+    assert window["replayed_segments"] == [1]
+    assert window["decoded_frames"] == 16
+    spans = np.arange(24) * 0.25
+    weights = np.maximum(0, np.minimum(4.65, spans[1:]) - np.maximum(2.6, spans[:-1]))
+    same_layer = np.arange(23) % 4 == 0
+    assert window["joint_occupied_time_fraction"] == pytest.approx(
+        [0, weights @ same_layer / (4.65 - 2.6)]
+    )
+
+
 def test_stream_hydrogen_lags_with_missing_tick_and_rebinding(series):
     from chem_compute_md.hbond_dynamics import dynamics
     from chem_compute_md.stream_residence import _bond_lags, _observe_bond_lags

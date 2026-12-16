@@ -427,16 +427,18 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
     return result, counters
 
 
-def _elapsed_query(window, summary, history, atoms, options, project, charges):
+def _elapsed_query(windows, summary, history, atoms, options, project, charges):
     """Subtract cumulative integrals, replaying only from the nearest saved boundaries."""
     from itertools import batched
 
     from chem_compute_md.charge_profile import charge_moments, describe_charge, integrate_charge
 
-    left, right = window
     full = summary["elapsed"]
-    if not full["first_time"] <= left < right <= full["last_time"]:
-        raise ValueError("elapsed_window_ps must be within the observed time span")
+    for left, right in windows:
+        if not full["first_time"] <= left < right <= full["last_time"]:
+            raise ValueError(
+                f"elapsed window [{left}, {right}] must be within the observed time span"
+            )
     edges = np.asarray(options["edges_nm"])
     widths = np.diff(edges) * 0.602214076
     joint = options.get("joint_blocks", False)
@@ -446,11 +448,7 @@ def _elapsed_query(window, summary, history, atoms, options, project, charges):
     boundary_times = [history[i - 1][-1] for i in boundary_indices]
     replayed = set()
 
-    def prefix(stop):
-        if stop == full["last_time"]:
-            return [summary[key]["integral"] for key in keys]
-        nearest = bisect_right(boundary_times, stop) - 1
-        start = boundary_indices[nearest] if nearest >= 0 else 0
+    def prefix(start, stops):
         carried = json.loads(summary["checkpoints"][str(start)]) if start else {}
         density = carried.get(
             "elapsed",
@@ -458,15 +456,33 @@ def _elapsed_query(window, summary, history, atoms, options, project, charges):
         )
         joint_state = carried.get("joint", {})
         charge_state = carried.get("charge", {})
+        current = iter(stops)
+        stop = next(current)
+
+        def capture(time):
+            dt = time - density["last_time"]
+            return [
+                np.asarray(row["integral"]) + dt * np.asarray(row[last])
+                for row, last in (
+                    (density, "last_density"),
+                    (joint_state, "last"),
+                    (charge_state, "last"),
+                )
+                if row
+            ]
+
         discard_count = summary["total"] - summary["raw"]
         offset = sum(row[2] for row in history[:start])
         for i in range(start, len(history)):
-            path, skip, count, first, last = history[i]
+            path, skip, count, first, _ = history[i]
             if offset + count <= discard_count:
                 offset += count
                 continue
-            if density["last_time"] is not None and stop <= first:
-                break
+            while stop is not None and density["last_time"] is not None and stop <= first:
+                integrals[stop] = capture(stop)
+                stop = next(current, None)
+            if stop is None:
+                return
             cursor = summary["cursor"] if i == len(history) - 1 else None
             source = _read_indices(
                 path,
@@ -479,65 +495,78 @@ def _elapsed_query(window, summary, history, atoms, options, project, charges):
             try:
                 for batch in batched(source, min(128, max(1, 100000 // atoms))):
                     xyz, times, _, cell = map(np.asarray, zip(*batch, strict=True))
-                    take = int(np.searchsorted(times, stop, side="right"))
-                    if take:
-                        coords, times, cell = xyz[:take], times[:take], cell[:take]
-                        z, e, area, *_ = project(coords, cell, surface, edges)
-                        mobile = z[:, carbon + nitrogen]
-                        bins = np.searchsorted(e, mobile, side="right") - 1
-                        bins[mobile == e[-1]] = len(e) - 2
-                        _integrate_density(bins, area, widths, len(carbon), times, density)
-                        if joint:
-                            _integrate_joint(bins, area, widths, len(carbon), times, joint_state)
-                        if charges is not None:
-                            integrate_charge(
-                                charge_state, charge_moments(z, e, area, charges), times
-                            )
-                    if take < len(batch) or (stop <= last and density["last_time"] == stop):
-                        break
+                    pos = 0
+                    while pos < len(times) and stop is not None:
+                        take = int(np.searchsorted(times, stop, side="right"))
+                        sl = slice(pos, take)
+                        pos = take
+                        step_times = times[sl]
+                        if len(step_times):
+                            coords, boxes = xyz[sl], cell[sl]
+                            z, e, area, *_ = project(coords, boxes, surface, edges)
+                            mobile = z[:, carbon + nitrogen]
+                            bins = np.searchsorted(e, mobile, side="right") - 1
+                            bins[mobile == e[-1]] = len(e) - 2
+                            _integrate_density(bins, area, widths, len(carbon), step_times, density)
+                            if joint:
+                                _integrate_joint(
+                                    bins, area, widths, len(carbon), step_times, joint_state
+                                )
+                            if charges is not None:
+                                integrate_charge(
+                                    charge_state, charge_moments(z, e, area, charges), step_times
+                                )
+                        if stop <= times[-1]:
+                            integrals[stop] = capture(stop)
+                            stop = next(current, None)
+                    if stop is None:
+                        return
             finally:
                 source.close()
-            if stop <= last:
-                break
             offset += count
-        dt = stop - density["last_time"]
-        values = [np.asarray(density["integral"]) + dt * np.asarray(density["last_density"])]
-        if joint:
-            values.append(
-                np.asarray(joint_state["integral"]) + dt * np.asarray(joint_state["last"])
-            )
-        if charges is not None:
-            values.append(
-                np.asarray(charge_state["integral"]) + dt * np.asarray(charge_state["last"])
-            )
-        return values
 
     keys = ["elapsed", *(["joint"] if joint else []), *(["charge"] if charges is not None else [])]
-    averages = [
-        (np.asarray(end) - np.asarray(start)) / (right - left)
-        for start, end in zip(prefix(left), prefix(right), strict=True)
-    ]
-    carbon_mean, nitrogen_mean = averages[0]
-    result = dict(
-        time_range_ps=window,
-        C_mean_mol_L=carbon_mean.tolist(),
-        N_mean_mol_L=nitrogen_mean.tolist(),
+    integrals = {}
+    queries = {}
+    for stop in sorted({v for window in windows for v in window}):
+        if stop == full["last_time"]:
+            integrals[stop] = [summary[key]["integral"] for key in keys]
+            continue
+        nearest = bisect_right(boundary_times, stop) - 1
+        start = boundary_indices[nearest] if nearest >= 0 else 0
+        queries.setdefault(start, []).append(stop)
+    for start, stops in queries.items():
+        prefix(start, stops)
+    results = []
+    for left, right in windows:
+        averages = [
+            (np.asarray(end) - np.asarray(start)) / (right - left)
+            for start, end in zip(integrals[left], integrals[right], strict=True)
+        ]
+        carbon_mean, nitrogen_mean = averages[0]
+        result = dict(
+            time_range_ps=[left, right],
+            C_mean_mol_L=carbon_mean.tolist(),
+            N_mean_mol_L=nitrogen_mean.tolist(),
+        )
+        if joint:
+            product, occupied = averages[1]
+            result.update(
+                CN_mean_product_mol_L2=product.tolist(),
+                joint_occupied_time_fraction=occupied.tolist(),
+                CN_covariance_mol_L2=(product - carbon_mean * nitrogen_mean).tolist(),
+            )
+        if charges is not None:
+            result["charge_profile"] = describe_charge(
+                options["charge_profile"], charges, edges, averages[-1]
+            )
+        results.append(result)
+    return dict(
+        windows=results,
         replayed_segments=sorted(replayed),
         decoded_frames=counters["indexed_frames_decoded"],
         weighting="left-held observations clipped to the explicit time interval",
     )
-    if joint:
-        product, occupied = averages[1]
-        result.update(
-            CN_mean_product_mol_L2=product.tolist(),
-            joint_occupied_time_fraction=occupied.tolist(),
-            CN_covariance_mol_L2=(product - carbon_mean * nitrogen_mean).tolist(),
-        )
-    if charges is not None:
-        result["charge_profile"] = describe_charge(
-            options["charge_profile"], charges, edges, averages[-1]
-        )
-    return result
 
 
 def density(paths, topology, atoms, discard, stride, seed, state, options, project):
@@ -550,6 +579,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     observable_page = options.pop("observable_segment_page", None)
     extract = options.pop("extract", None)
     window = options.pop("elapsed_window_ps", None)
+    windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
     from chem_compute_md.online import advance_digest, observe, report
     from chem_compute_md.time_statistics import tick_indices
@@ -585,8 +615,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
-    if window is not None and (not tick or len(window) != 2 or not np.isfinite(window).all()):
-        raise ValueError("elapsed_window_ps requires two finite times and an explicit time grid")
+    if window is not None and windows is not None:
+        raise ValueError("choose a single elapsed_window_ps or an elapsed_windows_ps list")
+    requested_windows = [window] if window is not None else windows
+    if requested_windows is not None and (
+        not tick
+        or not 1 <= len(requested_windows) <= 16
+        or any(len(row) != 2 or not np.isfinite(row).all() for row in requested_windows)
+    ):
+        raise ValueError(
+            "elapsed windows require two finite times per interval and an explicit time grid"
+        )
     max_interval = options.get("max_interval_ps")
     joint = options.get("joint_blocks", False)
     joint_residence = options.get("stream_joint_residence", False)
@@ -1025,9 +1064,15 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     summary = dict(**snapshot(), config=config, files=files, checkpoints=checkpoints)
     queried = (
         _elapsed_query(
-            window, summary, history, atoms, options, project, charges if charge_spec else None
+            requested_windows,
+            summary,
+            history,
+            atoms,
+            options,
+            project,
+            charges if charge_spec else None,
         )
-        if window is not None
+        if requested_windows is not None
         else None
     )
     if queried is not None and files != [_identity(p) for p in paths]:
@@ -1071,7 +1116,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         result["indexed_snapshots"] = snapshots
         result["recovery"].update(index_counters)
     if queried is not None:
-        result["elapsed_window"] = queried
+        if window is not None:
+            result["elapsed_window"] = queried.pop("windows")[0] | queried
+        else:
+            result["elapsed_windows"] = queried
     if event_page is not None:
         from chem_compute_md.stream_residence import read_event_page
 
@@ -1095,6 +1143,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         result.update(
             sampling_tick_ps=tick,
             observed_duration_ps=duration,
+            observed_time_range_ps=[elapsed["first_time"], elapsed["last_time"]],
             time_weighting="Left-held samples over the observed span. Equal-duration block SEM requires full analysis.",
         )
         for i, key in enumerate(("C", "N")):
