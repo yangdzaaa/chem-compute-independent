@@ -56,8 +56,12 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 确定振动或磁谱的线数时，可用 `expected_stick_count` 复核实际返回的线数。需要同时复核 IRC 和极小值的方法时，在 `irc_endpoints` 加 `parameters.electronic_model`，显式给出 `method`、`basis` 和 `environment`。
 
 ```json mcp=visualization_molecular_analysis case=poll
-{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"orca","path":"poll.out","level":"FINAL"}]}}}
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"orca","path":"poll.out","level":"FINAL","include_evidence":true}]}}}
 ```
+
+最终能量通过段级校验后，`evidence` 给出同段的末帧和振动观察。原子顺序、虚频与科学验收仍按对应项目核对。`full` 回查可绑定 `expected_segment_sha256`，已变更的段将阻断。批次中单项读量超出 `read_budget_bytes` 时，检查其他条目并单独复跑该项。
+
+用 `export_data` 导出完整摘要到 XLSX，可在 Geometry 和 Vibrations 页按 `output` 行号回查坐标、频率与 IR 强度。振动行号相对于所选段，频率和末帧分别取各自最后可读的记录。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
 LEAN-SCF 遇 cclib 异常时对照兼容读取结果和原始 FINAL 能量。EPR 的 `experimental` 数组每项给来源、数值、mT 单位、微波频率和与模拟一致的主轴方向。各向同性时省略方向。`residual` 为计算值减参照值。
 

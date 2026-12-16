@@ -276,9 +276,12 @@ def test_orca_dipole_table_keeps_its_columns_and_ignores_the_soc_title():
 
 
 def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
+    import json
+
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
     from openpyxl import load_workbook
+    from packages.chem_compute_ops.tests.test_molecular_irc import witness
 
     project = tmp_path / "project"
     project.mkdir()
@@ -345,17 +348,21 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
         )
         rows = list(load_workbook(project / "spectrum.xlsx")["Sticks"].values)
         assert rows[1][rows[0].index("initial_state")] == "0-1A"
+        poll_sources = []
         for number, (skill, case) in enumerate(examples, 8):
             request = skill_example(skill, tool, case="poll")
             arguments = request["arguments"]
             arguments["project_root"] = str(project)
             validate(arguments, schema)
             sample = arguments["parameters"]["sources"][0]
-            complete = (
-                "Program Version 6.1\nFINAL SINGLE POINT ENERGY -1.0\n****ORCA TERMINATED NORMALLY****\n"
-                if case == "uv_vis"
-                else "SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
-            )
+            if case == "uv_vis":
+                complete = witness("orca", "reactant").replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+            else:
+                complete = witness("gaussian", "reactant")
+                complete = complete.replace(
+                    " Frequencies -- 100 200 300\n Frequencies -- 400\n",
+                    " Frequencies -- 100 200 300\n IR Inten -- 1 2 3\n Frequencies -- 400\n IR Inten -- 4\n",
+                )
             log = project / sample["path"]
             half, end = complete.rsplit("\n", 2)[:2]
             log.write_text(half + "\n", encoding="utf-8")
@@ -365,8 +372,54 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
                 append.write(end + "\n")
             available = call_mcp_tool(process, "chem_compute_call_tool", request, number * 2 + 1)
             row = available["result"]["result"]["rows"][0]
-            assert row["status"] == "available" and row["energy_hartree"] == -1
+            assert row["status"] == "available" and row["energy_hartree"] == -112.5
             assert row["io"]["mode"] == "append"
+            assert row["evidence"]["geometry"]["atom_count"] == 3
+            assert row["evidence"]["vibrations"]["frequency_count"] == 4
+            assert "atomnos" not in row["evidence"]["geometry"]
+            assert "coordinates_angstrom" not in row["evidence"]["geometry"]
+            arguments["parameters"]["detail"] = "full"
+            sample["expected_segment_sha256"] = row["reviewed_segment"]["sha256"]
+            detail = call_mcp_tool(process, "chem_compute_call_tool", request, number + 100)["result"]["result"]
+            assert detail["analysis_id"] == available["result"]["result"]["analysis_id"]
+            assert detail["rows"][0]["io"]["read_bytes"] == 0
+            assert detail["rows"][0]["evidence"]["geometry"]["coordinates_angstrom"][-1][0] == 1.08
+            sample["expected_segment_sha256"] = "f" * 64
+            stale = call_mcp_tool(process, "chem_compute_call_tool", request, number + 200)["result"]["result"]["rows"][0]
+            assert stale["reason"] == "reviewed_segment_revision_mismatch"
+            assert "energy_hartree" not in stale
+            sample.pop("expected_segment_sha256")
+            poll_sources.append(sample.copy())
+            if case == "ir":
+                with log.open("a", encoding="utf-8") as append:
+                    append.write("--Link1--\n" + witness("gaussian", "forward").rsplit("\n", 2)[0] + "\n")
+                pending = call_mcp_tool(process, "chem_compute_call_tool", request, 300)["result"]["result"]["rows"][0]
+                assert pending["status"] == "blocked" and "evidence" not in pending
+                assert pending["progress"]["irc_forward_point"] == 2
+                sample["segment_index"] = 0
+                prior = call_mcp_tool(process, "chem_compute_call_tool", request, 301)["result"]["result"]["rows"][0]
+                assert prior["reviewed_segment"]["historical"]
+                assert prior["evidence"] == detail["rows"][0]["evidence"]
+                exported.update(document=detail, output_path="poll.xlsx")
+                response = call_mcp_tool(
+                    process, "chem_compute_call_tool", dict(request, arguments=exported), 302
+                )
+                assert response["result"]["status"] == "exported"
+                workbook = load_workbook(project / "poll.xlsx", read_only=True)
+                outputs = list(workbook["Outputs"].values)
+                assert json.loads(outputs[1][outputs[0].index("evidence")])["geometry"]["atom_count"] == 3
+                assert list(workbook["Geometry"].values)[-1][:4] == (1, 3, 1, 1.08)
+                assert list(workbook["Vibrations"].values)[-1] == (1, 4, None, 400, 4)
+                workbook.close()
+        arguments["parameters"].update(
+            workers=2, sources=[dict(poll_sources[0], read_budget_bytes=0), poll_sources[1]], refresh=True,
+        )
+        budgeted = call_mcp_tool(process, "chem_compute_call_tool", request, 303)["result"]["result"]["rows"]
+        assert budgeted[0]["reason"] == "molecular_read_budget_exhausted"
+        assert budgeted[1]["progress"]["irc_forward_point"] == 2
+        arguments["parameters"]["sources"][0].pop("read_budget_bytes")
+        recovered = call_mcp_tool(process, "chem_compute_call_tool", request, 304)["result"]["result"]["rows"]
+        assert recovered[0]["status"] == "available"
     finally:
         process.terminate()
         process.wait(timeout=10)

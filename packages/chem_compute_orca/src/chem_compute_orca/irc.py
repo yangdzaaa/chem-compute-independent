@@ -54,6 +54,8 @@ def endpoint_record(segment, role):
         state.append(int(values.pop()))
     frames = []
     headers = list(re.finditer(r"(?im)^[ \t]*CARTESIAN COORDINATES \(ANGSTROEM\)[ \t]*$", segment))
+    if role == "observation":
+        headers = headers[-1:]
     for i, header in enumerate(headers):
         nums, xyz = [], []
         block = segment[header.end() : headers[i + 1].start() if i + 1 < len(headers) else None]
@@ -71,6 +73,8 @@ def endpoint_record(segment, role):
     record = {"frames": frames, "state": state}
     if frames and (masses := _printed_masses(segment, frames[-1][0])) is not None:
         record["isotope_masses_amu"] = masses
+    if role == "observation":
+        return record
     route = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", segment))
     if role == "single_point":
         if not frames or "THE OPTIMIZATION HAS CONVERGED" in segment:

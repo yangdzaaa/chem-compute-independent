@@ -223,8 +223,12 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 ```
 
 ```json mcp=visualization_molecular_analysis case=poll
-{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"poll.log","level":"SCF"}]}}}
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"poll.log","level":"SCF","include_evidence":true}]}}}
 ```
+
+`include_evidence=true` 在同一正常终止段回读最终打印结构和最后一个振动区块。`compact` 显示原子与频率计数，`full` 附坐标 Å、频率 cm⁻¹ 和可核实的 IR 强度 km/mol。回查时保持 `include_evidence`，将摘要中的 `reviewed_segment.sha256` 作为该项的 `expected_segment_sha256`。`read_budget_bytes` 可限制单项读取量。该项返回 `molecular_read_budget_exhausted` 时，其余项照常回包，可单独调大预算重试。
+
+完整摘要可经 `export_data` 导出 XLSX，Geometry 和 Vibrations 页用 `output` 对应 Outputs 的行号。振动行号以所选段为起点；需要断定该结构对应驻点频率时，继续用驻点分析检查。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
 同尺寸改写后可用 `io.mode` 确认重新核验，必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
