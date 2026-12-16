@@ -735,6 +735,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         def analyze_group(g):
             try:
+                overrides = {key: g[key] for key in ("expected_last_step", "extract") if key in g}
+                if g.get("thermo"):
+                    overrides["thermo"] = g["thermo"]
                 return analyze_segments(
                     g["paths"],
                     topology,
@@ -742,16 +745,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     stride,
                     seed=g["seed"],
                     resume_state=states.get(str(g["seed"])),
-                    **(
-                        options
-                        | g.get("time_grid", {})
-                        | (
-                            {"expected_last_step": g["expected_last_step"]}
-                            if "expected_last_step" in g
-                            else {}
-                        )
-                        | ({"thermo": g["thermo"]} if g.get("thermo") else {})
-                    ),
+                    **(options | g.get("time_grid", {}) | overrides),
                 )
             except (OSError, ValueError, EOFError, RuntimeError) as error:
                 if not isolate:
@@ -922,7 +916,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if "residence_horizon_ps" in options:
             from chem_compute_md.stream_residence import summarize_replica_horizon
 
-            extra["residence_at_horizon"] = summarize_replica_horizon(runs, options["residence_horizon_ps"])
+            extra["residence_at_horizon"] = summarize_replica_horizon(
+                runs, options["residence_horizon_ps"]
+            )
         verify_sources()
         return dict(
             **extra,

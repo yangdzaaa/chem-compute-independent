@@ -17,9 +17,27 @@ def charge_vector(spec, atoms):
     return values
 
 
-def charge_moments(z, edges, area, charges):
+def electrode_mask(spec, atoms):
+    indices = spec.get("electrode_atoms")
+    if indices is None:
+        return None
+    if (
+        not indices
+        or len(set(indices)) != len(indices)
+        or any(type(index) is not int or not 0 <= index < atoms for index in indices)
+    ):
+        raise ValueError("electrode_atoms requires distinct zero-based topology indices")
+    mask = np.zeros(atoms, dtype=bool)
+    mask[indices] = True
+    return mask
+
+
+def charge_moments(z, edges, area, charges, electrode=None):
     layers = len(edges) - 1
     charge = np.empty((len(z), layers))
+    if electrode is not None:
+        electrode_charge = np.empty_like(charge)
+        electrode_count = np.empty_like(charge)
     tile = max(1, 250_000 // z.shape[1])
     for start in range(0, len(z), tile):
         samples = z[start : start + tile]
@@ -30,14 +48,51 @@ def charge_moments(z, edges, area, charges):
         charge[start : start + len(samples)] = np.bincount(
             keys, weights=charges[atom], minlength=len(samples) * layers
         ).reshape(len(samples), layers)
+        if electrode is not None:
+            electrode_rows = electrode[atom]
+            length = len(samples) * layers
+            take = slice(start, start + len(samples))
+            electrode_charge[take] = np.bincount(
+                keys[electrode_rows], weights=charges[atom[electrode_rows]], minlength=length
+            ).reshape(len(samples), layers)
+            electrode_count[take] = np.bincount(keys[electrode_rows], minlength=length).reshape(
+                len(samples), layers
+            )
     areal = charge / area[:, None]
     cumulative = np.cumsum(areal, axis=1)
-    return np.stack((areal / np.diff(edges), cumulative, charge), axis=1)
+    moments = [areal / np.diff(edges), cumulative, charge]
+    if electrode is not None:
+        moments.extend((electrode_charge / area[:, None], electrode_count))
+    return np.stack(moments, axis=1)
+
+
+def _compensation(spec, cumulative, moments):
+    electrode, occupation = moments
+    in_range = math.fsum(occupation)
+    electrode_areal = math.fsum(electrode)
+    other_areal = float(cumulative[-1]) - electrode_areal
+    fully_counted = math.isclose(in_range, len(spec["electrode_atoms"]), rel_tol=0, abs_tol=1e-8)
+    status = (
+        "electrode_crosses_integration_boundary"
+        if not fully_counted
+        else "zero_mean_electrode_charge"
+        if abs(electrode_areal) <= 1e-12
+        else "descriptive"
+    )
+    return dict(
+        electrode_atom_indices=spec["electrode_atoms"],
+        mean_electrode_atoms_in_range=in_range,
+        electrode_e_nm2=electrode_areal,
+        other_e_nm2=other_areal,
+        compensation_fraction=-other_areal / electrode_areal if status == "descriptive" else None,
+        status=status,
+        definition="Opposite signed mean charge per instantaneous area from all other atoms inside the supplied slab, divided by the equivalent mean for the selected electrode.",
+    )
 
 
 def describe_charge(spec, charges, edges, mean):
     total = math.fsum(charges)
-    density, cumulative, charge = mean
+    density, cumulative, charge = mean[:3]
     return dict(
         source_ref=spec["source_ref"],
         net_cell_charge_e=total,
@@ -51,12 +106,13 @@ def describe_charge(spec, charges, edges, mean):
         normal_definition="a cross b, relative to the selected compact surface",
         integration_definition="Instantaneous slab volumes. Cumulative charge starts at zero at the first supplied edge and integrates charge per instantaneous area.",
         observable="charge density and areal charge",
+        **({"compensation": _compensation(spec, cumulative, mean[3:])} if len(mean) > 3 else {}),
     )
 
 
 def analyze_charge(spec, z, edges, area, block, times=None, joint=None, contact=None):
     charges = charge_vector(spec, z.shape[1])
-    frames = charge_moments(z, edges, area, charges)
+    frames = charge_moments(z, edges, area, charges, electrode_mask(spec, len(charges)))
     blocks = frames.reshape(-1, block, *frames.shape[1:]).mean(axis=1)
     result = describe_charge(spec, charges, edges, blocks.mean(axis=0))
     spread = blocks.std(axis=0, ddof=1) / np.sqrt(len(blocks))
@@ -71,12 +127,14 @@ def analyze_charge(spec, z, edges, area, block, times=None, joint=None, contact=
             for row, moments in zip(
                 joint["elapsed"]["blocks"], integral.reshape(blocks.shape), strict=True
             ):
-                density, cumulative, charge = moments
+                density, cumulative, charge = moments[:3]
                 row.update(
                     charge_density_e_nm3=density.tolist(),
                     cumulative_charge_e_nm2=np.r_[0, cumulative].tolist(),
                     mean_charge_in_range_e=float(charge.sum()),
                 )
+                if len(moments) > 3:
+                    row["charge_compensation"] = _compensation(spec, cumulative, moments[3:])
             if contact is not None:
                 from chem_compute_md.contact_exposure import attach_contact_blocks
 

@@ -154,6 +154,8 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 各副本的生产终点不同时，其他副本在 `replicas[].expected_last_step` 声明各自末步。失败副本可能在 `carried_prior_state_seeds` 中出现，其 `resume_state` 条目仅供修复输入后重试，仍须通过来源核验。仅以 `replicas` 中本次成功处理的记录解释结果。
 
+不同副本可在 `replicas[].extract` 指定自己的局部帧索引，空列表表示跳过该副本抽帧。密度快照附带 `seed`、零基拓扑 `atom_indices` 和 `nm_to_angstrom`，`coordinate_mode=as_saved` 指原文件保存的坐标。连续构型交接仍用完整分析并带全套来源和采样证据。续读回执按种子绑定，交换副本回执会拒绝。
+
 增长轨迹的短重启重叠可与可信前段最后八帧的坐标和晶胞摘要核对，声明步长时也核对源步号。从核对完的新段字节位置继续解码，`overlap_fingerprint_frames` 给出摘要核对的重复帧数。重叠超出该范围时回读旧轨迹并记录 `overlap_reread_frames`。时间、坐标、晶胞或已声明步号冲突时，核对来源后重新提交正确的有序路径。文件变更仍按路径身份和增长前缀校验。
 
 增长段按 XDR 记录声明的长度判定是否写完，完整记录解码失败或结构损坏时报告文件内字节位置。复原数据后用原状态重试；只有确定尚未写满的末帧才留在 `pending_bytes`。重叠已经逐帧对照时，`overlap_headers_skipped` 记录用于定位后续数据的头部数。XTC/TRR 本身没有逐帧校验和，已验前缀后续仍使用 SHA-256。末段还没有首个完整帧时保留上次回执，待完整后再加入路径。
@@ -292,9 +294,13 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 密度模式可在保留状态后追加 `residence_horizon_ps=2.5` 查询共同随访期限。分别读取各副本 `residence_at_horizon` 的 `restricted_mean_ps`、`administratively_censored` 和 `observed_follow_up_limit_ps`。多副本顶层 `residence_at_horizon` 在共同随访可用时按种子等权汇总联合层、壳层、氢键及条件物种状态，区间以种子独立和各副本删失机制为前提。任一副本缺随访支持时保留该种子编号，合计均值和区间留空。共同期限内没有退出事件时仅报告均值及对应状态，区间留空。重复查询不重新解码轨迹。
 
+比较 `transport_fit_ps` 时，核对各块或种子的 `fit_support.survivor_lags_ps` 和 `cohort_lags_ps`。相同区间端点仍可能包含不同的实际滞后点。`different_lag_support` 时保留各自斜率，组合均值和区间留空；用共同观测网格重新分析后再比较。
+
 双界面按电极分别传 `surface`，保留两侧法向和分箱。NaCl 与 MgCl₂ 分区共用 Cl⁻ 时核对 `packing_regions`、拓扑电荷、约束和生产段步号。声明了时间格的氢键网络提供 `hydrogen_network.elapsed`，多副本按副本等权汇总。块误差以块独立为前提。
 
 查看分箱参考面自身的运动时，在 `joined` 或 `joint_density` 示例加 `surface_motion=true` 并保持 `stride=1`。`wrapped_fraction_endpoints` 给出周期内起止高度，`candidate_nonaffine_displacement_nm` 累加每步最短周期分数位移乘末帧法向盒高。`time_mean_displacement_nm` 和 `time_rms_displacement_nm` 按实际间隔左持积分，原点为首个保留帧。变盒时核对 `near_half_period_intervals` 及 `largest_step_fraction`，短间隔仍可能漏过整周期跳跃。不同副本或两侧电极分别查看结果。密度模式保存上一帧状态，重启重复帧通过原有身份校验后去重。参考面的运动和相对于该面的 C/N 分箱是不同观测量。
+
+在 `charge_profile` 加 `electrode_atoms` 可查询一侧电极及其邻近层的电荷补偿。用覆盖该电极的 `edges_nm` 并核对 `compensation` 中实际纳入的电极原子数、所选电极和同一空间范围内其余原子的面电荷（e/nm²）。两种贡献都使用瞬时面积，各自平均后再计算带符号的补偿比例。电极原子超出范围或其面电荷平均接近零时，比例留空。按实际时长解释 `elapsed` 及 `elapsed_window.charge_profile`，整读的逐块补偿可用于检查差异。中性全盒与局部补偿是不同观测量；计算电势还需额外的边界条件与模型。
 
 多副本 WHAM 使用现有 `windows`、`trajectory_windows` 或 `colvar_windows`。按副本连续输入完全相同的有序窗中心和力常数，每副本内中心递增。声明共同的 `reference_bin`。可选的 `blocks` 在每副本分别分块，块内覆盖也须连通。以下合成占据数用两个副本说明参考箱和区间。
 

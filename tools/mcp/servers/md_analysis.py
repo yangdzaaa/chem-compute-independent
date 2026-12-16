@@ -133,6 +133,7 @@ def tools() -> list[ToolSpec]:
                                 "seed": {"type": "integer", "minimum": 1},
                                 "thermo": thermo,
                                 "expected_last_step": {"type": "integer", "description": "Override the requested final integrator step for this replica."},
+                                "extract": {**indices, "minItems": 0, "description": "Override requested frames for this seed. Use [] to skip its extraction."},
                                 "time_grid": object_schema(
                                     {
                                         "sampling_tick_ps": {"type": "number", "exclusiveMinimum": 0},
@@ -183,7 +184,8 @@ def tools() -> list[ToolSpec]:
                         "description": "Density only. With joint_blocks and a tick grid, retain continuous jointly occupied spells across segments.",
                     },
                     "charge_profile": object_schema(
-                        {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1}},
+                        {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1},
+                         "electrode_atoms": indices | {"description": "The electrode atom indices for slab charge compensation. Use the same topology order as charges_e."}},
                         required=["charges_e", "source_ref"],
                     ),
                     "charge_segment_page": object_schema(
@@ -520,6 +522,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     result = analyze_segments(**options)
     if encoding != "json" and "resume_state" in result:
         result["resume_state"] = pack_state(result["resume_state"])
+    replica_extract = {row["seed"]: row["extract"] for row in options.get("replicas", []) if "extract" in row}
     for run in result.get("replicas",[result]):
         if "time_ps" not in run or response=="full" or (
             response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))
@@ -553,7 +556,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
                 ):
                     layer.pop(field, None)
         run.get("joint_blocks", {}).get("elapsed", {}).pop("blocks", None)
-        if not options.get("extract"):
+        if not replica_extract.get(run.get("seed"), options.get("extract")):
             run.pop("snapshots",None)
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 

@@ -479,7 +479,9 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 assert row["checkpoint_chain"]["status"] == "verified_parents"
                 links = [segment["parent_checkpoint_sha256"] for segment in row["segments"]]
                 assert links[0] == row["checkpoint_chain"]["equilibrated_sha256"]
-                assert links[1:] == [segment["files"]["state.chk"] for segment in row["segments"][:-1]]
+                assert links[1:] == [
+                    segment["files"]["state.chk"] for segment in row["segments"][:-1]
+                ]
             thermo = []
             for replica in recovered["replicas"]:
                 trace = []
@@ -526,7 +528,9 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 edges_nm=[-1.5, 0, 1.5],
                 block_frames=4,
                 joint_blocks=True,
-                charge_profile=dict(charges_e=charges, source_ref="OpenMM resolved cell.top"),
+                charge_profile=dict(
+                    charges_e=charges, source_ref="OpenMM resolved cell.top", electrode_atoms=[0]
+                ),
                 extract=[7],
             )
             markers = dict(carbon=[sites["MRC"]], nitrogen=[sites["MRN"]])
@@ -552,6 +556,10 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 )
                 assert assessment["temperature_k"]["mean"] == pytest.approx(expected, rel=1e-6)
                 assert not assessment["sufficient_samples"]
+                assert (
+                    replica["charge_profile"]["elapsed"]["compensation"]["status"]
+                    == "zero_mean_electrode_charge"
+                )
             bridge = "chem_compute_campaign_plan_followups"
             bridge_schema = await session.call_tool(
                 "chem_compute_list_tools", dict(server="chem-compute", tool=bridge, detail="full")
@@ -570,7 +578,9 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                     surface=[0],
                     particle_ids=list(range(1, len(charges) + 1)),
                     symbols=[atom.element.symbol for atom in packed.topology.atoms],
-                    charge_mapping=args["charge_profile"],
+                    charge_mapping=dict(
+                        charges_e=charges, source_ref=args["charge_profile"]["source_ref"]
+                    ),
                 )
             )
             handoff["local_activity"].update(weighting="elapsed_time", bin_nm=[-1.5, 0])

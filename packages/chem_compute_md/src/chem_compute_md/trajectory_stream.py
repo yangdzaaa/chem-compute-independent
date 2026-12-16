@@ -524,7 +524,9 @@ def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None):
             yield batch
 
 
-def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride, cursor):
+def _indexed_frames(
+    history, frames, topology, atoms, selected, discard_count, stride, cursor, seed
+):
     """Use the validated frame map to reopen only the requested segments."""
     from itertools import groupby
     from operator import itemgetter
@@ -534,6 +536,7 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
     ends = np.cumsum([row[2] for row in history])
     reads = {}
     result = [None] * len(frames)
+    atom_indices = list(range(atoms))
     counters = {"indexed_frames_decoded": 0, "indexed_anchor_seeks": 0}
     for position, frame in enumerate(frames):
         joined = discard_count + frame * stride
@@ -561,6 +564,7 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
             ):
                 raise ValueError("invalid coordinate or cell in indexed frame")
             record = dict(
+                seed=seed,
                 source_segment=segment,
                 source_frame=local,
                 source_path=path,
@@ -569,6 +573,9 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
                 step=int(step),
                 xyz_nm=xyz.tolist(),
                 cell_nm=box.tolist(),
+                atom_indices=atom_indices,
+                nm_to_angstrom=10,
+                coordinate_mode="as_saved",
             )
             for position, frame, joined, _ in grouped[local]:
                 result[position] = record | dict(frame=frame, joined_frame=joined)
@@ -577,7 +584,12 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
 
 def _elapsed_query(windows, summary, history, atoms, options, project, charges, vectors):
     """Subtract cumulative integrals, replaying only from the nearest saved boundaries."""
-    from chem_compute_md.charge_profile import charge_moments, describe_charge, integrate_charge
+    from chem_compute_md.charge_profile import (
+        charge_moments,
+        describe_charge,
+        electrode_mask,
+        integrate_charge,
+    )
     from chem_compute_md.online import elapsed_rdf_report, integrate_rdf, pair_counts
 
     full = summary["elapsed"]
@@ -587,6 +599,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 f"elapsed window [{left}, {right}] must be within the observed time span"
             )
     edges = np.asarray(options["edges_nm"])
+    electrode = electrode_mask(options["charge_profile"], atoms) if charges is not None else None
     widths = np.diff(edges) * 0.602214076
     joint = options.get("joint_blocks", False)
     rdf = options.get("elapsed_rdf", False)
@@ -677,7 +690,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                                     bins, area, widths, len(carbon), step_times, joint_state
                                 )
                             if charges is not None:
-                                charge_values = charge_moments(z, e, area, charges)
+                                charge_values = charge_moments(z, e, area, charges, electrode)
                                 integrate_charge(charge_state, charge_values, step_times)
                             if rdf:
                                 samples = pair_counts(
@@ -985,10 +998,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             charge_moments,
             charge_vector,
             describe_charge,
+            electrode_mask,
             integrate_charge,
         )
 
         charges = charge_vector(charge_spec, atoms)
+        electrode = electrode_mask(charge_spec, atoms)
     if joint and tick is None:
         raise ValueError("streamed joint exposure requires sampling_tick_ps and max_interval_ps")
     if (tick is not None or max_interval is not None) and (
@@ -1300,7 +1315,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             z, e, area, normal, period, _ = project(coords, cell, surface, edges)
             anchor = surface[0]
             if charge_spec is not None:
-                values = charge_moments(z, e, area, charges)
+                values = charge_moments(z, e, area, charges, electrode)
                 integrate_charge(charge_state, values, t[take])
             if solvent:
                 observe_solvent(
@@ -1404,6 +1419,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             total - raw,
             stride,
             cursor if cursor.get("pending_bytes") or cursor.get("frame_anchors") else None,
+            seed,
         )
         if extract is not None
         else (None, {})

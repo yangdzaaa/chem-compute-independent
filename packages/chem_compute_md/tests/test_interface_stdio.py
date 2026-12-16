@@ -356,6 +356,35 @@ def test_router(tmp_path):
             assert joined["duplicates_removed"] == 1
             assert moving["C"]["time_mean_mol_L"] == pytest.approx(joined["C"]["time_mean_mol_L"])
             await stream(motion_args | dict(stride=2), expected="error")
+            short = str(tmp_path / "short.trr")
+            with md.open(short, "w") as sink:
+                sink.write(
+                    xyz[:4] + 0.02, time=t[:4], step=(t[:4] * 100).astype(np.int32), box=cells[:4]
+                )
+            different = density | dict(
+                replicas=[dict(seed=34, paths=[short], extract=[1, 0])], extract=[2]
+            )
+            read = await stream(different)
+            assert [r["frames"] for r in read["replicas"]] == [3, 2]
+            assert [
+                [(row["seed"], row["step"]) for row in r["indexed_snapshots"]]
+                for r in read["replicas"]
+            ] == [[(23, 500)], [(34, 300), (34, 100)]]
+            sample = read["replicas"][1]["indexed_snapshots"][0]
+            assert sample["atom_indices"] == [0, 1, 2] and sample["nm_to_angstrom"] == 10
+            compact = await stream(
+                ({k: v for k, v in different.items() if k not in {"detail", "extract"}})
+                | dict(response_detail="compact")
+            )
+            assert "snapshots" not in compact["replicas"][0]
+            assert [row["seed"] for row in compact["replicas"][1]["snapshots"]] == [34, 34]
+            swapped = read["resume_state"]
+            await stream(
+                different | dict(resume_state={"23": swapped["34"], "34": swapped["23"]}),
+                expected="error",
+            )
+            retained = await stream(different | dict(resume_state=swapped))
+            assert [r["recovery"]["decoded_frames"] for r in retained["replicas"]] == [0, 0]
             diffusion_tool = "md_analysis_diffusion_from_msd"
             diffusion_schema = await session.call_tool(
                 "chem_compute_list_tools",
@@ -405,12 +434,14 @@ def test_router(tmp_path):
                 coordinates = np.zeros((6, 3, 3))
                 coordinates[:, 1, 2] = 0.1
                 coordinates[:, 2, 2] = [0.8, 0.2, 0.2, 0.8, 0.2, 0.2]
+                varying_area_cells = np.tile(np.eye(3) * 2, (6, 1, 1))
+                varying_area_cells[1::2, 0, 0] *= 2
                 with md.open(path, "w") as sink:
                     sink.write(
                         coordinates,
                         time=np.array(times),
                         step=(np.array(times) * 4).astype(np.int32),
-                        box=np.tile(np.eye(3) * 2, (6, 1, 1)),
+                        box=varying_area_cells,
                     )
                 dwell_paths.append(path)
             dwell = motion_args | dict(
@@ -440,6 +471,49 @@ def test_router(tmp_path):
             ]["joint"][0]
             assert unsupported["insufficient_follow_up_seeds"] == [21]
             assert unsupported["ci95_ps"] is None and unsupported["mean_ps"] is None
+            charge_spec = dict(
+                charges_e=[2, -1, -1], source_ref="analytic slab", electrode_atoms=[0]
+            )
+            compensated = dwell | dict(charge_profile=charge_spec)
+            single = {key: value for key, value in compensated.items() if key != "replicas"}
+            full = await stream(
+                {key: value for key, value in single.items() if key != "stream_joint_residence"}
+                | dict(detail="full")
+            )
+            separately = await stream(single)
+            expected_electrode = np.average([0.5, 0.25, 0.5, 0.25, 0.5], weights=[1, 1, 1, 1, 3.5])
+            expected_other = np.average(
+                [-0.25, -0.25, -0.5, -0.125, -0.5], weights=[1, 1, 1, 1, 3.5]
+            )
+            charge = full["charge_profile"]["elapsed"]["compensation"]
+            assert charge["electrode_e_nm2"] == pytest.approx(expected_electrode)
+            assert charge["other_e_nm2"] == pytest.approx(expected_other)
+            assert charge["compensation_fraction"] == pytest.approx(
+                -expected_other / expected_electrode
+            )
+            assert separately["charge_profile"]["elapsed"]["compensation"][
+                "compensation_fraction"
+            ] == pytest.approx(charge["compensation_fraction"])
+            assert all(
+                row["charge_compensation"]["status"] == "descriptive"
+                for row in full["joint_blocks"]["elapsed"]["blocks"]
+            )
+            restricted = await stream(
+                single | dict(resume_state=separately["resume_state"], elapsed_window_ps=[1, 3])
+            )
+            subset = restricted["elapsed_window"]["charge_profile"]["compensation"]
+            assert subset["compensation_fraction"] == pytest.approx(1.0)
+            partial = await stream(
+                single | dict(charge_profile=charge_spec | dict(electrode_atoms=[0, 2]))
+            )
+            assert (
+                partial["charge_profile"]["elapsed"]["compensation"]["status"]
+                == "electrode_crosses_integration_boundary"
+            )
+            await stream(
+                single | dict(charge_profile=charge_spec | dict(electrode_atoms=[0, 0])),
+                expected="error",
+            )
             sparse_path = str(tmp_path / "sparse-transport.trr")
             sparse_time = np.array([0, 2, 4, 7, 8, 9, 11, 12], dtype=np.float32)
             sparse_xyz = np.zeros((len(sparse_time), 3, 3), np.float32)
@@ -476,6 +550,51 @@ def test_router(tmp_path):
             assert fit["fit_support"]["paired_difference_status"] == "different_lag_support"
             assert fit["candidate_diffusion_cm2_s"] == pytest.approx(4e-6, rel=2e-6)
             assert fit["survivor_minus_cohort_cm2_s"] is None
+            identical_endpoints = []
+            for i, dt in enumerate((0.5, 0.25)):
+                path = str(tmp_path / f"lags-{i}.trr")
+                times = np.arange(12) * dt
+                coordinates = np.zeros((12, 3, 3))
+                coordinates[:, 1, 0] = 0.03 * times
+                coordinates[:, 1:, 1] = -0.15
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        coordinates,
+                        time=times,
+                        step=np.arange(12, dtype=np.int32),
+                        box=np.repeat(cells[:1], 12, axis=0),
+                    )
+                identical_endpoints.append(path)
+            fit_args = dict(
+                paths=identical_endpoints[:1],
+                topology=str(top),
+                seed=7,
+                replicas=[
+                    dict(
+                        paths=identical_endpoints[1:],
+                        seed=13,
+                        time_grid=dict(sampling_tick_ps=0.25, max_interval_ps=0.5),
+                    )
+                ],
+                surface=[0],
+                carbon=[1],
+                nitrogen=[2],
+                discard_ps=0,
+                stride=1,
+                edges_nm=[0, 0.5],
+                block_frames=2,
+                sampling_tick_ps=0.5,
+                max_interval_ps=0.5,
+                transport_fit_ps=[0.0, 2.0],
+            )
+            compared = await stream(fit_args)
+            assert [r["transport"]["fit_ps"] for r in compared["replicas"]] == [[0, 2], [0, 2]]
+            assert all(
+                r["transport"]["C"][0]["candidate_diffusion_cm2_s"] > 0
+                for r in compared["replicas"]
+            )
+            combined = compared["transport"]["C"][0]["candidate_diffusion_cm2_s"]
+            assert combined["status"] == "different_lag_support" and combined["mean"] is None
             assert (
                 documented["joint_blocks"]["elapsed"]["joint_residence"][0]["residence_survival"][
                     "entry_events"
