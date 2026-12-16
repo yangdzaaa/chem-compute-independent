@@ -79,4 +79,6 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 构象集合的 G、H、S 与加权光谱共用[分子量化示例](../chem-gaussian-real-compute-runbook/SKILL.md#本地分子轮询与恢复)。ORCA 从选定频率段读取 `Total Enthalpy`，详细区和摘要应一致。集合焓的单位是 Hartree，集合熵的单位是 J/(mol·K)，反应焓的单位是 kJ/mol。
 
+Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256":"<SHA-256>","max_rmsd_angstrom":0.001}`，明确指定一帧依赖几何。`atom_map` 按波函数原子顺序给出几何中的零基索引。摘要、元素或几何不符时先核对来源。`reused_checks` 统计跨进程命中的原生分析，几何仍按本次文件核验。
+
 分片末尾截断后，先恢复原字节或给出新分片的正确摘要。重新轮询时，前缀分片的路径、文件身份与摘要均一致才会复用检查点。用 `io.verified_prefix_bytes` 和 `io.read_bytes` 核对，也可用 `refresh=true` 冷读。
