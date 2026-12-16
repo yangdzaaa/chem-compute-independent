@@ -207,6 +207,20 @@ def test_completed_restart_reuses_verified_new_bytes(poll):
     assert run(source=dict(parts=parts))["reviewed_segment"] == cold["reviewed_segment"]
 
 
+def test_same_size_early_rewrite_cold_parity_without_a_second_prefix_read(poll):
+    path, run, _ = poll
+    old = b"SCF Done: E(RHF) = -1.0\n" + b"test line\n" * 50000
+    path.write_bytes(old)
+    assert run()["progress"]["energy_trend_hartree"] == [-1.0]
+    same_size = old.replace(b"-1.0", b"-2.0", 1)
+    path.write_bytes(same_size)
+    current = run()
+    assert current["io"]["mode"] == "prefix_changed"
+    assert current["io"]["read_bytes"] == len(old)
+    assert current["progress"] == run(refresh=True)["progress"]
+    assert current["progress"]["energy_trend_hartree"] == [-2.0]
+
+
 def test_cold_read_keeps_recent_review_bytes_for_a_short_restart(poll, monkeypatch):
     import hashlib
 
@@ -238,6 +252,33 @@ def test_orca_restart_banner_without_second_version(poll):
         f.write("FINAL SINGLE POINT ENERGY -1.0\n****ORCA TERMINATED NORMALLY****\n")
     assert run("orca")["energy_hartree"] == -1
     assert run("orca", segment_index=0)["energy_hartree"] == -2
+
+
+def test_orca_scan_exposes_confirmed_points_and_resets_after_restart(poll):
+    path, run, _ = poll
+    first = """Program Version 6.1.1
+RELAXED SURFACE SCAN STEP 1
+FINAL SINGLE POINT ENERGY -2.0
+THE OPTIMIZATION HAS CONVERGED
+RELAXED SURFACE SCAN STEP 2
+FINAL SINGLE POINT ENERGY -1.9
+"""
+    path.write_text(first)
+    initial = run("orca")
+    assert initial["progress"]["scan_energy_count"] == 1
+    assert initial["progress"]["last_confirmed_scan_point"] == {"point": 1, "energy_hartree": -2}
+    with path.open("a") as stream:
+        stream.write("THE OPTIMIZATION DID NOT CONVERGE\n****ORCA TERMINATED NORMALLY****\n")
+    failed = run("orca")
+    assert failed["reason"] == "optimization_or_scan_failed"
+    assert failed["progress"] == run("orca", refresh=True)["progress"]
+    assert failed["progress"]["scan_energy_count"] == 1
+    with path.open("a") as stream:
+        stream.write("JOB NUMBER 2\nFINAL SINGLE POINT ENERGY -3\n****ORCA TERMINATED NORMALLY****\n")
+    final = run("orca")
+    assert final["energy_hartree"] == -3
+    assert "scan_point" not in final["progress"]
+    assert run("orca", segment_index=0)["reason"] == "orca_relaxed_scan_requires_point_qualification"
 
 
 def test_orca_opt_final_and_ambiguous_sequence(poll):

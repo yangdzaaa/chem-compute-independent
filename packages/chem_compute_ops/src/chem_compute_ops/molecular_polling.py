@@ -142,6 +142,10 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     mode = "replacement"
                 elif previous[2] > size:
                     mode = "truncated"
+                elif previous[2] == size:
+                    # An in-place rewrite cannot contain an appended suffix. Hash and
+                    # rebuild together instead of hashing first and rereading on mismatch.
+                    mode = "same_size_recheck"
                 else:
                     remaining = previous[2]
                     while remaining:
@@ -180,6 +184,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     state = reader(path, data[:cut], progress_state=state)
                     io["parsed_bytes"] += cut
             state["partial"] = pending.hex()
+            if mode == "same_size_recheck" and h.hexdigest() != old["row"]["sha256"]:
+                mode = "prefix_changed"
             p = state.get("progress", {"termination": "pending", "segment": 0})
             row = dict(
                 sha256=h.hexdigest(),
