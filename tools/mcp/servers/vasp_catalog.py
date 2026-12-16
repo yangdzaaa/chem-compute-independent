@@ -647,6 +647,15 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                                 "description": "Ordered observed geometry files. Orient the Cartesian imaginary mode toward the final image.",
                             },
                             "final_outcar": {"type": "string"},
+                            "frequency_structures": {
+                                "type": "object",
+                                "description": "Match the initial, transition and final frequency POSCARs against the corresponding observed NEB structures.",
+                                "properties": {
+                                    "initial": {"type": "string"}, "transition": {"type": "string"}, "final": {"type": "string"},
+                                },
+                                "required": ["initial", "transition", "final"],
+                                "additionalProperties": False,
+                            },
                             "endpoint_comparison": {
                                 "type": "object",
                                 "description": "Compare initial and final free_energy.path_endpoint records at identical coverage and reservoir conditions. Supply tolerance_ev per cell.",

@@ -764,6 +764,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
     output["path_endpoint"] = {
         "structure_representation_sha256": fingerprint.structure_representation_sha256,
         "frequency_sha256": states["scan"]["outcar_sha256"],
+        "frequency_poscar_sha256": states["scan"]["frequency_poscar_sha256"],
         "energy_ev": covered["energy_ev"],
         "adsorption_free_energy_ev_per_cell": output["selected_ev_per_molecule"] * n,
         "conditions": {key: output[key] for key in (

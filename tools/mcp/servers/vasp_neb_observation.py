@@ -673,6 +673,8 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
     if corrections := arguments.get("harmonic_correction"):
         try:
             result["harmonic_barriers"] = _neb_harmonic_barriers(result, corrections)
+            if "frequency_structures" in corrections:
+                _bind_frequency_structures(request, result, corrections["frequency_structures"])
             if "direction" in corrections:
                 try:
                     result["harmonic_barriers"]["direction"] = _direction(request, result, corrections)
@@ -685,6 +687,23 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
         except (ImportError, OSError, ValueError, KeyError, TypeError) as exc:
             result["harmonic_barriers"] = {"status": "unavailable", "reason": str(exc)}
     return result
+
+
+def _bind_frequency_structures(request, result, locations):
+    peak = next(image for image in request.observation.images if image.image_id == result["transition_image_id"])
+    candidates = {"initial": request.observation.images[0], "transition": peak,
+                  "final": request.observation.images[-1]}
+    harmonic = result["harmonic_barriers"]
+    for state, image in candidates.items():
+        path = Path(locations[state])
+        if path.is_symlink() or not path.is_file() or image.structure is None:
+            raise ValueError("frequency_geometry_missing:" + state)
+        raw = path.read_bytes()
+        fingerprint = parse_neb_structure_fingerprint(raw.decode("utf-8"), source_file=image.structure.source_file)
+        if fingerprint != image.structure:
+            raise ValueError("frequency_geometry_mismatch:" + state)
+        harmonic["states"][state]["frequency_poscar_sha256"] = hashlib.sha256(raw).hexdigest()
+    harmonic["state_frequency_binding"] = "observed_frequency_poscar"
 
 
 def _direction(request, result, corrections):
@@ -1016,6 +1035,9 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
                 blockers.append("endpoint_structure_mismatch:" + name)
             if endpoint["frequency_sha256"] != harmonic["states"][name]["outcar_sha256"]:
                 blockers.append("endpoint_frequency_mismatch:" + name)
+            if ("frequency_poscar_sha256" in endpoint
+                    and endpoint["frequency_poscar_sha256"] != harmonic["states"][name].get("frequency_poscar_sha256")):
+                blockers.append("endpoint_frequency_geometry_mismatch:" + name)
             if endpoint["conditions"]["temperature_k"] != harmonic["temperature_k"]:
                 blockers.append("endpoint_temperature_mismatch:" + name)
             if not math.isclose(endpoint["energy_ev"], result["absolute_energies_ev"][index], abs_tol=tolerance, rel_tol=0):
