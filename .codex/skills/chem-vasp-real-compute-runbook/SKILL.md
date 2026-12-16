@@ -371,6 +371,44 @@ Read `paired_changes.records` for clean and adsorbed values, their difference, t
 
 For collinear PDOS, inspect `projection_error` on the affected spin. One valid spin remains available, and the sum requires both. DOS integration uses the piecewise-linear curve on its original energy knots and interpolates at the requested boundaries. SOC and noncollinear inputs are outside this collinear descriptor model. Explicit atom indices or mapped sites let the reader skip unrelated projections while preserving the original atom order.
 
+For native DOSCAR inspection, bind the source by its SHA-256. Use its own Fermi level as zero. For PDOS, supply the actual orbital-column order and spin layout from the producing run. Element selection also requires a hash-bound POSCAR or CONTCAR in the same ion order. The file proves the ion count and column width. Ordered species and the origin of the declared basis still require upstream evidence. For a noncollinear layout, the signed components retain the run's spin frame and have no band-center or bandwidth values. Check actual `SAXIS` before interpreting their directions.
+
+```json mcp=sumo_band_dos_render case=native_doscar
+{
+  "parse_only": true,
+  "doscar": {
+    "window_ev": [-0.5, 0.5],
+    "near_fermi_ev": 0.25,
+    "persistent_cache": true,
+    "projection": {
+      "element": "Ag",
+      "orbital_columns": ["s", "d"],
+      "orbitals": ["d"],
+      "spin_mode": "collinear"
+    }
+  }
+}
+```
+
+Supply `workdir`, `doscar.source` and `doscar.structure` for the files being read. Change integration limits without re-reading the verified selected spectra. A mismatched projection grid, truncated block or changed file digest blocks the read. Recover the complete matching files and verify their digests before retrying.
+
+```json mcp=pyprocar_band_dos_render case=native_procar_selection
+{
+  "parse_only": true,
+  "observation": {
+    "atom": 1,
+    "orbital": "d",
+    "fermi_ev": 2.0,
+    "spin": "down",
+    "kpoints_1based": [2],
+    "bands_1based": [1],
+    "persistent_cache": true
+  }
+}
+```
+
+Supply `workdir` and `observation.source` for PROCAR or PROCAR.gz. The tool returns energies in eV relative to the supplied Fermi energy and the dimensionless orbital weights on the requested indices, in file order. Use a Fermi value from the matching run. The reader checks both collinear tables and rejects incomplete, phase and noncollinear tables. Restore the matching file and retry with the current digest if the source changes.
+
 Use `dataset.spectra.selection` to page observations in one energy reference. The atom filter matches the exact one-based atom set of a curve and keeps site sums intact. Set `dos_batch.selections` to the needed atoms, elements and orbitals before parsing. The export energy window keeps native points at both inclusive boundaries. The resulting CSV carries the reference, unit and source digest for each row.
 
 ```json mcp=sumo_band_dos_render case=selected_pdos
@@ -409,13 +447,24 @@ Use `observation_page` to inspect a bounded page of feature observations. Option
 }
 ```
 
-Add the usual work directory, samples, selections, energy windows and companion paths to these options. With persistent caching, adding a DOS selection at fixed integration settings parses the ions needed for the added selection. Each cache miss still scans the XML sequentially. Adjusting a vacuum window reuses the reduction while the LOCPOT, structure and sampled coordinates match.
+Add the usual work directory, samples, selections, energy windows and companion paths to these options. DOS accepts vasprun.xml and vasprun.xml.gz. Persistent caching reuses the selected curves when the integration window changes. Adding a selection scans the XML once and parses the ions for each newly requested selection. Restore a complete XML and update the digest after truncation or replacement. Adjusting a vacuum window reuses the reduction while the LOCPOT, structure and sampled coordinates match.
 
 Use `dos_window_diagnostics` for the portions below and around the Fermi level inside each requested window. Vacuum-aligned samples can have different clipped integration limits, recorded for each side. Decimation sensitivity measures dependence on the tabulated knots. Test grid convergence with independent calculations at different resolutions.
 
 For restructured slabs, set `pair.mapping_analysis` with an ambiguity tolerance and a neighbor cutoff in Å. The result reports alternative complete bijections within the declared displacement envelope, periodic coordination, elements and oriented layer heights. If plausible mappings change the selected atom set, the affected site deltas have an explicit ambiguity reason. To recover a site-level comparison, verify the correspondence or select a complete invariant group of equivalent atoms.
 
 For an asymmetric slab inspect each entry in `dataset.sources[].platforms` and vary the declared windows when several plateau candidates are plausible. Check `side_clearance_angstrom`, `span_ev` and `dipole_correction` against the actual c-oriented slab. A thin, overlapping or nonflat window excludes its side from work functions and projected-band alignment. Applied dipole corrections require `IDIPOL=3` for this orientation. Local site potentials have their own values relative to that run's Fermi level.
+
+Use the native grid observation for a plane at a specified fractional coordinate on a tilted or orthogonal cell. The returned Cartesian normal points in the direction of increasing fractional coordinate. The plane axes follow lattice order. Charge planes are in e/Å³ with their cell integral in electrons. LOCPOT is in eV and ELF is dimensionless. For collinear CHGCAR, `diff` is magnetization density. For a four-block CHGCAR, use `diff_x`, `diff_y` or `diff_z` and check the original spin frame before interpreting direction.
+
+```json mcp=critic2_run_and_parse case=grid_slice
+{
+  "parse_only": true,
+  "observation": {"axis": "a", "slice_index_0based": 1, "component": "total"}
+}
+```
+
+Supply `workdir` and the grid's `observation.source`. Slices use native samples and are capped at 65,536 points. Omit the slice index for planar averages alone. The reader checks all component blocks before returning. If truncation or component shape mismatch blocks the read, recover a complete grid and verify its new digest.
 
 With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, charge neutrality tolerance in electrons, and maximum planar charge density at the slab cut in e/Å³. Read the signed first moment along the oriented slab normal in e·Å. Its sign uses physical charge, the negative of the VASP electron population difference. A missing grid, charged difference or cut through appreciable charge leaves the dipole unavailable. Check the selected branch before comparing different slab orientations.
 
@@ -440,6 +489,20 @@ The split divides the unwrapped fractional coordinate into lower and upper regio
 For an unlabelled candidate, export a separate pair using the training method and descriptor definitions. Read its nonmissing deltas in `training_handoff.recipe.request_order`. Use that vector with the existing `feature_explanation_v1` candidate input and pin the trained artifact digest. Keep the candidate XML and companion digests with the paired CSV.
 
 Use `bond_labels` in the sample and its clean pair to compare sets of periodic bonds. The reported mean and population standard deviation require each member to pass that column's checks. Match endpoints, periodic images and orbital bases through the atom map. A sign or integral conflict in one spin marks the corresponding statistic unavailable. Restore the matching LOBSTER output and retry.
+
+```json mcp=sumo_band_dos_render case=bond_window
+{
+  "parse_only": true,
+  "dataset": {
+    "detail": true,
+    "components": ["cohp", "coop"],
+    "bond_window_ev": [-0.5, 0.5],
+    "integral_tolerance": 0.001
+  }
+}
+```
+
+Add each sample's bond label and companion directory. The window uses the LOBSTER Fermi reference in eV. Compare the raw integral with the tabulated cumulative integral, using the native raw curve between tabulated energies. A failed ICOHP or ICOOP comparison leaves its column empty and keeps independently valid energy-window and other spin results. Inspect `endpoint_basis` for the elements in the selected bond. Paired training requires reported basis evidence for those elements.
 
 Each entry of `paired_changes.groups` contains one method, reference and set of available features. Use its `recipe_sha256`, `samples`, `materials` and CSV SHA-256 to track the export. The CSV header carries both XML digests and the feature columns, with units and reference windows in the recipe. Groups are descriptive, including single-material groups and records with incomplete companion evidence. Use `paired_changes.training_handoff` only after its blockers clear and the selected features have independent material groups. Work functions, local potentials and vacuum-referenced DOS require matching reported potential definitions across all training samples. Total DOS may remain usable when PDOS or volumetric files are absent. Keep missing values empty. Recover the matching source for a missing projection, damaged gzip, incompatible reference or stale digest, then rerun and recheck the affected features and group digest.
 

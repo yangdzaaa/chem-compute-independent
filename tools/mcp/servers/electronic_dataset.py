@@ -230,6 +230,23 @@ def moments(path, source, expected_sha256=None):
     return values
 
 
+def bond_cumulative(grid, channel, energies):
+    """Interpolate a cumulative curve consistently with linear raw values."""
+    import numpy as np
+
+    grid = np.asarray(grid)
+    raw = np.asarray(channel["raw"])
+    integral = np.asarray(channel["integrated_raw"])
+    lower = np.clip(np.searchsorted(grid, energies, side="right") - 1, 0, len(grid) - 2)
+    interval = grid[lower + 1] - grid[lower]
+    offset = np.asarray(energies) - grid[lower]
+    fraction = offset / interval
+    left, right = raw[lower], raw[lower + 1]
+    segment = offset * (left + fraction * (right - left) / 2)
+    step_error = integral[lower + 1] - integral[lower] - interval * (left + right) / 2
+    return integral[lower] + segment + fraction * step_error
+
+
 def integrate_bond(energy, channel, window, kind):
     import numpy as np
     from scipy.integrate import trapezoid
@@ -247,7 +264,8 @@ def integrate_bond(energy, channel, window, kind):
     y = np.interp(x, knots, raw)
     signed = -y if kind == "cohp" else y
     integral = float(trapezoid(y, x))
-    delta = float(np.diff(np.interp(window, grid, channel["integrated_raw"]))[0])
+    cumulative = bond_cumulative(grid, channel, [lo, hi])
+    delta = float(cumulative[1] - cumulative[0])
     return dict(
         raw=integral,
         bonding=float(trapezoid(np.maximum(signed, 0), x)),
@@ -255,12 +273,12 @@ def integrate_bond(energy, channel, window, kind):
         cumulative_delta=delta,
         residual=integral - delta,
         list_residual=float(
-            np.interp(0, grid, channel["integrated_raw"]) - channel["list_value_raw"]
+            bond_cumulative(grid, channel, 0) - channel["list_value_raw"]
         ),
     )
 
 
-def bond(directory, source, spec, sites, kind="cohp", *, population=None, quality=None):
+def bond(directory, source, spec, sites, kind="cohp", *, population=None, quality=None, strict=True):
     import re
 
     import numpy as np
@@ -305,7 +323,7 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
     if not matched:
         raise ValueError("bond_outside_site")
     energies = result["energy_ev"]
-    if not energies[0] <= 0 <= energies[-1] or not (np.diff(energies) > 0).all():
+    if len(energies) < 2 or not energies[0] <= 0 <= energies[-1] or not (np.diff(energies) > 0).all():
         raise ValueError("lobster_relative_grid_required")
     values = {}
     integrals = {}
@@ -313,11 +331,11 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
     for channel, data in result["channels"].items():
         spin = channel if result["spin_polarized"] else "unpolarized"
         listed = data["list_value_raw"]
-        list_residual = float(np.interp(0, energies, data["integrated_raw"]) - listed)
+        list_residual = float(bond_cumulative(energies, data, 0) - listed)
         if not math.isfinite(listed) or (
             "integral_tolerance" in spec and abs(list_residual) > spec["integral_tolerance"]
         ):
-            if population is None:
+            if strict:
                 raise ValueError("integral_mismatch:" + spin)
             feature_issues["i" + kind + "." + spin] = "integral_mismatch:" + spin
         else:
@@ -325,7 +343,7 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
         values[kind + "_at_ef." + spin] = float(np.interp(0, energies, data["raw"]))
         if "bond_window_ev" in spec:
             lo, hi = spec["bond_window_ev"]
-            if population is not None and not energies[0] <= lo < hi <= energies[-1]:
+            if not strict and not energies[0] <= lo < hi <= energies[-1]:
                 feature_issues[kind + "_window." + spin] = "bond_window_outside_grid"
                 continue
             check = integrate_bond(energies, data, spec["bond_window_ev"], kind)
@@ -334,11 +352,12 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
                 "integral_tolerance" in spec
                 and abs(check["residual"]) > spec["integral_tolerance"]
             ):
-                if population is None:
+                if strict:
                     raise ValueError("integral_mismatch:" + spin)
                 feature_issues[kind + "_window." + spin] = "integral_mismatch:" + spin
             else:
                 values[kind + "_window." + spin] = check["raw"]
+    endpoint_species = {source["symbols"][i - 1] for i in ids}
     return values, {
         "label": label,
         "sites": matched,
@@ -351,6 +370,10 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
         "fermi_ev": result["fermi_ev"],
         "integrals": integrals,
         "orbital_pairs": result["orbital_pairs"],
+        "endpoint_basis": {
+            symbol: quality.get("reported_basis", {}).get(symbol)
+            for symbol in sorted(endpoint_species)
+        },
         "window_ev": spec.get("bond_window_ev"),
         "bonding_convention": result["convention"],
         "sign": "raw",
@@ -379,7 +402,7 @@ def bond_set(directory, source, spec, sites, kind):
         try:
             row, info = bond(
                 directory, source, dict(spec, bond_label=label), sites, kind,
-                population=population, quality=quality,
+                population=population, quality=quality, strict=False,
             )
             key = bond_key(info["indices"], info["translation"])
             if key in seen:
@@ -411,7 +434,13 @@ def bond_set(directory, source, spec, sites, kind):
                     missing[name] = "bond_set_incomplete:" + ",".join(
                         f"{label}={reason}" for label, reason in sorted(issues.items())
                     )
-    return values, {"members": records, "errors": errors, "feature_issues": missing}
+    return values, {
+        "members": records, "errors": errors, "feature_issues": missing,
+        "endpoint_basis": {
+            symbol: basis for member in records
+            for symbol, basis in member["endpoint_basis"].items()
+        },
+    }
 
 
 def verify_grid_structure(structure, source):
@@ -742,8 +771,10 @@ def component_result(directory, component, digests, context, stamps):
     if component == "locpot":
         values, details["platforms"] = slab(path, src, spec, sites)
     elif component in ("cohp", "coop"):
-        assess = bond_set if "bond_labels" in spec else bond
-        values, details[component] = assess(directory, src, spec, sites, component)
+        if "bond_labels" in spec:
+            values, details[component] = bond_set(directory, src, spec, sites, component)
+        else:
+            values, details[component] = bond(directory, src, spec, sites, component, strict=False)
     elif component in ("elf", "chgdiff"):
         values, details[component] = site_grid(
             path, src, sites, component, spec.get("neutrality_tolerance_e"), spec
@@ -1147,8 +1178,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         directory, component, tuple(before.items()), context, stamps
                     )
 
+                cache_version = "companion.v15" if component in {"cohp", "coop"} else "companion.v14"
                 values, extra = json.loads(
-                    cache.get(["companion.v14", component, before, context], compute)
+                    cache.get([cache_version, component, before, context], compute)
                     if cache
                     else compute()
                 )
