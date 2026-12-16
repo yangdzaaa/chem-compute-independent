@@ -84,13 +84,28 @@ class Snapshot:
             and not refresh
             and old["result"]["status"] == "ok"
             and item.get("_parent_digests", {}) == old["parents"]
-            and _encode({k: v for k, v in item.items() if k != "_parent_digests"})
-            == _encode(old["item"])
+            and (
+                item is old["item"]
+                or _encode({k: v for k, v in item.items() if k != "_parent_digests"})
+                == _encode(old["item"])
+            )
         ):
             return old["result"], True
         return invoke({"task": item}), False
 
     def finish(self, rows, since):
+        if (
+            self.previous is not None
+            and self.records.keys() == self.previous.keys()
+            and all(
+                row["item"] is self.previous[k]["item"]
+                and row["result"] is self.previous[k]["result"]
+                for k, row in self.records.items()
+            )
+        ):
+            return dict(
+                rows=[], total=len(rows), removed_ids=[], snapshot_token=since, baseline="matched"
+            )
         raw = _encode(dict(scope=self.scope, records=self.records))
         token = _digest(raw)
         if token != since or self.previous is None:

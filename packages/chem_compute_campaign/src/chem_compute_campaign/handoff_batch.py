@@ -16,13 +16,13 @@ def _evaluate(item, invoke, refresh, snapshot):
     if family not in {"periodic_review", "md_interface", "microkinetics"}:
         raise ValueError("unsupported_batch_family")
     payload = json.dumps(item, allow_nan=False, ensure_ascii=False)
-    key = hashlib.sha256(payload.encode()).hexdigest()
     # Re-read file evidence and rerender mode-sensitive inputs on every invocation.
     cacheable = not any(
         k in payload for k in ('"output_files"', '"vasp"', '"periodic_state"', '"stream_request"')
     )
     if snapshot is not None:
         return snapshot.evaluate(item, invoke, refresh or not cacheable)
+    key = hashlib.sha256(payload.encode()).hexdigest()
     if cacheable and not refresh:
         with _lock:
             if key in _cache:
@@ -105,7 +105,7 @@ def replay(task, invoke):
             raise ValueError("unique_dependency_ids_required")
         graph[key] = deps
     fingerprints = {}
-    has_edges = any(graph.values())
+    upstream = {key for dependencies in graph.values() for key in dependencies}
     for identifier in TopologicalSorter(graph).static_order():
         if identifier not in by_id:
             continue
@@ -132,7 +132,7 @@ def replay(task, invoke):
             result = dict(status="BLOCK", caveats=[str(exc)], required_followups=[])
         row = dict(task_id=identifier, status=result["status"])
         if result["status"] == "ok":
-            if has_edges:
+            if identifier in upstream:
                 fingerprints[identifier] = hashlib.sha256(
                     json.dumps([bound, result], allow_nan=False).encode()
                 ).hexdigest()
