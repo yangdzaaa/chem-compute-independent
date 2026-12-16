@@ -14,6 +14,7 @@ from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_byt
 from pydantic import Field, field_validator, model_validator
 
 from chem_compute_ml.mlp_aimd import (
+    DISAGREEMENT_VERSION,
     AimdFrameBinding,
     LocalRelabel,
     RelabelBudget,
@@ -30,6 +31,7 @@ from chem_compute_ml.mlp_fitting import (
     MODEL_VERSION,
     FitRequest,
     FitSettings,
+    GenerationTolerance,
     PotentialArtifact,
     _failure,
     fit_mlp,
@@ -50,7 +52,7 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 6
+OPERATION_REVISION = 7
 MAX_ARTIFACT_BYTES = 24_000_000
 
 
@@ -103,6 +105,13 @@ class EvaluateOperation(MlpInput):
     frames: FrameSet
     model: ModelRef
     previous_evaluation: FileRef | None = None
+    regression_tolerance: GenerationTolerance | None = None
+
+    @model_validator(mode="after")
+    def _tolerance_needs_previous(self):
+        if self.regression_tolerance is not None and self.previous_evaluation is None:
+            raise ValueError("regression_tolerance requires previous_evaluation")
+        return self
 
 
 class ScoreOperation(MlpInput):
@@ -132,6 +141,13 @@ class DynamicsOperation(MlpInput):
     previous: FileRef | None = None
 
 
+class AimdEventRef(MlpInput):
+    selection: FileRef
+    parent_id: Name
+    trajectory_id: Name
+    electronic_state: MlpElectronicState
+
+
 class PlanOperation(MlpInput):
     operation: Literal["plan_relabel"]
     segments: tuple[FileRef, ...] = Field(min_length=1, max_length=8)
@@ -141,11 +157,18 @@ class PlanOperation(MlpInput):
     protected_models: tuple[ModelRef, ...] = Field(default=(), max_length=8)
     comparison_models: tuple[ModelRef, ...] | None = Field(default=None, min_length=2, max_length=4)
     local: LocalRelabel | None = None
+    aimd_events: tuple[AimdEventRef, ...] = Field(default=(), max_length=8)
+    max_event_candidates: Annotated[int, Field(strict=True, ge=1, le=128)] | None = None
+    reuse_scoring: FileRef | None = None
 
     @model_validator(mode="after")
     def _local_needs_models(self):
         if self.local is not None and not self.comparison_models:
             raise ValueError("local relabel windows require comparison_models")
+        if self.aimd_events and (self.local is None or self.max_event_candidates is None):
+            raise ValueError("aimd_events require local and max_event_candidates")
+        if self.reuse_scoring is not None and not self.comparison_models:
+            raise ValueError("reuse_scoring requires comparison_models")
         return self
 
 
@@ -171,6 +194,7 @@ class InspectOperation(MlpInput):
         "validation_records",
         "evaluation_metrics",
         "generation_comparison",
+        "generation_trajectories",
         "label_audit",
         "manifest",
         "manifest_frames",
@@ -253,7 +277,15 @@ def _result_envelope(data, expected_operation=None, request_sha256=None):
 
 
 def _source_refs(operation):
-    for key in ("report", "previous", "feedback_plan", "previous_import", "previous_evaluation"):
+    yield from (event.selection for event in getattr(operation, "aimd_events", ()))
+    for key in (
+        "report",
+        "previous",
+        "feedback_plan",
+        "previous_import",
+        "previous_evaluation",
+        "reuse_scoring",
+    ):
         reference = getattr(operation, key, None)
         if reference is not None:
             yield reference
@@ -387,6 +419,7 @@ def _perform(operation, receipts):
                 sha,
                 _frames(operation.frames, receipts),
                 previous=previous,
+                tolerance=operation.regression_tolerance,
             )
         case ScoreOperation():
             artifact, sha = _model(operation.model, receipts)
@@ -418,6 +451,19 @@ def _perform(operation, receipts):
             )
         case PlanOperation():
             comparison = [_model(ref, receipts) for ref in operation.comparison_models or ()]
+            previous_scoring = None
+            if ref := operation.reuse_scoring:
+                envelope = receipts[ref]
+                prior = _result_envelope(envelope, "plan_relabel")["manifest"]
+                if (
+                    envelope.get("runtime_versions") != _runtime(operation)
+                    or prior.get("comparison", {}).get("model_sha256")
+                    != [sha for _, sha in comparison]
+                    or prior["comparison"].get("scoring_version") != DISAGREEMENT_VERSION
+                    or not isinstance(prior.get("scoring"), dict)
+                ):
+                    raise MlpError("mlp_relabel_scoring_provenance_mismatch")
+                previous_scoring = prior["scoring"]
             protected = []
             for ref in operation.protected_models:
                 artifact, sha = _model(ref, receipts)
@@ -425,12 +471,13 @@ def _perform(operation, receipts):
                 if digest(model.model_dump(mode="json")) != sha:
                     raise MlpError("mlp_model_provenance_mismatch")
                 protected.append(model)
-            if operation.local is not None:
+            if operation.local is not None or operation.reuse_scoring is not None:
                 for artifact, sha in comparison:
                     model = PotentialArtifact.model_validate(artifact)
                     if digest(model.model_dump(mode="json")) != sha:
                         raise MlpError("mlp_model_provenance_mismatch")
-                    protected.append(model)
+                    if operation.local is not None:
+                        protected.append(model)
             manifest = plan_relabel_candidates(
                 [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
                 operation.budget,
@@ -446,6 +493,9 @@ def _perform(operation, receipts):
                 protected,
                 comparison,
                 operation.local,
+                aimd_events=[(ref, receipts[ref.selection]) for ref in operation.aimd_events],
+                max_event_candidates=operation.max_event_candidates,
+                previous_scoring=previous_scoring,
             )
             return {"status": manifest["status"], "manifest": manifest}
     raise MlpError("unsupported_mlp_operation")
@@ -481,7 +531,9 @@ def _summary(result):
             summary[f"{name}_count"] = len(result[name])
     if "manifest" in result:
         manifest = result["manifest"]
-        summary["manifest"] = {key: value for key, value in manifest.items() if key != "frames"}
+        summary["manifest"] = {
+            key: value for key, value in manifest.items() if key not in {"frames", "scoring"}
+        }
         summary["manifest"]["frames_count"] = len(manifest["frames"])
     if "validation" in summary:
         summary["validation"] = {
@@ -490,6 +542,10 @@ def _summary(result):
         summary["validation"]["metrics"] = _compact_metrics(result["validation"]["metrics"])
     if "metrics" in summary:
         summary["metrics"] = _compact_metrics(result["metrics"])
+    if comparison := result.get("generation_comparison"):
+        summary["generation_comparison"] = {
+            key: value for key, value in comparison.items() if key not in {"frames", "trajectories"}
+        }
     return summary
 
 
@@ -657,7 +713,12 @@ def inspect_mlp_workflow(arguments, *, project: Path):
         else:
             value = result.get(section)
             if section == "generation_comparison" and isinstance(value, dict):
-                value = {**value, "frames": _page(value["frames"], request)}
+                value = {
+                    **{key: fields for key, fields in value.items() if key != "trajectories"},
+                    "frames": _page(value["frames"], request),
+                }
+            if section == "generation_trajectories":
+                value = result.get("generation_comparison", {}).get("trajectories")
             if section == "validation_records":
                 value = result.get("validation", {}).get("records")
             elif section == "evaluation_metrics":

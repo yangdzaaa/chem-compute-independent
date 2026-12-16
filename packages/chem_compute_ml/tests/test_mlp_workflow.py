@@ -18,6 +18,7 @@ from time import perf_counter
 import pytest
 from ase.io import read
 from chem_compute_ml.mlp_aimd import AIMD_SCHEMA, _aimd_digest
+from chem_compute_ml.mlp_fitting import GenerationTolerance, _compare_generations
 
 from chem_compute_ml import mlp_workflow
 
@@ -218,6 +219,78 @@ def _dynamics(model, ensemble="nve"):
     }
 
 
+async def _md_event_selections(client, project):
+    discovered = await client.call_tool(
+        "chem_compute_list_tools",
+        {"server": "md-analysis", "tool": "md_analysis_aimd", "detail": "full"},
+    )
+    assert "PairEvent" in discovered.structuredContent["tools"][0]["inputSchema"]["$defs"]
+
+    async def call(request, *, execute=False):
+        routed = await client.call_tool(
+            "chem_compute_call_tool",
+            {
+                "server": "md-analysis",
+                "tool": "md_analysis_aimd",
+                "arguments": {
+                    "project_root": str(project),
+                    "execute": execute,
+                    "request": {"store_path": "event.sqlite", **request},
+                },
+            },
+        )
+        result = routed.structuredContent["result"]
+        assert result is not None and result["status"] == "ok", routed.structuredContent
+        return result
+
+    segments = []
+    for index, distances in enumerate(((2.91, 2.86, 2.79), (2.66, 2.63, 2.65))):
+        path = project / f"event-{index}.xyz"
+        path.write_text(
+            "".join(
+                f"2\n i = {step}, time = {step}, E = -2\nNa 0 0 0\nCl {distance} 0 0\n"
+                for step, distance in enumerate(distances, 1)
+            )
+        )
+        segments.append(
+            {
+                "path": str(path),
+                "format": "cp2k_xyz",
+                "step_offset": 3 * index,
+                "time_offset_fs": 3 * index,
+                "source_kind": "synthetic",
+                "method_ref": "synthetic-event",
+                "task_ref": f"event-segment-{index}",
+                "trajectory_id": "aimd-event-chain",
+                "fixed_cell_angstrom": _geom(2)["cell_angstrom"],
+            }
+        )
+    await call({"operation": "ingest", "segments": segments}, execute=True)
+    selections = []
+    for index, windows in enumerate(((2, 0), (0, 2))):
+        selection = await call(
+            {
+                "operation": "select",
+                "detail": "full",
+                "options": {
+                    "per_stratum": 6,
+                    "max_frames": 6,
+                    "minimum_spacing_fs": 0.5,
+                    "pair_event": {
+                        "atoms": [0, 1],
+                        "enter_angstrom": 2.7,
+                        "leave_angstrom": 2.82,
+                        "before_fs": windows[0],
+                        "after_fs": windows[1],
+                    },
+                },
+            }
+        )
+        assert {row["pair_event"]["step"] for row in selection["frames"]} == {4}
+        selections.append(_source(project / f"event-selection-{index}.json", selection))
+    return selections
+
+
 async def _wire_flow(project, evidence, import_req):
     from mcp.client.stdio import stdio_client
 
@@ -396,6 +469,43 @@ async def _wire_flow(project, evidence, import_req):
             assert continued["expected_sampled_frames"] == continued["frames_count"] == 5
             if ensemble == "nve":
                 assert continued["max_nve_abs_drift_ev_per_mobile_atom"] < 0.001
+            replayed_step = await call(
+                {
+                    "operation": "score",
+                    "model": model,
+                    "electronic_state": STATE,
+                    "trajectory_frame": {"receipt": continued["receipt"], "step": 7},
+                }
+            )
+            assert replayed_step["status"] == "ok", replayed_step
+            assert replayed_step["trajectory_frame"]["energy_delta_ev"] == pytest.approx(
+                0, abs=1e-7
+            )
+            raw_frame = await call(
+                {
+                    "operation": "inspect",
+                    "receipt": continued["receipt"],
+                    "section": "frames",
+                    "offset": 1,
+                    "limit": 1,
+                },
+                inspect=True,
+            )
+            selected_step = raw_frame["value"]["items"][0]
+            replay_stress = await call(
+                {
+                    "operation": "inspect",
+                    "receipt": replayed_step["receipt"],
+                    "section": "records",
+                    "limit": 1,
+                },
+                inspect=True,
+            )
+            assert selected_step["momenta_ase"][0] == [0, 0, 0]
+            assert selected_step["stress_tensile_ev_per_angstrom3"] == pytest.approx(
+                replay_stress["value"]["items"][0]["stress_ev_per_angstrom3"],
+                abs=1e-8,
+            )
             page = await call(
                 {
                     "operation": "inspect",
@@ -608,15 +718,22 @@ async def _wire_flow(project, evidence, import_req):
         assert round_two["training_frames"] == 4
         assert round_two["model_sha256"] != model["model_sha256"]
         descendant = {"receipt": round_two["receipt"], "model_sha256": round_two["model_sha256"]}
-        paired = await call(
-            {
-                "operation": "validate",
-                "model": descendant,
-                "frames": {"imports": [external["receipt"]]},
-                "previous_evaluation": independent["receipt"],
-            }
+        regression_example = helper["skill_example"](
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="generation_regression"
         )
+        paired_request = {
+            **regression_example["request"],
+            "model": descendant,
+            "frames": {"imports": [external["receipt"]]},
+            "previous_evaluation": independent["receipt"],
+        }
+        paired = await call(paired_request)
         assert paired["status"] == "partial", paired
+        assert paired["generation_comparison"]["common_supported_frames"] == 1
+        assert paired["generation_comparison"]["diagnosis"] in {
+            "incomplete_comparison",
+            "regression_detected",
+        }
         details = await call(
             {
                 "operation": "inspect",
@@ -627,6 +744,44 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert details["value"]["status_counts"] == {"ok_to_ok": 1, "blocked_to_blocked": 1}
         assert details["value"]["frames"]["items"][0]["label_sha256"]
+        by_trajectory = await call(
+            {
+                "operation": "inspect",
+                "receipt": paired["receipt"],
+                "section": "generation_trajectories",
+                "limit": 1,
+            },
+            inspect=True,
+        )
+        assert by_trajectory["value"]["total"] == 2 and by_trajectory["value"]["next_offset"] == 1
+        assert by_trajectory["value"]["items"][0]["common_supported_frames"] in {0, 1}
+        invalid_pair = await call(
+            {**paired_request, "frames": {"imports": [newer_test["receipt"]]}}
+        )
+        assert invalid_pair["code"] == "mlp_generation_evaluation_dataset_mismatch"
+        rollback = evidence / "rollback"
+        rollback.mkdir()
+        rollback_reply = await client.call_tool(
+            "chem_compute_call_tool",
+            {
+                "server": "ml-train",
+                "tool": "ml_train_mlp",
+                "arguments": {
+                    "project_root": str(project),
+                    "artifact_read_root": str(evidence),
+                    "output_dir": str(rollback),
+                    "request": {
+                        "operation": "validate",
+                        "model": model,
+                        "frames": paired_request["frames"],
+                    },
+                },
+            },
+        )
+        restored = rollback_reply.structuredContent["result"]
+        assert restored["execution_performed"] and restored["model_sha256"] == model["model_sha256"]
+        assert restored["evaluation_sha256"] == independent["evaluation_sha256"]
+        assert restored["metrics"] == independent["metrics"]
         audit = await call(
             {
                 "operation": "inspect",
@@ -650,6 +805,104 @@ async def _wire_flow(project, evidence, import_req):
             comparison_models=[model, descendant],
             protected_models=[descendant],
         )
+        event_binding = plan_example["request"].pop("aimd_events")[0]
+        event_limit = plan_example["request"].pop("max_event_candidates")
+        selections = await _md_event_selections(client, project)
+        event_request = {
+            **plan_example["request"],
+            "max_event_candidates": event_limit,
+            "aimd_events": [
+                {
+                    **event_binding,
+                    "selection": ref,
+                    "parent_id": "aimd-event-parent",
+                    "trajectory_id": "aimd-event-chain",
+                }
+                for ref in selections
+            ],
+        }
+        merged = await call(event_request)
+        assert merged["status"] == "ok", merged
+        counts = merged["manifest"]["comparison"]
+        assert counts["selected_event_frames"] == 1 and counts["eligible_event_frames"] >= 3
+        merged_page = await call(
+            {"operation": "inspect", "receipt": merged["receipt"], "section": "manifest_frames"},
+            inspect=True,
+        )
+        merging = merged_page["value"]["items"]
+        assert [row["selection_reason"] for row in merging] == [
+            "aimd_event_window",
+            "disagreement_window",
+        ]
+        assert merging[0]["step"] == merging[0]["pair_event"]["step"] == 4
+        assert "force_disagreement_ev_per_angstrom" not in merging[0]
+        reversed_event_request = {
+            **event_request,
+            "aimd_events": event_request["aimd_events"][::-1],
+        }
+        reversed_events = await call({**reversed_event_request, "reuse_scoring": merged["receipt"]})
+        reversed_page = await call(
+            {
+                "operation": "inspect",
+                "receipt": reversed_events["receipt"],
+                "section": "manifest_frames",
+            },
+            inspect=True,
+        )
+        assert reversed_page["value"] == merged_page["value"]
+        assert reversed_events["manifest"]["comparison"]["model_loads"] == 0
+        assert reversed_events["manifest"]["comparison"]["reused_scored_candidates"] == 4
+        assert "scoring" not in reversed_events["manifest"]
+        protected_event = await call(
+            {
+                **event_request,
+                "aimd_events": [
+                    {**row, "parent_id": "parent-30"} for row in event_request["aimd_events"]
+                ],
+            }
+        )
+        assert protected_event["manifest"]["excluded_protected_holdout"] >= 3
+        assert protected_event["manifest"]["comparison"]["selected_event_frames"] == 0
+        mixed = {"schema_version": AIMD_SCHEMA, "frames": merging}
+        partial = _import(
+            project,
+            mixed,
+            ["train", "train"],
+            filename="event-backfill.json",
+            base_index=300,
+            feedback=merged["receipt"],
+        )
+        report = json.loads(Path(partial["report"]["path"]).read_text())
+        removed = report["accepted"].pop()
+        report["status"] = "partial"
+        report["missing_frame_ids"] = [removed["frame_id"]]
+        partial["bindings"] = [
+            row for row in partial["bindings"] if row["frame_id"] != removed["frame_id"]
+        ]
+        partial["report"] = _source(project / "event-incomplete.json", report)
+        pending = await call(partial)
+        assert pending["status"] == "partial", pending
+        assert pending["missing_frame_ids"] == [removed["frame_id"]]
+        retry = {
+            **partial,
+            "previous_import": pending["receipt"],
+            "report": _source(
+                project / "event-completion.json",
+                {**report, "accepted": [removed], "missing_frame_ids": []},
+            ),
+            "bindings": [
+                {
+                    "frame_id": removed["frame_id"],
+                    "parent_id": removed["frame"]["parent_id"],
+                    "trajectory_id": removed["frame"]["trajectory_id"],
+                    "split": "train",
+                    "electronic_state": STATE,
+                }
+            ],
+        }
+        completed = await call(retry)
+        assert completed["status"] == "ok" and completed["frames_count"] == 2, completed
+        assert (await call(retry))["reused"]
         agreement_reply = await client.call_tool(
             "chem_compute_call_tool",
             {
@@ -831,6 +1084,16 @@ async def _wire_flow(project, evidence, import_req):
             "receipt": fitted_third["receipt"],
             "model_sha256": fitted_third["model_sha256"],
         }
+        third_evaluation = await call(
+            {**paired_request, "model": third_model, "previous_evaluation": paired["receipt"]}
+        )
+        assert third_evaluation["evaluation_sha256"] == paired["evaluation_sha256"]
+        assert (
+            third_evaluation["generation_comparison"]["previous_model_sha256"]
+            == descendant["model_sha256"]
+        )
+        skipped_generation = await call({**paired_request, "model": third_model})
+        assert skipped_generation["code"] == "mlp_evaluation_not_previous_generation"
         broken_model = json.loads(Path(third_model["receipt"]["path"]).read_text())
         broken_artifact = broken_model["result"]["artifact"]
         broken_artifact["weights_f32le_base64"] = "broken!!"
@@ -920,15 +1183,17 @@ async def _wire_flow(project, evidence, import_req):
         cross_process_plan = {
             **plan_example["request"],
             "segments": [modified_segment["receipt"], exploration["receipt"]],
+            "reuse_scoring": diversified["receipt"],
         }
         tail_request = {**_dynamics(model, "nvt"), "previous": first["receipt"], "steps": 3}
         tail = await call(tail_request)
         assert tail["end_step"] == 8 and tail["momenta_restored"]
         Path(tail["receipt"]["path"]).unlink()
-        return large["receipt"], cross_process_plan, tail_request, tail
+        pending_fit = {**third, "settings": {**SETTINGS, "seed": 43}}
+        return large["receipt"], cross_process_plan, tail_request, tail, pending_fit
 
 
-async def _read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail):
+async def _read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail, fit):
     from mcp.client.stdio import stdio_client
 
     from mcp import ClientSession, StdioServerParameters
@@ -1030,10 +1295,55 @@ async def _read_large_trajectory(project, evidence, receipt, plan, tail_request,
             replay = await other.call_tool("chem_compute_call_tool", tool_request)
             assert replay.structuredContent["result"]["reused"]
             counts = results[0]["manifest"]["comparison"]
+            assert 0 < counts["reused_scored_candidates"] < counts["attempted_candidates"]
+            assert counts["predictions_attempted"] == (
+                counts["attempted_candidates"] - counts["reused_scored_candidates"]
+            ) * len(counts["model_sha256"])
             print(
                 f"MLP cross-process changed segment {cold:.3f}s, reuse {perf_counter() - started:.3f}s; "
                 f"{counts['model_loads']} model loads and {counts['predictions_attempted']} prediction attempts"
             )
+            fresh_plan = {
+                **tool_request,
+                "arguments": {
+                    **tool_request["arguments"],
+                    "compact": False,
+                    "request": {
+                        key: value for key, value in plan.items() if key != "reuse_scoring"
+                    },
+                },
+            }
+            started = perf_counter()
+            full_reply = await client.call_tool("chem_compute_call_tool", fresh_plan)
+            full = full_reply.structuredContent["result"]
+            assert full["manifest"]["comparison"]["predictions_attempted"] == 8
+            assert full["status"] == "ok"
+            scoped = await other.call_tool(
+                "chem_compute_call_tool",
+                {**tool_request, "arguments": {**tool_request["arguments"], "compact": False}},
+            )
+            incremental = scoped.structuredContent["result"]
+            assert incremental["manifest"]["frames"] == full["manifest"]["frames"]
+            assert incremental["manifest"]["scoring"] == full["manifest"]["scoring"]
+            print(
+                f"MLP complete plan and equality check {perf_counter() - started:.3f}s; "
+                f"incremental compact {len(json.dumps(results[0]))} bytes"
+            )
+            source_path = Path(plan["reuse_scoring"]["path"])
+            original = source_path.read_bytes()
+            try:
+                source_path.write_bytes(original[:-16])
+                invalid = await client.call_tool("chem_compute_call_tool", tool_request)
+                assert invalid.structuredContent["result"]["code"] == "mlp_source_digest_mismatch"
+                fallback = await other.call_tool("chem_compute_call_tool", fresh_plan)
+                assert (
+                    fallback.structuredContent["result"]["manifest"]["frames"]
+                    == full["manifest"]["frames"]
+                )
+            finally:
+                source_path.write_bytes(original)
+            recovered_plan = await client.call_tool("chem_compute_call_tool", tool_request)
+            assert recovered_plan.structuredContent["result"]["receipt"] == results[0]["receipt"]
             recovery = {
                 **tool_request,
                 "arguments": {**tool_request["arguments"], "request": tail_request},
@@ -1047,6 +1357,26 @@ async def _read_large_trajectory(project, evidence, receipt, plan, tail_request,
             replay_reply = await client.call_tool("chem_compute_call_tool", recovery)
             assert replay_reply.structuredContent["result"]["receipt"] == recovered["receipt"]
             assert replay_reply.structuredContent["result"]["reused"]
+            fit_request = {
+                **tool_request,
+                "arguments": {**tool_request["arguments"], "request": fit},
+            }
+            started = perf_counter()
+            replies = await asyncio.gather(
+                client.call_tool("chem_compute_call_tool", fit_request),
+                other.call_tool("chem_compute_call_tool", fit_request),
+            )
+            fits = [reply.structuredContent["result"] for reply in replies]
+            assert all(row["status"] == "ok" for row in fits), fits
+            assert fits[0]["receipt"] == fits[1]["receipt"]
+            executions = [row for row in fits if row["execution_performed"]]
+            assert len(executions) == 1
+            assert executions[0]["training_frames"] == 3
+            assert executions[0]["optimizer_steps"] == 3 * SETTINGS["epochs"]
+            print(
+                f"MLP simultaneous fine-tune {perf_counter() - started:.3f}s; "
+                f"{len(executions)} actual fit, {executions[0]['optimizer_steps']} optimizer steps"
+            )
 
 
 def test_source_stdio_mlp_full_workflow(tmp_path):
@@ -1061,8 +1391,54 @@ def test_source_stdio_mlp_full_workflow(tmp_path):
         filename="labels.json",
         stress=True,
     )
-    receipt, plan, tail_request, lost_tail = asyncio.run(_wire_flow(project, evidence, request))
-    asyncio.run(_read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail))
+    artifacts = asyncio.run(_wire_flow(project, evidence, request))
+    asyncio.run(_read_large_trajectory(project, evidence, *artifacts))
+
+
+def test_generation_comparison_keeps_trajectory_regression_and_support_loss():
+    base = {
+        "frame_id": "first",
+        "parent_id": "parent",
+        "trajectory_id": "short",
+        "label_sha256": "a" * 64,
+        "status": "ok",
+        "energy_error_ev_per_atom": -0.25,
+        "force_rmse_ev_per_angstrom": 0.5,
+    }
+    second = {**base, "frame_id": "second", "energy_error_ev_per_atom": 0.5}
+    third = {**base, "frame_id": "third", "trajectory_id": "lost"}
+    lost = {
+        key: value
+        for key, value in third.items()
+        if key
+        not in {
+            "energy_error_ev_per_atom",
+            "force_rmse_ev_per_angstrom",
+        }
+    }
+    lost.update(status="blocked", code="neighbor_distance_outside_training_domain")
+    previous = {"model_sha256": "b" * 64, "records": [base, second, third]}
+    current = [
+        {**base, "energy_error_ev_per_atom": 0.5},
+        {**second, "energy_error_ev_per_atom": -0.375},
+        lost,
+    ]
+    result = _compare_generations(
+        current,
+        previous,
+        GenerationTolerance(energy_ev_per_atom=0.03, stress_ev_per_angstrom3=0),
+    )
+    assert result["diagnosis"] == "regression_detected"
+    assert result["common_supported_frames"] == 2 and result["regressed_trajectories"] == 2
+    unsupported, short = result["trajectories"]
+    assert unsupported["lost_supported_frames"] == 1
+    assert short["tolerances_exceeded"] == ["energy_ev_per_atom"]
+    assert short["error_changes"]["energy_error_ev_per_atom"] == {
+        "pairs": 2,
+        "mean_absolute_error_delta": 0.0625,
+    }
+    assert short["error_changes"]["stress_rmse_ev_per_angstrom3"]["pairs"] == 0
+    assert result["frames"][2]["absolute_error_delta"] == {}
 
 
 def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):
@@ -1176,6 +1552,8 @@ def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeyp
         ("wrong_spin", "invalid_charge_multiplicity_for_composition"),
         ("magnetic_order", "resolved_magnetic_order_unsupported"),
         ("unknown_evidence", "aimd_label_source_unknown"),
+        ("wrong_energy_unit", "aimd_label_units_mismatch"),
+        ("duplicated_source", "duplicate_source_frame"),
     ],
 )
 def test_label_contract_failures(tmp_path, monkeypatch, fault, code):
@@ -1230,11 +1608,26 @@ def test_label_contract_failures(tmp_path, monkeypatch, fault, code):
             binding["electronic_state"] = {**STATE, "magnetic_state": "antiferromagnetic"}
         case "unknown_evidence":
             label["source_kind"] = "unknown"
+        case "wrong_energy_unit":
+            report["energy_units"] = "hartree"
+        case "duplicated_source":
+            duplicate = _manifest([2.57])["frames"][0]
+            same_source = {**_label(duplicate, 100)}
+            report["accepted"].append(
+                {
+                    "frame_id": duplicate["frame_id"],
+                    "frame": duplicate,
+                    "label": same_source,
+                    "mapped_forces_ev_per_angstrom": deepcopy(
+                        same_source["forces_ev_per_angstrom"][::-1]
+                    ),
+                }
+            )
     source = _source(project / "invalid-label.json", report)
     request = {
         "operation": "import_aimd",
         "report": source,
-        "bindings": [binding],
+        "bindings": [{**binding, "frame_id": row["frame_id"]} for row in report["accepted"]],
         "energy_reference": "ref",
     }
     result = mlp_workflow.run_mlp_workflow(
