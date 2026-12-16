@@ -1350,13 +1350,18 @@ def test_stdio_read_batch_revalidates_current_file_and_excludes_persistent_curso
         ],
         max_workers=2,
     )
-    changed, refused, partial, recovered = run(evidence, [pin, blocked, timeout, safe])
+    persistent = {k: v for k, v in blocked.items() if k not in {"known_result_versions", "result_versions"}}
+    changed, refused, partial, recovered, live = run(evidence, [pin, blocked, timeout, safe, persistent])
     reread = changed["result"]["items"][0]
     assert item["result"]["last_free_energy"] == -1.0
     assert reread["result"]["last_free_energy"] == -2.0
     assert reread["result_version"] != item["result_version"]
     assert refused["handler_executed"] is False
     assert refused["error"]["code"] == "invalid_local_batch"
+    assert "if_observation_version" in refused["error"]["message"]
+    assert live["result_status"] == "ok"
+    assert live["result"]["items"][0]["result"]["last_free_energy"] == -2.0
+    assert "result_version" not in live["result"]["items"][0]
     assert partial["result_status"] == "partial"
     expired, unaffected = partial["result"]["items"]
     assert expired["result"]["blockers"] == ["incremental_parser_timeout"]

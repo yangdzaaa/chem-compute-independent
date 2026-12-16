@@ -304,14 +304,19 @@ async def _handle_sdk_call_tool(
             })
         nested_server = normalize_compute_server_name(call_arguments.get("server"))
         nested_name = str(call_arguments.get("tool") or "").strip()
-        if _writes_batch_cursor(nested_server, nested_name, call_arguments):
+        # Cursor persistence is internal parser state. Ordinary batches must
+        # still advance it, but client-held result versions cannot stand in for it.
+        if (call_arguments.get("result_versions") or "known_result_versions" in call_arguments) and (
+            _writes_batch_cursor(nested_server, nested_name, call_arguments)
+        ):
             return mcp_error_call_result({
                 "requested_tool": name, "canonical_tool": canonical_tool,
                 "compatibility_alias_used": name != canonical_tool, "handler_executed": False,
                 "call_status": "error", "result_status": "failed", "payload": None,
                 "error": canonical_mcp_error(
                     code="invalid_local_batch",
-                    message="Use an individual call for persistent cursors or set persistent_cursor=false.",
+                    message="Omit result_versions and known_result_versions for persistent cursors. "
+                            "Use if_observation_version per item or set persistent_cursor=false.",
                 ),
             })
         possible_binding = normalize_tool_call_name(nested_server, nested_name, _BINDING_CANDIDATES)

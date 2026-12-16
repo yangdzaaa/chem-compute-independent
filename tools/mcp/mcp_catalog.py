@@ -353,7 +353,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                             "id": {"type": "string", "minLength": 1, "maxLength": 128},
                             "arguments": {"type": "object"},
                         }, required=["id", "arguments"]),
-                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions, writes or explicitly persisted live cursors.",
+                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions or output writes. VASP persistent parser cursors use per-item if_observation_version and exclude result_versions and known_result_versions.",
                     },
                     "execution_mode": {
                         "type": "string",

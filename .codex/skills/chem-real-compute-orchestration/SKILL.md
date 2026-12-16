@@ -792,7 +792,7 @@ For an eligible local read, `chem_compute_call_tool` also accepts `text_mode="su
 
 On a client deadline, send MCP `notifications/cancelled` for the outstanding local read if the client supports it. An already running synchronous read may finish its cleanup. Retry the affected read through the same tool after reconnecting. Cluster jobs have their own cancellation workflow and are outside this local batch path.
 
-For VASP live parsing, run calls with `persistent_cursor=true` individually. Set `persistent_cursor=false` for a batch of in-memory observations. The same source and parser checks apply.
+For VASP live parsing, batches can resume with `incremental=true` and `persistent_cursor=true`. Send each path's last `observation_version` as `if_observation_version`. If the router rejects a combination with `result_versions` or `known_result_versions`, omit both router options and retry. Persistent cursors track parser progress under `CHEM_COMPUTE_EVIDENCE_ROOT`. An unchanged observation alone cannot establish convergence.
 
 ```json mcp=vasp_kpoints_plan case=versioned-local-read-batch
 {
