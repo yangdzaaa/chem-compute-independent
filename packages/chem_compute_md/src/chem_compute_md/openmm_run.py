@@ -52,6 +52,8 @@ def _read_record(directory, identity, start, stop):
     if directory.is_symlink() or (directory / "record.json").is_symlink():
         raise ValueError(f"symlink in checkpoint segment {directory.name}")
     record = json.loads((directory / "record.json").read_text())
+    if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
+        raise ValueError(f"invalid checkpoint record at {directory.name}")
     if (record.get("identity"), record.get("start_step"), record.get("end_step")) != (
         identity,
         start,
@@ -222,6 +224,7 @@ def _segment_output(segment, record):
         start_step=record["start_step"],
         end_step=record["end_step"],
         files=record["files"],
+        parent_checkpoint_sha256=record.get("parent_checkpoint_sha256"),
     )
 
 
@@ -229,6 +232,9 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
     import openmm as mm
     from openmm import unit
 
+    warmup = seed_dir / "equilibrated"
+    if not warmup.exists() and any(seed_dir.glob("production-*")):
+        raise ValueError("missing equilibration checkpoint for existing OpenMM production")
     sim, barostat, positions, system_hash = _build(prepared, protocol, seed)
     identity = {
         "version": 1,
@@ -241,7 +247,6 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
         "protocol": protocol.model_dump(mode="json"),
     }
     warmup_step = protocol.nvt_steps + protocol.npt_steps
-    warmup = seed_dir / "equilibrated"
     if warmup.exists():
         warmup_record = _read_record(warmup, identity, None, warmup_step)
     else:
@@ -262,6 +267,8 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
     reused = 0
     created = 0
     missing = False
+    unchecked = []
+    parent = warmup_record["files"]["state.chk"]
     for offset in range(0, protocol.production_steps, protocol.segment_steps):
         start = warmup_step + offset
         stop = start + protocol.segment_steps
@@ -272,6 +279,11 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
         if missing:
             raise ValueError("OpenMM production segments contain a gap")
         record = _read_record(segment, identity, start, stop)
+        if "parent_checkpoint_sha256" not in record:
+            unchecked.append(stop)
+        elif record["parent_checkpoint_sha256"] != parent:
+            raise ValueError(f"OpenMM checkpoint parent mismatch at {segment.name}")
+        parent = record["files"]["state.chk"]
         latest = segment
         segments.append(_segment_output(segment, record))
         reused += 1
@@ -286,10 +298,11 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
         record = _commit(
             segment,
             sim,
-            dict(identity=identity, start_step=step, end_step=stop),
+            dict(identity=identity, start_step=step, end_step=stop, parent_checkpoint_sha256=parent),
             lambda parent, end=stop: _write_segment(parent, sim, protocol, barostat, end),
         )
         segments.append(_segment_output(segment, record))
+        parent = record["files"]["state.chk"]
         created += 1
         step = stop
     return dict(
@@ -297,6 +310,12 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
         last_step=step,
         reused_segments=reused,
         new_segments=created,
+        checkpoint_chain=dict(
+            status="unrecorded_parents" if unchecked else "verified_parents",
+            equilibrated_sha256=warmup_record["files"]["state.chk"],
+            last_checkpoint_sha256=parent,
+            unverified_parent_end_steps=unchecked,
+        ),
         complete=step == warmup_step + protocol.production_steps,
         segments=segments,
         interface_inputs=dict(

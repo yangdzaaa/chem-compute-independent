@@ -2,6 +2,7 @@ import asyncio
 import csv
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -99,6 +100,7 @@ def test_openmm_engine_stdio(tmp_path):
                 assert row["new_segments"] == row["reused_segments"] == 1
                 assert row["temperature"]["degrees_of_freedom"] == 6
                 assert row["interface_inputs"]["expected_last_step"] == 24
+                assert row["checkpoint_chain"]["status"] == "verified_parents"
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
             whole = await engine(
                 dict(arguments, execute=True, max_segments=2, output_dir=str(tmp_path / "whole"))
@@ -418,6 +420,26 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             assert "identity changed" in incomplete["replicas"][0]["error"]
             assert incomplete["replicas"][1]["new_segments"] == 0
             current_checkpoint.write_bytes(saved_checkpoint)
+            seed_parent = current_checkpoint.parent.parent
+            warmup_dir = seed_parent / "equilibrated"
+            preserved = seed_parent / "test-preserved-equilibrated"
+            warmup_dir.rename(preserved)
+            missing_warmup = await call("md-engine", "md_engine_openmm_run", run)
+            assert missing_warmup["status"] == "partial"
+            assert "missing equilibration checkpoint" in missing_warmup["replicas"][0]["error"]
+            assert not warmup_dir.exists()
+            assert missing_warmup["replicas"][1]["new_segments"] == 0
+            preserved.rename(warmup_dir)
+            receipt = current_checkpoint.with_name("record.json")
+            saved_receipt = receipt.read_text()
+            record = json.loads(saved_receipt)
+            record["parent_checkpoint_sha256"] = "0" * 64
+            receipt.write_text(json.dumps(record))
+            mismatched_parent = await call("md-engine", "md_engine_openmm_run", run)
+            assert mismatched_parent["status"] == "partial"
+            assert "checkpoint parent mismatch" in mismatched_parent["replicas"][0]["error"]
+            assert mismatched_parent["replicas"][1]["new_segments"] == 0
+            receipt.write_text(saved_receipt)
             original_topology = top.read_text()
             top.write_text(original_topology.replace("1 2 1 0.1\n", "1 2 1 0.101\n"))
             changed_constraint = await call("md-engine", "md_engine_openmm_run", run)
@@ -430,6 +452,11 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             recovered = await call("md-engine", "md_engine_openmm_run", run)
             assert recovered["status"] == "ok"
             assert [row["new_segments"] for row in recovered["replicas"]] == [0, 0]
+            for row in recovered["replicas"]:
+                assert row["checkpoint_chain"]["status"] == "verified_parents"
+                links = [segment["parent_checkpoint_sha256"] for segment in row["segments"]]
+                assert links[0] == row["checkpoint_chain"]["equilibrated_sha256"]
+                assert links[1:] == [segment["files"]["state.chk"] for segment in row["segments"][:-1]]
             thermo = []
             for replica in recovered["replicas"]:
                 trace = []
