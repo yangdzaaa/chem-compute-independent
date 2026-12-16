@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from chem_compute_md.time_statistics import residence_bounds, residence_error
+
 
 def observed_pairs(mask, times, tick, limit):
     """Only exact lag endpoints. All saved observations in between must survive."""
@@ -15,12 +17,13 @@ def observed_pairs(mask, times, tick, limit):
         yield start, stop, mask[start] & (absent[start] == absent[stop])
 
 
-def dynamics(mask, times, limit, tick=None):
+def dynamics(mask, times, limit, tick=None, block_frames=None):
     transitions = np.diff(mask.astype(np.int8), prepend=0, append=0)
     starts = np.flatnonzero(transitions == 1)
     ends = np.flatnonzero(transitions == -1)
     complete = (starts > 0) & (ends < len(mask))
-    lengths = times[ends[complete]] - times[starts[complete]]
+    entries, exits = starts[complete], ends[complete]
+    lengths = times[exits] - times[entries]
     origins = []
     survival = []
     intermittent = []
@@ -46,6 +49,13 @@ def dynamics(mask, times, limit, tick=None):
         right_censored=bool(mask[-1]),
         complete_events=len(lengths),
         mean_complete_residence_ps=float(lengths.mean()) if len(lengths) else None,
+        mean_complete_residence_bounds_ps=residence_bounds(times, entries, exits),
+        **(
+            residence_error(times, entries, lengths, block_frames, elapsed=tick is not None)
+            if block_frames is not None
+            else {}
+        ),
+        time_occupancy=float(np.average(mask[:-1], weights=np.diff(times))),
         longest_observed_span_ps=float((times[ends - 1] - times[starts]).max())
         if len(starts)
         else None,
@@ -66,23 +76,27 @@ def _summary(values):
 
 def combine(runs):
     lag = runs[0]["hydrogen_dynamics"]["lag_ps"]
-    if any(
-        not np.allclose(lag, r["hydrogen_dynamics"]["lag_ps"], rtol=1e-5, atol=1e-9)
+    compatible = all(
+        len(lag) == len(other) and np.allclose(lag, other, rtol=1e-5, atol=1e-9)
         for r in runs[1:]
-    ):
-        return dict(status="incompatible_lag_grids", per_replica_only=True)
+        for other in (r["hydrogen_dynamics"]["lag_ps"],)
+    )
     triples = []
     for rows in zip(*(r["hydrogen_bonds"] for r in runs), strict=True):
         stats = [row["dynamics"] for row in rows]
         summary = {k: rows[0][k] for k in ("donor", "hydrogen", "acceptor")}
-        summary["mean_complete_residence_ps"] = _summary(
-            [s["mean_complete_residence_ps"] for s in stats]
-        )
-        for key in ("continuous_survival", "intermittent_correlation"):
-            summary[key] = [_summary(v) for v in zip(*(s[key] for s in stats), strict=True)]
+        for key in ("mean_complete_residence_ps", "time_occupancy"):
+            summary[key] = _summary([s[key] for s in stats])
+        if compatible:
+            for key in ("continuous_survival", "intermittent_correlation"):
+                summary[key] = [_summary(v) for v in zip(*(s[key] for s in stats), strict=True)]
         triples.append(summary)
     return dict(
-        lag_ps=lag,
+        **(
+            dict(lag_ps=lag)
+            if compatible
+            else dict(status="incompatible_lag_grids", per_replica_only=True)
+        ),
         triples=triples,
         weighting="equal per contributing replica at each lag; no events joined across replicas",
     )

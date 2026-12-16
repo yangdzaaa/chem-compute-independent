@@ -1,5 +1,9 @@
+import asyncio
+import os
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from chem_compute_md.gromacs_runtime import md_system_preflight
@@ -202,6 +206,10 @@ def test_target_and_ionic_strength():
 
 @pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
 def test_electrode_layers(tmp_path):
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
     spec = dict(
         box_nm=[2, 2, 4],
         seed=71,
@@ -212,7 +220,47 @@ def test_electrode_layers(tmp_path):
             dict(name="CL", target_mol_L=0.4, charge_e=-1, z_nm=[2.6, 3.6]),
         ],
     )
-    plan = check(packmol=spec)["packing"]
+
+    async def preflight():
+        repo = Path(__file__).resolve().parents[3]
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[str(repo / "tools/mcp/chem_mcp_server.py")],
+            env={
+                "PYTHONPATH": os.pathsep.join(map(str, (repo / "packages").glob("*/src"))),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            },
+            cwd=str(tmp_path),
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-engine", tool="md_system_preflight", detail="full"),
+            )
+            assert "inputSchema" in schema.structuredContent["tools"][0]
+            reply = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-engine",
+                    tool="md_system_preflight",
+                    arguments=dict(
+                        system_asset_ref="isolated-ion-box",
+                        topology_ref="system.top",
+                        coordinate_ref="input.gro",
+                        force_field_ref="test",
+                        backend_profile_ref="openmm",
+                        box_ref="box",
+                        parameters=dict(packmol=spec),
+                    ),
+                ),
+            )
+            return reply.structuredContent["result"]
+
+    planned = asyncio.run(preflight())
+    assert planned["status"] == "PASS"
+    plan = planned["packing"]
     assert plan["counts"] == {"AU": 1, "NA": 1, "CL": 1}
     assert plan["region_mol_L"]["NA"] == pytest.approx(1 / 4 / 0.602214076)
     for name in plan["counts"]:
@@ -285,6 +333,25 @@ def test_forcefield(tmp_path, monkeypatch):
     assert resolved["volume_nm3"] == pytest.approx(8)
     top.write_text(top.read_text().replace("ARG 2", "ARG 1"))
     assert check(openmm_check=True)["status"] == "BLOCK"
+
+
+def test_forcefield_rejects_swapped_residues_with_identical_atom_names(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    monkeypatch.chdir(tmp_path)
+    top = ARGON_TOP.replace(
+        "[ system ]", "[ moleculetype ]\nALT 1\n[ atoms ]\n1 AR 1 ALT AR 1 0 20.0\n[ system ]"
+    ).replace("ARG 2", "ARG 1\nALT 1")
+    (tmp_path / "system.top").write_text(top)
+    gro = tmp_path / "input.gro"
+    gro.write_text(
+        "test\n2\n    1ARG     AR    1   0.100   0.100   0.100\n"
+        "    2ALT     AR    2   0.800   0.800   0.800\n 2 2 2\n"
+    )
+    assert check(openmm_check=True)["status"] == "PASS"
+    gro.write_text(gro.read_text().replace("1ARG", "1ALT").replace("2ALT", "2ARG"))
+    result = check(openmm_check=True)
+    assert result["status"] == "BLOCK"
+    assert "residue identity at atom index 0" in result["solution_diagnostic"]
 
 
 def test_salt_rounds_formula_units_before_expanding_ions():

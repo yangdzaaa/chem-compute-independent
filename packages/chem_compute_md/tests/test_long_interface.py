@@ -250,6 +250,30 @@ def test_rolling(series):
     )
 
 
+def test_unchanged_growing_segment_avoids_binary_reread(series, monkeypatch):
+    from chem_compute_md import online
+
+    args, write = series
+    path = write("unchanged.xtc", range(8))
+    limits = dict(detail="density", growing=True, step_interval=20)
+    original = analyze_segments([path], **args, **limits)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("an unchanged growing source was reopened")
+
+    monkeypatch.setattr(online, "growing_blocks", unexpected_read)
+    warmed = analyze_segments(
+        [path], **args, **limits, resume_state=original["resume_state"], expected_last_step=140
+    )
+    assert warmed["new_frames"] == 0
+    assert warmed["C"] == original["C"]
+    assert warmed["resume_state"] == original["resume_state"]
+    with pytest.raises(ValueError, match="incomplete production"):
+        analyze_segments(
+            [path], **args, **limits, resume_state=warmed["resume_state"], expected_last_step=160
+        )
+
+
 def test_window_pairs(series):
     from chem_compute_md.bias import profile
 

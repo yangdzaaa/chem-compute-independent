@@ -213,6 +213,17 @@ def topology_check(coordinate, topology, recipe=None, cutoff_nm=None):
         )
     if [a.name for a in top.topology.atoms()] != gro.atomNames:
         raise ValueError("coordinate and topology atom count or names differ")
+    atoms = iter(top.topology.atoms())
+    for name, count in top._molecules:
+        for _ in range(count):
+            for fields in top._moleculeTypes[name].atoms:
+                atom = next(atoms)
+                residue = gro.residueNames[atom.index]
+                if residue not in (fields[3], atom.residue.name):
+                    raise ValueError(
+                        f"coordinate and topology residue identity at atom index {atom.index} "
+                        f"differs: coordinate {residue}, topology {fields[3]} ({name})"
+                    )
     system = top.createSystem(rigidWater=False)
     for i in range(system.getNumParticles()):
         mass = system.getParticleMass(i).value_in_unit(unit.dalton)

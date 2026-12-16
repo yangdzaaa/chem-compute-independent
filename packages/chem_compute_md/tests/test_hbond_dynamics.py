@@ -68,3 +68,17 @@ def test_censoring(present):
     assert d["mean_complete_residence_ps"] is None
     assert d["continuous_survival"] == [1 if present else None] * 4
     assert d["longest_observed_span_ps"] == (1.25 if present else None)
+
+
+def test_irregular_residence_resolution_and_entry_block_error():
+    from chem_compute_md.hbond_dynamics import dynamics
+
+    times = np.array([0, 1, 3, 4, 5, 6, 7, 11, 12, 14, 15, 16])
+    present = np.array([1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1], dtype=bool)
+    result = dynamics(present, times, 4, tick=1, block_frames=3)
+    assert result["mean_complete_residence_ps"] == pytest.approx(5 / 3)
+    assert result["mean_complete_residence_bounds_ps"] == pytest.approx([1 / 3, 3])
+    assert result["entry_blocks"] == 3
+    assert result["residence_jackknife_sem_ps"] > 0
+    assert result["left_censored"] and result["right_censored"]
+    assert result["time_occupancy"] == pytest.approx(6 / 16)
