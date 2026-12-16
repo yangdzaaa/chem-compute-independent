@@ -166,8 +166,8 @@ def test_group_leakage_is_rejected(spec, group, field):
     assert fit_mlp(request)["code"] == f"cross_split_{group}_leakage"
 
 
-@pytest.mark.parametrize("translation", [0, 0.345])
-def test_reordered_periodic_duplicate_is_rejected(spec, translation):
+@pytest.mark.parametrize("translation,angle", [(0, 0), (0.345, 0), (0.345, 0.58)])
+def test_reordered_periodic_duplicate_is_rejected(spec, translation, angle):
     request = deepcopy(spec)
     duplicate = deepcopy(request["frames"][0]["geometry"])
     duplicate["species"].reverse()
@@ -176,6 +176,10 @@ def test_reordered_periodic_duplicate_is_rejected(spec, translation):
     for point in duplicate["positions_angstrom"]:
         point[0] += translation
         point[1] -= translation
+    c, s = np.cos(angle), np.sin(angle)
+    rotation = [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+    for key in ("positions_angstrom", "cell_angstrom"):
+        duplicate[key] = (np.asarray(duplicate[key]) @ rotation).tolist()
     request["frames"][-1]["geometry"] = duplicate
     assert fit_mlp(request)["code"] == "cross_split_duplicate_geometry"
 

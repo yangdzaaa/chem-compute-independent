@@ -6,7 +6,7 @@ import base64
 import binascii
 import importlib.metadata
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from threading import Lock
 from time import perf_counter
 from typing import Annotated, ClassVar, Literal
@@ -77,6 +77,7 @@ class PotentialArtifact(MlpInput):
     method_ref: Name
     energy_reference: Name
     energy_kind: Literal["total_energy", "free_energy", "sigma_zero_energy"]
+    upstream_energy_kind: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     electronic_state: MlpElectronicState | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -240,6 +241,31 @@ def _graph(model, atoms):
 
 def _reference_energy(atoms, references):
     return math.fsum(references.get(symbol, 0) for symbol in atoms.get_chemical_symbols())
+
+
+def _label_audit(row, labels, reference_ev):
+    from ase.stress import full_3x3_to_voigt_6_stress
+
+    atoms, energy, forces, stress = labels
+    return {
+        "frame_id": row.frame_id,
+        "split": row.split,
+        "parent_id": row.parent_id,
+        "trajectory_id": row.trajectory_id,
+        "geometry_sha256": geometry_key(atoms),
+        "source": row.source.model_dump(mode="json"),
+        "atoms": len(atoms),
+        "total_energy_ev": energy,
+        "atomic_reference_sum_ev": reference_ev,
+        "residual_energy_ev_per_atom": (energy - reference_ev) / len(atoms),
+        "canonical_force_sha256": digest(forces.tolist()),
+        "label_to_geometry": row.label_to_geometry,
+        "input_stress_sign": row.stress_sign,
+        "input_stress_unit": row.stress_unit,
+        "stress_tensile_ev_per_angstrom3": None
+        if stress is None
+        else full_3x3_to_voigt_6_stress(stress).tolist(),
+    }
 
 
 def load_mlp_calculator(artifact, expected_sha256):
@@ -426,6 +452,7 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_ho
             method_ref=lineage[0],
             energy_reference=lineage[1],
             energy_kind=lineage[2],
+            upstream_energy_kind=lineage[3],
             electronic_state=train[0][0].source.electronic_state,
             atomic_reference_ev=references,
             seen_groups=sorted(groups),
@@ -452,6 +479,11 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None, protected_ho
             "epochs": spec.epochs,
             "epoch_weighted_mse": losses,
             "training_frames": len(train),
+            "optimizer_steps": len(train) * spec.epochs,
+            "label_audit": [
+                _label_audit(row, labels, _reference_energy(labels[0], references))
+                for row, labels in canonical
+            ],
             "validation": validation,
             "evidence_kinds": sorted(evidence_kinds),
             "scientific_qualification": "not_assessed",
@@ -521,18 +553,46 @@ def _evaluate(calculator, rows):
     from ase.stress import full_3x3_to_voigt_6_stress
 
     errors = defaultdict(lambda: defaultdict(list))
+    coverage = defaultdict(lambda: defaultdict(Counter))
     records = []
     for row, (atoms, energy, forces, stress) in rows:
         record = {
             "frame_id": row.frame_id,
             "split": row.split,
             "parent_id": row.parent_id,
+            "trajectory_id": row.trajectory_id,
             "evidence_kind": row.source.evidence_kind,
         }
+        strata = [
+            ("overall", None),
+            ("by_parent", row.parent_id),
+            ("by_trajectory", row.trajectory_id),
+            ("by_evidence", row.source.evidence_kind),
+        ]
+        for stratum in strata:
+            coverage[row.split][stratum]["attempted"] += 1
         try:
             pred = _prediction(atoms, calculator)
         except (ValueError, RuntimeError) as exc:
-            records.append({**record, **_failure(exc, "predict")})
+            failure = _failure(exc, "predict")
+            code = failure["code"]
+            category = (
+                "outside_support"
+                if (
+                    code.endswith("_outside_training_domain")
+                    or code
+                    in {
+                        "element_outside_backend",
+                        "cell_too_dense_for_backend",
+                        "distance_below_support_limit",
+                        "isolated_atom_outside_backend",
+                    }
+                )
+                else "failed"
+            )
+            for stratum in strata:
+                coverage[row.split][stratum][category] += 1
+            records.append({**record, **failure, "support": category})
             continue
         e = (pred["energy_ev"] - energy) / len(atoms)
         f = np.asarray(pred["forces_ev_per_angstrom"]) - forces
@@ -542,17 +602,28 @@ def _evaluate(calculator, rows):
             else (np.asarray(pred["stress_ev_per_angstrom3"]) - full_3x3_to_voigt_6_stress(stress))
         )
         values = (e, f.ravel(), s)
-        errors[row.split][None].append(values)
-        errors[row.split][row.parent_id].append(values)
-        records.append({**record, **pred, "status": "ok", "energy_error_ev_per_atom": e})
+        for stratum in strata:
+            errors[row.split][stratum].append(values)
+            coverage[row.split][stratum]["evaluated"] += 1
+        records.append(
+            {
+                **record,
+                **pred,
+                "status": "ok",
+                "support": "within_support",
+                "energy_error_ev_per_atom": e,
+            }
+        )
     summaries = {}
-    for split, groups in errors.items():
-        summaries[split] = {
-            "overall": _metrics(groups[None]),
-            "by_parent": {
-                parent: _metrics(group) for parent, group in groups.items() if parent is not None
-            },
-        }
+    for split, attempted in coverage.items():
+        strata_metrics = {}
+        for (kind, key), counts in attempted.items():
+            metric = {**_metrics(errors[split][(kind, key)]), **counts}
+            if key is None:
+                strata_metrics[kind] = metric
+            else:
+                strata_metrics.setdefault(kind, {})[key] = metric
+        summaries[split] = strata_metrics
     successful = sum(row["status"] == "ok" for row in records)
     return {
         "status": "ok" if successful == len(records) else "partial" if successful else "blocked",
@@ -569,13 +640,13 @@ def _metrics(group):
     def rmse(values):
         return float(np.sqrt(np.mean(np.square(values)))) if len(values) else None
 
-    energy, forces, stress = zip(*group, strict=True)
+    energy, forces, stress = zip(*group, strict=True) if group else ((), (), ())
     stress_values = [value for value in stress if value is not None]
     return {
         "frames": len(group),
         "stress_label_frames": len(stress_values),
         "energy_rmse_ev_per_atom": rmse(energy),
-        "force_component_rmse_ev_per_angstrom": rmse(np.concatenate(forces)),
+        "force_component_rmse_ev_per_angstrom": rmse(np.concatenate(forces)) if forces else None,
         "stress_component_rmse_ev_per_angstrom3": rmse(stress_values),
     }
 

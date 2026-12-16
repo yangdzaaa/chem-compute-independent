@@ -49,7 +49,7 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 4
+OPERATION_REVISION = 5
 MAX_ARTIFACT_BYTES = 24_000_000
 
 
@@ -137,6 +137,7 @@ class PlanOperation(MlpInput):
     previous_plans: tuple[FileRef, ...] = Field(default=(), max_length=8)
     known_labels: tuple[FileRef, ...] = Field(default=(), max_length=8)
     protected_models: tuple[ModelRef, ...] = Field(default=(), max_length=8)
+    comparison_models: tuple[ModelRef, ...] | None = Field(default=None, min_length=2, max_length=4)
 
 
 class AimdOperation(MlpInput):
@@ -159,6 +160,8 @@ class InspectOperation(MlpInput):
         "records",
         "relabel_candidates",
         "validation_records",
+        "evaluation_metrics",
+        "label_audit",
         "manifest",
         "manifest_frames",
         "trajectory_extxyz",
@@ -224,7 +227,7 @@ def _read_ref(project, scope, reference, *, max_bytes=MAX_ARTIFACT_BYTES):
         raw, _ = directory.read_bytes(path.name, max_bytes=max_bytes)
     if _file_sha(raw) != reference.sha256:
         raise MlpError("mlp_source_digest_mismatch", path.name)
-    return _decode(raw), len(raw)
+    return raw
 
 
 def _result_envelope(data, expected_operation=None, request_sha256=None):
@@ -256,6 +259,7 @@ def _source_refs(operation):
     yield from getattr(operation, "independent_holdouts", ())
     yield from getattr(operation, "known_labels", ())
     yield from (model.receipt for model in getattr(operation, "protected_models", ()))
+    yield from (model.receipt for model in (getattr(operation, "comparison_models", None) or ()))
     trajectory_frame = getattr(operation, "trajectory_frame", None)
     if trajectory_frame is not None:
         yield trajectory_frame.receipt
@@ -414,6 +418,7 @@ def _perform(operation, receipts):
                     for row in _result_envelope(receipts[ref], "import_aimd")["frames"]
                 ],
                 protected,
+                [_model(ref, receipts) for ref in operation.comparison_models or ()],
             )
             return {"status": manifest["status"], "manifest": manifest}
     raise MlpError("unsupported_mlp_operation")
@@ -422,7 +427,8 @@ def _perform(operation, receipts):
 def _runtime(operation):
     names = (
         ("numpy", "ase", "chgnet", "torch")
-        if operation in {"fit", "score", "validate", "dynamics"}
+        if operation.operation in {"fit", "score", "validate", "dynamics"}
+        or (isinstance(operation, PlanOperation) and operation.comparison_models)
         else ("numpy", "ase")
     )
     return {name: importlib.metadata.version(name) for name in names}
@@ -438,6 +444,7 @@ def _summary(result):
         "last_good",
         "manifest",
         "holdout_identity",
+        "label_audit",
     }
     summary = {name: value for name, value in result.items() if name not in hidden}
     for name in ("frames", "records", "relabel_candidates"):
@@ -451,12 +458,14 @@ def _summary(result):
         summary["validation"] = {
             key: value for key, value in result["validation"].items() if key != "records"
         }
+        summary["validation"]["metrics"] = _compact_metrics(result["validation"]["metrics"])
     if "metrics" in summary:
-        summary["metrics"] = {
-            split: {key: value for key, value in metrics.items() if key != "by_parent"}
-            for split, metrics in result["metrics"].items()
-        }
+        summary["metrics"] = _compact_metrics(result["metrics"])
     return summary
+
+
+def _compact_metrics(metrics):
+    return {split: {"overall": strata["overall"]} for split, strata in metrics.items()}
 
 
 def _lock_output(directory):
@@ -477,8 +486,8 @@ def _read_sources(project, scope, operation):
     sources = {}
     remaining_bytes = MAX_ARTIFACT_BYTES
     for ref in dict.fromkeys(_source_refs(operation)):
-        source, size = _read_ref(project, scope, ref, max_bytes=remaining_bytes)
-        remaining_bytes -= size
+        source = _read_ref(project, scope, ref, max_bytes=remaining_bytes)
+        remaining_bytes -= len(source)
         sources[ref] = source
     return sources
 
@@ -496,7 +505,7 @@ def run_mlp_workflow(arguments, *, project: Path):
         operation = spec.request
         name = operation.operation
         sources = _read_sources(project, scope, operation)
-        runtime = _runtime(name)
+        runtime = _runtime(operation)
         request_sha = digest(
             [VERSION, OPERATION_REVISION, MODEL_VERSION, runtime, operation.model_dump(mode="json")]
         )
@@ -509,7 +518,9 @@ def run_mlp_workflow(arguments, *, project: Path):
                 raw = None
             if raw is None:
                 reused = False
-                result = _perform(operation, sources)
+                result = _perform(
+                    operation, {ref: _decode(source) for ref, source in sources.items()}
+                )
                 if (
                     result["status"] in {"blocked", "failed"}
                     and not {"artifact", "holdout_identity", "records"} & result.keys()
@@ -532,7 +543,13 @@ def run_mlp_workflow(arguments, *, project: Path):
             else:
                 reused = True
                 result = _result_envelope(_decode(raw), name, request_sha)
-        performed = not reused and name in {"fit", "score", "validate", "dynamics"}
+        comparison = result.get("manifest", {}).get("comparison", {})
+        requested = name in {"fit", "score", "validate", "dynamics"} or bool(
+            isinstance(operation, PlanOperation) and operation.comparison_models
+        )
+        performed = not reused and (
+            name in {"fit", "score", "validate", "dynamics"} or bool(comparison.get("model_loads"))
+        )
         return {
             **(_summary(result) if spec.compact else result),
             "operation": name,
@@ -542,7 +559,7 @@ def run_mlp_workflow(arguments, *, project: Path):
             "reused": reused,
             "source_mode": "real.local" if performed else "mcp.handler",
             "backend": "ml" if performed else "local.file",
-            "execution_requested": name in {"fit", "score", "validate", "dynamics"},
+            "execution_requested": requested,
             "execution_performed": performed,
             "execution_completed": performed
             and (result["status"] == "ok" or result.get("training_completed", False)),
@@ -586,7 +603,7 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             else None
         )
         request = spec.request
-        envelope, _ = _read_ref(project, scope, request.receipt)
+        envelope = _decode(_read_ref(project, scope, request.receipt))
         result = _result_envelope(envelope)
         section = request.section
         if section == "summary":
@@ -612,6 +629,8 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             value = result.get(section)
             if section == "validation_records":
                 value = result.get("validation", {}).get("records")
+            elif section == "evaluation_metrics":
+                value = result.get("metrics", result.get("validation", {}).get("metrics"))
             elif section == "manifest_frames":
                 value = result.get("manifest", {}).get("frames")
             if value is None:

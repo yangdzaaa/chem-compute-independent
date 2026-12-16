@@ -175,6 +175,10 @@ def _import(project, manifest, splits, *, filename, feedback=None, base_index=0,
                 "stress_unit": "kbar",
                 "stress_sign": "pressure_positive",
             }
+            if i % 2:
+                row["stress"].update(
+                    stress=[-0.2, 0, 0, 0, 0, 0], stress_unit="GPa", stress_sign="tensile_positive"
+                )
         bindings.append(row)
     return {
         "operation": "import_aimd",
@@ -276,6 +280,27 @@ async def _wire_flow(project, evidence, import_req):
         fit = await call(fit_request)
         cold = perf_counter() - started
         assert fit["status"] == "ok", fit
+        assert fit["optimizer_steps"] == 2 * SETTINGS["epochs"]
+        audit = await call(
+            {
+                "operation": "inspect",
+                "receipt": fit["receipt"],
+                "section": "label_audit",
+            },
+            inspect=True,
+        )
+        items = audit["value"]["items"]
+        assert {item["input_stress_sign"] for item in items} == {
+            "pressure_positive",
+            "tensile_positive",
+        }
+        assert {item["source"]["upstream_energy_kind"] for item in items} == {
+            "electronic_free_energy_ev"
+        }
+        for item in items:
+            assert item["source"]["upstream_source_to_label_atom_index"] == [1, 0]
+            assert item["residual_energy_ev_per_atom"] == pytest.approx(item["total_energy_ev"] / 2)
+            assert item["stress_tensile_ev_per_angstrom3"][0] == pytest.approx(-0.2 / 160.21766208)
         assert fit["files_written"] is True and "artifact" not in fit
         started = perf_counter()
         reused = await call(fit_request)
@@ -294,8 +319,8 @@ async def _wire_flow(project, evidence, import_req):
 
         validation_input = _import(
             project,
-            _manifest([2.60], "external"),
-            ["test"],
+            _manifest([2.60, 3.9], "external"),
+            ["test", "test"],
             filename="external.json",
             base_index=30,
         )
@@ -303,8 +328,19 @@ async def _wire_flow(project, evidence, import_req):
         independent = await call(
             {"operation": "validate", "frames": {"imports": [external["receipt"]]}, "model": model}
         )
-        assert independent["status"] == "ok", independent
-        assert independent["records_count"] == 1
+        assert independent["status"] == "partial", independent
+        assert independent["records_count"] == 2
+        stratified = await call(
+            {
+                "operation": "inspect",
+                "receipt": independent["receipt"],
+                "section": "evaluation_metrics",
+            },
+            inspect=True,
+        )
+        strata = stratified["value"]["test"]
+        assert strata["overall"]["attempted"] == 2 and strata["overall"]["outside_support"] == 1
+        assert strata["by_trajectory"]["trajectory-31"]["energy_rmse_ev_per_atom"] is None
         leaked = await call(
             {"operation": "validate", "frames": {"imports": [imported["receipt"]]}, "model": model}
         )
@@ -344,6 +380,12 @@ async def _wire_flow(project, evidence, import_req):
             )
             assert continued["end_step"] == 10
             assert continued["checkpoint_sha256"] == whole["checkpoint_sha256"]
+            assert continued["random_state"] == {
+                "algorithm": "PCG64",
+                "restored": True,
+                "used_for_thermostat": ensemble == "nvt",
+            }
+            assert first["random_state"]["restored"] is False
             page = await call(
                 {
                     "operation": "inspect",
@@ -361,7 +403,9 @@ async def _wire_flow(project, evidence, import_req):
             ] == [7, 8]
 
         helper = runpy.run_path(str(ROOT / "packages/chem_compute_core/tests/_mcp_test_helpers.py"))
-        example = helper["skill_example"]("chem-ml-real-compute-runbook", "ml_train_mlp")
+        example = helper["skill_example"](
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="trajectory_frame"
+        )
         example["project_root"] = str(project)
         example["artifact_read_root"] = example["output_dir"] = str(evidence)
         example["request"]["model"] = model
@@ -550,6 +594,85 @@ async def _wire_flow(project, evidence, import_req):
         assert round_two["training_frames"] == 4
         assert round_two["model_sha256"] != model["model_sha256"]
         descendant = {"receipt": round_two["receipt"], "model_sha256": round_two["model_sha256"]}
+        exploration = _dynamics(descendant, "nvt")
+        exploration["settings"].update(trajectory_id="disagreement-coverage", seed=11)
+        exploration = await call(exploration)
+        plan_example = helper["skill_example"](
+            "chem-ml-real-compute-runbook",
+            "ml_train_mlp",
+            case="disagreement_plan",
+        )
+        plan_example.update(project_root=str(project), output_dir=str(evidence))
+        plan_example["request"].update(
+            segments=[first["receipt"], exploration["receipt"]],
+            comparison_models=[model, descendant],
+            protected_models=[descendant],
+        )
+        agreement_reply = await client.call_tool(
+            "chem_compute_call_tool",
+            {
+                "server": "ml-train",
+                "tool": "ml_train_mlp",
+                "arguments": plan_example,
+            },
+        )
+        diversified = agreement_reply.structuredContent["result"]
+        assert diversified["status"] == "ok", diversified
+        comparison = diversified["manifest"]["comparison"]
+        assert comparison["model_loads"] == 2 and comparison["predictions_evaluated"] == 8
+        assert comparison["uncertainty_calibration"] == "not_assessed"
+        selected_page = await call(
+            {
+                "operation": "inspect",
+                "receipt": diversified["receipt"],
+                "section": "manifest_frames",
+            },
+            inspect=True,
+        )
+        selected_frames = selected_page["value"]["items"]
+        assert {row["trajectory_id"] for row in selected_frames} == {
+            "md-synth-1",
+            "disagreement-coverage",
+        }
+        assert all(row["force_disagreement_ev_per_angstrom"] >= 0 for row in selected_frames)
+        assert (await call(plan_example["request"]))["reused"]
+        failed_label = _label(selected_frames[0], 122)
+        failed_label["scf_status"] = "failed"
+        selection_manifest = {"schema_version": AIMD_SCHEMA, "frames": selected_frames}
+        rejected_report = _md_bind(selection_manifest, [failed_label])
+        feedback = await call(
+            {
+                "operation": "import_aimd",
+                "report": _source(project / "rejected-feedback.json", rejected_report),
+                "bindings": [],
+                "energy_reference": "fixture-zero",
+                "feedback_plan": diversified["receipt"],
+            }
+        )
+        assert feedback["status"] == "empty"
+        assert feedback["rejected"][0]["frame_id"] == selected_frames[0]["frame_id"]
+        replacement = await call(
+            {
+                **plan_example["request"],
+                "previous_plans": [diversified["receipt"]],
+            }
+        )
+        assert replacement["status"] == "ok"
+        replacement_page = await call(
+            {
+                "operation": "inspect",
+                "receipt": replacement["receipt"],
+                "section": "manifest_frames",
+            },
+            inspect=True,
+        )
+        assert {row["frame_id"] for row in replacement_page["value"]["items"]}.isdisjoint(
+            row["frame_id"] for row in selected_frames
+        )
+        invalid_models = {**plan_example["request"], "comparison_models": [model, model]}
+        assert (await call(invalid_models))[
+            "code"
+        ] == "relabel_comparison_models_must_be_distinct_and_match_state"
         assert (await call({**replay_request, "model": descendant}))["code"] == (
             "mlp_trajectory_model_or_state_mismatch"
         )
@@ -599,6 +722,11 @@ async def _wire_flow(project, evidence, import_req):
         denied = await call(third)
         assert denied["code"] == "fine_tune_overlaps_prior_holdout"
         third["frames"]["imports"][0] = combined["receipt"]
+        changed_zero = {
+            **third,
+            "settings": {**third["settings"], "atomic_reference_ev": {"Na": -1, "Cl": -1}},
+        }
+        assert (await call(changed_zero))["code"] == "fine_tune_reference_mismatch"
         fitted_third = await call(third)
         assert (
             fitted_third["status"] == "ok"
@@ -608,6 +736,27 @@ async def _wire_flow(project, evidence, import_req):
             "receipt": fitted_third["receipt"],
             "model_sha256": fitted_third["model_sha256"],
         }
+        broken_model = json.loads(Path(third_model["receipt"]["path"]).read_text())
+        broken_artifact = broken_model["result"]["artifact"]
+        broken_artifact["weights_f32le_base64"] = "broken!!"
+        broken_sha = mlp_workflow.digest(broken_artifact)
+        broken_model["result"]["model_sha256"] = broken_sha
+        broken_model["result_sha256"] = mlp_workflow.digest(broken_model["result"])
+        copied_model = _source(project / "corrupt-weights.json", broken_model)
+        failure = await call(
+            {
+                **plan_example["request"],
+                "comparison_models": [
+                    model,
+                    {
+                        "receipt": copied_model,
+                        "model_sha256": broken_sha,
+                    },
+                ],
+            }
+        )
+        assert failure["code"] == "invalid_weight_encoding"
+        assert "receipt" not in failure
         trajectory_request = _dynamics(third_model, "nvt")
         trajectory_request["settings"].update(timestep_fs=0.02, candidate_stride=None)
         large = await call({**trajectory_request, "steps": 500})
@@ -634,10 +783,14 @@ async def _wire_flow(project, evidence, import_req):
             and changed["receipt"] != fit["receipt"]
             and not changed["reused"]
         )
-        return large["receipt"]
+        cross_process_plan = {
+            **plan_example["request"],
+            "segments": [modified_segment["receipt"], exploration["receipt"]],
+        }
+        return large["receipt"], cross_process_plan
 
 
-async def _read_large_trajectory(project, evidence, receipt):
+async def _read_large_trajectory(project, evidence, receipt, plan):
     from mcp.client.stdio import stdio_client
 
     from mcp import ClientSession, StdioServerParameters
@@ -693,6 +846,52 @@ async def _read_large_trajectory(project, evidence, receipt):
             f"MLP reader fresh process and discovery {ready - started:.3f}s; "
             f"501 frames in four pages {perf_counter() - ready:.3f}s"
         )
+        async with (
+            stdio_client(server) as (reader2, writer2),
+            ClientSession(reader2, writer2) as other,
+        ):
+            await other.initialize()
+            inventory = await other.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "ml-train" in inventory.structuredContent["servers"]
+            for active in (client, other):
+                listing = await active.call_tool(
+                    "chem_compute_list_tools",
+                    {
+                        "server": "ml-train",
+                        "tool": "ml_train_mlp",
+                        "detail": "full",
+                    },
+                )
+                assert listing.structuredContent["tools"][0]["inputSchema"]["$defs"][
+                    "PlanOperation"
+                ]
+            tool_request = {
+                "server": "ml-train",
+                "tool": "ml_train_mlp",
+                "arguments": {
+                    "project_root": str(project),
+                    "output_dir": str(evidence),
+                    "request": plan,
+                },
+            }
+            started = perf_counter()
+            replies = await asyncio.gather(
+                client.call_tool("chem_compute_call_tool", tool_request),
+                other.call_tool("chem_compute_call_tool", tool_request),
+            )
+            results = [reply.structuredContent["result"] for reply in replies]
+            assert all(result["status"] == "ok" for result in results), results
+            assert results[0]["receipt"] == results[1]["receipt"]
+            assert sorted(result["execution_performed"] for result in results) == [False, True]
+            cold = perf_counter() - started
+            started = perf_counter()
+            replay = await other.call_tool("chem_compute_call_tool", tool_request)
+            assert replay.structuredContent["result"]["reused"]
+            counts = results[0]["manifest"]["comparison"]
+            print(
+                f"MLP cross-process changed segment {cold:.3f}s, reuse {perf_counter() - started:.3f}s; "
+                f"{counts['model_loads']} model loads and {counts['predictions_attempted']} prediction attempts"
+            )
 
 
 def test_source_stdio_mlp_full_workflow(tmp_path):
@@ -707,8 +906,8 @@ def test_source_stdio_mlp_full_workflow(tmp_path):
         filename="labels.json",
         stress=True,
     )
-    receipt = asyncio.run(_wire_flow(project, evidence, request))
-    asyncio.run(_read_large_trajectory(project, evidence, receipt))
+    receipt, plan = asyncio.run(_wire_flow(project, evidence, request))
+    asyncio.run(_read_large_trajectory(project, evidence, receipt, plan))
 
 
 def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):
@@ -799,6 +998,17 @@ def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeyp
     monkeypatch.setattr(mlp_workflow, "publish_new_bytes", publish)
     replay = mlp_workflow.run_mlp_workflow(fit, project=tmp_path)
     assert replay["status"] == "ok" and replay["reused"] and calls == [True]
+    fresh = {
+        **fit,
+        "request": {**fit["request"], "settings": {**SETTINGS, "seed": SETTINGS["seed"] + 1}},
+    }
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(mlp_workflow.run_mlp_workflow, fresh, project=tmp_path) for _ in range(2)
+        ]
+        a, b = [future.result() for future in futures]
+    assert a["receipt"] == b["receipt"] and len(calls) == 2
+    assert sorted([a["execution_performed"], b["execution_performed"]]) == [False, True]
 
 
 @pytest.mark.parametrize(

@@ -79,6 +79,12 @@ class MlpLabelSource(MlpInput):
         default=None, exclude_if=lambda value: value is None
     )
     origin_trajectory_ref: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    upstream_energy_kind: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    upstream_source_to_label_atom_index: tuple[AtomIndex, ...] | None = Field(
+        default=None,
+        max_length=128,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class MlpElectronicState(MlpInput):
@@ -156,7 +162,9 @@ def geometry_key(atoms):
 
 
 def split_geometry_key(atoms):
-    """Match duplicate cells up to uniform translation and periodic atom permutation."""
+    """Match rigidly rotated or translated periodic geometries in the same lattice basis."""
+    import numpy as np
+
     scaled = atoms.get_scaled_positions(wrap=False)
     numbers = atoms.numbers.tolist()
     counts = Counter(numbers)
@@ -166,9 +174,9 @@ def split_geometry_key(atoms):
         if number == anchor_species:
             wrapped = (((scaled - scaled[i]) % 1).round(7) % 1).tolist()
             representatives.append(sorted(zip(numbers, wrapped, strict=True)))
-    return digest(
-        ["translation_invariant", atoms.cell.array.round(7).tolist(), min(representatives)]
-    )
+    gram = np.round(atoms.cell.array @ atoms.cell.array.T, 7)
+    gram[gram == 0] = 0.0
+    return digest(["rigid_motion_invariant", gram.tolist(), min(representatives)])
 
 
 def frame_from_force_reference(
@@ -400,6 +408,7 @@ def label_lineage(source):
         source.method_ref,
         source.energy_reference,
         source.energy_kind,
+        source.upstream_energy_kind,
         None if state is None else (state.charge, state.multiplicity, state.magnetic_state),
     )
 

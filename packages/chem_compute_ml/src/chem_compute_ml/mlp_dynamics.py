@@ -380,6 +380,11 @@ def _run_segment(
         "relabel_candidates_sha256": digest(candidates),
         "checkpoint": new_checkpoint,
         "checkpoint_sha256": digest(new_checkpoint),
+        "random_state": {
+            "algorithm": saved_rng.bit_generator,
+            "restored": step_start > 0 or checkpoint is not None,
+            "used_for_thermostat": spec.ensemble == "nvt",
+        },
         "last_good": last_good,
         "max_nve_abs_drift_ev_per_mobile_atom": max_drift,
         "runtime_versions": versions,
