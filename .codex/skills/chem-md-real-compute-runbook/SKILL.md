@@ -131,6 +131,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 多区间用 `elapsed_windows_ps=[[3.3,4.9],[3,5]]`，一次最多 16 个。工具按端点合并同一检查点后的读取，`elapsed_windows.windows` 按请求顺序返回。多个副本比较同一时窗时，先从 `common_observed_time_range_ps` 取交集，随后显式提交选定区间。没有正长度交集时该字段留空。超出任一副本观测范围的区间会报错。
 
+需要同一时间窗内的 C/N 径向配位时，首轮加 `elapsed_rdf=true` 和 `rdf_edges_nm=[0,0.15,0.35]`。按帧间实际时长积分配对数和瞬时逆体积。配位用选定 C 的暴露时间归一，RDF 用整个周期盒的理想配对数归一。区间回包的 `atom_indices` 标记对应物种。此量采用三维最短镜像，分层薄片分析仍使用 `layer_rdf_edges_nm`。[MDAnalysis InterRDF](https://docs.mdanalysis.org/stable/documentation_pages/analysis/rdf.html)
+
 首轮分析即声明 `residence_events={"kind":"hydrogen","index":0}`、`joint` 或 `shell`，随后可加 `residence_event_page={"offset":0,"limit":64}` 读取记录。更换记录对象时从原文件重建状态。结果保留观测起止 ps、首帧和末帧删失，以及 `next_offset`。事件最多记录 4096 个，超出部分的数量写在 `omitted_closed_events`，占有时间和生存曲线仍统计全部事件。不同副本和不同时间网格分别分页。
 
 定位条件位点的转变可用 `residence_events={"kind":"species","index":0,"site_index":0}`，分别索引 `species` 和该物种的 `sites`。只要层、配位数或是否有氢键发生变化，就结束旧状态的驻留。分页记录给出发生变化前的状态。

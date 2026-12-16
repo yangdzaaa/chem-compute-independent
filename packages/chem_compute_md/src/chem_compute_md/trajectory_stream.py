@@ -472,11 +472,12 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
     return result, counters
 
 
-def _elapsed_query(windows, summary, history, atoms, options, project, charges):
+def _elapsed_query(windows, summary, history, atoms, options, project, charges, vectors):
     """Subtract cumulative integrals, replaying only from the nearest saved boundaries."""
     from itertools import batched
 
     from chem_compute_md.charge_profile import charge_moments, describe_charge, integrate_charge
+    from chem_compute_md.online import elapsed_rdf_report, integrate_rdf, pair_counts
 
     full = summary["elapsed"]
     for left, right in windows:
@@ -487,6 +488,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges):
     edges = np.asarray(options["edges_nm"])
     widths = np.diff(edges) * 0.602214076
     joint = options.get("joint_blocks", False)
+    rdf = options.get("elapsed_rdf", False)
     surface, carbon, nitrogen = (options[key] for key in ("surface", "carbon", "nitrogen"))
     counters = dict(indexed_frames_decoded=0, indexed_anchor_seeks=0)
     boundary_indices = sorted(map(int, summary["checkpoints"]))
@@ -501,6 +503,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges):
         )
         joint_state = carried.get("joint", {})
         charge_state = carried.get("charge", {})
+        radial = carried.get("observables", {}).get("rdf_elapsed", {})
         current = iter(stops)
         stop = next(current)
 
@@ -512,6 +515,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges):
                     (density, "last_density"),
                     (joint_state, "last"),
                     (charge_state, "last"),
+                    (radial, "last"),
                 )
                 if row
             ]
@@ -561,6 +565,17 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges):
                                 integrate_charge(
                                     charge_state, charge_moments(z, e, area, charges), step_times
                                 )
+                            if rdf:
+                                samples = pair_counts(
+                                    coords,
+                                    boxes,
+                                    carbon,
+                                    nitrogen,
+                                    options["rdf_edges_nm"],
+                                    vectors,
+                                    per_frame=True,
+                                )
+                                integrate_rdf(radial, step_times, samples, 1 / np.linalg.det(boxes))
                         if stop <= times[-1]:
                             integrals[stop] = capture(stop)
                             stop = next(current, None)
@@ -576,6 +591,8 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges):
     for stop in sorted({v for window in windows for v in window}):
         if stop == full["last_time"]:
             integrals[stop] = [summary[key]["integral"] for key in keys]
+            if rdf:
+                integrals[stop].append(summary["observables"]["rdf_elapsed"]["integral"])
             continue
         nearest = bisect_right(boundary_times, stop) - 1
         start = boundary_indices[nearest] if nearest >= 0 else 0
@@ -603,14 +620,17 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges):
             )
         if charges is not None:
             result["charge_profile"] = describe_charge(
-                options["charge_profile"], charges, edges, averages[-1]
+                options["charge_profile"], charges, edges, averages[2 if joint else 1]
             )
+        if rdf:
+            result["elapsed_rdf"] = elapsed_rdf_report(averages[-1], 1, options)
         results.append(result)
     return dict(
         windows=results,
         replayed_segments=sorted(replayed),
         decoded_frames=counters["indexed_frames_decoded"],
         weighting="left-held observations clipped to the explicit time interval",
+        atom_indices={"C": carbon, "N": nitrogen, "surface": surface},
     )
 
 
@@ -657,9 +677,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "_shell_groups",
         "residence_events",
         "msd_block_max_lag_frames",
+        "elapsed_rdf",
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
+    elapsed_rdf = options.get("elapsed_rdf", False)
+    if elapsed_rdf and (not tick or "rdf_edges_nm" not in options):
+        raise ValueError("elapsed_rdf requires an explicit time grid and rdf_edges_nm")
     if window is not None and windows is not None:
         raise ValueError("choose a single elapsed_window_ps or an elapsed_windows_ps list")
     requested_windows = [window] if window is not None else windows
@@ -785,6 +809,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         raise ValueError("invalid block or grid")
     if joint or charge_spec is not None:
         chunk = min(chunk, max(1, 250_000 // (len(edges) - 1)))
+    if elapsed_rdf:
+        chunk = min(chunk, max(1, 250_000 // max(1, len(options["rdf_edges_nm"]) - 1)))
     settings = [_identity(topology), discard, stride, seed, options]
     if hbonds:
         settings.append("hydrogen_network_v1")
@@ -1047,6 +1073,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 project,
                 vectors,
                 validate_bins,
+                times=t[take] if elapsed_rdf else None,
             )
         if lag is not None:
             from chem_compute_md.online import observe_msd
@@ -1124,6 +1151,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             options,
             project,
             charges if charge_spec else None,
+            vectors,
         )
         if requested_windows is not None
         else None
@@ -1268,6 +1296,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             difference = {
                 key: np.asarray(value) - np.asarray(start.get(key, 0))
                 for key, value in after["observables"].items()
+                if key != "rdf_elapsed"
             }
             values = {"frames": count}
             report(difference, options, values)
@@ -1280,4 +1309,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         from chem_compute_md.online import report_msd
 
         result["block_msd"] = report_msd(msd_state, width, lag)
+    if elapsed_rdf:
+        from chem_compute_md.online import elapsed_rdf_report
+
+        result["elapsed_rdf"] = elapsed_rdf_report(
+            stats["rdf_elapsed"]["integral"],
+            result["observed_duration_ps"],
+            options,
+        )
     return result

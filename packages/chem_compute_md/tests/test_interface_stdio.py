@@ -189,6 +189,17 @@ def test_router(tmp_path):
             assert window_batch["windows"][0] == window_batch["windows"][2]
             assert window_batch["windows"][1]["joint_occupied_time_fraction"] == [1]
             await stream(batch_window | dict(elapsed_windows_ps=[[0, 6]]), expected="error")
+            radial_windows = await stream(
+                online_example
+                | dict(
+                    elapsed_rdf=True,
+                    rdf_edges_nm=[0, 0.15, 0.35],
+                    elapsed_windows_ps=[[0, 5]],
+                )
+            )
+            radial = radial_windows["elapsed_windows"]["windows"][0]["elapsed_rdf"]
+            assert radial == radial_windows["elapsed_rdf"]
+            assert radial["coordination"][1] == pytest.approx(1)
             event_args = online_example | dict(
                 residence_events={"kind": "hydrogen", "index": 0},
                 residence_event_page={"offset": 0, "limit": 1},

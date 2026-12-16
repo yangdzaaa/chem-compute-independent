@@ -161,6 +161,10 @@ def tools() -> list[ToolSpec]:
                         "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
                         "description": "Density. Query multiple left-held intervals on the same sampling grid, reusing work at shared endpoints.",
                     },
+                    "elapsed_rdf": {
+                        "type": "boolean",
+                        "description": "Density. Accumulate real-time weighted radial pair counts and coordination with the explicit sampling grid.",
+                    },
                     "msd_block_max_lag_frames": {
                         "type": "integer", "minimum": 1, "maximum": 64,
                         "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames.",

@@ -264,6 +264,51 @@ def test_elapsed_window_in_one_segment_decodes_each_frame_once(series):
     )
 
 
+def test_elapsed_rdf_uses_observed_time_and_instantaneous_volume(series, tmp_path):
+    import mdtraj as md
+    from MDAnalysis.lib.distances import calc_bonds
+
+    args, _ = series
+    times = np.array([0, 0.25, 0.75, 1, 1.5, 1.75, 2.25, 2.5])
+    coords = np.zeros((len(times), 4, 3), dtype=np.float32)
+    coords[:, 1, 2] = 0.2
+    coords[:, 2, 2] = np.where(np.arange(len(times)) % 2, 0.6, 0.35)
+    boxes = np.tile(np.array([[2, 0, 0], [0.2, 2, 0], [0.12, 0.25, 3]]), (len(times), 1, 1))
+    boxes[:, 0, 0] += np.arange(len(times)) * 0.15
+    paths = []
+    for i, sl in enumerate((slice(0, 4), slice(3, None))):
+        path = str(tmp_path / f"rdf-time-{i}.trr")
+        with md.open(path, "w") as stream:
+            stream.write(coords[sl], time=times[sl], step=np.arange(len(times))[sl], box=boxes[sl])
+        paths.append(path)
+    settings = args | dict(
+        detail="density",
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        rdf_edges_nm=[0, 0.25, 0.55],
+        elapsed_rdf=True,
+        joint_blocks=True,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="signed analytic"),
+    )
+    initial = analyze_segments(paths[:1], **settings)
+    low, high = 0.37, 2.4
+    observed = analyze_segments(
+        paths, **settings, resume_state=initial["resume_state"], elapsed_window_ps=[low, high]
+    )
+    distances = calc_bonds(10 * coords[:, 1], 10 * coords[:, 2]) / 10
+    for a, b, radial in (
+        (0, 2.5, observed["elapsed_rdf"]),
+        (low, high, observed["elapsed_window"]["elapsed_rdf"]),
+    ):
+        weights = np.maximum(0, np.minimum(b, times[1:]) - np.maximum(a, times[:-1]))
+        counts = np.histogram(distances[:-1], settings["rdf_edges_nm"], weights=weights)[0]
+        expected = 4 * np.pi / 3 * np.diff(np.asarray(settings["rdf_edges_nm"]) ** 3)
+        expected *= weights @ (1 / np.linalg.det(boxes[:-1]))
+        np.testing.assert_allclose(radial["rdf"], counts / expected, rtol=1e-6)
+        np.testing.assert_allclose(radial["coordination"], counts.cumsum() / (b - a))
+    assert observed["elapsed_window"]["atom_indices"]["C"] == [1]
+
+
 def test_stream_hydrogen_lags_with_missing_tick_and_rebinding(series):
     from chem_compute_md.hbond_dynamics import dynamics
     from chem_compute_md.stream_residence import _bond_lags, _observe_bond_lags
