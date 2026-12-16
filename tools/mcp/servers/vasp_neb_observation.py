@@ -791,7 +791,7 @@ def _downhill(report, spec, images, peak, mask, energies):
     import numpy as np
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
-    from chem_compute_vasp.daily_science import incar_values
+    from chem_compute_vasp.calculation_analysis import incar_values
     from chem_compute_vasp.force_metrics import poscar_free_mask
     from chem_compute_vasp.modeling.specialized import replay_observation
 
