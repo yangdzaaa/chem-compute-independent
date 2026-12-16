@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from chem_compute_md.time_statistics import residence_bounds, residence_error
+from chem_compute_md.time_statistics import residence_bounds, residence_error, residence_survival
 
 
 def observed_pairs(mask, times, tick, limit):
@@ -50,6 +50,7 @@ def dynamics(mask, times, limit, tick=None, block_frames=None):
         complete_events=len(lengths),
         mean_complete_residence_ps=float(lengths.mean()) if len(lengths) else None,
         mean_complete_residence_bounds_ps=residence_bounds(times, entries, exits),
+        residence_survival=residence_survival(times, starts, ends),
         **(
             residence_error(times, entries, lengths, block_frames, elapsed=tick is not None)
             if block_frames is not None

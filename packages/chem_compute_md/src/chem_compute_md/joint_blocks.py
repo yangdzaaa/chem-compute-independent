@@ -5,7 +5,12 @@ from pathlib import Path
 
 import numpy as np
 
-from chem_compute_md.time_statistics import elapsed_blocks, residence_bounds, residence_error
+from chem_compute_md.time_statistics import (
+    elapsed_blocks,
+    residence_bounds,
+    residence_error,
+    residence_survival,
+)
 
 
 def _joint_residence(times, occupied, width):
@@ -14,6 +19,7 @@ def _joint_residence(times, occupied, width):
     for layer, transitions in enumerate(changes.T):
         entries = np.flatnonzero(transitions == 1)
         exits = np.flatnonzero(transitions == -1)
+        survival = residence_survival(times, entries, exits)
         complete = (entries > 0) & (exits < len(times))
         entries, exits = entries[complete], exits[complete]
         durations = times[exits] - times[entries]
@@ -24,6 +30,7 @@ def _joint_residence(times, occupied, width):
                 right_censored=bool(occupied[-1, layer]),
                 mean_complete_residence_ps=float(durations.mean()) if len(entries) else None,
                 mean_complete_residence_bounds_ps=residence_bounds(times, entries, exits),
+                residence_survival=survival,
                 **residence_error(times, entries, durations, width, elapsed=True),
             )
         )

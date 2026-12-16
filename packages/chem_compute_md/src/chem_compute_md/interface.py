@@ -435,7 +435,18 @@ def analyze_frames(
         limit = (area / np.linalg.norm(box[:, :2], axis=2).max(axis=1)).min() / 2
         r = _bins(layer_rdf_edges_nm, limit)
         result["layer_CN"] = layers(
-            x, box, z, edges, area, normal, carbon, nitrogen, r, block_frames, layer_geometry
+            x,
+            box,
+            z,
+            edges,
+            area,
+            normal,
+            carbon,
+            nitrogen,
+            r,
+            block_frames,
+            layer_geometry,
+            times=t if tick else None,
         )
     if rdf_edges_nm is not None:
         r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
@@ -702,7 +713,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             if field in runs[0]:
                 extra[field] = {
                     key: combine_values([run[field][key] for run in runs])
-                    for key in ("rdf", "coordination")
+                    for key in ("rdf", "coordination", "time_rdf", "time_coordination")
+                    if key in runs[0][field]
                 }
         for field in ("orientation_cos_normal", "orientation_time_cos_normal"):
             if field in runs[0]:

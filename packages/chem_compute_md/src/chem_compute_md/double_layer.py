@@ -11,6 +11,7 @@ from chem_compute_md.time_statistics import (
     elapsed_orientation,
     residence_bounds,
     residence_error,
+    residence_survival,
 )
 
 
@@ -90,6 +91,7 @@ def observables(
                     right_censored=int(mask[-1].sum()),
                     mean_complete_residence_ps=float(duration.mean()) if len(duration) else None,
                     mean_complete_residence_bounds_ps=residence_bounds(t, start[ok], stop[ok]),
+                    residence_survival=residence_survival(t, start, stop),
                 )
             )
             if "tips" in spec:

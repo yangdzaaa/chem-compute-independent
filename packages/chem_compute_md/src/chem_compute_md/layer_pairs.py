@@ -24,7 +24,7 @@ def _volume(r, heights, lo, hi):
     return np.diff(total)
 
 
-def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block, geometry):
+def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block, geometry, times=None):
     from ase.geometry import find_mic
 
     shape = (len(x) // block, len(edges) - 1, len(r) - 1)
@@ -33,6 +33,11 @@ def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block, geometry)
     hist = np.zeros(shape)
     ideal = np.zeros(shape)
     exposure = np.zeros((*shape[:2], 1))
+    if times is not None:
+        elapsed = np.diff(times, append=times[-1])
+        time_hist = np.zeros(shape[1:])
+        time_ideal = np.zeros_like(time_hist)
+        time_exposure = np.zeros((shape[1], 1))
     slab = geometry == "slab"
     for i, cell in enumerate(box):
         k = i // block
@@ -49,21 +54,29 @@ def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block, geometry)
             c = pos[carbon][bins[carbon] == j]
             n = pos[nitrogen][bins[nitrogen] == j]
             exposure[k, j] += len(c)
+            if times is not None:
+                time_exposure[j] += elapsed[i] * len(c)
             if len(c) and len(n):
                 if slab:
                     cz = z[i, carbon][bins[carbon] == j]
                     nz = z[i, nitrogen][bins[nitrogen] == j]
                     lo, hi = edges[j : j + 2]
-                    ideal[k, j] += _volume(r, cz, lo, hi) * len(n) / (area[i] * (hi - lo))
+                    reference = _volume(r, cz, lo, hi) * len(n) / (area[i] * (hi - lo))
                 else:
-                    ideal[k, j] += len(c) * len(n) * np.pi * np.diff(r**2) / area[i]
+                    reference = len(c) * len(n) * np.pi * np.diff(r**2) / area[i]
+                ideal[k, j] += reference
+                if times is not None:
+                    time_ideal[j] += elapsed[i] * reference
                 for start in range(0, len(c) * len(n), 16384):
                     idx = np.arange(start, min(start + 16384, len(c) * len(n)))
                     d = c[idx // len(n)] - n[idx % len(n)]
                     radius = find_mic(d, plane, pbc=[True, True, False])[1]
                     if slab:
                         radius = np.hypot(radius, cz[idx // len(n)] - nz[idx % len(n)])
-                    hist[k, j] += np.histogram(radius, r)[0]
+                    counts = np.histogram(radius, r)[0]
+                    hist[k, j] += counts
+                    if times is not None:
+                        time_hist[j] += elapsed[i] * counts
     result = dict(
         edges_nm=r.tolist(),
         geometry=geometry,
@@ -81,4 +94,12 @@ def layers(x, box, z, edges, area, normal, carbon, nitrogen, r, block, geometry)
         with np.errstate(invalid="ignore"):
             result[key] = nullable(num.sum(0) / den.sum(0))
             result[key + "_block_sem"] = nullable((num / den).std(0, ddof=1) / np.sqrt(shape[0]))
+    if times is not None:
+        with np.errstate(invalid="ignore"):
+            result["time_rdf"] = nullable(time_hist / time_ideal)
+            result["time_coordination"] = nullable(time_hist.cumsum(-1) / time_exposure)
+        result["time_center_exposure_ps"] = time_exposure[:, 0].tolist()
+        result["time_weighting"] = (
+            "left-held pair counts, reference volumes, and carbon exposure over the observed span"
+        )
     return result
