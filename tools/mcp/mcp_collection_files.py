@@ -174,6 +174,26 @@ def _project_collection_transfer_summary(artifacts):
     }
 
 
+def _local_file_identity(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _verified_download_for_collection(result, path):
+    """Reuse the current call's verified receipt while its local identity still matches."""
+    if result.get("snapshot_current") is not True:
+        return None
+    digest = result.get("local_sha256")
+    if not isinstance(digest, str) or digest != result.get("source_sha256"):
+        return None
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode) and result.get("destination_identity") == _local_file_identity(info):
+        return info.st_size, digest
+    return None
+
+
 def _project_facade_readback_file_facts(path: Path, *, remaining=None, with_identity=False):
     """Hash one regular file and refuse replacement or mutation during readback."""
 

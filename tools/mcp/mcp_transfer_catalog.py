@@ -65,6 +65,45 @@ def remote_transfer_tools() -> list[ToolSpec]:
             "items": {"type": "string", "minLength": 1, "maxLength": 512},
             "description": "Verified regular files by relative name. remote_path and local_path are directories. Files resume independently under a shared deadline.",
         }
+        properties["report"] = {
+            "enum": ["full", "changes"],
+            "default": "full",
+            "description": "For a file plan, changes omits reused artifacts and retains counts, new artifacts and failures.",
+        }
+        properties["file_page"] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["limit"],
+            "properties": {
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_FILES},
+            },
+            "description": "Verify a slice in request order. Completion applies only to that page.",
+        }
+        properties["file_timeout_seconds"] = {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7200,
+            "description": "Optional per-file transfer and verification budget inside the shared file-plan deadline.",
+        }
+        properties["file_sha256"] = {
+            "type": "object",
+            "maxProperties": MAX_FILES,
+            "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "description": "Optional independently known source SHA-256 by requested file name.",
+        }
+        properties["collection_identity"] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["project_id", "task_id", "input_sha256", "source_version"],
+            "properties": {
+                "project_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "input_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "source_version": {"type": "string", "minLength": 1, "maxLength": 200},
+            },
+            "description": "Caller-supplied project provenance, bound into the plan receipt identity.",
+        }
         specs[index] = replace(spec, input_schema={**schema, "properties": properties})
         break
     return specs

@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 from pathlib import Path
 
 from chem_compute_core.runtime_support import _snapshot_socket, snapshot_connection_scope
+from chem_compute_core.runtime_support import run_process as run_process_group
 from chem_mcp_shared import JsonDict
 from mcp_execution_ports import run_remote_process as execute_remote_process
 from mcp_gaussian_contracts import gaussian_remote_boundary as gaussian_remote_boundary
 from mcp_operation_values import normalize_remote_target
-from mcp_process import run_process
+from mcp_process import run_process as run_legacy_process
 from mcp_process import run_remote_process as run_bound_remote_process
 from mcp_transfer import _execute_remote_transfer_put as implementation__execute_remote_transfer_put
 from mcp_transfer import remote_checksum as implementation_remote_checksum
@@ -31,6 +34,21 @@ from mcp_transfer_paths import (
     resolve_remote_transfer_source as implementation_resolve_remote_transfer_source,
 )
 from mcp_transfer_plan import collect_transfer_plan
+
+_WATCH_CLIENT = """\
+import os, signal, subprocess, sys
+parent = int(sys.argv[1])
+if os.getppid() != parent:
+    sys.exit(125)
+with subprocess.Popen(sys.argv[2:]) as client:
+    while True:
+        if os.getppid() != parent:
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+        try:
+            sys.exit(client.wait(timeout=0.1))
+        except subprocess.TimeoutExpired:
+            pass
+"""
 
 
 def _execute_remote_transfer_put(receipt: _RemoteTransferPutReceipt) -> JsonDict:
@@ -73,6 +91,26 @@ def resolve_remote_transfer_source(
     return implementation_resolve_remote_transfer_source(target, path, timeout_seconds=timeout_seconds, scan_descendants=scan_descendants, max_file_bytes=max_file_bytes, remote_root=remote_root, process_executor=run_process, remote_executor=run_remote_process)
 
 
+def run_process(**kwargs):
+    if _snapshot_socket.get() is not None and kwargs["tool_id"] in {
+        "remote-transfer-source-guard",
+        "scp",
+        "sftp",
+    }:
+        if os.name == "posix" and kwargs["tool_id"] in {"scp", "sftp"}:
+            command = kwargs["command"]
+            kwargs["command"] = [
+                sys.executable,
+                "-I",
+                "-c",
+                _WATCH_CLIENT,
+                str(os.getpid()),
+                *command,
+            ]
+        return run_process_group(**kwargs)
+    return run_legacy_process(**kwargs)
+
+
 def _transfer_process(**kwargs):
     scope = _snapshot_socket.get()
     command = kwargs["command"]
@@ -104,9 +142,22 @@ def run_remote_process(**kwargs):
 
 
 def remote_transfer_get(arguments: JsonDict) -> JsonDict:
+    if "files" not in arguments and (
+        arguments.keys()
+        & {"file_page", "file_timeout_seconds", "file_sha256", "collection_identity"}
+        or arguments.get("report") == "changes"
+    ):
+        return {
+            "status": "BLOCK",
+            "blockers": ["transfer_plan_options_require_files"],
+            "artifacts": [],
+            "can_promote_to_success": False,
+        }
     target = normalize_remote_target(arguments.get("target"))
     with snapshot_connection_scope(target):
-        receive = collect_transfer_plan if "files" in arguments else implementation_remote_transfer_get
+        receive = (
+            collect_transfer_plan if "files" in arguments else implementation_remote_transfer_get
+        )
         return receive(
             arguments, process_executor=_transfer_process, remote_executor=run_remote_process
         )

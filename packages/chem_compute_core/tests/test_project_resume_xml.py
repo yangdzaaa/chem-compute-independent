@@ -202,6 +202,25 @@ def test_same_size_replacement_is_distinct_from_transport_corruption(growing_out
     assert previous.read_bytes() == b"step one\n"
 
 
+def test_project_snapshot_growth_keeps_final_path_free_for_retry(growing_output):
+    run, _, source, destination, _, changes = growing_output
+    original = source.read_bytes()
+
+    def append(path, chunk):
+        path.write_bytes(original + b"later output\n")
+        return chunk
+
+    changes.append(append)
+    interrupted = run(_require_current_snapshot=True)
+    assert interrupted["status"] == "interrupted"
+    assert interrupted["source_change"] == "appended_during_transfer"
+    assert interrupted["artifacts"] == []
+    assert not destination.exists()
+    final = run(_require_current_snapshot=True)
+    assert final["status"] == "completed"
+    assert destination.read_bytes() == source.read_bytes()
+
+
 def test_incremental_download_checks_local_scope_before_transfer(growing_output):
     run, previous, source, dest, sent, _ = growing_output
     for path in (source, previous.with_name("alias") / "OUTCAR"):

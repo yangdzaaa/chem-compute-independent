@@ -1,6 +1,7 @@
 """Budgeted collection of explicit file lists through the verified downloader."""
 
 import hashlib
+import json
 import posixpath
 import re
 import time
@@ -20,10 +21,11 @@ from mcp_transfer_paths import (
     resolve_remote_transfer_source,
     transfer_source_result,
 )
+from mcp_transfer_probe import batch_probe_command
 from mcp_transfer_retry import attempt_read, read_failure
 
-MAX_FILES = 2000
-PROBE_BATCH = 16
+MAX_FILES = 4096
+PROBE_BATCH = 96
 _FRAME = re.compile(r"^chem_plan\|(\d+)\|(\d+)$", re.MULTILINE)
 
 
@@ -51,7 +53,7 @@ def _valid_name(name):
     )
 
 
-def _probe_batch(target, root, names, remote_executor, remaining):
+def _shell_probe_batch(target, root, names, remote_executor, remaining):
     guard = guarded_transfer_source_script(
         scan_descendants=False, snapshot_prefix_bytes=0, require_canonical_root=True
     )
@@ -96,6 +98,87 @@ def _probe_batch(target, root, names, remote_executor, remaining):
     return replies, result
 
 
+def _probe_batch(target, root, names, remote_executor, remaining, *, segment_size=0, fast=True):
+    if fast:
+        result = attempt_read(
+            lambda timeout: remote_executor(
+                target=target,
+                remote_command=batch_probe_command(root, names, segment_size),
+                timeout_seconds=timeout,
+                expected_outputs=[],
+                tool_id="remote-transfer-source-guard",
+                side_effect_level="P0_readonly",
+            ),
+            remaining,
+            retry_timeouts=True,
+        )
+        if result.get("exit_code") != 127:
+            if result["status"] != "completed":
+                return None, result
+            try:
+                replies = []
+                for line in result.get("stdout", "").splitlines():
+                    if not line.startswith("chem_transfer "):
+                        continue
+                    index, row = json.loads(line.removeprefix("chem_transfer "))
+                    if index != len(replies) or index >= len(names):
+                        raise ValueError
+                    if len(row) == 1:
+                        replies.append({"status": "blocked", "failure_class": row[0]})
+                        continue
+                    size, digest, alias, *segments = row
+                    if (
+                        type(size) is not int
+                        or size < 0
+                        or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                    ):
+                        raise ValueError
+                    path = posixpath.join(root, alias or names[index])
+                    if not _valid_name(alias or names[index]) or remote_read_path_blocker(
+                        path, remote_root=root
+                    ):
+                        raise ValueError
+                    if segment_size and (
+                        len(segments) != 1
+                        or len(segments[0]) != (size + segment_size - 1) // segment_size
+                        or not all(re.fullmatch(r"[a-f0-9]{64}", value) for value in segments[0])
+                    ):
+                        raise ValueError
+                    replies.append(
+                        {
+                            "status": "completed",
+                            "path": path,
+                            "snapshot_size": size,
+                            "snapshot_sha256": digest,
+                            **({"segments": segments[0]} if segments else {}),
+                        }
+                    )
+                if len(replies) != len(names):
+                    raise ValueError
+            except (TypeError, ValueError, IndexError):
+                return None, {**result, "status": "blocked", "failure_class": "invalid_plan_probe"}
+            return replies, result
+        if segment_size:
+            return None, result
+        offset_attempts = result["attempts"]
+    else:
+        offset_attempts = 0
+    replies, receipt = [], {"attempts": offset_attempts, "probe_backend": "shell"}
+    for index in range(0, len(names), 16):
+        values, result = _shell_probe_batch(
+            target, root, names[index : index + 16], remote_executor, remaining
+        )
+        receipt = {
+            **result,
+            "attempts": receipt["attempts"] + result["attempts"],
+            "probe_backend": "shell",
+        }
+        if values is None:
+            return None, receipt
+        replies.extend(values)
+    return replies, receipt
+
+
 def collect_transfer_plan(arguments, *, process_executor, remote_executor):
     start = time.monotonic()
     timeout = int(arguments.get("timeout_seconds") or 600)
@@ -112,6 +195,15 @@ def collect_transfer_plan(arguments, *, process_executor, remote_executor):
         return _block("invalid_transfer_plan_files")
     if len(set(names)) != len(names):
         return _block("duplicate_transfer_plan_file")
+    pins = arguments.get("file_sha256", {})
+    if pins.keys() - set(names) or not all(
+        re.fullmatch(r"[a-f0-9]{64}", value) for value in pins.values()
+    ):
+        return _block("invalid_transfer_plan_file_digest")
+    page = arguments.get("file_page", {})
+    file_offset, file_limit = page.get("offset", 0), page.get("limit", len(names))
+    if not 0 <= file_offset < len(names) or not 1 <= file_limit <= MAX_FILES:
+        return _block("invalid_transfer_plan_page")
     if any(
         arguments.get(key) is not None
         for key in ("expected_sha256", "previous_local_path", "incremental", "expected_outputs")
@@ -147,11 +239,27 @@ def collect_transfer_plan(arguments, *, process_executor, remote_executor):
     except (OSError, ValueError):
         return _block("invalid_transfer_plan_destination")
     plan_key = hashlib.sha256("\0".join(sorted(names)).encode()).hexdigest()
+    identity = hashlib.sha256(
+        json.dumps(
+            [
+                target,
+                allowed_remote,
+                source,
+                str(destination),
+                names,
+                pins,
+                arguments.get("collection_identity"),
+            ],
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    page_end = min(len(names), file_offset + file_limit)
     lock = project_file_lock(destination / f".chem-plan-{plan_key}", blocking=False)
     try:
         with lock:
-            return _collect(
-                names,
+            result = _collect(
+                names[file_offset:page_end],
                 target,
                 source,
                 destination,
@@ -163,7 +271,20 @@ def collect_transfer_plan(arguments, *, process_executor, remote_executor):
                 start,
                 process_executor,
                 remote_executor,
+                changes_only=arguments.get("report") == "changes",
+                file_timeout=arguments.get("file_timeout_seconds"),
+                pins=pins,
             )
+            result["plan_sha256"] = identity
+            result["file_page"] = {
+                "offset": file_offset,
+                "count": page_end - file_offset,
+                "total": len(names),
+                "next_offset": page_end if page_end < len(names) else None,
+            }
+            if arguments.get("report") == "changes":
+                result.pop("artifacts", None)
+            return result
     except BlockingIOError:
         return {
             "status": "in_progress",
@@ -186,6 +307,10 @@ def _collect(
     start,
     process_executor,
     remote_executor,
+    *,
+    changes_only=False,
+    file_timeout=None,
+    pins,
 ):
     root = resolve_remote_transfer_source(
         target,
@@ -208,6 +333,9 @@ def _collect(
         "reused_files": 0,
     }
     artifacts, failures, deferred = [], [], []
+    page_contents = []
+    verified_count = 0
+    fast_probe = True
     root_path = root.get("path")
     if (
         root["status"] != "completed"
@@ -224,7 +352,15 @@ def _collect(
 
     for offset in range(0, len(names), PROBE_BATCH):
         group = names[offset : offset + PROBE_BATCH]
-        snapshots, response = _probe_batch(target, root_path, group, remote_executor, remaining)
+        snapshots, response = _probe_batch(
+            target,
+            root_path,
+            group,
+            remote_executor,
+            remaining,
+            fast=fast_probe,
+        )
+        fast_probe = response.get("probe_backend") != "shell"
         summary["source_probe_attempts"] += response["attempts"]
         if snapshots is None:
             failures.append(
@@ -247,7 +383,45 @@ def _collect(
                 result = _block("transfer_plan_local_alias")
             elif snapshot["status"] != "completed":
                 result = snapshot
+            elif name in pins and snapshot["snapshot_sha256"] != pins[name]:
+                result = {
+                    "status": "blocked",
+                    "failure_class": "source_changed",
+                    "blockers": ["snapshot_digest_changed"],
+                    "expected_sha256": pins[name],
+                    "observed_sha256": snapshot["snapshot_sha256"],
+                }
             else:
+                file_deadline = (
+                    min(deadline, time.monotonic() + file_timeout) if file_timeout else deadline
+                )
+
+                def remaining_file(file_deadline=file_deadline):
+                    left = file_deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError("file_transfer_deadline_exceeded")
+                    return left
+
+                def segments(name=name, snapshot=snapshot, remaining_file=remaining_file):
+                    size = snapshot["snapshot_size"]
+                    block = max(4 * 1024 * 1024, (size + 127) // 128)
+                    replies, _ = _probe_batch(
+                        target,
+                        root_path,
+                        [name],
+                        remote_executor,
+                        remaining_file,
+                        segment_size=block,
+                    )
+                    if replies and replies[0]["status"] == "completed":
+                        observed = replies[0]
+                        if all(
+                            observed[key] == snapshot[key]
+                            for key in ("path", "snapshot_size", "snapshot_sha256")
+                        ):
+                            return block, observed["segments"]
+                    return None
+
                 try:
                     result = remote_transfer_get(
                         {
@@ -264,9 +438,10 @@ def _collect(
                         },
                         process_executor=process_executor,
                         remote_executor=remote_executor,
-                        deadline=deadline,
+                        deadline=file_deadline,
                         source_snapshot=snapshot,
                         atomic_only=True,
+                        verified_segments=segments,
                     )
                 except (OSError, ValueError) as exc:
                     result = {
@@ -279,8 +454,13 @@ def _collect(
             summary["file_source_recheck_attempts"] += result.get("source_recheck_attempts") or 0
             summary["local_hash_reads"] += result.get("local_hash_reads") or 0
             if result["status"] == "completed" and result.get("artifacts"):
-                summary["reused_files"] += result.get("transfer_status") == "reused"
+                reused = result.get("transfer_status") == "reused"
+                summary["reused_files"] += reused
+                verified_count += 1
                 verified = result["artifacts"][0]
+                page_contents.append([name, verified["size"], verified["sha256"]])
+                if changes_only and reused:
+                    continue
                 artifacts.append(
                     {
                         "name": name,
@@ -306,7 +486,10 @@ def _collect(
                                 "blockers",
                                 "next_action",
                                 "bytes_present",
+                                "verified_prefix_bytes",
                                 "expected_bytes",
+                                "expected_sha256",
+                                "observed_sha256",
                                 "retryable",
                             )
                             if key in result
@@ -322,7 +505,7 @@ def _collect(
             break
     summary.update(
         requested_files=len(names),
-        verified_files=len(artifacts),
+        verified_files=verified_count,
         elapsed_seconds=time.monotonic() - start,
     )
     return {
@@ -340,6 +523,13 @@ def _collect(
         ],
         "failures": failures,
         "deferred": deferred,
+        "page_sha256": hashlib.sha256(
+            json.dumps(
+                [page_contents, [row.get("name") for row in failures], deferred],
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode()
+        ).hexdigest(),
         "transfer_summary": summary,
         "can_promote_to_success": False,
     }

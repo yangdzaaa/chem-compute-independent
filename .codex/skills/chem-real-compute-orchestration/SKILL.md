@@ -463,7 +463,7 @@ For resumable downloads, discover `remote_transfer_get` on `remote-transfer` and
 
 Replace the example target and roots with those of the authorized collection. Inspect `bytes_present`, `expected_bytes`, `resume_offset`, and `next_action` on partial responses. Use `resolve_result` for probe failures. Permission or source-policy failures need their cause resolved before repeating the read. If the source grew, `snapshot_current: false` and `observed_source_size` describe the newer source. The resulting artifact covers the verified prefix only. Before parsing, check that the transfer completed and that the receipt's artifact SHA-256 matches `local_sha256` and `source_sha256`. Resolve uncertain writes before retrying them.
 
-For an explicit multi-file collection, pass `files` with up to 2,000 unique relative names. The source and destination are directories. Each file uses the snapshot verification and resume procedure under one common timeout. Use a destination filesystem that supports atomic publication without replacement.
+For an explicit multi-file collection, pass `files` with up to 4,096 unique relative names. The source and destination are directories. Each file uses the snapshot verification and resume procedure under one common timeout. Use a destination filesystem that supports atomic publication without replacement. Set `file_timeout_seconds` if a slow file should yield to other files before the plan deadline.
 
 ```json mcp=remote_transfer_get case=resumable_file_plan
 {
@@ -478,12 +478,21 @@ For an explicit multi-file collection, pass `files` with up to 2,000 unique rela
     "files": ["OUTCAR", "OSZICAR", "vasprun.xml"],
     "method": "sftp",
     "create_parents": true,
-    "timeout_seconds": 30
+    "timeout_seconds": 30,
+    "file_timeout_seconds": 10,
+    "report": "full",
+    "file_page": {"offset": 0, "limit": 3}
   }
 }
 ```
 
 For a partial plan, `artifacts` contains the verified paths, sizes in bytes and SHA-256 hashes. `parser_inputs` gives parser-ready logical names, paths, byte sizes and digests for those same files. Inspect `failures` for affected files and `deferred` for files awaiting an attempt. Repeat the same plan to reuse complete files and continue partial files. Pass a verified path and digest to the parser and check that all inputs it needs appear in `parser_inputs`. If the source changed, use a fresh destination for the new revision. Each artifact is a separately verified snapshot. For a consistent set of final outputs, collect after the producer has finished. The receipt establishes file integrity.
+
+Use `report="changes"` to return newly verified parser inputs, failures and counts. Source and local bytes are still checked. For a complete list, use `report="full"` and follow `file_page.next_offset` with the same ordered list and page limit. Each page verifies the source as observed during that call. Match `plan_sha256` across pages to check plan identity. Compare `page_sha256` for the same page to identify changes in verified file content or coverage. Optional `collection_identity` binds the supplied project, task, input SHA-256 and source version to the plan identity. A changed source digest appears as a destination conflict when the path already holds verified bytes.
+
+Use `file_sha256` to pin named files to independently established digests, such as an output manifest bound to the task. A mismatch blocks that file before transfer. Without a pin, the receipt verifies bytes against the source snapshot observed during collection. The project VASP collector reuses verified transfer results while the local file identity still matches. When a source grows during project collection, the collector keeps the staged bytes and leaves the final path available for a retry.
+
+When a large private staging file is corrupt or belongs to an older revision, the transfer can verify and retain its contiguous prefix against authoritative segment hashes. Resume from `verified_prefix_bytes` when present. Bytes at and after the first damaged segment are read again, and the assembled file still needs a complete SHA-256 match. Segment hashes apply to the stored bytes, including compressed files. When segment evidence is unavailable, recovery uses the whole-file digest.
 
 For multiple SSH targets, resolve project roots with `CHEM_REMOTE_PROJECT_ROOTS` (a JSON object keyed by SSH alias or normalized destination); unmatched targets use the legacy `CHEM_REMOTE_PROJECT_ROOT`. A per-call `remote_root` overrides only that call, and the remote profile/layout/path-plan, VASP progress, monitor snapshot, and `remote_tail_file` routes enforce the chosen root. A `remote_slurm_queue` call with `user` runs `squeue -u <user>` remotely, avoiding transfer of unrelated account queues. `remote_vasp_monitor_snapshot` can request parser files and, independently, stable bounded `POSCAR`/`CONTCAR` reads for multiple workdirs; structure reads follow command-size-bounded batches, while parser reads remain one workdir per batch. Missing or rejected files are reported against their own paths, preserving other readable workdirs and shared scheduler observations.
 
