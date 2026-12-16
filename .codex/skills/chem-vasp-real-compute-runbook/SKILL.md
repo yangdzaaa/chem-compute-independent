@@ -156,6 +156,12 @@ Use the area of the two exposed faces for surface energy and the number of refer
 
 For a labeled two-face slab, give both `surface_terminations` and the integer `surface_reference_in_plane_matrix` that maps the bulk in-plane cell to the source slab. A nonstoichiometric surface uses the matrix in its reservoir specification. A slab with different faces yields their mean surface energy. Adsorption with extra exchanged species can use `adsorption_reservoirs` with the number of molecular references in the source cell and finite chemical potential bounds for each exchanged species. The frozen and relaxed clean references still describe the same substrate composition. For thermal use, bind the reservoir reference and temperature to the calculation.
 
+To evaluate a fixed-cell frequency spectrum on a temperature grid, supply the collected directory with the actual expected mode count and review the soft-mode threshold. The example uses one active mode. With an explicit pressure, the review reports vibrational internal energy plus the supplied pressure times the POSCAR cell volume. This fixed-volume term excludes thermal expansion, electronic energy and other contributions to the total enthalpy.
+
+```json mcp=vasp_task_family_check case=harmonic_grid
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/frequency","task_family":"frequency","expected_frequency_modes":1,"harmonic_grid":{"temperatures_k":[200,300,400],"minimum_frequency_cm1":50,"require_active_mode_count":true,"pressure_gpa":1}}}
+```
+
 For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
 
 ```json mcp=vasp_kpoints_plan
@@ -281,6 +287,8 @@ For a collected fixed-cell CI-NEB path, discover `vasp_task_family_check` and pa
 Read `details.retry_internal_images` and the individual `image_observations` before reviewing the saddle. Match image indices, executed cells, constraints and complete ionic frames. The force threshold is in eV/Å and uses the projection onto the allowed lattice directions. Inspect both signed neighbor projections and the forward and reverse electronic barriers before requesting thermal corrections. For kinetics, use `vasp_neb_qualify_barrier` with bound frequency geometries and ordered downhill segments on both sides. Check `observed_lattice_count` in each downhill segment. A value of zero leaves the executed cell unverified by lattice records. Review the first failed segment and use its saved task identity to reconcile or recover the evidence. Missing output can be collected again for that image or segment while unchanged local observations are reused.
 
 Use minimum-image displacements for paths that cross the cell. For a bent path, check the projections on both segments adjacent to the saddle. The mode vector must be complete and belong to the same frequency OUTCAR used for the barrier review. If the vector is repeated, incomplete or comes from a changed log, recover the complete frequency output. Thermal endpoint comparison requires a common energy convention. For a sigma-to-zero adsorption record, pass its bound TOTEN in `neb_reference` and check reaction-energy closure in eV per cell.
+
+Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
 
 ## Monitoring Rule
 

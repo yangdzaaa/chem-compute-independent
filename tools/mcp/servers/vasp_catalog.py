@@ -419,6 +419,18 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "expected_frequency_modes": {"type": "integer", "minimum": 1,
                         "description": "For dimer, check vib/ against CONTCAR and require one imaginary mode."},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "harmonic_grid": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Evaluate one fixed-cell frequency spectrum at increasing temperatures. Optional pressure adds pV from the supplied POSCAR cell.",
+                        "properties": {
+                            "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 64,
+                                               "items": {"type": "number", "exclusiveMinimum": 0}},
+                            "minimum_frequency_cm1": {"type": "number", "exclusiveMinimum": 0},
+                            "require_active_mode_count": {"type": "boolean"},
+                            "pressure_gpa": {"type": "number"},
+                        },
+                        "required": ["temperatures_k"],
+                    },
                     "series_directories": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "string"},
@@ -627,6 +639,9 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                         "type": "object",
                         "properties": {
                             "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                            "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 64,
+                                               "items": {"type": "number", "exclusiveMinimum": 0}},
+                            "minimum_frequency_cm1": {"type": "number", "exclusiveMinimum": 0},
                             "expected_mode_count": {"type": "integer", "minimum": 2},
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},
