@@ -562,6 +562,9 @@ def mcp_discovery_output_schema() -> JsonDict:
             "detail": {"type": ["string", "null"], "enum": [*MCP_DISCOVERY_DETAILS, None]},
             "stage": {"type": ["string", "null"], "enum": [*MCP_DISCOVERY_STAGE_TOOLS, None]},
             "schema_version": {"type": "string"},
+            "catalog_version": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "match_count": {"type": "integer", "minimum": 0},
+            "offset": {"type": "integer", "minimum": 0},
             "schema_reused": {"type": "boolean"},
             "schema_cache_hits": {
                 "type": "integer", "minimum": 1, "maximum": 32,
@@ -581,6 +584,14 @@ def mcp_discovery_output_schema() -> JsonDict:
                     required=["server", "name", "schema_version", "position", "call_with"],
                 ),
                 "description": "Client-retained schema rows with zero-based positions in the selected result.",
+            },
+            "invalidated_tools": {
+                "type": "array",
+                "items": object_schema(
+                    {"server": {"type": "string"}, "name": {"type": "string"},
+                     "reason": {"enum": ["unavailable", "version_mismatch"]}},
+                    required=["server", "name", "reason"],
+                ),
             },
             "empty_reason": {"type": "string"},
             "next_call": {"type": "object"},
