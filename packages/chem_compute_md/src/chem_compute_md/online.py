@@ -114,6 +114,7 @@ def growing_blocks(
         raise ValueError("require XTC/TRR")
     old = state.get("cursor", {})
     anchors = list(old.get("frame_anchors", []))
+    anchor_spacing = old.get("anchor_spacing_frames", FRAME_ANCHOR_INTERVAL)
     index = frame_offset
     pos = old.get("bytes", start_at)
     limit = p.stat().st_size
@@ -174,9 +175,10 @@ def growing_blocks(
                     or not np.isfinite(frame.time)
                 ):
                     raise ValueError("invalid XDR frame")
-                if (not anchors or index % FRAME_ANCHOR_INTERVAL == 0) and len(
-                    anchors
-                ) < MAX_FRAME_ANCHORS:
+                if anchors and index % anchor_spacing == 0 and len(anchors) >= MAX_FRAME_ANCHORS:
+                    anchor_spacing *= 2
+                    anchors[1:] = [item for item in anchors[1:] if item[0] % anchor_spacing == 0]
+                if not anchors or index % anchor_spacing == 0:
                     anchors.append([index, pos])
                 index += 1
                 pos = end
@@ -195,6 +197,7 @@ def growing_blocks(
         sha256=digest.hexdigest(),
         pending_bytes=limit - pos,
         frame_anchors=anchors,
+        anchor_spacing_frames=anchor_spacing,
     )
 
 

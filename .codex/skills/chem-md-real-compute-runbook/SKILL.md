@@ -150,13 +150,15 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。增长段即使保留同名及 inode，已消费前缀发生变化也会拒绝普通续读。核实修订后用同一开关从前一段恢复，检查 `growing_prefix_changed`。保留各副本的 `resume_state`。查看 `recovery.segment_reads` 中的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps`。索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
 
-密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长尾沿已验证的字节位置跳转，再解码目标附近的完整帧。达到位置缓存上限后会从最近保留的位置顺读，见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
+密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长段在位置索引达到预算后加大间距，继续覆盖后续追加的记录。通过 `recovery.open_frame_index` 查看保留数、名义间距及末段顺读长度。实际抽帧读取量见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
 
 各副本的生产终点不同时，其他副本在 `replicas[].expected_last_step` 声明各自末步。失败副本可能在 `carried_prior_state_seeds` 中出现，其 `resume_state` 条目仅供修复输入后重试，仍须通过来源核验。仅以 `replicas` 中本次成功处理的记录解释结果。
 
 增长轨迹的短重启重叠可与可信前段最后八帧的坐标和晶胞摘要核对，声明步长时也核对源步号。从核对完的新段字节位置继续解码，`overlap_fingerprint_frames` 给出摘要核对的重复帧数。重叠超出该范围时回读旧轨迹并记录 `overlap_reread_frames`。时间、坐标、晶胞或已声明步号冲突时，核对来源后重新提交正确的有序路径。文件变更仍按路径身份和增长前缀校验。
 
 增长段按 XDR 记录声明的长度判定是否写完，完整记录解码失败或结构损坏时报告文件内字节位置。复原数据后用原状态重试；只有确定尚未写满的末帧才留在 `pending_bytes`。重叠已经逐帧对照时，`overlap_headers_skipped` 记录用于定位后续数据的头部数。XTC/TRR 本身没有逐帧校验和，已验前缀后续仍使用 SHA-256。末段还没有首个完整帧时保留上次回执，待完整后再加入路径。
+
+若读取期间拓扑或轨迹身份变化，先稳定文件再重试。共用拓扑变化会使整个副本请求缺证，需重新核对原子映射，并用确认后的拓扑重建状态。
 
 电荷分页用 `charge_segment_page` 指定零基 `offset` 和 1–32 的 `limit`。同一组路径及状态可以直接用返回的 `next_offset` 取下页。每段按去重后选帧等权，累计面电荷仍从第一个空间箱边界积分。缺少相邻检查点时该段标为 `checkpoint_unavailable`。全轨真实时长加权量继续由 `charge_profile.elapsed` 给出。
 

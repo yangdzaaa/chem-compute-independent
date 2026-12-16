@@ -1181,7 +1181,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         # Only the currently open file needs byte anchors. Prefix boundaries retain
         # the cursor digest and can use the ordinary XDR index while they are closed.
         saved_state["cursor"] = {
-            key: value for key, value in cursor.items() if key != "frame_anchors"
+            key: value
+            for key, value in cursor.items()
+            if key not in {"frame_anchors", "anchor_spacing_frames"}
         }
         saved = json.dumps(saved_state, separators=(",", ":"))
         if checkpoint_size + len(saved) <= CHECKPOINT_BYTES:
@@ -1488,6 +1490,14 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 )
     if growing:
         result["pending_bytes"] = cursor["pending_bytes"]
+        anchors = cursor.get("frame_anchors", [])
+        if anchors:
+            local_last = history[-1][1] + history[-1][2] - 1
+            result["recovery"]["open_frame_index"] = dict(
+                retained_anchors=len(anchors),
+                nominal_spacing_frames=cursor.get("anchor_spacing_frames"),
+                unindexed_tail_frames=local_last - anchors[-1][0],
+            )
     if solvent:
         report_solvent(solvent_state, options, result, horizon)
     if charge_spec is not None:

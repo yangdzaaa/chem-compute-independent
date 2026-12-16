@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
@@ -192,8 +193,6 @@ def test_router(tmp_path):
             assert continued["new_frames"] == continued["duplicates_removed"] == 2
             packed = await stream(online_example | dict(resume_encoding="gzip_base64"))
             receipt = packed["resume_state"]
-            import json
-
             assert receipt["encoding"] == "gzip_base64"
             assert len(receipt["payload"]) < len(json.dumps(continued["resume_state"])) / 2
             replay = await stream(online_example | dict(resume_state=receipt))
@@ -560,6 +559,7 @@ def test_router(tmp_path):
             assert opened["pending_bytes"] > 0
             assert opened["recovery"]["overlap_fingerprint_frames"] == 2
             assert opened["recovery"]["overlap_reread_frames"] == 0
+            assert opened["recovery"]["open_frame_index"]["nominal_spacing_frames"] == 128
             await stream(live_args | dict(extract=[5]), expected="error")
             reread = await stream(live_args | dict(resume_state=opened["resume_state"]))
             assert reread["recovery"]["decoded_frames"] == 0
@@ -1328,7 +1328,27 @@ def test_router(tmp_path):
                     assert runs[1]["converted"]["last"] == pytest.approx(1.01325)
                 else:
                     assert "unit declaration conflicts" in str(energy.structuredContent)
-            return schema.structuredContent, response.structuredContent
+            saved_receipt = tmp_path / "resume-receipt.json"
+            saved_receipt.write_text(json.dumps(receipt))
+
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            discovered = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", detail="full", tool="md_analysis_interface"),
+            )
+            assert "inputSchema" in discovered.structuredContent["tools"][0]
+            reloaded = json.loads(saved_receipt.read_text())
+            cross_process = await stream(online_example | dict(resume_state=reloaded))
+            assert cross_process["recovery"]["decoded_frames"] == 0
+            assert cross_process["joint_elapsed"] == packed["joint_elapsed"]
+            assert cross_process["indexed_snapshots"] == packed["indexed_snapshots"]
+            rebuilt = await stream(online_example)
+            assert rebuilt["recovery"]["decoded_frames"] > 0
+            assert rebuilt["joint_elapsed"] == cross_process["joint_elapsed"]
+            assert rebuilt["indexed_snapshots"] == cross_process["indexed_snapshots"]
+        return schema.structuredContent, response.structuredContent
 
     schema, reply = asyncio.run(invoke())
     assert schema["tool_count"] == 1

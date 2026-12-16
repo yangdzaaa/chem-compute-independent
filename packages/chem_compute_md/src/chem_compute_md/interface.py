@@ -661,6 +661,8 @@ def analyze_frames(
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
     import mdtraj as md
 
+    from chem_compute_md.trajectory_stream import _identity, blocks
+
     if options.get("detail", "full") != "density" and options.pop("stream_joint_residence", False):
         raise ValueError("stream_joint_residence requires density detail")
     if options.get("detail", "full") != "density" and "charge_segment_page" in options:
@@ -687,6 +689,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     workers = options.pop("replica_workers", 1)
     if workers < 1 or workers > 4 or (workers > 1 and options.get("detail") != "density"):
         raise ValueError("replica_workers must be 1-4; parallel reads require density detail")
+    analyzed_sources = ()
+    if "aimd" not in options:
+        analyzed_sources = (topology,)
+        if not replicas and options.get("detail") != "density":
+            analyzed_sources = (topology, *paths)
+    expected_sources = [_identity(path) for path in analyzed_sources]
+
+    def verify_sources():
+        if expected_sources != [_identity(path) for path in analyzed_sources]:
+            raise ValueError("topology or trajectory source changed during analysis")
+
     if replicas:
         groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
         if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
@@ -749,6 +762,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             }
             carried = [run["seed"] for run in failures if states.get(str(run["seed"]))]
             partial_state.update({str(failed): states[str(failed)] for failed in carried})
+            verify_sources()
             return dict(
                 **({"resume_state": partial_state} if partial_state else {}),
                 **({"carried_prior_state_seeds": carried} if carried else {}),
@@ -893,6 +907,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.hbond_dynamics import combine
 
             extra["hydrogen_dynamics"] = combine(runs)
+        verify_sources()
         return dict(
             **extra,
             replicas=runs,
@@ -909,7 +924,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         if options.pop("detail", "full") != "full" or options.pop("resume_state", None):
             raise ValueError("native files require full analysis per replica")
-        return native_frames(
+        result = native_frames(
             paths,
             topology,
             options.pop("native"),
@@ -919,6 +934,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             options,
             analyze_frames,
         )
+        verify_sources()
+        return result
     if "aimd" in options:
         from chem_compute_md.trajectory_sources import aimd_frames
 
@@ -934,7 +951,6 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     top = md.load_topology(str(topology))
-    from chem_compute_md.trajectory_stream import blocks
 
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
@@ -946,9 +962,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             ]
         from chem_compute_md.trajectory_stream import density
 
-        return density(
+        result = density(
             paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection
         )
+        verify_sources()
+        return result
     if options.pop("growing", False):
         raise ValueError("growing requires density detail")
     if state:
@@ -1012,4 +1030,5 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             atom_names=[top.atom(i).name for i in snapshot["atom_indices"]],
             seed=seed,
         )
+    verify_sources()
     return dict(duplicates_removed=removed, seed=seed, **result)

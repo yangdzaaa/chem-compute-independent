@@ -65,6 +65,55 @@ def test_closed_segment_replaced(series):
         analyze_segments(paths, detail="density", resume_state=state, **args)
 
 
+@pytest.mark.parametrize("detail", ["full", "density"])
+def test_trajectory_analysis_rejects_topology_changed_during_read(series, monkeypatch, detail):
+    from pathlib import Path
+
+    import mdtraj as md
+
+    args, write = series
+    topology = Path(args["topology"])
+    original = topology.read_text()
+    path = write("same-time.xtc", range(8))
+    loader = md.load_topology
+
+    def load_then_change(name):
+        parsed = loader(name)
+        topology.write_text(original.replace("    2MOL      N", "    2MOL      O"))
+        return parsed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(md, "load_topology", load_then_change)
+        with pytest.raises(ValueError, match="topology or trajectory source changed"):
+            analyze_segments([path], **args, detail=detail)
+    topology.write_text(original)
+    assert analyze_segments([path], **args, detail=detail)["frames"] == 8
+
+
+def test_full_analysis_rejects_same_time_trajectory_replaced_before_return(series, monkeypatch):
+    from pathlib import Path
+
+    from chem_compute_md import interface
+
+    args, write = series
+    path = Path(write("closed.xtc", range(8)))
+    original = path.read_bytes()
+    replacement = Path(write("replacement.xtc", range(8)))
+    read = interface.analyze_frames
+
+    def analyze_then_replace(*args, **kwargs):
+        result = read(*args, **kwargs)
+        replacement.replace(path)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(interface, "analyze_frames", analyze_then_replace)
+        with pytest.raises(ValueError, match="topology or trajectory source changed"):
+            analyze_segments([str(path)], **args)
+    assert path.read_bytes() == original
+    assert analyze_segments([str(path)], **args)["frames"] == 8
+
+
 @pytest.mark.parametrize("suffix", ["xtc", "trr"])
 def test_charge_resume_rejects_reverse_time_and_recovers(series, suffix):
     args, write = series
@@ -479,6 +528,46 @@ def test_block_msd_matches_independent_displacements(series, tmp_path, random_wa
     assert online["diffusion_status"] == "unassessed"
 
 
+def test_directional_block_msd_resolves_rotated_plane_and_affine_motion(series, tmp_path):
+    md = pytest.importorskip("mdtraj")
+    args, _ = series
+    radians = np.pi / 6
+    cosine, sine = np.cos(radians), np.sin(radians)
+    rotation = np.array([[1, 0, 0], [0, cosine, -sine], [0, sine, cosine]])
+    box = np.tile([[3.0, 0, 0], [0.2, 3, 0], [0.1, 0.3, 3]], (24, 1, 1))
+    box[:, 0, 0] += 0.04 * np.arange(len(box))
+    box[:, 2, 2] += 0.05 * np.arange(len(box))
+    box = box @ rotation.T
+    fractional = np.array([[0.1, 0.1, 0.1], [0.5, 0.1, 0.2], [0.6, 0.2, 0.3], [0.1, 0.5, 0.5]])
+    xyz = fractional @ box
+    paths = []
+    for i, sl in enumerate((slice(0, 9), slice(8, 18), slice(17, None))):
+        path = str(tmp_path / f"rotated-{i}.trr")
+        with md.open(path, "w") as stream:
+            ids = np.arange(len(box), dtype=np.int32)[sl]
+            stream.write(xyz[sl], box=box[sl], time=ids * 0.5, step=ids)
+        paths.append(path)
+    options = args | dict(
+        detail="density",
+        edges_nm=[-1.0, 1.0],
+        block_frames=6,
+        msd_block_max_lag_frames=3,
+        msd_directional=dict(drift_atoms=[0], fit_ps=[0.5, 1.5]),
+    )
+    prefix = analyze_segments(paths[:2], **options)
+    replay = analyze_segments(paths, **options, resume_state=prefix["resume_state"])["block_msd"]
+    assert replay == analyze_segments(paths, **options)["block_msd"]
+    lab, nonaffine = (replay["directional"][mode] for mode in ("lab", "nonaffine"))
+    shifts = (fractional[1:3] - fractional[0]) @ np.diag([0.04, 0, 0.05])
+    factor = np.arange(1, 4) ** 2
+    assert lab["parallel"]["msd_nm2"] == pytest.approx(
+        (shifts[:, 0] ** 2).mean() * factor, abs=1e-8
+    )
+    assert lab["normal"]["msd_nm2"] == pytest.approx((shifts[:, 2] ** 2).mean() * factor, abs=1e-8)
+    assert nonaffine["total"]["msd_nm2"] == pytest.approx([0, 0, 0], abs=1e-12)
+    assert replay["diffusion_status"] == "unassessed"
+
+
 def test_triclinic_replica_residence_at_nonuniform_times(series, tmp_path):
     from pathlib import Path
 
@@ -782,6 +871,40 @@ def test_open_tail_reads_from_nearest_byte_anchor(series, tmp_path, suffix):
     )
     assert restored["recovery"]["indexed_frames_decoded"] <= 128
     assert [row["step"] for row in restored["indexed_snapshots"]] == [16240, 16060, 16240]
+
+
+def test_growing_anchor_budget_preserves_coverage_after_many_frames(series, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from chem_compute_md import online
+
+    monkeypatch.setattr(online, "MAX_FRAME_ANCHORS", 4)
+    monkeypatch.setattr(online, "FRAME_ANCHOR_INTERVAL", 8)
+    args, write = series
+    data = Path(write("anchor-original.xtc", range(1024))).read_bytes()
+    frame_bytes = len(data) // 1024
+    staged = tmp_path / "anchor-growing.xtc"
+    split = 182 * frame_bytes + 3
+    staged.write_bytes(data[:split])
+    opts = args | dict(detail="density", growing=True)
+    first = analyze_segments([str(staged)], **opts)
+    assert first["pending_bytes"] == 3
+    with staged.open("ab") as stream:
+        stream.write(data[split:])
+    warm = analyze_segments(
+        [str(staged)],
+        **opts,
+        resume_state=first["resume_state"],
+        extract=[900, 1020, 900],
+    )
+    index = warm["recovery"]["open_frame_index"]
+    assert index["retained_anchors"] <= 4
+    assert index["nominal_spacing_frames"] == 256
+    assert index["unindexed_tail_frames"] <= index["nominal_spacing_frames"]
+    assert warm["recovery"]["indexed_frames_decoded"] <= 256
+    assert [row["step"] for row in warm["indexed_snapshots"]] == [18000, 20400, 18000]
+    cold = analyze_segments([str(staged)], **opts, extract=[1020])
+    assert warm["indexed_snapshots"][1] == cold["indexed_snapshots"][0]
 
 
 def test_growing_tail_repair_falls_back_when_same_inode_prefix_was_rewritten(series, tmp_path):
