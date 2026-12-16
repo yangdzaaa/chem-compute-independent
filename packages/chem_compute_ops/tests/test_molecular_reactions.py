@@ -161,6 +161,36 @@ def test_concentration_reference_requires_the_printed_equivalent_pressure(applic
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_printed_gibbs_correction_binds_the_selected_electronic_energy(application, engine):
+    app, _, root, evidence = application
+    reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = batch(root, engine)
+    path = root / "product.out"
+    original = path.read_text()
+    if engine == "gaussian":
+        terminator = "Normal termination"
+        correction = " Thermal correction to Gibbs Free Energy= 0.030000\n"
+    else:
+        terminator = "****ORCA"
+        correction = "G-E(el) ... 0.03000000 Eh\n"
+    path.write_text(original.replace(terminator, correction + terminator))
+    result = service.execute(args)["result"]
+    assert result["status"] == "complete", result["conformers"]
+    product = next(row for row in result["conformers"] if row["species"] == "product")
+    assert product["printed_gibbs_correction_hartree"] == 0.03
+    path.write_text(original.replace(terminator, correction.replace("0.03", "0.04") + terminator))
+    rejected = service.execute(args)["result"]
+    assert rejected["status"] == "blocked"
+    assert "printed_gibbs_correction_mismatch" in {
+        row.get("reason") for row in rejected["conformers"]
+    }
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_composite_barrier(application, engine):
     app, _, root, evidence = application
     reader = importlib.import_module("chem_compute_" + engine + ".scientific_reader")
@@ -247,6 +277,13 @@ def test_molecular_batch(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["parse_count"] == 6
+    saddle = result["conformers"][-1]
+    assert saddle["imaginary_modes"] == [{"mode_index": 0, "frequency_cm1": -100}]
+    assert saddle["expected_mode_count"] == 4
+    args["parameters"]["ts_min_abs_imaginary_cm1"] = 101
+    blocked = service.execute(args)["result"]
+    assert blocked["conformers"][-1]["reason"] == "ts_imaginary_frequency_below_threshold"
+    args["parameters"].pop("ts_min_abs_imaginary_cm1")
     compound = args["parameters"]["species"]["product"]["conformers"][0]
     product = root / compound["path"]
     original_product = product.read_text()

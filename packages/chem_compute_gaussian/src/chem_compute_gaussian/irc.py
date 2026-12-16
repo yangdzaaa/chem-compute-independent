@@ -2,7 +2,7 @@
 
 import re
 
-from .family_evidence import extract_family_evidence, finite_numbers
+from .family_evidence import NUMBER, extract_family_evidence, finite_numbers
 
 
 def endpoint_record(segment, role):
@@ -121,4 +121,11 @@ def endpoint_record(segment, role):
         if not energies or re.search(r"EUMP2|CCSD\(|E\(CORR\)", segment, re.I):
             raise ValueError("gaussian_unambiguous_scf_reference_required")
         record["electronic"] = float(energies[-1].replace("D", "E"))
+        corrections = re.findall(
+            rf"(?im)^\s*Thermal correction to Gibbs Free Energy\s*=\s*({NUMBER})", segment
+        )
+        if corrections:
+            if len(corrections) != 1:
+                raise ValueError("gaussian_single_gibbs_correction_required")
+            record["printed_gibbs_correction_hartree"] = float(re.sub(r"[dD]", "E", corrections[0]))
     return record
