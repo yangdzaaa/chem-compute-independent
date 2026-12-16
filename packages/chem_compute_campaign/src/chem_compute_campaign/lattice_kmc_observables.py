@@ -99,12 +99,17 @@ class Residence:
         )
 
     def update(self, sites: tuple[int, ...], states: tuple[str, ...]) -> None:
-        edges = {edge for site in sites for edge in self.compiled.incident_edges[site]}
-        for site in sites:
+        changes = [
+            (site, state)
+            for site, state in zip(sites, states, strict=True)
+            if state != self.state[site]
+        ]
+        edges = {edge for site, _ in changes for edge in self.compiled.incident_edges[site]}
+        for site, _ in changes:
             self.counts[self.site_index(site)] -= 1
         for edge in edges:
             self.counts.subtract(self.edge_indices(edge))
-        for site, state in zip(sites, states, strict=True):
+        for site, state in changes:
             self.state[site] = state
             self.counts[self.site_index(site)] += 1
         for edge in edges:

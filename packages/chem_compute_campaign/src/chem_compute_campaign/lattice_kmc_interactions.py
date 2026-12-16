@@ -131,12 +131,35 @@ def compile_interactions(model: Model, compiled: Compiled) -> Interactions | Non
             raise ValueError("local_interaction_open_network_context_mismatch")
     energies = _pair_energies(model, compiled, thermo)
     interaction_kinds = {key[0] for key in energies}
+    grand_energies = thermo.equilibrium_state_grand_energies_ev
+    if grand_energies is not None and (
+        grand_energies.keys() != model.site_types.keys()
+        or any(
+            grand_energies[kind].keys() != set(states) for kind, states in model.site_types.items()
+        )
+    ):
+        raise ValueError("lattice_equilibrium_requires_all_site_state_grand_energies")
     splits = []
     rows = []
     for rule, rate in zip(model.rules, compiled.rates, strict=True):
         declaration = rule.local_balance
         splits.append(declaration.barrier_split if declaration else 0.5)
         row = {"rule_id": rule.id, "status": "undeclared", "barrier_split": splits[-1]}
+        if grand_energies is not None:
+            if declaration is None:
+                raise ValueError(f"lattice_equilibrium_requires_local_balance:{rule.id}")
+            change = math.fsum(
+                grand_energies[role.site_type][role.after]
+                - grand_energies[role.site_type][role.before]
+                for role in rule.roles
+            )
+            equilibrium_residual = (change - declaration.delta_omega_ev) / kbt
+            if (
+                not math.isfinite(equilibrium_residual)
+                or abs(equilibrium_residual) > thermo.log_ratio_tolerance
+            ):
+                raise ValueError(f"lattice_equilibrium_state_potential_mismatch:{rule.id}")
+            row["equilibrium_log_residual"] = equilibrium_residual
         if not (rate.forward and rate.reverse):
             if declaration is not None:
                 raise ValueError(f"local_balance_requires_two_positive_rates:{rule.id}")
@@ -210,5 +233,6 @@ def compile_interactions(model: Model, compiled: Compiled) -> Interactions | Non
             "log_ratio_tolerance": thermo.log_ratio_tolerance,
             "max_abs_log_residual": max(residuals, default=None),
             "rules": rows,
+            "equilibrium_state_function": "checked" if grand_energies is not None else "undeclared",
         },
     )

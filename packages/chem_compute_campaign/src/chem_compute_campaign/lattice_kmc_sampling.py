@@ -3,7 +3,7 @@
 import math
 from bisect import bisect_right
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import islice, pairwise
 from statistics import stdev
 
 from .kinetic_handoff import Input
@@ -103,6 +103,30 @@ class ReviewTolerance(Input):
     coverage: Positive
     pair_probability: Positive
     tof_per_site_s: Positive
+
+
+def exposure_report(model, tracked, trajectories, limit=None):
+    """Observed event counts and integrated propensities in the realized states."""
+    rows = []
+    for column, (rule, _, _) in islice(enumerate(tracked), limit):
+        expected = math.fsum(exposure[column] / len(trajectories) for exposure, _ in trajectories)
+        observed = sum(counts[2 * rule] + counts[2 * rule + 1] for _, counts in trajectories)
+        rows.append(
+            {
+                "rule_id": model.rules[rule].id,
+                "mean_integrated_propensity_events_per_replica": expected,
+                "observed_events": observed,
+                "zero_event_replica_count": sum(
+                    not (counts[2 * rule] or counts[2 * rule + 1]) for _, counts in trajectories
+                ),
+                "status": "observed"
+                if observed
+                else "exposed_without_event"
+                if expected
+                else "no_exposure",
+            }
+        )
+    return rows
 
 
 def compare_windows(previous, current, tolerances):
