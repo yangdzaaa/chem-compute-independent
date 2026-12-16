@@ -24,9 +24,9 @@ from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 SPECIALIZED_POLICY = "static-specialized-series.v1"
 _METHOD_TAGS = (
     "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
-    "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
+    "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
     "LASPH", "LREAL", "AEXX", "LDIPOL", "IDIPOL", "EFIELD", "LSORBIT",
-    "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF", "NUPDOWN",
+    "LNONCOLLINEAR", "SAXIS", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF", "NUPDOWN",
 )
 
 

@@ -561,12 +561,13 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
             assert np.linalg.det(entry["structure"]["lattice_angstrom"]) == pytest.approx(volume)
             directory = Path(args["workdir"]) / entry["key"]
             write_outputs(directory, entry)
-            (directory / "INCAR").write_text("ENCUT=400\nNSW=0; IBRION=-1\n")
+            (directory / "INCAR").write_text("ENCUT=400\nNSW=0; IBRION=-1\nLDAU=T; LDAUTYPE=2\n")
             (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
             # Third-order Birch-Murnaghan with V0=160 Å³, B0=0.5 eV/Å³ and B'=4.
             energy = -12 + 9 * 160 * 0.5 / 8 * ((160 / volume) ** (2 / 3) - 1) ** 2
             raw = (directory / "vasprun.xml").read_text().replace(">-12<", f">{energy:.12f}<")
-            raw = raw.replace("</parameters>", '<i name="ENCUT">400</i></parameters>')
+            raw = raw.replace("</parameters>", '<i name="ENCUT">400</i><i name="LDAU" type="logical">T</i>'
+                              '<i name="LDAUTYPE" type="int">2</i></parameters>')
             raw = raw.replace("</atominfo>", '<array name="atomtypes"><set><rc>'
                               '<c>2</c><c>Si</c><c>28</c><c>4</c><c>PAW_PBE Si</c>'
                               '</rc></set></array></atominfo>')
@@ -595,6 +596,19 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert hot["replay"]["hits"] == len(volumes)
         assert hot["replay"]["artifact_hash_bytes_read"] == 0
         assert hot["points"] == cold["points"]
+        point = Path(args["workdir"]) / "point-004"
+        incar, xml_out = point / "INCAR", point / "vasprun.xml"
+        original_incar, original_xml = incar.read_text(), xml_out.read_text()
+        incar.write_text(original_incar.replace("LDAUTYPE=2", "LDAUTYPE=1"))
+        xml_out.write_text(original_xml.replace('name="LDAUTYPE" type="int">2', 'name="LDAUTYPE" type="int">1'))
+        mixed_u = review("acceptance", reuse_observations=True, workers=2)
+        assert mixed_u["status"] == "needs_attention"
+        assert "LDAUTYPE" in mixed_u["details"]["differing_settings"]
+        assert ["point-004"] in mixed_u["details"]["comparable_point_groups"]
+        assert mixed_u["replay"]["hits"] == len(volumes) - 1
+        incar.write_text(original_incar)
+        xml_out.write_text(original_xml)
+        assert review("acceptance", reuse_observations=True)["details"] == hot["details"]
         process.kill()
         process.wait()
         process = start_mcp_server("compute", env_overrides=env)
