@@ -840,3 +840,33 @@ def test_potential_grid_resolves_once_and_binds_forward_network(problem):
     rejected = evaluate_kinetics(problem, zeros, condition_ids=["withheld"])
     assert rejected["status"] == "invalid_input"
     assert "potential_outside_sampled_grid" in rejected["error"]["message"]
+
+
+def test_batch_repeated_conditions_resume_to_identical_fit(problem):
+    problem["settings"].update(starts=1, cross_validate=False)
+    low = problem["conditions"][0]
+    repeats = [dict(deepcopy(low), id=f"replica-{i}") for i in range(10)]
+    unreplicated = evaluate_kinetics(problem, TRUTH)
+    problem["conditions"].extend(repeats)
+    replicated = evaluate_kinetics(problem, TRUTH)
+    assert replicated["forward_solves"] == unreplicated["forward_solves"]
+    assert replicated["reused_forward_solves"] == len(repeats)
+    assert replicated["evaluation"]["metrics"]["n_observations"] == (
+        unreplicated["evaluation"]["metrics"]["n_observations"] + 2 * len(repeats)
+    )
+
+    cold = fit_kinetics(problem)
+    assert cold["status"] == "converged", cold
+    checkpoint = None
+    solved = 0
+    for _ in range(cold["forward_solves"] // 3 + 2):
+        resumed = fit_kinetics(problem, max_forward_solves=3, checkpoint=checkpoint)
+        solved += resumed["forward_solves"]
+        if resumed["status"] != "paused":
+            break
+        assert resumed["forward_solves"] == 3
+        checkpoint = json.loads(json.dumps(resumed["checkpoint"], sort_keys=True))
+    assert resumed["status"] == "converged", resumed
+    assert solved == cold["forward_solves"] == resumed["total_committed_forward_solves"]
+    assert resumed["parameter_values_ev"] == cold["parameter_values_ev"]
+    assert resumed["independent_validation"] == cold["independent_validation"]
