@@ -26,6 +26,26 @@ def document():
     }, engine="orca", source={"sha256": "a" * 64, "segment_index": 0})
 
 
+@pytest.mark.parametrize("shape", ["gaussian", "lorentzian"])
+def test_dense_spectrum_preserves_unit_area_kernel_and_reference_values(shape):
+    import math
+
+    from chem_compute_core.molecular_analysis import spectrum
+
+    frequencies = list(range(100, 600, 2))
+    strengths = [i % 7 for i in range(len(frequencies))]
+    doc = {"analysis_id": "dense-analytic", "data": {"vibfreqs": frequencies, "vibirs": strengths}}
+    fwhm = 15
+    result = spectrum(doc, kind="ir", fwhm=fwhm, peak_shape=shape, samples=4097)
+    for point in result["points"][::311]:
+        delta = [(point["x"] - center) / fwhm for center in frequencies]
+        if shape == "gaussian":
+            kernel = [math.sqrt(4 * math.log(2) / math.pi) / fwhm * math.exp(-4 * math.log(2) * d * d) for d in delta]
+        else:
+            kernel = [2 / (math.pi * fwhm) / (1 + 4 * d * d) for d in delta]
+        assert point["y"] == pytest.approx(math.fsum(w * k for w, k in zip(strengths, kernel, strict=True)))
+
+
 def test_uv_vis_missing_oscillator_dark_state_and_energy_wavelength_view(document):
     ev = molecular.spectrum(document, kind="uv_vis", fwhm=.1, bounds=[.1, 10], samples=100001)
     integral = np.trapezoid([p["y"] for p in ev["points"]], [p["x"] for p in ev["points"]])

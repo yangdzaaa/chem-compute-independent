@@ -183,11 +183,23 @@ def spectrum(document: dict[str, Any], *, kind: str, fwhm: float,
     x = np.linspace(low, high, samples)
     evaluated = EV_NM / x if kind == "uv_vis" and axis == "nm" else x
     y = np.zeros(samples)
+    delta = np.empty_like(evaluated)
+    gaussian = peak_shape == "gaussian"
+    kernel_scale = math.sqrt(4 * math.log(2) / math.pi) / fwhm if gaussian else 2 / (math.pi * fwhm)
     for center, row in zip(centers, sticks, strict=True):
-        delta = (evaluated - center) / fwhm
-        kernel = (math.sqrt(4 * math.log(2) / math.pi) / fwhm * np.exp(-4 * math.log(2) * delta**2)
-            if peak_shape == "gaussian" else 2 / (math.pi * fwhm) / (1 + 4 * delta**2))
-        y += row["weight"] * kernel
+        np.subtract(evaluated, center, out=delta)
+        np.divide(delta, fwhm, out=delta)
+        np.square(delta, out=delta)
+        if gaussian:
+            np.multiply(delta, -4 * math.log(2), out=delta)
+            np.exp(delta, out=delta)
+            np.multiply(delta, kernel_scale, out=delta)
+        else:
+            np.multiply(delta, 4, out=delta)
+            np.add(delta, 1, out=delta)
+            np.divide(kernel_scale, delta, out=delta)
+        np.multiply(delta, row["weight"], out=delta)
+        np.add(y, delta, out=y)
         row["x"] = EV_NM / center if kind == "uv_vis" and axis == "nm" else center
     wavelength_view = None
     if kind == "uv_vis" and axis == "nm":

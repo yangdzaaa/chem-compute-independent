@@ -802,6 +802,65 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
             process.wait(timeout=10)
 
 
+def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from openpyxl import load_workbook
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "vib.log").write_text(
+        "#p B3LYP/def2-SVP Freq=Raman\n Frequencies -- 1000 1200\n IR Inten -- 5 7\n"
+        " Raman Activ -- 8 9\n Normal termination of Gaussian\n"
+    )
+    (project / "visible.out").write_text(ORCA_UV)
+    (project / "magnetic.log").write_text(GAUSS)
+    (project / "magnetic.out").write_text(ORCA)
+    tool = "visualization_molecular_analysis"
+    request = skill_example("chem-gaussian-real-compute-runbook", tool, case="five_spectra")
+    args = request["arguments"]
+    args["project_root"] = str(project)
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"))
+    for reused in (0, 5):
+        process = start_mcp_server("compute", env_overrides=env)
+        try:
+            initialize_mcp(process)
+            assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+            schema = call_mcp_tool(process, "chem_compute_list_tools", {
+                "server": "visualization", "tool": tool, "detail": "full",
+            }, 3)["tools"][0]["inputSchema"]
+            validate(args, schema)
+
+            def run(number, arguments=args, *, process=process):
+                return call_mcp_tool(process, "chem_compute_call_tool", dict(request, arguments=arguments), number)["result"]
+
+            report = run(4)["result"]
+            assert report["reused_spectra"] == reused
+            assert report["parsed_segments"] == 4
+            assert [row["status"] for row in report["rows"]] == ["available"] * 5, report["rows"]
+            assert [row["x_unit"] for row in report["rows"]] == ["cm^-1", "cm^-1", "eV", "ppm", "mT"]
+            if reused:
+                export = dict(project_root=str(project), operation="export_data", format="xlsx",
+                              output_path="five.xlsx", document=report)
+                validate(export, schema)
+                assert run(5, export)["status"] == "exported"
+                book = load_workbook(project / "five.xlsx", read_only=True)
+                header, *rows = book["Spectra"].values
+                assert [row[header.index("x_unit")] for row in rows] == ["cm^-1", "cm^-1", "eV", "ppm", "mT"]
+                book.close()
+                magnetic = project / "magnetic.log"
+                before = magnetic.read_text()
+                magnetic.write_text(before.replace("Eigenvalues: 24.2 25.2 26.2", "Eigenvalues: 24.2 25.2 27.2"))
+                partial = run(6)["result"]
+                assert partial["reused_spectra"] == 4
+                assert partial["rows"][3]["reason"] == "shielding_trace_mismatch"
+                magnetic.write_text(before)
+                assert run(7)["result"]["analysis_id"] == report["analysis_id"]
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
     import math

@@ -289,3 +289,9 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 构象精修后可用独立频率输出做热化学。`reaction_free_energies` 中构象的 `path` 和 `segment_index` 指向频率段，`optimization={"path":"opt.log","segment_index":0,"max_rmsd_angstrom":0.001}` 指向完成的优化段。同一文件可选不同计算段。必要时在 `optimization.atom_map` 按频率原子顺序列出零基优化源行。高精度 `single_point.atom_map` 同样按目标原子顺序列出零基单点源行。`candidate_id` 对照频率或合并日志所印标题。`reference="1M"` 要求来源输出的压力与该温度下理想气体等效压力一致。若输出为 1 atm，设 `reference="1atm"` 并按目标标准态换算。
 
 在 `spectra_batch` 的 `parameters.comparisons` 提供 `left`、`right`（零基光谱位置）、`pairs`（XLSX Sticks 表的零基索引）和 `assignment_evidence`。仅计算同类、同轴已配对谱线的位移，可用 `max_abs_delta` 检查阈值。Multiwfn `family="crosscheck"` 用 `parameters.detail="compact"` 看电荷求和、轨道网格范数、RDG 映射和产物摘要，回查原子细项用 `full`。
+
+独立光谱批次可设 `cache_projections=true`，按源摘要和展宽设置复用网格。重新调用仍核对谱线、参考及实验匹配。改动一份输出只重算其受影响的谱，缓存异常时按 `reused_spectra` 检查重建结果。
+
+```json mcp=visualization_molecular_analysis case=five_spectra
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"cache_projections":true,"detail":"compact","sources":[{"engine":"gaussian","path":"vib.log","method":"B3LYP","basis":"def2-SVP","kind":"ir","fwhm":10},{"engine":"gaussian","path":"vib.log","method":"B3LYP","basis":"def2-SVP","kind":"raman","fwhm":10,"options":{"temperature_k":298.15,"laser_wavelength_nm":532,"activity_convention":"static"}},{"engine":"orca","path":"visible.out","method":"B3LYP","basis":"def2-SVP","kind":"uv_vis","fwhm":0.1},{"engine":"gaussian","path":"magnetic.log","method":"B3LYP","basis":"def2-SVP","kind":"nmr","fwhm":0.1,"element":"H","reference_name":"TMS","reference_ppm":31,"reference_method":"B3LYP","reference_basis":"def2-SVP"},{"engine":"orca","path":"magnetic.out","method":"B3LYP","basis":"def2-SVP","kind":"epr","fwhm":0.1,"microwave_ghz":9.5}]}}}
+```

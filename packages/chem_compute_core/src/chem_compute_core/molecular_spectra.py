@@ -584,6 +584,7 @@ def weighted_spectrum(request, rows, read):
 def batch(p, source, readers, *, cached_projection=None):
     cache = {}
     snapshots = {}
+    samples = {}
     projections = {}
     rows = []
     tracks = {}
@@ -628,7 +629,10 @@ def batch(p, source, readers, *, cached_projection=None):
                     r"(?<![\w+-])" + re.escape(s[field]) + r"(?![\w+-])", route, re.I
                 ):
                     raise ValueError("method_or_basis_not_confirmed")
-            sampled, scope = select_sample(text, segment, s, kind)
+            sample_key = (*key, kind, identity(s.get("sample_index")))
+            if sample_key not in samples:
+                samples[sample_key] = select_sample(text, segment, s, kind)
+            sampled, scope = samples[sample_key]
             row.update(scope)
             if not gaussian and kind in ("ir", "raman") and scope["sample_count"] != 1:
                 raise ValueError("ambiguous_orca_vibration_blocks")
