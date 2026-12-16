@@ -86,6 +86,19 @@ def _jsonable(value):
     return str(value) if isinstance(value, Path) else value
 
 
+def material_identity(value):
+    """Retain content revisions and scientific settings without temporary paths."""
+    if isinstance(value, dict):
+        return {
+            key: material_identity(item)
+            for key, item in value.items()
+            if key not in {"path", "sourcePath"}
+        }
+    if isinstance(value, list):
+        return [material_identity(item) for item in value]
+    return value
+
+
 def run(request: dict[str, Any], *, workspace: Path, executable: str | None = None) -> dict[str, Any]:
     configured = request.get("_backend_identity") or backend_identity(executable)
     if not configured["configured"]:
@@ -102,22 +115,16 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         raise ValueError("explicit_multiwfn_threads_and_memory_budget_required")
     context = dict(source.get("context") or {})
     binary_sha256, settings_sha256 = configured["binary_sha256"], configured["settings_sha256"]
-    def material_identity(value):
-        if isinstance(value, dict):
-            return {key: material_identity(item) for key, item in value.items() if key not in {"path", "sourcePath"}}
-        if isinstance(value, list):
-            return [material_identity(item) for item in value]
-        return value
-
     analysis_id = "analysis." + identity([family, operation,
-        material_identity(source), parameters,
+        material_identity(source), material_identity(parameters),
+        material_identity(request.get("analysis_parameters") or {}),
         resources, binary_sha256, settings_sha256,
-        {key: value.get("revision") if isinstance(value, dict) else value for key, value in request.get("companions", {}).items()}])
+        material_identity(request.get("companions") or {})])
     context.update(sourceId=context.get("sourceId", "source." + source.get("sourceRevision", "")[:16]),
         sourceRevision=source.get("sourceRevision", context.get("sourceRevision")),
         generation=context.get("generation", 0), sourceFrameIndex=context.get("sourceFrameIndex", 0))
     context.setdefault("jobIndex", None)
-    stamp = {**context, "analysisId": analysis_id, "requestId": "request." + identity(parameters)[:20]}
+    stamp = {**context, "analysisId": analysis_id, "requestId": "request." + identity(material_identity(parameters))[:20]}
     source = {**source, "context": context}
     source.setdefault("sourceId", context["sourceId"])
     if family == "grid" and source.get("kind") == "wavefunction":
