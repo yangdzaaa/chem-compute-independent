@@ -173,7 +173,7 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _charge_envelope(rows, scan, refs):
+def _charge_envelope(rows, scan, refs, root: Path):
     gap = scan["band_gap_ev"]
     if (not 0 < gap < math.inf or not scan["band_edge_ref"].strip()
             or not 0 <= refs["fermi_level_ev"] <= gap):
@@ -205,6 +205,7 @@ def _charge_envelope(rows, scan, refs):
     evidence = scan.get("band_edge_evidence")
     if evidence:
         _check_defect_band_edges(rows, evidence, refs["pristine_directory"], gap, refs["valence_band_max_ev"])
+    dielectric = _defect_dielectric_reference(root, scan["dielectric_reference"]) if "dielectric_reference" in scan else None
     hull = []
     for line in sorted(lines, key=lambda r: -r["q"]):
         while hull:
@@ -250,7 +251,31 @@ def _charge_envelope(rows, scan, refs):
                 bounds_scope="declared_phase_region" if phases else "independent_intervals_no_phase_diagram",
                 band_edge_evidence_status="matched_pristine_eigenval" if evidence else "declared_reference",
                 correction_evidence_status="declared_external_terms",
+                **({"dielectric_reference": dielectric} if dielectric is not None else {}),
                 correction_verified=False)
+
+
+def _defect_dielectric_reference(root: Path, spec: JsonDict) -> JsonDict:
+    import numpy as np
+
+    from servers.vasp_convergence import vasp_parse_vasprun
+
+    relative = Path(spec["path"])
+    path = (root / relative).resolve()
+    if relative.is_absolute() or not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("defect_dielectric_xml_required_under_workdir")
+    parsed = vasp_parse_vasprun({"path": str(path), "ionic_steps": []})
+    report = parsed.get("dfpt_dielectric", {})
+    if report.get("source_sha256") != spec["source_sha256"] or report.get("status") != "review":
+        raise ValueError("defect_dielectric_response_unverified")
+    field = {"ion_clamped": "electronic_tensor", "electronic_plus_ionic": "static_tensor"}[spec["response"]]
+    if field not in report:
+        raise ValueError("defect_dielectric_response_component_missing")
+    tensor = np.asarray(spec["tensor_used"])
+    if tensor.shape != (3, 3) or not np.allclose(tensor, report[field], atol=spec["absolute_tolerance"], rtol=0):
+        raise ValueError("defect_dielectric_tensor_mismatch")
+    return {"path": str(path), "source_sha256": spec["source_sha256"], "response": spec["response"],
+            "tensor": report[field], "unit": report["unit"], "status": "matches_declared_tensor"}
 
 
 def _check_defect_band_edges(rows, evidence, pristine_directory, gap, vbm):
@@ -475,7 +500,7 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
             batch["reused_labels"] = [row["label"] for row,hit in evaluated if hit]
         if scan and not retry and shared.get("mode", "acceptance") == "acceptance":
             try:
-                batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])
+                batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"], base)
             except (KeyError, ValueError, TypeError) as exc:
                 batch.update(status="needs_attention", blockers=[str(exc)])
         if (compare or axes) and not retry:

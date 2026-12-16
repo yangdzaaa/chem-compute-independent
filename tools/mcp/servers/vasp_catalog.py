@@ -448,6 +448,22 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                                 },
                                 "required": ["eigenval_sha256", "pristine_outcar_sha256", "occupancy_cutoff", "tolerance_ev"],
                             },
+                            "dielectric_reference": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Check the dimensionless dielectric tensor declared for the external correction against a reviewed local DFPT XML.",
+                                "properties": {
+                                    "path": {"type": "string", "minLength": 1},
+                                    "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                                    "response": {"enum": ["ion_clamped", "electronic_plus_ionic"]},
+                                    "tensor_used": {
+                                        "type": "array", "minItems": 3, "maxItems": 3,
+                                        "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                  "items": {"type": "number"}},
+                                    },
+                                    "absolute_tolerance": {"type": "number", "minimum": 0},
+                                },
+                                "required": ["path", "source_sha256", "response", "tensor_used", "absolute_tolerance"],
+                            },
                             "phase_constraints": {
                                 "type": "array", "minItems": 1, "maxItems": 128,
                                 "description": "Each competing phase requires sum(coefficients * chemical potentials) <= upper_ev.",

@@ -827,6 +827,24 @@ def test_charge_envelope_stdio(tmp_path, route, public_vasp_route):
     assert verified()["blockers"] == ["defect_pristine_band_edges_mismatch:plus"]
     scan["band_gap_ev"] = 2
     assert verified()["charge_envelope"] == review
+    xml = ("<modeling><parameters><i name='LEPSILON'>T</i></parameters><calculation>"
+           "<varray name='epsilon'><v>4 0 0</v><v>0 5 0</v><v>0 0 6</v></varray>"
+           "<varray name='epsilon_ion'><v>1 0 0</v><v>0 2 0</v><v>0 0 3</v></varray>"
+           "</calculation></modeling>")
+    (tmp_path / "vasprun.xml").write_text(xml)
+    dielectric = {
+        **example["arguments"]["charge_scan"]["dielectric_reference"],
+        "source_sha256": hashlib.sha256(xml.encode()).hexdigest(),
+    }
+    scan["dielectric_reference"] = dielectric
+    response = verified()["charge_envelope"]["dielectric_reference"]
+    assert response["status"] == "matches_declared_tensor"
+    assert response["tensor"] == [[5, 0, 0], [0, 7, 0], [0, 0, 9]]
+    dielectric["response"] = "ion_clamped"
+    assert verified()["blockers"] == ["defect_dielectric_tensor_mismatch"]
+    dielectric["response"] = "electronic_plus_ionic"
+    assert verified()["charge_envelope"]["dielectric_reference"] == response
+    del scan["dielectric_reference"]
     del scan["band_edge_evidence"]
     del scan["phase_constraints"]
     scan["chemical_bounds_ev"]["H"] = [-1,0]
