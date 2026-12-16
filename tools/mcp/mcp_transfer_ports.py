@@ -57,7 +57,11 @@ with open(path, "wb") as output:
             block = client.stdout.read1(min(65536, limit))
             if not block:
                 break
-            output.write(block)
+            try:
+                output.write(block)
+            except OSError:
+                client.kill()
+                raise
             limit -= len(block)
         if not limit and client.stdout.read1(1):
             client.kill()

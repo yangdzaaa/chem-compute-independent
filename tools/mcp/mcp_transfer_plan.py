@@ -366,6 +366,8 @@ def _repair_staged_ranges(stage, target, root, snapshot, advertised, executor, r
                 received += len(data)
                 if response.get("failure_class") == "permission":
                     raise PermissionError("range_transfer_permission_denied")
+                if response.get("failure_class") == "local_storage_exhausted":
+                    raise OSError(errno.ENOSPC, "range_transfer_storage_exhausted")
                 if response.get("failure_class") == "timeout":
                     # Keep untouched suffix blocks for the next verified repair.
                     raise TimeoutError("range_transfer_deadline_exceeded")
@@ -773,7 +775,11 @@ def _collect(
                 except (OSError, ValueError) as exc:
                     result = {
                         "status": "blocked",
-                        "failure_class": "file_io_failed",
+                        "failure_class": (
+                            "local_storage_exhausted"
+                            if getattr(exc, "errno", None) in {errno.ENOSPC, errno.EDQUOT}
+                            else "file_io_failed"
+                        ),
                         "error": type(exc).__name__,
                     }
             summary["bytes_received"] += result.get("bytes_received") or 0

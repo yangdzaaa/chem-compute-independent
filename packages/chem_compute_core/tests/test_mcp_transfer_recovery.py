@@ -223,7 +223,8 @@ def test_truncated_batch_frame_and_source_change_isolate_files(monkeypatch, tmp_
 
 @pytest.mark.skipif(os.name != "posix", reason="local Bash and pinned publication")
 @pytest.mark.parametrize(
-    "source_edit", ["unchanged", "replace", "truncate", "range_disconnect", "range_permission"]
+    "source_edit",
+    ["unchanged", "replace", "truncate", "range_disconnect", "range_permission", "range_enospc"],
 )
 def test_batched_file_recovery_skill_repairs_only_damaged_block(
     transfer_stdio_fixture, tmp_path, source_edit
@@ -283,14 +284,21 @@ def test_batched_file_recovery_skill_repairs_only_damaged_block(
                 stream.truncate(len(expected))
         if source_edit == "range_disconnect":
             (tmp_path / "fail-range").touch()
-        if source_edit == "range_permission":
-            (tmp_path / "deny-range").touch()
+        if source_edit in {"range_permission", "range_enospc"}:
+            failure = (
+                "permission" if source_edit == "range_permission" else "local_storage_exhausted"
+            )
+            injected = tmp_path / (
+                "deny-range" if source_edit == "range_permission" else "full-range"
+            )
+            injected.touch()
             denied = call_mcp_tool(second, calls, request, 2)["result"]
             assert denied["status"] == "partial"
-            assert denied["failures"][0]["failure_class"] == "permission"
+            assert denied["failures"][0]["failure_class"] == failure
             assert denied["transfer_summary"]["transport_attempts"] == 0
             assert not (local / "vasprun.xml").exists()
-            (tmp_path / "deny-range").unlink()
+            assert stage.stat().st_size == len(original)
+            injected.unlink()
         recovered = call_mcp_tool(second, calls, request, 1)["result"]
         assert recovered["status"] == "completed", recovered.get("failures")
         summary = recovered["transfer_summary"]
@@ -412,6 +420,8 @@ def transfer_stdio_fixture(tmp_path):
         "            sys.stderr.write('Connection reset by fixture peer port 22\\n'); sys.exit(255)\n"
         "        if (home / 'deny-range').exists() and len(program) > 4 and 'def _emit_range' in program[4]:\n"
         "            sys.stderr.write('Permission denied\\n'); sys.exit(1)\n"
+        "        if (home / 'full-range').exists() and len(program) > 4 and 'def _emit_range' in program[4]:\n"
+        "            sys.stderr.write('No space left on device\\n'); sys.exit(1)\n"
         "        if program[:4] == ['exec', 'python3', '-I', '-c'] and (home / 'stall-inline-port').exists():\n"
         "            import json, socket\n"
         "            if 'shared.log' in json.loads(program[-1]):\n"

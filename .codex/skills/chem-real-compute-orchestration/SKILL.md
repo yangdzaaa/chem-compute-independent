@@ -558,6 +558,8 @@ For project VASP collection, `timeout_seconds` covers path probes, transfers and
 
 The transfer call shares one private SSH connection across source probes, SFTP and guarded range reads on POSIX. The transfer budget reserves time for closing this connection. If the MCP process exits abruptly, OpenSSH closes the private master after its five-second idle limit.
 
+When a range repair times out or reports `permission` or `local_storage_exhausted`, the staged file is retained for another verified attempt. Free space or restore file access before retrying a storage or permission failure.
+
 This conditional page example uses a placeholder digest. Replace it with the previous response's `page_sha256`.
 
 ```json mcp=remote_transfer_get case=conditional_collection_page
