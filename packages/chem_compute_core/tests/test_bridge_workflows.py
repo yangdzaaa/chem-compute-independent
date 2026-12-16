@@ -1806,7 +1806,12 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         )
         short = deepcopy(spatial)
         short["handoff"]["options"]["event_budget"] = 1
-        durable["items"] = [short, mean, parent, molecule]
+        controls = (
+            [dict(observation(f"resume-unrelated-{i}"), system_ref=system_ref) for i in range(1079)]
+            if mode == "xtc"
+            else []
+        )
+        durable.update(items=[short, mean, parent, molecule, *controls], summary_limit=8)
         paused = call_mcp_tool(process, call, dict(task=durable), 10)
         assert paused["pending"] == 1 and paused["failed"] == 0
         token = paused["snapshot_token"]
@@ -1818,6 +1823,8 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
             11,
         )
         assert resumed["status"] == "ok", resumed["details"]["spatial"].get("caveats")
+        assert resumed["reused"] >= len(controls)
+        assert resumed["solver_invocations"] <= 3
         assert (
             resumed["details"]["spatial"]["required_followups"][0]["mean_field_comparison"]
             == compared

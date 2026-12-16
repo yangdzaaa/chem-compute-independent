@@ -58,7 +58,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v18", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v19", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
         self.previous = None
         self.unavailable_ids = set()
@@ -85,17 +85,20 @@ class Snapshot:
         manifest = self.manifest
         if (
             manifest is None
-            or task.keys() & {"items", "resume_ids", "retry_ids", "timeout_s"}
+            or task.keys() & {"items", "timeout_s"}
             or task.get("refresh", False) is not False
         ):
             return False
         changed, removed, details = (
             task.get(key, []) for key in ("changes", "removed_ids", "detail_ids")
         )
+        resumed, retried = (task.get(key, []) for key in ("resume_ids", "retry_ids"))
         if (
             "changes" not in task
-            or not all(isinstance(value, list) for value in (changed, removed, details))
-            or not all(isinstance(key, str) for key in [*removed, *details])
+            or not all(
+                isinstance(value, list) for value in (changed, removed, details, resumed, retried)
+            )
+            or not all(isinstance(key, str) for key in [*removed, *details, *resumed, *retried])
         ):
             return False
         updates = {}
@@ -109,7 +112,7 @@ class Snapshot:
         if len(updates) != len(changed):
             return False
         known = set(manifest["task_ids"])
-        stack = list(updates) + removed + manifest["replay_ids"]
+        stack = [*updates, *removed, *resumed, *retried, *manifest["replay_ids"]]
         selected = set(stack)
         children = manifest["children"]
         for key in stack:
@@ -132,12 +135,16 @@ class Snapshot:
             return False
         self._record_cache = {}
         index = self._read_indices(manifest, sorted({self._shard_id(key) for key in selected}))
-        records = self._load_records(selected)
+        records = self._load_records(selected, recover=True)
+        missing_shards = self._missing_shards(self.shards, manifest["shards"])
+        missing_index = self._read_indices(manifest, sorted(missing_shards))
+        unavailable = missing_index.keys() if missing_index is not None else set()
         if (
             index is None
             or not selected <= index.keys()
-            or records is None
-            or self._missing_shards(self.shards, manifest["shards"])
+            or missing_index is None
+            or not unavailable <= (set(updates) | set(removed))
+            or selected - records.keys() != unavailable
             or self._missing_shards(self.indices, manifest["indices"])
         ):
             self._record_cache = None
@@ -145,6 +152,7 @@ class Snapshot:
         for key, record in records.items():
             record["summary"] = index[key][0]
         self.previous = records
+        self.unavailable_ids = set(unavailable)
         self.untouched = untouched
         return True
 
@@ -486,7 +494,6 @@ class Snapshot:
         if baseline is self.manifest:
             return [], []
         current = self.manifest
-        rows, prior = set(current["task_ids"]), set(baseline["task_ids"])
         shards = sorted(
             shard
             for shard, digest in current["indices"].items()
@@ -495,10 +502,10 @@ class Snapshot:
         before, after = self._read_indices(baseline, shards), self._read_indices(current, shards)
         if before is None or after is None:
             raise ValueError("snapshot_index_shard_unavailable_resend_full_items")
-        changes = (rows - prior) | {
-            key for key, pair in after.items() if key in prior and before.get(key) != pair
-        }
-        return sorted(changes), sorted(prior - rows)
+        changes = sorted(key for key, pair in after.items() if before.get(key) != pair)
+        old_ids, new_ids = baseline["task_ids"], current["task_ids"]
+        removed = sorted(set(old_ids).difference(new_ids)) if old_ids != new_ids else []
+        return changes, removed
 
     def items(self, task):
         if "items" in task:
@@ -639,7 +646,10 @@ class Snapshot:
                 children[parent].append(key)
             for path in _recorded_md_paths(record):
                 md_sources[path].append(key)
-        dirty.update(self._shard_id(key) for key in previous.keys() - self.records.keys())
+        dirty.update(
+            self._shard_id(key)
+            for key in (previous.keys() | self.unavailable_ids) - self.records.keys()
+        )
         shards, indices = {}, {}
         if self.untouched:
             inherited = self._read_indices(self.manifest, sorted(dirty))

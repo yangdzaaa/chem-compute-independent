@@ -578,7 +578,7 @@ def test_snapshot_solver_revision_cannot_replay_old_result(batch, tmp_path):
     token = batch(items=items)["snapshot_token"]
     manifest = next(tmp_path.rglob(f"{token}.json"))
     old = json.loads(manifest.read_bytes())
-    old["scope"][0] = "bridge.v17"
+    old["scope"][0] = "bridge.v18"
     raw = json.dumps(old, separators=(",", ":")).encode()
     old_token = sha256(raw).hexdigest()
     old_path = manifest.with_name(old_token + ".json")
@@ -591,6 +591,43 @@ def test_snapshot_solver_revision_cannot_replay_old_result(batch, tmp_path):
     assert rebuilt["baseline"] == "unavailable"
     assert rebuilt["snapshot_token"] == token and rebuilt["solver_invocations"] == 2
     assert old_path.read_bytes() == raw
+
+
+def test_corrupt_detail_repair_decodes_only_affected_shard(batch, tmp_path, monkeypatch):
+    import json
+    import zlib
+    from hashlib import sha256
+
+    originals = [item(str(i)) for i in range(1079)]
+    baseline = batch(items=originals)
+    token = baseline["snapshot_token"]
+    path = next(tmp_path.rglob(f"{token}.json"))
+    manifest = json.loads(path.read_bytes())
+    group = sha256(b"0").hexdigest()[0]
+    record = path.parent / "records" / f"{manifest['shards'][group]}.json"
+    damaged = json.loads(zlib.decompress(record.read_bytes()))["records"]
+    record.write_bytes(b"incomplete")
+    replacement = [entry["item"] for entry in damaged.values()]
+    rejected = batch(since_token=token, changes=replacement[1:])
+    assert rejected["caveats"] == ["snapshot_shard_recovery_requires_missing_inputs"]
+
+    decode = zlib.decompress
+    decoded = []
+
+    def observe(raw):
+        data = decode(raw)
+        decoded.append(set(json.loads(data)))
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zlib, "decompress", observe)
+        restored = batch(since_token=token, changes=replacement)
+    assert restored["baseline"] == "restored"
+    assert restored["snapshot_token"] == token
+    assert restored["solver_invocations"] == len(replacement)
+    assert restored["reused"] == 1079 - len(replacement)
+    assert not any("records" in table for table in decoded)
+    assert len(decoded) == 1
 
 
 def test_damaged_index_preserves_unrelated_reads_and_requires_full_repair(batch, tmp_path):
@@ -655,6 +692,9 @@ def test_retry_only_selected_failure_and_dependencies(batch):
 
 
 def test_checkpoint_survives_multiple_failed_retries(tmp_path, monkeypatch):
+    import json
+    import zlib
+
     from chem_compute_campaign.handoff_batch import replay
 
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
@@ -685,19 +725,35 @@ def test_checkpoint_survives_multiple_failed_retries(tmp_path, monkeypatch):
     def run(**kw):
         return replay(options | kw, solve)
 
-    initial = run(items=[child, parent, item("other")])
+    originals = [item(f"other-{index}") for index in range(1079)]
+    initial = run(items=[child, parent, *originals])
     token = initial["snapshot_token"]
     fail = True
     for _ in range(2):
         stalled = run(since_token=token, changes=[], resume_ids=["fit"])
-        assert stalled["pending"] == 1 and stalled["reused"] == 2
+        assert stalled["pending"] == 1 and stalled["reused"] == len(originals) + 1
         token = stalled["snapshot_token"]
     changed = run(since_token=token, changes=[item("source", 3.0)], resume_ids=["fit"])
     assert changed["failed"] == 1
     assert changed["rows"][-1]["reason"] == "resume_checkpoint_dependencies_changed"
     fail = False
-    restored = run(since_token=changed["snapshot_token"], changes=[parent], resume_ids=["fit"])
-    assert restored["status"] == "ok" and restored["reused"] == 1
+    decode = zlib.decompress
+    decoded = set()
+
+    def observe(raw):
+        data = decode(raw)
+        table = json.loads(data)
+        if "records" in table:
+            decoded.add(table["id"])
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zlib, "decompress", observe)
+        restored = run(since_token=changed["snapshot_token"], changes=[parent], resume_ids=["fit"])
+    assert restored["status"] == "ok" and restored["reused"] == len(originals)
+    assert len(decoded) <= 2
+    reference = run(items=[child, parent, *originals], since_token=restored["snapshot_token"])
+    assert reference["snapshot_token"] == restored["snapshot_token"]
 
 
 def test_bound_system_blocks_only_unrelated_component(batch):
