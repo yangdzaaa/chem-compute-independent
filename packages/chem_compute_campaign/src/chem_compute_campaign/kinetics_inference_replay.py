@@ -106,6 +106,17 @@ def forward_sample(entry, parameters, values, budget):
 
 def lattice_sample(mapping, forward, sample_id):
     document = mapping.document.model_dump(mode="json", exclude_none=True)
+    if mapping.independent_sample_streams:
+        namespace = int(digest([mapping.condition_id, forward["network_sha256"]])[:12], 16)
+        document["seeds"] = [
+            int(
+                np.random.SeedSequence([namespace, sample_id, seed]).generate_state(
+                    1, dtype=np.uint64
+                )[0]
+            )
+            % 2**53
+            for seed in document["seeds"]
+        ]
     document["network"] = dict(
         document=forward["network"],
         site_type_pools=mapping.site_type_pools,
@@ -114,7 +125,7 @@ def lattice_sample(mapping, forward, sample_id):
     )
     options = dict(
         event_budget=mapping.event_budget,
-        detail="compact",
+        detail="replicas",
         selectivity=mapping.selectivity.model_dump(mode="json"),
     )
     try:
@@ -123,6 +134,31 @@ def lattice_sample(mapping, forward, sample_id):
         return dict(status="lattice_mapping_or_rate_rejected", reason=str(exc))
     production = sampled["windows"]["production"]
     sel = production.get("selectivity") or {}
+    reversible = []
+    for rule in sampled["rates"]:
+        rates = [rule["forward_s_inv"], rule["reverse_s_inv"]]
+        upstream = rule["provenance"]["upstream_rate"]
+        activities = rule["provenance"]["reservoir_activities"]
+        if min(rates) <= 0:
+            reversible.append(dict(rule_id=rule["rule_id"], status="zero_effective_rate"))
+            continue
+        expected = math.log(upstream["forward_s_inv"]) - math.log(upstream["reverse_s_inv"])
+        expected += math.fsum(
+            (upstream["reactants"].get(name, 0) - upstream["products"].get(name, 0))
+            * math.log(activity)
+            for name, activity in activities.items()
+            if activity > 0
+        )
+        difference = math.log(rates[0]) - math.log(rates[1]) - expected
+        reversible.append(
+            dict(
+                rule_id=rule["rule_id"],
+                status="consistent_activity_fold"
+                if abs(difference) <= 1e-10
+                else "rate_ratio_mismatch",
+                log_ratio_residual=difference,
+            )
+        )
     receipt = dict(
         status=sampled["status"],
         production_window_s=[document["equilibration_s"], document["end_time_s"]],
@@ -130,6 +166,16 @@ def lattice_sample(mapping, forward, sample_id):
         chemistry=sampled["chemical_balance"],
         sampling_status=production["sampling_status"],
         scientific_qualification=sampled["scientific_qualification"],
+        normalization=sampled["normalization"],
+        rate_ratio_checks=reversible,
+        independent_sample_streams=mapping.independent_sample_streams,
+        replica_selectivity=[
+            dict(
+                seed=row["seed"],
+                selectivity=row.get("windows", {}).get("production", {}).get("selectivity"),
+            )
+            for row in sampled["replicas"]
+        ],
     )
     if sampled["status"] == "partial":
         receipt["resume_handoff"] = dict(
@@ -176,6 +222,7 @@ def summarize_samples(rows, level):
     series = {}
     selections = {}
     spatial = []
+    spatial_reports = {}
     for row in rows:
         for obs in row["forward"].get("observations", ()):
             series.setdefault(obs["id"], []).append(obs["predicted"])
@@ -185,6 +232,7 @@ def summarize_samples(rows, level):
         sel = lattice.get("selectivity", {})
         if lattice.get("status") == "complete" and sel.get("status") == "defined":
             spatial.append({p["reservoir"]: p["fraction"] for p in sel["products"]})
+            spatial_reports[row["forward"]["network_sha256"]] = lattice
     tail = (1 - level) / 2
     return dict(
         observables={
@@ -196,4 +244,36 @@ def summarize_samples(rows, level):
         },
         forward_product_rankings={key: ranking(rows) for key, rows in selections.items()},
         lattice_product_ranking=ranking(spatial) if spatial else None,
+        lattice_uncertainty=_lattice_uncertainty(list(spatial_reports.values())),
+    )
+
+
+def _lattice_uncertainty(reports):
+    if not reports:
+        return None
+    products = {}
+    independent = all(report["independent_sample_streams"] for report in reports)
+    for rows in zip(*(report["selectivity"]["products"] for report in reports), strict=True):
+        estimates = [row["fraction"] for row in rows]
+        errors = [row["standard_error"] for row in rows]
+        between = float(np.var(estimates, ddof=1)) if len(estimates) > 1 else None
+        within = float(np.mean(np.square(errors))) if all(x is not None for x in errors) else None
+        adjusted = (
+            max(0.0, between - within)
+            if independent and between is not None and within is not None
+            else None
+        )
+        products[rows[0]["reservoir"]] = dict(
+            variance_across_parameter_sample_estimates=between,
+            mean_conditional_replica_estimator_variance=within,
+            estimated_parameter_variance_after_mc_correction=adjusted,
+            mc_correction_truncated_at_zero=bool(adjusted == 0 and between < within)
+            if adjusted is not None
+            else None,
+        )
+    return dict(
+        distinct_completed_parameter_samples=len(reports),
+        independent_sample_streams=independent,
+        scope="descriptive_variance_of_net_selectivity_fractions",
+        products=products,
     )

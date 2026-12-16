@@ -14,6 +14,7 @@ another solve. Completed checkpoints support either result view on later calls.
 import json
 import math
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from inspect import getsource
@@ -24,6 +25,7 @@ from pydantic import ValidationError
 from scipy.optimize import least_squares
 from scipy.stats import chi2
 
+from .kinetics_inference_design import candidate_prediction, information_gain, prepare_candidate
 from .kinetics_inference_forward import (
     PredictionError,
     digest,
@@ -59,6 +61,7 @@ RUNTIME = {
             name: getsource(sys.modules[name])
             for name in (
                 __name__,
+                f"{__package__}.kinetics_inference_design",
                 f"{__package__}.kinetics_inference_forward",
                 f"{__package__}.kinetics_inference_inputs",
                 f"{__package__}.kinetics_inference_profiles",
@@ -203,6 +206,8 @@ def _assess(prepared, ids, parameters, values, budget):
                     if row.conversion
                     else row.observable.unit,
                     weighted_residual=residual,
+                    residual_in_reported_unit=prediction["predicted"] - row.value,
+                    residual_in_error_space=transformed - target,
                     effective_sigma=row.noise.mean_sigma,
                     valid_for_scoring=valid,
                 )
@@ -216,6 +221,13 @@ def _assess(prepared, ids, parameters, values, budget):
                 row["whitened_residual"] = residual
             out.update(status="steady_unresolved" if _steady_failures([out]) else "evaluated")
             out["metrics"] = _metrics(residuals)
+            if entry.error_factor is not None:
+                condition_number = float(np.linalg.cond(entry.error_factor) ** 2)
+                out["error_correlation"] = dict(
+                    status="near_singular" if condition_number >= 1e8 else "positive_definite",
+                    condition_number=condition_number if math.isfinite(condition_number) else None,
+                    whitened_order=[row["id"] for row in scoring_rows],
+                )
         except PredictionError as exc:
             out = dict(
                 condition_id=condition_id,
@@ -518,6 +530,116 @@ def _holdout_condition_intervals(entry, parameters, settings, values, matrix, bu
     return dict(status=result_status, observations=intervals)
 
 
+def _design_candidate(candidate, config, specification, training, baseline, cutoff, values, budget):
+    try:
+        entry, coordinates = prepare_candidate(candidate, config, specification, training)
+        parameters = specification.parameters
+        lower, upper = _bounds(parameters)
+        keys = set()
+
+        def solve(key, integrate):
+            if key not in keys and len(keys) >= config.max_forward_solves_per_candidate:
+                raise ValueError("candidate_forward_solve_limit_reached")
+            keys.add(key)
+            return budget.solve(key, integrate)
+
+        def response(offsets):
+            return candidate_prediction(entry, parameters, offsets, solve)
+
+        step = specification.settings.difference_step_ev
+        coarse = _jacobian(response, values, lower, upper, step) * (upper - lower)
+        fine = _jacobian(response, values, lower, upper, step / 2) * (upper - lower)
+        if np.any(
+            np.linalg.norm(coarse - fine, axis=0) > 1e-6 + 0.05 * np.linalg.norm(fine, axis=0)
+        ):
+            return dict(status="unstable_candidate_sensitivity", coordinates=coordinates)
+        return dict(
+            status="evaluated",
+            coordinates=coordinates,
+            forward_cases=len(keys),
+            reference_state=entry.network["steps"][0]["reference_state"],
+            potential_scale=(
+                entry.che_evidence["convention"]["potential_scale"]
+                if entry.che_evidence
+                else entry.potential_evidence["potential_scale"]
+                if entry.potential_evidence
+                else None
+            ),
+            **information_gain(baseline, fine, cutoff),
+        )
+    except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+        return dict(status="candidate_unresolved", reason=str(exc))
+
+
+def _experiment_design(specification, prepared, best, diagnostics, nearby, profiles, units, budget):
+    config = specification.settings.experiment_design
+    if config is None:
+        return dict(status="not_requested")
+    training = {
+        key: item.specification
+        for key, item in prepared.items()
+        if item.specification.partition == "training"
+    }
+    if len({candidate.id for candidate in config.candidates}) != len(config.candidates):
+        raise ValueError("duplicate_design_candidate_id")
+    if any(candidate.training_template not in training for candidate in config.candidates):
+        raise ValueError("design_requires_training_templates")
+    if (
+        best is None
+        or best["status"] != "converged"
+        or not diagnostics.get("step_stable")
+        or diagnostics["parameters_near_bounds"]
+        or (nearby and diagnostics["status"] != "rank_deficient")
+        or any(p["status"] == "lower_objective_found" for p in profiles)
+        or any(len(p.get("regions_ev", ())) > 1 for p in profiles)
+    ):
+        return dict(status="unresolved_local_design_anchor")
+    values = np.asarray(best["values_ev"])
+    lower, upper = _bounds(specification.parameters)
+    baseline = np.linalg.qr(
+        np.asarray(diagnostics["weighted_jacobian_per_ev"]) * (upper - lower), mode="r"
+    )
+    rows = [
+        dict(
+            id=candidate.id,
+            training_template=candidate.training_template,
+            **units.run(
+                f"design/{index}",
+                _design_candidate,
+                candidate,
+                config,
+                specification,
+                training,
+                baseline,
+                diagnostics["singular_value_cutoff"],
+                values,
+                budget,
+            ),
+        )
+        for index, candidate in enumerate(config.candidates)
+    ]
+
+    def score(row):
+        gain = row["log_determinant_gain"]
+        return (
+            -row["rank_gain"],
+            -(row["training_nullspace_information"] if gain is None else gain),
+            row["id"],
+        )
+
+    ranked = sorted((row for row in rows if row["status"] == "evaluated"), key=score)
+    return dict(
+        status="evaluated" if len(ranked) == len(rows) else "partial",
+        scope="local_linear_information_at_selected_training_fit",
+        ranking=[row["id"] for row in ranked],
+        candidates=rows,
+        baseline_rank=diagnostics["rank"],
+        global_identifiability_assessed=False,
+        holdout_used=False,
+        temperature_assumption="template_standard_state_energies_held_fixed",
+    )
+
+
 def _holdout_intervals(
     prepared, validation, parameters, settings, values, covariance, budget, units
 ):
@@ -630,12 +752,29 @@ def _bootstrap_replicate(prepared, training_groups, specification, best, trainin
                 targets[(result["condition_id"], row.id)] = (
                     predicted + deviation * row.noise.mean_sigma
                 )
-    estimate = _fit_start(
-        prepared, counts, cfg, parameters, best["values_ev"], budget, targets=targets
+    starts = [best["values_ev"]]
+    if cfg.bootstrap_starts > 1:
+        lower, upper = _bounds(parameters)
+        starts.extend(
+            rng.uniform(lower, upper, (cfg.bootstrap_starts - 1, len(parameters))).tolist()
+        )
+    attempts = [
+        _fit_start(prepared, counts, cfg, parameters, initial, budget, targets=targets)
+        for initial in starts
+    ]
+    selected = _best(attempts)
+    estimate = dict(selected or attempts[0])
+    if estimate["status"] == "converged":
+        if estimate["local_rank"] < len(parameters):
+            estimate["status"] = "rank_deficient"
+        elif _near_optima(attempts, selected, parameters):
+            estimate["status"] = "ambiguous_basin"
+    return dict(
+        index=index,
+        sampled_groups=sampled,
+        estimate=estimate,
+        attempted_start_statuses=[row["status"] for row in attempts],
     )
-    if estimate["status"] == "converged" and estimate["local_rank"] < len(parameters):
-        estimate["status"] = "rank_deficient"
-    return dict(index=index, sampled_groups=sampled, estimate=estimate)
 
 
 def _intervals(settings, replicates, diagnostics, parameters):
@@ -651,6 +790,8 @@ def _intervals(settings, replicates, diagnostics, parameters):
             status = "unavailable_without_full_local_rank"
         elif len(replicates) < requested:
             status = "incomplete"
+        elif count >= 10 and len({tuple(sample) for sample in samples}) < 2:
+            status = "degenerate_bootstrap_samples"
         elif count >= max(10, math.ceil(0.8 * requested)):
             edges = np.quantile(samples, [tail, 1 - tail], axis=0).T.tolist()
             intervals = dict(zip((p.id for p in parameters), edges, strict=True))
@@ -663,6 +804,25 @@ def _intervals(settings, replicates, diagnostics, parameters):
         completed=len(replicates),
         usable=count,
         expected_samples_per_tail=count * tail,
+        distinct_converged_parameter_vectors=len({tuple(sample) for sample in samples}),
+        failure_counts=dict(
+            Counter(
+                r["estimate"]["status"]
+                for r in replicates
+                if r["estimate"]["status"] != "converged"
+            )
+        ),
+        failure_fraction=(len(replicates) - count) / len(replicates) if replicates else None,
+        converged_boundary_count=sum(
+            any(r["estimate"]["optimizer"]["active_bounds"])
+            for r in replicates
+            if r["estimate"]["status"] == "converged"
+        ),
+        confidence_interpretation=(
+            "empirical_only_sparse_tails" if count * tail < 5 else "empirical_bootstrap_percentiles"
+        )
+        if status == "estimated"
+        else None,
         interval_ev=intervals,
         replicates=replicates,
         scope="conditional_on_model_noise_or_group_sampling_and_selected_basin",
@@ -714,6 +874,79 @@ def _fit_fold(prepared, training_groups, group, specification, sequence, budget,
         selected=selected,
         selected_local_rank=selected["local_rank"] if selected else None,
         validation=validation,
+    )
+
+
+def _fold_influence(fold, baseline, best, widths):
+    selected = fold["selected"]
+    if selected is None or selected["status"] != "converged":
+        return dict(status="refit_unresolved")
+    validation = fold["validation"]
+    baseline_metrics = [
+        row["metrics"]
+        for row in baseline["conditions"]
+        if row["group"] == fold["withheld_group"] and row.get("metrics")
+    ]
+    training_score = sum(row["chi_squared"] for row in baseline_metrics)
+    count = sum(row["n_observations"] for row in baseline_metrics)
+    score = validation["metrics"]
+    if not score or count != score["n_observations"] or validation["status"] != "complete":
+        return dict(status="matched_observations_unavailable")
+    delta = (np.asarray(selected["values_ev"]) - best["values_ev"]) / widths
+    return dict(
+        status="evaluated" if selected["local_rank"] == len(widths) else "refit_rank_deficient",
+        parameter_shift_box_fraction=delta.tolist(),
+        shift_norm=float(np.linalg.norm(delta)),
+        full_fit_in_sample_chi_squared=training_score,
+        withheld_prediction_chi_squared=score["chi_squared"],
+        chi_squared_change=score["chi_squared"] - training_score,
+    )
+
+
+def _systematic_bias(folds, validation):
+    sources = [("leave_group_out", fold["validation"]) for fold in folds]
+    sources.append(("independent_holdout", validation))
+    grouped = {}
+    for partition, assessment in sources:
+        for condition in (assessment or {}).get("conditions", ()):
+            for row in condition.get("observations", ()):
+                if not row["valid_for_scoring"]:
+                    continue
+                observation = row["observation"]
+                key = (
+                    partition,
+                    digest(observation["observable"]),
+                    observation["time"]["mode"],
+                    row["sigma_basis"],
+                    observation["noise"]["model"],
+                )
+                _, groups = grouped.setdefault(key, (observation["observable"], {}))
+                groups.setdefault(condition["group"], []).append(row["weighted_residual"])
+    reports = []
+    for (partition, _, mode, unit, error_model), (observable, groups) in grouped.items():
+        means = {group: math.fsum(rows) / len(rows) for group, rows in groups.items()}
+        warning = len(means) >= 3 and (
+            all(value >= 1 for value in means.values())
+            or all(value <= -1 for value in means.values())
+        )
+        reports.append(
+            dict(
+                source=partition,
+                observable=observable,
+                time_mode=mode,
+                sigma_basis=unit,
+                error_model=error_model,
+                n_groups=len(means),
+                mean_standardized_residual_by_group=means,
+                status="consistent_signed_bias"
+                if warning
+                else "no_screening_flag"
+                if len(means) >= 3
+                else "insufficient_groups",
+            )
+        )
+    return dict(
+        scope="descriptive_screen_requires_three_group_means_beyond_one_sigma", observations=reports
     )
 
 
@@ -1059,6 +1292,7 @@ def _result_view(result, output, units):
                 withheld_group=fold["withheld_group"],
                 status=fold["status"],
                 metrics=fold["validation"]["metrics"] if fold["validation"] else None,
+                influence=fold.get("influence"),
             )
             for fold in result["cross_validation"]
         ]
@@ -1074,6 +1308,11 @@ def _result_view(result, output, units):
         }
         for replay in result["sample_replay"].get("conditions", {}).values():
             replay.pop("samples")
+        result["systematic_bias"]["observations"] = [
+            {k: v for k, v in row.items() if k != "mean_standardized_residual_by_group"}
+            for row in result["systematic_bias"]["observations"]
+            if row["status"] == "consistent_signed_bias"
+        ]
         interval_check = result["holdout_interval_check"]
         if interval_check is not None:
             blocks = interval_check["joint_condition_checks"].values()
@@ -1110,20 +1349,26 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
     selected = [usable[i] for i in positions]
     train = [entry for entry in prepared.values() if entry.specification.partition == "training"]
     conditions = {}
+    mappings = {mapping.condition_id: mapping for mapping in config.lattice_mappings}
     for identifier in config.condition_ids:
         entry = prepared[identifier]
         rows = []
+        evaluated = {}
+        lattice_evaluated = {}
         for sample in selected:
             index = sample["index"]
             values = np.asarray(sample["estimate"]["values_ev"])
-            forward = units.run(
-                f"sample_replay/{identifier}/{index}",
-                forward_sample,
-                entry,
-                specification.parameters,
-                values,
-                budget,
-            )
+            key = tuple(values)
+            if key not in evaluated:
+                evaluated[key] = units.run(
+                    f"sample_replay/{identifier}/{index}",
+                    forward_sample,
+                    entry,
+                    specification.parameters,
+                    values,
+                    budget,
+                )
+            forward = evaluated[key]
             row = dict(
                 bootstrap_index=index,
                 parameter_values_ev=dict(
@@ -1131,22 +1376,28 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
                 ),
                 forward=forward,
             )
-            mapping = config.lattice
+            mapping = mappings.get(identifier)
             if (
                 mapping is not None
-                and mapping.condition_id == identifier
                 and forward["status"] == "evaluated"
+                and not forward["unresolved_steady_observations"]
             ):
-                row["lattice"] = units.run(
-                    f"sample_lattice/{identifier}/{index}",
-                    lattice_sample,
-                    mapping,
-                    forward,
-                    index,
-                )
+                network_key = forward["network_sha256"]
+                if network_key not in lattice_evaluated:
+                    lattice_evaluated[network_key] = units.run(
+                        f"sample_lattice/{identifier}/{index}",
+                        lattice_sample,
+                        mapping,
+                        forward,
+                        index,
+                    )
+                row["lattice"] = lattice_evaluated[network_key]
+            elif mapping is not None:
+                row["lattice"] = dict(status="forward_prediction_unresolved")
             rows.append(row)
         conditions[identifier] = dict(
             sample_count=len(rows),
+            distinct_parameter_vectors=len(evaluated),
             extrapolation=extrapolation(entry, train),
             samples=rows,
             **summarize_samples(rows, settings.interval_level),
@@ -1157,6 +1408,7 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
         eligible=len(usable),
         level=settings.interval_level,
         scope="empirical_model_predictions_from_selected_bootstrap_samples",
+        qualification_scope="selected_fit_checked_against_independent_holdout",
         conditions=conditions,
     )
 
@@ -1193,7 +1445,8 @@ def fit_kinetics(
             ids = set(replay.condition_ids)
             if len(ids) != len(replay.condition_ids) or ids - prepared.keys():
                 raise ValueError("sample_replay_requires_distinct_known_conditions")
-            if replay.lattice and replay.lattice.condition_id not in ids:
+            mapped = [mapping.condition_id for mapping in replay.lattice_mappings]
+            if len(mapped) != len(set(mapped)) or set(mapped) - ids:
                 raise ValueError("sample_lattice_condition_must_be_selected_for_replay")
         specs = profile_specs(parameters, settings.profiles)
         training_groups: dict[str, list[str]] = {}
@@ -1266,6 +1519,10 @@ def fit_kinetics(
                 _fit_fold(prepared, training_groups, group, specification, index, budget, units)
                 for index, group in enumerate(training_groups, start=1)
             ]
+            if best is not None:
+                lower, upper = _bounds(parameters)
+                for fold in folds:
+                    fold["influence"] = _fold_influence(fold, training, best, upper - lower)
         if best is None:
             profiles = _profiles(
                 prepared, counts, specification, specs, best, diagnostics, nearby, units, budget
@@ -1289,6 +1546,9 @@ def fit_kinetics(
         sample_replay = _sample_replay(
             prepared, specification, replicates, validation, local, units, budget
         )
+        design = _experiment_design(
+            specification, prepared, best, diagnostics, nearby, profiles, units, budget
+        )
         if units.position != len(units.records) or units.active is not None:
             raise ValueError("checkpoint_has_unexpected_work_units")
     except (KeyboardInterrupt, _Paused) as exc:
@@ -1307,6 +1567,19 @@ def fit_kinetics(
     uncertainty = _intervals(settings, replicates, diagnostics, parameters)
     if settings.bootstrap_replicates and lower_profile_objective:
         uncertainty["status"] = "profile_found_lower_objective"
+    bootstrap_intervals = uncertainty["interval_ev"] or {}
+    uncertainty["profile_comparison"] = [
+        dict(
+            parameter=profile["parameter"],
+            profile_level=profile["nominal_level"],
+            bootstrap_level=settings.interval_level,
+            bootstrap_interval_ev=bootstrap_intervals.get(profile["parameter"]),
+            profile_regions_ev=profile["regions_ev"],
+            matching_levels=profile["nominal_level"] == settings.interval_level,
+        )
+        for profile in profiles
+        if "regions_ev" in profile and settings.bootstrap_replicates
+    ]
     result = dict(
         _base(problem_hash, "fit"),
         status=(
@@ -1328,10 +1601,12 @@ def fit_kinetics(
             steady_policy="fit_finite_endpoint_then_require_steady_window_for_acceptance",
         ),
         starts=starts,
+        experiment_design=design,
         nearby_objective_distinct_start_indices=nearby,
         training=training,
         independent_validation=validation,
         cross_validation=folds,
+        systematic_bias=_systematic_bias(folds, validation),
         sensitivity=diagnostics,
         local_parameter_uncertainty=local,
         holdout_intervals=holdout_intervals,

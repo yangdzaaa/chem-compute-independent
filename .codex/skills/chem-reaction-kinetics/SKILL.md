@@ -103,7 +103,15 @@ Discover the fit document by calling `chem_compute_campaign_plan_followups` dire
             {"id":"late","observable":{"kind":"coverage","species":"X*","unit":"amount_per_reference_site"},"time":{"mode":"instantaneous","end_s":1.0},"value":0.3827852665421718,"noise":{"model":"gaussian","sigma":0.005}}
           ]
         }],
-        "settings":{"starts":1,"holdout_intervals":true,"profiles":[{"parameter":"barrier","values_ev":[-0.04,0.04],"refinement_steps":3}]},
+        "settings":{
+          "starts":1,"holdout_intervals":true,
+          "profiles":[{"parameter":"barrier","values_ev":[-0.04,0.04],"refinement_steps":3}],
+          "experiment_design":{
+            "observation_time_s":{"lower":0.1,"upper":2.0},
+            "candidates":[{"id":"longer","training_template":"unit-activity","observation_times_s":{"late":1.5},
+                           "measurement_sigmas":{"late":0.005},"correlation":[[1.0,0.5],[0.5,1.0]]}]
+          }
+        },
         "output":{"detail":"full","include_checkpoint":true}
       }
     }
@@ -119,7 +127,11 @@ For research provide independently sourced holdout groups, a consistent network 
 
 Use an observation's optional `conversion` to report a positive multiplicative unit conversion with a source, such as a factor of 100 to convert fractions to percent. Supply the observed value and Gaussian sigma in the reported unit, or the log-Gaussian sigma in natural-log space. Profile refinement subdivides resolved threshold brackets on both sides of the optimum. Inspect the reported attempts, failed neighbors and bound-limited edges. The identifiable combinations describe the local directions of the whitened sensitivity matrix in box-width-scaled parameter coordinates.
 
-To propagate converged bootstrap samples, set `settings.sample_replay` with known condition IDs, a sample count limit and a holdout weighted-RMSE limit. Inspect nonlinear empirical quantiles alongside the local intervals. With optional `sample_replay.lattice`, supply a lattice document with only open-network rate rules, the site-pool mapping, the event budget and named net products. The returned sample networks bind the fitted rates. Forward and lattice rankings use their separately reported observation windows. Finite-sample reversals and marginal extrapolation flags require sampling and applicability review. A partial lattice receipt contains a `resume_handoff` for the direct kMC operation.
+Use `settings.experiment_design` to compare candidate temperature, potential, pH or instantaneous observation times on a training template. Supply the allowed ranges in K, template voltage scale, pH and seconds. Candidate sigmas use the template's measurement units and error model. Correlation uses the same observation order. Check candidate failures and the per-candidate solve limit. Rank gain and the change in log determinant describe local information at the selected fit. Temperature changes retain the template's standard-state free energies, so assess that assumption before choosing an experiment. Each candidate is scored as an independent addition to training.
+
+With `cross_validate`, inspect parameter shifts and the difference between full-fit and omitted-group prediction scores. The bias screen compares signed standardized residuals by observable across independent observation groups. A warning identifies a pattern that merits checking calibration or model discrepancy. The error report exposes residuals in reported units, error space and whitened order. With `bootstrap_starts` above one, inspect basin disagreement and failed replicate counts before comparing empirical percentiles with profile regions at matching levels. Sparse tails limit interval interpretation.
+
+To propagate converged bootstrap samples, set `settings.sample_replay` with known condition IDs, a sample count limit and a holdout weighted-RMSE limit. Inspect nonlinear empirical quantiles alongside the local intervals. Supply one lattice mapping or a list keyed by condition ID in `sample_replay.lattice`. Each mapping needs a lattice document with open-network rate rules, the site-pool mapping, the event budget and named net products. The sample networks bind the fitted rates. `lattice_uncertainty` reports between-parameter sample spread and conditional replica estimator variance. Enable `independent_sample_streams` to estimate a descriptive between-parameter variance after correcting for replica uncertainty where both components are available. Forward and lattice rankings use their separately reported observation windows. Finite-sample reversals and marginal extrapolation flags require sampling and applicability review. A partial lattice receipt contains a `resume_handoff` for the direct kMC operation.
 
 For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. Check the returned condition identity, forward and reverse rates, and site balance. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 
