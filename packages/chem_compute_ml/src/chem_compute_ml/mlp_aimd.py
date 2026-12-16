@@ -247,7 +247,7 @@ def import_aimd_labels(
     }
 
 
-def plan_relabel_candidates(segments, budget, prior_manifests=()):
+def plan_relabel_candidates(segments, budget, prior_manifests=(), known_frames=()):
     """Use chronological spacing and the exact simulation geometry for AIMD label binding."""
     candidates = {}
     for segment in segments:
@@ -269,6 +269,13 @@ def plan_relabel_candidates(segments, budget, prior_manifests=()):
     cost = Decimal(str(budget.cost_per_label))
     limit = min(budget.max_candidates, int(Decimal(str(budget.budget)) // cost))
     frames, seen, previous = [], set(), {}
+    for row in known_frames:
+        frame = MlpLabeledFrame.model_validate(row)
+        state = frame.source.electronic_state
+        if state is not None:
+            seen.add(
+                (split_geometry_key(frame.geometry.to_ase()), digest(state.model_dump(mode="json")))
+            )
     previous_times = {}
     for manifest in prior_manifests:
         for frame in manifest["frames"]:
