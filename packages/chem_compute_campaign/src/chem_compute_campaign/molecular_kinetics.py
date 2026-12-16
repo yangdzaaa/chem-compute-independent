@@ -20,7 +20,7 @@ from scipy.constants import (
 from scipy.linalg import expm
 from scipy.special import logsumexp
 
-from .bridge_thermochemistry import checked_enthalpy, directional_enthalpy
+from .bridge_thermochemistry import checked_enthalpy, checked_gibbs_entropy, directional_enthalpy
 from .kinetic_handoff import eyring_pair
 
 EH = physical_constants["Hartree energy"][0]
@@ -364,7 +364,8 @@ def molecular_transient(data, *, validate_only=False):
     c = report["conditions"]
     t = c["temperature_k"]
     if (
-        set(data) - {"enthalpy_evidence"} != {"initial", "time_s", "molecular"}
+        set(data) - {"enthalpy_evidence", "gibbs_entropy_evidence"}
+        != {"initial", "time_s", "molecular"}
         or report["schema_version"] != "molecular.reaction.v1"
         or report["status"] != "complete"
         or not report["analysis_id"]
@@ -389,9 +390,16 @@ def molecular_transient(data, *, validate_only=False):
     sources = {}
     seen = set()
     input_enthalpies = data.get("enthalpy_evidence")
+    input_thermal = data.get("gibbs_entropy_evidence")
     enthalpies = {}
+    entropies = {}
+    thermal_sources = {}
     if "enthalpy_evidence" in data and not isinstance(input_enthalpies, dict):
         raise ValueError("enthalpy_evidence_by_conformer_source_required")
+    if "gibbs_entropy_evidence" in data and (
+        not isinstance(input_thermal, dict) or input_enthalpies is None
+    ):
+        raise ValueError("independent_gibbs_entropy_requires_complete_enthalpy_evidence")
     for name, entry in report["ensembles"].items():
         rows = [r for r in report["conformers"] if r["species"] == name]
         if (
@@ -400,7 +408,7 @@ def molecular_transient(data, *, validate_only=False):
             or not len(rows) == entry["requested"] == entry["used"]
         ):
             raise ValueError("incomplete_ensemble")
-        terms, state_enthalpies = [], []
+        terms, state_enthalpies, state_entropies = [], [], []
         for row in rows:
             key = (row["sha256"], row["segment_index"])
             if (
@@ -464,6 +472,29 @@ def molecular_transient(data, *, validate_only=False):
                         electronic_kj_mol=electronic * KJ_PER_HARTREE,
                     )
                 )
+                if input_thermal is not None:
+                    pair = input_thermal.get(digest, {}).get(segment)
+                    if not isinstance(pair, dict) or set(pair) != {"gibbs", "entropy"}:
+                        raise ValueError("gibbs_entropy_evidence_required_per_conformer")
+                    state_entropies.append(
+                        checked_gibbs_entropy(
+                            pair,
+                            state_enthalpies[-1],
+                            temperature=t,
+                            reference=c["target"],
+                            source=digest,
+                            gibbs=row["g_hartree"] * KJ_PER_HARTREE,
+                        )
+                    )
+                    thermal_sources.setdefault(name, []).append(
+                        dict(
+                            sha256=digest,
+                            segment_index=row["segment_index"],
+                            enthalpy=evidence["evidence_ref"],
+                            gibbs=pair["gibbs"]["evidence_ref"],
+                            entropy=pair["entropy"]["evidence_ref"],
+                        )
+                    )
         energies[name] = float(-rt * logsumexp(terms))
         if not math.isclose(energies[name], entry["g_hartree"], rel_tol=0, abs_tol=1e-9):
             raise ValueError("inconsistent_ensemble_energy")
@@ -471,10 +502,30 @@ def molecular_transient(data, *, validate_only=False):
         if input_enthalpies is not None:
             weights = np.exp(np.asarray(terms) - logsumexp(terms))
             enthalpies[name] = math.fsum(weights * state_enthalpies)
+            if input_thermal is not None:
+                # The mixing term includes each member's physical degeneracy exactly once.
+                mixing = -R * math.fsum(
+                    w * (math.log(w) - math.log(row["degeneracy"]))
+                    for w, row in zip(weights, rows, strict=True)
+                    if w > 0
+                )
+                entropy = math.fsum(weights * state_entropies) + mixing
+                if not math.isclose(
+                    enthalpies[name] - t * entropy / 1000,
+                    energies[name] * KJ_PER_HARTREE,
+                    abs_tol=1e-4,
+                    rel_tol=0,
+                ):
+                    raise ValueError("ensemble_thermal_closure_failed")
+                entropies[name] = entropy
     if input_enthalpies is not None and {
         (digest, segment) for digest, segments in input_enthalpies.items() for segment in segments
     } != {(digest, str(segment)) for digest, segment in seen}:
         raise ValueError("enthalpy_sources_must_match_molecular_conformers")
+    if input_thermal is not None and {
+        (digest, segment) for digest, segments in input_thermal.items() for segment in segments
+    } != {(digest, str(segment)) for digest, segment in seen}:
+        raise ValueError("gibbs_entropy_sources_must_match_molecular_conformers")
     generator = np.zeros((len(idx), len(idx)))
     rates = []
     saddles = set()
@@ -573,4 +624,13 @@ def molecular_transient(data, *, validate_only=False):
         fractions=dict(zip(idx, x.tolist(), strict=True)),
         residual_s_inv=float(max(abs(generator @ x))),
         **({"standard_enthalpies_kj_mol": enthalpies} if enthalpies else {}),
+        **(
+            {
+                "standard_entropies_j_mol_k": entropies,
+                "standard_gibbs_kj_mol": {k: v * KJ_PER_HARTREE for k, v in energies.items()},
+                "thermal_sources": thermal_sources,
+            }
+            if entropies
+            else {}
+        ),
     )
