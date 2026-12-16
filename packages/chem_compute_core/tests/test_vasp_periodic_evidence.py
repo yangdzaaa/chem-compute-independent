@@ -272,6 +272,38 @@ def test_formation_pair_stdio(tmp_path, route):
     assert "defect_reference_settings_mismatch" in run()["blockers"]
 
 
+def test_defect_substitution_uses_shared_dataset_identity_and_new_species_reference(tmp_path, route):
+    bulk = tmp_path / "bulk"
+    h = "TITEL = PAW_PBE H\nVRHFIN =H: s1\nZVAL = 1.0\nEnd of Dataset\n"
+    he = "TITEL = PAW_PBE He\nVRHFIN =He: s2\nZVAL = 2.0\nEnd of Dataset\n"
+    for path, elements, numbers, energy, electrons, potential in (
+        (tmp_path, "H He", "1 1", -7, 3, h + he),
+        (bulk, "H", "2", -10, 2, h),
+    ):
+        write_minimal_vasp_input_set(path)
+        (path / "POSCAR").write_text(
+            f"Cell\n1\n5 0 0\n0 5 0\n0 0 5\n{elements}\n{numbers}\nDirect\n0 0 0\n0.5 0 0\n")
+        (path / "POTCAR").write_text(potential)
+        (path / "INCAR").write_text("ENCUT=400;EDIFF=1E-5\n")
+        (path / "OUTCAR").write_text(
+            f"NELECT = {electrons}\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            f"free energy TOTEN = {energy} eV\nGeneral timing and accounting informations\n")
+    (tmp_path / "defect.json").write_text("{}")
+    refs = dict(pristine_directory="bulk", chemical_potentials_ev={"H": -2, "He": -0.5},
+                chemical_potential_set_ref="gases", reference_state_refs=["H2", "He"], charge_state=0)
+
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="defect", formation=refs)
+
+    report = run()
+    assert not report["blockers"]
+    formation = report["details"]["formation"]
+    assert formation["formation_energy_ev"] == pytest.approx(1.5)
+    assert formation["atom_count_deltas"] == {"H": -1, "He": 1}
+    (bulk / "POTCAR").write_text(h.replace("PAW_PBE H", "PAW_PBE H_new"))
+    assert "defect_reference_potential_dataset_mismatch" in run()["blockers"]
+
+
 def test_md_segments_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IBRION=0;POTIM=2;NSW=6;TEBEG=300;SMASS=-3")

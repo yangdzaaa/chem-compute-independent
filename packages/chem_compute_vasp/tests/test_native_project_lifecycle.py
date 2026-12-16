@@ -111,6 +111,17 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         invalid = prepare("dfpt-invalid", source / "dfpt", task_family="dfpt")
         assert "frequency_requires_ionic_step_and_selected_vibrational_method" in invalid["blockers"]
 
+        defect = source / "defect"
+        (defect / "POTCAR").write_text(POTCAR.replace("End of Dataset", "ZVAL = 1.0;\nEnd of Dataset"))
+        (defect / "INCAR").write_text("ENCUT=400\nNSW=0\nIBRION=-1\nNELECT=2\n")
+        negative = {"scientific_spec": {"defect_charge_state": -1}}
+        charged = prepare("defect-negative", defect, task_family="defect", **negative)
+        assert charged["status"] == "prepared", charged.get("blockers")
+        assert charged["defect_charge_evidence"]["expected_nelect"] == 2
+        (defect / "INCAR").write_text("ENCUT=400\nNSW=0\nIBRION=-1\nNELECT=1\n")
+        mismatch = prepare("defect-charge-mismatch", defect, task_family="defect", **negative)
+        assert "defect_nelect_does_not_match_neutral_valence_minus_charge" in mismatch["blockers"]
+
         def collect_and_analyze(task, artifact_names):
             collected = call_mcp_tool(process, "chem_compute_project_collect", {
                 **project, "task_id": task, "artifact_names": artifact_names, "execute": True,

@@ -108,6 +108,27 @@ def parse_potcar_metadata_bytes(raw: bytes) -> JsonDict:
     }
 
 
+def potcar_dataset_identities(raw: bytes) -> list[JsonDict]:
+    """Return ordered PAW data identities and valence without exposing potential contents."""
+    datasets = []
+    start = 0
+    for terminator in re.finditer(rb"(?im)^[ \t]*End of Dataset[ \t\r]*$", raw):
+        block = raw[start:terminator.end()].strip()
+        start = terminator.end()
+        metadata = parse_potcar_metadata_bytes(block)
+        valence = re.findall(rb"\bZVAL\s*=\s*([^\s;]+)", block)
+        if len(metadata["symbols"]) != 1 or len(valence) != 1 or not metadata["potential_family"]:
+            raise ValueError("missing_or_ambiguous_potcar_dataset_identity")
+        zval = float(valence[0].upper().replace(b"D", b"E"))
+        if not math.isfinite(zval) or zval <= 0:
+            raise ValueError("invalid_potcar_valence")
+        datasets.append({"symbol": metadata["symbols"][0], "potential_family": metadata["potential_family"],
+                         "sha256": hashlib.sha256(block).hexdigest(), "zval": zval})
+    if not datasets or raw[start:].strip():
+        raise ValueError("incomplete_potcar_dataset")
+    return datasets
+
+
 def vasp_submit_resource_policy(family: str) -> JsonDict:
     policies: dict[str, JsonDict] = {
         "static": {

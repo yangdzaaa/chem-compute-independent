@@ -960,7 +960,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
 
     import numpy as np
     from ase.io.vasp import read_vasp
-    from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
+    from chem_compute_vasp.input_validation import potcar_dataset_identities
     from chem_compute_vasp.modeling.formation_energy import (
         DefectFormationEnergyRequest,
         calculate_defect_formation_energy,
@@ -973,21 +973,15 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         raise ValueError("distinct_pristine_child_required")
     if not args["chemical_potential_set_ref"].strip():
         raise ValueError("chemical_potential_reference_missing")
-    potcar = (root / "POTCAR").read_bytes()
-    symbols = parse_potcar_metadata_bytes(potcar)["symbols"]
-    zvals = re.findall(rb"\bZVAL\s*=\s*(\S+)", potcar)
-    if len(set(symbols)) != len(symbols) or len(symbols) != len(zvals):
-        raise ValueError("missing_or_ambiguous_zval")
-    valence = dict(zip(symbols, map(float, zvals), strict=True))
     sources, counts = {}, []
+    potential_signatures = {}
     settings = cell = None
     for role, path, charge in (("defect", root, args["charge_state"]), ("pristine", pristine, 0)):
         tags = parse_incar(path / "INCAR")
         nelect = tags.pop("NELECT", None)
         tags.pop("SYSTEM", None)
         signature = tags, (path / "KPOINTS").read_bytes()
-        if (not tags or int(tags.get("NSW", "0")) != 0 or (path / "POTCAR").read_bytes() != potcar
-                or (settings is not None and settings != signature)):
+        if not tags or int(tags.get("NSW", "0")) != 0 or (settings is not None and settings != signature):
             raise ValueError("defect_reference_settings_mismatch")
         settings = signature
         atoms = read_vasp(path / "POSCAR")
@@ -995,10 +989,13 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
             raise ValueError("defect_reference_cell_mismatch")
         cell = atoms.cell
         composition = Counter(atoms.get_chemical_symbols())
+        datasets = potcar_dataset_identities((path / "POTCAR").read_bytes())
+        symbols = [dataset["symbol"] for dataset in datasets]
         if list(composition) != symbols:
             raise ValueError("defect_species_order_mismatch")
+        potential_signatures[role] = {dataset["symbol"]: dataset for dataset in datasets}
         counts.append(composition)
-        expected = sum(valence[s] * n for s, n in composition.items()) - charge
+        expected = sum(dataset["zval"] * composition[dataset["symbol"]] for dataset in datasets) - charge
         out = path / "OUTCAR"
         summary = stream_outcar_summary(out)
         if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
@@ -1014,7 +1011,14 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
                 or (nelect is not None and not math.isclose(float(nelect), actual, abs_tol=1e-6))):
             raise ValueError("charge_state_nelect_mismatch")
         sources[role] = dict(outcar_sha256=summary["source_sha256"], nelect=actual,
-                             toten_ev=summary["total_energy_ev"], warnings=review["warnings"])
+                             toten_ev=summary["total_energy_ev"], warnings=review["warnings"],
+                             potential_datasets=datasets)
+    defect_potentials, pristine_potentials = (potential_signatures[role] for role in ("defect", "pristine"))
+    families = {dataset["potential_family"] for entries in potential_signatures.values()
+                for dataset in entries.values()}
+    if len(families) != 1 or any(defect_potentials[symbol] != pristine_potentials[symbol]
+                                 for symbol in defect_potentials.keys() & pristine_potentials.keys()):
+        raise ValueError("defect_reference_potential_dataset_mismatch")
     counts[0].subtract(counts[1])
     deltas = {k: n for k, n in counts[0].items() if n or k in args["chemical_potentials_ev"]}
     request = DefectFormationEnergyRequest(
@@ -1047,7 +1051,9 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         reservoir = -sum(n*shifts[k] for k,n in deltas.items())
         report.update(thermal_states=states, thermal_reference=thermal, vibrational_difference_ev=delta,
                       reservoir_shift_ev=reservoir, free_energy_ev=report["formation_energy_ev"]+delta+reservoir)
-    digest = hashlib.sha256(potcar + settings[1] + repr(sorted(settings[0].items())).encode())
+    identity = [(role, sorted((s, dataset["sha256"]) for s, dataset in entries.items()))
+                for role, entries in sorted(potential_signatures.items())]
+    digest = hashlib.sha256(settings[1] + repr((sorted(settings[0].items()), identity)).encode())
     return dict(report, sources=sources, atom_count_deltas=deltas, reference_inputs=args,
                 method_sha256=digest.hexdigest(),
                 correction_verified=False, normalization="per_defect_supercell")

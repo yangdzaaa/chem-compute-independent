@@ -19,6 +19,7 @@ from chem_compute_vasp.input_validation import (
     check_static,
     normalize_task_family,
     parse_potcar_metadata_bytes,
+    potcar_dataset_identities,
     render_vasp_slurm_script,
 )
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
@@ -131,6 +132,26 @@ def _native_method_blockers(family: str, incar: Any, structure: Any, arguments: 
         if not (static_stress or finite_strain):
             blockers.append("elastic_eos_requires_stress_capable_static_or_ibrion6_isif3")
     return blockers
+
+
+def _defect_charge_evidence(contents: dict[str, bytes], spec: dict[str, Any],
+                            incar: Any, structure: Any) -> dict[str, Any]:
+    if "defect_charge_state" not in spec and "NELECT" not in incar:
+        return {}
+    charge = spec.get("defect_charge_state")
+    if type(charge) is not int:
+        raise ValueError("explicit_integer_defect_charge_state_required_with_nelect")
+    datasets = potcar_dataset_identities(contents["POTCAR"])
+    neutral_electrons = sum(dataset["zval"] * count for dataset, count in
+                            zip(datasets, structure.natoms, strict=True))
+    expected = neutral_electrons - charge
+    observed = incar.get("NELECT")
+    if expected <= 0 or (charge != 0 and observed is None) or (
+        observed is not None and not math.isclose(float(observed), expected, rel_tol=0, abs_tol=1e-6)
+    ):
+        raise ValueError("defect_nelect_does_not_match_neutral_valence_minus_charge")
+    return {"charge_state": charge, "neutral_valence_electrons": neutral_electrons,
+            "expected_nelect": expected, "potential_datasets": datasets}
 
 
 def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, structure: Any,
@@ -319,6 +340,8 @@ class VaspProjectEngine(NativeProjectEngine):
         if conflicts:
             blockers.append("vasp_prepared_input_conflicts_with_output:" + ",".join(sorted(conflicts)))
         parent_inputs = _electronic_inputs(contents, arguments, incar, structure, kpoints, family)
+        charge_evidence = (_defect_charge_evidence(contents, arguments.get("scientific_spec") or {}, incar, structure)
+                           if family == "defect" else {})
         method_errors = _native_method_blockers(family, incar, structure, arguments)
         expected_modes = None
         if family in _FREQUENCY_FAMILIES and structure.selective_dynamics is None:
@@ -345,6 +368,7 @@ class VaspProjectEngine(NativeProjectEngine):
                 "prepared_task_family": family,
                 "expected_frequency_modes": expected_modes,
                 "parent_artifact_inputs": parent_inputs,
+                "defect_charge_evidence": charge_evidence,
                 "species": structure.site_symbols, "incar_tags": dict(incar),
                 "kpoints_style": str(kpoints.style),
                 "potential_metadata": {key: potential[key] for key in ("symbols", "dataset_end_count", "potential_family")},
