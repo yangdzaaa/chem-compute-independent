@@ -349,7 +349,7 @@ def bind_aimd_dft_labels(
     if len(frames) != len(manifest["frames"]):
         raise ValueError("duplicate frame IDs in manifest")
     for key, frame in frames.items():
-        if not re.fullmatch(r"[a-f0-9]{64}", key) or frame["filename"] != f"{key}.extxyz":
+        if not re.fullmatch(r"[a-f0-9]{64}", key) or frame.get("filename") != f"{key}.extxyz":
             raise ValueError("selection filename must be the frame SHA-256 plus .extxyz")
         if (
             _digest(frame["geometry"]) != frame["geometry_sha256"]

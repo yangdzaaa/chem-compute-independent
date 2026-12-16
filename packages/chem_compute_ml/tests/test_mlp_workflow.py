@@ -49,6 +49,7 @@ def _manifest(distances, origin="fixture"):
         rows.append(
             {
                 "frame_id": frame_id,
+                "filename": f"{frame_id}.extxyz",
                 "geometry_sha256": _aimd_digest(geometry),
                 "geometry": geometry,
                 "source": source,
@@ -107,10 +108,10 @@ def _md_bind(manifest, labels):
         capture_output=True,
         text=True,
         env={**os.environ, **_environment()},
-        check=True,
         cwd=ROOT,
         timeout=20,
     )
+    assert process.returncode == 0, process.stderr
     return json.loads(process.stdout)
 
 
