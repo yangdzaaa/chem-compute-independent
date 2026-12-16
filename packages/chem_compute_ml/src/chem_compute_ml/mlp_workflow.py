@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import os
+import platform
+import sys
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +28,8 @@ from chem_compute_ml.mlp_aimd import (
     plan_relabel_candidates,
     relabel_extxyz,
 )
+from chem_compute_ml.mlp_calibration import ForceCalibration
+from chem_compute_ml.mlp_dataset import relabel_dataset_identity, revise_dataset
 from chem_compute_ml.mlp_dynamics import (
     DynamicsRequest,
     run_mlp_dynamics,
@@ -55,7 +60,7 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 9
+OPERATION_REVISION = 10
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
 FORCE_PAGE_LIMIT = 16
@@ -92,11 +97,38 @@ class ImportRef(FileRef):
 class FrameSet(MlpInput):
     inline: tuple[MlpLabeledFrame, ...] = Field(default=(), max_length=128)
     imports: tuple[ImportRef, ...] = Field(default=(), max_length=16)
+    dataset: FileRef | None = None
+    frame_ids: tuple[Name, ...] = Field(default=(), max_length=128)
 
     @field_validator("imports")
     @classmethod
     def _unique_imports(cls, values):
         return tuple(dict.fromkeys(values))
+
+    @model_validator(mode="after")
+    def _dataset_selection(self):
+        if bool(self.frame_ids) != (self.dataset is not None):
+            raise ValueError("dataset and frame_ids are required together")
+        if self.dataset and (
+            self.imports or self.inline or len(set(self.frame_ids)) != len(self.frame_ids)
+        ):
+            raise ValueError("select unique frame_ids without inline frames or imports")
+        return self
+
+
+class ReviseDatasetOperation(MlpInput):
+    operation: Literal["revise_dataset"]
+    frames: FrameSet = Field(default_factory=FrameSet)
+    previous: FileRef | None = None
+    expected_labels: dict[Name, SHA256] = Field(default_factory=dict, max_length=128)
+    remove: tuple[Name, ...] = Field(default=(), max_length=128)
+
+    @field_validator("remove")
+    @classmethod
+    def _unique_removals(cls, rows):
+        if len(set(rows)) != len(rows):
+            raise ValueError("duplicate dataset removals")
+        return rows
 
 
 class FitOperation(MlpInput):
@@ -113,6 +145,7 @@ class EvaluateOperation(MlpInput):
     model: ModelRef
     previous_evaluation: FileRef | None = None
     regression_tolerance: GenerationTolerance | None = None
+    force_calibration: ForceCalibration | None = None
 
     @model_validator(mode="after")
     def _tolerance_needs_previous(self):
@@ -146,6 +179,13 @@ class DynamicsOperation(MlpInput):
     model: ModelRef
     steps: Annotated[int, Field(strict=True, ge=1, le=500)]
     previous: FileRef | None = None
+    restart_mode: Literal["continue", "fork"] = "continue"
+
+    @model_validator(mode="after")
+    def _fork_needs_previous(self):
+        if self.restart_mode == "fork" and self.previous is None:
+            raise ValueError("fork requires previous")
+        return self
 
 
 class AimdEventRef(MlpInput):
@@ -153,6 +193,8 @@ class AimdEventRef(MlpInput):
     parent_id: Name
     trajectory_id: Name
     electronic_state: MlpElectronicState
+    metal_group: Name | None = None
+    rotation_group: Name | None = None
 
 
 class PlanOperation(MlpInput):
@@ -161,12 +203,16 @@ class PlanOperation(MlpInput):
     budget: RelabelBudget
     previous_plans: tuple[FileRef, ...] = Field(default=(), max_length=8)
     known_labels: tuple[FileRef, ...] = Field(default=(), max_length=8)
+    known_datasets: tuple[FileRef, ...] = Field(default=(), max_length=2)
     protected_models: tuple[ModelRef, ...] = Field(default=(), max_length=8)
     comparison_models: tuple[ModelRef, ...] | None = Field(default=None, min_length=2, max_length=4)
     local: LocalRelabel | None = None
     aimd_events: tuple[AimdEventRef, ...] = Field(default=(), max_length=8)
     max_event_candidates: Annotated[int, Field(strict=True, ge=1, le=128)] | None = None
     reuse_scoring: FileRef | None = None
+    scoring_sources: tuple[FileRef, ...] = Field(default=(), max_length=4)
+    isolate_model_failures: bool = False
+    retry_feedback: FileRef | None = None
 
     @model_validator(mode="after")
     def _local_needs_models(self):
@@ -174,7 +220,11 @@ class PlanOperation(MlpInput):
             raise ValueError("local relabel windows require comparison_models")
         if self.aimd_events and (self.local is None or self.max_event_candidates is None):
             raise ValueError("aimd_events require local and max_event_candidates")
-        if self.reuse_scoring is not None and not self.comparison_models:
+        if self.retry_feedback is not None and not self.previous_plans:
+            raise ValueError("retry_feedback requires previous_plans")
+        if (
+            self.reuse_scoring is not None or self.scoring_sources or self.isolate_model_failures
+        ) and not self.comparison_models:
             raise ValueError("reuse_scoring requires comparison_models")
         return self
 
@@ -203,6 +253,8 @@ class InspectOperation(MlpInput):
         "generation_comparison",
         "generation_trajectories",
         "label_audit",
+        "dataset_labels",
+        "force_calibration_strata",
         "manifest",
         "manifest_frames",
         "scoring_forces",
@@ -220,7 +272,8 @@ Operation = Annotated[
     | ScoreOperation
     | DynamicsOperation
     | PlanOperation
-    | AimdOperation,
+    | AimdOperation
+    | ReviseDatasetOperation,
     Field(discriminator="operation"),
 ]
 
@@ -231,6 +284,7 @@ class MlpWorkflowRequest(MlpInput):
     output_dir: Name
     compact: bool = True
     publish_scoring_pages: bool = False
+    training_checkpoint_sha256: SHA256 | None = None
     request: Operation
 
 
@@ -244,6 +298,19 @@ class MlpReadRequest(MlpInput):
 
 def _file_sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _receipt_bytes(result, **metadata):
+    encoded = json_bytes(result)
+    fields = dict(version=VERSION, result_sha256=_file_sha(encoded), **metadata)
+    # Reuse the canonical result bytes for both the checksum and the receipt.
+    items = [(json_bytes(key), json_bytes(value)) for key, value in fields.items()]
+    items.append((b'"result"', encoded))
+    pieces = [b"{"]
+    for key, value in sorted(items):
+        pieces.extend((key, b":", value, b","))
+    pieces[-1] = b"}"
+    return b"".join(pieces)
 
 
 def _json_object(pairs):
@@ -302,6 +369,7 @@ def _source_refs(operation):
         "previous_import",
         "previous_evaluation",
         "reuse_scoring",
+        "retry_feedback",
     ):
         reference = getattr(operation, key, None)
         if reference is not None:
@@ -312,11 +380,15 @@ def _source_refs(operation):
             yield model.receipt
     frames = getattr(operation, "frames", None)
     if frames is not None:
+        if frames.dataset is not None:
+            yield frames.dataset
         yield from (reference.file_ref() for reference in frames.imports)
     yield from getattr(operation, "segments", ())
     yield from getattr(operation, "previous_plans", ())
     yield from getattr(operation, "independent_holdouts", ())
     yield from getattr(operation, "known_labels", ())
+    yield from getattr(operation, "known_datasets", ())
+    yield from getattr(operation, "scoring_sources", ())
     yield from (model.receipt for model in getattr(operation, "protected_models", ()))
     yield from (model.receipt for model in (getattr(operation, "comparison_models", None) or ()))
     trajectory_frame = getattr(operation, "trajectory_frame", None)
@@ -446,7 +518,18 @@ def _read_scoring_index(spec, project, scope):
     )
 
 
-def _frames(source, receipts):
+def _frames(source, receipts, *, minimum=1, maximum=128):
+    if source.dataset is not None:
+        entries = _result_envelope(receipts[source.dataset], "revise_dataset")["entries"]
+        rows = []
+        for frame_id in source.frame_ids:
+            if frame_id not in entries:
+                raise MlpError("mlp_dataset_frame_missing", frame_id)
+            entry = entries[frame_id]
+            if digest(entry["frame"]) != entry["label_sha256"]:
+                raise MlpError("mlp_dataset_label_pin_mismatch", frame_id)
+            rows.append(entry["frame"])
+        return rows
     frames = {}
 
     def keep(row):
@@ -460,7 +543,7 @@ def _frames(source, receipts):
         for row in imported["frames"]:
             if row["split"] in reference.splits:
                 keep(row)
-    if not 1 <= len(frames) <= 128:
+    if not minimum <= len(frames) <= maximum:
         raise MlpError("mlp_frame_budget_exceeded")
     return list(frames.values())
 
@@ -496,6 +579,18 @@ def _score_trajectory_frame(reference, receipts, artifact, model_sha, electronic
 
 def _perform(operation, receipts, *, runtime=None, trained=None, on_trained=None):
     match operation:
+        case ReviseDatasetOperation():
+            previous = (
+                _result_envelope(receipts[operation.previous], "revise_dataset")
+                if operation.previous is not None
+                else None
+            )
+            return revise_dataset(
+                _frames(operation.frames, receipts, minimum=0, maximum=2048),
+                previous,
+                operation.expected_labels,
+                operation.remove,
+            )
         case AimdOperation():
             manifest = None
             if operation.feedback_plan is not None:
@@ -553,6 +648,7 @@ def _perform(operation, receipts, *, runtime=None, trained=None, on_trained=None
                 _frames(operation.frames, receipts),
                 previous=previous,
                 tolerance=operation.regression_tolerance,
+                calibration=operation.force_calibration,
             )
         case ScoreOperation():
             artifact, sha = _model(operation.model, receipts)
@@ -572,36 +668,73 @@ def _perform(operation, receipts, *, runtime=None, trained=None, on_trained=None
             return score_mlp_frames(artifact, sha, operation.geometries)
         case DynamicsOperation():
             previous, previous_sha = None, None
+            fork = None
             if operation.previous:
                 result = _result_envelope(receipts[operation.previous], "dynamics")
                 previous, previous_sha = result["checkpoint"], result["checkpoint_sha256"]
-            return run_mlp_dynamics(
+                if digest(previous) != previous_sha:
+                    raise MlpError("checkpoint_digest_mismatch")
+                if operation.restart_mode == "fork":
+                    settings = operation.settings
+                    if (
+                        settings.trajectory_id == result["trajectory_id"]
+                        or settings.parent_id != result["parent_id"]
+                        or settings.metal_group != result.get("metal_group")
+                        or settings.rotation_group != result.get("rotation_group")
+                        or settings.geometry.model_dump(mode="json")
+                        != result["last_good"]["geometry"]
+                        or (
+                            settings.electronic_state.model_dump(mode="json")
+                            if settings.electronic_state
+                            else None
+                        )
+                        != result["electronic_state"]
+                    ):
+                        raise MlpError("mlp_dynamics_fork_identity_mismatch")
+                    fork = {
+                        "run_sha256": result["run_sha256"],
+                        "step": result["end_step"],
+                        "checkpoint_sha256": previous_sha,
+                        "stop": result["stop"],
+                    }
+                    previous, previous_sha = None, None
+            segment = run_mlp_dynamics(
                 operation.settings,
                 *_model(operation.model, receipts),
                 segment_steps=operation.steps,
                 checkpoint=previous,
                 checkpoint_sha256=previous_sha,
             )
+            return {**segment, "forked_from": fork} if fork is not None else segment
         case PlanOperation():
             comparison_refs = operation.comparison_models or ()
             refs = dict.fromkeys((*comparison_refs, *operation.protected_models))
             models = {ref: _model(ref, receipts) for ref in refs}
             comparison = [models[ref] for ref in comparison_refs]
-            previous_scoring = None
-            if ref := operation.reuse_scoring:
-                envelope = receipts[ref]
-                prior = _result_envelope(envelope, "plan_relabel")["manifest"]
-                if envelope.get("runtime_versions") != (runtime or _runtime(operation)):
+            previous_scoring = {}
+            scoring_refs = (
+                (operation.reuse_scoring,) if operation.reuse_scoring is not None else ()
+            ) + operation.scoring_sources
+            prior_manifests = {
+                ref: _result_envelope(receipts[ref], "plan_relabel")["manifest"]
+                for ref in dict.fromkeys((*scoring_refs, *operation.previous_plans))
+            }
+            active_models = {sha for _, sha in comparison}
+            for ref in dict.fromkeys(scoring_refs):
+                if receipts[ref].get("runtime_versions") != (runtime or _runtime(operation)):
                     raise MlpError("mlp_relabel_scoring_provenance_mismatch")
-                previous_scoring = _plan_force_table(prior)
+                for sha, predictions in _plan_force_table(prior_manifests[ref]).items():
+                    if sha in active_models:
+                        current = previous_scoring.setdefault(sha, {})
+                        for key, prediction in predictions.items():
+                            if current.setdefault(key, prediction) != prediction:
+                                raise MlpError("mlp_relabel_scoring_sources_conflict", key)
             protected = []
             protected_refs = set(operation.protected_models)
             if operation.local is not None:
                 protected_refs.update(comparison_refs)
             verified_refs = (
-                protected_refs.union(comparison_refs)
-                if previous_scoring is not None
-                else protected_refs
+                protected_refs.union(comparison_refs) if scoring_refs else protected_refs
             )
             for ref in refs:
                 if ref not in verified_refs:
@@ -612,17 +745,38 @@ def _perform(operation, receipts, *, runtime=None, trained=None, on_trained=None
                     raise MlpError("mlp_model_provenance_mismatch")
                 if ref in protected_refs:
                     protected.append(model)
+            priors = [prior_manifests[ref] for ref in dict.fromkeys(operation.previous_plans)]
+            retry_frames = []
+            retry_accepted = ()
+            if operation.retry_feedback is not None:
+                feedback = _result_envelope(receipts[operation.retry_feedback], "import_aimd")
+                prior = next(
+                    (
+                        prior
+                        for prior in priors
+                        if digest(prior) == feedback.get("feedback_manifest_sha256")
+                    ),
+                    None,
+                )
+                if prior is None:
+                    raise MlpError("aimd_previous_feedback_plan_mismatch")
+                retry_ids = set(feedback["missing_frame_ids"])
+                retry_ids.update(row["frame_id"] for row in feedback["rejected"])
+                retry_frames = [row for row in prior["frames"] if row["frame_id"] in retry_ids]
+                if {row["frame_id"] for row in retry_frames} != retry_ids:
+                    raise MlpError("mlp_retry_frames_missing_from_plan")
+                retry_accepted = feedback["frames"]
             manifest = plan_relabel_candidates(
                 [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
                 operation.budget,
+                priors,
                 [
-                    _result_envelope(receipts[ref], "plan_relabel")["manifest"]
-                    for ref in operation.previous_plans
-                ],
-                [
-                    row
-                    for ref in operation.known_labels
-                    for row in _result_envelope(receipts[ref], "import_aimd")["frames"]
+                    *retry_accepted,
+                    *(
+                        row
+                        for ref in operation.known_labels
+                        for row in _result_envelope(receipts[ref], "import_aimd")["frames"]
+                    ),
                 ],
                 protected,
                 comparison,
@@ -630,6 +784,12 @@ def _perform(operation, receipts, *, runtime=None, trained=None, on_trained=None
                 aimd_events=[(ref, receipts[ref.selection]) for ref in operation.aimd_events],
                 max_event_candidates=operation.max_event_candidates,
                 previous_scoring=previous_scoring,
+                isolate_model_failures=operation.isolate_model_failures,
+                retry_frames=retry_frames,
+                dataset_identities=[
+                    relabel_dataset_identity(_result_envelope(receipts[ref], "revise_dataset"))
+                    for ref in dict.fromkeys(operation.known_datasets)
+                ],
             )
             return {"status": manifest["status"], "manifest": manifest}
     raise MlpError("unsupported_mlp_operation")
@@ -658,6 +818,7 @@ def _summary(result):
         "label_audit",
         "generation_comparison",
         "boundary",
+        "entries",
     }
     summary = {name: value for name, value in result.items() if name not in hidden}
     for name in ("frames", "records", "relabel_candidates"):
@@ -679,6 +840,10 @@ def _summary(result):
     if comparison := result.get("generation_comparison"):
         summary["generation_comparison"] = {
             key: value for key, value in comparison.items() if key not in {"frames", "trajectories"}
+        }
+    if calibration := result.get("force_calibration"):
+        summary["force_calibration"] = {
+            key: value for key, value in calibration.items() if key != "strata"
         }
     return summary
 
@@ -724,6 +889,8 @@ def run_mlp_workflow(arguments, *, project: Path):
         )
         operation = spec.request
         name = operation.operation
+        if spec.training_checkpoint_sha256 is not None and not isinstance(operation, FitOperation):
+            raise MlpError("mlp_training_pin_requires_fit")
         if spec.publish_scoring_pages and (
             not isinstance(operation, PlanOperation) or not operation.comparison_models
         ):
@@ -731,8 +898,29 @@ def run_mlp_workflow(arguments, *, project: Path):
         sources = _read_sources(project, scope, operation)
         source_read_seconds = perf_counter() - started
         runtime = _runtime(operation)
+        training_environment = (
+            {
+                "platform": sys.platform,
+                "machine": platform.machine(),
+                "python": platform.python_version(),
+                "threads": {
+                    key: os.environ[key]
+                    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+                    if key in os.environ
+                },
+            }
+            if isinstance(operation, FitOperation)
+            else None
+        )
         request_sha = digest(
-            [VERSION, OPERATION_REVISION, MODEL_VERSION, runtime, operation.model_dump(mode="json")]
+            [
+                VERSION,
+                OPERATION_REVISION,
+                MODEL_VERSION,
+                runtime,
+                training_environment,
+                operation.model_dump(mode="json"),
+            ]
         )
         filename = f"mlp-{name}-{request_sha}.json"
         with PinnedOutputDirectory(output) as directory:
@@ -746,7 +934,13 @@ def run_mlp_workflow(arguments, *, project: Path):
                 decoded = {ref: _decode(source) for ref, source in sources.items()}
                 if isinstance(operation, FitOperation):
                     result = _fit_with_checkpoint(
-                        directory, operation, decoded, runtime, request_sha
+                        directory,
+                        operation,
+                        decoded,
+                        runtime,
+                        request_sha,
+                        training_environment,
+                        spec.training_checkpoint_sha256,
                     )
                 else:
                     result = _perform(operation, decoded, runtime=runtime)
@@ -755,15 +949,9 @@ def run_mlp_workflow(arguments, *, project: Path):
                     and not {"artifact", "holdout_identity", "records"} & result.keys()
                 ):
                     return result
-                envelope = {
-                    "version": VERSION,
-                    "operation": name,
-                    "request_sha256": request_sha,
-                    "runtime_versions": runtime,
-                    "result_sha256": digest(result),
-                    "result": result,
-                }
-                raw = json_bytes(envelope)
+                raw = _receipt_bytes(
+                    result, operation=name, request_sha256=request_sha, runtime_versions=runtime
+                )
                 if len(raw) > MAX_ARTIFACT_BYTES:
                     raise MlpError("mlp_result_byte_budget_exceeded")
                 directory.verify()
@@ -772,6 +960,12 @@ def run_mlp_workflow(arguments, *, project: Path):
             else:
                 reused = True
                 result = _result_envelope(_decode(raw), name, request_sha)
+                if (
+                    spec.training_checkpoint_sha256 is not None
+                    and result.get("training_receipt", {}).get("sha256")
+                    != spec.training_checkpoint_sha256
+                ):
+                    raise MlpError("mlp_training_checkpoint_pin_mismatch")
             receipt_sha = _file_sha(raw)
             scoring_index, pages_written = None, False
             if spec.publish_scoring_pages:
@@ -786,6 +980,7 @@ def run_mlp_workflow(arguments, *, project: Path):
             name in {"fit", "score", "validate", "dynamics"} or bool(comparison.get("model_loads"))
         )
         response = _summary(result) if spec.compact else dict(result)
+        response.pop("entries", None)
         if not spec.compact and comparison:
             response["manifest"] = {
                 key: value for key, value in result["manifest"].items() if key != "scoring"
@@ -836,22 +1031,27 @@ def _page(rows, request, *, max_limit=128):
     }
 
 
-def _fit_with_checkpoint(directory, operation, decoded, runtime, request_sha):
+def _fit_with_checkpoint(
+    directory,
+    operation,
+    decoded,
+    runtime,
+    request_sha,
+    training_environment,
+    checkpoint_pin,
+):
     filename = f"mlp-training-{request_sha}.json"
     checkpoint_raw = None
     trained = None
 
     def publish(result):
         nonlocal checkpoint_raw
-        payload = json_bytes(
-            {
-                "version": VERSION,
-                "operation": "fit_training",
-                "request_sha256": request_sha,
-                "runtime_versions": runtime,
-                "result_sha256": digest(result),
-                "result": result,
-            }
+        payload = _receipt_bytes(
+            result,
+            operation="fit_training",
+            request_sha256=request_sha,
+            runtime_versions=runtime,
+            training_environment=training_environment,
         )
         if len(payload) > MAX_ARTIFACT_BYTES:
             raise MlpError("mlp_result_byte_budget_exceeded")
@@ -863,11 +1063,17 @@ def _fit_with_checkpoint(directory, operation, decoded, runtime, request_sha):
     try:
         checkpoint_raw, _ = directory.read_bytes(filename, max_bytes=MAX_ARTIFACT_BYTES)
     except FileNotFoundError:
-        pass
+        if checkpoint_pin is not None:
+            raise MlpError("mlp_training_checkpoint_missing") from None
     else:
+        if checkpoint_pin is not None and _file_sha(checkpoint_raw) != checkpoint_pin:
+            raise MlpError("mlp_training_checkpoint_pin_mismatch")
         envelope = _decode(checkpoint_raw)
         trained = _result_envelope(envelope, "fit_training", request_sha)
-        if envelope.get("runtime_versions") != runtime:
+        if (
+            envelope.get("runtime_versions") != runtime
+            or envelope.get("training_environment") != training_environment
+        ):
             raise MlpError("mlp_training_checkpoint_binding_mismatch")
     result = _perform(operation, decoded, trained=trained, on_trained=publish, runtime=runtime)
     if checkpoint_raw is not None:
@@ -876,6 +1082,7 @@ def _fit_with_checkpoint(directory, operation, decoded, runtime, request_sha):
             "sha256": _file_sha(checkpoint_raw),
         }
         result["training_reused"] = trained is not None
+        result["training_environment"] = training_environment
     return result
 
 
@@ -955,6 +1162,20 @@ def inspect_mlp_workflow(arguments, *, project: Path):
                 value = result.get("metrics", result.get("validation", {}).get("metrics"))
             elif section == "manifest_frames":
                 value = result.get("manifest", {}).get("frames")
+            elif section == "dataset_labels" and "entries" in result:
+                entries = result["entries"]
+                value = _page(sorted(entries), request)
+                value["items"] = [
+                    {
+                        "frame_id": frame_id,
+                        "label_sha256": entries[frame_id]["label_sha256"],
+                        "split": entries[frame_id]["frame"]["split"],
+                        "parent_id": entries[frame_id]["frame"]["parent_id"],
+                    }
+                    for frame_id in value["items"]
+                ]
+            elif section == "force_calibration_strata":
+                value = result.get("force_calibration", {}).get("strata")
             elif section == "manifest" and value is not None:
                 value = {key: item for key, item in value.items() if key != "scoring"}
             if value is None:

@@ -141,7 +141,7 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
                 excluded["missing_reported_velocity"] += 1
                 block += 1
                 continue
-            origin = frame.get("velocity_source")
+            origin = frame.get("velocity_source") or "unspecified_reported"
             if previous_origin is not None and origin != previous_origin:
                 excluded["reported_origin_boundaries"] += 1
                 block += 1
@@ -207,7 +207,7 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
 
 
 class _SpectralBlocks:
-    def __init__(self, options, atom_count, labels):
+    def __init__(self, options, atom_count, labels, group_page=None):
         self.options = options
         self.dt = options.sampling_interval_fs
         n = options.block_frames
@@ -216,8 +216,13 @@ class _SpectralBlocks:
         self.pending = []
         self.pending_groups = []
         self.labels = labels
-        self.group_psd = np.zeros((len(labels), n // 2 + 1))
-        self.group_counts = np.zeros(len(labels), dtype=np.int64)
+        self.group_page = group_page
+        self.group_indices = range(len(labels))
+        if group_page is not None:
+            offset, limit = group_page
+            self.group_indices = self.group_indices[offset : offset + limit]
+        self.group_psd = np.zeros((len(self.group_indices), n // 2 + 1))
+        self.group_counts = np.zeros(len(self.group_indices), dtype=np.int64)
         self.previous_time = self.previous_block = None
         self.spectra = self.correlation = self.frequencies = None
         self.blocks = self.discarded = self.breaks = 0
@@ -266,10 +271,12 @@ class _SpectralBlocks:
                 assignments = np.where(moved, 2, assignments)
             self.pending_groups.clear()
             per_atom = psd.sum(axis=2)
-            for group in np.unique(assignments):
+            for local, group in enumerate(self.group_indices):
                 matches = assignments == group
-                self.group_psd[group] += per_atom[:, matches].sum(axis=1)
-                self.group_counts[group] += np.count_nonzero(matches)
+                count = np.count_nonzero(matches)
+                if count:
+                    self.group_psd[local] += per_atom[:, matches].sum(axis=1)
+                    self.group_counts[local] += count
         if self.blocks:
             self.spectra += spectrum
             self.correlation += vacf
@@ -293,7 +300,7 @@ class _SpectralBlocks:
             )
         self.blocks += 1
 
-    def result(self):
+    def result(self, bin_page=None):
         result = dict(
             status="sampling_interval_required"
             if self.dt is None
@@ -316,6 +323,38 @@ class _SpectralBlocks:
             return result
         df = float(self.frequencies[1])
         integral = float(self.spectra.sum() * df)
+        maximum = self.options.analysis_max_frequency_thz
+        end = np.searchsorted(self.frequencies, maximum, side="right") if maximum else None
+
+        def page(items, bounds, convert):
+            if bounds is None:
+                return convert(items)
+            offset, limit = bounds
+            return dict(
+                items=convert(items[offset : offset + limit]),
+                count=len(items),
+                offset=offset,
+                next_offset=offset + limit if offset + limit < len(items) else None,
+            )
+
+        def bins(values, scale=1):
+            return page(values, bin_page, lambda array: (array / scale).tolist())
+
+        def group_results(indices):
+            return [
+                dict(
+                    label=self.labels[index],
+                    atom_blocks=int(count),
+                    fraction_of_total_power=float(power.sum() * df / integral)
+                    if integral > 0
+                    else None,
+                    density_per_thz=bins(power[:end], integral) if integral > 0 else None,
+                )
+                for index, count, power in zip(
+                    indices, self.group_counts, self.group_psd, strict=True
+                )
+            ]
+
         return result | dict(
             status="ok" if integral > 0 else "zero_power",
             sampled_interval_fs=self.dt,
@@ -326,33 +365,32 @@ class _SpectralBlocks:
             if self.options.mass_weighted
             else "(angstrom/fs)^2",
             vibrational_density_unit="1/THz",
-            frequencies_thz=self.frequencies.tolist(),
-            density_per_thz=(self.spectra / integral).tolist() if integral > 0 else None,
-            lags_fs=(np.arange(self.options.block_frames) * self.dt).tolist(),
-            normalized_vacf=(self.correlation / self.correlation[0]).tolist()
+            analysis_max_frequency_thz=maximum,
+            aliasing_status="not_evaluated_from_sampled_velocities",
+            fraction_of_power_in_frequency_window=float(self.spectra[:end].sum() * df / integral)
+            if integral > 0
+            else None,
+            frequencies_thz=page(self.frequencies[:end], bin_page, np.ndarray.tolist),
+            density_per_thz=bins(self.spectra[:end], integral) if integral > 0 else None,
+            lags_fs=page(
+                np.arange(self.options.block_frames) * self.dt, bin_page, np.ndarray.tolist
+            ),
+            normalized_vacf=bins(self.correlation, self.correlation[0])
             if self.correlation[0] > 0
             else None,
-            groups=[
-                dict(
-                    label=label,
-                    atom_blocks=int(count),
-                    fraction_of_total_power=float(power.sum() * df / integral)
-                    if integral > 0
-                    else None,
-                    density_per_thz=(power / integral).tolist() if integral > 0 else None,
-                )
-                for label, count, power in zip(
-                    self.labels, self.group_counts, self.group_psd, strict=True
-                )
-            ],
+            groups=page(range(len(self.labels)), self.group_page, group_results)
+            if self.labels
+            else [],
         )
 
 
-def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_source=None):
+def analyze_aimd_vibrations(
+    store_path: str | Path, options: dict, *, check_source=None, bin_page=None, group_page=None
+):
     """Read independent reported or derived velocity evidence from one source snapshot."""
     request = VibrationOptions.model_validate(options)
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
-        meta = trajectory_metadata(connection)
+        meta = trajectory_metadata(connection, extent=False)
         symbols = meta["symbols"]
         if not symbols:
             raise ValueError("trajectory has no committed frames")
@@ -386,7 +424,7 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
             request.sql_args(),
         )
         excluded, samples, segments_seen, origins = Counter(), [], set(), Counter()
-        blocks = _SpectralBlocks(request, len(indices), labels)
+        blocks = _SpectralBlocks(request, len(indices), labels, group_page)
         count, energy_sum = 0, 0.0
         for ref, velocity, block, refs, source, groups in _velocities(
             rows, request, indices, meta["pbc"], excluded, memberships
@@ -443,5 +481,5 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
             ),
             samples=samples,
             source_segments=[meta["segments"][index] for index in sorted(segments_seen)],
-            spectrum=blocks.result(),
+            spectrum=blocks.result(bin_page),
         )

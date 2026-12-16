@@ -99,7 +99,7 @@ def dos_schema():
     )
     return object_schema(
         {
-            "samples": {"type": "array", "minItems": 1, "maxItems": 32, "items": sample},
+            "samples": {"type": "array", "minItems": 1, "maxItems": 1024, "items": sample},
             "selections": {"type": "array", "minItems": 1, "maxItems": 32, "items": selection},
             "window_ev": {
                 "type": "array",
@@ -211,6 +211,40 @@ def analysis_schema():
             "detail": {"type": "boolean"},
         },
         ["samples"],
+    )
+
+
+def doscar_schema():
+    labels = {
+        "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": True,
+        "items": {"type": "string", "minLength": 1},
+    }
+    return object_schema(
+        {
+            "source": source_schema(),
+            "structure": source_schema(),
+            "projection": object_schema(
+                {
+                    "atoms": {
+                        "type": "array", "minItems": 1, "uniqueItems": True,
+                        "items": {"type": "integer", "minimum": 1},
+                    },
+                    "element": {"type": "string", "minLength": 1},
+                    "orbital_columns": labels,
+                    "orbitals": labels,
+                    "spin_mode": {"type": "string", "enum": ["scalar", "collinear", "noncollinear"]},
+                },
+                ["orbital_columns", "orbitals", "spin_mode"],
+            ),
+            "window_ev": {
+                "type": "array", "minItems": 2, "maxItems": 2,
+                "items": {"type": "number"},
+            },
+            "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
+            "curves": {"type": "boolean"},
+            "persistent_cache": {"type": "boolean"},
+        },
+        ["source", "window_ev"],
     )
 
 
@@ -502,6 +536,12 @@ def dataset_schema():
                 "expected_manifest_sha256": {
                     "type": "string", "pattern": "^[a-fA-F0-9]{64}$",
                 },
+                "encoding": {"type": "string", "enum": ["csv", "json"]},
+                "shard": object_schema({
+                    "index": {"type": "integer", "minimum": 0},
+                    "size": {"type": "integer", "minimum": 1, "maximum": 32},
+                    "expected_layout_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                }, ["index", "size"]),
             }),
             "cell_dos_normalization": {
                 "type": "string", "enum": ["per_cell", "per_area"],
@@ -628,8 +668,10 @@ def tools() -> list[ToolSpec]:
                             "fermi_ev": {"type": "number"},
                             "component": {
                                 "type": "string",
-                                "enum": ["total", "spin_up", "spin_down"],
+                                "enum": ["total", "spin_up", "spin_down", "diff", "diff_x", "diff_y", "diff_z"],
                             },
+                            "axis": {"type": "string", "enum": ["a", "b", "c"]},
+                            "slice_index_0based": {"type": "integer", "minimum": 0},
                             "vacuum_fraction": {
                                 "type": "array",
                                 "items": {"type": "number"},
@@ -704,6 +746,7 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Use parse_only with analysis_batch for XML bands, spin, projections, input previews, optics, GW or Wannier .eig. "
                 "Use electronic_prepare_followup to prepare verified local inputs. "
+                "Use parse_only with doscar to inspect native DOSCAR or DOSCAR.gz with declared projection columns. "
                 "For DOS use dos_batch with one-based atoms, window_ev relative to each Fermi level and a positive near_fermi_ev radius. "
                 "Set dataset.detail=true and provide evidence.structure per sample for verified CSV. "
                 "Use dataset.observation_page to select observations in order and locate missing sources. "
@@ -717,6 +760,7 @@ def tools() -> list[ToolSpec]:
                     "analysis_batch": analysis_schema(),
                     "dataset": dataset_schema(),
                     "dos_batch": dos_schema(),
+                    "doscar": doscar_schema(),
                     "workdir": {"type": "string"},
                     "parse_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
@@ -746,7 +790,10 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="pyprocar_band_dos_render",
-            description="Plan pyprocar rendering or use parse_only observation for collinear PROCAR bands, one-based atom and exact orbital header.",
+            description=(
+                "Plan pyprocar rendering or use parse_only observation to read collinear PROCAR bands "
+                "by one-based atom, exact orbital header, and optional one-based k-point and band indices."
+            ),
             input_schema=object_schema(
                 {
                     "observation": object_schema(
@@ -755,6 +802,16 @@ def tools() -> list[ToolSpec]:
                             "atom": {"type": "integer", "minimum": 1},
                             "orbital": {"type": "string"},
                             "fermi_ev": {"type": "number"},
+                            "spin": {"type": "string", "enum": ["up", "down", "unpolarized"]},
+                            "kpoints_1based": {
+                                "type": "array", "minItems": 1, "uniqueItems": True,
+                                "items": {"type": "integer", "minimum": 1},
+                            },
+                            "bands_1based": {
+                                "type": "array", "minItems": 1, "uniqueItems": True,
+                                "items": {"type": "integer", "minimum": 1},
+                            },
+                            "persistent_cache": {"type": "boolean"},
                         },
                         ["source", "atom", "orbital", "fermi_ev"],
                     ),
@@ -1437,7 +1494,7 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
     if prepare_inputs and (arguments.get("parse_only") or "analysis_batch" not in arguments):
         return {"status": "blocked", "reason": "prepare_inputs_requires_exclusive_analysis"}
     if (arguments.get("parse_only") or prepare_inputs) and any(
-        arguments.get(k, {}).get("persistent_cache") for k in ("analysis_batch", "dos_batch")
+        arguments.get(k, {}).get("persistent_cache") for k in ("analysis_batch", "dos_batch", "doscar")
     ):
         from servers.electronic_cache import ElectronicCache
 
@@ -1445,6 +1502,12 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
             cache = ElectronicCache()
         except (OSError, ValueError) as exc:
             return {"status": "blocked", "reason": str(exc)}
+    if "doscar" in arguments:
+        from chem_compute_vasp.electronic_descriptors import doscar_observation
+
+        if not arguments.get("parse_only") or {"analysis_batch", "dataset", "dos_batch"} & arguments.keys():
+            return {"status": "blocked", "reason": "exclusive_parse_only_required"}
+        return doscar_observation(workdir, arguments["doscar"], cache=cache)
     if "analysis_batch" in arguments:
         from chem_compute_vasp.electronic_bands import batch
 
@@ -1488,11 +1551,19 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
             return {"status": "blocked", "reason": "parse_only_required"}
         try:
             if "dataset" in arguments:
-                from servers.electronic_dataset import material_dataset
+                from servers.electronic_dataset import material_dataset, observation_shard
 
+                batch_options, config = arguments["dos_batch"], arguments["dataset"]
+                shard = config.get("observation_page", {}).get("shard")
+                if shard is not None:
+                    return observation_shard(workdir, batch_options, config, shard, cache=cache)
+                if len(batch_options["samples"]) > 32:
+                    raise ValueError("batch_requires_observation_shard")
                 return material_dataset(
-                    workdir, arguments["dos_batch"], arguments["dataset"], cache=cache
+                    workdir, batch_options, config, cache=cache,
                 )
+            if len(arguments["dos_batch"]["samples"]) > 32:
+                raise ValueError("batch_requires_observation_shard")
             result = dos_batch(workdir, arguments["dos_batch"], cache=cache)
             if cache:
                 result["disk_hits"] = cache.hits
@@ -1528,7 +1599,16 @@ def local_observation(arguments, workdir, *, bands):
 
     if not arguments.get("parse_only"):
         return {"status": "blocked", "reason": "parse_only_required"}
-    return observation(workdir, arguments["observation"], bands=bands)
+    options = arguments["observation"]
+    cache = None
+    if bands and options.get("persistent_cache"):
+        from servers.electronic_cache import ElectronicCache
+
+        try:
+            cache = ElectronicCache()
+        except (OSError, ValueError) as exc:
+            return {"status": "blocked", "reason": str(exc)}
+    return observation(workdir, options, bands=bands, cache=cache)
 
 
 def pyprocar_band_dos_render(arguments: JsonDict) -> JsonDict:
@@ -1723,11 +1803,23 @@ def critic2_summary(text: str) -> JsonDict:
 def parse_lobster_output(path: Path) -> JsonDict:
     if not path.exists():
         return {"exists": False, "path": str(path), "finished": False}
-    text = path.read_text(encoding="utf-8", errors="replace")
+    content = path.read_bytes()
+    text = content.decode("utf-8", errors="replace")
     spilling = None
     match = re.search(r"Total spilling:\s*([+-]?(?:\d+\.\d+|\d+))\s*%", text, flags=re.I)
     if match:
         spilling = float(match.group(1))
+    basis = {}
+    _, marker, block = text.partition("setting up local basis functions...")
+    if marker:
+        for line in block.lstrip().splitlines():
+            entry = re.fullmatch(r"\s*([A-Z][a-z]?)\s+\(([^()]+)\)\s+(.+?)\s*", line)
+            if entry is None:
+                break
+            symbol, name, orbitals = entry.groups()
+            if symbol in basis:
+                raise ValueError("duplicate_lobster_basis_element")
+            basis[symbol] = {"type": name, "orbitals": sorted(orbitals.split())}
     return {
         "exists": True,
         "path": str(path),
@@ -1737,8 +1829,9 @@ def parse_lobster_output(path: Path) -> JsonDict:
         "spilling_by_occurrence_percent": [
             float(v) for v in re.findall(r"total spilling:\s*([+-]?\d+(?:\.\d+)?)\s*%", text, re.I)
         ],
-        "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "source_sha256": hashlib.sha256(content).hexdigest(),
         "total_spilling_percent": spilling,
+        "reported_basis": basis,
     }
 
 

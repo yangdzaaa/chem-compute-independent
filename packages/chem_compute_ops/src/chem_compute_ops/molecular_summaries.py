@@ -20,12 +20,44 @@ def compact_evidence(evidence):
     }
 
 
+def _summary_page(sources, page):
+    inventory = identity(sources)
+    limit = page["limit"]
+    after = page.get("after")
+    if type(limit) is not int or limit < 1:
+        raise ValueError("positive_summary_page_limit_required")
+    start = 0
+    if after is not None:
+        start = after["next_index"]
+        if (
+            after["inventory_sha256"] != inventory
+            or type(start) is not int
+            or not 0 < start < len(sources)
+        ):
+            raise ValueError("summary_cursor_inventory_mismatch")
+    end = min(start + limit, len(sources))
+    next_page = dict(inventory_sha256=inventory, next_index=end) if end < len(sources) else None
+    return start, sources[start:end], dict(
+        inventory_sha256=inventory, start_index=start, end_index_exclusive=end,
+        total=len(sources), next=next_page,
+    )
+
+
 def summaries(service, request):
     p = request["parameters"]
     sources = p["sources"]
     workers = p.get("workers", 1)
     if not sources or type(workers) is not int or not 1 <= workers <= 4:
         raise ValueError("sources_and_one_to_four_workers_required")
+    page = None
+    start = 0
+    if "page" in p:
+        start, sources, page = _summary_page(sources, p["page"])
+    prior = p.get("previous_revisions")
+    if prior is not None and not isinstance(prior, dict):
+        raise ValueError("summary_revision_mapping_required")
+    if p.get("changed_only") and prior is None:
+        raise ValueError("previous_revisions_required_for_changes")
     cache = service.files.evidence_root / "molecular-summaries" / service.files.project_identity
     cache.mkdir(parents=True, exist_ok=True)
 
@@ -84,12 +116,21 @@ def summaries(service, request):
         parsed = dict(zip(operations, pool.map(parse, operations.values()), strict=True))
     records = {key: projection(spec, parsed[operation_keys[key]]) for key, spec in unique.items()}
     rows = [records[identity(spec)] for spec in sources]
-    analysis_id = identity(
-        [
-            {k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")}
-            for row in rows
-        ]
-    )
+    science = [{k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")} for row in rows]
+    analysis_id = identity(science)
+    if page is not None or prior is not None:
+        entries = []
+        for index, (spec, row, evidence) in enumerate(zip(sources, rows, science, strict=True), start):
+            row_id = identity({k: v for k, v in spec.items() if k != "read_budget_bytes"} if isinstance(spec, dict) else spec)
+            revision = identity(evidence)
+            entry = dict(row, batch_index=index, row_id=row_id, row_revision=revision)
+            if prior is not None:
+                changed = prior.get(row_id) != revision
+                if p.get("changed_only") and not changed:
+                    continue
+                entry["changed"] = changed
+            entries.append(entry)
+        rows = entries
     if p.get("detail") == "compact":
         rows = [
             {
@@ -109,7 +150,7 @@ def summaries(service, request):
                         key: value for key, value in point.items() if key not in ("coordinates", "coordinate_labels")
                     },
                 }
-    return {
+    result = {
         "schema_version": "molecular.summary.v1",
         "rows": rows,
         "unique_count": len(unique),
@@ -117,3 +158,6 @@ def summaries(service, request):
         "analysis_id": analysis_id,
         "scientifically_qualified": False,
     }
+    if page is not None:
+        result["page"] = page
+    return result

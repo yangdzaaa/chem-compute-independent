@@ -194,7 +194,30 @@ Read a bounded page of ordered Cartesian positions in Å and raw/active forces i
 
 Add `candidate_id` and the archive index hash for a page relative to one frame. The page stops at that frame's end. `evaluated_thread_counts` describes the actual Torch thread counts for the underlying evaluations, including reused frames. A fully cached worker leaves its current Torch thread count unknown because it does not load a calculator.
 
+Use `result_view="summary"` for a long panel. It returns per-model counts, detail hashes and archive receipts, plus a separate hashed detail file for joint agreement. To combine heterogeneous candidates, declare one `candidate_groups` entry per frame in the selected window. Each group uses a common composition, periodicity and constraint definition, including species order for constrained frames. All groups must share a calculator recipe and electronic state. Relative energies use the minimum within each group. A group with one candidate supports a force comparison and has no cross-model ranking. If a group mixes incompatible inputs, correct its group assignments and repeat with the same checkpoint setting.
+
+```json mcp=mlip_score_structure case=grouped_summary
+{
+  "server": "mlip",
+  "tool": "mlip_score_structure",
+  "arguments": {
+    "structure": "candidates.extxyz",
+    "execution_site": "local",
+    "weight_refs": ["7net-0-11jul2024", "mattersim-v1.0.0-1M"],
+    "all_frames": true,
+    "candidate_groups": ["Cu-slab", "Cu-slab", "Ag-slab"],
+    "threads": 1,
+    "checkpoint": true,
+    "atomic_archive": true,
+    "result_view": "summary",
+    "dry_run": false
+  }
+}
+```
+
 Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. Subsequent steps use the requested optimizer and forces.
+
+Inspect `zero_crossing_brackets_A` for intervals of flat zero force and `boundary_candidate_ids` for the lowest-energy grid edges. The force sign must reverse across a bracket. A boundary minimum calls for an extended grid or explicit DFT review. The constrained force column uses the allowed Cartesian displacement subspace for direct-coordinate fixing. An incomplete bond graph anywhere along a relaxation leaves trajectory identity unverified unless a change is observed in two comparable frames.
 
 Use `atomic_delta_page` for two receipts with the same scoring scope and candidate IDs. Supply both archive and index hashes. A change means positions, raw forces or projected forces differ in the stored Cartesian vectors. Use the reported candidate ID with `atomic_detail_page` to verify and read the underlying block. `limit=0` returns just the count.
 
@@ -271,7 +294,19 @@ freezing its bond. Early identity stopping is used only when requested/configure
 ## Local batches and paired screening
 
 - For AIMD feedback, call `ml-train/ml_train_mlp` through `chem_compute_call_tool`. Use `import_aimd` with the label report path and SHA-256, the matching frame bindings and an explicit energy reference. Keep the original parent and trajectory split. Pass `feedback_plan` and `previous_import` for cumulative results, and check the missing and rejected frame IDs before fitting. Use `fit` on the desired splits and `validate` on unseen trajectories. Keep each fit receipt and model SHA-256 together. Pass independent validation receipts in `independent_holdouts` during fine-tuning. For `fine_tune_overlaps_prior_holdout`, remove overlapping training sources and rebuild the split.
-- After an interrupted fit, repeat the same request in the same output directory. A completed training stage saves the model and audit under `training_receipt`. If the final fit receipt is absent, `training_reused=true` indicates that the worker resumed reload and evaluation from those weights. Keep the completed fit receipt for downstream model use.
+- After an interrupted fit, repeat the same request in the same output directory. A completed training stage saves the model and audit under `training_receipt`. If the final fit receipt is absent, `training_reused=true` indicates that the worker resumed reload and evaluation from those weights. Set the outer `training_checkpoint_sha256` to an independently retained digest to require that exact checkpoint. A missing or changed checkpoint blocks that pinned retry. Keep the completed fit receipt for downstream model use.
+- Use `revise_dataset` to append AIMD import shards. Pass the previous revision by path and SHA-256. To correct or remove a frame, pin its prior label SHA-256 from `dataset_labels` in `expected_labels`. Corrections preserve the geometry identity, split and groups. Roll back by selecting the earlier receipt. Pass the selected revision and ordered `frame_ids` in `fit.frames` or `validate.frames`. A fit or evaluation remains limited to 128 selected frames. Declare `metal_group` or `rotation_group` when that group must stay wholly in one split.
+
+```json mcp=ml_train_mlp case=revise_dataset
+{
+  "project_root": "<project root>",
+  "output_dir": "<evidence directory>",
+  "request": {
+    "operation": "revise_dataset",
+    "frames": {"imports": [{"path": "<AIMD import receipt>", "sha256": "<receipt SHA-256>"}]}
+  }
+}
+```
 - Inspect `energy_rmse_ev_per_atom`, `force_component_rmse_ev_per_angstrom` and `stress_component_rmse_ev_per_angstrom3` on the independent split. Use the same reference convention and atomic energy offsets across generations. Require an explicit pressure-positive or tensile-positive sign for supplied stress labels. The local CHGNet workflow checks composition, training volume, nearest element-pair distances and the declared charge and spin state. Explicit magnetic order is unsupported. Geometry support checks and synthetic tests leave real DFT accuracy unassessed.
 - Resume `dynamics` with `previous` and the same model and settings. Check `random_state.restored` and `random_state.used_for_thermostat` in the resumed receipt. For NVE, read `max_nve_abs_drift_ev_per_mobile_atom`. After an interrupted call, replay the identical request in the same output directory and check `reused` and the receipt digest. If a segment stopped, inspect the stop code and the last accepted step. For a support violation, revert to a supported geometry or obtain new labels and validate a new model before starting a new trajectory. Use `plan_relabel` with the remaining budget, prior plans and known labels. Supply `protected_models` to exclude their holdout parents, trajectories and geometries before selecting DFT candidates. Inspect the receipt via `mlp_read_receipt` and follow `next_offset` until null.
 - To recompute a saved MD frame, use `score` with `trajectory_frame` in the existing output directory. Replace the placeholders with your project, evidence and receipts. Set the fitted electronic state and select a saved step or the segment's last accepted step. Read `trajectory_frame.energy_delta_ev` against the saved potential energy, and read `records` from the scoring receipt for force and stress. A matching energy verifies replay with the same model, geometry and electronic state. An unsaved step requires a trajectory segment that records that step.
@@ -300,8 +335,28 @@ freezing its bond. Early identity stopping is used only when requested/configure
 - For diversity under a DFT budget, pass two to four distinct fitted `comparison_models` with the same declared electronic state. The planner checks known geometries, prior plans and protected holdouts before inference, allocates the scoring budget across trajectories, and prioritizes force disagreement while covering different trajectories. The score is the root mean variance of Cartesian forces across the models in eV/Å. Consult the failed and evaluated prediction counts and the model digests. Disagreement ranking requires a valid score from every comparison model. Recover a partial label round through `previous_import` and select again with the original plans and known labels to fill the remaining budget.
 - Set `local.force_disagreement_ev_per_angstrom` and `local.window_steps` to select scored frames within a step window around frames that meet the threshold. The example sets zero for a smoke test. Choose a threshold for your model and record the scoring limit and stride. Local selection protects the comparison models' holdouts. With `dynamics.capture_boundary=true`, `local.include_support_boundary` can propose the last accepted geometry and first rejected geometry for DFT. The rejected geometry has no MLP score or restart state. The last accepted frame supplies the checkpoint. Exact duplicate geometries are excluded. Within a trajectory, `local.minimum_geometry_rmsd_angstrom` can also remove near duplicates using the same atom order and cell.
 - Set `record_stress=true` to store tensile-positive potential stress in eV/Å³ in sampled frames. Read `expected_sampled_frames`, `momenta_restored` and the random-state fields before combining segments. Recompute a missing tail with the previous intact receipt and original model, settings and step count. Compare checkpoint and frame digests. If a candidate model fails to reload or the new comparison regresses, use the previous fit receipt and its model SHA-256 with a matching checkpoint or start a new trajectory. Retain both evaluation receipts.
+- To vary the time step, thermostat or initial velocities, use `restart_mode="fork"` with the prior receipt, its last accepted ordered geometry, the same parent and electronic state, and a new trajectory ID. The child starts at step zero with its declared velocity source, RNG seed and energy reference. Read `forked_from` for the prior step, checkpoint digest and stop reason. Compare NVE drift within each trajectory under its own settings.
 - Set `sample_weight` on training frames or AIMD bindings to give a selected high-disagreement frame more weight in the fitting loss. Holdout errors are unweighted. For paired error changes, pass `previous_evaluation` with the same labels and order. Keep that receipt in `independent_holdouts` during fine-tuning to protect the labels from training. Read `generation_comparison` for per-frame changes in absolute energy error, force and stress RMSE and the status of each model. A paired error change on synthetic data leaves real DFT accuracy and model calibration unassessed.
 - Supply `regression_tolerance` in eV/atom, eV/Å and eV/Å³ for the metrics you can interpret. Read `generation_trajectories` for common support, support loss and the mean paired change in absolute error per trajectory. A trajectory that loses support or exceeds a declared tolerance triggers `regression_detected`. Missing common evidence yields an incomplete comparison. To recheck a rollback, run `validate` with the prior model and same labels in a fresh evidence directory. Match the dataset digest and the supported-frame errors before running dynamics with that model.
+- Pass `force_calibration` with a target coverage, near-zero force cutoff, force bin boundary and coordination cutoff. Use disjoint `validation` parent groups to calibrate a bound on each group's maximum force-vector error and `test` parents to measure coverage. Inspect `force_calibration_strata` for counts and angles by element, composition, structure class, trajectory, coordination and force magnitude. Angles require both vectors above the near-zero cutoff. Use `evaluation_metrics` for frame-level energy and stress errors and coverage of structure classes. Supply `structure_class` on labeled frames or AIMD bindings to identify a class explicitly. The exact binomial interval assumes independent test parents. Unsupported groups and insufficient calibration counts remain visible. These results require exchangeable, independent native references for a DFT accuracy claim.
+
+```json mcp=ml_train_mlp case=force_calibration
+{
+  "project_root": "<project root>",
+  "output_dir": "<evidence directory>",
+  "request": {
+    "operation": "validate",
+    "model": {"receipt": {"path": "<fit receipt>", "sha256": "<receipt SHA-256>"}, "model_sha256": "<model SHA-256>"},
+    "frames": {"imports": [{"path": "<validation and test label receipt>", "sha256": "<label SHA-256>"}]},
+    "force_calibration": {
+      "coverage": 0.9,
+      "near_zero_ev_per_angstrom": 0.01,
+      "coordination_cutoff_angstrom": 3.0,
+      "force_bin_boundary_ev_per_angstrom": 0.5
+    }
+  }
+}
+```
 
 ```json mcp=ml_train_mlp case=generation_regression
 {
@@ -345,6 +400,9 @@ freezing its bond. Early identity stopping is used only when requested/configure
 ```
 
 - Set `publish_scoring_pages=true` on the outer plan call to publish an index for up to 16 model–geometry predictions per block. Save the returned `scoring_index` with the plan receipt. In `ml-train/mlp_read_receipt`, pass both references. Follow `next_offset` to read raw forces in eV/Å and total energies in eV, ordered by model and geometry digest. Healthy blocks can be read without decoding the full receipt. A missing or damaged block falls back to the hash-verified plan receipt and reports `integrity_scope=receipt_fallback`. If the index is unavailable, omit `scoring_index` to read the full receipt. Repeating the plan with the same settings can publish missing pages without new inference. An existing damaged page requires restoration of its original bytes or publication in a fresh evidence directory. With full-receipt reads, `cold_read=true` bypasses the process-local decode cache.
+- Use `scoring_sources` with up to four additional plan receipts when predictions are spread across shards or generations. Conflicting predictions for the same model and geometry stop the plan. Set `isolate_model_failures=true` to retain successful model predictions when another model fails to load. Review `failed_models` in the partial result, replace the bad model and reuse the partial receipt. Disagreement requires every requested model for that frame.
+- To retry unresolved AIMD labels, pass the current import as `retry_feedback` and include its original plan in `previous_plans`. Retries consume the same cost budget and recheck holdouts and known labels. Carry the declared metal and rotation groups in the dynamics or AIMD event inputs so relabel selection can exclude protected groups. Bind the recovered labels to the new plan. Append the resulting import to the dataset revision.
+- Pass the active revision in `known_datasets` to reuse its geometry index during selection. This excludes already labeled geometries for the same electronic state and protects validation and test groups before the next model is fitted. Use the intended revision so a label removed by correction no longer counts as known.
 
 ```json mcp=mlp_read_receipt case=scoring_forces
 {

@@ -214,8 +214,10 @@ def _rigid_comparison(atoms, indices, normal, forces, surface):
         )
 
     result = {}
-    for basis, vectors in forces.items():
-        lhs, rhs = [force_metrics(atoms, policy, vector)["raw"] for vector in vectors]
+    ml = force_metrics(atoms, policy, forces["raw"][0], active_forces=forces["active"][0])
+    dft = force_metrics(atoms, policy, forces["raw"][1], active_forces=forces["active"][1])
+    for basis in forces:
+        lhs, rhs = ml[basis], dft[basis]
         result[basis] = dict(
             ml=summary(lhs), dft=summary(rhs),
             torque_error_ev=float(np.linalg.norm(np.subtract(lhs["torque_eV"], rhs["torque_eV"]))),
@@ -289,10 +291,16 @@ def _finite_interval(totals):
     """Invert equal-tail hypergeometric tests with simultaneous Bonferroni bounds."""
     from scipy.stats import hypergeom
 
-    tail = 0.025 / sum(len(x) < N for _, N, x in totals)
+    sampled_strata = sum(len(x) < N for _, N, x in totals)
+    tail = 0.025 / sampled_strata if sampled_strata else 0
     bounds = [[0, 0], [0, 0]]
     for rejected, N, x in totals:
         n = len(x)
+        successes = sum(x)
+        if n == N:
+            bounds[rejected][0] += successes
+            bounds[rejected][1] += successes
+            continue
 
         def lower(successes, N=N, n=n):
             lo, hi = successes, N - n + successes
@@ -304,8 +312,8 @@ def _finite_interval(totals):
                     lo = mid + 1
             return lo
 
-        bounds[rejected][0] += lower(sum(x))
-        bounds[rejected][1] += N - lower(n - sum(x))
+        bounds[rejected][0] += lower(successes)
+        bounds[rejected][1] += N - lower(n - successes)
     (a, b), (c, d) = bounds
     if not b + d:
         return None

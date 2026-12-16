@@ -13,6 +13,7 @@ from typing import Annotated, ClassVar, Literal
 
 from pydantic import Field, FiniteFloat, ValidationError
 
+from chem_compute_ml.mlp_calibration import summarize_force_calibration
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
     MlpElectronicState,
@@ -83,7 +84,11 @@ class PotentialArtifact(MlpInput):
     )
     atomic_reference_ev: dict[str, FiniteFloat] = Field(max_length=94)
     seen_groups: tuple[
-        tuple[Literal["parent", "trajectory", "source", "origin_trajectory"], Name], ...
+        tuple[
+            Literal["parent", "trajectory", "source", "origin_trajectory", "metal", "rotation"],
+            Name,
+        ],
+        ...,
     ] = Field(max_length=8192)
     seen_geometry_sha256: tuple[SHA256, ...] = Field(max_length=8192)
     held_out_groups: tuple[tuple[str, Name], ...] = Field(
@@ -252,6 +257,9 @@ def _label_audit(row, labels, reference_ev):
         "split": row.split,
         "parent_id": row.parent_id,
         "trajectory_id": row.trajectory_id,
+        "metal_group": row.metal_group,
+        "rotation_group": row.rotation_group,
+        "structure_class": row.structure_class,
         "geometry_sha256": geometry_key(atoms),
         "source": row.source.model_dump(mode="json"),
         "atoms": len(atoms),
@@ -548,7 +556,9 @@ class GenerationTolerance(MlpInput):
     stress_ev_per_angstrom3: Annotated[FiniteFloat, Field(ge=0)] | None = None
 
 
-def validate_mlp(artifact, expected_sha256, frames, *, previous=None, tolerance=None):
+def validate_mlp(
+    artifact, expected_sha256, frames, *, previous=None, tolerance=None, calibration=None
+):
     """Evaluate a saved model against separately provided independent labeled frames."""
     try:
         if not 1 <= len(frames) <= 128:
@@ -579,7 +589,12 @@ def validate_mlp(artifact, expected_sha256, frames, *, previous=None, tolerance=
             ],
         )
         calculator = load_mlp_calculator(artifact, expected_sha256)
-        result = _evaluate(calculator, [(row, canonical_labels(row)) for row in rows])
+        labeled = [(row, canonical_labels(row)) for row in rows]
+        result = _evaluate(calculator, labeled)
+        if calibration is not None:
+            result["force_calibration"] = summarize_force_calibration(
+                labeled, result["records"], calibration
+            )
         if previous is not None:
             result["generation_comparison"] = _compare_generations(
                 result["records"], previous, tolerance
@@ -726,6 +741,8 @@ def _evaluate(calculator, rows):
             ("by_parent", row.parent_id),
             ("by_trajectory", row.trajectory_id),
             ("by_evidence", row.source.evidence_kind),
+            ("by_composition", atoms.get_chemical_formula()),
+            ("by_structure_class", row.structure_class or "unknown"),
         ]
         for stratum in strata:
             coverage[row.split][stratum]["attempted"] += 1

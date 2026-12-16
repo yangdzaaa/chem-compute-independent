@@ -186,6 +186,14 @@ def test_integral_crosscheck():
     expected = quad(lambda t: max(-np.interp(t, x, y), 0), -2, 0.9, points=[-1, 0.1])[0]
     assert actual["bonding"] == pytest.approx(expected, abs=1e-7)
     assert actual["raw"] == pytest.approx(-actual["bonding"] - actual["antibonding"])
+    raw = np.asarray(y)
+    cumulative = np.r_[0, np.cumsum(np.diff(x) * (raw[1:] + raw[:-1]) / 2)]
+    verified = d.integrate_bond(
+        x, dict(raw=y, integrated_raw=cumulative, list_value_raw=0), [-2, 0.9], "cohp",
+    )
+    expected = quad(lambda t: np.interp(t, x, y), -2, 0.9, points=[-1, 0.1])[0]
+    assert verified["cumulative_delta"] == pytest.approx(expected)
+    assert verified["residual"] == pytest.approx(0, abs=1e-13)
 
 
 def test_alignment():

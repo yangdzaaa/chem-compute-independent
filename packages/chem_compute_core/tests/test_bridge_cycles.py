@@ -229,8 +229,39 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
                 evidence_ref=f"fixture-{name}-H",
                 source_sha256=report["harmonic_barriers"]["states"][name]["outcar_sha256"],
             )
-            for name, value in (("initial", -10.0), ("transition", -9.0), ("final", -9.7))
+            for name, value in (("initial", 0.25), ("transition", 1.25), ("final", 0.55))
         }
+        factor = elementary_charge * 6.02214076e23 / 1000
+        mapped = dict(
+            initial=data["species"]["H_top"]["g_ev"],
+            final=data["species"]["H_bridge"]["g_ev"],
+        )
+        mapped["transition"] = (
+            mapped["initial"]
+            + report["harmonic_barriers"]["forward"]["harmonic_free_energy_barrier_ev"]
+        )
+        binding["gibbs_entropy_evidence"] = {}
+        for name, g in mapped.items():
+            state = binding["enthalpy_evidence"][name]
+            source = {
+                key: state[key] for key in ("temperature_k", "reference_state", "source_sha256")
+            }
+            binding["gibbs_entropy_evidence"][name] = dict(
+                gibbs=dict(
+                    source,
+                    kind="standard_gibbs",
+                    unit="kJ/mol",
+                    value=g * factor,
+                    evidence_ref=f"fixture-{name}-G",
+                ),
+                entropy=dict(
+                    source,
+                    kind="standard_entropy",
+                    unit="J/mol/K",
+                    value=(state["value"] - g) * factor * 1000 / 300,
+                    evidence_ref=f"fixture-{name}-S",
+                ),
+            )
         call = dict(
             task=dict(
                 task_id="hydrogen-hop",
@@ -253,6 +284,12 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         assert enthalpy["forward_activation_enthalpy_kj_mol"] == pytest.approx(
             enthalpy["reverse_activation_enthalpy_kj_mol"] + enthalpy["reaction_enthalpy_kj_mol"]
         )
+        checked = step["neb_evidence"]["thermal_closure"]
+        reconstructed = (
+            enthalpy["forward_activation_enthalpy_kj_mol"]
+            - 0.3 * checked["forward_activation_entropy_j_mol_k"]
+        )
+        assert reconstructed / factor == pytest.approx(step["forward_barrier_ev"])
         assert step["forward_barrier_ev"] - step["reverse_barrier_ev"] == pytest.approx(0.2)
         thermal = Boltzmann * 300
         for direction in ("forward", "reverse"):
@@ -273,6 +310,13 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
             "enthalpy_source_temperature_or_standard_state_mismatch"
         ]
         binding["enthalpy_evidence"]["final"]["reference_state"] = binding["reference_state"]
+        evidence = binding["gibbs_entropy_evidence"]["initial"]["entropy"]
+        evidence["value"] += 1
+        assert call_mcp_tool(process, campaign, call, 9)["caveats"] == [
+            "enthalpy_gibbs_entropy_closure_failed"
+        ]
+        evidence["value"] -= 1
+        assert call_mcp_tool(process, campaign, call, 10)["status"] == "ok"
         grid_row = report["harmonic_barriers"]["temperature_rows"][0]
         grid_row["forward"]["delta_entropy_ev_per_k"] += 1e-4
         assert call_mcp_tool(process, campaign, call, 8)["caveats"] == [

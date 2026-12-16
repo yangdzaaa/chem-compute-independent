@@ -48,6 +48,9 @@ class ElectronicCache:
         """Reuse independent DOS selections without reparsing their ions."""
         lock = self.directory / self.key_digest(key)
         with self.lock(lock):
+            source_digest = self.key_digest([key, "source"])
+            source_path = self.directory / (source_digest + ".json")
+            source = self.read(source_path, source_digest, count=False)
             entries = [(self.key_digest([key, item]), item) for item in requested]
             merged = {}
             missing = []
@@ -58,19 +61,22 @@ class ElectronicCache:
                     missing.append((digest, item))
                 else:
                     merged[digest] = json.loads(raw)
-            if missing:
-                source, by_selection = compute([item for _, item in missing])
-                for digest, item in missing:
-                    pair = (source, by_selection[item["site"], item["orbital"]])
-                    raw = json.dumps(pair, allow_nan=False)
+            to_read = missing or (entries[:1] if source is None else [])
+            if to_read:
+                observed, by_selection = compute([item for _, item in to_read])
+                if source is None:
+                    source = json.dumps(observed, allow_nan=False)
+                    self.publish(source_path, {
+                        "key": source_digest, "sha256": hashlib.sha256(source.encode()).hexdigest(), "json": source,
+                    })
+                for digest, item in to_read:
+                    rows = by_selection[item["site"], item["orbital"]]
+                    raw = json.dumps(rows, allow_nan=False)
                     self.publish(self.directory / (digest + ".json"), {
                         "key": digest, "sha256": hashlib.sha256(raw.encode()).hexdigest(), "json": raw,
                     })
-                    merged[digest] = pair
-            # The shared axis can be absent when this selection has no valid DOS.
-            sources = [merged[digest][0] for digest, _ in entries]
-            source = next((source for source in sources if "energy_ev" in source), sources[0])
-            return source, [row for digest, _ in entries for row in merged[digest][1]]
+                    merged[digest] = rows
+            return json.loads(source), [row for digest, _ in entries for row in merged[digest]]
 
     def read(self, path, digest, *, count=True):
         if path.is_symlink():

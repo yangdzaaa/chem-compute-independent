@@ -155,6 +155,25 @@ def test_sealed_chunks(poll):
     assert read()["reason"] == "part_digest_mismatch"
 
 
+def test_sealed_restart_finishes_split_line_without_rereading_old_part(poll):
+    import hashlib
+
+    path, run, _ = poll
+    first = b"SCF Done: E(RHF) = -1\nNormal termination of Gaussian\n--Link1--\nSCF Done: E(RHF) = -"
+    second = b"2\nNormal termination of Gaussian\n"
+    tail = path.with_name("tail")
+    path.write_bytes(first)
+    tail.write_bytes(second)
+    parts = [{"path": path.name, "sha256": hashlib.sha256(first).hexdigest()}]
+    pending = run(source=dict(parts=parts))
+    assert pending["reason"] == "partial_line_pending"
+    parts.append({"path": tail.name, "sha256": hashlib.sha256(second).hexdigest()})
+    result = run(source=dict(parts=parts, read_budget_bytes=len(second)))
+    assert result["energy_hartree"] == -2
+    assert result["io"]["read_bytes"] == len(second)
+    assert result["reviewed_segment"] == run(source=dict(parts=parts), refresh=True)["reviewed_segment"]
+
+
 def test_sealed_review_reused(poll):
     path, run, _ = poll
     original = "SCF Done: E(RHF) = -1.0\nNormal termination of Gaussian\n"
@@ -220,8 +239,30 @@ def test_same_size_early_rewrite_cold_parity_without_a_second_prefix_read(poll):
     current = run()
     assert current["io"]["mode"] == "prefix_changed"
     assert current["io"]["read_bytes"] == len(old)
+    assert current["io"]["changed_window"] == {"start_byte": 0, "end_byte_exclusive": len(old)}
     assert current["progress"] == run(refresh=True)["progress"]
     assert current["progress"]["energy_trend_hartree"] == [-2.0]
+
+
+def test_revision_window_bounds_a_mid_file_edit(poll, monkeypatch):
+    from chem_compute_ops import molecular_polling
+
+    monkeypatch.setattr(molecular_polling, "REVISION_BLOCK_BYTES", 16)
+    path, run, _ = poll
+    text = b"#p HF/STO-3G\n\n" + b"comment\n" * 20 + b"SCF Done: E(RHF) = -1\nNormal termination of Gaussian\n"
+    path.write_bytes(text)
+    before = run()
+    modified = 89
+    with path.open("r+b") as stream:
+        stream.seek(modified)
+        stream.write(b"x")
+    after = run()
+    assert after["io"]["changed_window"] == {"start_byte": 80, "end_byte_exclusive": 96}
+    assert after["reviewed_segment"]["sha256"] != before["reviewed_segment"]["sha256"]
+    assert after["energy_hartree"] == before["energy_hartree"] == -1
+    with path.open("ab") as stream:
+        stream.write(b"\n")
+    assert "changed_window" not in run()["io"]
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
@@ -266,8 +307,38 @@ def test_cold_read_keeps_recent_review_bytes_for_a_short_restart(poll, monkeypat
     assert result["io"]["buffered_review_bytes"] == len(restart)
     assert result["reviewed_segment"]["sha256"] == hashlib.sha256(restart).hexdigest()
     historic = run(segment_index=0, refresh=True)
-    assert historic["io"]["final_review_bytes"] == len(prefix)
+    assert historic["io"]["final_review_bytes"] == 0
+    assert historic["io"]["review_spool_bytes"] == len(prefix)
     assert historic["energy_hartree"] == -1
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_streamed_review_matches_full_segment_with_geometry_and_thermal_records(poll, engine, monkeypatch):
+    from packages.chem_compute_ops.tests.test_molecular_irc import witness
+
+    from chem_compute_ops import molecular_polling
+
+    path, run, _ = poll
+    if engine == "gaussian":
+        original = witness(engine, "reactant")
+        original = original.replace("SCF Done:", "SCF Done: E(UHF) = -115\n Frequencies -- 4200\nSCF Done:")
+        original = original.replace("Normal termination", " AtmWgt= 12.0 16.0 1.0\nNormal termination")
+    else:
+        original = witness(engine, "reactant").replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+        original = original.replace(
+            "****ORCA", "Temperature ... 298.15 K\nPressure ... 1 atm\n"
+            "Total Enthalpy ... -112.4 Eh\nFinal Gibbs free energy ... -112.43 Eh\n****ORCA",
+        )
+    path.write_text((" comment padding\n" * 16000) + original)
+    evidence = dict(include_evidence=True)
+    ordinary = run(engine, source=evidence, refresh=True)
+    assert ordinary["status"] == "available"
+    monkeypatch.setattr(molecular_polling, "REVIEW_BUFFER_LIMIT", 512)
+    streamed = run(engine, source={**evidence, "read_budget_bytes": path.stat().st_size}, refresh=True)
+    assert streamed["io"]["read_bytes"] == path.stat().st_size
+    assert streamed["io"]["final_review_bytes"] == 0
+    for key in ordinary.keys() - {"io"}:
+        assert ordinary[key] == streamed[key], key
 
 
 def test_orca_restart_banner_without_second_version(poll):

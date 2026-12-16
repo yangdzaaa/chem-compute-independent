@@ -18,7 +18,7 @@ def _samples(row, e, period):
     return x
 
 
-def _wham(windows, e, rt, period):
+def _wham(windows, e, rt, period, min_overlap=0.0):
     if not 2 <= len(windows) <= 128 or len(e) * len(windows) > 100000:
         raise ValueError("require 2-128 windows and at most 100000 grid entries")
     centers = np.asarray([w["center"] for w in windows])
@@ -39,9 +39,19 @@ def _wham(windows, e, rt, period):
             raise ValueError("periodic centers must lie in the half-open grid")
         overlap = np.append(overlap, np.minimum(norm[-1], norm[0]).sum())
     support = (hist > 0).astype(np.int32)
-    components = connected_components((support @ support.T) > 0, directed=False)[0]
+    components, labels = connected_components((support @ support.T) > 0, directed=False)
     if components > 1:
-        raise ValueError(f"disconnected histogram overlap: {components} window groups")
+        groups = [centers[labels == group].tolist() for group in range(components)]
+        raise ValueError(
+            f"disconnected histogram overlap: {components} window groups with centers {groups}"
+        )
+    weakest = int(np.argmin(overlap))
+    if overlap[weakest] < min_overlap:
+        pair = centers[[weakest, (weakest + 1) % len(centers)]]
+        raise ValueError(
+            f"neighbor overlap below requested threshold at centers {pair.tolist()}: "
+            f"{overlap[weakest]:.6g} < {min_overlap:g}"
+        )
     grid = (e[1:] + e[:-1]) / 2
     displacement = grid - centers[:, None]
     if period:
@@ -161,6 +171,50 @@ def _contrast_interval(estimates, path):
     return result
 
 
+def _bootstrap_contrast(windows, edges, rt, period, overlap, blocks, path, draws, seed):
+    """Resample complete contiguous blocks independently in each harmonic window."""
+    rng = np.random.default_rng(seed)
+    window_histograms = []
+    for window in windows:
+        counts = window.get("_histogram_blocks")
+        if counts is None:
+            values = _samples(window, edges, period)
+            counts = [np.histogram(part, edges)[0] for part in np.split(values, blocks)]
+        window_histograms.append(np.asarray(counts))
+    values = {"difference": [], "barrier": []}
+    failures = 0
+    for _ in range(draws):
+        trial = [
+            dict(window, _histogram=counts[rng.integers(blocks, size=blocks)].sum(axis=0))
+            for window, counts in zip(windows, window_histograms, strict=True)
+        ]
+        try:
+            logp, _ = _wham(trial, edges, rt, period, overlap)
+        except ValueError:
+            failures += 1
+            continue
+        energy = -rt * (logp - np.log(np.diff(edges)))
+        for key, value in zip(values, _contrast(energy, path), strict=True):
+            if value is not None:
+                values[key].append(value)
+    return dict(
+        draws=draws,
+        seed=seed,
+        failed_draws=failures,
+        blocks=blocks,
+        method="95% percentile interval for within-window draws of complete contiguous blocks",
+        **{
+            key: dict(
+                contributing_draws=len(samples),
+                ci95_kj_mol=np.quantile(samples, [0.025, 0.975]).tolist()
+                if 10 * len(samples) >= 9 * draws
+                else None,
+            )
+            for key, samples in values.items()
+        },
+    )
+
+
 def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, path):
     """Solve complete, equally weighted replica grids and also pool window counts."""
     first_center = windows[0]["center"]
@@ -184,9 +238,7 @@ def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, pa
         raise ValueError("provide 2-32 time blocks per replica")
 
     def solve(group):
-        logp, details = _wham(group, edges, rt, period)
-        if min(details["neighbor_overlap"]) < min_overlap:
-            raise ValueError("neighbor overlap below requested threshold")
+        logp, details = _wham(group, edges, rt, period, min_overlap)
         free_energy = -rt * (logp - np.log(np.diff(edges)))
         if not np.isfinite(free_energy[reference]):
             raise ValueError("reference bin has no observations")
@@ -282,6 +334,7 @@ def profile(
     colvar_windows=None,
     contrast_path_bins=None,
     colvar_segment_state=None,
+    contrast_bootstrap=None,
     _histogram_cache=None,
 ):
     if colvar_segment_state is not None and colvar_windows is None:
@@ -314,6 +367,7 @@ def profile(
             reference_bin=reference_bin,
             min_overlap=min_overlap,
             contrast_path_bins=contrast_path_bins,
+            contrast_bootstrap=contrast_bootstrap,
             _histogram_cache=(cache, sources) if cache is not None else None,
         )
         if cache is not None:
@@ -346,6 +400,7 @@ def profile(
                 reference_bin=reference_bin,
                 min_overlap=min_overlap,
                 contrast_path_bins=contrast_path_bins,
+                contrast_bootstrap=contrast_bootstrap,
             ),
         )
     if time_range_ps is not None and colvar is None:
@@ -353,6 +408,8 @@ def profile(
     if colvar is not None:
         from chem_compute_md.trajectory_sources import colvar_data
 
+        if contrast_bootstrap is not None:
+            raise ValueError("contrast_bootstrap requires harmonic WHAM windows")
         if windows is not None or metadynamics is not None:
             raise ValueError("supply exactly one data source")
         values, source = colvar_data(colvar, time_range_ps, period)
@@ -407,6 +464,19 @@ def profile(
     if not np.isfinite(rt) or rt <= 0 or (windows is None) == (metadynamics is None):
         raise ValueError("require positive K and exactly one bias method")
     replica_uncertainty = None
+    if contrast_bootstrap is not None and (
+        windows is None
+        or path is None
+        or type(blocks) is not int
+        or not 4 <= blocks <= 32
+        or len({row["center"] for row in windows}) != len(windows)
+        or not 32 <= contrast_bootstrap["draws"] <= 256
+        or not 0 <= contrast_bootstrap["seed"] < 2**32
+        or len(windows) * (len(e) - 1) * contrast_bootstrap["draws"] > 100_000
+    ):
+        raise ValueError(
+            "contrast_bootstrap requires one harmonic grid, a contrast path, 4-32 blocks, and a bounded draw budget"
+        )
     if windows is not None:
         _check_windows(windows, temperature_k, cv_unit)
         if _histogram_cache is not None:
@@ -419,9 +489,7 @@ def profile(
             windows, replica_uncertainty = _replica_wham(
                 windows, e, rt, period, reference_bin, min_overlap, blocks, path
             )
-        logp, details = _wham(windows, e, rt, period)
-        if min(details["neighbor_overlap"]) < min_overlap:
-            raise ValueError("neighbor overlap below requested threshold")
+        logp, details = _wham(windows, e, rt, period, min_overlap)
     else:
         x = _samples(metadynamics, e, period)
         logw = np.asarray(metadynamics["rbias_kj_mol"], float) / rt
@@ -499,6 +567,10 @@ def profile(
         )
         if path is not None:
             details["path_contrast"]["time_blocks"] = _contrast_interval(estimates, path)
+    if contrast_bootstrap is not None:
+        details["path_contrast"]["bootstrap"] = _bootstrap_contrast(
+            windows, e, rt, period, min_overlap, blocks, path, **contrast_bootstrap
+        )
     return dict(
         **details,
         sample_origin="Supplied samples; model versus measured provenance and equilibration not independently verified",

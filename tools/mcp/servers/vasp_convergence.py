@@ -74,6 +74,9 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
     )
 
     raw_path = str(arguments["path"])
+    compare = arguments.get("compare_local_outputs", False)
+    if compare and arguments.get("backend", "local") != "local":
+        return {"status": "BLOCK", "blockers": ["xml_crosscheck_requires_local_outputs"]}
     remote_path, transport_payload, remote_blocker = _remote_parser_snapshot(
         arguments, logical_name="vasprun.xml"
     )
@@ -81,7 +84,8 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
         return remote_blocker
     if remote_path is not None and transport_payload is not None:
         local_payload = vasp_parse_vasprun(
-            {"path": str(remote_path), "max_bytes": arguments.get("max_bytes")}
+            {"path": str(remote_path), "max_bytes": arguments.get("max_bytes"),
+             "ionic_steps": arguments.get("ionic_steps")}
         )
         return _remote_parser_result(
             local_payload,
@@ -92,15 +96,123 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
     if blocker is not None:
         return blocker
     assert path is not None
+    steps = arguments.get("ionic_steps", [] if compare else None)
+    sibling_inputs = tuple(path.parent / name for name in ("OUTCAR", "OSZICAR", "POSCAR", "CONTCAR")) if compare else ()
+    before = {item: _xml_source_stamp(item) for item in (path, *sibling_inputs)} if compare else {}
+    payload = stream_vasprun_summary(path, int(arguments.get("max_bytes") or 2_000_000), ionic_steps=steps)
+    if compare:
+        crosscheck = _compare_xml_outputs(path.parent, payload)
+        changed = [item.name for item, stamp in before.items() if _xml_source_stamp(item) != stamp]
+        payload["output_crosscheck"] = (
+            {"status": "incomplete", "issues": ["sibling_artifacts_changed_during_crosscheck"], "changed_files": changed}
+            if changed else crosscheck
+        )
     return project_local_vasp_parser_result(
-        {
-            "path": str(path),
-            **stream_vasprun_summary(path, int(arguments.get("max_bytes") or 2_000_000)),
-        },
+        {"path": str(path), **payload},
         raw_path=raw_path,
         path=path,
         logical_name="vasprun.xml",
     )
+
+
+def _xml_source_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        stamp = path.stat()
+    except OSError:
+        return None
+    return stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
+
+
+def _compare_xml_outputs(directory: Path, xml: JsonDict) -> JsonDict:
+    import math
+
+    import numpy as np
+    from ase.geometry import find_mic
+    from chem_compute_core.log_stream import scan_text_log
+    from chem_compute_vasp.force_metrics import poscar_free_mask
+    from chem_compute_vasp.live_log import OszicarSteps
+    from pymatgen.io.vasp.inputs import Poscar
+
+    frame = xml["last_complete_ionic_frame"]
+    if xml["status"] != "ok" or frame is None:
+        return {"status": "incomplete", "issues": ["xml_final_frame_unverified"]}
+    issues, digests = [], {"vasprun.xml": xml["source_sha256"]}
+    try:
+        source = stream_outcar_summary(directory / "OUTCAR", capture_relaxation_step=True, history_limit=1,
+                                       project_lattice_forces=True, include_final_force_vectors=True)
+        digests["OUTCAR"] = source["source_sha256"]
+        step = source["final_ionic_step"]
+        if not source["source_unchanged"] or not step.get("force_table_is_final"):
+            issues.append("outcar_final_force_frame_unverified")
+        if step.get("ionic_iteration") != frame["step"] or source["run_header_count"] > 1:
+            issues.append("xml_outcar_ionic_step_mismatch")
+        total = step.get("energies_ev", {}).get("free_energy_ev")
+        if total is None or frame["free_energy_ev"] is None:
+            issues.append("xml_outcar_final_toten_missing")
+        elif not math.isclose(total, frame["free_energy_ev"], abs_tol=2e-5, rel_tol=0.0):
+            issues.append("xml_outcar_final_toten_mismatch")
+        printed_forces = np.asarray(step.get("forces_ev_per_angstrom") or [])
+        xml_forces = np.asarray(frame["forces_ev_per_angstrom"])
+        if not printed_forces.size or not xml_forces.size or not step.get("force_table_is_final"):
+            issues.append("xml_outcar_final_force_evidence_missing")
+        elif printed_forces.shape != xml_forces.shape or not np.allclose(
+            printed_forces, xml_forces, atol=2e-5, rtol=0,
+        ):
+            issues.append("xml_outcar_final_force_vectors_mismatch")
+    except (OSError, ValueError, KeyError):
+        source, step = {}, {}
+        issues.append("outcar_unavailable")
+    try:
+        history = OszicarSteps(live=True)
+        identity = scan_text_log(directory / "OSZICAR", lambda block: history.consume(block.splitlines()))
+        digests["OSZICAR"] = identity["source_sha256"]
+        rows = history.result()["ionic_steps"]
+        if history.segment > 1:
+            issues.append("oszicar_contains_restarted_segments")
+        if not identity["source_unchanged"] or not rows or rows[-1]["step"] != frame["step"]:
+            issues.append("xml_oszicar_ionic_step_mismatch")
+        elif rows[-1]["free_energy"] is None or frame["free_energy_ev"] is None:
+            issues.append("xml_oszicar_final_toten_missing")
+        elif not math.isclose(rows[-1]["free_energy"], frame["free_energy_ev"], abs_tol=5e-5, rel_tol=5e-8):
+            issues.append("xml_oszicar_final_toten_mismatch")
+    except (OSError, ValueError):
+        issues.append("oszicar_unavailable")
+    try:
+        initial, final = (Poscar.from_file(directory / name, check_for_potcar=False).structure
+                          for name in ("POSCAR", "CONTCAR"))
+        if initial.species != final.species or poscar_free_mask(
+            directory / "POSCAR", project_lattice=True
+        ) != poscar_free_mask(directory / "CONTCAR", project_lattice=True):
+            issues.append("poscar_contcar_species_or_constraints_mismatch")
+        if xml["ordered_species"] is None:
+            issues.append("xml_atom_order_unavailable")
+        elif xml["ordered_species"] != [site.specie.symbol for site in final]:
+            issues.append("xml_contcar_atom_order_mismatch")
+        cell = final.lattice.matrix
+        positions = np.asarray(frame["fractional_positions"], dtype=float)
+        if (positions.shape != final.frac_coords.shape or np.shape(frame["cell_angstrom"]) != (3, 3)
+                or not np.allclose(frame["cell_angstrom"], cell, atol=2e-5, rtol=0)
+                or np.max(find_mic((positions - final.frac_coords) @ cell, cell)[1]) > 2e-5):
+            issues.append("xml_contcar_final_geometry_mismatch")
+        force_positions = np.asarray(step.get("positions_ang", []))
+        if (force_positions.shape != final.cart_coords.shape
+                or np.max(find_mic(force_positions - final.cart_coords, cell)[1]) > 2e-5):
+            issues.append("outcar_contcar_final_geometry_mismatch")
+    except (OSError, ValueError, TypeError, IndexError):
+        issues.append("poscar_or_contcar_unavailable")
+    settings = xml["executed_ionic_settings"]
+    ediffg = settings.get("EDIFFG")
+    ionic = None
+    if ediffg == 0:
+        nsw = settings.get("NSW")
+        ionic = {"criterion": "step_count", "requested_steps": nsw, "completed_steps": frame["step"],
+                 "step_budget_reached": None if not nsw else frame["step"] >= nsw}
+    elif ediffg is not None and source:
+        ionic = ionic_stop_check(ediffg, source.get("ionic_stop", {}), source)
+    return {"status": "attention" if issues else "consistent", "issues": issues, "source_sha256": digests,
+            "electronic_cycles": source.get("electronic_cycles"), "ionic_stop": source.get("ionic_stop"),
+            "ionic_stop_review": ionic,
+            "active_max_force_ev_per_ang": source.get("active_max_force_ev_per_ang")}
 
 
 def vasp_diagnose_convergence(arguments: JsonDict) -> JsonDict:

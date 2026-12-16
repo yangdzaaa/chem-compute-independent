@@ -7,6 +7,7 @@ from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
 from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+from chem_compute_vasp.electronic_field import MAX_EXPANDED_BYTES
 
 
 def unknown(reason):
@@ -73,11 +74,15 @@ class BandStream:
         self.selected = {}
         self.counts = set()
         self.error = None
+        self.expanded_bytes = 0
 
     def read(self, size):
         while self.parser and not self.parts:
             block = self.stream.read(size)
             if block:
+                self.expanded_bytes += len(block)
+                if self.expanded_bytes > MAX_EXPANDED_BYTES:
+                    raise ValueError("expanded_xml_byte_limit")
                 self.parser.feed(block)
             else:
                 self.parser.close()

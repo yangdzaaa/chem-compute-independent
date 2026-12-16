@@ -151,9 +151,64 @@ To propagate converged bootstrap samples, set `settings.sample_replay` with know
 
 For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. Check the returned condition identity, forward and reverse rates, and site balance. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 
+Use this fragment on a spatial bootstrap reducer to keep different lattice designs separate and retain first-passage observations for tracked rules. Every design needs at least three matched parameter draws from the same fit. Use disjoint replica seeds across draws and designs at a condition. With two to eight designs, `contrast_designs` requires identical draw indices, products, time windows and MKM predictions. It reports per-site flux differences and separates known conditional simulation noise from the observed variation between paired draws. Read the per-draw hit probability, exposure and censoring before comparing designs. First-passage intervals remain conditional on the parameter draw and its production window. No pooled first-passage interval is estimated from mismatched designs or incomplete windows.
+
+```json mcp=chem_compute_campaign_plan_followups case=spatial-bootstrap-exposure
+{
+  "task": {
+    "spatial_bootstrap": {
+      "group_by_design": true, "contrast_designs": true, "first_passage_rules": ["C_hop"]
+    }
+  }
+}
+```
+
 For an MD interface handoff, preserve the source selection and time grid. Check `temporal_weighting` when using `occupied_fraction`. If `elapsed_blocks_share_samples` is reported, retain the point estimate and withhold independent error bars. Do not convert exposure to activity without an explicit physical model.
 
+To compare unequal-duration replicas over common support, add this fragment to a complete MD-backed open network. Choose a common window in the reported native ps coordinate and justify the maximum interval over which a snapshot may be carried forward. Every replica needs verified elapsed coordinates and valid input digests. A gap above the bound or a replica that does not cover both endpoints blocks the calculation. Check the window-specific residence and charge in `joint_exposure_observation.replicas`. Full-source block inspections retain their original windows. Kinetic uncertainty continues to require independent replicas or declared independent groups.
+
+Set `local_activity.verify_marker_molecules=true` when each marker must represent one chemically assigned molecule. Supply the upstream molecule partition, complete checked coordinates and signed atom charges for ionic markers. The bridge checks one marker per mapped molecule, elemental composition and mapped charge against the kinetic reservoir. This identifies composition and charge at the supplied topology, with molecular connectivity and isomer assignment still tied to the producer evidence. Correct the upstream molecule or species mapping on a mismatch.
+
+```json mcp=chem_compute_campaign_plan_followups case=verify-marker-molecules
+{"task": {"handoff": {"local_activity": {"verify_marker_molecules": true}}}}
+```
+
+```json mcp=chem_compute_campaign_plan_followups case=common-md-support
+{
+  "task": {
+    "handoff": {
+      "local_activity": {
+        "weighting": "elapsed_time",
+        "support_window": {
+          "time_ps": [1.5, 6.5],
+          "max_sample_gap_ps": 2.0,
+          "evidence": "synthetic trajectory sampling"
+        }
+      }
+    }
+  }
+}
+```
+
 ## Method references and other interfaces
+
+For a periodic saddle whose interpretation depends on verified relaxation towards both endpoints, apply this fragment to its existing NEB binding. The bridge checks the two direction records and their distinct OUTCAR digests, along with thermal closure and both nonnegative activation free energies in eV. In an exploratory run the response reports whether downhill evidence was supplied and checked. For strict replay, obtain both producer receipts and replace the failed binding before retry. A caller-supplied grand-free-energy grid supports interpolation on its declared potential reference. Set `potential_response.require_verified_constant_potential=true` when independently verified constant-potential barriers are required. The grid alone leaves that requirement blocked.
+
+```json mcp=chem_compute_campaign_plan_followups case=require-constant-potential
+{"task": {"handoff": {"potential_response": {"require_verified_constant_potential": true}}}}
+```
+
+```json mcp=chem_compute_campaign_plan_followups case=strict-neb-directions
+{
+  "task": {
+    "handoff": {
+      "steps": [
+        {"ts": "diffusion", "neb": {"require_verified_downhill": true}}
+      ]
+    }
+  }
+}
+```
 
 The names below refer to other software versions and workbench operations. Use live MCP discovery for callable names.
 

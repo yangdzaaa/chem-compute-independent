@@ -261,6 +261,7 @@ def bind_periodic_state(data, render, free_energy):
             system_ref=binding.get("system_ref"),
         ),
         adsorbate_ids=ids,
+        particle_ids=plan["particle_ids"],
         selected_frame=selected["md_source"]["selected_frame"],
         input_sha256=plan["input_sha256"],
     )
@@ -268,7 +269,12 @@ def bind_periodic_state(data, render, free_energy):
 
 def bind_neb(data):
     """Import thermal forward barriers only after checking endpoint closure."""
-    from .bridge_thermochemistry import checked_enthalpy, directional_enthalpy
+    from .bridge_thermochemistry import (
+        EV_TO_KJ_MOL,
+        checked_enthalpy,
+        checked_gibbs_entropy,
+        directional_enthalpy,
+    )
 
     steps = []
     evidence = {}
@@ -298,6 +304,34 @@ def bind_neb(data):
             or (mode is not None and (not isinstance(mode, dict) or mode.get("status") != "review"))
         ):
             raise ValueError("inconsistent_neb_mode_direction")
+        verify_downhill = binding.get("require_verified_downhill", False)
+        if type(verify_downhill) is not bool:
+            raise ValueError("require_verified_downhill_must_be_boolean")
+        downhill_verified = bool(mode and mode.get("downhill_relaxations_verified") is True)
+        if downhill_verified:
+            downhill = mode.get("downhill", {})
+            if (
+                not isinstance(downhill, dict)
+                or downhill.keys() != {"forward", "reverse"}
+                or any(
+                    side["status"] != "review" or not side["segments"] for side in downhill.values()
+                )
+            ):
+                raise ValueError("neb_downhill_receipt_missing_directions")
+            digests = [
+                segment["outcar_sha256"]
+                for side in downhill.values()
+                for segment in side["segments"]
+            ]
+            if len(digests) != len(set(digests)) or any(
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+                for digest in digests
+            ):
+                raise ValueError("neb_downhill_receipt_source_mismatch")
+        if verify_downhill and not downhill_verified:
+            raise ValueError("neb_downhill_handoffs_not_verified")
         if comparison["status"] != "review" or comparison.get("blockers"):
             raise ValueError("endpoint_review_failed:" + str(comparison.get("blockers")))
         a, b = binding["initial"], binding["final"]
@@ -374,6 +408,8 @@ def bind_neb(data):
                 ):
                     raise ValueError("neb_thermal_terms_inconsistent")
             barriers.append(terms["harmonic_free_energy_barrier_ev"])
+        if any(not math.isfinite(barrier) or barrier < 0 for barrier in barriers):
+            raise ValueError("neb_requires_nonnegative_directional_free_energy_barriers")
         delta = barriers[0] - barriers[1]
         tolerance = binding["tolerance_ev"]
         species = data["species"]
@@ -424,12 +460,20 @@ def bind_neb(data):
             forward=h["forward"],
             reverse=h["reverse"],
             constant_potential_barrier=False,
+            downhill_relaxations_verified=downhill_verified,
             frequency_sha256={name: state["outcar_sha256"] for name, state in states.items()},
             reference_state_source="caller",
             closure_error_ev=comparison["closure_error_ev"],
         )
         if "temperature_rows" in h:
             evidence[row["ts"]]["thermal_grid"] = _neb_thermal_grid(r, h, states)
+        independent = binding.get("gibbs_entropy_evidence")
+        if "gibbs_entropy_evidence" in binding and (
+            not isinstance(independent, dict)
+            or independent.keys() != states.keys()
+            or "enthalpy_evidence" not in binding
+        ):
+            raise ValueError("neb_G_and_S_require_same_three_enthalpy_states")
         if "enthalpy_evidence" in binding:
             supplied = binding["enthalpy_evidence"]
             if not isinstance(supplied, dict) or supplied.keys() != states.keys():
@@ -452,6 +496,36 @@ def bind_neb(data):
                 state_enthalpies_kj_mol=values,
                 source_refs={name: supplied[name]["evidence_ref"] for name in states},
             )
+            if independent is not None:
+                network_gibbs = dict(
+                    initial=species[a]["g_ev"],
+                    transition=species[a]["g_ev"] + barriers[0],
+                    final=species[b]["g_ev"],
+                )
+                entropies = {
+                    name: checked_gibbs_entropy(
+                        independent[name],
+                        values[name],
+                        temperature=h["temperature_k"],
+                        reference=binding["reference_state"],
+                        source=states[name]["outcar_sha256"],
+                        gibbs=value * EV_TO_KJ_MOL,
+                    )
+                    for name, value in network_gibbs.items()
+                }
+                evidence[row["ts"]]["thermal_closure"] = dict(
+                    basis="network_free_energy_zero",
+                    state_gibbs_ev=network_gibbs,
+                    state_entropy_j_mol_k=entropies,
+                    forward_activation_entropy_j_mol_k=entropies["transition"]
+                    - entropies["initial"],
+                    reverse_activation_entropy_j_mol_k=entropies["transition"] - entropies["final"],
+                    reaction_entropy_j_mol_k=entropies["final"] - entropies["initial"],
+                    source_refs={
+                        name: {k: pair[k]["evidence_ref"] for k in ("gibbs", "entropy")}
+                        for name, pair in independent.items()
+                    },
+                )
     return dict(data, steps=steps), evidence
 
 

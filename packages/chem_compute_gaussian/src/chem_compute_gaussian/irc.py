@@ -110,6 +110,8 @@ def endpoint_record(segment, role):
             raise ValueError("oniom_model_or_layers_incomplete")
         record.update(energy_scope="oniom", layer_model=models.pop())
     if role in ("forward", "reverse"):
+        if re.search(r"\bModRedundant\b|\bReadFreeze\b", route, re.I):
+            raise ValueError(role + "_unconstrained_irc_required")
         points = evidence[f"irc_{role}_point_numbers"]
         marks = list(re.finditer(r"(?i)Point Number\s+(\d+)\s+in\s+(?:FORWARD|REVERSE)", segment))
         other = "reverse" if role == "forward" else "forward"

@@ -46,12 +46,15 @@ class PotentialResponse(Input):
     method_profile: Name
     reference_state: Name
     points: list[PotentialPoint] = Field(min_length=2, max_length=64)
+    require_verified_constant_potential: bool = False
 
 
 def potential_response(data):
-    """Evaluate caller-supplied constant-potential energy observations."""
+    """Interpolate caller-supplied grand free energies at a declared potential."""
     request = dict(data)
     cfg = PotentialResponse.model_validate(request.pop("potential_response"))
+    if cfg.require_verified_constant_potential:
+        raise ValueError("caller_potential_grid_has_no_verified_constant_potential_evidence")
     species = request["species"]
     steps = request["steps"]
     surface = {name for name, row in species.items() if row["sites"]}
@@ -119,7 +122,7 @@ def potential_response(data):
         )
         for step in steps
     ]
-    return request, cfg.model_dump()
+    return request, dict(cfg.model_dump(), constant_potential_verified=False)
 
 
 def condition(data):

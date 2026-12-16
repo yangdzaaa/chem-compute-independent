@@ -3,7 +3,7 @@
 import gzip
 import zlib
 from contextlib import contextmanager
-from itertools import islice, product
+from itertools import chain, islice, product
 from math import prod
 
 from chem_compute_core.project_field import (
@@ -96,8 +96,8 @@ def grid_blocks(stream, shape):
         del pending[:length]
 
 
-def remaining_components(stream, shape):
-    count = 1
+def component_headers(stream, shape):
+    count = 0
     while line := bounded_line(stream):
         if not line.strip():
             continue
@@ -109,14 +109,75 @@ def remaining_components(stream, shape):
             if occupancies:
                 read_scalar_block(stream, [occupancies, 1, 1])
             continue
-        if tuple(map(int, fields)) != shape or count >= 4:
+        if tuple(map(int, fields)) != shape or count >= 3:
             raise ValueError("field_component_grid_shape_or_count_mismatch")
+        count += 1
+        yield count
+
+
+def remaining_components(stream, shape):
+    count = 1
+    for _ in component_headers(stream, shape):
         for _ in grid_blocks(stream, shape):
             pass
         count += 1
-    if count not in (1, 2, 4):
+    if count == 3:
         raise ValueError("field_component_grid_shape_or_count_mismatch")
     return count
+
+
+def grid_sections(stream, shape, axis, index, requested, *, field):
+    """Read one component profile and retain at most one native plane."""
+    import numpy as np
+
+    depth = shape[axis]
+    if depth > 100000:
+        raise ValueError("plane_count_limit")
+    other_axes = [i for i in range(3) if i != axis]
+    plane_shape = tuple(shape[i] for i in other_axes)
+    plane_size = prod(plane_shape)
+    if index is not None and (not 0 <= index < depth or plane_size > 65536):
+        raise ValueError("field_slice_index_or_size_invalid")
+    component_map = (
+        {"total": 0, "diff": 1, "diff_x": 1, "diff_y": 2, "diff_z": 3}
+        if field == "charge" else {"total": 0, "spin_up": 0, "spin_down": 1}
+    )
+    selected = component_map.get(requested)
+    if selected is None:
+        raise ValueError("component_unavailable")
+    profiles = np.zeros(depth)
+    plane = np.empty(plane_size) if index is not None else None
+    strides = (1, shape[0], shape[0] * shape[1])
+    count = 0
+    for component in chain((0,), component_headers(stream, shape)):
+        count = component + 1
+        for block_index, values in enumerate(grid_blocks(stream, shape)):
+            if field == "elf" and (values.min() < -1e-6 or values.max() > 1 + 1e-6):
+                raise ValueError("elf_outside_unit_interval")
+            if component != selected:
+                continue
+            offset = block_index * BLOCK_POINTS
+            points = np.arange(offset, offset + len(values))
+            planes = points // strides[axis] % depth
+            profiles += np.bincount(planes, weights=values, minlength=depth)
+            if plane is not None:
+                keep = planes == index
+                first, second = other_axes
+                grid = points[keep]
+                flat = grid // strides[first] % shape[first] + shape[first] * (
+                    grid // strides[second] % shape[second]
+                )
+                plane[flat] = values[keep]
+    if count not in (1, 2, 4):
+        raise ValueError("field_component_grid_shape_or_count_mismatch")
+    if field != "charge" and count > 2:
+        raise ValueError("unsupported_vector_field")
+    if (
+        (requested in {"spin_up", "spin_down", "diff"} and count != 2)
+        or (requested.startswith("diff_") and count != 4)
+    ):
+        raise ValueError("component_unavailable")
+    return profiles / plane_size, plane.reshape(plane_shape, order="F") if plane is not None else None, count
 
 
 def site_stencil(fractional, shape):

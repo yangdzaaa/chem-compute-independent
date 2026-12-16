@@ -215,6 +215,101 @@ def test_insert_overlapping_segment_restores_nearest_available_checkpoint(series
         )
 
 
+def test_elapsed_window_reuses_middle_integral_and_clips_nonuniform_ends(series):
+    args, write = series
+    groups = [[0, 1, 3], [4, 6, 8], [9, 10, 11], [12, 13, 15]]
+    paths = [write(f"window-{i}.trr", group) for i, group in enumerate(groups)]
+    settings = args | dict(
+        detail="density",
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        joint_blocks=True,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="signed fixture"),
+    )
+    baseline = analyze_segments(paths, **settings)
+    low, high = 0.6, 3.12
+    window = analyze_segments(
+        paths, **settings, resume_state=baseline["resume_state"], elapsed_window_ps=[low, high]
+    )["elapsed_window"]
+    all_ids = np.concatenate(groups)
+    times = all_ids * 0.25
+    weights = np.maximum(0, np.minimum(high, times[1:]) - np.maximum(low, times[:-1]))
+    fraction = float(weights @ (all_ids[:-1] % 4 != 0) / (high - low))
+    assert window["replayed_segments"] == [0, 3]
+    assert window["C_mean_mol_L"][0] == pytest.approx(fraction / (4 * 0.3 * 0.602214076))
+    assert window["joint_occupied_time_fraction"] == pytest.approx([0, 1 - fraction])
+    assert window["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
+
+
+def test_stream_hydrogen_lags_with_missing_tick_and_rebinding(series):
+    from chem_compute_md.hbond_dynamics import dynamics
+    from chem_compute_md.stream_residence import _bond_lags, _observe_bond_lags
+
+    time = np.array([0.0, 1.0, 3.0, 4.0, 7.0, 8.0, 10.0])
+    mask = np.array([True, False, True, True, False, True, True])
+    counts = {}
+    for sl in (slice(0, 2), slice(2, 4), slice(4, None)):
+        _observe_bond_lags(counts, mask[sl], time[sl], 1, 6)
+    observed = _bond_lags(counts, 1)
+    full = dynamics(mask, time, 6, 1)
+    for key in ("occupied_origins", "continuous_survival", "intermittent_correlation"):
+        assert observed[key] == full[key]
+    assert observed["continuous_survival"][3] < observed["intermittent_correlation"][3]
+    counts = {}
+    _observe_bond_lags(counts, np.zeros(len(time), dtype=bool), time, 1, 6)
+    assert _bond_lags(counts, 1)["continuous_survival"] == [None] * 7
+
+
+@pytest.mark.parametrize("random_walk", [False, True])
+def test_block_msd_matches_independent_displacements(series, tmp_path, random_walk):
+    md = pytest.importorskip("mdtraj")
+    args, _ = series
+    width, frames = 5, 60
+    box = np.tile(np.eye(3) * 3, (frames, 1, 1))
+    box[:, 0, 0] += np.linspace(0, 1, frames)
+    frac = np.tile([[0, 0, 0], [0.7, 0, 0.08], [0.8, 0, 0.13], [0.1, 0.2, 0.25]], (frames, 1, 1))
+    if random_walk:
+        frac[:, 1:3] += np.random.default_rng(62).normal(0, 0.08, (frames, 2, 3)).cumsum(axis=0)
+    coords = (frac % 1) @ box
+    paths = []
+    for i, sl in enumerate((slice(0, 7), slice(6, None))):
+        path = str(tmp_path / f"block-msd-{i}.trr")
+        ids = np.arange(frames, dtype=np.int32)[sl]
+        with md.open(path, "w") as stream:
+            stream.write(coords[sl], time=ids * 0.5, step=ids, box=box[sl])
+        paths.append(path)
+    settings = args | dict(detail="density", block_frames=width, msd_block_max_lag_frames=2)
+    prefix = analyze_segments(paths[:1], **settings)
+    online = analyze_segments(paths, resume_state=prefix["resume_state"], **settings)["block_msd"]
+    np.testing.assert_allclose(online["lag_ps"], [0.5, 1])
+    for name, values in (
+        ("lab", frac[:, 1:3] @ box),
+        (
+            "nonaffine",
+            np.concatenate(
+                (np.zeros((1, 2, 3)), (np.diff(frac[:, 1:3], axis=0) @ box[1:]).cumsum(axis=0))
+            ),
+        ),
+    ):
+        blocks = values.reshape(-1, width, 2, 3)
+        expected = np.asarray(
+            [
+                np.mean(np.sum((blocks[:, lag:] - blocks[:, :-lag]) ** 2, axis=-1), axis=(1, 2))
+                for lag in range(1, 3)
+            ]
+        )
+        assert online[f"{name}_msd_nm2"] == pytest.approx(expected.mean(axis=1), abs=1e-7)
+        assert online[f"{name}_block_sem_nm2"] == pytest.approx(
+            expected.std(axis=1, ddof=1) / np.sqrt(len(blocks)), abs=1e-7
+        )
+        if random_walk:
+            assert online["adjacent_block_dependence"][name] == pytest.approx(
+                np.corrcoef(expected[-1, :-1], expected[-1, 1:])[0, 1], abs=1e-5
+            )
+    assert online["adjacent_block_dependence"]["pairs"] == 11
+    assert online["diffusion_status"] == "unassessed"
+
+
 def test_triclinic_replica_residence_at_nonuniform_times(series, tmp_path):
     from pathlib import Path
 
@@ -501,6 +596,81 @@ def test_growth(series, tmp_path, suffix):
     path.write_bytes(b"oops" + raw[4:])
     with pytest.raises(ValueError, match="prefix"):
         analyze_segments([str(path)], resume_state=a["resume_state"], **opts)
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_open_tail_reads_from_nearest_byte_anchor(series, tmp_path, suffix):
+    args, write = series
+    source = write(f"complete.{suffix}", range(820))
+    from pathlib import Path
+
+    tail = tmp_path / f"open.{suffix}"
+    tail.write_bytes(Path(source).read_bytes()[:-9])
+    options = args | dict(detail="density", growing=True)
+    before = analyze_segments([str(tail)], **options)
+    restored = analyze_segments(
+        [str(tail)], resume_state=before["resume_state"], extract=[812, 803, 812], **options
+    )
+    assert restored["recovery"]["indexed_frames_decoded"] <= 128
+    assert [row["step"] for row in restored["indexed_snapshots"]] == [16240, 16060, 16240]
+
+
+def test_growing_tail_repair_falls_back_when_same_inode_prefix_was_rewritten(series, tmp_path):
+    from pathlib import Path
+
+    args, write = series
+    head = write("prefix.trr", range(6))
+    tail = Path(write("open-tail.trr", range(6, 12)))
+    options = args | dict(detail="density", growing=True)
+    original = analyze_segments([head, str(tail)], **options)
+    replacement = Path(write("replacement-tail.trr", range(6, 14)))
+    import mdtraj as md
+
+    with md.open(str(replacement)) as source:
+        xyz, time, step, box = source.read()[:4]
+    xyz[0, 1, 2] += 0.1
+    with md.open(str(replacement), "w") as sink:
+        sink.write(xyz, time=time, step=step, box=box)
+    inode = tail.stat().st_ino
+    tail.write_bytes(replacement.read_bytes())
+    assert tail.stat().st_ino == inode
+    with pytest.raises(ValueError, match="prefix changed"):
+        analyze_segments([head, str(tail)], resume_state=original["resume_state"], **options)
+    restored = analyze_segments(
+        [head, str(tail)], resume_state=original["resume_state"], rebuild_changed=True, **options
+    )
+    expected = analyze_segments([head, str(replacement)], **options)
+    assert restored["new_frames"] == 8
+    assert restored["recovery"]["reason"] == "growing_prefix_changed"
+    assert restored["recovery"]["reused_closed_segments"] == 1
+    assert restored["recovery"]["hashed_prefix_bytes"] > 0
+    assert restored["C"] == expected["C"]
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_fragmented_restart_overlap_checks_step_before_selecting_tail(series, tmp_path, suffix):
+    from pathlib import Path
+
+    import mdtraj as md
+
+    args, write = series
+    head = write(f"head.{suffix}", range(8))
+    correct = Path(write(f"correct.{suffix}", range(6, 14)))
+    partial = tmp_path / f"restart.{suffix}"
+    partial.write_bytes(correct.read_bytes()[:-9])
+    opts = args | dict(detail="density", growing=True, step_interval=20)
+    state = analyze_segments([head], **opts)["resume_state"]
+    joined = analyze_segments([head, str(partial)], **opts, resume_state=state, extract=[12])
+    assert joined["duplicates_removed"] == 2
+    assert joined["pending_bytes"] == len(correct.read_bytes()) // 8 - 9
+    assert joined["indexed_snapshots"][0]["source_frame"] == 6
+    with md.open(str(correct)) as source:
+        xyz, time, step, box = source.read()[:4]
+    step[1] += 1
+    with md.open(str(partial), "w") as stream:
+        stream.write(xyz, time=time, step=step, box=box)
+    with pytest.raises(ValueError, match="conflicting overlap"):
+        analyze_segments([head, str(partial)], **opts, resume_state=state)
 
 
 @pytest.mark.parametrize("ext", ["xtc", "trr"])

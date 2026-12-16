@@ -666,9 +666,22 @@ def test_solution_ensemble_reduction(application, engine):
             ),
         )
     ]
-    assert service.execute(args)["result"]["reactions"][0][
-        "reduction_potential_v"
-    ] == pytest.approx(0.3)
+    relative = p["reactions"][0]["exchange"]
+    relative["reference_conditions"] = dict(
+        temperature_k=298.15, solvent=p["environment"], standard_state="1M",
+    )
+    result = service.execute(args)["result"]["reactions"][0]
+    assert result["reduction_potential_v"] == pytest.approx(0.3)
+    assert result["reference_conditions"] == relative["reference_conditions"]
+    for field, incompatible in (
+        ("temperature_k", 350), ("solvent", "methanol"), ("standard_state", "1atm"),
+    ):
+        valid = relative["reference_conditions"][field]
+        relative["reference_conditions"][field] = incompatible
+        rejected = service.execute(args)["result"]["reactions"][0]
+        assert rejected["reason"] == "relative_reference_mismatch:" + field
+        assert rejected["reduction_potential_v"] is None
+        relative["reference_conditions"][field] = valid
     reduced = p["species"]["reactant-reduced"]
     reduced["conformers"].append({"path": "missing.out", "degeneracy": 2, "lower_bound_kj_mol": 0})
     result = service.execute(args)["result"]

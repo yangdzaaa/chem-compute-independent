@@ -114,6 +114,9 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
     from chem_compute_ml.mlip_comparison import _invalid_ranking_option, joint_score_agreement
 
     refs = arguments["weight_refs"]
+    summary = arguments.get("result_view") == "summary"
+    if summary:
+        arguments = dict(arguments, compact=True)
     if arguments.get("atomic_archive") and not arguments.get("compact"):
         return {"status": "blocked", "blockers": ["atomic_archive_requires_compact"]}
     if (
@@ -155,13 +158,16 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
             "force_floor_eV_A",
             "top_k",
             "tie_tolerance_ev",
+            "result_view",
         }
     }
+    # Stage one read of the input window for the whole exact-weight panel.
+    source_snapshot = {}
     models = []
     remaining = budget
     charged_frames = 0
     for index, ref in enumerate(refs):
-        request = {**options, "weight_ref": ref}
+        request = {**options, "weight_ref": ref, "_source_snapshot": source_snapshot}
         if pins:
             request["expected_weight_sha256"] = pins[ref]
         allowance = None
@@ -192,10 +198,18 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
                     _compact_records(
                         model, Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]).expanduser().resolve(),
                         atomic_archive=arguments.get("atomic_archive", False),
+                        summary=summary,
                     )
                 except (OSError, ValueError) as exc:
                     # Preserve parsed scores if saving the optional detail file failed.
                     model["compact_error"] = str(exc)
+    if summary and any(m["status"] == "ok" for m in models):
+        try:
+            agreement = _compact_agreement(agreement, evidence=Path(
+                os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]
+            ).expanduser().resolve())
+        except (OSError, ValueError) as exc:
+            agreement = {**agreement, "compact_error": str(exc)}
     pending = [m["weight_ref"] for m in models if m["status"] == "partial"]
     failures = [m["weight_ref"] for m in models if m["status"] not in (expected, "partial")]
     started = any(m.get("process_started") for m in models)
@@ -204,6 +218,7 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
         failures
         or pending
         or any("compact_error" in m for m in models)
+        or "compact_error" in agreement
         or (complete and agreement["status"] != "ok")
     )
     inputs = {m["input_sha256"] for m in models if m.get("input_sha256")}
@@ -245,14 +260,15 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     from ase.io import read, write
     from ase.io.jsonio import encode
 
+    summary = arguments.get("result_view") == "summary"
+    if summary:
+        arguments = dict(arguments, compact=True)
     if arguments.get("atomic_archive") and not arguments.get("compact"):
         raise ValueError("atomic_archive_requires_compact")
     source = Path(arguments["structure"]).expanduser().resolve(strict=True)
     root = Path(arguments.get("project_root") or source.parent).expanduser().resolve(strict=True)
     if not source.is_relative_to(root):
         raise ValueError("local_structure_outside_project")
-    with source.open("rb") as stream:
-        source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     frame_range = arguments.get("frame_range")
     frame_offset = 0
     frame_index = ":" if arguments.get("all_frames") else -1
@@ -265,9 +281,18 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         ):
             raise ValueError("invalid_local_score_frame_range")
         frame_index = slice(frame_offset, frame_offset + count)
-    frames = read(source, index=frame_index)
-    if not isinstance(frames, list):
-        frames = [frames]
+    snapshot = arguments.get("_source_snapshot")
+    if snapshot:
+        source_hash = snapshot["sha256"]
+        frames = [frame.copy() for frame in snapshot["frames"]]
+    else:
+        with source.open("rb") as stream:
+            source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        frames = read(source, index=frame_index)
+        if not isinstance(frames, list):
+            frames = [frames]
+        if snapshot is not None and 1 <= len(frames) <= 128:
+            snapshot.update(sha256=source_hash, frames=[frame.copy() for frame in frames])
     policy = arguments.get("adsorption")
     scan = arguments.get("height_scan")
     scan_origin = frames[0].copy() if scan else None
@@ -288,20 +313,27 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     if not 1 <= len(frames) <= 128 or any(not 1 <= len(atoms) <= 512 for atoms in frames):
         raise ValueError("local_inference_requires_1_to_128_frames_of_1_to_512_atoms")
     symbols, pbc = cast(Any, frames[0].get_chemical_symbols)(), frames[0].pbc.tolist()
+    candidate_groups = arguments.get("candidate_groups")
 
     def constraints(atoms):
         return json.dumps(
             [c.todict() for c in atoms.constraints], sort_keys=True, default=lambda x: x.tolist()
         )
 
-    if any(constraints(a) != constraints(frames[0]) for a in frames):
+    if candidate_groups is not None and (
+        relax or policy is not None or not isinstance(candidate_groups, list)
+        or len(candidate_groups) != len(frames)
+        or any(not isinstance(group, str) or not group.strip() for group in candidate_groups)
+    ):
+        raise ValueError("invalid_local_candidate_groups")
+    if candidate_groups is None and any(constraints(a) != constraints(frames[0]) for a in frames):
         raise ValueError("local_candidates_require_same_constraints")
     if policy is not None:
         from chem_compute_ml.adsorption import describe, equivalence, force_metrics, trajectory
 
         describe(frames[0], policy)
     env = local_science_environment(arguments.get("threads"))
-    if any(
+    if candidate_groups is None and any(
         cast(Any, atoms.get_chemical_symbols)() != symbols or atoms.pbc.tolist() != pbc
         for atoms in frames
     ):
@@ -316,6 +348,31 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if electrons < multiplicity - 1 or (electrons - multiplicity + 1) % 2:
             raise ValueError("charge_multiplicity_electron_parity_mismatch")
     recipe = select_local_model(arguments, symbols=symbols, pbc=pbc)
+    group_applicability = {}
+    if candidate_groups is not None:
+        compositions = {}
+        for group, frame in zip(candidate_groups, frames, strict=True):
+            elements = frame.get_chemical_symbols()
+            # Index-based constraints must apply to the same ordered species within a group.
+            composition = (
+                elements if frame.constraints else sorted(elements),
+                frame.pbc.tolist(),
+                constraints(frame),
+            )
+            if compositions.setdefault(group, composition) != composition:
+                raise ValueError("candidate_group_composition_boundary_or_constraints_mismatch")
+        worker_recipe = {k: v for k, v in recipe.items() if k != "applicability"}
+        for group, (elements, boundary, _) in compositions.items():
+            if not any(boundary) and charge is not None and multiplicity is not None:
+                from ase.data import atomic_numbers
+
+                electrons = sum(atomic_numbers[element] for element in elements) - charge
+                if electrons < multiplicity - 1 or (electrons - multiplicity + 1) % 2:
+                    raise ValueError("charge_multiplicity_electron_parity_mismatch")
+            selection = select_local_model(arguments, symbols=elements, pbc=boundary)
+            if {k: v for k, v in selection.items() if k != "applicability"} != worker_recipe:
+                raise ValueError("candidate_groups_require_same_calculator_recipe")
+            group_applicability[group] = selection["applicability"]
     identity = verify_recipe(recipe)
     if arguments.get("expected_weight_sha256", identity["weights_sha256"]) != identity["weights_sha256"]:
         raise ValueError("selected_weight_fingerprint_mismatch")
@@ -377,6 +434,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         "external_field": arguments.get("external_field", [0.0, 0.0, 0.0]),
         "optimizer_id": "FIRE" if relax else "none",
         "content_identity": True,
+        "compact_worker_records": True,
         "max_steps": steps,
         "fmax_ev_per_angstrom": fmax,
         "candidates": [
@@ -460,6 +518,12 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     if completed.returncode or computed.get("status") != "ok":
         return {**result, "status": "failed", "worker_error": computed}
     rows = computed["records"]
+    for index, row in enumerate(rows):
+        if "reused_record_index" in row:
+            original = row.pop("reused_record_index")
+            if type(original) is not int or not 0 <= original < index or "geometry" in row:
+                raise ValueError("local_worker_invalid_record_alias")
+            rows[index] = {**rows[original], **row}
     if scan and scan.get("adaptive"):
         scan = {
             **scan,
@@ -477,7 +541,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     ]:
         raise ValueError("local_worker_candidate_set_mismatch")
     energies = []
-    for row, atoms in zip(rows, frames, strict=True):
+    for index, (row, atoms) in enumerate(zip(rows, frames, strict=True)):
         energy, forces = row["energy_ev"], row["forces_ev_per_angstrom"]
         if (
             not math.isfinite(energy)
@@ -488,7 +552,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         energies.append(energy)
         row["force_max_ev_per_angstrom"] = max(math.sqrt(sum(x * x for x in f)) for f in forces)
         geometry = row["geometry"]
-        if geometry["species"] != symbols or geometry["pbc"] != pbc:
+        row_symbols, row_pbc = atoms.get_chemical_symbols(), atoms.pbc.tolist()
+        if geometry["species"] != row_symbols or geometry["pbc"] != row_pbc:
             raise ValueError("local_worker_changed_composition_or_boundary")
         initial = atoms.copy()
         if scan and not relax:
@@ -497,9 +562,46 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         row["weight_ref"] = recipe["weight_ref"]
         row["weights_sha256"] = identity["weights_sha256"]
         row["applicability"] = recipe["applicability"]
+        if candidate_groups is not None:
+            group = candidate_groups[index]
+            row.update(comparison_group=group, applicability=group_applicability[group])
         row["model"] = recipe["model_id"]
         row["status"] = "ok"
         cast(Any, atoms.set_positions)(geometry["positions_angstrom"], apply_constraint=False)
+        active_forces = np.array(forces, dtype=float)
+        row["force_basis"] = "raw"
+        mask = np.ones((len(atoms), 3), dtype=bool)
+        for constraint in atoms.constraints:
+            constraint.adjust_forces(atoms, active_forces)
+            if isinstance(constraint, FixAtoms):
+                mask[constraint.get_indices()] = False
+            elif isinstance(constraint, FixScaled):
+                mask[constraint.get_indices()] &= ~constraint.mask
+        # VASP flags use direct coordinates. Other ASE constraints need an explicit mapping.
+        if all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints):
+            from chem_compute_ml.aligned_validation import digest
+
+            if np.any(mask != mask[:, :1]):
+                from chem_compute_ml.dft_validation import _project_direct
+
+                row["optimizer_active_force_max_ev_per_angstrom"] = float(
+                    np.linalg.norm(active_forces, axis=1).max()
+                )
+                active_forces, = _project_direct(mask, atoms.cell.array, np.asarray(forces, float))
+                row["active_projection"] = "orthogonal_cartesian_displacement_subspace"
+            row["active_mask"] = mask.tolist()
+            row["mask_basis"] = "direct"
+            row["initial_hash"] = digest(
+                dict(
+                    geometry=dict(
+                        species=row_symbols,
+                        cell_angstrom=initial.cell.tolist(),
+                        positions_angstrom=initial.positions.tolist(),
+                        pbc=row_pbc,
+                    ),
+                    active_mask=row["active_mask"],
+                )
+            )
         if policy is not None:
             row["adsorption"] = describe(atoms, policy)
             row["bonds"] = (
@@ -507,7 +609,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 if "bonds" not in row["adsorption"]["incomplete"]
                 else None
             )
-            row["force_metrics"] = force_metrics(atoms, policy, forces)
+            row["force_metrics"] = force_metrics(atoms, policy, forces, active_forces=active_forces)
             if relax:
                 snapshots = row.pop("snapshots", [])
                 first = snapshots[0] if snapshots else {}
@@ -541,42 +643,6 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                     row["excluded_from_target"] = True
                     atoms.info["identity"] = health["identity"]
                 atoms.info["candidate_id"] = row["candidate_id"]
-        active_forces = np.array(forces, dtype=float)
-        row["force_basis"] = "raw"
-        mask = np.ones((len(atoms), 3), dtype=bool)
-        for constraint in atoms.constraints:
-            constraint.adjust_forces(atoms, active_forces)
-            if isinstance(constraint, FixAtoms):
-                mask[constraint.get_indices()] = False
-            elif isinstance(constraint, FixScaled):
-                mask[constraint.get_indices()] &= ~constraint.mask
-        # VASP flags use direct coordinates. Other ASE constraints need an explicit mapping.
-        if all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints):
-            from chem_compute_ml.aligned_validation import digest
-
-            if np.any(mask != mask[:, :1]):
-                from chem_compute_ml.dft_validation import _project_direct
-
-                row["optimizer_active_force_max_ev_per_angstrom"] = float(
-                    np.linalg.norm(active_forces, axis=1).max()
-                )
-                active_forces, = _project_direct(mask, atoms.cell.array, np.asarray(forces, float))
-                row["active_projection"] = "orthogonal_cartesian_displacement_subspace"
-                if policy is not None:
-                    row["force_metrics"]["active"] = force_metrics(atoms, policy, active_forces)["raw"]
-            row["active_mask"] = mask.tolist()
-            row["mask_basis"] = "direct"
-            row["initial_hash"] = digest(
-                dict(
-                    geometry=dict(
-                        species=symbols,
-                        cell_angstrom=initial.cell.tolist(),
-                        positions_angstrom=initial.positions.tolist(),
-                        pbc=pbc,
-                    ),
-                    active_mask=row["active_mask"],
-                )
-            )
         row["active_force_max_ev_per_angstrom"] = float(np.linalg.norm(active_forces, axis=1).max())
         row["active_forces_ev_per_angstrom"] = active_forces.tolist()
         row["force_max_scope"] = "all_atoms_raw"
@@ -586,11 +652,14 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if "initial_observation" in row:
             row["initial_observation"]["initial_hash"] = row.get("initial_hash")
     eligible = [i for i, r in enumerate(rows) if not r.get("excluded_from_target")]
-    minimum_energy = min((energies[i] for i in eligible), default=None)
+    rankings = {}
+    for index in sorted(eligible, key=energies.__getitem__):
+        rankings.setdefault(rows[index].get("comparison_group"), []).append(index)
+    minima = {group: energies[indices[0]] for group, indices in rankings.items()}
     for row in rows:
         row["relative_energy_ev"] = (
-            row["energy_ev"] - minimum_energy
-            if minimum_energy is not None and not row.get("excluded_from_target") else None
+            row["energy_ev"] - minima[row.get("comparison_group")]
+            if not row.get("excluded_from_target") else None
         )
     if scan:
         from chem_compute_ml.adsorption_scan import evaluate_scan
@@ -646,7 +715,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "package_version": computed["package_version"],
             "model_identity": identity,
             "runtime_resources": computed.get("runtime_resources"),
-            "ranking": sorted(eligible, key=lambda i: energies[i]),
+            **({"rankings_by_group": rankings} if candidate_groups is not None
+               else {"ranking": rankings.get(None, [])}),
             "model_load_seconds": computed.get("model_load_seconds"),
             "model_loaded": computed.get("model_loaded"),
             "checkpoint_wait_seconds": computed.get("checkpoint_wait_seconds"),
@@ -665,7 +735,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         }
     )
     if arguments.get("compact"):
-        _compact_records(result, evidence, atomic_archive=arguments.get("atomic_archive", False))
+        _compact_records(result, evidence, atomic_archive=arguments.get("atomic_archive", False),
+                         summary=summary)
     return result
 
 
@@ -727,7 +798,29 @@ def _adsorption_summary(row):
     }
 
 
-def _compact_records(result: dict[str, Any], evidence: Path, *, atomic_archive=False) -> None:
+def _compact_agreement(agreement: dict[str, Any], *, evidence: Path) -> dict[str, Any]:
+    from chem_compute_ml.atomic_results import _publish
+
+    omitted = (
+        "physical_agreement", "comparisons", "unmatched_candidate_refs", "unmatched_candidate_ids",
+        "retain_candidate_ids", "opposite_normal_ids", "top_k_union",
+    )
+    payload = json.dumps(agreement, allow_nan=False, separators=(",", ":")).encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    evidence.mkdir(exist_ok=True, parents=True)
+    path = evidence / f"mlip-agreement-{digest}.json"
+    with tempfile.NamedTemporaryFile(dir=evidence, prefix="mlip-agreement-", suffix=".pending") as stream:
+        stream.write(payload)
+        _publish(stream, path, digest)
+    return {
+        **{key: value for key, value in agreement.items() if key not in omitted},
+        **{f"{key}_count": len(agreement.get(key, ())) for key in omitted},
+        "details_path": str(path),
+        "details_sha256": digest,
+    }
+
+
+def _compact_records(result: dict[str, Any], evidence: Path, *, atomic_archive=False, summary=False) -> None:
     rows = result["records"]
     evidence.mkdir(exist_ok=True, parents=True)
     if atomic_archive:
@@ -762,6 +855,18 @@ def _compact_records(result: dict[str, Any], evidence: Path, *, atomic_archive=F
             "files_written": True,
         }
     )
+    if summary:
+        if "atomic_archive" in result:
+            archive = result["atomic_archive"]
+            archive["frame_count"] = len(archive.pop("frames"))
+        result["result_view"] = "summary"
+        result["ranked_count"] = len(result.pop("ranking", []))
+        if ranked_groups := result.pop("rankings_by_group", None):
+            result["ranked_count"] = sum(map(len, ranked_groups.values()))
+            result["ranked_group_counts"] = {group: len(indices) for group, indices in ranked_groups.items()}
+        result["record_count"] = len(rows)
+        del result["records"]
+        return
     result["records"] = [
         {
             k: v

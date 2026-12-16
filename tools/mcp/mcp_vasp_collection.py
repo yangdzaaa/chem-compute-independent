@@ -12,6 +12,7 @@ from mcp_collection_files import (
     _project_collection_transfer_summary,
     _project_facade_readback_file_facts,
     _project_reuse_collected_file,
+    _verified_download_for_collection,
 )
 from mcp_operation_values import invalid_remote_artifact_pattern as invalid_remote_artifact_pattern
 from mcp_operation_values import normalize_remote_target as normalize_remote_target
@@ -315,6 +316,8 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
                 "local_path": str(local_path),
                 "allowed_local_root": str(local_dir),
                 "method": "scp",
+                "incremental": True,
+                "_require_current_snapshot": True,
                 "_scp_compress": name == "vasprun.xml",
                 "_preserve_vasp_runtime_name": True,
                 "create_parents": True,
@@ -340,6 +343,16 @@ def _project_facade_collect_vasp_read_only_outputs(*, arguments: JsonDict, proje
         if transfer_status not in {"completed", "ok"} or not local_path.is_file():
             blockers.append(f"vasp_artifact_transfer_failed:{name}")
             blockers.extend(transfer.get("blockers") or [])
+            continue
+
+        verified = _verified_download_for_collection(transfer, local_path)
+        if verified is not None:
+            byte_size, digest = verified
+            artifacts.append({
+                "name": name, "path": str(local_path), "local_sha256": digest,
+                "remote_sha256": digest, "size": byte_size,
+                "transfer_status": transfer.get("transfer_status", transfer_status),
+            })
             continue
 
         checksum = checksum_tool(

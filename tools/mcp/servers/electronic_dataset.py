@@ -230,6 +230,23 @@ def moments(path, source, expected_sha256=None):
     return values
 
 
+def bond_cumulative(grid, channel, energies):
+    """Interpolate a cumulative curve consistently with linear raw values."""
+    import numpy as np
+
+    grid = np.asarray(grid)
+    raw = np.asarray(channel["raw"])
+    integral = np.asarray(channel["integrated_raw"])
+    lower = np.clip(np.searchsorted(grid, energies, side="right") - 1, 0, len(grid) - 2)
+    interval = grid[lower + 1] - grid[lower]
+    offset = np.asarray(energies) - grid[lower]
+    fraction = offset / interval
+    left, right = raw[lower], raw[lower + 1]
+    segment = offset * (left + fraction * (right - left) / 2)
+    step_error = integral[lower + 1] - integral[lower] - interval * (left + right) / 2
+    return integral[lower] + segment + fraction * step_error
+
+
 def integrate_bond(energy, channel, window, kind):
     import numpy as np
     from scipy.integrate import trapezoid
@@ -247,7 +264,8 @@ def integrate_bond(energy, channel, window, kind):
     y = np.interp(x, knots, raw)
     signed = -y if kind == "cohp" else y
     integral = float(trapezoid(y, x))
-    delta = float(np.diff(np.interp(window, grid, channel["integrated_raw"]))[0])
+    cumulative = bond_cumulative(grid, channel, [lo, hi])
+    delta = float(cumulative[1] - cumulative[0])
     return dict(
         raw=integral,
         bonding=float(trapezoid(np.maximum(signed, 0), x)),
@@ -255,12 +273,12 @@ def integrate_bond(energy, channel, window, kind):
         cumulative_delta=delta,
         residual=integral - delta,
         list_residual=float(
-            np.interp(0, grid, channel["integrated_raw"]) - channel["list_value_raw"]
+            bond_cumulative(grid, channel, 0) - channel["list_value_raw"]
         ),
     )
 
 
-def bond(directory, source, spec, sites, kind="cohp", *, population=None, quality=None):
+def bond(directory, source, spec, sites, kind="cohp", *, population=None, quality=None, strict=True):
     import re
 
     import numpy as np
@@ -305,7 +323,7 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
     if not matched:
         raise ValueError("bond_outside_site")
     energies = result["energy_ev"]
-    if not energies[0] <= 0 <= energies[-1] or not (np.diff(energies) > 0).all():
+    if len(energies) < 2 or not energies[0] <= 0 <= energies[-1] or not (np.diff(energies) > 0).all():
         raise ValueError("lobster_relative_grid_required")
     values = {}
     integrals = {}
@@ -313,11 +331,11 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
     for channel, data in result["channels"].items():
         spin = channel if result["spin_polarized"] else "unpolarized"
         listed = data["list_value_raw"]
-        list_residual = float(np.interp(0, energies, data["integrated_raw"]) - listed)
+        list_residual = float(bond_cumulative(energies, data, 0) - listed)
         if not math.isfinite(listed) or (
             "integral_tolerance" in spec and abs(list_residual) > spec["integral_tolerance"]
         ):
-            if population is None:
+            if strict:
                 raise ValueError("integral_mismatch:" + spin)
             feature_issues["i" + kind + "." + spin] = "integral_mismatch:" + spin
         else:
@@ -325,7 +343,7 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
         values[kind + "_at_ef." + spin] = float(np.interp(0, energies, data["raw"]))
         if "bond_window_ev" in spec:
             lo, hi = spec["bond_window_ev"]
-            if population is not None and not energies[0] <= lo < hi <= energies[-1]:
+            if not strict and not energies[0] <= lo < hi <= energies[-1]:
                 feature_issues[kind + "_window." + spin] = "bond_window_outside_grid"
                 continue
             check = integrate_bond(energies, data, spec["bond_window_ev"], kind)
@@ -334,11 +352,12 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
                 "integral_tolerance" in spec
                 and abs(check["residual"]) > spec["integral_tolerance"]
             ):
-                if population is None:
+                if strict:
                     raise ValueError("integral_mismatch:" + spin)
                 feature_issues[kind + "_window." + spin] = "integral_mismatch:" + spin
             else:
                 values[kind + "_window." + spin] = check["raw"]
+    endpoint_species = {source["symbols"][i - 1] for i in ids}
     return values, {
         "label": label,
         "sites": matched,
@@ -351,6 +370,10 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
         "fermi_ev": result["fermi_ev"],
         "integrals": integrals,
         "orbital_pairs": result["orbital_pairs"],
+        "endpoint_basis": {
+            symbol: quality.get("reported_basis", {}).get(symbol)
+            for symbol in sorted(endpoint_species)
+        },
         "window_ev": spec.get("bond_window_ev"),
         "bonding_convention": result["convention"],
         "sign": "raw",
@@ -379,7 +402,7 @@ def bond_set(directory, source, spec, sites, kind):
         try:
             row, info = bond(
                 directory, source, dict(spec, bond_label=label), sites, kind,
-                population=population, quality=quality,
+                population=population, quality=quality, strict=False,
             )
             key = bond_key(info["indices"], info["translation"])
             if key in seen:
@@ -411,7 +434,13 @@ def bond_set(directory, source, spec, sites, kind):
                     missing[name] = "bond_set_incomplete:" + ",".join(
                         f"{label}={reason}" for label, reason in sorted(issues.items())
                     )
-    return values, {"members": records, "errors": errors, "feature_issues": missing}
+    return values, {
+        "members": records, "errors": errors, "feature_issues": missing,
+        "endpoint_basis": {
+            symbol: basis for member in records
+            for symbol, basis in member["endpoint_basis"].items()
+        },
+    }
 
 
 def verify_grid_structure(structure, source):
@@ -742,8 +771,10 @@ def component_result(directory, component, digests, context, stamps):
     if component == "locpot":
         values, details["platforms"] = slab(path, src, spec, sites)
     elif component in ("cohp", "coop"):
-        assess = bond_set if "bond_labels" in spec else bond
-        values, details[component] = assess(directory, src, spec, sites, component)
+        if "bond_labels" in spec:
+            values, details[component] = bond_set(directory, src, spec, sites, component)
+        else:
+            values, details[component] = bond(directory, src, spec, sites, component, strict=False)
     elif component in ("elf", "chgdiff"):
         values, details[component] = site_grid(
             path, src, sites, component, spec.get("neutrality_tolerance_e"), spec
@@ -786,8 +817,45 @@ def aligned_bands(bands, platforms):
     )
 
 
+def observation_shard(root, batch, config, shard, *, cache=None):
+    """Limit source evaluation to one slice of the ordered request."""
+    samples = batch["samples"]
+    ids = [sample["id"] for sample in samples]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate_sample_in_shard_layout")
+    index, size = shard["index"], shard["size"]
+    start = index * size
+    if start >= len(ids):
+        raise ValueError("observation_shard_index_outside_layout")
+    if "study" in config or "paired_training" in config:
+        raise ValueError("observation_shards_require_separate_study_and_training")
+    layout = hashlib.sha256(json.dumps(
+        ["electronic.shards.v1", size, [(sample["id"], sample["path"]) for sample in samples]],
+        ensure_ascii=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    expected = shard.get("expected_layout_sha256")
+    if expected and expected.lower() != layout:
+        return {"status": "blocked", "reason": "observation_shard_layout_changed", "layout_sha256": layout}
+    selected = samples[start:start + size]
+    keys = {sample["id"] for sample in selected}
+    config = dict(config, files={key: value for key, value in config["files"].items() if key in keys})
+    page = config["observation_page"]
+    if "samples" in page and set(page["samples"]).difference(keys):
+        raise ValueError("observation_page_samples_outside_shard")
+    result = material_dataset(root, dict(batch, samples=selected), config, cache=cache)
+    result["observation_shard"] = {
+        "index": index, "size": size, "total_samples": len(samples),
+        "samples": [sample["id"] for sample in selected],
+        "next_index": index + 1 if start + size < len(samples) else None,
+        "layout_sha256": layout,
+    }
+    return result
+
+
 def material_dataset(root, batch, config, *, cache=None, clean_run=False):
     page = None if clean_run else config.get("observation_page")
+    if page is not None and config.get("detail"):
+        config = dict(config, detail=False)
     pairing = any("pair" in spec for spec in config["files"].values())
     spectral = "spectra" in config and not clean_run
     quantities = set()
@@ -1147,8 +1215,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         directory, component, tuple(before.items()), context, stamps
                     )
 
+                cache_version = "companion.v15" if component in {"cohp", "coop"} else "companion.v14"
                 values, extra = json.loads(
-                    cache.get(["companion.v14", component, before, context], compute)
+                    cache.get([cache_version, component, before, context], compute)
                     if cache
                     else compute()
                 )
@@ -1413,14 +1482,13 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         unavailable_features = wanted_features.difference(units)
         expected = page.get("expected_manifest_sha256")
         if unavailable_samples or unavailable_features:
-            if expected:
-                return {
-                    "status": "blocked", "reason": "observation_manifest_changed",
-                    "unavailable_samples": sorted(unavailable_samples),
-                    "unavailable_features": sorted(unavailable_features),
-                    "dataset_summary": summary,
-                }
-            raise ValueError("observation_page_unknown_sample_or_feature")
+            return {
+                "status": "blocked",
+                "reason": "observation_manifest_changed" if expected else "observation_page_unknown_sample_or_feature",
+                "unavailable_samples": sorted(unavailable_samples),
+                "unavailable_features": sorted(unavailable_features),
+                "dataset_summary": summary,
+            }
         offset, limit = page.get("offset", 0), page.get("limit", 500)
         # Hash one record at a time to bound temporary memory during pagination.
         digest = hashlib.sha256(json.dumps(
@@ -1442,8 +1510,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             }
     table = io.StringIO(newline="")
     writer = csv.writer(table)
-    writer.writerow(
-        [
+    columns = [
             "sample_id",
             "task_id",
             "parent_id",
@@ -1467,8 +1534,14 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "companion_hashes",
             "fermi_ev",
             "reference",
-        ]
-    )
+    ]
+    json_columns = {
+        "adsorbate_atoms", "issues", "resolved_sites", "atom_indices_1based", "translation",
+        "companion_hashes",
+    }
+    json_records = [] if page is not None and page.get("encoding") == "json" else None
+    if json_records is None:
+        writer.writerow(columns)
     written = 0
     start = offset
     for key, row, reasons in zip(matrix["samples"], rows, missing, strict=True):
@@ -1506,14 +1579,13 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     audit[key].get("component_files", {}).get(component, FILES[component])[0]
                 )
             )
-            writer.writerow(
-                [
+            values = [
                     key,
                     meta.get("task_id"),
                     meta.get("parent_id"),
                     meta.get("substrate_id"),
                     meta.get("site_label"),
-                    json.dumps(meta.get("atoms", [])),
+                    meta.get("atoms", []),
                     ",".join(meta.get("species", [])),
                     name,
                     units[name],
@@ -1521,24 +1593,21 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     reason,
                     component,
                     source_hash,
-                    json.dumps(audit[key]["issues"], sort_keys=True),
-                    json.dumps(bond_data.get("sites", sorted({r["site"] for r in resolved}))),
-                    json.dumps(indices),
+                    audit[key]["issues"],
+                    bond_data.get("sites", sorted({r["site"] for r in resolved})),
+                    indices,
                     orbital,
                     parts[3] if dos_column else parts[-1] if bond_data else "",
-                    json.dumps(bond_data.get("translation")),
+                    bond_data.get("translation"),
                     audit[key]["source_sha256"],
-                    json.dumps(
-                        {
+                    {
                             f: audit[key]["hashes"].get(f)
                             for f in (
                                 audit[key].get("density_files", FILES["chgdiff"])
                                 if component == "chgdiff"
                                 else audit[key].get("component_files", {}).get(component, FILES.get(component, ()))
                             )
-                        },
-                        sort_keys=True,
-                    ),
+                    },
                     audit[key]["fermi_ev"],
                     (
                         "E-E_F" if dos_column
@@ -1547,18 +1616,29 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         else "local_potential_minus_fermi" if name.endswith(".potential_minus_ef")
                         else None
                     ),
-                ]
-            )
+            ]
+            if json_records is None:
+                writer.writerow([
+                    json.dumps(value, sort_keys=True) if column in json_columns else value
+                    for column, value in zip(columns, values, strict=True)
+                ])
+            else:
+                json_records.append(dict(zip(columns, values, strict=True)))
             written += 1
     if page is not None:
-        content_page = table.getvalue()
+        if json_records is None:
+            content_page = table.getvalue()
+            payload = {"csv": content_page}
+        else:
+            content_page = json.dumps(json_records, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            payload = {"records": json_records}
         total = len(wanted_samples) * len(wanted_features)
         return {
             "status": status, "dataset_summary": summary,
             "observations_page": {
                 "manifest_sha256": manifest, "offset": offset, "rows": written, "total": total,
                 "next_offset": offset + written if offset + written < total else None,
-                "csv": content_page, "sha256": hashlib.sha256(content_page.encode()).hexdigest(),
+                "sha256": hashlib.sha256(content_page.encode()).hexdigest(), **payload,
             },
         }
     dataset = {

@@ -672,6 +672,107 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 contents, reused["binding"]["source"]["source_sha256"], [reused["binding"]]
             )
             assert recycled[0]["split"] == "train"
+            scalar_only = _vasp(project, name="scalar-only")
+            xml = project / scalar_only["path"]
+            contents_without_stress = xml.read_text().replace(
+                '<varray name="stress"><v>10 1 2</v><v>1 20 3</v><v>2 3 30</v></varray>', ""
+            )
+            xml.write_text(contents_without_stress)
+            scalar = project / "scalar.csv"
+            scalar.write_text("step,time_fs,pressure\n1,0,2\n")
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="scalar.db",
+                    execute=True,
+                    segments=[
+                        dict(
+                            scalar_only,
+                            pressure_path=scalar.name,
+                            pressure_unit="GPa",
+                            pressure_kind="hydrostatic_stress",
+                        )
+                    ],
+                )
+            )
+            missing_stress = await _call(
+                client,
+                project,
+                "bind",
+                **(
+                    spec
+                    | dict(
+                        selection_manifest_path="selected-2/manifest.json",
+                        selection_manifest_sha256=second["manifest_sha256"],
+                    )
+                ),
+                labels=[
+                    dict(
+                        loc,
+                        frame_id=failed["frame_id"],
+                        label_store_path="scalar.db",
+                        source_to_label_atom_index=[0],
+                        expected_artifact_sha256=None,
+                    )
+                ],
+                mlp_backfill=dict(
+                    split="train",
+                    energy_reference="vasp-electronic-free-energy",
+                    require_stress_tensor=True,
+                ),
+            )
+            assert missing_stress["result"]["accepted_count"] == 0
+            assert "tensor stress evidence" in missing_stress["result"]["rejected"][0]["reason"]
+            carry = skill_example("chem-md-real-compute-runbook", TOOL, case="carry-forward-labels")
+            carry["project_root"] = str(project)
+            carry_request = carry["request"]
+            carry_request["selection_manifest_sha256"] = second["manifest_sha256"]
+            carry_backfill = carry_request["mlp_backfill"]
+            carry_backfill["previous_manifest_sha256"] = repaired["manifest_sha256"]
+            carry_backfill["reuse_frame_ids"] = [successful["frame_id"], failed["frame_id"]]
+
+            async def carry_labels(**overrides):
+                args = carry | {"request": carry_request | overrides}
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=args),
+                    )
+                ).structuredContent
+
+            failed_path = project / "single-label-repair" / failed["filename"]
+            failed_contents = failed_path.read_text()
+            failed_path.write_text(failed_contents.replace("-2.0", "-3.0", 1) + "\n")
+            denied = await carry_labels()
+            assert "reused binding artifact hash differs" in denied["result"]["message"]
+            assert not (project / "carried-labels").exists()
+            failed_path.write_text(failed_contents)
+            for change, reason in (
+                ({"split": "test"}, "mother or split"),
+                ({"energy_reference": "different-reference"}, "reference or method"),
+                ({"reuse_frame_ids": [successful["frame_id"]] * 2}, "distinct frame IDs"),
+            ):
+                denied = await carry_labels(mlp_backfill=carry_backfill | change)
+                assert reason in denied["result"]["message"]
+                assert not (project / "carried-labels").exists()
+            carried = _ok(await carry_labels())
+            assert carried["label_stores_read"] == carried["accepted_count"] == 0
+            sources = {}
+            for item in carried["reused_labels"]:
+                readback = labeled_frames_from_extxyz(
+                    Path(item["path"]).read_text(),
+                    item["binding"]["source"]["source_sha256"],
+                    [item["binding"]],
+                )[0]
+                assert readback["trajectory_id"] == "mother-1" and readback["split"] == "train"
+                assert readback["frame_id"] == item["frame_id"]
+                sources[item["frame_id"]] = item["manifest_sha256"]
+            assert sources == {
+                successful["frame_id"]: second_training["manifest_sha256"],
+                failed["frame_id"]: repaired["manifest_sha256"],
+            }
             for folder, receipt, row in (
                 ("training-2", second_training, successful),
                 ("training-3", third_training, failed),
@@ -1455,6 +1556,7 @@ def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
                 out.write("2,2,1000\n3,3,2000\n")
             advanced = _ok(await submit())
             assert advanced["frame_count"] == 4 and advanced["open_segment"]
+            assert advanced["normalized_source_frames_read"] == 2
             assert advanced["source_bytes_hashed"] == pressure.stat().st_size
             no_velocity = _ok(await _call(client, project, "frame", store_path="async.db", step=2))
             assert "velocities_angstrom_per_fs" not in no_velocity
@@ -1463,6 +1565,7 @@ def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
             spec["allow_partial_tail"] = False
             sealed = _ok(await submit())
             assert not sealed["open_segment"] and sealed["frame_count"] == 4
+            assert sealed["normalized_source_frames_read"] == 4
             assert sealed["source_bytes_hashed"] == velocity.stat().st_size
             frame = _ok(await _call(client, project, "frame", store_path="async.db", step=2))
             assert frame["velocities_angstrom_per_fs"] == [[0.2, 0, 0]]
@@ -1534,6 +1637,169 @@ def test_aimd_corrected_uncommitted_sidecar_resumes_at_verified_watermark(tmp_pa
             left = _ok(await _call(client, project, "analyze", store_path="async.db"))
             right = _ok(await _call(client, project, "analyze", store_path="full.db"))
             assert left == dict(right, store_path=left["store_path"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["cp2k", "vasp"])
+def test_aimd_native_sidecar_watermark_resumes_once_across_processes(tmp_path, engine):
+    from ase import units
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    args = skill_example("chem-md-real-compute-runbook", TOOL, case="multi-stream-watermark")
+    args["project_root"] = str(project)
+    spec = args["request"]["segments"][0]
+    if engine == "cp2k":
+        _cp2k(project / spec["path"], range(4))
+        energy_header = "# Step Time[fs] Kin.[a.u.] Temp[K] Pot.[a.u.] Cons UsedTime[s]\n"
+        energy_rows = [f"{i} {i} 0.1 300 -2 -1.9 0.1\n" for i in range(4)]
+        (project / spec["cell_path"]).write_text(
+            "# Step Time [fs] Ax [angstrom] Ay Az Bx By Bz Cx Cy Cz Volume\n"
+            + "".join(f"{i} {i} {8 + i} 0 0 0 8 0 0 0 8 {(8 + i) * 64}\n" for i in range(4))
+        )
+    else:
+        spec.pop("cell_path")
+        spec.update(format="vasp_xdatcar", path="XDATCAR", vasp_force_unit="eV/angstrom")
+        _xdatcar(project / spec["path"], [(i, 8 + i) for i in range(4)])
+        energy_header = ""
+        energy_rows = [f"{i} T= 300 E= -1.9 F= -2 E0= -2 EK= 0.1\n" for i in range(4)]
+    energy = project / spec["thermo_path"]
+    energy.write_text(energy_header + energy_rows[0] + "".join(energy_rows[2:]))
+    force = project / spec["force_path"]
+    force_rows = [f"1\ni={i}, time={i}\nH {i} 0 0\n" for i in range(4)]
+    force.write_text("".join(force_rows[:2]) + force_rows[2].rstrip())
+    velocity = project / spec["velocity_path"]
+    velocity.write_text("".join(f"1\ni={i}, time={i}\nH 200 0 0\n" for i in range(4)))
+    stress = project / spec["stress_path"]
+    stress.write_text(
+        "step,time_fs,xx,yy,zz,yz,xz,xy\n" + "".join(f"{i},{i},10,20,30,4,5,6\n" for i in range(3))
+    )
+
+    async def submit(client):
+        return (
+            await client.call_tool(
+                "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=args)
+            )
+        ).structuredContent
+
+    async def run():
+        async with _router(project) as left, _router(project) as right:
+            servers = await left.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
+            schema = await left.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+            )
+            assert (
+                "thermo_path"
+                in schema.structuredContent["tools"][0]["inputSchema"]["$defs"]["Segment"][
+                    "properties"
+                ]
+            )
+            first = await submit(left)
+            assert first["status"] == "partial"
+            pending = first["result"]["complete_frame_watermark"]
+            assert (
+                pending["native_step"],
+                pending["pending_native_step"],
+                pending["waiting_on"],
+            ) == (0, 1, str(energy))
+            energy.write_text(energy_header + "".join(energy_rows))
+            partial = await submit(left)
+            assert partial["status"] == "partial"
+            assert partial["result"]["normalized_source_frames_read"] == 1
+            assert partial["result"]["complete_frame_watermark"]["waiting_on"] == str(force)
+            force.write_text(
+                "".join(force_rows[:2]) + force_rows[2].replace("H 2", "H 2.5") + force_rows[3]
+            )
+            later = await submit(left)
+            assert later["status"] == "partial"
+            assert later["result"]["normalized_source_frames_read"] == 1
+            assert later["result"]["complete_frame_watermark"]["waiting_on"] == str(stress)
+            with stress.open("a") as stream:
+                stream.write("3,3,10,20,30,4,5,6\n")
+            spec["allow_partial_tail"] = False
+            if engine == "cp2k":
+                # Exit a task-created writer after its first INSERT, before the transaction commits.
+                resolved = {
+                    key: str(project / value) if key == "path" or key.endswith("_path") else value
+                    for key, value in spec.items()
+                }
+                action = """
+import json
+import os
+import sys
+from chem_compute_md import aimd_trajectory
+
+original = aimd_trajectory._insert
+def crash(*args, **kwargs):
+    original(*args, **kwargs)
+    print("inserted", flush=True)
+    sys.stdin.readline()
+    os._exit(73)
+
+aimd_trajectory._insert = crash
+aimd_trajectory.ingest_aimd_trajectory(sys.argv[1], [json.loads(sys.argv[2])])
+"""
+                child = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    action,
+                    str(project / "multi.db"),
+                    json.dumps(resolved),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                try:
+                    assert (
+                        await asyncio.wait_for(child.stdout.readline(), timeout=10) == b"inserted\n"
+                    )
+                    during_write = await _call(
+                        right,
+                        project,
+                        "inspect",
+                        store_path="multi.db",
+                        report_stale_segments=True,
+                        check_integrity=True,
+                    )
+                    assert during_write["status"] == "partial"
+                    snapshot = during_write["result"]
+                    assert snapshot["integrity"] == "ok" and snapshot["last_step"] == 2
+                    assert snapshot["stale_segment_indices"] == [0]
+                    assert not snapshot["frames_available_for_analysis"]
+                finally:
+                    child.stdin.close()
+                    await child.wait()
+                assert child.returncode == 73
+                with sqlite3.connect(project / "multi.db") as db:
+                    assert db.execute("SELECT MAX(step) FROM frames").fetchone()[0] == 2
+            sealed = [_ok(value) for value in await asyncio.gather(submit(left), submit(right))]
+            assert sorted(item["normalized_source_frames_read"] for item in sealed) == [0, 1]
+            assert sorted(item["source_bytes_hashed"] for item in sealed) == [
+                0,
+                stress.stat().st_size,
+            ]
+            assert all(item["frame_count"] == 4 and not item["open_segment"] for item in sealed)
+            frame = _ok(await _call(left, project, "frame", store_path="multi.db", step=3))
+            assert frame["cell_angstrom"][0][0] == 11
+            assert frame["scf"] == "unknown"
+            assert frame["velocities_angstrom_per_fs"] == [[0.2, 0, 0]]
+            scale = units.Hartree / units.Bohr if engine == "cp2k" else 1
+            assert frame["forces_ev_per_angstrom"][0] == pytest.approx([3 * scale, 0, 0])
+            reread = _ok(await _call(left, project, "frame", store_path="multi.db", step=2))
+            assert reread["forces_ev_per_angstrom"][0] == pytest.approx([2.5 * scale, 0, 0])
+            assert frame["stress_ev_per_angstrom3"] == pytest.approx(
+                [-value * 0.1 * units.GPa for value in [10, 20, 30, 4, 5, 6]]
+            )
+            _ok(
+                await _call(
+                    right, project, "ingest", execute=True, store_path="fresh.db", segments=[spec]
+                )
+            )
+            fresh = _ok(await _call(right, project, "frame", store_path="fresh.db", step=3))
+            fresh.pop("store_path")
+            frame.pop("store_path")
+            assert fresh == frame
 
     asyncio.run(run())
 
@@ -1763,6 +2029,292 @@ def test_aimd_displacement_skill_tracks_molecular_motion_and_anchor_identity(tmp
             )
             assert paged["blocks"] == report["blocks"][1:]
             assert paged["block_page"] == dict(offset=1, count=2, limit=1, next_offset=None)
+
+    asyncio.run(run())
+
+
+def test_aimd_nve_tensor_and_frequency_window_match_analytic_signals(tmp_path):
+    import numpy as np
+    from ase import units
+    from ase.data import atomic_masses
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    source = project / "thermo.xyz"
+    velocity = project / "thermo.ves"
+    stress = project / "thermo.csv"
+    frames = 64
+    phase = np.arange(frames) * (2 * pi / 32)
+    signal = np.stack((np.cos(2 * phase), np.sin(2 * phase)), axis=1)
+    with source.open("w") as pos, velocity.open("w") as vel, stress.open("w") as tensor:
+        tensor.write("step,time_fs,xx,yy,zz,yz,xz,xy\n")
+        for step in range(frames):
+            pos.write(
+                f"2\ni={step}, time={step}, E={(-2 - step * 0.0001) / units.Hartree:.16g}\n"
+                "Pt 0 0 0\nH 1 0 0\n"
+            )
+            vel.write(
+                f"2\ni={step}, time={step}\n"
+                f"Pt {2 * np.cos(6 * phase[step]):.16g} {2 * np.sin(6 * phase[step]):.16g} 0\n"
+                f"H {signal[step, 0]:.16g} {signal[step, 1]:.16g} 0\n"
+            )
+            tensor.write(f"{step},{step},10,20,30,4,5,6\n")
+    spec = _segment(
+        source,
+        last=frames - 1,
+        velocity_path=velocity.name,
+        velocity_unit="angstrom/fs",
+        stress_path=stress.name,
+        stress_unit="kbar",
+        stress_sign="pressure_positive",
+    )
+
+    async def run():
+        async with _router(project) as client:
+            assert (
+                "md-analysis"
+                in (
+                    await client.call_tool("chem_compute_list_servers", {"compact": True})
+                ).structuredContent["servers"]
+            )
+            catalog = await client.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+            )
+            defs = catalog.structuredContent["tools"][0]["inputSchema"]["$defs"]
+            assert "pressure_tensor_statistics" in defs["SamplingOptions"]["properties"]
+            assert "analysis_max_frequency_thz" in defs["VibrationOptions"]["properties"]
+            _ok(
+                await _call(
+                    client, project, "ingest", store_path="thermo.db", execute=True, segments=[spec]
+                )
+            )
+
+            async def example(case, overrides=None, **request_values):
+                args = skill_example("chem-md-real-compute-runbook", TOOL, case=case)
+                args["project_root"] = str(project)
+                args["request"].update(request_values)
+                args["request"]["options"].update(overrides or {})
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=args),
+                    )
+                ).structuredContent
+
+            case = "nve-pressure-tensor"
+            refused = await example(case, {"kinetic_degrees_of_freedom": 4})
+            assert "exceed 3N" in refused["result"]["message"]
+            health = _ok(await example(case))
+            assert health["velocity_origins"] == {"indexed_xyz": frames}
+            assert health["ensemble_health"]["worst_block_drift_ev_per_atom_ps"] == pytest.approx(
+                -0.05
+            )
+            assert health["ensemble_health"]["drift_within_limit"] is True
+            expected_temp = atomic_masses[1] / (3 * units.kB * units.fs**2)
+            assert health["observables"]["velocity_temperature_k"]["mean"] == pytest.approx(
+                expected_temp
+            )
+            tensor = health["pressure_tensor"]
+            assert tensor["unit"] == "GPa"
+            assert tensor["source_counts"] == {"stress_csv": frames}
+            assert [item["observations"] for item in tensor["components"]] == [frames] * 6
+            assert [item["mean"] for item in tensor["components"]] == pytest.approx(
+                [1, 2, 3, 0.4, 0.5, 0.6]
+            )
+            tensor_only = _ok(
+                await _call(
+                    client,
+                    project,
+                    "analyze",
+                    store_path="thermo.db",
+                    options={"pressure_tensor_statistics": True},
+                )
+            )
+            assert tensor_only["pressure_tensor"] == tensor
+
+            case = "velocity-frequency-window"
+            rejected = await example(case, {"analysis_max_frequency_thz": 500})
+            assert rejected["result"]["blockers"] == ["invalid_aimd_request"]
+            clipped = _ok(await example(case))
+            spectrum = clipped["spectrum"]
+            bins = spectrum["frequencies_thz"]["items"]
+            psd = spectrum["density_per_thz"]["items"]
+            peak = int(np.argmax(np.square(abs(np.fft.rfft(signal[:32], axis=0))).sum(axis=1)))
+            assert bins[np.argmax(psd)] == peak * 1000 / 32
+            assert bins[-1] <= 100
+            assert spectrum["complete_blocks"] == 2
+            assert spectrum["fraction_of_power_in_frequency_window"] == pytest.approx(0.2)
+            assert sum(psd) * spectrum["frequency_bin_width_thz"] == pytest.approx(0.2)
+            assert spectrum["aliasing_status"] == "not_evaluated_from_sampled_velocities"
+            second_group = _ok(
+                await example(
+                    case, group_offset=1, expected_evidence_sha256=clipped["evidence_sha256"]
+                )
+            )
+            groups = spectrum["groups"]["items"] + second_group["spectrum"]["groups"]["items"]
+            assert [group["label"] for group in groups] == ["H", "Pt"]
+            assert np.sum(
+                [group["density_per_thz"]["items"] for group in groups], axis=0
+            ) == pytest.approx(psd)
+            full = _ok(await example(case, {"analysis_max_frequency_thz": None}, bin_limit=24))
+            assert full["spectrum"]["density_per_thz"]["items"][: len(psd)] == psd
+            assert full["spectrum"]["fraction_of_power_in_frequency_window"] == pytest.approx(1)
+
+    asyncio.run(run())
+
+
+def test_aimd_compound_event_and_background_keep_periodic_source_identity(tmp_path):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    source = project / "compound.xyz"
+    tail = project / "compound-restart.xyz"
+
+    def frame(native, step):
+        acceptor = 2.8 if step < 1 else 1.2
+        hydrogen = "5.3 0.3" if step < 3 else "0.05 0" if step < 5 else "1.05 0"
+        return (
+            f"4\ni={native}, time={native}, E=-2\nO 5.2 0 0\nH {hydrogen} 0\n"
+            f"O {acceptor} 0 0\nPt 0.2 0 0\n"
+        )
+
+    source.write_text("".join(frame(step, step) for step in range(4)))
+    tail.write_text("".join(frame(step, step + 3) for step in range(6)))
+    first = _segment(source, last=3, trajectory_id="compound-example")
+    second = _segment(
+        tail, last=5, trajectory_id="compound-example", step_offset=3, time_offset_fs=3
+    )
+
+    async def run():
+        async with _router(project) as client:
+            assert (
+                "md-analysis"
+                in (
+                    await client.call_tool("chem_compute_list_servers", {"compact": True})
+                ).structuredContent["servers"]
+            )
+            catalog = await client.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+            )
+            defs = catalog.structuredContent["tools"][0]["inputSchema"]["$defs"]
+            assert "InterfaceEventWitnesses" in defs
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="compound.db",
+                    execute=True,
+                    segments=[first, second],
+                )
+            )
+            args = skill_example(
+                "chem-md-real-compute-runbook", TOOL, case="compound-interface-event"
+            )
+            args["project_root"] = str(project)
+            request = args["request"]
+
+            async def page(**updates):
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(
+                            server="md-analysis",
+                            tool=TOOL,
+                            arguments=args | dict(request=request | updates),
+                        ),
+                    )
+                ).structuredContent
+
+            result = _ok(await page())
+            assert result["frames"] == []
+            evidence = result["event_page"]
+            assert evidence["count"] == 1
+            event = evidence["items"][0]
+            assert event["step"] == 4 and event["confirmation_source"]["native_step"] == 1
+            assert event["entry_source"]["segment"] == 0
+            assert event["confirmation_source"]["segment"] == 1
+            assert event["images"][0] == [-1, 0, 0]
+            assert event["witnesses"][0]["step"] == 2
+            paged = _ok(
+                await page(
+                    event_page={"offset": 1, "limit": 1},
+                    expected_evidence_sha256=result["evidence_sha256"],
+                )
+            )
+            assert paged["event_page"]["items"] == []
+            settings = request["options"]["interface_event_witnesses"] | {"lookback_fs": 1}
+            changed = request["options"] | {"interface_event_witnesses": settings}
+            assert _ok(await page(options=changed))["event_page"]["count"] == 0
+            denied = await page(options=changed, expected_evidence_sha256=result["evidence_sha256"])
+            assert "evidence changed" in denied["result"]["message"]
+            selected = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    store_path="compound.db",
+                    execute=True,
+                    destination="compound-clips",
+                    options=request["options"]
+                    | dict(
+                        include_event_background=True,
+                        per_stratum=1,
+                        minimum_spacing_fs=1,
+                        max_frames=2,
+                        event_clip_max_frames=8,
+                    ),
+                )
+            )
+            manifest = json.loads(Path(selected["manifest_path"]).read_text())
+            assert {row["event_cohort"] for row in manifest["frames"]} == {"background", "event"}
+            assert len(manifest["event_clips"]) == 1
+            clip = manifest["event_clips"][0]
+            frames = read(project / "compound-clips" / clip["filename"], index=":")
+            assert [row.info["aimd_step"] for row in frames] == [3, 4, 5]
+            assert all(row.get_chemical_symbols() == ["O", "H", "O", "Pt"] for row in frames)
+            assert [row["source"]["segment"] for row in clip["frames"]] == [0, 1, 1]
+            hydrogen_bond = request["options"]["interface_event"]
+            coadsorption = settings["conditions"][0]
+            transfer = dict(
+                kind="proton_transfer", minimum_event_separation_fs=3, before_fs=1, after_fs=1
+            )
+            three_signals = request["options"] | dict(
+                interface_event=transfer,
+                interface=dict(
+                    surface_atoms=[3],
+                    oxygen_atoms=[0, 2],
+                    hydrogen_atoms=[1],
+                    coordination_cutoff_angstrom=2,
+                ),
+                interface_event_witnesses=dict(
+                    lookback_fs=4, minimum_shared_atoms=2, conditions=[coadsorption, hydrogen_bond]
+                ),
+            )
+            transferred = _ok(await page(options=three_signals))
+            transfer_event = transferred["event_page"]["items"][0]
+            assert transfer_event["step"] == 6 and transfer_event["atom_indices"] == [0, 1, 2]
+            assert [witness["step"] for witness in transfer_event["witnesses"]] == [2, 4]
+            # Lose the first acceptor sample. Recovery must not splice the event across the hole.
+            tail.write_text("".join(frame(step, step + 3) for step in (0, 1, 3, 4, 5)))
+            repaired = _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="compound.db",
+                    execute=True,
+                    replace_changed_suffix=True,
+                    start_segment=1,
+                    segments=[second],
+                )
+            )
+            assert repaired["discontinuities"] == 1 and repaired["first_recomputed_segment"] == 1
+            assert _ok(await page(options=three_signals))["event_page"]["count"] == 0
+            stale = await page(
+                options=three_signals, expected_evidence_sha256=transferred["evidence_sha256"]
+            )
+            assert "evidence changed" in stale["result"]["message"]
 
     asyncio.run(run())
 

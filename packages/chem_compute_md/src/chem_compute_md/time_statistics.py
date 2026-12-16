@@ -48,6 +48,7 @@ def survival_from_follow_up(exits, censored, counts=None):
         horizon_ps=None,
         restricted_mean_ps=None,
         survival_at_horizon=None,
+        survival_at_horizon_ci95=None,
         status="no_positive_follow_up",
     )
     horizon = float(max(exits.max(initial=0), censored.max(initial=0)))
@@ -70,6 +71,17 @@ def survival_from_follow_up(exits, censored, counts=None):
             survival_at_horizon=float(survival[-1]),
             status="estimated",
         )
+        terminal = float(survival[-1])
+        if 0 < terminal < 1:
+            # Greenwood variance on the complementary log-log scale.
+            variance = np.sum(events / (at_risk * (at_risk - events)))
+            center = np.log(-np.log(terminal))
+            half_width = 1.959963984540054 * np.sqrt(variance) / abs(np.log(terminal))
+            limit = np.exp(-np.exp(np.clip([center + half_width, center - half_width], -700, 700)))
+            result.update(
+                survival_at_horizon_ci95=limit.tolist(),
+                survival_ci_assumption="95% pointwise Greenwood log-log interval, conditional on independent observed-entry spells",
+            )
     return result
 
 

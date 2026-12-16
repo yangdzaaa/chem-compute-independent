@@ -489,6 +489,96 @@ tot  0.100 0.200 0.600 0.900
     assert result["channels"]["unpolarized"]["energy_ev"] == [[0.5]]
 
 
+@pytest.mark.parametrize(
+    ("tool", "case", "field", "filename"),
+    [
+        ("sumo_band_dos_render", "native_doscar", "doscar", "DOSCAR.gz"),
+        ("pyprocar_band_dos_render", "native_procar_selection", "observation", "PROCAR.gz"),
+    ],
+)
+def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
+    import gzip
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    def write(path, payload):
+        path.write_bytes(payload)
+        return {"id": path.stem, "path": path.name, "source_sha256": hashlib.sha256(payload).hexdigest()}
+
+    args = skill_example("chem-vasp-real-compute-runbook", tool, case=case)
+    args["workdir"] = str(tmp_path)
+    options = args[field]
+    if field == "doscar":
+        text = "2 2 1 0\n1 1 1 1 1\n300\nCAR\n\n4 0 3 2 1\n"
+        text += "1 2 3 0 0\n2 2 3 1 1.5\n3 2 3 2 3\n"
+        for weights in ("1 2 5 7", "20 30 60 90"):
+            text += "4 0 3 2 1\n" + "".join(f"{energy} {weights}\n" for energy in (1, 2, 3))
+        options["structure"] = write(
+            tmp_path / "CONTCAR", b"test\n1\n4 0 0\n0 4 0\n0 0 4\nAg H\n1 1\nDirect\n0 0 0\n.5 .5 .5\n",
+        )
+    else:
+        text = "PROCAR lm decomposed\n"
+        for energy in (3.0, 4.0):
+            text += "# of k-points: 2 # of bands: 1 # of ions: 2\n"
+            for index in (1, 2):
+                text += (
+                    f"k-point {index} : 0.00000000-0.50000000 0.0 weight = 0.5\n"
+                    f"band 1 # energy {energy + index} # occ. 0.25\n"
+                    "ion s d tot\n1 0.1 0.6 0.7\n2 0.2 0.1 0.3\ntot 0.3 0.7 1.0\n"
+                )
+    path = tmp_path / filename
+    payload = gzip.compress(text.encode())
+    options["source"] = write(path, payload)
+    server = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(server)
+        routes = call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "electronic-post" in routes["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": tool, "detail": "full",
+        }, 3)
+        assert field in schema["tools"][0]["inputSchema"]["properties"]
+
+        def run(index):
+            response = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": tool, "arguments": args,
+            }, index)
+            assert response["handler_executed"], response.get("error")
+            return response["result"]
+
+        result = run(4)
+        assert result["status"] == "ok", result
+        assert result["disk_hits"] == 0
+        if field == "doscar":
+            assert result["atoms_1based"] == [1]
+            assert result["channels"]["sum"]["states"] == pytest.approx(12)
+            assert result["channels"]["down"]["near_fermi_states"] == pytest.approx(3.5)
+            options["window_ev"] = [-0.25, 0.25]
+            updated = run(5)
+            assert updated["channels"]["sum"]["states"] == pytest.approx(6)
+        else:
+            assert result["kpoints_1based"] == [2]
+            assert result["kpoints_fractional"] == [[0, -0.5, 0]]
+            assert result["channels"]["down"]["weight"] == [[0.6]]
+            assert result["channels"]["down"]["energy_ev"] == [[4.0]]
+            options["fermi_ev"] = 3
+            updated = run(5)
+            assert updated["channels"]["down"]["energy_ev"] == [[3.0]]
+        assert updated["disk_hits"] == 1
+        path.write_bytes(payload[:-2])
+        assert run(6)["reason"] == "source_hash_mismatch"
+        options["source"] = write(path, payload[:-2])
+        assert run(7)["reason"] == "compressed_grid_corrupt_or_truncated"
+        options["source"] = write(path, payload)
+        assert run(8) == updated
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_charge_fields(tmp_path):
     grid = "test\n1\n2 0 0\n0 2 0\n0 0 4\nH\n1\nDirect\n0 0 0\n\n1 1 4\n"
     potential = observe(

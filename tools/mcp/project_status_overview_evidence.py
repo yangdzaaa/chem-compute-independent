@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import posixpath
+import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -262,6 +263,72 @@ def advise(row):
     return result
 
 
+def _native_request(target, root, rows):
+    return dict(
+        target=target,
+        remote_root=root,
+        job_ids=[row["job_id"] for row in rows],
+        workdirs=[row["workdir"] for row in rows],
+        include_convergence_evidence=True,
+        queue_workdir_prefix=root.rstrip("/") + "/",
+        lines=12,
+    )
+
+
+def enrich_native_evidence(rows, target, root, fetch, *, deadline):
+    """Spend the caller's remaining wall-clock budget on exact, missing evidence."""
+    candidates = [
+        row
+        for row in rows.values()
+        if row.get("identity") == "matched"
+        and (row.get("scheduler_terminal_confirmed") or row["status"] == "running")
+        and (row.get("numerical_evidence") or {}).get("active_max_force_ev_per_ang") is None
+    ]
+    attempts = recovered = 0
+    retry = []
+    for offset in range(0, len(candidates), 8):
+        if time.monotonic() >= deadline:
+            retry.extend(row["job_id"] for row in candidates[offset:])
+            break
+        batch = candidates[offset : offset + 8]
+        request = _native_request(target, root, batch)
+        request.pop("target")
+        snapshot = fetch("remote_vasp_monitor_snapshot", **request)
+        attempts += len(batch)
+        if not snapshot:
+            for row in batch:
+                row["native_read_status"] = "unavailable"
+            retry.extend(row["job_id"] for row in candidates[offset:])
+            break
+        try:
+            index = SnapshotRows(snapshot)
+        except (AttributeError, TypeError, ValueError):
+            retry.extend(row["job_id"] for row in batch)
+            continue
+        from mcp_lifecycle_status import job_progress_summary
+
+        for row in batch:
+            fresh = index.summary(job_progress_summary, row["job_id"], row["workdir"])
+            evidence = fresh.get("numerical_evidence") or {}
+            same_allocation = (
+                fresh["identity"] == "matched"
+                and row.get("allocation_epoch")
+                and row["allocation_epoch"] == fresh.get("allocation_epoch")
+                and row.get("allocation_submit_time") == fresh.get("allocation_submit_time")
+            )
+            if same_allocation and evidence.get("active_max_force_ev_per_ang") is not None:
+                row["numerical_evidence"] = dict(evidence, observed_at=fresh["observed_at"])
+                row["native_read_status"] = "observed"
+                if fresh.get("progress"):
+                    row["progress"] = fresh["progress"]
+                recovered += 1
+            else:
+                row["native_read_status"] = "unconfirmed"
+                if fresh["status"] == "unknown" and fresh["identity"] != "mismatch":
+                    retry.append(row["job_id"])
+    return dict(eligible=len(candidates), attempted=attempts, recovered=recovered), retry
+
+
 def status_row(row, *, full, target, root):
     row = advise(row)
     row.pop("binding_revision", None)
@@ -285,16 +352,7 @@ def status_row(row, *, full, target, root):
                 status="available_if_native_marker_present",
                 server="remote-cluster",
                 tool="remote_vasp_monitor_snapshot",
-                arguments=dict(
-                    target=target,
-                    remote_root=root,
-                    job_ids=[row["job_id"]],
-                    workdirs=[row["workdir"]],
-                    include_convergence_evidence=True,
-                    queue_workdir_prefix=root.rstrip("/") + "/",
-                    timeout_seconds=30,
-                    lines=12,
-                ),
+                arguments=dict(_native_request(target, root, [row]), timeout_seconds=30),
                 scope="exact_allocation_and_directory",
             )
     if row["status"] == "removed":

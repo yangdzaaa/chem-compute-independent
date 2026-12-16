@@ -50,6 +50,8 @@ def tools() -> list[ToolSpec]:
                     "path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},
                     "cv":{"type":"string"},"time_unit":{"enum":["fs","ps","ns"]},
                     "center":{"type":"number"},"k":{"type":"number","exclusiveMinimum":0},
+                    "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "cv_unit": {"type": "string"},
                 },required=["path","cv","time_unit","center","k"])},
                 "colvar_segment_state": {
                     "type": "object",
@@ -58,6 +60,13 @@ def tools() -> list[ToolSpec]:
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "contrast_path_bins": {**indices, "minItems": 2, "description": "Ordered contiguous zero-based bins for endpoint difference and path maximum above the first bin. May cross the seam on a periodic grid."},
+                "contrast_bootstrap": object_schema(
+                    {
+                        "draws": {"type": "integer", "minimum": 32, "maximum": 256},
+                        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                    },
+                    required=["draws", "seed"],
+                ) | {"description": "One harmonic grid and a contrast path. Resample complete contiguous blocks independently in each window; requires 4-32 blocks."},
                 "windows":{"type":"array","items":object_schema({"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
                 "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
             },required=["edges","temperature_k"]),
@@ -72,7 +81,25 @@ def tools() -> list[ToolSpec]:
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
                     "thermo":thermo,
                     "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Surface atom index. Requires complete molecules, stride=1. Any atom within radius includes the whole molecule."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
-                    "replicas": {"type":"array","maxItems":63,"description":"Additional independent repeats with common topology and selections. Each paths array contains consecutive segments only.","items":object_schema({"paths":{"type":"array","items":{"type":"string"},"minItems":1},"seed":{"type":"integer","minimum":1},"thermo":thermo},required=["paths","seed"])},
+                    "replicas": {
+                        "type": "array", "maxItems": 63,
+                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids.",
+                        "items": object_schema(
+                            {
+                                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                                "seed": {"type": "integer", "minimum": 1},
+                                "thermo": thermo,
+                                "time_grid": object_schema(
+                                    {
+                                        "sampling_tick_ps": {"type": "number", "exclusiveMinimum": 0},
+                                        "max_interval_ps": {"type": "number", "exclusiveMinimum": 0},
+                                    },
+                                    required=["sampling_tick_ps", "max_interval_ps"],
+                                ),
+                            },
+                            required=["paths", "seed"],
+                        ),
+                    },
                     "replica_workers": {
                         "type": "integer",
                         "minimum": 1,
@@ -121,6 +148,38 @@ def tools() -> list[ToolSpec]:
                     "alignment": indices,
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates."},
                     "rebuild_changed":{"type":"boolean","description":"For density only. After checking revised sources, reuse the latest checkpoint within the unchanged prefix and replay the suffix. Requires unchanged analysis settings."},
+                    "elapsed_window_ps": {
+                        "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"},
+                        "description": "Density with explicit sampling grid. Return left-held moments clipped to these observed start/end times in ps.",
+                    },
+                    "msd_block_max_lag_frames": {
+                        "type": "integer", "minimum": 1, "maximum": 64,
+                        "description": "Density with uniformly spaced frames. Compute laboratory and nonaffine MSD for within-block origins and lags below block_frames.",
+                    },
+                    "observable_segment_page": object_schema(
+                        {
+                            "offset": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 32},
+                        },
+                        required=["offset", "limit"],
+                    ) | {"description": "Density with RDF or orientation. Read frame-weighted segment observables from checkpoints."},
+                    "residence_events": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"enum": ["joint", "hydrogen", "shell", "species"]},
+                            "index": {"type": "integer", "minimum": 0},
+                            "site_index": {"type": "integer", "minimum": 0},
+                        },
+                        "required": ["kind", "index"],
+                        "description": "Density residence transition selection. Index follows hydrogen triples, shell molecules, spatial bins, or conditioned species. For species, site_index selects within its sites array.",
+                    },
+                    "residence_event_page": object_schema(
+                        {
+                            "offset": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 128},
+                        },
+                        required=["offset", "limit"],
+                    ),
                     "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
@@ -141,7 +200,7 @@ def tools() -> list[ToolSpec]:
                             },
                             "max_da_nm": {"type": "number", "exclusiveMinimum": 0},
                             "min_angle_deg": {"type": "number", "minimum": 0, "maximum": 180},
-                            "dynamics_max_lag_frames": {"type":"integer","minimum":1,"description":"Opt in to per-triple continuous survival, intermittent correlation and complete residence times. Lags use saved frames after discard and before stride. Occupancy and network retain stride."},
+                            "dynamics_max_lag_frames": {"type":"integer","minimum":1,"description":"Opt in to continuous survival and intermittent correlations. With an explicit time grid, lags use time ticks. Density supports at most 128 ticks and 16384 triple-lags."},
                         },
                         required=["triples", "max_da_nm", "min_angle_deg"],
                     ),
@@ -278,13 +337,17 @@ def _aimd_tool() -> ToolSpec:
             "Indexed force and velocity streams can carry explicit units and sparse evidence. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
+            "Analyze can report compression-positive tensor statistics and account for frozen atoms. "
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "Step-indexed velocity companions use declared units and frames return Å/fs. "
-            "Vibrations provides block VACF and grouped VDOS from reported or coordinate-derived velocities. "
-            "Select image-resolved events and export their contiguous geometry clips. "
+            "Vibrations provides block VACF and grouped VDOS from reported or derived velocities. "
+            "A frequency window preserves normalization over the full sampled band. "
+            "Select image-resolved events with optional preceding witnesses and background strata, "
+            "and export contiguous geometry clips. "
             "Displacement reports contiguous periodic elemental and molecular endpoint motion. "
             "Vibration, displacement and event evidence supports independent pages and snapshot pinning. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
+            "Bind can check tensor stress and carry forward previously accepted labels. "
             "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."
         ),

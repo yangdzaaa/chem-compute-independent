@@ -1,3 +1,6 @@
+import os
+
+import pytest
 from test_bridge_replay import matrix
 
 
@@ -23,6 +26,65 @@ def test_history():
     assert run()["efficiency"]["history"]["dft_core_hours"]["sum"] == 1
     snapshot[0]["workdir"] = "/elsewhere"
     assert run()["status"] == "BLOCK"
+
+
+@pytest.mark.skipif(not os.getenv("CHEM_RECEIPT_REPLAY"), reason="optional read-only archive")
+def test_local_no3rr_campaign_replay_stdio():
+    import csv
+    import json
+    from pathlib import Path
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    root = Path(os.environ["CHEM_RECEIPT_REPLAY"])
+    name = "chem_compute_campaign_evidence_matrix"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=name, detail="full"),
+            2,
+        )
+        assert schema["tools"][0]["inputSchema"]
+        manifest = json.loads((root / "verify.json").read_text())
+        with (root / "sbatch_receipts.tsv").open() as stream:
+            receipts = list(csv.DictReader(stream, delimiter="\t"))
+        with (root / "slurm_check.tsv").open() as stream:
+            snapshot = list(csv.DictReader(stream, delimiter="\t"))
+        args = dict(
+            efficiency=dict(
+                history=dict(
+                    inputs=[dict(rel=key, hashes=hashes) for key, hashes in manifest.items()],
+                    receipts=receipts,
+                    snapshot=snapshot,
+                )
+            )
+        )
+        report = call_mcp_tool(process, name, args, 3)["efficiency"]["history"]
+        assert (
+            report["manifest_inputs"] == 1162
+            and report["mapped_inputs"] == report["receipts"] == 1079
+        )
+        assert report["unmapped_inputs"] == 83
+        assert report["dft_core_hours"] == dict(n=0, unknown=1079, sum=None, mean=None)
+        assert (
+            report["current_status"]
+            is report["matched_arm_pairs"]
+            is report["scientific_acceptance"]
+            is None
+        )
+        assert report["historical_states"] == {"PENDING": 1079}
+        assert sum(group["receipts"] for group in report["groups"]) == 1079
+        assert all(group["dft_core_hours"]["sum"] is None for group in report["groups"])
+        print(
+            f"NO3RR archived replay: {len(report['groups'])} strata, {report['receipts']} attempts"
+        )
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_final_geometry_cost():

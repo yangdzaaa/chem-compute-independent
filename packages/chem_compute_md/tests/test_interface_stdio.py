@@ -114,6 +114,12 @@ def test_router(tmp_path):
                 ]
                 == 0
             )
+            assert (
+                documented["joint_blocks"]["elapsed"]["joint_residence"][0]["residence_survival"][
+                    "survival_at_horizon_ci95"
+                ]
+                is None
+            )
             assert documented["scientific_qualification_passed"] is False
             assert documented["charge_profile"]["cell_neutral"]
             assert documented["charge_profile"]["cumulative_e_nm2"] == [0, 0]
@@ -160,6 +166,135 @@ def test_router(tmp_path):
             assert charge_page["recovery"]["indexed_frames_decoded"] == 3
             assert [row["source_frame"] for row in charge_page["indexed_snapshots"]] == [3, 0, 2]
             assert [row["step"] for row in charge_page["indexed_snapshots"]] == [500, 0, 400]
+            await stream(
+                online_example
+                | dict(resume_state=continued["resume_state"], elapsed_window_ps=[-1, 5]),
+                expected="error",
+            )
+            subwindow = await stream(
+                online_example
+                | dict(resume_state=continued["resume_state"], elapsed_window_ps=[3, 5])
+            )
+            elapsed = subwindow["elapsed_window"]
+            assert elapsed["decoded_frames"] == 0 and elapsed["replayed_segments"] == []
+            assert elapsed["joint_occupied_time_fraction"] == [1]
+            assert elapsed["charge_profile"]["cumulative_e_nm2"] == [0, 0]
+            event_args = online_example | dict(
+                residence_events={"kind": "hydrogen", "index": 0},
+                residence_event_page={"offset": 0, "limit": 1},
+            )
+            await stream(
+                event_args | dict(resume_state=continued["resume_state"]), expected="error"
+            )
+            events = await stream(event_args)
+            assert events["residence_event_page"]["events"][0]["observed_span_ps"] > 0
+            assert events["residence_event_page"]["next_offset"] is None
+            assert events["residence_event_page"]["omitted_closed_events"] == 0
+            event_retry = await stream(event_args | dict(resume_state=events["resume_state"]))
+            assert event_retry["residence_event_page"] == events["residence_event_page"]
+            assert event_retry["recovery"]["decoded_frames"] == 0
+            lag_args = online_example | dict(
+                hbonds=dict(online_example["hbonds"], dynamics_max_lag_frames=3)
+            )
+            lag_prefix = await stream(lag_args | dict(paths=lag_args["paths"][:1]))
+            lag_tail = await stream(lag_args | dict(resume_state=lag_prefix["resume_state"]))
+            lag_full = await stream(example | dict(hbonds=lag_args["hbonds"]))
+            for key in ("occupied_origins", "continuous_survival", "intermittent_correlation"):
+                assert (
+                    lag_tail["hydrogen_residence"][0]["lag_correlations"][key]
+                    == (lag_full["hydrogen_bonds"][0]["dynamics"][key])
+                )
+            species_events = event_args | dict(
+                residence_events={"kind": "species", "index": 0, "site_index": 0}
+            )
+            early_events = await stream(species_events | dict(paths=species_events["paths"][:1]))
+            assert early_events["residence_event_page"]["events"][0]["right_censored"]
+            late_events = await stream(
+                species_events | dict(resume_state=early_events["resume_state"])
+            )
+            first = late_events["residence_event_page"]["events"][0]
+            assert first["left_censored"] and not first["right_censored"]
+            assert first["layer"] == 0 and first["coordination"] == 1
+            page2 = await stream(
+                species_events
+                | dict(
+                    resume_state=late_events["resume_state"],
+                    residence_event_page={
+                        "offset": late_events["residence_event_page"]["next_offset"],
+                        "limit": 1,
+                    },
+                )
+            )
+            assert page2["residence_event_page"]["events"][0]["right_censored"]
+            assert page2["recovery"]["decoded_frames"] == 0
+            msd_args = {
+                key: value
+                for key, value in online_example.items()
+                if key
+                not in (
+                    "sampling_tick_ps",
+                    "max_interval_ps",
+                    "joint_blocks",
+                    "stream_joint_residence",
+                    "hbonds",
+                    "species",
+                    "shell",
+                    "molecules",
+                )
+            } | dict(msd_block_max_lag_frames=1, block_frames=3)
+            prefix_msd = await stream(msd_args | dict(paths=msd_args["paths"][:1]))
+            tail_msd = await stream(msd_args | dict(resume_state=prefix_msd["resume_state"]))
+            assert tail_msd["block_msd"] == (await stream(msd_args))["block_msd"]
+            assert tail_msd["block_msd"]["completed_blocks"] == 2
+            assert tail_msd["block_msd"]["diffusion_status"] == "unassessed"
+            radial = msd_args | dict(
+                rdf_edges_nm=[0, 0.35],
+                orientation=[[1, 2]],
+                observable_segment_page={"offset": 0, "limit": 1},
+            )
+            radial_result = await stream(radial)
+            page = await stream(
+                radial
+                | dict(
+                    resume_state=radial_result["resume_state"],
+                    observable_segment_page={"offset": 1, "limit": 1},
+                )
+            )
+            assert page["recovery"]["decoded_frames"] == 0
+            first_segment = radial_result["observable_segment_page"]["segments"][0]
+            assert (
+                first_segment["CN"]
+                == (await stream(radial | dict(paths=radial["paths"][:1])))["CN"]
+            )
+            assert page["observable_segment_page"]["segments"][0]["frames"] == 2
+            live_path = tmp_path / "open.xtc"
+            live_path.write_bytes(Path(online_example["paths"][1]).read_bytes()[:-8])
+            live_args = online_example | dict(
+                paths=[online_example["paths"][0], str(live_path)],
+                growing=True,
+                step_interval=100,
+                extract=[4],
+            )
+            opened = await stream(live_args)
+            assert opened["pending_bytes"] > 0
+            await stream(live_args | dict(extract=[5]), expected="error")
+            reread = await stream(live_args | dict(resume_state=opened["resume_state"]))
+            assert reread["recovery"]["decoded_frames"] == 0
+            assert reread["recovery"]["indexed_anchor_seeks"] == 1
+            assert reread["indexed_snapshots"][0]["step"] == 400
+            with md.open(online_example["paths"][1]) as source:
+                live_xyz, live_t, live_step, live_box = source.read()[:4]
+            live_xyz[2, 1, 0] += 0.02
+            live_rewrite = tmp_path / "live-rewrite.xtc"
+            with md.open(str(live_rewrite), "w") as sink:
+                sink.write(live_xyz, time=live_t, step=live_step, box=live_box)
+            live_path.write_bytes(live_rewrite.read_bytes())
+            grow_recovery = live_args | dict(resume_state=opened["resume_state"])
+            await stream(grow_recovery, expected="error")
+            recovered_live = await stream(grow_recovery | dict(rebuild_changed=True))
+            assert recovered_live["recovery"]["reason"] == "growing_prefix_changed"
+            assert recovered_live["frames"] == 6 and recovered_live["pending_bytes"] == 0
+            assert recovered_live["duplicates_removed"] == 2
             assert charge_page["charge_segment_page"]["next_offset"] is None
             assert charge_page["charge_segment_page"]["segments"][0]["frames"] == 2
             replacement = str(tmp_path / "repaired.xtc")
@@ -280,6 +415,14 @@ def test_router(tmp_path):
                     )
                 )
             first_pmf = (await run_cached(cached_example))["result"]
+            invalid_temperatures = cached_example | dict(
+                colvar_windows=[
+                    cached_example["colvar_windows"][0] | dict(temperature_k=315),
+                    cached_example["colvar_windows"][1],
+                ]
+            )
+            mismatch = await run_cached(invalid_temperatures, expected="error")
+            assert "temperature mismatch" in str(mismatch["error"])
             warmed = cached_example | dict(
                 time_range_ps=[0, 63],
                 colvar_segment_state=first_pmf["colvar_segment_state"],
@@ -309,6 +452,7 @@ def test_router(tmp_path):
             changed_pmf = (await run_cached(updated_window))["result"]
             assert [s["reused_segments"] for s in changed_pmf["sources"]] == [1, 2]
             assert [s["histograms_reused"] for s in changed_pmf["sources"]] == [0, 1]
+            assert [s["sampling_reused"] for s in changed_pmf["sources"]] == [False, True]
             assert changed_pmf["probability_mass"] != added["probability_mass"]
             uncached = (
                 await run_cached({k: v for k, v in warmed.items() if k != "colvar_segment_state"})
@@ -334,11 +478,24 @@ def test_router(tmp_path):
                 expected="error",
             )
             assert "overlap" in str(strict_overlap["error"])
+            assert "centers" in str(strict_overlap["error"])
             full_windows = (await run_cached(window_added | dict(colvar_segment_state={})))[
                 "result"
             ]
             assert expanded["path_contrast"] == full_windows["path_contrast"]
             assert expanded["probability_mass"] == full_windows["probability_mass"]
+            bootstrap = window_added | dict(blocks=4, contrast_bootstrap={"draws": 32, "seed": 17})
+            repicked = (await run_cached(bootstrap))["result"]
+            resampled = repicked["path_contrast"]["bootstrap"]
+            assert resampled["failed_draws"] == 0
+            assert resampled["difference"]["contributing_draws"] == 32
+            assert len(resampled["difference"]["ci95_kj_mol"]) == 2
+            repicked_warm = (
+                await run_cached(
+                    bootstrap | dict(colvar_segment_state=repicked["colvar_segment_state"])
+                )
+            )["result"]
+            assert resampled == repicked_warm["path_contrast"]["bootstrap"]
             damaged_histograms = expanded["colvar_segment_state"] | dict(
                 histograms_sha256="corrupt"
             )
@@ -358,6 +515,7 @@ def test_router(tmp_path):
                 )
             )["result"]
             assert [s["histograms_reused"] for s in rebound["sources"]] == [0, 0, 0]
+            assert all(s["sampling_reused"] for s in rebound["sources"])
             assert pmf["path_contrast"]["barrier_kj_mol"] == pytest.approx(0)
             assert pmf["replica_uncertainty"]["path_contrast"]["difference"]["ci95_kj_mol"] == (
                 pytest.approx([0, 0])
@@ -452,6 +610,23 @@ def test_router(tmp_path):
                 if key not in {"hbonds", "molecules", "joint_blocks"}
             } | dict(detail="density", growing=True, chunk_frames=1)
             streamed = await stream(streamed_timing)
+            mixed_grids = await stream(
+                streamed_timing
+                | dict(
+                    hbonds=dict(request["hbonds"]),
+                    replicas=[
+                        dict(
+                            seed=34,
+                            paths=irregular[1:],
+                            time_grid=dict(sampling_tick_ps=0.5, max_interval_ps=2),
+                        )
+                    ],
+                )
+            )
+            assert [
+                row["hydrogen_residence"][0]["lag_correlations"]["lag_ps"][-1]
+                for row in mixed_grids["replicas"]
+            ] == [3, 1.5]
             for key, expected in timed_result["ensemble"]["C"].items():
                 assert streamed["ensemble"]["C"][key] == pytest.approx(expected, rel=1e-12)
             unchanged = await stream(streamed_timing | dict(resume_state=streamed["resume_state"]))

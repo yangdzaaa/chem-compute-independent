@@ -1,5 +1,6 @@
 """Budgeted retries for guarded read operations and downloads."""
 
+import errno
 import re
 import subprocess
 import time
@@ -21,6 +22,8 @@ def read_failure(result):
         r"permission denied|authentication failed|host key verification failed", details, re.I
     ):
         return "permission"
+    if re.search(r"no space left on device|disk quota exceeded", details, re.I):
+        return "local_storage_exhausted"
     if result.get("failure_class") == "timeout" or re.search(
         r"connection (?:timed out|timeout)|operation timed out", details, re.I
     ):
@@ -43,6 +46,10 @@ def attempt_read(run, remaining, *, retry_timeouts=False):
             result = {"status": "failed", "failure_class": "timeout"}
         except ConnectionError:
             result = {"status": "failed", "failure_class": "temporarily_unavailable"}
+        except OSError as exc:
+            if exc.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                raise
+            result = {"status": "failed", "failure_class": "local_storage_exhausted"}
         if result.get("status") == "completed":
             return {**result, "attempts": count}
         failure = read_failure(result)

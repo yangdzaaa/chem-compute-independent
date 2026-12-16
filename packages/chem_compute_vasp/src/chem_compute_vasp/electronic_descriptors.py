@@ -1,8 +1,10 @@
 """Local, source-bound VASP observations. No implicit cross-run alignment."""
 
+import gzip
 import hashlib
 import json
 import math
+import zlib
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
@@ -153,15 +155,18 @@ def projected(run, selection, spin):
     return ids, np.sum(values, axis=0, dtype=float)
 
 
-def sample_rows(root, sample, options, *, verified=None):
+def site_dos_curves(root, sample, options, *, verified=None):
     import numpy as np
 
     from chem_compute_vasp.electronic_bands import read_site_dos
 
     path, stamp = verified or verified_file(root, sample)
-    if path.suffix.lower() != ".xml":
+    if not path.name.lower().removesuffix(".gz").endswith(".xml"):
         raise ValueError("vasprun_xml_required")
-    run = read_site_dos(path, sample, options["selections"])
+    try:
+        run = read_site_dos(path, sample, options["selections"])
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError("compressed_xml_corrupt_or_truncated") from exc
     unchanged([(path, stamp)])
     params = run.parameters
     if params.get("LSORBIT") or params.get("LNONCOLLINEAR"):
@@ -197,6 +202,7 @@ def sample_rows(root, sample, options, *, verified=None):
         "fractional": run.final_structure.frac_coords.tolist(),
         "lattice_angstrom": run.final_structure.lattice.matrix.tolist(),
         "grid_ev": [float(x[0]), float(x[-1]), len(x)],
+        "energy_ev": x.tolist(),
     }
 
     if options.get("energy"):
@@ -204,7 +210,6 @@ def sample_rows(root, sample, options, *, verified=None):
 
         info.update(energy_fields(run))
     rows = []
-    radius = options["near_fermi_ev"]
     for selection in options["selections"]:
         base = {"id": sample["id"], "source_sha256": sample["source_sha256"], **selection}
         try:
@@ -250,104 +255,172 @@ def sample_rows(root, sample, options, *, verified=None):
                 }
             )
         for name, y in curves.items():
-            area, center, width = moments(x, y, options["window_ev"])
-            near = moments(x, y, [-radius, radius])[0]
-            missing = []
-            if center is None:
-                missing.append("window_outside_grid" if area is None else "nonpositive_weight")
-            elif width is None:
-                missing.append("negative_variance")
-            if near is None:
-                missing.append("near_fermi_outside_grid")
-            row = {
+            rows.append({
                 **base,
                 "atoms": ids,
                 "species": [run.atomic_symbols[i - 1] for i in ids],
                 "spin": name,
-                "states": area,
-                "negative_density_points": int((y < 0).sum()),
-                "center_ev": center,
-                "width_ev": width,
-                "near_fermi_states": near,
-                "missing": missing,
-            }
-            if options.get("grid_check"):
-                idx = np.unique(np.r_[np.arange(0, len(x), 2), len(x) - 1])
-                coarse = moments(x[idx], y[idx], options["window_ev"])
-                row["grid_check"] = dict(
-                    points=len(x),
-                    coarse_points=len(idx),
-                    independent_convergence_verified=False,
-                    delta=[
-                        float(a - b)
-                        if a is not None and b is not None and len(idx) < len(x)
-                        else None
-                        for a, b in zip((area, center, width), coarse, strict=True)
-                    ],
-                    metrics=["states", "center_ev", "width_ev"],
-                )
-            if options.get("occupied"):
-                lo, hi = options["window_ev"]
-                row["occupied_states"] = moments(x, y, [lo, 0])[0] if lo < 0 <= hi else None
-            if options.get("curves") or options.get("survey"):
-                info["energy_ev"] = x.tolist()
-                row["density_states_per_ev"] = y.tolist()
-            rows.append(row)
+                "density_states_per_ev": y.tolist(),
+            })
     return info, rows
 
 
-def projected_bands(path, options):
-    from pymatgen.io.vasp.outputs import Procar
+def summarize_dos(info, rows, options):
+    import numpy as np
 
-    if path.name != "PROCAR":
-        raise ValueError("PROCAR_required")
-    run = Procar(path)
-    if run.is_soc or run.nkpoints * run.nbands > 50000 or not 1 <= options["atom"] <= run.nions:
-        raise ValueError("bounded_collinear_procar_and_valid_atom_required")
-    counts = []
-    totals = bands = ions = 0
-    with path.open() as handle:
-        for line in handle:
-            if "# of k-points:" in line:
-                counts.append(line.split())
-            elif line.strip().startswith("band "):
-                bands += 1
-            elif line.strip().startswith("tot "):
-                totals += 1
-            elif line.strip() and line.split()[0].isdigit():
-                ions += 1
-    if (
-        bands != run.nkpoints * run.nbands * len(run.data)
-        or totals != bands
-        or ions != bands * run.nions
-    ):
-        raise ValueError("incomplete_or_phase_resolved_procar")
-    if len(counts) != len(run.data) or any(
-        (int(c[3]), int(c[7]), int(c[11])) != (run.nkpoints, run.nbands, run.nions) for c in counts
-    ):
-        raise ValueError("incomplete_or_deduplicated_procar")
-    idx = run.orbitals.index(options["orbital"])
-    channels = {}
-    for spin, weights in run.data.items():
-        key = ("up" if int(spin) == 1 else "down") if len(run.data) == 2 else "unpolarized"
-        channels[key] = {
-            "energy_ev": (run.eigenvalues[spin] - options["fermi_ev"]).tolist(),
-            "occupation": run.occupancies[spin].tolist(),
-            "weight": weights[:, :, options["atom"] - 1, idx].tolist(),
-        }
-    return {
-        "channels": channels,
-        "kpoints_fractional": run.kpoints.tolist(),
-        "k_weights": run.weights.tolist(),
-        "reference": "E minus supplied Fermi level",
-        "axes": ["kpoint", "band"],
+    info = dict(info)
+    axis = info.pop("energy_ev")
+    x = np.asarray(axis)
+    radius = options["near_fermi_ev"]
+    include_curves = options.get("curves") or options.get("survey")
+    grid_check = options.get("grid_check")
+    if grid_check:
+        idx = np.unique(np.r_[np.arange(0, len(x), 2), len(x) - 1])
+    for row in rows:
+        if "density_states_per_ev" not in row:
+            continue
+        density = row.pop("density_states_per_ev")
+        y = np.asarray(density)
+        area, center, width = moments(x, y, options["window_ev"])
+        near = moments(x, y, [-radius, radius])[0]
+        missing = []
+        if center is None:
+            missing.append("window_outside_grid" if area is None else "nonpositive_weight")
+        elif width is None:
+            missing.append("negative_variance")
+        if near is None:
+            missing.append("near_fermi_outside_grid")
+        row.update(
+            states=area, center_ev=center, width_ev=width, near_fermi_states=near,
+            negative_density_points=int((y < 0).sum()), missing=missing,
+        )
+        if grid_check:
+            coarse = moments(x[idx], y[idx], options["window_ev"])
+            row["grid_check"] = dict(
+                points=len(x), coarse_points=len(idx), independent_convergence_verified=False,
+                delta=[
+                    float(a - b) if a is not None and b is not None and len(idx) < len(x) else None
+                    for a, b in zip((area, center, width), coarse, strict=True)
+                ],
+                metrics=["states", "center_ev", "width_ev"],
+            )
+        if options.get("occupied"):
+            lo, hi = options["window_ev"]
+            row["occupied_states"] = moments(x, y, [lo, 0])[0] if lo < 0 <= hi else None
+        if include_curves:
+            info["energy_ev"] = axis
+            row["density_states_per_ev"] = density
+    return info, rows
+
+
+def sample_rows(root, sample, options, *, verified=None):
+    info, rows = site_dos_curves(root, sample, options, verified=verified)
+    return summarize_dos(info, rows, options)
+
+
+def doscar_observation(root, options, *, cache=None):
+    import numpy as np
+
+    from chem_compute_vasp.electronic_native import doscar_table
+
+    source = options["source"]
+    try:
+        lo, hi = options["window_ev"]
+        radius = options.get("near_fermi_ev")
+        if not math.isfinite(lo) or not math.isfinite(hi) or lo >= hi:
+            raise ValueError("invalid_energy_windows")
+        if radius is not None and (not math.isfinite(radius) or radius <= 0):
+            raise ValueError("invalid_energy_windows")
+        path, stamp = verified_file(root, source, incremental=cache is not None)
+        stamps = [(path, stamp)]
+        structure_ref = options.get("structure")
+        structure = None
+        if structure_ref is not None:
+            from pymatgen.io.vasp.inputs import Poscar
+
+            structure_path, structure_stamp = verified_file(root, structure_ref, 4_000_000)
+            stamps.append((structure_path, structure_stamp))
+            poscar = Poscar.from_file(structure_path, check_for_potcar=False, read_velocities=False)
+            if not poscar.true_names:
+                raise ValueError("doscar_ordered_species_required")
+            structure = poscar.structure
+
+        def read():
+            table = doscar_table(path, options, structure)
+            unchanged(stamps)
+            return json.dumps(table, allow_nan=False)
+
+        key = ["doscar.v1", path.name, source["source_sha256"], options.get("projection"), structure_ref]
+        table = json.loads(cache.get(key, read) if cache else read())
+        unchanged(stamps)
+        axis = np.asarray(table.pop("energy_ev"))
+        curves = table.pop("density_states_per_ev")
+        result = {}
+        for spin, curve in curves.items():
+            area, center, width = moments(axis, np.asarray(curve), [lo, hi])
+            magnetic = spin in {"mx", "my", "mz"}
+            result[spin] = {
+                "states": area, "center_ev": None if magnetic else center,
+                "width_ev": None if magnetic else width,
+                "near_fermi_states": None if radius is None else moments(
+                    axis, np.asarray(curve), [-radius, radius],
+                )[0],
+                "reason": "window_outside_grid" if area is None else (
+                    "signed_spin_component" if magnetic else
+                    "nonpositive_weight" if center is None else
+                    "negative_variance" if width is None else None
+                ),
+            }
+    except (IndexError, KeyError, OSError, TypeError, ValueError) as exc:
+        return {"status": "blocked", "reason": str(exc)[:180], "source": source}
+    output = {
+        "status": "partial" if any(channel["states"] is None for channel in result.values()) else "ok",
+        "source": source, "structure": structure_ref, "same_run_verified": False,
+        "reference": "E-E_F (DOSCAR header)", "window_ev": [lo, hi], "near_fermi_ev": radius,
+        "unit": "states/eV", "channels": result, "disk_hits": cache.hits if cache else 0,
+        "projection": options.get("projection"), "scientifically_qualified": False, **table,
     }
+    if options.get("curves"):
+        output.update(energy_ev=axis.tolist(), density_states_per_ev=curves)
+    return output
+
+
+def projected_bands(path, options, *, stamp, cache=None):
+    from chem_compute_vasp.electronic_native import procar_table
+
+    fermi = options["fermi_ev"]
+    if not math.isfinite(fermi):
+        raise ValueError("procar_fermi_required")
+
+    def read():
+        data = procar_table(path, options)
+        unchanged([(path, stamp)])
+        return json.dumps(data, allow_nan=False)
+
+    selection = {
+        name: options[name] for name in ("atom", "orbital", "kpoints_1based", "bands_1based")
+        if name in options
+    }
+    key = ["procar.v1", path.name, options["source"]["source_sha256"], selection]
+    data = json.loads(cache.get(key, read) if cache else read())
+    channels = data["channels"]
+    if "spin" in options:
+        spin = options["spin"]
+        if spin not in channels:
+            raise ValueError("procar_spin_unavailable")
+        data["channels"] = channels = {spin: channels[spin]}
+    for channel in channels.values():
+        channel["energy_ev"] = [[energy - fermi for energy in row] for row in channel["energy_ev"]]
+    data.update(reference="E minus supplied Fermi level", axes=["kpoint", "band"])
+    if cache:
+        data["disk_hits"] = cache.hits
+    return data
 
 
 def field_observation(path, options):
     import numpy as np
 
-    from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
+    from chem_compute_vasp.electronic_field import grid_sections, open_grid, read_grid_header
 
     if path.name == "DDEC6_even_tempered_net_atomic_charges.xyz":
         lines = path.read_text().splitlines()
@@ -375,40 +448,42 @@ def field_observation(path, options):
     if not charge and name not in {"LOCPOT", "ELFCAR"}:
         raise ValueError("unsupported_field")
     component = options.get("component", "total")
+    axis_name = options.get("axis", "c")
+    axis = "abc".index(axis_name)
+    slice_index = options.get("slice_index_0based")
     with open_grid(path) as stream:
         structure, shape = read_grid_header(stream)
-        reduced = reduce_grid([stream], shape, elf=name == "ELFCAR")
-    (count,) = reduced["component_counts"]
-    profile = reduced["profile"]
-    if component != "total" or (not charge and count != 1):
-        if path.name != name:
-            raise ValueError("compressed_grid_requires_total_component")
-        from pymatgen.io.vasp.outputs import Chgcar, Elfcar, Locpot
-
-        reader = Chgcar if charge else Elfcar if name == "ELFCAR" else Locpot
-        field = reader.from_file(str(path))
-        if component not in field.data or (name == "LOCPOT" and len(field.data) > 2):
-            raise ValueError(f"component_unavailable:{list(field.data)}")
-        data = field.data[component]
-        if not np.isfinite(data).all():
-            raise ValueError("nonfinite_grid")
-        if name == "ELFCAR" and (data.min() < -1e-6 or data.max() > 1 + 1e-6):
-            raise ValueError("elf_outside_unit_interval")
-        profile = data.mean(axis=(0, 1))
-    frac = np.arange(shape[2]) / shape[2]
+        profile, plane, count = grid_sections(
+            stream, shape, axis, slice_index, component,
+            field="charge" if charge else "elf" if name == "ELFCAR" else "potential",
+        )
+    frac = np.arange(shape[axis]) / shape[axis]
+    lattice = structure.lattice.matrix
+    axes = [i for i in range(3) if i != axis]
+    normal = np.cross(*lattice[axes])
+    normal /= np.linalg.norm(normal)
+    if normal @ lattice[axis] < 0:
+        normal = -normal
     result = {
         "shape": list(shape),
         "component": component,
-        "fractional_c": frac.tolist(),
-        "lattice_angstrom": structure.lattice.matrix.tolist(),
+        "axis": axis_name,
+        "fractional_axis": frac.tolist(),
+        "normal_cartesian": normal.tolist(),
+        "period_normal_angstrom": float(normal @ lattice[axis]),
+        "lattice_angstrom": lattice.tolist(),
         "component_count": count,
         "unit": "dimensionless",
     }
+    if axis_name == "c":
+        result["fractional_c"] = result["fractional_axis"]
     if charge:
         result.update(integral_e=float(profile.mean()), unit="e/angstrom^3")
         if name == "CHGDIFF":
             result["derivation_verified"] = False
         profile = profile / structure.volume
+        if plane is not None:
+            plane /= structure.volume
     if name == "LOCPOT":
         result.update(unit="eV")
         if "vacuum_fraction" in options or "fermi_ev" in options:
@@ -424,16 +499,26 @@ def field_observation(path, options):
                 plateau_verified=False,
             )
     result["planar_average"] = profile.tolist()
+    if plane is not None:
+        result["slice"] = {
+            "index_0based": slice_index, "fractional_axis": float(frac[slice_index]),
+            "axes": ["abc"[i] for i in axes], "values": plane.tolist(),
+        }
     return result
 
 
-def observation(root, options, *, bands):
+def observation(root, options, *, bands, cache=None):
     import json
 
     sample = options["source"]
     try:
-        path, stamp = verified_file(root, sample, 512_000_000 if not bands else 128_000_000)
-        result = (projected_bands if bands else field_observation)(path, options)
+        path, stamp = verified_file(
+            root, sample, 512_000_000 if not bands else 128_000_000, incremental=cache is not None,
+        )
+        result = (
+            projected_bands(path, options, stamp=stamp, cache=cache)
+            if bands else field_observation(path, options)
+        )
         unchanged([(path, stamp)])
         json.dumps(result, allow_nan=False)
     except Exception as exc:
@@ -623,7 +708,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
 
     def load_one(sample):
         try:
-            if (reuse is None and not cache) or options.get("curves"):
+            if not cache and (reuse is None or options.get("curves")):
                 info, records = sample_rows(root, sample, options)
             else:
                 verified = verified_file(
@@ -631,8 +716,9 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                 )
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
-                if options.get("survey"):
-                    recipe["survey"] = True
+                for flag in ("survey", "curves"):
+                    if options.get(flag):
+                        recipe[flag] = True
                 if options.get("grid_check"):
                     recipe["grid_check"] = True
                 if options.get("energy"):
@@ -641,11 +727,11 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
 
                 def compute(sample=sample, recipe=recipe, verified=verified):
                     if cache:
-                        context = {k: v for k, v in recipe.items() if k != "selections"}
+                        context = {"energy": bool(recipe.get("energy"))}
 
                         def read_missing(selections):
                             cache_activity.dos_hit = False
-                            source, records = sample_rows(
+                            source, records = site_dos_curves(
                                 root, sample, dict(context, selections=selections), verified=verified
                             )
                             by_selection = defaultdict(list)
@@ -653,10 +739,10 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                                 by_selection[record["site"], record["orbital"]].append(record)
                             return source, by_selection
 
-                        return json.dumps(
-                            cache.selections(["dos_selection.v1", sample, context], recipe["selections"], read_missing),
-                            allow_nan=False,
+                        source, records = cache.selections(
+                            ["dos_curves.v2", sample, context], recipe["selections"], read_missing
                         )
+                        return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(
                         root,
                         json.dumps(sample, sort_keys=True),
@@ -665,7 +751,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v8", sample, recipe], compute) if cache else compute()
+                    cache.get(["dos.v9", sample, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if reuse is not None and cache_activity.dos_hit:

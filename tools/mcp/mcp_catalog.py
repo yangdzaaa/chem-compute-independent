@@ -227,6 +227,13 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                                "description": "Catalog page offset. Continue with next_call."},
                     "catalog_version": {"type": "string", "pattern": "^[a-f0-9]{64}$",
                                         "description": "Pin ordered search membership across pages."},
+                    "text_mode": {
+                        "type": "string", "enum": ["full", "summary"], "default": "full",
+                        "description": (
+                            "Use summary only with clients that read structuredContent. The complete result stays "
+                            "there and the text block reports status and how to retrieve the full text."
+                        ),
+                    },
                     "query": {
                         "type": "string", "minLength": 1, "maxLength": 128,
                         "description": "Match all words in tool name and description. Omit tool and tools.",
@@ -253,7 +260,8 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "enum": list(MCP_DISCOVERY_DETAILS),
                         "description": (
                             "index lists tools, summary lists fields, input returns complete inputSchema, "
-                            "full adds outputs, examples and aliases."
+                                "contract includes input and output definitions with annotations. "
+                                "full also includes examples, defaults and aliases."
                         ),
                     },
                     "stage": {"type": "string", "enum": list(MCP_DISCOVERY_STAGE_TOOLS)},
@@ -269,7 +277,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         },
                         "description": (
                             "Map server and canonical tool names to retained per-tool schema_version values "
-                            "(32 total). Use with tool, tools or selections and the same detail and mode. "
+                                "(32 total). Use with named selections or paged search at the same detail and mode. "
                             "Matching items appear in reused_tools. Omit if_schema_version."
                         ),
                     },
