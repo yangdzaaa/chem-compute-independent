@@ -46,8 +46,11 @@ def molecular_sheets(book, document):
                 "species_sigma_kj_mol",
                 "pka",
                 "species_sigma_pka",
+                "combined_sigma_pka",
                 "reduction_potential_v",
                 "species_sigma_v",
+                "combined_sigma_v",
+                "reference_sigma_ev",
                 "reference",
                 "reference_label",
                 "reference_value",
@@ -57,7 +60,7 @@ def molecular_sheets(book, document):
         )
         table(
             "Closure",
-            ["id", "terms", "residual_kj_mol"],
+            ["id", "terms", "residual_kj_mol", "scope"],
             ({"id": run["id"], **r} for run in runs for r in run.get("closures", [])),
         )
         table(
@@ -248,6 +251,18 @@ def molecular_sheets(book, document):
                     for i, row in enumerate(comparisons)
                     for line in row.get("lines", [])
                 ),
+            )
+        if weighted := document.get("weighted"):
+            table(
+                "Weighted spectra",
+                ["ensemble", "species", "status", "reason", "reaction_sha256", "ensemble_analysis_id",
+                 "kind", "x_unit", "y_unit", "members", "request"],
+                ({"ensemble": i, **row} for i, row in enumerate(weighted)),
+            )
+            table(
+                "Weighted curves",
+                ["ensemble", "x", "y"],
+                ({"ensemble": i, **point} for i, row in enumerate(weighted) for point in row.get("points", [])),
             )
         return
     if document.get("schema_version") == "molecular.native.v1":
@@ -459,6 +474,7 @@ def molecular_sheets(book, document):
             "products",
             "ts",
             "delta_g_kj_mol",
+            "delta_h_kj_mol",
             "forward_barrier_kj_mol",
             "reverse_barrier_kj_mol",
             "kind",
@@ -471,6 +487,9 @@ def molecular_sheets(book, document):
             "reference_ph",
             "delta_delta_g_ev",
             "reference_mode",
+            "reference_sigma_ev",
+            "combined_sigma_v",
+            "combined_sigma_pka",
             "reference",
             "cycle_delta_g_ev",
             "electrons",
@@ -488,6 +507,9 @@ def molecular_sheets(book, document):
             "used",
             "requested",
             "g_hartree",
+            "h_hartree",
+            "s_j_mol_k",
+            "enthalpy_status",
             "minimum_hartree",
             "relative_partition",
             "missing_weight_upper",
@@ -508,6 +530,9 @@ def molecular_sheets(book, document):
             "g_hartree",
             "electronic_hartree",
             "printed_g_hartree",
+            "printed_h_hartree",
+            "h_hartree",
+            "enthalpy_reason",
             "thermal_correction_hartree",
             "printed_gibbs_correction_hartree",
             "standard_shift_hartree",
@@ -521,6 +546,7 @@ def molecular_sheets(book, document):
             "bsse_hartree",
             "imaginary_cm1",
             "imaginary_modes",
+            "irc_mode_alignment",
             "isotope_masses_amu",
             "expected_mode_count",
             "spin_check",

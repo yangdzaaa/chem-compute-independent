@@ -3,11 +3,20 @@
 import json
 import math
 import re
+from functools import partial
 from itertools import pairwise
 
 from scipy.constants import h, physical_constants
 
-from .molecular_analysis import EV_NM, WAVENUMBER_EV, finite, identity, result_document, spectrum
+from .molecular_analysis import (
+    EV_NM,
+    VERSION,
+    WAVENUMBER_EV,
+    finite,
+    identity,
+    result_document,
+    spectrum,
+)
 
 N = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
 ORCA_ABSORPTION = r"(?m)^[ \t]*ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS[ \t]*\r?$"
@@ -392,12 +401,87 @@ def compare_sticks(request, rows):
     return result
 
 
-def batch(p, source, readers):
+def weighted_spectrum(request, rows, read):
+    result = {"request": request, "status": "blocked"}
+    try:
+        raw, digest = read(request["reaction_path"])
+        if digest != request["reaction_sha256"]:
+            raise ValueError("spectral_ensemble_revision_mismatch")
+        report = json.loads(raw)
+        name = request["species"]
+        ensemble = report["ensembles"][name]
+        if report["schema_version"] != "molecular.reaction.v1" or ensemble["status"] != "complete":
+            raise ValueError("complete_thermochemical_ensemble_required")
+        conformers = {row["index"]: row for row in report["conformers"] if row["species"] == name}
+        bindings = request["members"]
+        if (
+            not bindings
+            or any(
+                type(member["case"]) is not int
+                or not 0 <= member["case"] < len(rows)
+                or type(member["conformer"]) is not int
+                for member in bindings
+            )
+            or len({m["case"] for m in bindings}) != len(bindings)
+            or sorted(m["conformer"] for m in bindings) != sorted(conformers)
+        ):
+            raise ValueError("each_conformer_requires_one_distinct_spectral_case")
+        first = rows[bindings[0]["case"]]
+        if first["status"] != "available" or first["parameters"]["normalize"]:
+            raise ValueError("available_unnormalized_spectrum_required")
+        contributions = []
+        for member in bindings:
+            row, conf = rows[member["case"]], conformers[member["conformer"]]
+            if (
+                row["status"] != "available"
+                or conf["status"] != "used"
+                or (row["engine"], row["sha256"], row["segment"]) != (
+                    report["engine"], conf["sha256"], conf["segment_index"]
+                )
+            ):
+                raise ValueError("spectral_case_does_not_match_conformer_output")
+            if any(row[k] != first[k] for k in ("parameters", "kind", "x_unit", "y_unit")):
+                raise ValueError("common_spectral_grid_units_and_settings_required")
+            if row["kind"] in ("epr", "nmr") and any(
+                row["request"].get(key) != first["request"].get(key)
+                for key in ("microwave_ghz", "directions", "element", "reference_name", "reference_ppm")
+            ):
+                raise ValueError("incompatible_magnetic_spectrum_settings")
+            weight = conf["weight"]
+            if not finite(weight) or not 0 <= weight <= 1:
+                raise ValueError("invalid_conformer_population")
+            contributions.append(dict(
+                case=member["case"], conformer=member["conformer"], weight=weight,
+                processing_id=row["processing_id"], source_sha256=row["sha256"],
+                segment_index=row["segment"],
+            ))
+        if not math.isclose(math.fsum(m["weight"] for m in contributions), 1, abs_tol=1e-9):
+            raise ValueError("conformer_populations_must_sum_to_one")
+        points = [
+            {"x": point["x"], "y": math.fsum(
+                m["weight"] * rows[m["case"]]["points"][i]["y"] for m in contributions
+            )}
+            for i, point in enumerate(first["points"])
+        ]
+        result.update(status="available", species=name, reaction_sha256=digest,
+                      ensemble_analysis_id=report["analysis_id"], kind=first["kind"],
+                      x_unit=first["x_unit"], y_unit=first["y_unit"],
+                      members=contributions, points=points)
+    except (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError) as exc:
+        result["reason"] = str(exc)
+    return result
+
+
+def batch(p, source, readers, *, cached_projection=None):
     cache = {}
     snapshots = {}
     projections = {}
     rows = []
     tracks = {}
+    reused = 0
+    detail = p.get("detail", "full")
+    if detail not in ("full", "compact"):
+        raise ValueError("spectral_detail_must_be_full_or_compact")
     for i, s in enumerate(p["sources"]):
         row = dict(case=i, status="blocked", request=s)
         rows.append(row)
@@ -476,11 +560,15 @@ def batch(p, source, readers):
                     for k in ("path", "sha256", "reader", "segment", "route", "sample_index")
                 },
             )
-            processing = identity([doc["analysis_id"], kind, s["fwhm"], s.get("options", {})])
+            processing = identity([VERSION, doc["analysis_id"], kind, s["fwhm"], s.get("options", {})])
             if processing not in projections:
-                projections[processing] = spectrum(
-                    doc, kind=kind, fwhm=s["fwhm"], **s.get("options", {})
-                )
+                project = partial(spectrum, doc, kind=kind, fwhm=s["fwhm"], **s.get("options", {}))
+
+                if cached_projection is None:
+                    projections[processing] = project()
+                else:
+                    projections[processing], hit = cached_projection(processing, project)
+                    reused += int(hit)
             result = dict(projections[processing])
             if result["status"] != "available":
                 raise ValueError(result["reason"])
@@ -595,12 +683,29 @@ def batch(p, source, readers):
         ) as exc:
             row["reason"] = str(exc)
     compared = [compare_sticks(spec, rows) for spec in p.get("comparisons", [])]
+    def read_weight_source(path):
+        if path not in snapshots:
+            snapshots[path] = source(path)
+        return snapshots[path]
+
+    weighted = [weighted_spectrum(spec, rows, read_weight_source) for spec in p.get("weighted", [])]
+    if weighted:
+        analysis_id = identity([rows, compared, weighted])
+    elif compared:
+        analysis_id = identity([rows, compared])
+    else:
+        analysis_id = identity(rows)
+    if detail == "compact":
+        rows = [{key: val for key, val in row.items() if key != "points"} for row in rows]
     return dict(
         schema_version="molecular.spectra.v1",
         parsed_segments=len(cache),
         processed_spectra=len(projections),
+        reused_spectra=reused,
+        detail=detail,
         rows=rows,
         comparisons=compared,
+        weighted=weighted,
         scientifically_qualified=False,
-        analysis_id=identity([rows, compared]) if compared else identity(rows),
+        analysis_id=analysis_id,
     )

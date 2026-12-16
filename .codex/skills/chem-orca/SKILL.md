@@ -76,3 +76,7 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 在 `spectra_batch` 的 `parameters.comparisons` 提供 `left`、`right`（零基光谱位置）、`pairs`（XLSX Sticks 表的零基索引）和 `assignment_evidence`。仅计算同类、同轴已配对谱线的位移，可用 `max_abs_delta` 检查阈值。Multiwfn `family="crosscheck"` 用 `parameters.detail="compact"` 看电荷求和、轨道网格范数、RDG 映射和产物摘要，回查原子细项用 `full`。
 
 电荷差若要求对应同一构型，在 `charge_comparisons` 的配对项给 `max_geometry_rmsd_angstrom`。`sources` 项可给 `represented_electron_count` 核对轨道占据总和，或给 `alpha_minus_beta` 要求独立 α、β 轨道及其占据数差。赝势或 xTB 的占据总和应按波函数实际表示的电子数填写。
+
+构象集合的 G、H、S 与加权光谱共用[分子量化示例](../chem-gaussian-real-compute-runbook/SKILL.md#本地分子轮询与恢复)。ORCA 从选定频率段读取 `Total Enthalpy`，详细区和摘要应一致。集合焓的单位是 Hartree，集合熵的单位是 J/(mol·K)，反应焓的单位是 kJ/mol。
+
+分片末尾截断后，先恢复原字节或给出新分片的正确摘要。重新轮询时，前缀分片的路径、文件身份与摘要均一致才会复用检查点。用 `io.verified_prefix_bytes` 和 `io.read_bytes` 核对，也可用 `refresh=true` 冷读。

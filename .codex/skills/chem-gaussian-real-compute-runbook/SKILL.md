@@ -228,6 +228,18 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 同尺寸改写后可用 `io.mode` 确认重新核验，必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
+在 `reaction_free_energies` 用同温度的构象 Gibbs 能和简并度计算配分权重。`h_hartree` 是这些权重下的集合焓，`s_j_mol_k` 由同一标准态的 H 与 G 得出。焓证据不足时，集合 H、S 和反应 ΔH 留空，检查 `enthalpy_status` 与构象的 `enthalpy_reason`。绝对 pKa 或还原电位缺少对应质子或电子化学势时结果留空。提供 `proton_sigma_ev` 或 `electron_sigma_ev` 后，可在循环批次中与独立物种误差合成。
+
+可用 `solvation_model` 明确核对 `SMD` 等溶剂模型，组合单点沿用同一声明。若提供同位素清单，质子交换项要求两侧清单齐全，氘或氚的储库暂不可用。
+
+如需检验 IRC 初始方向，设置 `irc_min_abs_mode_overlap` 并读取 `irc_mode_alignment`。该检查使用同一频率段的虚频位移，比较正反向初始两帧的原子间距变化。两向应当符号相反且分别达到阈值。无可配对的位移表、初始帧或一阶距离变化时，该项会阻断。
+
+可将保存的自由能报告用于 `spectra_batch` 的构象加权。成员需覆盖同一完整物种集合，逐项核对计算输出 SHA-256 与段号，使用同一显式网格。下例的报告摘要由 `reaction_free_energies` 保存回执填入。`detail="compact"` 保留加权曲线和成员谱线，单条展宽曲线可另用 `full` 回查。重跑时，未变更的展宽结果可以复用。
+
+```json mcp=visualization_molecular_analysis case=ensemble_ir
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"reactant.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}},{"engine":"gaussian","path":"second.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}}],"weighted":[{"reaction_path":"thermal.json","reaction_sha256":"<SHA-256>","species":"reactant","members":[{"case":0,"conformer":0},{"case":1,"conformer":1}]}]}}}
+```
+
 NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原子索引、元素和参考物名称。核对 Sticks 中主值均值和各向同性屏蔽值。`residual` 为计算值减参照值。QST2/3 的 `coordinates` 给反应物，`sections` 给产物及可选猜测，`atom_maps` 每段按目标顺序列出零基源行。xTB 的 `export_molden=true` 绑定 CREST 前的 `xtbopt.xyz`。
 
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
