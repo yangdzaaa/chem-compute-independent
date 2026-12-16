@@ -98,7 +98,7 @@ def test_spin_evidence(monkeypatch, tmp_path):
         actual_kpoints_weights=[0.5, 0.5],
         eigenvalues={1: insulator, -1: np.array([[[-1, 1], [2, 0]], [[1, 0], [3, 0]]])},
     )
-    monkeypatch.setattr(bands, "read_band_run", lambda path: run)
+    monkeypatch.setattr(bands, "read_band_run", lambda path, **options: run)
     assert bands.bands(tmp_path, {})["spin_character"] == "sampled_half_metal"
     del run.eigenvalues[-1]
     assert bands.bands(tmp_path, {})["edges"]["type"] == "unknown"

@@ -232,16 +232,29 @@ def test_total_dos_pair_without_projection_or_energy_label(tmp_path):
     assert all(None not in row for row in rows)
 
 
-def test_compressed_pair_grid_provenance_and_local_recovery(tmp_path):
+def test_compressed_pair_grid_provenance_and_local_recovery(tmp_path, monkeypatch):
     import csv
     import gzip
     import io
     import os
 
+    from chem_compute_vasp import electronic_field
+
     args = paired_inputs(tmp_path)
     cfg = args["dataset"]
     cfg.pop("study")
     cfg.update(components=["bader", "chgdiff"], incremental=True, grid_profiles=True)
+    args["dos_batch"]["persistent_cache"] = True
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    reduce_grid = electronic_field.reduce_grid
+    reads = []
+
+    def count_reads(streams, shape, *options, **kwargs):
+        if kwargs.get("difference"):
+            reads.append(shape)
+        return reduce_grid(streams, shape, *options, **kwargs)
+
+    monkeypatch.setattr(electronic_field, "reduce_grid", count_reads)
     files = []
     for key, entry in cfg["files"].items():
         clean = tmp_path / entry["pair"]["directory"]
@@ -256,6 +269,7 @@ def test_compressed_pair_grid_provenance_and_local_recovery(tmp_path):
         files.append(path)
     render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
     cold = render(args)
+    assert len(reads) == 2 * len(files)
     pair = cold["paired_changes"]["records"]["1"]
     feature = pair["changes"]["metal.chgdiff"]
     assert feature["delta"] == pytest.approx(1 / 64)
@@ -267,6 +281,11 @@ def test_compressed_pair_grid_provenance_and_local_recovery(tmp_path):
         r for r in observations if r["sample_id"] == "1" and r["feature"] == "metal.chgdiff"
     )
     assert observed["source_sha256"] == pair["adsorbed_hashes"]["CHGDIFF.gz"]
+    cfg["neutrality_tolerance_e"] = 1e-6
+    revised = render(args)["paired_changes"]
+    assert revised["records"]["1"]["changes"]["metal.chgdiff"] == feature
+    assert len(reads) == 2 * len(files)
+    cfg["neutrality_tolerance_e"] = 0.01
     path = files[0]
     original = path.read_bytes()
     stat = path.stat()
@@ -281,6 +300,7 @@ def test_compressed_pair_grid_provenance_and_local_recovery(tmp_path):
         damaged["records"]["1"]["changes"]["metal.bader_net"] == pair["changes"]["metal.bader_net"]
     )
     assert damaged["records"]["2"] == cold["paired_changes"]["records"]["2"]
+    assert len(reads) == 2 * len(files) + 1
     path.write_bytes(original[:-8])
     truncated = render(args)["paired_changes"]
     assert (
@@ -289,6 +309,7 @@ def test_compressed_pair_grid_provenance_and_local_recovery(tmp_path):
     )
     path.write_bytes(original)
     assert render(args)["paired_changes"] == cold["paired_changes"]
+    assert len(reads) == 2 * len(files) + 2
 
 
 def test_spin_moment_volume_and_periodic_bond_pair(tmp_path):
@@ -343,7 +364,7 @@ def test_spin_moment_volume_and_periodic_bond_pair(tmp_path):
             + coords
             + "---\n"
         )
-        (folder / "lobsterout").write_text("finished successfully\nTotal spilling: 1 %\n")
+        (folder / "lobsterout").write_text("finished successfully\nTotal spilling: 1 %\nTotal spilling: 1 %\n")
         orbitals = ("3d_z^2", "4s") if extra else ("4s", "3d_z^2")
         (folder / "COHPCAR.lobster").write_text(
             "title\n3 2 2 -1 0 0\naverage\nNo.1:Fe1->Fe1(4.0)\n"
@@ -892,6 +913,7 @@ def test_reconstructed_site_and_projected_shells_through_mcp(tmp_path):
 def test_pair_group_skill_example_stdio(tmp_path):
     import csv
     import io
+    import json
     from xml.etree import ElementTree as ET
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -1134,11 +1156,17 @@ def test_pair_group_skill_example_stdio(tmp_path):
         for spec in (config["files"]["1"], config["files"]["1"]["pair"]):
             spec.pop("bond_label", None)
             spec["bond_labels"] = ["2", "1"]
-        result = run(18)["paired_changes"]
+        exported = run(18)
+        result = exported["paired_changes"]
         name = "bond_set.icohp.unpolarized.mean"
         bond_change = result["records"]["1"]["changes"][name]
         assert (bond_change["clean"], bond_change["adsorbed"], bond_change["delta"]) == (-2, -3, -1)
         assert bond_change["member_count"] == 2
+        observations = csv.DictReader(io.StringIO(exported["dataset"]["observations_csv"]))
+        row = next(r for r in observations if r["sample_id"] == "1" and r["feature"] == name)
+        assert row["spin"] == "unpolarized"
+        assert json.loads(row["atom_indices_1based"]) == [1]
+        assert json.loads(row["translation"]) == [[0, -1, 0], [-1, 0, 0]]
         listed = tmp_path / "1" / "ICOHPLIST.lobster"
         expected = listed.read_text()
         listed.write_text(expected.replace(" -4\n", " 4\n"))
@@ -1147,6 +1175,35 @@ def test_pair_group_skill_example_stdio(tmp_path):
         assert wrong_sign["records"]["1"]["changes"]["bond_set.cohp_window.unpolarized.mean"]["delta"] == pytest.approx(-1)
         listed.write_text(expected)
         assert run(20)["paired_changes"] == result
+        config["components"] = ["bader", "ddec"]
+        clean_poscar = tmp_path / "Fe" / "POSCAR"
+        clean_poscar.write_text("Fe\n1\n4 0 0\n0 4 0\n0 0 4\nFe\n1\nDirect\n0 0 0\n")
+        config["files"]["1"]["pair"]["structure"] = {
+            "path": "Fe/POSCAR", "sha256": hashlib.sha256(clean_poscar.read_bytes()).hexdigest(),
+        }
+        full = run(21)["paired_changes"]
+        ads = args["dos_batch"]["samples"][0]
+        original_xml = (tmp_path / ads["path"]).read_bytes()
+        root = ET.fromstring(original_xml)
+        dos = root.find(".//dos")
+        dos.remove(dos.find("partial"))
+        no_partial = ET.tostring(root)
+        (tmp_path / ads["path"]).write_bytes(no_partial)
+        ads["source_sha256"] = hashlib.sha256(no_partial).hexdigest()
+        output = run(22)
+        assert output["source_checks"]["1"]["structure"]["status"] == "matched"
+        record = output["paired_changes"]["records"]["1"]
+        assert record["clean_structure_status"] == "matched"
+        changes = record["changes"]
+        assert changes["dos.metal.s.unpolarized.states"]["reason"] == "projection_missing"
+        for name in ("metal.bader_net", "metal.ddec_net"):
+            assert changes[name]["delta"] == full["records"]["1"]["changes"][name]["delta"]
+            assert changes[name]["delta"] is not None
+        observed = next(r for r in csv.DictReader(io.StringIO(output["dataset"]["observations_csv"])) if r["sample_id"] == "1" and r["feature"] == "metal.bader_net")
+        assert json.loads(observed["atom_indices_1based"]) == [1]
+        (tmp_path / ads["path"]).write_bytes(original_xml)
+        ads["source_sha256"] = hashlib.sha256(original_xml).hexdigest()
+        assert run(23)["paired_changes"] == full
     finally:
         server.kill()
         server.wait()

@@ -619,6 +619,128 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
             assert run(10)["status"] == "blocked"
             options["source"] = write(path, spinor)
             assert run(11)["channels"] == result["channels"]
+            from test_electronic_adsorption import xml
+
+            options.update(skill_example(
+                "chem-vasp-real-compute-runbook", tool, case="procar_xml_spinor_comparison",
+            )[field])
+            assert "compare_xml" in schema["tools"][0]["inputSchema"]["properties"][field]["properties"]
+            content = xml(["Ag", "H"], -12, 1).replace('name="efermi">0', 'name="efermi">2')
+            content = content.replace('name="LSORBIT">F', 'name="LSORBIT">T').replace(
+                "</parameters>", '<i name="NBANDS" type="int">1</i><v name="SAXIS">1 0 0</v></parameters>',
+            ).replace('<v>0 0 0</v></varray><varray name="weights"><v>1</v>',
+                      '<v>0 .5 0</v><v>0 .5 0</v></varray><varray name="weights"><v>.5</v><v>.5</v>').replace(
+                "</dos>", '</dos><dos comment="kpoints_opt"><i name="efermi">1.9</i></dos>',
+            )
+            eigen = (
+                '<eigenvalues><array><set><set comment="spin 1">'
+                '<set comment="kpoint 1"><r>4 .25</r></set>'
+                '<set comment="kpoint 2"><r>5 .25</r></set></set></set></array></eigenvalues>'
+            )
+            projected = '<projected><array><field>s</field><field>d</field><set>'
+            for component, value in enumerate((0.6, -0.2, 0.3, 0.4), 1):
+                projected += f'<set comment="spin{component}">'
+                for kpoint in range(1, 3):
+                    projected += (
+                        f'<set comment="kpoint {kpoint}"><set comment="band 1">'
+                        f'<r>0 {value}</r><r>0 .1</r></set></set>'
+                    )
+                projected += '</set>'
+            projected += '</set></array></projected>'
+            xml_path = tmp_path / "vasprun.xml"
+
+            def bind(body):
+                options["compare_xml"]["source"] = write(xml_path, body.encode())
+
+            bind(content.replace("</calculation>", eigen + projected + "</calculation>"))
+            comparison = run(12)["xml_comparison"]
+            assert comparison["saxis_xml"] == [1, 0, 0]
+            assert all(v["status"] == "matched" for v in comparison["channels"]["noncollinear"].values())
+            assert comparison["cartesian_magnetization"]["values"][0][0] == pytest.approx([0.4, 0.3, 0.2])
+            assert not comparison["same_run_verified"]
+            bind(content.replace("</calculation>", eigen + "</calculation>"))
+            missing = run(13)
+            assert missing["status"] == "partial"
+            assert missing["xml_comparison"]["channels"]["noncollinear"]["mz"]["reason"] == "xml_projection_unavailable"
+            assert missing["xml_comparison"]["cartesian_magnetization"]["reason"] == "xml_spinor_components_missing"
+            bind(content.replace('name="efermi">2', 'name="efermi">3').replace("</calculation>", eigen + projected + "</calculation>"))
+            assert run(14)["reason"] == "procar_xml_fermi_mismatch"
+            duplicate_fermi = content.replace('<dos><i name="efermi">2</i>', '<dos><i name="efermi">2</i><i name="efermi">1.9</i>')
+            bind(duplicate_fermi.replace("</calculation>", eigen + projected + "</calculation>"))
+            assert run(15)["reason"] == "conflicting_band_fermi"
+            bind(content.replace("</calculation>", eigen + projected + "</calculation>"))
+            assert run(16)["xml_comparison"] == comparison
+            absent_saxis = content.replace('<v name="SAXIS">1 0 0</v>', "")
+            bind(absent_saxis.replace("</calculation>", eigen + projected + "</calculation>"))
+            axis_missing = run(17)
+            assert axis_missing["status"] == "partial"
+            assert axis_missing["xml_comparison"]["cartesian_magnetization"]["reason"] == "xml_saxis_missing"
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_doscar_xml_comparison_skill_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_electronic_adsorption import xml
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="doscar_xml_comparison")
+    args["workdir"] = str(tmp_path)
+
+    def source(name, content):
+        (tmp_path / name).write_text(content)
+        return {"id": name, "path": name, "source_sha256": hashlib.sha256(content.encode()).hexdigest()}
+
+    doscar = "1 1 0 0\n64 4e-10 4e-10 4e-10 1e-15\n300\nCAR\nAg\n1 -1 3 0 1\n-1 1 0\n0 1 1\n1 1 2\n"
+    args["doscar"]["source"] = source("DOSCAR", doscar)
+    content = xml(["Ag"], -10, 1)
+    args["doscar"]["compare_xml"] = {"source": source("vasprun.xml", content)}
+    server = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        assert "compare_xml" in schema["tools"][0]["inputSchema"]["properties"]["doscar"]["properties"]
+
+        def run(index):
+            reply = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)
+            assert reply["handler_executed"], reply.get("error")
+            return reply["result"]
+
+        result = run(4)
+        assert result["xml_comparison"]["channels"]["scalar"]["doscar_minus_xml_states"] == pytest.approx(0)
+        assert not result["same_run_verified"]
+        args["doscar"]["source"] = source("DOSCAR", doscar.replace("3 0 1", "3 0.1 1"))
+        assert run(5)["reason"] == "doscar_xml_fermi_mismatch"
+        args["doscar"]["source"] = source("DOSCAR", doscar)
+        assert run(6)["xml_comparison"] == result["xml_comparison"]
+        options = args["doscar"]
+        options["structure"] = source("CONTCAR", "Ag\n1\n4 0 0\n0 4 0\n0 0 4\nAg\n1\nDirect\n0 0 0\n")
+        options["source"] = source("DOSCAR", doscar.replace("1 1 0 0", "1 1 1 0", 1) + "1 -1 3 0 1\n-1 0\n0 0\n1 0\n")
+        options["projection"] = {"atoms": [1], "orbital_columns": ["s"], "orbitals": ["s"], "spin_mode": "scalar"}
+        missing = run(7)
+        assert missing["channels"]["scalar"]["states"] == 0
+        assert missing["status"] == "partial"
+        assert missing["xml_comparison"]["channels"]["scalar"]["reason"] == "xml_projection_unavailable"
+        nonuniform = content.replace("<r>0 1 1</r>", "<r>0.25 1 1</r>")
+        partial = (
+            '<partial><array><field>energy</field><field>s</field><set><set comment="ion 1">'
+            '<set comment="spin 1"><r>-1 0</r><r>0.25 0</r><r>1 0</r></set></set></set></array></partial>'
+        )
+        options["compare_xml"]["source"] = source("vasprun.xml", nonuniform.replace("</dos>", partial + "</dos>"))
+        zero = run(8)
+        assert zero["status"] == "ok", zero
+        assert zero["xml_comparison"]["channels"]["scalar"] == {
+            "status": "compared", "reason": None, "xml_states": 0, "doscar_states": 0, "doscar_minus_xml_states": 0,
+        }
+        options["compare_xml"]["source"] = source("vasprun.xml", content.replace('name="LSORBIT">F', 'name="LSORBIT">T'))
+        assert run(9)["reason"] == "noncollinear_not_supported"
     finally:
         server.kill()
         server.wait()

@@ -63,18 +63,26 @@ def edges(table, kpoints, fermi):
 class BandStream:
     """Feed pymatgen bounded XML chunks, collecting a selected projection in the same pass."""
 
-    omitted = ("partial", "projected", "dielectricfunction")
+    omitted = ("partial", "projected", "dielectricfunction", "projected_kpoints_opt", "eigenvalues_kpoints_opt")
 
-    def __init__(self, stream, request):
+    def __init__(self, stream, request, *, fermi_only=False, parse_eigen=True):
         self.stream = stream
         self.parser = ET.XMLParser(target=self)
         self.parts = []
         self.skip = None
+        self.skip_depth = 0
+        self.collect_projection = False
         self.request = request
         self.selected = {}
         self.counts = set()
         self.error = None
         self.expanded_bytes = 0
+        self.fermi_only = fermi_only
+        self.parse_eigen = parse_eigen
+        self.fermi = None
+        self.dos_fermi = None
+        self.fermi_text = None
+        self.standard_dos = False
 
     def read(self, size):
         while self.parser and not self.parts:
@@ -92,9 +100,16 @@ class BandStream:
         return data
 
     def start(self, tag, attrs):
-        if self.skip is None and tag in self.omitted:
+        if self.skip is None and (
+            tag in self.omitted or (self.fermi_only and tag == "dos")
+            or (not self.parse_eigen and tag == "eigenvalues")
+        ):
             self.skip = tag
-            if tag == "projected" and self.request:
+            self.collect_projection = bool(tag == "projected" and self.request and "kpoints_opt" not in attrs.get("comment", ""))
+            if tag == "dos":
+                self.standard_dos = attrs.get("comment") != "kpoints_opt"
+                self.dos_fermi = None
+            if self.collect_projection:
                 self.selected = {}
                 self.counts = set()
                 self.error = None
@@ -104,7 +119,11 @@ class BandStream:
             self.parts.append(
                 "<" + tag + "".join(f" {k}={quoteattr(v)}" for k, v in attrs.items()) + ">"
             )
-        elif self.skip == "projected" and self.request:
+            return
+        self.skip_depth += 1
+        if self.standard_dos and self.skip_depth == 2 and tag == "i" and attrs.get("name") == "efermi":
+            self.fermi_text = []
+        if self.collect_projection:
             comment = attrs.get("comment", "")
             if comment.startswith("band"):
                 self.ions = 0
@@ -117,9 +136,10 @@ class BandStream:
     def data(self, text):
         if self.skip is None:
             self.parts.append(escape(text))
+        elif self.fermi_text is not None:
+            self.fermi_text.append(text)
         elif (
-            self.skip == "projected"
-            and self.request
+            self.collect_projection
             and (
                 self.stack[-1][0] == "field"
                 or (self.stack[-1][0] == "r" and getattr(self, "ions", 0) == self.request["atom"])
@@ -130,7 +150,19 @@ class BandStream:
     def end(self, tag):
         if self.skip is None:
             self.parts.append(f"</{tag}>")
-        elif self.skip == "projected" and self.request:
+            return
+        if self.fermi_text is not None and self.skip_depth == 2:
+            try:
+                fermi = float("".join(self.fermi_text))
+            except ValueError as exc:
+                raise ValueError("invalid_band_fermi") from exc
+            if not math.isfinite(fermi):
+                raise ValueError("invalid_band_fermi")
+            if self.dos_fermi is not None and self.dos_fermi != fermi:
+                raise ValueError("conflicting_band_fermi")
+            self.dos_fermi = fermi
+            self.fermi_text = None
+        if self.collect_projection:
             if not self.error:
                 try:
                     self.collect(tag)
@@ -138,8 +170,13 @@ class BandStream:
                     self.error = str(exc)
                     self.selected.clear()
             self.stack.pop()
-        if tag == self.skip:
+        self.skip_depth -= 1
+        if self.skip_depth == 0:
+            if self.standard_dos:
+                self.fermi = self.dos_fermi
+                self.standard_dos = False
             self.skip = None
+            self.collect_projection = False
 
     def collect(self, tag):
         if tag == "field" and self.stack[-3][0] == "projected":
@@ -148,6 +185,10 @@ class BandStream:
             self.values = "".join(self.text).split()
         elif tag == "set" and self.stack[-1][1].startswith("band"):
             key = tuple(int(c.split()[-1].replace("spin", "")) for _, c in self.stack[-3:])
+            kpoints = self.request.get("kpoints_1based")
+            bands = self.request.get("bands_1based")
+            if (kpoints is not None and key[1] not in kpoints) or (bands is not None and key[2] not in bands):
+                return
             orbital = self.request["orbital"]
             if self.fields.count(orbital) != 1 or not self.values:
                 raise ValueError("missing_projection_or_atom")
@@ -329,6 +370,34 @@ class DosStream(BandStream):
             self.partial = False
 
 
+def atominfo_valences(elem):
+    """Read VASP's atom-type valences before pymatgen clears the element."""
+    types = elem.find("array[@name='atomtypes']")
+    atoms = elem.find("array[@name='atoms']")
+    if types is None or atoms is None:
+        return None
+    type_fields = [(field.text or "").strip().lower() for field in types.findall("field")]
+    atom_fields = [(field.text or "").strip().lower() for field in atoms.findall("field")]
+    if "valence" not in type_fields or "atomtype" not in atom_fields:
+        return None
+    if type_fields.count("valence") != 1 or atom_fields.count("atomtype") != 1:
+        raise ValueError("ambiguous_atomtype_valence")
+    valence_column = type_fields.index("valence")
+    type_column = atom_fields.index("atomtype")
+    type_rows = [[(cell.text or "").strip() for cell in row.findall("c")] for row in types.findall("set/rc")]
+    atom_rows = [[(cell.text or "").strip() for cell in row.findall("c")] for row in atoms.findall("set/rc")]
+    values = [float(row[valence_column]) for row in type_rows]
+    indices = [int(row[type_column]) for row in atom_rows]
+    if not indices or any(not math.isfinite(v) or v <= 0 for v in values) or any(not 1 <= i <= len(values) for i in indices):
+        raise ValueError("invalid_atomtype_valence")
+    if "element" in type_fields and "element" in atom_fields:
+        type_element = type_fields.index("element")
+        atom_element = atom_fields.index("element")
+        if any(atom[atom_element] != type_rows[i - 1][type_element] for atom, i in zip(atom_rows, indices, strict=True)):
+            raise ValueError("atomtype_element_mismatch")
+    return [values[i - 1] for i in indices]
+
+
 def read_site_dos(path, sample, selections):
     from chem_compute_vasp.dos import dos_reader
 
@@ -348,6 +417,16 @@ def read_site_dos(path, sample, selections):
             break
 
     class SelectedDos(dos_reader()):
+        atom_valence_e = None
+        atom_valence_issue = None
+
+        def _parse_atominfo(self, elem):
+            try:
+                self.atom_valence_e = atominfo_valences(elem)
+            except (IndexError, TypeError, ValueError):
+                self.atom_valence_issue = "invalid_vasprun_atomtype_valence"
+            return super()._parse_atominfo(elem)
+
         def _parse(self, stream, **kwargs):
             super()._parse(DosStream(stream, ions, elements), **kwargs)
 
@@ -360,13 +439,15 @@ def read_site_dos(path, sample, selections):
     )
 
 
-def read_band_run(path, request=None, *, parse_eigen=True):
+def read_band_run(path, request=None, *, parse_eigen=True, fermi_only=False):
     from pymatgen.io.vasp.outputs import Vasprun
 
     class BandRun(Vasprun):
         def _parse(self, stream, **kwargs):
-            filtered = BandStream(stream, request)
+            filtered = BandStream(stream, request, fermi_only=fermi_only, parse_eigen=parse_eigen)
             super()._parse(filtered, **kwargs)
+            if fermi_only:
+                self.efermi = filtered.fermi
             self.weights = filtered.selected
             self.projection_error = filtered.error
             if filtered.counts and filtered.counts != {len(self.atomic_symbols)}:
@@ -374,7 +455,7 @@ def read_band_run(path, request=None, *, parse_eigen=True):
 
     return BandRun(
         path, parse_potcar_file=False, parse_projected_eigen=False,
-        parse_dos=True, parse_eigen=parse_eigen,
+        parse_dos=not fermi_only, parse_eigen=parse_eigen,
     )
 
 
@@ -383,7 +464,7 @@ def scf_reference(run, ref):
 
     import numpy as np
 
-    parent = read_band_run(Path(ref["path"]), parse_eigen=False)
+    parent = read_band_run(Path(ref["path"]), parse_eigen=False, fermi_only=True)
     p = parent.parameters
     if (
         not parent.converged_electronic
@@ -468,7 +549,7 @@ def degenerate_states(channel, tolerance):
 def bands(path, item):
     import numpy as np
 
-    run = read_band_run(path, item["projection"]) if item.get("projection") else read_band_run(path)
+    run = read_band_run(path, request=item.get("projection"), fermi_only=True)
     params = run.parameters
     spinor = bool(params.get("LSORBIT") or params.get("LNONCOLLINEAR"))
     spin_count = 1 if spinor else params.get("ISPIN")
@@ -623,6 +704,8 @@ def batch(root, options, *, cache=None):
             raise ValueError("duplicate_sample")
         ids.add(key)
         try:
+            if "photon_window_ev" in item and item.get("kind") != "optics":
+                raise ValueError("photon_window_requires_optics")
             stamps = (
                 verified_file(
                     root, item, 512_000_000, incremental=options.get("incremental", False)
@@ -642,10 +725,17 @@ def batch(root, options, *, cache=None):
             )
 
             def compute(path=path, item=item, recipe=recipe, stamps=stamps):
+                if cache is not None and item.get("kind") == "optics":
+                    from chem_compute_vasp.electronic_spectra import optics
+
+                    data = optics(path, item, cache=cache)
+                    unchanged(stamps)
+                    return json.dumps(data, allow_nan=False, separators=(",", ":"))
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
+            version = "analysis.v7"
             raw = (
-                cache.get(["analysis.v6", item["source_sha256"], recipe], compute)
+                cache.get([version, item["source_sha256"], recipe], compute)
                 if cache
                 else compute()
             )
@@ -661,6 +751,7 @@ def batch(root, options, *, cache=None):
                 data.pop("path_distance_inverse_angstrom", None)
                 for field in (
                     "quasiparticles",
+                    "kpoint_blocks",
                     "transitions",
                     "photon_ev",
                     "real",

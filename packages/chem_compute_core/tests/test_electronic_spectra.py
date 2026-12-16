@@ -373,6 +373,90 @@ def test_spectroscopy_batch(tmp_path):
     assert len(module.sumo_band_dos_render(args)["errors"]) == 2
 
 
+def test_optical_window_skill_example_stdio(tmp_path):
+    import gzip
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="optical_window")
+    args["workdir"] = str(tmp_path)
+    sample = args["analysis_batch"]["samples"][0]
+    path = tmp_path / "optics.xml.gz"
+    real = "<r>0 1 1 1 0 0 0</r><r>.6 1 1 1 0 0 0</r><r>2 1 1 1 0 0 0</r>"
+    imag = "<r>0 0 0 0 0 0 0</r><r>.6 .6 .6 0 .6 0 0</r><r>2 2 2 0 2 0 0</r>"
+    xml = (
+        '<modeling><i name="ALGO">Normal</i><i name="LOPTICS">T</i><dielectricfunction comment="density">'
+        f"<real><array><set>{real}</set></array></real>"
+        f"<imag><array><set>{imag}</set></array></imag>"
+        "</dielectricfunction></modeling>"
+    )
+    payload = gzip.compress(xml.encode())
+
+    def write(data):
+        path.write_bytes(data)
+        sample.update(id="optical", path=path.name, source_sha256=hashlib.sha256(data).hexdigest())
+
+    write(payload)
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    server = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+        properties = schema["tools"][0]["inputSchema"]["properties"]
+        assert "photon_window_ev" in properties["analysis_batch"]["properties"]["samples"]["items"]["properties"]
+
+        def run(index):
+            reply = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)
+            assert reply["handler_executed"], reply.get("error")
+            return reply["result"]
+
+        record = run(4)["records"][0]
+        assert record["photon_ev"] == [.6]
+        assert record["epsilon_imag"] == pytest.approx([1.2])
+        assert record["method_evidence"] == {"response_family": "independent_particle", "flags": {"LOPTICS": True}}
+        assert record["spectral_weight"]["loss_integral_ev"] == pytest.approx(1.5**2 - .25**2)
+        sample["photon_window_ev"] = [0, 3]
+        assert run(5)["errors"][0]["reason"] == "dielectric_window_outside_grid"
+        sample["photon_window_ev"] = [.25, 1.5]
+        write(payload[:-4])
+        assert run(6)["errors"][0]["reason"] == "compressed_xml_corrupt_or_truncated"
+        write(payload)
+        assert run(7)["records"][0] == record
+        write(gzip.compress(xml.replace("Normal", "G0W0").encode()))
+        assert run(8)["records"][0]["method_evidence"]["response_family"] == "gw_run_response_unspecified"
+        write(gzip.compress(xml.replace("Normal", "BSE").encode()))
+        assert run(9)["records"][0]["method_evidence"]["response_family"] == "bethe_salpeter"
+        write(gzip.compress(xml.replace("</modeling>", '<i name="LOPTICS">F</i></modeling>').encode()))
+        assert run(10)["errors"][0]["reason"] == "conflicting_optical_flag:LOPTICS"
+        write(payload)
+        other = start_mcp_server("compute", env_overrides=env)
+        try:
+            initialize_mcp(other)
+            assert "electronic-post" in call_mcp_tool(other, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+            assert call_mcp_tool(other, "chem_compute_list_tools", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+            }, 3)["tools"]
+            sample["photon_window_ev"] = [0.1, 0.4]
+            reply = call_mcp_tool(other, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, 11)["result"]
+            assert reply["disk_hits"] == 1
+            assert reply["records"][0]["photon_ev"] == []
+            assert reply["records"][0]["spectral_weight"]["loss_integral_ev"] == pytest.approx(0.15)
+        finally:
+            other.kill()
+            other.wait()
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_wannier_timing_is_not_spread(tmp_path):
     module = load_mcp_module("servers.electronic_post")
     (tmp_path / "wannier90.win").write_text("num_wann = 2")
@@ -410,17 +494,28 @@ def test_wannier_input_validation(tmp_path):
 def test_bse_transitions_and_qp_blocks(tmp_path):
     import hashlib
 
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     bse = '<modeling><i name="ALGO">BSE</i><varray name="opticaltransitions"><v>3.0 0</v><v>3.1 2</v></varray></modeling>'
-    qp = "k-point 1 : 0 0 0\n band No. KS-energies QP-energies Z\n 4 -2.0D+0 -1.8 0.8\n 5 1.0 1.9 0.9\n"
+    qp = (
+        "k-point 1 : 0 0 0\n band No. KS-energies QP-energies sigma(KS) V_xc(KS) V^pw_x(r,r') Z occupation Imag(sigma)\n\n"
+        " 4 -2.0D+0 -1.8 -2.6 -1.5 -3.7 0.8 2.0 0.07\n 5 1.0 1.9 0.1 0.3 0.4 0.9 0.0 0.01\n"
+    )
+    method = (
+        " ALGO = EVGW0\nQP shifts <psi_nk| G(iteration)W_0 |psi_nk>: iteration 1\n"
+        "for sc-GW calculations column KS-energies equals QP-energies in previous step\n"
+    )
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="gw_bse_readback")
+    args["workdir"] = str(tmp_path)
+    assert [entry["kind"] for entry in args["analysis_batch"]["samples"]] == ["bse", "gw"]
     samples = []
     for filename, kind, content in (
         ("bse.xml", "bse", bse),
         ("ip.xml", "bse", bse.replace(">BSE<", ">Normal<")),
-        ("gw.out", "gw", qp + qp.replace("k-point 1", "k-point 2")),
+        ("gw.out", "gw", method + qp + qp.replace("k-point 1 : 0 0 0", "k-point 2 : .5 0 0")),
         ("repeat.out", "gw", qp + qp),
         ("truncated.out", "gw", qp + qp.replace("k-point 1", "k-point 2").rsplit(" 5", 1)[0]),
+        ("mixed.out", "gw", method + qp + method.replace("iteration 1", "iteration 2") + qp.replace("k-point 1", "k-point 2")),
     ):
         (tmp_path / filename).write_text(content)
         samples.append(
@@ -434,6 +529,7 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
     server = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
     try:
         initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 20)["servers"]
         schemas = call_mcp_tool(
             server,
             "chem_compute_list_tools",
@@ -455,17 +551,14 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
             ]["kind"]["enum"]
         )
         for detail in (True, False):
+            args["analysis_batch"].update(samples=samples, detail=detail)
             response = call_mcp_tool(
                 server,
                 "chem_compute_call_tool",
                 {
                     "server": "electronic-post",
                     "tool": "sumo_band_dos_render",
-                    "arguments": {
-                        "workdir": str(tmp_path),
-                        "parse_only": True,
-                        "analysis_batch": {"samples": samples, "detail": detail},
-                    },
+                    "arguments": args,
                 },
                 3 + int(detail),
             )
@@ -474,16 +567,26 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
                 "bse_or_time_dependent_algorithm_not_verified",
                 "repeated_qp_table_select_one_run",
                 "incomplete_qp_blocks",
+                "mixed_gw_iterations",
             ]
             bse_record, gw_record = result["records"]
             assert bse_record["lowest_reported_transition_ev"] == 3.0
             assert bse_record["optical_gap_ev"] is None
             assert gw_record["parsed_blocks"] == 2 and not gw_record["coverage_verified"]
+            assert gw_record["method_evidence"] == {"algorithm": "EVGW0", "family": "gw", "iteration": 1}
             if detail:
                 assert bse_record["transitions"][1]["oscillator_strength_as_stored"] == 2.0
                 assert gw_record["quasiparticles"][0]["correction_ev"] == pytest.approx(0.2)
+                assert gw_record["quasiparticles"][0]["renormalization_factor"] == 0.8
+                assert gw_record["quasiparticles"][1]["occupation_as_stored"] == 0
+                assert gw_record["kpoint_blocks"][1]["coordinate_as_stored"] == [0.5, 0, 0]
             else:
-                assert "transitions" not in bse_record and "quasiparticles" not in gw_record
+                assert "transitions" not in bse_record and "quasiparticles" not in gw_record and "kpoint_blocks" not in gw_record
+        args["analysis_batch"].update(samples=[samples[0], samples[2]], detail=True)
+        recovered = call_mcp_tool(server, "chem_compute_call_tool", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+        }, 23)["result"]
+        assert not recovered["errors"]
     finally:
         server.kill()
         server.wait()
