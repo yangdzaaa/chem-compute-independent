@@ -116,9 +116,9 @@ def stage_plan(options, coordinate, topology):
         if (
             not resume
             or set(resume) - set(map(str, seeds))
-            or any(v not in STAGES[1:] for v in resume.values())
+            or any(v not in (*STAGES[1:], "complete") for v in resume.values())
         ):
-            raise ValueError("resume maps declared seed strings to dynamics stages")
+            raise ValueError("resume maps declared seed strings to dynamics stages or complete")
     elif resume is not None and resume not in STAGES[1:]:
         raise ValueError("resume requires a dynamics stage")
     for filename, suffix in [(coordinate, ".gro"), (topology, ".top")]:
@@ -139,9 +139,11 @@ def stage_plan(options, coordinate, topology):
             source = mdp[name].rstrip() + "\n"
             if name == "nvt":
                 source += f"gen-seed = {seed}\n"
-            if restart and i < STAGES.index(restart):
+            if restart == "complete" or (restart and i < STAGES.index(restart)):
                 lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
                 lines.append(f"sha256sum -c {base}.sha256")
+                if i:
+                    lines.append(f"sha256sum -c {base}.restart.sha256")
                 continue
             if name == restart:
                 lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
@@ -206,7 +208,13 @@ def stage_plan(options, coordinate, topology):
             previous = base
         compressed = int(settings["production"].get("nstxout-compressed", "0"))
         ext = "xtc" if 0 < compressed <= int(settings["production"]["nsteps"]) else "trr"
-        lines.append(f"test -s {previous}.{ext}")
+        production_base = prefix + "production"
+        if restart == "complete":
+            lines.append(f"grep -qx 'production:checks_passed' {prefix}stages.log")
+            lines.append(f"sha256sum -c {production_base}.trajectory.sha256")
+        else:
+            lines.append(f"test -s {production_base}.{ext}")
+            lines.append(f"sha256sum {production_base}.{ext} > {production_base}.trajectory.sha256")
         replicas.append(dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=previous))
     production = settings["production"]
     interval = int(production.get("nstxout-compressed", "0"))
