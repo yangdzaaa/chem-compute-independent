@@ -222,6 +222,15 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
     (root / "right.fchk").write_bytes(b"right")
 
     def native(request, *, source_snapshot):
+        if request["operation"] == "wavefunction":
+            left = source_snapshot[0] == b"left"
+            atoms = [{"atomicNumber": 8, "positionBohr": [0, 0, 0]},
+                     {"atomicNumber": 1, "positionBohr": [2 if left else 3, 0, 0]}]
+            return {"status": "ok", "result": dict(
+                sourceSha256=source_snapshot[1], charge=0,
+                atoms=atoms if left else atoms[::-1],
+                orbitals=[dict(spin="alpha", occupation=5), dict(spin="beta", occupation=4)],
+            )}
         if request["family"] != "wavefunction":
             return {"status": "blocked"}
         values = (
@@ -253,6 +262,8 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
         orbital_ids=["restricted:1"],
         grid={},
         quality={},
+        represented_electron_count=9,
+        alpha_minus_beta=1,
     )
     pair = dict(left=0, right=1, right_atom_map=[1, 0])
     result = service.execute(
@@ -262,20 +273,26 @@ def test_native_charge_comparison_requires_mapped_source_revisions(application, 
             "resources": {},
             "parameters": {
                 "detail": "compact",
-                "sources": [dict(common, path="left.fchk"), dict(common, path="right.fchk")],
+                "sources": [dict(common, path="left.fchk"), dict(common, path="right.fchk"),
+                            dict(common, path="left.fchk", represented_electron_count=10)],
                 "charge_comparisons": [
-                    pair,
+                    dict(pair, max_geometry_rmsd_angstrom=0.3),
                     dict(pair, right_atom_map=[0, 1]),
                     dict(pair, right_atom_map=[1, 1]),
+                    dict(pair, max_geometry_rmsd_angstrom=0.01),
                 ],
             },
         }
     )["result"]
-    good, wrong, duplicate = result["charge_comparisons"]
+    good, wrong, duplicate, geometry = result["charge_comparisons"]
     assert good["status"] == "compared" and good["delta_e"] == 0
     assert good["atoms"][0]["delta_e"] == 0.25
     assert wrong["reason"] == "mapped_charge_elements_differ"
     assert duplicate["reason"] == "charge_atom_map_not_bijective"
+    assert 0.26 < good["geometry_rmsd_angstrom"] < 0.27
+    assert geometry["reason"] == "mapped_charge_geometry_mismatch"
+    assert result["rows"][0]["wavefunction_state"]["alpha_minus_beta"] == 1
+    assert result["rows"][2]["reason"] == "represented_wavefunction_electron_count_mismatch"
 
 
 def test_native_wavefunction_rejects_an_outdated_source_digest(application):
@@ -287,3 +304,26 @@ def test_native_wavefunction_rejects_an_outdated_source_digest(application):
             "operation": "multiwfn", "family": "reactivity", "source_path": "source.fchk",
             "source_descriptor": {"sourceRevision": "c" * 64},
         })
+
+
+def test_native_crosscheck_isolates_same_name_revision_change(application, monkeypatch):
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    )
+    source = root / "source.fchk"
+    source.write_bytes(b"first wavefunction")
+
+    def native(request, *, source_snapshot):
+        assert source_snapshot[0] == b"first wavefunction"
+        source.write_bytes(b"other wavefunction")
+        return {"status": "blocked", "blockers": ["fixture"]}
+
+    monkeypatch.setattr(service, "_wavefunction", native)
+    spec = dict(path=source.name, charge=0, charge_tolerance=1e-5, norm_tolerance=0.1,
+                charge_method="mulliken", orbital_ids=["restricted:1"], grid={}, quality={})
+    first, second = service.execute(dict(
+        operation="multiwfn", family="crosscheck", resources={}, parameters={"sources": [spec, spec]},
+    ))["result"]["rows"]
+    assert first["status"] == "incomplete"
+    assert second["reason"] == "native_wavefunction_changed_during_batch"

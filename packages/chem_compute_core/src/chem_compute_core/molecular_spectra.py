@@ -77,8 +77,8 @@ def magnetic(text, s, gaussian):
         if len(summary) != 2:
             raise ValueError("single_orca_shielding_summary_required")
         records = re.findall(
-            rf"(?m)^[ \t]*(\d+)\s+([A-Z][a-z]?)\s+({N})\s+{N}[ \t]*$",
-            summary[1].strip().split("\n\n")[0],
+            rf"(?m)^[ \t]*(\d+)[ \t]+([A-Z][a-z]?)[ \t]+({N})[ \t]+{N}[ \t]*\r?$",
+            re.split(r"\r?\n[ \t]*\r?\n", summary[1].strip(), maxsplit=1)[0],
         )
     lines = [
         dict(
@@ -446,6 +446,19 @@ def batch(p, source, readers):
                     compare_magnetic(data["magnetic_lines"], s)
             elif kind == "uv_vis":
                 roots = transitions(text, gaussian)
+                if "expected_roots" in s:
+                    expected = s["expected_roots"]
+                    if (
+                        not isinstance(expected, list)
+                        or not expected
+                        or any(type(root) is not int or root < 1 for root in expected)
+                        or len(set(expected)) != len(expected)
+                    ):
+                        raise ValueError("distinct_positive_expected_roots_required")
+                    observed = {root["root"] for root in roots}
+                    row.update(missing_roots=sorted(set(expected) - observed), unexpected_roots=sorted(observed - set(expected)))
+                    if row["missing_roots"] or row["unexpected_roots"]:
+                        raise ValueError("printed_excited_roots_mismatch")
                 data = dict(
                     etenergies=[r["energy_ev"] / WAVENUMBER_EV for r in roots],
                     etoscs=[r["f"] for r in roots],
@@ -472,6 +485,13 @@ def batch(p, source, readers):
             if result["status"] != "available":
                 raise ValueError(result["reason"])
             result["sticks"] = [dict(v) for v in result["sticks"]]
+            if "expected_stick_count" in s:
+                count = s["expected_stick_count"]
+                if type(count) is not int or count < 1:
+                    raise ValueError("positive_expected_stick_count_required")
+                row["observed_stick_count"] = len(result["sticks"])
+                if count != row["observed_stick_count"]:
+                    raise ValueError("spectral_stick_count_mismatch")
             if "native_assignments" in s:
                 assignments = s["native_assignments"]
                 if not assignments or not s["assignment_evidence"].strip():
@@ -545,8 +565,7 @@ def batch(p, source, readers):
                     if config and s.get("series"):
                         k = (
                             engine,
-                            s["method"],
-                            s["basis"],
+                            " ".join(route.casefold().split()),
                             s["series"],
                             stick["symmetry"],
                             config,
