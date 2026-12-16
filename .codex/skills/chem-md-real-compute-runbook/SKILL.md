@@ -116,11 +116,49 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
 
+Use `velocity_path` for either engine when an ordered XYZ series provides the native step via `i=` and the physical time via `time=` in fs. Declare the source velocity units and use aligned positions, species and timestamps from the same run. Here the input is a three-frame CP2K segment with a thermodynamic pressure side table.
+
+```json mcp=md_analysis_aimd case=ingest-velocity
+{
+  "project_root": "/absolute/project",
+  "execute": true,
+  "request": {
+    "operation": "ingest",
+    "store_path": "run.db",
+    "segments": [{
+      "format": "cp2k_xyz", "path": "run-pos.xyz",
+      "velocity_path": "run-vel.xyz", "velocity_unit": "angstrom/ps",
+      "pressure_path": "pressure.csv", "pressure_kind": "thermodynamic", "pressure_unit": "bar",
+      "fixed_cell_angstrom": [[8, 0, 0], [0, 8, 0], [0, 0, 8]],
+      "trajectory_id": "mother-example", "first_native_step": 0, "expected_last_step": 2
+    }]
+  }
+}
+```
+
 `frame` reports stress as tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. A matching VASP OUTCAR ionic force block can supply stress, alongside vasprun.xml, CP2K stress or a declared stress CSV. Supply `pressure_path`, `pressure_unit` and `pressure_kind` together for a step-indexed scalar CSV. In GPa, hydrostatic pressure from a stress tensor is minus one third of its trace. A scalar declared as `hydrostatic_stress` is checked against that trace when available. `thermodynamic` pressure may include kinetic or other contributions. Missing tensor evidence leaves stress unavailable, and the presence of pressure samples alone leaves ensemble equilibration unassessed.
+
+With `analyze`, use the equilibrated window and the ensemble actually run. The following example checks an arithmetic pressure mean in a declared NPT window and reports a velocity-derived temperature for three kinetic degrees of freedom.
+
+```json mcp=md_analysis_aimd case=npt-health
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "analyze", "store_path": "run.db",
+    "options": {
+      "ensemble": "NPT", "first_step": 0, "last_step": 2,
+      "kinetic_degrees_of_freedom": 3,
+      "target_pressure_gpa": 0.1, "pressure_tolerance_gpa": 0.005
+    }
+  }
+}
+```
+
+Velocity-derived temperature uses Cartesian lab-frame velocities and the declared DOF. Provide isotope mass overrides and account for constrained atoms and removed center-of-mass motion in the source velocities and DOF. For NVE, select reported kinetic energy or velocities as a consistent basis. For NVT or NPT, set `extended_energy_applicable` only when the reported extended conserved term matches the integrator and coupling terms. Known failed or ambiguous SCF frames break the statistics. Use `scf_policy="converged_only"` when convergence must be documented. Pressure targets require thermodynamic pressure evidence, and density uses total mass over the periodic cell volume. Effective sample size is conditional on the observed uniform cadence and selected window.
 
 This example previews a second batch after binding the first. Replace the project path and both hashes with the verified artifacts returned by the preceding `select` and `bind` calls.
 
-```json mcp=md_analysis_aimd
+```json mcp=md_analysis_aimd case=feedback
 {
   "project_root": "/absolute/project",
   "request": {
@@ -140,7 +178,27 @@ This example previews a second batch after binding the first. Replace the projec
 
 Set the physical spacing, frame limit and export byte budget for the intended sampling window. Use `local_environment` and `minimum_environment_distance_angstrom` when novelty relative to accepted labels matters. Feedback excludes accepted and previously proposed steps in the pinned mother trajectory. An explicit `retry_steps` entry allows a prior proposal without an accepted label to be considered again under the current filters. Review `unavailable_steps` when a requested retry or accepted anchor is missing. Repair the source gap or choose a different window before relying on its coverage. A change in mother ID, partition or anchored geometry requires the correct store or manifests.
 
+Use `pair_event` with two zero-based atom indices, entry and exit distance thresholds, and a time window in fs. Crossings and context stay inside contiguous observed blocks. Review the bracket steps and the integer lattice image added to the second atom. This is a geometric event filter for rare-frame selection. Kinetic or mechanistic interpretation requires separate evidence.
+
+```json mcp=md_analysis_aimd case=pair-neighborhood
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "interface.db",
+    "options": {
+      "minimum_spacing_fs": 1, "per_stratum": 5, "max_frames": 5,
+      "pair_event": {
+        "atoms": [0, 1], "enter_angstrom": 0.5, "leave_angstrom": 1.0,
+        "before_fs": 1, "after_fs": 1
+      }
+    }
+  }
+}
+```
+
 Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
+
+With `inspect.check_integrity=true`, a damaged SQLite structure or index returns an explicit failed integrity check. Reingest the verified ordered sources into a new store path and check the new index and source receipts before switching to it.
 
 For large growing trajectories use `md_analysis_interface` with `detail="density"` and `growing=true` when applicable. Inspect each replica's `new_frames`. With nonuniform times, use the elapsed-time exposure from the downstream handoff. Shared block endpoints can prevent a valid independent uncertainty estimate. For `md_analysis_bias`, check window overlap, duplicate segments, units and convergence. If WHAM fails, inspect sampling and periodic boundaries before retrying. Do not interpret a partial profile.
 

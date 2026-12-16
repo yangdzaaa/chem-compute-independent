@@ -97,6 +97,109 @@ def test_feedback_excludes_accepted_environments_and_reports_missing_retry(tmp_p
     assert set(result["proposal_geometry_by_step"]) == {"0", "1", "3", "4"}
 
 
+def test_periodic_pair_neighborhoods_match_cp2k_and_vasp_and_stop_at_gaps(tmp_path):
+    distances = [2.4, 4.8, 4.7, 2.4, 4.8]
+    geometries = [[("O", [0, 0, 0]), ("H", [x, 0, 0])] for x in distances]
+    cp2k = _store(tmp_path, geometries, steps=[0, 1, 2, 3, 5], trajectory_id="cp2k-mother")
+    xdatcar, energy = tmp_path / "XDATCAR", tmp_path / "OSZICAR"
+    with xdatcar.open("w") as coords, energy.open("w") as thermo:
+        coords.write("AIMD\n1\n5 0 0\n2.4 3 0\n0.1 0.3 9\nO H\n1 1\n")
+        for step, x in zip([0, 1, 2, 3, 5], distances, strict=True):
+            coords.write(f"Direct configuration= {step}\n0 0 0\n{x / 5} 0 0\n")
+            thermo.write(f"{step} T=300 E=-54 F=-54 EK=0\n")
+    vasp = tmp_path / "vasp.db"
+    receipt = ingest_aimd_trajectory(
+        vasp,
+        [
+            dict(
+                format="vasp_xdatcar",
+                path=str(xdatcar),
+                thermo_path=str(energy),
+                timestep_fs=1,
+                trajectory_id="vasp-mother",
+            )
+        ],
+    )
+    assert receipt["status"] == "ok"
+    options = dict(
+        minimum_spacing_fs=1,
+        per_stratum=8,
+        pair_event=dict(
+            atoms=[0, 1], enter_angstrom=0.5, leave_angstrom=1.0, before_fs=1, after_fs=1
+        ),
+    )
+    results = [export_aimd_frames(store, options) for store in (cp2k, vasp)]
+    for result in results:
+        assert result["pair_event_count"] == 2
+        assert [frame["step"] for frame in result["frames"]] == [0, 1, 2, 3]
+        first_event = result["frames"][1]["pair_event"]
+        assert first_event["direction"] == "enter"
+        assert first_event["previous_step"] == 0
+        assert first_event["second_atom_image_shift"] == [-1, 0, 0]
+        assert first_event["distance_angstrom"] == pytest.approx(0.2)
+    assert results[0]["trajectory_id"] != results[1]["trajectory_id"]
+
+
+def test_physical_drift_uses_velocity_kinetic_energy_and_scf_breaks_blocks(tmp_path):
+    xyz, trajectory, velocities = (tmp_path / name for name in ("vasprun.xml", "outcar", "vel.xyz"))
+    chunks = []
+    for step in range(1, 7):
+        energy = -4.0 + 0.001 * step
+        chunks.append(f"""
+<calculation><scstep><energy><i name="e_fr_energy">{energy}</i></energy></scstep>
+<energy><i name="e_fr_energy">{energy}</i></energy>
+<structure><crystal><varray name="basis"><v>8 0 0</v><v>0 8 0</v><v>0 0 8</v></varray></crystal>
+<varray name="positions"><v>0 0 0</v></varray></structure></calculation>""")
+    xyz.write_text(
+        '<modeling><atominfo><array name="atoms"><set><rc><c>H</c></rc></set></array></atominfo>'
+        + "".join(chunks)
+        + "</modeling>"
+    )
+    trajectory.write_text(
+        "".join(
+            f"Iteration {step}(1)\naborting loop because EDIFF is reached\nfree energy TOTEN = {-4.0 + 0.001 * step}\n"
+            for step in range(1, 7)
+            if step != 4
+        )
+    )
+    velocities.write_text("".join(f"1\ni={step}, time={step}\nH 10 0 0\n" for step in range(1, 7)))
+    store = tmp_path / "nve.db"
+    ingest = ingest_aimd_trajectory(
+        store,
+        [
+            dict(
+                format="vasprun_xml",
+                path=str(xyz),
+                log_path=str(trajectory),
+                velocity_path=str(velocities),
+                velocity_unit="angstrom/ps",
+                timestep_fs=1,
+                expected_last_step=6,
+            )
+        ],
+    )
+    assert ingest["status"] == "ok", ingest
+    settings = dict(
+        ensemble="NVE",
+        kinetic_degrees_of_freedom=2,
+        nve_kinetic_source="velocities",
+        max_abs_drift_ev_per_atom_ps=1.1,
+        mass_overrides_amu={0: 2},
+    )
+    all_frames = analyze_aimd_trajectory(store, settings)
+    assert all_frames["ensemble_health"]["worst_block_drift_ev_per_atom_ps"] == pytest.approx(1)
+    assert all_frames["ensemble_health"]["drift_within_limit"] is True
+    assert all_frames["observables"]["velocity_temperature_k"]["mean"] == pytest.approx(
+        (0.01 / units.fs) ** 2 / units.kB
+    )
+    strict = analyze_aimd_trajectory(store, dict(settings, scf_policy="converged_only"))
+    assert strict["excluded_scf_frames"] == 1
+    assert strict["ensemble_health"]["fitted_drift_blocks"] == 1
+    assert strict["ensemble_health"]["drift_within_limit"] is None
+    thermostat = analyze_aimd_trajectory(store, dict(ensemble="NVT"))
+    assert thermostat["ensemble_health"]["drift_energy"] is None
+
+
 def test_ensemble_specific_drift_and_temperature_limits(tmp_path):
     store = _store(tmp_path, [[("O", [0, 0, 0]), ("H", [0, 0, 1])]] * 24)
     result = analyze_aimd_trajectory(

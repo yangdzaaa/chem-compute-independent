@@ -61,6 +61,9 @@ class Inspect(Request):
     operation: Literal["inspect"]
     segment_offset: int = Field(default=0, ge=0)
     segment_limit: int = Field(default=8, ge=1, le=32)
+    check_integrity: bool = Field(
+        default=False, description="Check SQLite structure and indexes with PRAGMA integrity_check."
+    )
     report_stale_segments: bool = Field(
         default=False,
         description="Report per-segment source verification without reading stale frames.",
@@ -215,13 +218,13 @@ def _frame_page(frame, request):
     symbols = frame["symbols"]
     if request.atom_offset >= len(symbols):
         raise ValueError("atom_offset_out_of_range")
-    keys = ("symbols", "positions_angstrom", "forces_ev_per_angstrom")
+    keys = ("symbols", "positions_angstrom", "forces_ev_per_angstrom", "velocities_angstrom_per_fs")
     end = request.atom_offset + request.atom_limit
     frame["atom_count"] = len(symbols)
     frame["atom_offset"] = request.atom_offset
     frame["next_atom_offset"] = end if end < len(symbols) else None
     for key in keys:
-        if frame[key] is not None:
+        if frame.get(key) is not None:
             frame[key] = frame[key][request.atom_offset : end]
     return frame
 
@@ -343,7 +346,11 @@ def _response_summary(request, result):
         frames = summary.pop("frames")
         summary["selected_frame_count"] = len(frames)
         summary["frames"] = [
-            {key: item[key] for key in ("frame_id", "step", "time_fs", "stratum", "filename")}
+            {
+                key: item[key]
+                for key in ("frame_id", "step", "time_fs", "stratum", "filename", "pair_event")
+                if key in item
+            }
             for item in frames[:128]
         ]
         summary["frames_shown"] = len(summary["frames"])
@@ -488,6 +495,21 @@ def _execute(operation, paths, store):
         )
         return result
     if isinstance(operation, Inspect):
+        if operation.check_integrity:
+            try:
+                with trajectory_snapshot(store) as connection:
+                    diagnostics = [
+                        row[0] for row in connection.execute("PRAGMA integrity_check(10)")
+                    ]
+            except sqlite3.DatabaseError as exc:
+                diagnostics = [str(exc)]
+            if diagnostics != ["ok"]:
+                return dict(
+                    status="blocked",
+                    integrity="failed",
+                    diagnostics=diagnostics,
+                    recovery="reingest_verified_sources_into_a_new_store_path",
+                )
         if operation.report_stale_segments:
             with trajectory_snapshot(store) as connection:
                 result, segments = _summary_metadata(trajectory_metadata(connection))
@@ -502,10 +524,14 @@ def _execute(operation, paths, store):
             result["segments"] = _window(
                 segments, operation.segment_offset, operation.segment_limit
             )
+            if operation.check_integrity:
+                result["integrity"] = "ok"
             return result
         with trajectory_snapshot(store, check_source=paths.file) as connection:
             result, segments = _summary_metadata(trajectory_metadata(connection))
         result["segments"] = _window(segments, operation.segment_offset, operation.segment_limit)
+        if operation.check_integrity:
+            result["integrity"] = "ok"
         return result
     if isinstance(operation, Frame):
         return _frame_page(
