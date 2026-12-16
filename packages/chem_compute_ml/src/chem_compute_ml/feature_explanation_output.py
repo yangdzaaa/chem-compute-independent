@@ -20,6 +20,23 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
         raise ValueError("unknown_explanation_detail_fold")
     primary_detail = request.detail_fold if request.detail_holdout is None else None
     report = _project_section(analysis, request, detail_fold=primary_detail)
+    if report["portable_replay"] and report["portable_replay"]["candidates"]:
+        replay = report["portable_replay"].copy()
+        candidates = replay["candidates"].copy()
+        records = candidates["records"]
+        start = request.candidate_offset
+        stop = start + request.candidate_limit
+        candidates.update(
+            records=records[start:stop],
+            page=dict(
+                total=len(records),
+                offset=start,
+                returned=len(records[start:stop]),
+                next_offset=stop if stop < len(records) else None,
+            ),
+        )
+        replay["candidates"] = candidates
+        report["portable_replay"] = replay
     report.update(
         request_sha256=request_sha,
         analysis_sha256=analysis_sha,

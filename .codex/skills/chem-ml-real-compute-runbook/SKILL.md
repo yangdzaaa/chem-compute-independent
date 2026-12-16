@@ -216,7 +216,10 @@ freezing its bond. Early identity stopping is used only when requested/configure
     "expected_regression_receipt_sha256": "<receipt_sha256>",
     "expected_artifact_sha256": "<artifact_sha256>",
     "replay_model": true,
-    "candidate_explanation": {"feature_matrices": []},
+    "candidate_explanation": {
+      "feature_matrices": [],
+      "pairs": [{"left": "<first candidate ID>", "right": "<second candidate ID>"}]
+    },
     "permutation_repeats": 0,
     "ablate": false,
     "bootstrap_repeats": 0
@@ -224,7 +227,9 @@ freezing its bond. Early identity stopping is used only when requested/configure
 }
 ```
 
-- When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` to continue, pin `expected_analysis_sha256` across pages, and pin `expected_page_sha256` when rereading or exporting a selected page. Retain `export.sha256` alongside the JSON or CSV content. Recover digest mismatches from the trusted inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
+- Replace the candidate IDs to explain the right-minus-left prediction in target units. Provide matching composition, species, coverage, reference and settings in `candidate_explanation.contexts` for comparison. Read `comparability_reasons` for missing context, heterogeneous coverage and extrapolation. Optional `ratios` request diagnostics with a declared denominator floor and source column units. A missing ratio remains unresolved and the pinned feature matrix is used unchanged. Pair contributions describe model predictions and causal effects remain unassessed.
+- For a joint feature family, inspect `ablation_minus_permutation` on the same exchangeable rows and folds. Review failed fits and the distinct donor maps. For screening sensitivity specify `candidate_explanation.ranking` with the removed feature family, direction, `k` and a near-degeneracy tolerance in target units. Compare the original and ablated top-k and near-degenerate sets within matched cohorts. The group bootstrap summarizes fixed-pool membership changes across declared materials. New-material error and ranking accuracy require independent reference labels.
+- When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` for effects and `portable_replay.candidates.page.next_offset` for candidates. Keep the complete ordered candidate input across pages, pass `candidate_offset` for the next page and use `records_sha256` to check pool identity. Pin `expected_analysis_sha256` across pages and `expected_page_sha256` when rereading or exporting a selected page. Use JSON for candidate records and pairs. Retain `export.sha256` alongside the exported content. Recover digest mismatches from the trusted original inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.
 
