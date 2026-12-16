@@ -54,7 +54,7 @@ def match_positions(source, coords):
             raise ValueError("ordered_positions_mismatch")
 
 
-def slab(path, source, options):
+def slab(path, source, options, sites=None):
     import numpy as np
     from pymatgen.io.vasp.outputs import Locpot
 
@@ -113,6 +113,17 @@ def slab(path, source, options):
         values["work_function." + side] = (
             vacuum - source["fermi_ev"] if span <= options["max_range_ev"] else None
         )
+    if options.get("local_potential"):
+        from scipy.ndimage import map_coordinates
+
+        data = grid.data["total"]
+        local = map_coordinates(
+            data, (np.asarray(source["fractional"]) * data.shape).T, order=1, mode="grid-wrap"
+        )
+        for site, ids in (sites or {}).items():
+            values[site + ".potential_minus_ef"] = float(
+                local[np.asarray(ids) - 1].mean() - source["fermi_ev"]
+            )
     return values, details
 
 
@@ -143,6 +154,8 @@ def site_properties(component, path, source, spec, sites, details=None):
             ]
     else:
         arrays = {"moment": moments(path, source)}
+        if details is not None:
+            details["moments_mu_b"] = arrays["moment"]
     return {
         f"{site}.{feature}": sum(array[i - 1] for i in ids)
         for site, ids in sites.items()
@@ -159,7 +172,11 @@ def moments(path, source):
     if source["method"]["ISPIN"] != 2 or re.search(r"magnetization \([yz]\)", text):
         raise ValueError("collinear_spin_required")
     run = Outcar(path)
-    if run.efermi is None or abs(run.efermi - source["fermi_ev"]) > 1e-3:
+    if (
+        run.efermi is None
+        or not math.isfinite(run.efermi)
+        or abs(run.efermi - source["fermi_ev"]) > 1e-3
+    ):
         raise ValueError("fermi_mismatch")
     if "POSITION" not in text or "magnetization (x)" not in text:
         raise ValueError("final_frame_required")
@@ -167,7 +184,7 @@ def moments(path, source):
     coords = [list(map(float, line.split()[:3])) for line in block[2 : 2 + len(source["symbols"])]]
     match_positions(source, coords)
     values = [float(r["tot"]) for r in run.magnetization]
-    if len(values) != len(coords):
+    if len(values) != len(coords) or not all(map(math.isfinite, values)):
         raise ValueError("incomplete_moment_table")
     return values
 
@@ -272,6 +289,7 @@ def bond(directory, source, spec, sites, kind="cohp"):
         "length_angstrom": float(length),
         "translation": record["translation"],
         "spilling_percent": quality["spilling_by_occurrence_percent"],
+        **({"_spectrum": result} if spec.get("spectra") else {}),
         "reference": "LOBSTER Fermi",
         "fermi_ev": result["fermi_ev"],
         "integrals": integrals,
@@ -282,7 +300,7 @@ def bond(directory, source, spec, sites, kind="cohp"):
     }
 
 
-def site_grid(path, src, sites, component, tolerance=None):
+def site_grid(path, src, sites, component, tolerance=None, spec=None):
     import numpy as np
     from pymatgen.io.vasp.outputs import Chgcar, Elfcar
     from scipy.ndimage import map_coordinates
@@ -298,11 +316,24 @@ def site_grid(path, src, sites, component, tolerance=None):
     if component == "elf" and set(obj.data) != {"total"}:
         raise ValueError("scalar_elf_required")
     data = obj.data["total"]
+    fragments = []
+    if spec and "density_parts" in spec:
+        from servers.electronic_survey import subtract_fragments
+
+        data, fragments = subtract_fragments(
+            obj, spec["density_parts"], path.parent, spec.get("grid_policy", "exact")
+        )
     if not np.isfinite(data).all():
         raise ValueError("nonfinite_grid")
     meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean"}
     if component == "chgdiff":
-        meta.update(integral_e=float(data.mean()), derivation_verified=False)
+        meta.update(
+            integral_e=float(data.mean()),
+            derivation_verified=False,
+            fragments=fragments,
+            accumulation_e=float(np.maximum(data, 0).mean()),
+            depletion_e=float(np.minimum(data, 0).mean()),
+        )
         meta["neutrality_tolerance_e"] = tolerance
         meta["neutral"] = None if tolerance is None else abs(meta["integral_e"]) <= tolerance
         if meta["neutral"] is False:
@@ -321,15 +352,15 @@ def site_grid(path, src, sites, component, tolerance=None):
 def component_result(directory, component, digests, context, stamps):
     cache_activity.component_hit = False
     src, sites, spec = json.loads(context)
-    path = directory / FILES[component][0]
+    path = directory / digests[0][0]
     details = {}
     if component == "locpot":
-        values, details["platforms"] = slab(path, src, spec)
+        values, details["platforms"] = slab(path, src, spec, sites)
     elif component in ("cohp", "coop"):
         values, details[component] = bond(directory, src, spec, sites, component)
     elif component in ("elf", "chgdiff"):
         values, details[component] = site_grid(
-            path, src, sites, component, spec.get("neutrality_tolerance_e")
+            path, src, sites, component, spec.get("neutrality_tolerance_e"), spec
         )
     else:
         if not sites:
@@ -371,6 +402,7 @@ def aligned_bands(bands, platforms):
 
 def material_dataset(root, batch, config, *, cache=None, clean_run=False):
     pairing = any("pair" in spec for spec in config["files"].values())
+    spectral = "spectra" in config and not clean_run
     reused = []
     base = dos_batch(
         root,
@@ -379,8 +411,10 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "feature_matrix": True,
             "occupied": "occupied" in config["components"],
             "workers": config.get("workers", 1),
+            "chunk_size": config.get("chunk_size"),
             "incremental": config.get("incremental", False),
-            "energy": "study" in config or pairing or clean_run,
+            "energy": "study" in config or pairing or clean_run or "charge_tolerance_e" in config,
+            "survey": spectral or (bool(config.get("dos_windows")) and not clean_run),
         },
         reuse=reused,
         cache=cache,
@@ -422,6 +456,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             register(prefix + "elf", "elf", "dimensionless")
         if "chgdiff" in components:
             register(prefix + "chgdiff", "chgdiff", "e/angstrom^3")
+        if "locpot" in components and config.get("local_potential"):
+            register(prefix + "potential_minus_ef", "locpot", "eV")
     if "coop" in components:
         for spin in ("up", "down", "unpolarized"):
             if any(spin in s["spin_channels"] for s in sources.values()):
@@ -473,6 +509,26 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 sites = {}
                 break
         projected = None
+        if spectral and "polarization" in config["spectra"] and key in sources:
+            from chem_compute_vasp.electronic_bands import batch as band_batch
+
+            job = {k: prov[k] for k in ("id", "path", "source_sha256")}
+            job.update(
+                {k: v for k, v in config["spectra"].items() if k in ("polarization", "response")}
+            )
+            analysis = band_batch(
+                root,
+                dict(
+                    samples=[dict(job, kind="optics")],
+                    detail=True,
+                    incremental=config.get("incremental", False),
+                ),
+                cache=cache,
+            )
+            if analysis["errors"]:
+                record["_spectral_issues"] = {"optics": analysis["errors"][0]["reason"]}
+            else:
+                record["_optics"] = analysis["records"][0]
         ads = spec.get("adsorption", {})
         meta = {"task_id": prov.get("task_id"), **ads, "parent_verified": False}
         if ads:
@@ -496,7 +552,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         root,
                         {
                             "samples": [item],
-                            "detail": "projection" in item,
+                            "detail": "projection" in item or spectral,
                             "incremental": config.get("incremental", False),
                         },
                         cache=cache,
@@ -504,6 +560,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     if not result["records"]:
                         raise ValueError("bands_unavailable")
                     edges = result["records"][0]["edges"]
+                    if spectral:
+                        record["_bands"] = result["records"][0]
                     if "projection" in item:
                         projected = result["records"][0]
                     record["sampled_edges"] = edges
@@ -533,20 +591,29 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                 if not directory.is_relative_to(root):
                     raise ValueError("outside_workdir")
                 names = FILES[component]
+                if component == "chgdiff" and "density_parts" in spec:
+                    from servers.electronic_survey import grid_names
+
+                    names = grid_names(spec)
+                    record["density_files"] = names
                 before, stamps = hashes(directory, names, config.get("incremental", False))
                 record["hashes"].update(before)
                 if any(spec.get("sha256", {}).get(n, v).lower() != v for n, v in before.items()):
                     raise ValueError("digest_mismatch")
                 inputs = {
-                    "locpot": ("windows", "max_range_ev", "surface"),
-                    "chgdiff": ("neutrality_tolerance_e",),
+                    "locpot": ("windows", "max_range_ev", "surface", "local_potential"),
+                    "chgdiff": ("neutrality_tolerance_e", "grid_policy"),
                     "bader": ("valence_e",),
                     "cohp": ("bond_label",),
                     "coop": ("bond_label",),
                 }.get(component, ())
                 params = config if component in ("locpot", "chgdiff") else spec
                 subset = {k: params[k] for k in inputs if k in params}
+                if component == "chgdiff" and "density_parts" in spec:
+                    subset["density_parts"] = spec["density_parts"]
                 if component in ("cohp", "coop"):
+                    if spectral:
+                        subset["spectra"] = True
                     subset.update(
                         {
                             k: config[k]
@@ -591,13 +658,23 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v3", component, before, context], compute)
+                    cache.get(["companion.v5", component, before, context], compute)
                     if cache
                     else compute()
                 )
                 unchanged(stamps)
                 hits += int(cache_activity.component_hit)
                 record.update(extra)
+                if component in ("bader", "ddec") and "charge_tolerance_e" in config:
+                    if component == "bader":
+                        if src.get("electrons") is None or "bader_total_e" not in extra:
+                            raise ValueError("incomplete_electron_accounting")
+                        residual = extra["bader_total_e"] - src["electrons"]
+                    else:
+                        residual = extra["ddec_sum_e"]
+                    record[component + "_residual_e"] = residual
+                    if abs(residual) > config["charge_tolerance_e"]:
+                        raise ValueError("charge_partition_residual_exceeded")
                 if any(v is None for v in values.values()):
                     record["issues"][component] = (
                         "charge_residual_exceeds_tolerance"
@@ -625,14 +702,33 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         return key, row, record, meta, hits
 
     pairs = zip(matrix["provenance"], matrix["values"], strict=True)
+    if spectral:
+        from servers.electronic_spectral_export import spectra
+
+        consume, finish = spectra(config, base, sources)
     for key, row, record, meta, reused_components in ordered_map(
-        enrich, pairs, config.get("workers", 1)
+        enrich, pairs, config.get("workers", 1), config.get("chunk_size")
     ):
+        if spectral:
+            consume(key, record)
         rows.append(row)
         audit[key] = record
         metadata[key] = meta
         hits += reused_components
     blockers = list(export["blockers"])
+    survey = None
+    spectrum = finish() if spectral else None
+    if not clean_run and (
+        spectral or "dos_windows" in config or any("context" in f for f in config["files"].values())
+    ):
+        from servers.electronic_survey import survey_windows
+
+        survey = survey_windows(root, config, batch, base, sources, audit, FILES)
+        blockers.extend(survey["blockers"])
+        if survey["context_conflict"]:
+            for m in [matrix, *(g["feature_matrix"] for g in base.get("comparable_subsets", []))]:
+                m["ml_export"].update(csv=None, sha256=None, status="blocked")
+                m["ml_export"]["blockers"].append("incompatible_sample_context")
     for key, record in audit.items():
         if record["issues"]:
             blockers.append(f"{key}:component_failure")
@@ -684,6 +780,14 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         "csv_available": bool(content),
     }
     extra = {}
+    if spectrum is not None:
+        extra["spectra"] = spectrum
+        summary["spectra"] = {k: spectrum[k] for k in ("issues", "total", "next_offset")}
+        if spectrum["issues"] and status == "ok":
+            status = "partial"
+    if survey is not None:
+        summary["survey"] = survey["summary"]
+        extra["survey"] = survey
     if pairing:
         from servers.electronic_pairs import compare
 
@@ -758,7 +862,11 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             source_hash = (
                 audit[key]["source_sha256"]
                 if component in ("dos", "bands", "occupied")
-                else audit[key]["hashes"].get(FILES[component][0])
+                else audit[key]["hashes"].get(
+                    "CHGCAR"
+                    if component == "chgdiff" and "density_files" in audit[key]
+                    else FILES[component][0]
+                )
             )
             writer.writerow(
                 [
@@ -783,7 +891,14 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     json.dumps(bond_data.get("translation")),
                     audit[key]["source_sha256"],
                     json.dumps(
-                        {f: audit[key]["hashes"].get(f) for f in FILES.get(component, ())},
+                        {
+                            f: audit[key]["hashes"].get(f)
+                            for f in (
+                                audit[key].get("density_files", FILES["chgdiff"])
+                                if component == "chgdiff"
+                                else FILES.get(component, ())
+                            )
+                        },
                         sort_keys=True,
                     ),
                     audit[key]["fermi_ev"],
@@ -823,8 +938,37 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "integral_tolerance": config.get("integral_tolerance"),
             "occupied": "integral from window lower bound to E_F, zero-temperature step approximation",
             "surface": config.get("surface"),
+            "grid_policy": config.get("grid_policy", "exact"),
+            "charge_tolerance_e": config.get("charge_tolerance_e"),
+            "moment_threshold_mu_b": config.get("moment_threshold_mu_b"),
             "neutrality_tolerance_e": config.get("neutrality_tolerance_e"),
         },
     }
     json.dumps(dataset, allow_nan=False)
+    if batch.get("comparable_subsets") and not clean_run:
+        from servers.electronic_survey import dataset_groups
+
+        groups = []
+        extra["dataset_subsets"] = groups
+        if not content:
+            for members in dataset_groups(base, config, batch, survey, audit, missing):
+                if len(members) == len(batch["samples"]):
+                    continue
+                files = {
+                    s["id"]: config["files"][s["id"]] for s in members if s["id"] in config["files"]
+                }
+                part = material_dataset(
+                    root,
+                    dict(batch, samples=members, comparable_subsets=False),
+                    dict(config, files=files, incremental=True),
+                    cache=cache,
+                )
+                if part["dataset"]["csv"]:
+                    groups.append(
+                        {
+                            k: part[k]
+                            for k in ("feature_matrix", "dataset", "adsorption_study")
+                            if k in part
+                        }
+                    )
     return {**base, **extra, "status": status, "dataset_summary": summary, "dataset": dataset}

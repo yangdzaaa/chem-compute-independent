@@ -235,6 +235,13 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "density_parts":{"type":"array","minItems":2,"maxItems":16,"items":object_schema({
+                "file":{"type":"string","pattern":"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$"},
+                "atoms":{"type":"array","uniqueItems":True,"minItems":1,"items":{"type":"integer","minimum":1}}},["file","atoms"]),"description":"Subtract mapped frozen CHGCAR fragments from CHGCAR in this directory. Atoms are one-based in the combined structure."},
+            "context": object_schema(
+                {"material_id": identity, "facet": identity, "magnetic_state": identity},
+                ["material_id", "facet", "magnetic_state"],
+            ),
             "pair": object_schema(
                 {
                     "directory": identity,
@@ -316,6 +323,27 @@ def dataset_schema():
                 },
             },
             "windows": object_schema({"lower": window, "upper": window}, ["lower", "upper"]),
+            "dos_windows": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 12,
+                "uniqueItems": True,
+                "items": object_schema(
+                    {
+                        "reference": {
+                            "type": "string",
+                            "enum": ["fermi", "vacuum_lower", "vacuum_upper"],
+                        },
+                        "window_ev": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                    },
+                    ["reference", "window_ev"],
+                ),
+            },
             "surface": object_schema(
                 {
                     "origin_c": {"type": "number", "minimum": 0, "maximum": 1},
@@ -345,7 +373,41 @@ def dataset_schema():
                 ["features"],
             ),
             "max_range_ev": {"type": "number", "minimum": 0},
+            "spectra": object_schema(
+                {
+                    "polarization": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {"type": "number"},
+                    },
+                    "response": identity,
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20000},
+                }
+            ),
+            "grid_policy": {"type": "string", "enum": ["exact", "periodic_fourier"]},
+            "local_potential": {
+                "type": "boolean",
+                "description": "Include trilinear mean LOCPOT minus XML Fermi at each projected site.",
+            },
+            "charge_tolerance_e": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Check Bader basin plus vacuum versus NELECT, and DDEC sum for neutral cells.",
+            },
+            "moment_threshold_mu_b": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Minimum absolute local moment to count as ordered in the collinear site pattern.",
+            },
             "workers": {"type": "integer", "minimum": 1, "maximum": 4},
+            "chunk_size": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32,
+                "description": "Upper bound on queued sample parses in each phase. Does not change matrix order.",
+            },
             "incremental": {
                 "type": "boolean",
                 "description": "Reuse same-process local file checks by device, inode, size, mtime and ctime. Disable to rehash all inputs.",

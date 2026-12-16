@@ -36,14 +36,16 @@ def digest_at(path, stamp):
     return result
 
 
-def ordered_map(func, items, workers):
+def ordered_map(func, items, workers, chunk_size=None):
     if workers == 1:
         yield from map(func, items)
     else:
         from concurrent.futures import ThreadPoolExecutor
+        from itertools import batched
 
         with ThreadPoolExecutor(max_workers=min(workers, 4)) as pool:
-            yield from pool.map(func, items)
+            for block in batched(items, chunk_size or workers):
+                yield from pool.map(func, block)
 
 
 def verified_file(root, sample, limit=128_000_000, *, incremental=False):
@@ -129,7 +131,12 @@ def sample_rows(root, sample, options, *, verified=None):
     path, stamp = verified or verified_file(root, sample)
     if path.suffix.lower() != ".xml":
         raise ValueError("vasprun_xml_required")
-    run = dos._load_vasprun(path)
+    if options.get("survey"):
+        from chem_compute_vasp.electronic_bands import read_site_dos
+
+        run = read_site_dos(path, sample, options["selections"])
+    else:
+        run = dos._load_vasprun(path)
     unchanged([(path, stamp)])
     params = run.parameters
     if params.get("LSORBIT") or params.get("LNONCOLLINEAR"):
@@ -235,7 +242,7 @@ def sample_rows(root, sample, options, *, verified=None):
             if options.get("occupied"):
                 lo, hi = options["window_ev"]
                 row["occupied_states"] = moments(x, y, [lo, 0])[0] if lo < 0 <= hi else None
-            if options.get("curves"):
+            if options.get("curves") or options.get("survey"):
                 info["energy_ev"] = x.tolist()
                 row["density_states_per_ev"] = y.tolist()
             rows.append(row)
@@ -553,6 +560,8 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                 )
                 recipe = {k: options[k] for k in ("window_ev", "near_fermi_ev", "selections")}
                 recipe["occupied"] = options.get("occupied", False)
+                if options.get("survey"):
+                    recipe["survey"] = True
                 if options.get("grid_check"):
                     recipe["grid_check"] = True
                 if options.get("energy"):
@@ -578,12 +587,14 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
         except Exception as exc:
             return None, None, {**sample, "reason": str(exc)[:300], "type": type(exc).__name__}
 
-    for info, records, error in ordered_map(load_one, samples, options.get("workers", 1)):
+    for info, records, error in ordered_map(
+        load_one, samples, options.get("workers", 1), options.get("chunk_size")
+    ):
         if error:
             errors.append(error)
             continue
         points += sum(len(r.get("density_states_per_ev", ())) for r in records)
-        if points > 100000:
+        if points > 100000 and options.get("curves"):
             raise ValueError("curve_limit_reduce_batch_or_disable_curves")
         sources.append(info)
         rows.extend(records)
