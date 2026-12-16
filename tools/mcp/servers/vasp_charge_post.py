@@ -95,7 +95,7 @@ def _compare_soc(root: Path, labels: list[str], axes: JsonDict | None = None) ->
                 raise ValueError("soc_axis_readback_mismatch")
             if settings is not None and signature != settings:
                 raise ValueError("soc_inputs_differ_beyond_saxis")
-            if any(abs(sum(a * b for a, b in zip(axis, other, strict=True))) > 1 - 1e-8 for other in axes):
+            if any(sum(a * b for a, b in zip(axis, other, strict=True)) > 1 - 1e-8 for other in axes):
                 raise ValueError("duplicate_saxis")
             settings = signature
             axes.append(axis)
