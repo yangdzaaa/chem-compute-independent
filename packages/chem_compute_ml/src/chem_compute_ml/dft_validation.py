@@ -214,6 +214,15 @@ def compare_frame(row):
             }
         part = result["groups"]["adsorbate"]
         signs = [v["net_normal_sign_correct"] for v in (part, part["active"])]
+        for detail in result.get("rigid_groups", {}).values():
+            for basis in ("raw", "active"):
+                entry = detail[basis]
+                model_normal = entry["ml"]["normal_ev_per_angstrom"]
+                reference_normal = entry["dft"]["normal_ev_per_angstrom"]
+                comparable = min(abs(model_normal), abs(reference_normal)) > threshold
+                sign = (model_normal > 0) == (reference_normal > 0) if comparable else None
+                entry["net_normal_sign_correct"] = sign
+                signs.append(sign)
         result["height_review"] = (
             "retain_alternatives"
             if False in signs
@@ -235,6 +244,9 @@ def _rigid_comparison(atoms, indices, normal, forces, surface):
         return dict(
             normal_ev_per_angstrom=values["normal"], lateral_ev_per_angstrom=values["parallel"],
             torque_ev=values["torque_eV"], internal_max_ev_per_angstrom=values["internal_max"],
+            internal_net_residual_ev_per_angstrom=values["residual_force"],
+            internal_torque_residual_ev=values["residual_torque"],
+            reconstruction_max_ev_per_angstrom=values["reconstruction_max"],
         )
 
     result = {}
@@ -520,6 +532,10 @@ def screening(data):
         inclusion = {r["candidate_id"]: (r["inclusion_probability"], r["sampled"]) for r in rows}
         for row in design["pool"]:
             row["inclusion_probability"], row["sampled"] = inclusion[row["candidate_id"]]
+    elif "draw" not in data and any("inclusion_probability" in row for row in rows):
+        probabilities = {row["candidate_id"]: row.get("inclusion_probability") for row in rows}
+        for row in design["pool"]:
+            row["inclusion_probability"] = probabilities[row["candidate_id"]]
     budgets = data.get("budget_comparison")
     if budgets is not None:
         design["budget_comparison"] = budgets

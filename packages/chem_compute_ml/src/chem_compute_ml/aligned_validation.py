@@ -123,6 +123,7 @@ def plan_branches(plan):
 
     origins = []
     structures = []
+    shared_endpoints = []
     ids = set()
     partitions = {}
     held = plan["holdout_metals"]
@@ -344,6 +345,16 @@ def plan_branches(plan):
                 row["endpoint_evidence"].update(
                     trajectory_branch_disagreement=True, retain_as_alternative=True,
                 )
+        by_structure = defaultdict(list)
+        for row in endpoints:
+            by_structure[row["structure_sha256"]].append(row)
+        for structure, branches in by_structure.items():
+            if len(branches) > 1:
+                shared_endpoints.append(dict(
+                    pair_id=pid, structure_sha256=structure,
+                    branch_indices=[row["index"] for row in branches],
+                    identities=[row["identity"] for row in branches],
+                ))
     paired = dict(origins=origins, holdout_metals=held, runs=[])
     from collections import Counter
 
@@ -474,6 +485,7 @@ def plan_branches(plan):
             arm: dict(Counter(r["status"] for r in structures if r["arm"] == arm)) for arm in "ABC"
         },
         endpoint_counts=dict(Counter(r["identity"] for r in structures if "identity" in r)),
+        shared_endpoints=shared_endpoints,
         generalization_verified=False,
     )
 
@@ -872,6 +884,15 @@ def summarize(aligned, rows, compact):
                             net_error=v["net_normal_error"],
                         )
                     )
+        for fragment, bases in r.get("rigid_groups", {}).items():
+            for basis, part in bases.items():
+                if part["net_normal_sign_correct"] is False:
+                    conflicts.append(dict(
+                        candidate_id=r["candidate_id"], comparison_group=r["comparison_group"],
+                        weight_ref=r["weight_ref"], fragment=fragment, basis=basis,
+                        net_error=part["ml"]["normal_ev_per_angstrom"]
+                        - part["dft"]["normal_ev_per_angstrom"],
+                    ))
     comparisons = []
     for (group, key), items in heights.items():
         signatures = {
