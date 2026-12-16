@@ -825,7 +825,9 @@ def _downhill(report, spec, images, peak, mask, energies):
             results[side].update(status="review", barrier_ev=energies[peak]-energy,
                                  residual_ev=energy-energies[endpoint])
         except (ValueError, OSError, IndexError, StopIteration, RuntimeError) as exc:
-            results[side].update(reason=str(exc) or "missing_frame", retry_from_segment=len(rows))
+            results[side].update(reason=str(exc) or "missing_frame",
+                                 retry_from_segment=min(len(rows), len(spec[side])-1),
+                                 segment_index_base=0)
     report["downhill"] = results
     failed = [side for side,row in results.items() if row["status"] != "review"]
     if failed:

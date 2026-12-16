@@ -485,6 +485,25 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         final.write_text(pos.replace("9.8 0 0\n5 5 5", "5 5 5\n9.8 0 0"))
         assert review()["status"] == "blocked"
         final.write_text(pos)
+        import shutil
+
+        restart = tmp_path/"reverse-restart"
+        shutil.copytree(directory,restart)
+        first, _ = original.split("Iteration 2")
+        (directory/"OUTCAR").write_text(first+"General timing and accounting informations\n")
+        final.write_bytes((directory/"POSCAR").read_bytes())
+        correction["direction"]["downhill"]["reverse"].append(str(restart))
+        assert review()["downhill_relaxations_verified"]
+        (restart/"OUTCAR").write_text(original.replace("TOTEN = -9.", "TOTEN = -8.",1))
+        broken = review()["downhill"]
+        assert broken["reverse"]["reason"] == "restart_energy_mismatch"
+        assert broken["forward"]["status"] == "review"
+        (restart/"OUTCAR").write_text(original.replace("reached required accuracy",""))
+        assert review()["downhill"]["reverse"]["retry_from_segment"] == 1
+        (restart/"OUTCAR").write_text(original)
+        (restart/"POSCAR").write_text((restart/"POSCAR").read_text().replace(
+            "Cartesian","Selective Dynamics\nCartesian").replace("0 0\n5 5 5","0 0 F T T\n5 5 5 T T T"))
+        assert review()["status"] == "blocked"
         del correction["direction"]["downhill"]
         assert rates["forward_s_inv"] / rates["reverse_s_inv"] == pytest.approx(
             __import__("math").exp(-.2 / (8.617333262145e-5 * 300)))
