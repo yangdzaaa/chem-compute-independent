@@ -293,6 +293,36 @@ class Analysis(Input):
 
 
 def checked_runs(data):
+    request = dict(data)
+    expected = request.pop("input_sha256", None)
+    runs, source = _checked_runs(request)
+    source["input_identity_checked"] = False
+    if expected is not None:
+        paths = [runs[0].topology, *(p for run in runs for p in run.paths)]
+        if (
+            not isinstance(expected, dict)
+            or len(paths) != len(expected)
+            or set(paths) != set(expected)
+        ):
+            raise ValueError("incomplete_input_sha256")
+        seen = set()
+        for name in paths:
+            try:
+                path = Path(name)
+                if not path.is_file():
+                    raise ValueError("missing_md_input")
+                with path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            except OSError as exc:
+                raise ValueError("unreadable_md_input") from exc
+            if digest != expected[name] or digest in seen:
+                raise ValueError("changed_or_duplicated_md_input")
+            seen.add(digest)
+        source.update(input_identity_checked=True, input_sha256=expected)
+    return runs, source
+
+
+def _checked_runs(data):
     """Keep the common topology and independent trajectory origins separate."""
     if (
         not isinstance(data, dict)
