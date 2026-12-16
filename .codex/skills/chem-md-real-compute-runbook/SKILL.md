@@ -143,7 +143,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 要比较不同时窗，在同一密度请求和旧状态上加 `elapsed_window_ps=[3,5]`。两端须位于该副本实际观测区间，时间单位为 ps。返回 `elapsed_window` 中的 C/N 均值、已启用的联合矩和电荷。区间内按前一完整观测积分，区间端点跨越的采样间隔按实际重叠时长裁切。已有检查点间的积分直接相减，交界重读量见 `decoded_frames` 和 `replayed_segments`。需要重算的重叠边界仍按原轨迹验证。桥接使用完整分析的原始逐块输出。
 
-多区间用 `elapsed_windows_ps=[[3.3,4.9],[3,5]]`，一次最多 16 个。短窗可按段分别定位，包括延伸到下一段开头的边界窗口。较宽窗口继续利用检查点，`elapsed_windows.windows` 按请求顺序返回。多个副本比较同一时窗时，先从 `common_observed_time_range_ps` 取交集，随后显式提交选定区间。没有正长度交集时该字段留空。超出任一副本观测范围的区间会报错。
+多区间用 `elapsed_windows_ps=[[3.3,4.9],[3,5]]`，一次最多 16 个。短窗可按段分别定位，包括延伸到下一段开头的边界窗口。同段相隔较远的短窗分别定位，接近或重叠的窗口共享读取。较宽窗口继续利用检查点，`elapsed_windows.windows` 按请求顺序返回。多个副本比较同一时窗时，先从 `common_observed_time_range_ps` 取交集，随后显式提交选定区间。没有正长度交集时该字段留空。超出任一副本观测范围的区间会报错。
 
 已封闭段的时窗回读按原生连续批读取，`native_batch_reads` 是批次数。若所有端点同处一个足够长的段且离段首较远，封闭段直接对时间记录做二分定位，开放段在已核对字节水位内利用稀疏位置二分定位，再从相邻观测开始积分。`time_search_reads` 和后续读取的帧都计入 `decoded_frames`。文件格式索引的字节扫描有额外成本，跨段查询继续利用边界检查点。`extract` 可重复指定相同帧号，同一页内只读取一次，回包仍保留请求的顺序和重复项。
 

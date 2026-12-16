@@ -8,6 +8,9 @@ import numpy as np
 
 FRAME_ANCHOR_INTERVAL = 128
 MAX_FRAME_ANCHORS = 8192
+XDR_MAGIC = {".xtc": (1995).to_bytes(4, "big"), ".trr": (1993).to_bytes(4, "big")}
+TRR_VERSION = struct.pack(">ii12s", 13, 12, b"GMX_trn_file")
+TRR_LAYOUT = struct.Struct(">11i")
 
 
 def advance_digest(raw, digest, stop):
@@ -20,10 +23,9 @@ def advance_digest(raw, digest, stop):
 
 def xdr_record_end(raw, pos, suffix, remaining, atoms):
     """Validate the size and coordinate layout before decoding a growing record."""
-    magic = {".xtc": 1995, ".trr": 1993}[suffix].to_bytes(4, "big")
     raw.seek(pos)
     header = raw.read(min(remaining, 92))
-    if not magic.startswith(header[:4]):
+    if not XDR_MAGIC[suffix].startswith(header[:4]):
         raise ValueError(f"invalid {suffix} frame header at byte {pos}")
     if suffix == ".xtc":
         if len(header) < 56:
@@ -44,10 +46,10 @@ def xdr_record_end(raw, pos, suffix, remaining, atoms):
     else:
         if len(header) < 76:
             return None
-        if header[4:24] != struct.pack(">ii12s", 13, 12, b"GMX_trn_file"):
+        if header[4:24] != TRR_VERSION:
             raise ValueError(f"invalid TRR version header at byte {pos}")
         ir, energy, box, virial, pressure, topology, sym, coords, vel, force, natoms = (
-            struct.unpack_from(">11i", header, 24)
+            TRR_LAYOUT.unpack_from(header, 24)
         )
         precision = box // 9
         if natoms != atoms:
@@ -66,6 +68,26 @@ def xdr_record_end(raw, pos, suffix, remaining, atoms):
             raise ValueError(f"invalid TRR coordinate record at byte {pos}")
         size = 76 + 2 * precision + box + virial + pressure + coords + vel + force
     return pos + size if size <= remaining else None
+
+
+def _validate_time_batch(times, steps, previous, last, dt, max_interval, step_interval):
+    observed_times = times if previous is None else np.r_[previous, times]
+    delta = np.diff(observed_times)
+    if len(delta):
+        if dt is None:
+            dt = float(delta[0])
+        tolerance = np.maximum(1e-7, 2 * np.spacing(np.abs(observed_times[1:]).astype(np.float32)))
+        allowed = (
+            delta <= max_interval + tolerance
+            if max_interval is not None
+            else np.isclose(delta, dt, atol=tolerance)
+        )
+        if np.any(delta <= 0) or not np.all(allowed):
+            raise ValueError("time gap in growing trajectory")
+        observed_steps = steps if last is None else np.r_[last, steps]
+        if step_interval and np.any(np.diff(observed_steps) != step_interval):
+            raise ValueError("step gap in growing trajectory")
+    return float(times[-1]), int(steps[-1]), dt
 
 
 def growing_blocks(
@@ -99,6 +121,22 @@ def growing_blocks(
         raise ValueError("trajectory prefix truncated")
     digest = hashlib.sha256() if prefix_digest is None else prefix_digest
     previous, dt, last = old.get("time"), state.get("interval"), state.get("last_step")
+    size = min(chunk, max(1, 500000 // atoms))
+
+    def checked_batch(frames):
+        nonlocal previous, last, dt
+        batch = tuple(map(np.asarray, zip(*frames, strict=True)))
+        previous, last, dt = _validate_time_batch(
+            batch[1],
+            batch[2],
+            previous,
+            last,
+            dt,
+            max_interval_ps,
+            interval,
+        )
+        return batch
+
     with p.open("rb") as raw, p.open("rb") as headers:
         if prefix_digest is None:
             advance_digest(raw, digest, pos)
@@ -141,27 +179,13 @@ def growing_blocks(
                 ) < MAX_FRAME_ANCHORS:
                     anchors.append([index, pos])
                 index += 1
-                if previous is not None:
-                    delta = frame.time - previous
-                    if dt is None:
-                        dt = delta
-                    tolerance = max(1e-7, 2 * float(np.spacing(np.float32(abs(frame.time)))))
-                    valid = (
-                        delta <= max_interval_ps + tolerance
-                        if max_interval_ps is not None
-                        else np.isclose(delta, dt, atol=tolerance)
-                    )
-                    if delta <= 0 or not valid:
-                        raise ValueError("time gap in growing trajectory")
-                    if interval and frame.step - last != interval:
-                        raise ValueError("step gap in growing trajectory")
-                previous, last, pos = frame.time, frame.step, end
+                pos = end
                 frames.append((frame.x, frame.time, frame.step, frame.box))
-                if len(frames) >= min(chunk, max(1, 500000 // atoms)):
-                    yield tuple(map(np.asarray, zip(*frames, strict=True)))
+                if len(frames) >= size:
+                    yield checked_batch(frames)
                     frames = []
             if frames:
-                yield tuple(map(np.asarray, zip(*frames, strict=True)))
+                yield checked_batch(frames)
         advance_digest(raw, digest, pos)
     if target is not None and (last != target or pos != limit):
         raise ValueError("incomplete production or pending tail")

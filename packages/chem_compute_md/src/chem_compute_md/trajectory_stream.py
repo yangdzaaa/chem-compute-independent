@@ -695,11 +695,10 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 source.close()
             offset += count
 
-    integrals = {}
     segment_ends = [row[-1] for row in history]
-    queries = {}
-    origins = []
-    for left, right in windows:
+    local_queries = {}
+    global_queries = []
+    for i, (left, right) in enumerate(windows):
         segment = bisect_left(segment_ends, left)
         _, _, size, first, end = history[segment]
         limit = end
@@ -708,38 +707,47 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
             limit = next_first + (next_end - next_first) / 8
         # A nearby endpoint can cancel the earlier integral cheaply. Keep wider
         # intervals on global checkpoint differences.
-        origin = (
-            segment
-            if size >= 512 and first + (end - first) / 8 <= left and right <= limit
-            else None
-        )
-        origins.append(origin)
-        queries.setdefault(origin, set()).update((left, right))
-    for origin, points in queries.items():
-        target = integrals[origin] = {}
-        stops = sorted(points)
-        if origin is not None:
-            prefix(origin, stops, target, left_time=stops[0])
+        if size >= 512 and first + (end - first) / 8 <= left and right <= limit:
+            local_queries.setdefault(segment, []).append((left, right, i))
+        else:
+            global_queries.append((left, right, i))
+    global_integrals = {}
+    integrals = [global_integrals] * len(windows)
+    for segment, query in local_queries.items():
+        _, _, count, first, end = history[segment]
+        # A fresh seek costs less than decoding a gap larger than two typical batches.
+        max_gap = 256 * (end - first) / (count - 1)
+        groups = []
+        rightmost = -np.inf
+        for left, right, i in sorted(query):
+            if left - rightmost > max_gap:
+                groups.append([])
+            groups[-1].append((left, right, i))
+            rightmost = max(right, rightmost)
+        for group in groups:
+            target = {}
+            stops = sorted({point for left, right, _ in group for point in (left, right)})
+            prefix(segment, stops, target, left_time=stops[0])
+            for _, _, i in group:
+                integrals[i] = target
+    by_checkpoint = {}
+    for stop in sorted({point for left, right, _ in global_queries for point in (left, right)}):
+        if stop == full["last_time"]:
+            global_integrals[stop] = {
+                key: summary[key]["integral"]
+                for key in ("elapsed", "joint", "charge", "contact")
+                if key in summary
+            }
+            if rdf:
+                global_integrals[stop]["rdf"] = summary["observables"]["rdf_elapsed"]["integral"]
             continue
-        by_checkpoint = {}
-        for stop in stops:
-            if stop == full["last_time"]:
-                target[stop] = {
-                    key: summary[key]["integral"]
-                    for key in ("elapsed", "joint", "charge", "contact")
-                    if key in summary
-                }
-                if rdf:
-                    target[stop]["rdf"] = summary["observables"]["rdf_elapsed"]["integral"]
-                continue
-            nearest = bisect_right(boundary_times, stop) - 1
-            start = boundary_indices[nearest] if nearest >= 0 else 0
-            by_checkpoint.setdefault(start, []).append(stop)
-        for start, query in by_checkpoint.items():
-            prefix(start, query, target)
+        nearest = bisect_right(boundary_times, stop) - 1
+        start = boundary_indices[nearest] if nearest >= 0 else 0
+        by_checkpoint.setdefault(start, []).append(stop)
+    for start, query in by_checkpoint.items():
+        prefix(start, query, global_integrals)
     results = []
-    for (left, right), origin in zip(windows, origins, strict=True):
-        bounds = integrals[origin]
+    for (left, right), bounds in zip(windows, integrals, strict=True):
         differences = {
             key: np.asarray(end) - np.asarray(bounds[left][key])
             for key, end in bounds[right].items()

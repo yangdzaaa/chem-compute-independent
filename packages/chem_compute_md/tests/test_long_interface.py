@@ -327,7 +327,7 @@ def test_batch_windows_seek_to_each_local_segment(series, growing):
         resume_state=cold["resume_state"],
         elapsed_windows_ps=windows,
     )["elapsed_windows"]
-    assert query["decoded_frames"] < 900
+    assert query["decoded_frames"] < 600
     assert query["replayed_segments"] == [0, 1]
     assert query["windows"][0] == query["windows"][-1]
     times = np.arange(8192) * 0.25
