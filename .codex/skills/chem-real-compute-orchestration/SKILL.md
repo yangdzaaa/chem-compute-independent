@@ -831,6 +831,10 @@ For an eligible local read, `chem_compute_call_tool` also accepts `text_mode="su
 
 On a client deadline, send MCP `notifications/cancelled` for the outstanding local read if the client supports it. An already running synchronous read may finish its cleanup. Retry the affected read through the same tool after reconnecting. Cluster jobs have their own cancellation workflow and are outside this local batch path.
 
+If an execution row reports `domain_catalog_unavailable`, use its `next_call` to refresh and verify the selected tool before retrying those rows.
+
+Check `execution_reuse_available` in the exact definition. Set `reuse_execution=true` for POSIX local batches of inline `vasp_kpoints_plan` or `md_analysis_diffusion_from_msd` calls in assist or reproducible mode. This opts into reuse under the current project and evidence root. Each item passes current argument validation and authorization. A cache hit has a fresh `run_id`, `execution_reused=true`, and `handler_executed=false`. Use `result_versions` independently to track reply bodies. Omit `fields` to recover all diagnostics. Set `reuse_execution=false` to run the handler again. The KPOINTS plan gives the requested mesh and shift. MSD diagnostics preserve the declared units, fit window and limitations. Scientific qualification requires evidence from the underlying calculation.
+
 For VASP live parsing, batches can resume with `incremental=true` and `persistent_cursor=true`. Send each path's last `observation_version` as `if_observation_version`. If the router rejects a combination with `result_versions` or `known_result_versions`, omit both router options and retry. Persistent cursors track parser progress under `CHEM_COMPUTE_EVIDENCE_ROOT`. An unchanged observation alone cannot establish convergence.
 
 ```json mcp=vasp_kpoints_plan case=versioned-local-read-batch
@@ -845,6 +849,28 @@ For VASP live parsing, batches can resume with `incremental=true` and `persisten
   "max_workers": 2,
   "result_versions": true,
   "text_mode": "summary"
+}
+```
+
+```json mcp=md_analysis_diffusion_from_msd case=reusable-inline-msd
+{
+  "server": "md-analysis",
+  "tool": "md_analysis_diffusion_from_msd",
+  "arguments": {
+    "time": [0, 1, 2, 3, 4],
+    "dimensions": 3,
+    "time_unit": "ps",
+    "msd_unit": "angstrom^2",
+    "fit_start": 0,
+    "fit_end": 4
+  },
+  "batch": [
+    {"id": "first", "arguments": {"msd": [0, 1, 2, 3, 4]}},
+    {"id": "second", "arguments": {"msd": [0, 1, 2, 3, 4]}}
+  ],
+  "max_workers": 2,
+  "reuse_execution": true,
+  "result_versions": true
 }
 ```
 

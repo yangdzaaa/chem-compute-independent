@@ -101,6 +101,8 @@ def invoke_mcp_tool(
     server: str, requested_tool: str, tools: dict[str, ToolSpec], arguments: JsonDict,
     execution_mode: ExecutionMode | str | None = None,
     execution_binding: JsonDict | None = None,
+    *,
+    read_cache=None,
 ) -> JsonDict:
     request = _validate_invocation(server, requested_tool, tools, arguments, execution_mode)
     if isinstance(request, dict):
@@ -113,11 +115,24 @@ def invoke_mcp_tool(
     )
     if error is not None:
         return error
+    cached = False
+
+    def compute():
+        return _execute_invocation_handler(request, authority_receipt, lifecycle_state)
+
     try:
-        payload = _execute_invocation_handler(request, authority_receipt, lifecycle_state)
+        if (read_cache is not None and lifecycle_state is None and execution_binding is None
+                and request.effective_decision_context is None and authority_receipt is None
+                and not internal_execution_scope_active()):
+            payload, cached = read_cache.execute(request.arguments, compute)
+        else:
+            payload = compute()
     except Exception as exc:
         return _invocation_failure(request, exc, lifecycle_state)
-    return _complete_invocation(request, payload, lifecycle_state, binding_generated)
+    outcome = _complete_invocation(request, payload, lifecycle_state, binding_generated)
+    if cached:
+        outcome.update(handler_executed=False, execution_reused=True)
+    return outcome
 
 
 def _validate_invocation(server, requested_tool, tools, arguments, execution_mode):
@@ -185,7 +200,7 @@ def _validate_invocation(server, requested_tool, tools, arguments, execution_mod
         tool.input_schema
         if internal_execution_scope_active()
         else mcp_tool_input_schema(
-            server, tool, mode=execution_mode, arguments=validation_arguments
+            server, tool, mode=execution_mode, arguments=validation_arguments, copy_unmodified=False,
         )
     )
     # Inherited authority stays process-local for tools whose public schema

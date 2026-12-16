@@ -31,6 +31,7 @@ from mcp_discovery import suggest_compute_server as suggest_compute_server
 from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
 from mcp_operation_values import ordered_local_reads
 from mcp_profiles import LOCAL_BATCH_TOOLS
+from mcp_read_cache import LocalReadCache
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_results import mcp_invocation_envelope as mcp_invocation_envelope
 from mcp_schemas import normalize_tool_call_name as normalize_tool_call_name
@@ -145,15 +146,29 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
     workers = min(len(calls), arguments.get("max_workers", 1))
     base = {k: v for k, v in arguments.items() if k not in {"batch", "fields", "max_workers"}}
     base["execution_mode"] = mode.value
+    read_cache = (
+        LocalReadCache.open(server, tool, mode.value)
+        if arguments.get("reuse_execution") is True and "decision_context" not in arguments else None
+    )
+    # Every row uses the same registered definition, including when another
+    # client refreshes discovery during this batch.
+    catalog = _domain_catalog(server)
 
     def dispatch(kwargs):
-        reply = _dispatch_domain_call(dict(base, arguments=kwargs))
+        reply = _dispatch_domain_call(
+            dict(base, arguments=kwargs),
+            catalog=catalog,
+            read_cache=read_cache,
+        )
         if arguments.get("fields"):
             _select_fields(reply, arguments["fields"])
         return reply
 
-    for item, reply in zip(items, ordered_local_reads(dispatch, calls, workers), strict=True):
+    replies = ordered_local_reads(dispatch, calls, workers, shared_pool=True)
+    for item, reply in zip(items, replies, strict=True):
         row = {k: reply[k] for k in ("status", "handler_executed", "run_id", "result")}
+        if reply.get("execution_reused"):
+            row["execution_reused"] = True
         if reply["status"] != "ok" or reply["result_status"] != "ok":
             unsuccessful.append(item["id"])
             row.update(error=reply["error"], result_status=reply["result_status"])
@@ -185,7 +200,19 @@ def chem_compute_call_tool(arguments: JsonDict) -> JsonDict:
     return response
 
 
-def _dispatch_domain_call(arguments: JsonDict) -> JsonDict:
+def _domain_catalog(server: str) -> dict | None:
+    try:
+        return dispatch_tools(server, build_tools)
+    except (ImportError, FileNotFoundError):
+        return None
+
+
+_LOAD_CATALOG = object()
+
+
+def _dispatch_domain_call(
+    arguments: JsonDict, *, catalog=_LOAD_CATALOG, read_cache: LocalReadCache | None = None,
+) -> JsonDict:
     raw_server = raw_compute_server_name(arguments.get("server"))
     server = normalize_compute_server_name(arguments.get("server"))
     raw_tool = str(arguments.get("tool") or "").strip()
@@ -240,7 +267,22 @@ def _dispatch_domain_call(arguments: JsonDict) -> JsonDict:
             server_alias_used=raw_server if raw_server and raw_server != server else None,
             execution_mode=execution_mode.value,
         )
-    tools = dispatch_tools(server, build_tools)
+    tools = _domain_catalog(server) if catalog is _LOAD_CATALOG else catalog
+    if tools is None:
+        return mcp_invocation_envelope({
+            "requested_tool": raw_tool, "canonical_tool": None,
+            "compatibility_alias_used": False, "handler_executed": False,
+            "call_status": "error", "result_status": "failed", "payload": None,
+            "error": canonical_mcp_error(
+                code="domain_catalog_unavailable",
+                message="The domain catalog could not be loaded for execution.",
+                retryable=True,
+                details={"next_call": {
+                    "tool": "chem_compute_list_tools",
+                    "arguments": {"server": server, "tool": raw_tool, "detail": "full", "refresh": True},
+                }},
+            ),
+        }, server=server, requested_server=raw_server, execution_mode=execution_mode.value)
     effective_decision_context = arguments.get("decision_context")
     if effective_decision_context is None:
         effective_decision_context = active_decision_context()
@@ -307,6 +349,7 @@ def _dispatch_domain_call(arguments: JsonDict) -> JsonDict:
             arguments=target_arguments,
             execution_mode=execution_mode,
             execution_binding=execution_binding if isinstance(execution_binding, dict) else None,
+            **({"read_cache": read_cache} if read_cache is not None else {}),
         )
     return mcp_invocation_envelope(
         outcome,

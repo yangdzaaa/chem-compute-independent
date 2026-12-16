@@ -15,7 +15,7 @@ from chem_compute_core.execution_mode import (
 from chem_mcp_shared import JsonDict, ToolSpec
 from execution_authority import DECISION_CONTEXT_FIELDS, execution_authority_required
 from mcp_profiles import _DIRECT_SLURM_SUBMIT_TOOLS as _DIRECT_SLURM_SUBMIT_TOOLS
-from mcp_profiles import LOCAL_BATCH_TOOLS
+from mcp_profiles import LOCAL_BATCH_TOOLS, PURE_LOCAL_READS
 from mcp_profiles import MCP_DISCOVERY_DETAILS as MCP_DISCOVERY_DETAILS
 from mcp_profiles import MCP_DISCOVERY_STAGE_TOOLS as MCP_DISCOVERY_STAGE_TOOLS
 from mcp_profiles import (
@@ -391,13 +391,16 @@ def mcp_tool_discovery_row(
     detail: str = "full",
     copy_input: bool = True,
 ) -> JsonDict:
+    schema_mode = configured_execution_mode() if mode is None else normalize_execution_mode(mode)
     batch = {"local_batch": True} if tool.name in LOCAL_BATCH_TOOLS.get(server, ()) else {}
+    if schema_mode is not ExecutionMode.CONTROLLED and (server, tool.name) in PURE_LOCAL_READS:
+        batch["execution_reuse_available"] = True
     if detail in {"index", "summary"}:
         index = mcp_discovery_index_row(tool.name, tool.description)
         if detail == "index":
             return index
     input_schema = mcp_tool_input_schema(
-        server, tool, mode=configured_execution_mode() if mode is None else mode,
+        server, tool, mode=schema_mode,
         copy_unmodified=copy_input,
     )
     if detail == "input":
