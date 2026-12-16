@@ -87,10 +87,26 @@ Windows 使用 PowerShell 字面量参数。源码目录不完整时检查不会
 新安装在目标同级目录构建并核验文件，再发布到目标路径。普通副本的 `--overwrite`
 保留现有 `mcp-config.json`。遇到未登记的用户资源时停止替换并报告相对路径，可在新的
 同级目录安装后再检查旧资源。相同路径上的并发安装会返回 `install_in_progress`。
-同级隐藏锁文件可留在原处，进程退出即释放锁。候选复制、空间或校验失败时可在解决原因后重试。
-若断电或强制终止发生在普通覆盖安装的两个目录重命名之间，检查同级备份；有备份且
-原路径缺失时 `--overwrite` 返回 `install_recovery_required`，先把完整备份恢复到原路径。
-正在使用的旧进程及并发新会话使用下文不可变副本和 manager 原子指针完成升级。
+新启动器使用同级本地 SQLite 文件持有读锁，普通覆盖遇到运行中的会话会返回
+`install_runtime_in_use`。等会话正常退出后重试。首次从没有会话锁的旧版升级时，
+先确认旧会话已结束。需要同时保留旧、新会话时，使用下文的独立发行目录和 manager。
+隐藏锁文件可留在原处，进程退出后操作系统释放锁。候选复制、空间或校验失败时可修复后重试。
+
+若强制终止发生在普通覆盖安装的两次目录重命名之间，原路径可能缺失。
+`install_recovery_required` 的 `recovery_candidates` 会列出同级备份路径。
+选定已知副本后恢复原路径：
+
+```text
+python tools/codex_install.py recover --install-root "/absolute/path/to/chem-mcp" \
+  --backup "/absolute/path/to/.chem-mcp.backup-selected" --json
+```
+
+恢复会核验选定副本，仅在原路径空缺时还原，不会删除其他候选。
+如果新路径已经发布，先验证当前副本。成功回执的 `retained_backup_paths` 会列出遗留备份，
+可保留供核查。新启动器也会核对
+清单和启动器的发行标识，二者不一致时返回 `manifest_launcher_release_mismatch`。
+SQLite 锁用于本机文件系统，运行中的发行目录及其同级锁文件都需保留。
+[SQLite 回滚日志模式锁语义](https://www.sqlite.org/lockingv3.html)
 
 下文的环境目录是新机器布局示例。现有开发机使用已配置的 `main-py312`，无需另建同用途环境。
 
@@ -175,7 +191,9 @@ python /absolute/path/release/manage.py diagnose --release /absolute/path/releas
 python /absolute/path/release/manage.py activate --manager-root /absolute/path/manager --release /absolute/path/release --python /absolute/path/env/bin/python
 ```
 
-诊断逐项核对文件哈希，再在新进程检查运行依赖。启用时保存当前与上一发行的路径和解释器，并以独占锁保护原子指针切换。相同发行重复启用不改变回滚目标；损坏副本或异常链接被拒绝。下一次启动才使用新副本，已经运行的客户端需要重新载入。回滚会再次验证上一副本：
+诊断核对启动器及其发行标识，并由启动器在新进程校验完整文件清单及运行依赖。
+启用时记录当前与上一发行的路径和解释器，并以独占锁保护原子指针切换。重复启用同一发行保留回滚目标。
+下一次启动才使用新副本，已经运行的客户端继续从各自的发行目录加载。回滚会重新验证上一副本：
 
 `diagnose`、`activate`、`rollback` 的运行错误在 stdout 返回 JSON，字段包括稳定的
 `status`、`error_code` 和可行动的 `repair_hint`，错误时退出码为 2 且 stderr 不输出 traceback；
@@ -190,7 +208,7 @@ python /absolute/path/release/manage.py rollback --manager-root /absolute/path/m
 
 命令行的 `chem-compute project <action> --request /absolute/path/request.json [--manager-root /absolute/path/manager]` 使用同一已安装 MCP 项目入口，支持准备、提交、状态、回收、分析、列任务、取消、核查和恢复。未提供 flag 时也可用 `CHEM_COMPUTE_MANAGER_ROOT`；两者都未设置时采用上方平台默认与旧路径回退规则。便携副本也可直接运行 `python -I /absolute/path/manager/launch_active.py --cli project tasks --request /absolute/path/request.json`；JSON 中仍需明确项目范围，写入仍检查许可。`chem-compute run` 仅为开发模拟，不生成真实计算证据。
 
-持续验证脚本 `tools/portable_install_smoke.py` 用官方 MCP Python SDK 在隔离环境启动源码、迁移后的 `launch.py` 和 manager 入口。它比较全域工具与完整定义，解析并检查项目 Skill 的已标记 JSON，按测试代码明确选择本地示例调用。复用令牌同一部署跨进程验证，跨部署时重新取定义。切换和回滚时同时检查在用旧进程及新启动版本。测试只依赖构造输入。自动工作流配置了 macOS、Windows 和 Linux 的 Python 3.12、3.13、3.14，验收以对应 runner 的实际执行为准。 [MCP 2025-11-25 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [Python SDK 1.28](https://github.com/modelcontextprotocol/python-sdk/tree/v1.28.0)
+持续验证脚本 `tools/portable_install_smoke.py` 用官方 MCP Python SDK 在隔离环境启动源码、迁移后的 `launch.py` 和 manager 入口。它比较全域工具与完整定义，解析并绑定项目 Skill 的已标记 JSON，按测试代码明确选择本地示例调用。复用令牌同一部署跨进程验证，跨部署时重新取定义。切换和回滚时分别查询旧、新进程首次加载的域，记录实际版本和安装、验证、首查、切换、回滚耗时。`verify` 的 `runtime_sha256` 前 12 位对应新进程报告的运行版本后缀，`source_commit` 记录安装时的源码提交。测试使用构造输入。自动工作流配置了 macOS、Windows 和 Linux 的 Python 3.12、3.13、3.14，验收以对应 runner 的实际执行为准。 [MCP 2025-11-25 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [Python SDK 1.28](https://github.com/modelcontextprotocol/python-sdk/tree/v1.28.0)
 
 ## 项目和远程配置
 

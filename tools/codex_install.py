@@ -246,13 +246,28 @@ def install_project(
         install_function = installer.install_overwrite if overwrite else installer.install
         installed = Path(install_function(install_root))
     except Exception as exc:  # pragma: no cover - exact installer errors vary by platform
-        return {
+        result = {
             **report,
             "operation": "install",
             "status": "failed",
             "install_root": str(install_root.resolve()),
             "error": f"{type(exc).__name__}: {exc}",
         }
+        category = str(exc).split(":", 1)[0]
+        if category == "install_runtime_in_use":
+            result.update(
+                error_code=category,
+                repair_hint="当前副本有运行中的会话。等会话正常退出后重试。在线升级使用 manager 切换发行目录。",
+            )
+        elif category == "install_recovery_required":
+            result.update(
+                error_code=category,
+                recovery_candidates=[
+                    str(path) for path in installer.recovery_candidates(install_root.resolve())
+                ],
+                repair_hint="原路径缺失时选定可信备份。运行 recover --install-root <原路径> --backup <备份>。",
+            )
+        return result
 
     installed_requirements = installed / "requirements.txt"
     launch_argv = [sys.executable, "-I", str(installed / "launch.py")]
@@ -310,7 +325,24 @@ def install_project(
             "codex_config_changed": False,
         }
     )
+    if overwrite:
+        retained = installer.recovery_candidates(installed)
+        if retained:
+            result["retained_backup_paths"] = [str(path) for path in retained]
     return result
+
+
+def recover_install(install_root: Path, backup: Path) -> dict[str, Any]:
+    try:
+        restored = _load_installer(ROOT).recover_interrupted_install(install_root, backup)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return {"operation": "recover", "status": "failed", "error": str(exc)}
+    return {
+        "operation": "recover",
+        "status": "recovered",
+        "install_root": str(restored),
+        "codex_config_changed": False,
+    }
 
 
 def verify_install(install_root: Path) -> dict[str, Any]:
@@ -422,8 +454,16 @@ def verify_install(install_root: Path) -> dict[str, Any]:
         else "检查安装清单、文件哈希和运行依赖; 需要确认 Codex 握手时运行 portable_install_smoke.py.",
         "codex_config_changed": False,
     }
+    if payload["error_code"] in {
+        "manifest_launcher_release_mismatch", "portable_release_unavailable",
+    }:
+        payload["repair_hint"] = (
+            "核对当前入口与发行目录。升级完成后在新进程验证。若发行标识不同请从可信源重新安装。"
+        )
     if launcher is not None:
         payload["launcher"] = launcher
+        if launcher.get("affected_file"):
+            payload["affected_file"] = launcher["affected_file"]
     elif result.stdout.strip():
         payload["stdout"] = result.stdout.strip()
     if result.stderr.strip():
@@ -477,6 +517,11 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--install-root", type=Path, required=True)
     verify.add_argument("--json", action="store_true", dest="as_json")
 
+    recover = subparsers.add_parser("recover", help="从显式备份恢复缺失的安装目录")
+    recover.add_argument("--install-root", type=Path, required=True)
+    recover.add_argument("--backup", type=Path, required=True)
+    recover.add_argument("--json", action="store_true", dest="as_json")
+
     arguments = parser.parse_args(argv)
     if arguments.operation == "check":
         payload = build_check_report(arguments.source_root)
@@ -486,10 +531,12 @@ def main(argv: list[str] | None = None) -> int:
             arguments.source_root,
             overwrite=arguments.overwrite,
         )
+    elif arguments.operation == "recover":
+        payload = recover_install(arguments.install_root, arguments.backup)
     else:
         payload = verify_install(arguments.install_root)
     _emit(payload, arguments.as_json)
-    return 0 if payload["status"] in {"ready", "installed", "verified"} else 2
+    return 0 if payload["status"] in {"ready", "installed", "verified", "recovered"} else 2
 
 
 if __name__ == "__main__":

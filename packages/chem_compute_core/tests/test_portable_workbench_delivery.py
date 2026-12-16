@@ -107,9 +107,11 @@ def fixture_bundle(tmp_path):
     (package / "workbench_runtime.py").write_text(
         "import json, sys\nprint(json.dumps({'argv':sys.argv[1:]}))\n"
     )
-    (bundle / "launch.py").write_text(module.LAUNCHER)
+    release_id = "workbench-fixture"
+    (bundle / "launch.py").write_text(module.LAUNCHER.replace("@RELEASE_ID@", release_id))
     manifest = {
         "source_commit": "fixture",
+        "release_id": release_id,
         "files": {
             p.relative_to(bundle).as_posix(): {"sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
             for p in bundle.rglob("*")

@@ -7,17 +7,20 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
+RUNTIME_LOCK_SUFFIX = ".runtime-lock.sqlite3"
 WORKBENCH_ASSETS = (
     "analysis.html",
     "analysis.js",
@@ -33,15 +36,19 @@ WORKBENCH_ASSETS = (
     "vendor/3dmol/DEPENDENCY_LICENSES.txt",
 )
 LAUNCHER = """from pathlib import Path
+import contextlib
 import hashlib
 import json
 import os
 import runpy
+import sqlite3
 import stat
 import sys
 from functools import cache
 
 root = Path(__file__).resolve().parent
+runtime_lock_suffix = ".runtime-lock.sqlite3"
+expected_release_id = "@RELEASE_ID@"
 files_only = sys.argv[1:] == ["--verify-files"]
 verify_mode = files_only or sys.argv[1:] == ["--verify-install"]
 
@@ -68,7 +75,8 @@ try:
     manifest_path = root / "install-manifest.json"
     if manifest_path.is_symlink():
         fail("manifest_unsafe_path")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_raw = manifest_path.read_bytes()
+    manifest = json.loads(manifest_raw)
 except FileNotFoundError:
     fail("manifest_missing")
 except (OSError, UnicodeError, json.JSONDecodeError):
@@ -89,8 +97,38 @@ if "schema_version" in manifest:
         fail("manifest_source_tree_dirty_invalid")
 if not isinstance(files, dict) or not files or "launch.py" not in files:
     fail("manifest_invalid_file_manifest", manifest_verified=True)
+if manifest.get("release_id") != expected_release_id:
+    fail("manifest_launcher_release_mismatch")
+
+# A read transaction excludes a cooperating installer until this server exits.
+lock_path = root.with_name("." + root.name + runtime_lock_suffix)
+if not verify_mode or (not files_only and lock_path.exists()):
+    try:
+        if lock_path.is_symlink():
+            raise ValueError("runtime lock symlink")
+        # New installs pre-create the guard. A relocated copy may need its own guard.
+        if not lock_path.is_file():
+            with contextlib.closing(sqlite3.connect(lock_path, timeout=3, isolation_level=None)) as setup:
+                setup.execute("CREATE TABLE IF NOT EXISTS release_guard (id INTEGER)")
+        runtime_lock = sqlite3.connect(
+            lock_path.as_uri() + "?mode=ro", uri=True, timeout=0, isolation_level=None
+        )
+        runtime_lock.execute("BEGIN")
+        if runtime_lock.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+            raise ValueError("unexpected runtime guard journal mode")
+        runtime_lock.execute("SELECT id FROM release_guard").fetchone()
+        if manifest_path.read_bytes() != manifest_raw:
+            raise ValueError("release changed during startup")
+    except (OSError, sqlite3.Error, ValueError):
+        if verify_mode:
+            fail("portable_release_unavailable", manifest_verified=True)
+        raise SystemExit(
+            "portable_release_unavailable: installation changed or is being upgraded; "
+            "retry launch, run verify, or use the manager entrypoint for live upgrades"
+        ) from None
 
 runtime_files = {}
+hash_buffer = memoryview(bytearray(256 * 1024))
 @cache
 def safe_parent(path):
     return path.resolve(strict=True) == path
@@ -108,11 +146,14 @@ for relative, expected in files.items():
             and safe_parent(path.parent)
         )
         if safe_path:
-            with path.open("rb") as handle:
+            with path.open("rb", buffering=0) as handle:
                 size = os.fstat(handle.fileno()).st_size
-                matches = size == expected.get("bytes", size) and (
-                    hashlib.file_digest(handle, "sha256").hexdigest() == expected["sha256"]
-                )
+                matches = size == expected.get("bytes", size)
+                if matches:
+                    digest = hashlib.sha256()
+                    while count := handle.readinto(hash_buffer):
+                        digest.update(hash_buffer[:count])
+                    matches = digest.hexdigest() == expected["sha256"]
         else:
             matches = False
     except (OSError, RuntimeError, ValueError):
@@ -195,6 +236,10 @@ if verify_mode:
         "status": "ok",
         "source_commit": manifest.get("source_commit"),
         "source_tree_dirty": manifest.get("source_tree_dirty"),
+        "release_id": expected_release_id,
+        "runtime_sha256": hashlib.sha256(
+            json.dumps(runtime_files, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
         "source_integrity_verified": False,
         "source_integrity_status": "not_checked",
         "manifest_integrity_verified": True,
@@ -208,6 +253,9 @@ if verify_mode:
 
 os.environ["CHEM_COMPUTE_INSTALL_ROOT"] = str(root)
 os.environ["CHEM_COMPUTE_REPO_ROOT"] = str(root)
+# Checkout provenance is supplied by the manifest. An inherited developer override
+# must not mask this installed runtime's actual content version.
+os.environ.pop("CHEM_COMPUTE_SOURCE_COMMIT", None)
 # Keep installed code immutable across starts and prevent cache files from outliving a release.
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(root / "tools" / "mcp"), str(root)] + [str(p) for p in package_dirs]
@@ -227,7 +275,7 @@ else:
 """
 
 
-def _workbench_assets(source_root: Path) -> list[Path]:
+def _workbench_assets(source_root: Path, *, verify_hashes: bool = True) -> list[Path]:
     app = source_root / "apps" / "research_workbench"
     names = list(WORKBENCH_ASSETS)
     manifest_path = app / "workbench-assets" / "asset-manifest.json"
@@ -251,9 +299,9 @@ def _workbench_assets(source_root: Path) -> list[Path]:
     for path in paths:
         if path.resolve() != path.absolute() or not path.is_file():
             raise ValueError("workbench_asset_missing_or_unsafe:" + path.name)
-        if manifest_path.exists():
+        if verify_hashes and manifest_path.exists():
             expected = manifest.get("sha256", {}).get(path.relative_to(app).as_posix())
-            if expected is not None and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            if expected is not None and _file_record(path)["sha256"] != expected:
                 raise ValueError("workbench_asset_hash_mismatch:" + path.name)
     return paths
 
@@ -313,7 +361,7 @@ def _copy_source(path: Path, destination: Path, copy: Callable) -> None:
 
 
 def _write_snapshot(root: Path, launch_root: Path) -> None:
-    workbench_assets = _workbench_assets(SOURCE_ROOT)
+    workbench_assets = _workbench_assets(SOURCE_ROOT, verify_hashes=False)
     root.mkdir()
     requirements = {"mcp>=1.28.0,<2", "PyYAML>=6.0", "jsonschema>=4.23"}
     versions = {}
@@ -373,6 +421,23 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
     _copy_tree(SOURCE_ROOT / "tools" / "mcp", root / "tools" / "mcp", copy)
     _copy_source(SOURCE_ROOT / "tools" / "design_kb.py", root / "tools" / "design_kb.py", copy)
     _copy_workbench(SOURCE_ROOT, root, workbench_assets, copy)
+    assets_root = "apps/research_workbench"
+    assets_manifest = root / assets_root / "workbench-assets/asset-manifest.json"
+    if assets_manifest.is_file():
+        asset_digests = json.loads(assets_manifest.read_bytes()).get("sha256", {})
+        shipped_assets = _workbench_assets(root, verify_hashes=False)
+        if [path.relative_to(root) for path in shipped_assets] != [
+            path.relative_to(SOURCE_ROOT) for path in workbench_assets
+        ]:
+            raise ValueError("workbench_asset_manifest_changed_during_copy")
+        for path in shipped_assets:
+            relative = path.relative_to(root / assets_root).as_posix()
+            expected_digest = asset_digests.get(relative)
+            if (
+                expected_digest is not None
+                and inventory[f"{assets_root}/{relative}"]["sha256"] != expected_digest
+            ):
+                raise ValueError(f"workbench_asset_hash_mismatch:{relative}")
     for directory in ("schemas", "fixtures"):
         if (SOURCE_ROOT / directory).is_dir():
             _copy_tree(SOURCE_ROOT / directory, root / directory, copy)
@@ -383,7 +448,10 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
     (root / reference.parent).mkdir()
     _copy_source(SOURCE_ROOT / reference, root / reference, copy)
     _copy_tree(SOURCE_ROOT / ".codex" / "skills", root / "skills", copy)
-    (root / "launch.py").write_text(LAUNCHER, encoding="utf-8")
+    release_id = uuid4().hex
+    (root / "launch.py").write_text(
+        LAUNCHER.replace("@RELEASE_ID@", release_id), encoding="utf-8"
+    )
     inventory["launch.py"] = _file_record(root / "launch.py")
     declared = (SOURCE_ROOT / "tools" / "mcp" / "portable-requirements.in").read_text(
         encoding="utf-8"
@@ -434,6 +502,8 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
         "created_at": datetime.now(UTC).isoformat(),
         "source_commit": commit,
         "source_tree_dirty": dirty,
+        "runtime_guard": "sqlite-shared-v1",
+        "release_id": release_id,
         "package_versions": versions,
         "files": dict(sorted(inventory.items())),
     }
@@ -470,6 +540,60 @@ def _verify_candidate(root: Path) -> None:
         )
 
 
+def recovery_candidates(root: Path) -> list[Path]:
+    """List only same-parent backup directories without following links."""
+    prefix = f".{root.name}.backup-"
+    if not root.parent.is_dir():
+        return []
+    return sorted(
+        path for path in root.parent.iterdir()
+        if path.name.startswith(prefix)
+        and not path.is_symlink() and not path.is_junction() and path.is_dir()
+    )
+
+
+def recover_interrupted_install(install_root: Path, backup: Path) -> Path:
+    """Restore one explicitly selected backup into a vacant original path."""
+    root = _destination(install_root)
+    backup = backup.expanduser().absolute()
+    if not root.parent.is_dir():
+        raise ValueError("install_recovery_backup_not_a_candidate")
+    with _install_lock(root):
+        if (
+            backup.is_symlink() or backup.is_junction()
+            or backup.resolve() not in recovery_candidates(root)
+        ):
+            raise ValueError("install_recovery_backup_not_a_candidate")
+        backup = backup.resolve()
+        if root.exists() or root.is_symlink():
+            raise ValueError("install_recovery_root_occupied")
+        launcher = backup / "launch.py"
+        manifest_path = backup / "install-manifest.json"
+        if launcher.is_symlink() or manifest_path.is_symlink():
+            raise ValueError("install_recovery_backup_unsafe")
+        manifest = json.loads(manifest_path.read_bytes())
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("schema_version") != "chem.compute.portable-install.v1"
+            or not isinstance(files := manifest.get("files"), dict)
+            or files.get("launch.py") != _file_record(launcher)
+        ):
+            raise ValueError("install_recovery_backup_integrity_failed")
+        if manifest.get("runtime_guard") == "sqlite-shared-v1":
+            _verify_candidate(backup)
+        else:
+            result = subprocess.run(
+                [sys.executable, "-I", str(launcher), "--verify-install"], cwd=backup,
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            reply = json.loads(result.stdout)
+            if not reply.get("installed_integrity_verified"):
+                raise ValueError("install_recovery_backup_integrity_failed")
+        with _session_guard(root):
+            os.rename(backup, root)
+    return root
+
+
 @contextmanager
 def _install_lock(root: Path):
     """Serialize writers and release the lock automatically if an installer is interrupted."""
@@ -492,10 +616,29 @@ def _install_lock(root: Path):
         yield
 
 
+@contextmanager
+def _session_guard(root: Path):
+    """Prevent replacement while a guarded process has this root on sys.path."""
+    path = root.with_name("." + root.name + RUNTIME_LOCK_SUFFIX)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("install_runtime_lock_unsafe")
+    try:
+        with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS release_guard (id INTEGER)")
+            if connection.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                raise ValueError("install_runtime_lock_unavailable")
+            connection.execute("BEGIN EXCLUSIVE")
+            yield
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", None) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise ValueError("install_runtime_in_use") from exc
+        raise ValueError("install_runtime_lock_unavailable") from exc
+
+
 def _publish_new(root: Path, launch_root: Path) -> Path:
     if root.exists():
         raise ValueError("install_root_must_be_new: existing installations are never overwritten")
-    backups = sorted(root.parent.glob(f".{root.name}.backup-*"))
+    backups = recovery_candidates(root)
     if backups:
         raise ValueError(f"install_recovery_required:{backups[0]}")
     with tempfile.TemporaryDirectory(prefix=f".{root.name}.stage-", dir=root.parent) as directory:
@@ -504,7 +647,8 @@ def _publish_new(root: Path, launch_root: Path) -> Path:
         _verify_candidate(staged)
         if root.exists() or root.is_symlink():
             raise ValueError("install_root_must_be_new: install destination appeared during copy")
-        os.rename(staged, root)
+        with _session_guard(root):
+            os.rename(staged, root)
     return root
 
 
@@ -565,23 +709,30 @@ def _replace_managed_install(root: Path) -> Path:
     if not (root / "install-manifest.json").is_file() or not (root / "launch.py").is_file():
         raise ValueError("install_root_not_managed_chem_compute_install")
 
+    # Avoid copying the payload when a running client already pins the original root.
+    # Reacquire before publication because a reader may open while the copy is staged.
+    with _session_guard(root):
+        pass
     with tempfile.TemporaryDirectory(prefix=f".{root.name}.stage-", dir=root.parent) as directory:
         staged = Path(directory) / "install"
         _write_snapshot(staged, root)
-        _preserve_existing_resources(root, staged)
         _verify_candidate(staged)
-        backup = Path(tempfile.mkdtemp(prefix=f".{root.name}.backup-", dir=root.parent))
-        backup.rmdir()
-        os.replace(root, backup)
-        try:
-            os.replace(staged, root)
-        except BaseException:
+        with _session_guard(root):
+            _preserve_existing_resources(root, staged)
+            backup = Path(tempfile.mkdtemp(prefix=f".{root.name}.backup-", dir=root.parent))
+            backup.rmdir()
+            os.replace(root, backup)
             try:
-                os.replace(backup, root)
-            except OSError as exc:
-                raise RuntimeError(f"install_recovery_required:{backup}") from exc
-            raise
-        shutil.rmtree(backup, onexc=_remove_readonly_backup)
+                os.replace(staged, root)
+            except BaseException:
+                try:
+                    os.replace(backup, root)
+                except OSError as exc:
+                    raise RuntimeError(f"install_recovery_required:{backup}") from exc
+                raise
+        # The new root is already committed. Keep any residual backup for diagnosis.
+        with suppress(OSError):
+            shutil.rmtree(backup, onexc=_remove_readonly_backup)
     return root
 
 

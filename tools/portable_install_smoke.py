@@ -38,10 +38,14 @@ def load(name, path):
 
 
 def make_test_revision(release):
-    """Change one inert Python comment in a private release to exercise version switching."""
-    relative = "tools/mcp/runtime_probe.py"
+    """Make a visible change in a private, lazily imported domain."""
+    relative = "tools/mcp/servers/services.py"
     path = release / relative
-    updated = path.read_bytes() + b"\n# portable smoke revision\n"
+    original = path.read_bytes()
+    updated = original.replace(
+        b"Read project choices;", b"Read project choices (portable upgrade fixture);", 1
+    )
+    assert updated != original
     path.write_bytes(updated)
     manifest_path = release / "install-manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -51,7 +55,7 @@ def make_test_revision(release):
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-async def call(session, tool, params, *, text_full=True, metrics=None):
+async def call(session, tool, params, *, text_full=True, metrics=None, inspect_summary=None):
     response = await session.call_tool(tool, params)
     assert not response.isError, (tool, params, response.content)
     payload = response.structuredContent
@@ -60,6 +64,8 @@ async def call(session, tool, params, *, text_full=True, metrics=None):
     text = response.content[0].text
     if text_full:
         assert json.loads(text) == payload, tool
+    elif inspect_summary is not None:
+        inspect_summary(json.loads(text), payload)
     if metrics is not None:
         metrics["calls"] += 1
         metrics["response_bytes"] += len(encoded(response.model_dump(mode="json")))
@@ -275,6 +281,69 @@ async def exercise_read_only(session, helpers, skill_root, project, *, source_ve
     return schema_input, current["schema_version"], tasks
 
 
+async def exercise_status_and_batch(session, helpers, skill_root, snapshot, project):
+    from jsonschema import validate
+
+    skill = "chem-real-compute-orchestration"
+    status_tool = "chem_compute_project_status"
+    args = helpers.skill_example(
+        skill, status_tool, case="local_vasp_progress", skills_root=skill_root
+    )
+    args["project_root"] = str(project)
+    validate(args, snapshot["public"][status_tool]["inputSchema"])
+    run = project / args["workdir"]
+    run.mkdir(exist_ok=True)
+    outcar = run / "OUTCAR"
+    outcar.unlink(missing_ok=True)
+    (run / "POSCAR").write_text(
+        "Cu\n1\n1 0 0\n0 1 0\n0 0 1\nCu\n2\nSelective dynamics\nDirect\n"
+        "0 0 0 T T T\n.5 .5 .5 F F F\n", encoding="utf-8"
+    )
+    pending = await call(session, status_tool, args)
+    assert pending["status"] == "partial" and pending["numerical_evidence"]["status"] == "missing"
+    outcar.write_text(
+        "vasp.6.4\nNIONS = 2\nEDIFFG = -.03\nIteration 1(1)\nEDIFF is reached\n"
+        "TOTAL-FORCE\n-----\n0 0 0 .06 0 0\n.5 .5 .5 0 0 40\n-----\n", encoding="utf-8"
+    )
+    recovered = await call(session, status_tool, args)
+    assert recovered["status"] == "ok"
+    assert recovered["numerical_evidence"]["force_to_threshold_ratio"] == 2
+    assert recovered["numerical_evidence"]["active_max_force_ev_per_ang"] == 0.06
+    warm = await call(session, status_tool, {**args, "receipt_detail": "full"})
+    assert warm["progress"]["bytes_read"] == 0
+
+    invoke = "chem_compute_call_tool"
+    batch = helpers.skill_example(
+        skill, "vasp_kpoints_plan", case="versioned-local-read-batch", skills_root=skill_root
+    )
+    validate(batch, snapshot["public"][invoke]["inputSchema"])
+    initial = await call(session, invoke, batch, text_full=False)
+    items = initial["result"]["items"]
+    assert [row["result"]["mesh"] for row in items] == [[2, 2, 1], [4, 4, 1]]
+    changed = {
+        **batch,
+        "known_result_versions": {row["id"]: row["result_version"] for row in items},
+        "batch": [
+            batch["batch"][0],
+            {"id": "large", "arguments": {"mesh": [6, 6, 1]}},
+            {"id": "bad", "arguments": {"mesh": [0, 1, 1]}},
+        ],
+    }
+
+    def summary_matches(text, body):
+        assert text["unsuccessful_items"] == [body["result"]["items"][2]]
+        assert text["reused_count"] == 1
+
+    validate(changed, snapshot["public"][invoke]["inputSchema"])
+    partial = await call(session, invoke, changed, text_full=False, inspect_summary=summary_matches)
+    reused, revised, _ = partial["result"]["items"]
+    assert reused["result_reused"] and reused["result"] is None
+    assert revised["result"]["mesh"] == [6, 6, 1]
+    restored = await call(session, invoke, {**batch, "text_mode": "full"})
+    assert [row["result"] for row in restored["result"]["items"]] == [row["result"] for row in items]
+    return recovered["numerical_evidence"]
+
+
 async def exercise_kinetics(session, helpers, skill_root, snapshot):
     from jsonschema import validate
 
@@ -315,11 +384,16 @@ async def smoke(base: Path):
     codex_install = load("codex_install_smoke", ROOT / "tools/codex_install.py")
     parity = load("portable_parity_smoke", ROOT / "tools/mcp/runtime_parity.py")
     helpers = load("portable_skill_examples", ROOT / "packages/chem_compute_core/tests/_mcp_test_helpers.py")
+    timings = {}
+    started = perf_counter()
     original = installer.install(base / "original")
+    timings["install_seconds"] = perf_counter() - started
     moved = base / "relocated source snapshot"
     original.rename(moved)
     second = installer.install(base / "second")
+    started = perf_counter()
     verification = codex_install.verify_install(second)
+    timings["verify_seconds"] = perf_counter() - started
     assert verification["status"] == "verified", verification
     assert verification["integrity_verified"] is True
     assert verification["manifest_integrity_verified"] is True
@@ -327,6 +401,7 @@ async def smoke(base: Path):
     assert verification["runtime_imports_verified"] is True
     assert verification["runtime_handshake_verified"] is False
     assert verification["runtime_handshake_status"] == "not_checked"
+    expected_runtime = verification["launcher"]["runtime_sha256"]
 
     env = {
         key: value
@@ -353,7 +428,9 @@ async def smoke(base: Path):
     finally:
         sys.dont_write_bytecode = original_bytecode_flag
     runtime = installed_client.resolve_manager_root(environ=env, home=home)
+    started = perf_counter()
     manager.activate(runtime, moved, Path(sys.executable))
+    timings["first_activate_seconds"] = perf_counter() - started
     project = base / "project"
     project.mkdir()
     evidence = base / "evidence"
@@ -369,16 +446,20 @@ async def smoke(base: Path):
     async with stdio_client(source_params) as streams, ClientSession(*streams) as session:
         source_catalog, source_metrics = await catalog(session)
         _, source_version, _ = await exercise_read_only(session, helpers, source_skills, project)
+        source_force = await exercise_status_and_batch(session, helpers, source_skills, source_catalog, project)
         source_windows = await exercise_kinetics(session, helpers, source_skills, source_catalog)
     params = StdioServerParameters(
         command=sys.executable,
         args=["-I", str(moved / "launch.py")],
-        env=env,
+        env={**env, "CHEM_COMPUTE_SOURCE_COMMIT": "stale-source-checkout"},
         cwd=str(project),
     )
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         installed_catalog, installed_metrics = await catalog(session)
         assert_same_catalog(source_catalog, installed_catalog)
+        assert installed_catalog["identity"]["serverInfo"]["version"].endswith(
+            "+sha256." + expected_runtime[:12]
+        )
         names = list(installed_catalog["public"])
         assert "chem_compute_project_cancel" in names
         assert "chem_compute_project_tasks" in names
@@ -387,6 +468,10 @@ async def smoke(base: Path):
         )
         installed_windows = await exercise_kinetics(session, helpers, installed_skills, installed_catalog)
         assert installed_windows == source_windows
+        installation_force = await exercise_status_and_batch(
+            session, helpers, installed_skills, installed_catalog, project
+        )
+        assert installation_force == source_force
     examples = skill_bindings(source_catalog, source_skills, installed_skills, helpers)
     source_origin = parity.probe_new_process(ROOT / "tools" / "mcp")
     installed_origin = parity.probe_new_process(moved)
@@ -394,6 +479,7 @@ async def smoke(base: Path):
     assert source_origin["router_module"] == "tools/mcp/chem_mcp_server.py"
     assert source_origin["core_module"] == "packages/chem_compute_core/src/chem_compute_core/__init__.py"
     active = params.model_copy(update={"args": ["-I", str(runtime / "launch_active.py")]})
+    lazy_query = {"server": "services", "tool": "services_status", "detail": "full"}
     async with stdio_client(active) as streams, ClientSession(*streams) as session:
         init = await session.initialize()
         assert init.model_dump(mode="json") == source_catalog["identity"]
@@ -402,8 +488,18 @@ async def smoke(base: Path):
         assert cached["not_modified"] and not cached["tools"]
         if hasattr(os, "geteuid") and hasattr(os, "O_NOFOLLOW"):
             assert cached.get("schema_cache_hits") == 2
+        # A plain overwrite must leave both already-started readers on their original bytes.
+        async with stdio_client(params) as reader_streams, ClientSession(*reader_streams) as reader:
+            await reader.initialize()
+            failed_overwrite = await asyncio.to_thread(
+                codex_install.install_project, moved, overwrite=True
+            )
+            assert failed_overwrite["error_code"] == "install_runtime_in_use", failed_overwrite
+            assert await reader.send_ping()
         make_test_revision(second)
+        started = perf_counter()
         await asyncio.to_thread(manager.activate, runtime, second, Path(sys.executable))
+        timings["upgrade_seconds"] = perf_counter() - started
         async with stdio_client(active) as new_streams, ClientSession(*new_streams) as new_session:
             revised = await new_session.initialize()
             assert revised.serverInfo.version != init.serverInfo.version
@@ -416,11 +512,26 @@ async def smoke(base: Path):
                 session, DISCOVER, {**schema_input, "if_schema_version": installed_version}
             )
             assert previous["not_modified"]
+            old_lazy = await call(session, DISCOVER, lazy_query)
+            new_lazy = await call(new_session, DISCOVER, lazy_query)
+            assert old_lazy["tools"][0]["description"] == (
+                source_catalog["rows"]["services"]["services_status"]["description"]
+            )
+            assert "portable upgrade fixture" in new_lazy["tools"][0]["description"]
+            started = perf_counter()
             await asyncio.to_thread(manager.rollback, runtime)
+            timings["rollback_seconds"] = perf_counter() - started
             assert await new_session.send_ping()
     async with stdio_client(active) as streams, ClientSession(*streams) as session:
         restored = await session.initialize()
         assert restored.serverInfo.version == init.serverInfo.version
+    original_config = moved / "mcp-config.json"
+    original_config.write_text('{"custom_fixture": true}', encoding="utf-8")
+    start = perf_counter()
+    overwritten = await asyncio.to_thread(codex_install.install_project, moved, overwrite=True)
+    timings["overwrite_seconds"] = perf_counter() - start
+    assert overwritten["status"] == "installed", overwritten
+    assert original_config.read_text(encoding="utf-8") == '{"custom_fixture": true}'
     request = base / "tasks-request.json"
     request.write_text(json.dumps({"project_root": str(project)}), encoding="utf-8")
     cli = subprocess.run(
@@ -462,6 +573,7 @@ async def smoke(base: Path):
         "source_catalog": source_metrics,
         "installed_catalog": installed_metrics,
         "skill_examples_checked": examples,
+        "timings": timings,
         "load_origin": installed_origin,
         "tasks_result": outcome,
         "installed_cli": cli_result,
