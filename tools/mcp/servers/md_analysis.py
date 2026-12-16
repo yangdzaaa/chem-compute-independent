@@ -247,7 +247,9 @@ def _aimd_tool() -> ToolSpec:
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
+            "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
+            "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."
         ),
         input_schema=schema,

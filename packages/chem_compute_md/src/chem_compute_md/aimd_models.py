@@ -45,6 +45,13 @@ class Segment(BaseModel):
     )
     stress_unit: Literal["GPa", "kbar", "eV/angstrom^3", "Ha/bohr^3"] | None = None
     stress_sign: Literal["pressure_positive", "tensile_positive"] | None = None
+    pressure_path: Path | None = Field(
+        default=None, description="Step-indexed scalar CSV with header step,time_fs,pressure."
+    )
+    pressure_unit: (
+        Literal["Pa", "bar", "kbar", "GPa", "atm", "eV/angstrom^3", "Ha/bohr^3"] | None
+    ) = None
+    pressure_kind: Literal["hydrostatic_stress", "thermodynamic"] | None = None
     trajectory_id: str | None = Field(default=None, min_length=1, max_length=256)
     force_path: Path | None = None
     cell_path: Path | None = None
@@ -72,6 +79,11 @@ class Segment(BaseModel):
             self.stress_unit is not None or self.stress_sign is not None
         ):
             raise ValueError("stress unit and sign apply to stress_path")
+        pressure_fields = (self.pressure_path, self.pressure_unit, self.pressure_kind)
+        if any(pressure_fields) and not all(pressure_fields):
+            raise ValueError(
+                "pressure_path, pressure_unit and pressure_kind must be declared together"
+            )
         if self.time_path is not None and self.timestep_fs is not None:
             raise ValueError("declare either explicit time_path or fixed timestep_fs")
         if self.format == "cp2k_xyz":
@@ -100,6 +112,7 @@ class Segment(BaseModel):
                 "log_path",
                 "time_path",
                 "stress_path",
+                "pressure_path",
             )
             if (path := getattr(self, name)) is not None
         }

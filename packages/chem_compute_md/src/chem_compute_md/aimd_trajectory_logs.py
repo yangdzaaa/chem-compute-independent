@@ -19,6 +19,7 @@ _CP_FORCE_ROW = re.compile(
 )
 _VASP_ITER = re.compile(r"\bIteration\s+(\d+)\s*\(\s*(\d+)\s*\)")
 _VASP_TOTEN = re.compile(r"^\s*free\s+energy\s+TOTEN\s*=\s*" + _SCALAR)
+_VASP_STRESS_KBAR = re.compile(r"^\s*in\s+kB\s+" + r"\s+".join([_SCALAR] * 6) + r"\s*$")
 
 
 def _native_float(value):
@@ -103,12 +104,14 @@ def vasp_log(path):
     step, electronic_step, energy, converged = None, None, None, False
     force_rows = []
     force_state = "absent"
+    stress_kbar = None
 
     def record():
         return dict(
             energy_ev=energy,
             scf_status="converged" if converged else "unknown",
             position_force_rows=force_rows if force_state == "complete" else None,
+            stress_kbar=stress_kbar,
         )
 
     with path.open() as handle:
@@ -119,6 +122,7 @@ def vasp_log(path):
                     yield step, record()
                     energy, converged = None, False
                     force_rows, force_state = [], "absent"
+                    stress_kbar = None
                 step, electronic_step = current, substep
             elif step is not None and "TOTAL-FORCE (eV/Angst)" in line:
                 force_rows, force_state = [], "reading"
@@ -138,5 +142,8 @@ def vasp_log(path):
                 converged = True
             elif step is not None and (match := _VASP_TOTEN.match(line)):
                 energy = _native_float(match[1])
+            elif step is not None and (match := _VASP_STRESS_KBAR.match(line)):
+                xx, yy, zz, xy, yz, xz = map(_native_float, match.groups())
+                stress_kbar = [xx, yy, zz, yz, xz, xy]
     if step is not None:
         yield step, record()

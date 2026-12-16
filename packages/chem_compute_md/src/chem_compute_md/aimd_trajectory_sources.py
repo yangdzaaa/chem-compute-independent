@@ -36,6 +36,7 @@ class SourceFrame:
     scf_status: str = "unknown"
     calculation_mode: str = "unknown"
     stress: np.ndarray | None = None
+    stress_source: str | None = None
 
 
 def _number(text: str) -> float:
@@ -187,6 +188,7 @@ def _vasp_xml_frame(node, symbols, step, count, nelm, ediff, pstress) -> SourceF
         thermo=thermo,
         scf_status=status,
         stress=stress,
+        stress_source="vasprun_xml" if stress is not None else None,
     )
 
 
@@ -225,17 +227,40 @@ def _attach_indexed_evidence(frame, segment, companions):
             raise ValueError(f"missing stress at saved step {step}")
         time, *stress = row
         frame.time_fs = _check_time(frame.time_fs, time)
-        factors = {
-            "GPa": units.GPa,
-            "kbar": 0.1 * units.GPa,
-            "eV/angstrom^3": 1,
-            "Ha/bohr^3": units.Hartree / units.Bohr**3,
-        }
         sign = -1 if segment.stress_sign == "pressure_positive" else 1
-        converted = np.asarray(stress) * factors[segment.stress_unit] * sign
+        converted = np.asarray(stress) * _PRESSURE_FACTORS[segment.stress_unit] * sign
         if frame.stress is not None and not np.allclose(frame.stress, converted, rtol=0, atol=1e-6):
             raise ValueError("stress CSV disagrees with native stress")
-        frame.stress = converted
+        if frame.stress is None:
+            frame.stress, frame.stress_source = converted, "stress_csv"
+    hydrostatic = None
+    if frame.stress is not None:
+        hydrostatic = -float(frame.stress[:3].mean()) / units.GPa
+        frame.thermo["hydrostatic_pressure_from_stress_gpa"] = hydrostatic
+    if "pressure" in companions:
+        row = companions["pressure"].frame_at(step, segment.allow_partial_tail)
+        if row is None:
+            raise ValueError(f"missing pressure at saved step {step}")
+        time, pressure = row
+        frame.time_fs = _check_time(frame.time_fs, time)
+        scalar = pressure * _PRESSURE_FACTORS[segment.pressure_unit] / units.GPa
+        if segment.pressure_kind == "hydrostatic_stress":
+            if hydrostatic is not None and abs(hydrostatic - scalar) > 0.002:
+                raise ValueError("hydrostatic pressure CSV disagrees with tensor trace")
+            frame.thermo["reported_hydrostatic_pressure_gpa"] = scalar
+        else:
+            frame.thermo["reported_thermodynamic_pressure_gpa"] = scalar
+
+
+_PRESSURE_FACTORS = {
+    "Pa": 1e-9 * units.GPa,
+    "bar": 1e-4 * units.GPa,
+    "kbar": 0.1 * units.GPa,
+    "GPa": units.GPa,
+    "atm": 101325e-9 * units.GPa,
+    "eV/angstrom^3": 1,
+    "Ha/bohr^3": units.Hartree / units.Bohr**3,
+}
 
 
 _VASP_STEP = re.compile(r"^\s*Direct configuration\s*=\s*(\d+)\s*$", flags=re.I)
@@ -520,6 +545,7 @@ def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
             status,
             calculation_mode,
             stress,
+            "cp2k_log" if stress is not None else None,
         )
 
 
@@ -546,6 +572,14 @@ def _vasp_log_alignment(frame, log, segment):
             raise ValueError("OUTCAR and trajectory forces disagree")
         if frame.forces is None:
             frame.forces = rows[:, 3:]
+        if log["stress_kbar"] is not None:
+            stress = -0.1 * units.GPa * np.asarray(log["stress_kbar"])
+            if frame.stress is not None and not np.allclose(
+                frame.stress, stress, rtol=0, atol=1e-6
+            ):
+                raise ValueError("OUTCAR stress disagrees with vasprun.xml stress")
+            if frame.stress is None:
+                frame.stress, frame.stress_source = stress, "vasp_outcar"
         if reference is None and log["energy_ev"] is not None:
             frame.thermo["vasp_scf_free_energy_ev"] = log["energy_ev"]
             reference = log["energy_ev"]
@@ -566,6 +600,7 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
         for role, columns in (
             ("time", ["step", "time_fs"]),
             ("stress", ["step", "time_fs", "xx", "yy", "zz", "yz", "xz", "xy"]),
+            ("pressure", ["step", "time_fs", "pressure"]),
         ):
             if path := getattr(segment, f"{role}_path"):
                 companions[role] = _Companion(_indexed_csv(path, columns, growing=growing), path)

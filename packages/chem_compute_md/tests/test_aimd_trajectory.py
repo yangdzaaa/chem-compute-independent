@@ -319,7 +319,7 @@ def test_xdatcar_uses_only_position_aligned_outcar_forces(tmp_path):
     text = (
         "Iteration 1(1)\naborting loop because EDIFF is reached\n"
         "POSITION TOTAL-FORCE (eV/Angst)\n----------\n4.5 0 0 0.1 0.2 0.3\n"
-        "----------\nfree energy TOTEN = -2\n"
+        "----------\nin kB 10 20 30 1 2 3\nfree energy TOTEN = -2\n"
     )
     outcar.write_text(text)
     spec = dict(path=str(trajectory), log_path=str(outcar), format="vasp_xdatcar")
@@ -328,9 +328,63 @@ def test_xdatcar_uses_only_position_aligned_outcar_forces(tmp_path):
     frame = get_aimd_frame(store, 1)
     assert frame["scf"] == "converged"
     assert frame["forces_ev_per_angstrom"] == [[0.1, 0.2, 0.3]]
+    assert frame["stress_source"] == "vasp_outcar"
+    assert frame["stress_ev_per_angstrom3"] == pytest.approx(
+        -0.1 * units.GPa * np.array([10, 20, 30, 2, 3, 1])
+    )
+    assert frame["thermo"]["hydrostatic_pressure_from_stress_gpa"] == pytest.approx(2.0)
     outcar.write_text(text.replace("4.5", "4.6"))
     error = ingest_aimd_trajectory(tmp_path / "mismatched.db", [spec])["error"]
     assert "positions disagree" in error["message"]
+
+
+def test_pressure_units_trace_and_distinct_thermodynamic_pressure(tmp_path):
+    source, stress, pressure = (
+        tmp_path / name for name in ("cp2k.xyz", "stress.csv", "pressure.csv")
+    )
+    _positions(source, [(0, 0, -2, [("H", [1, 0, 0])])])
+    stress.write_text("step,time_fs,xx,yy,zz,yz,xz,xy\n0,0,10,20,30,0,0,0\n")
+    pressure.write_text("step,time_fs,pressure\n0,0,20000\n")
+    spec = _cp2k(
+        source,
+        last=0,
+        stress_path=str(stress),
+        stress_unit="kbar",
+        stress_sign="pressure_positive",
+        pressure_path=str(pressure),
+        pressure_unit="bar",
+        pressure_kind="hydrostatic_stress",
+    )
+    assert ingest_aimd_trajectory(tmp_path / "ok.db", [spec])["status"] == "ok"
+    frame = get_aimd_frame(tmp_path / "ok.db", 0)
+    assert frame["stress_source"] == "stress_csv"
+    assert frame["thermo"]["reported_hydrostatic_pressure_gpa"] == pytest.approx(2.0)
+    pressure.write_text("step,time_fs,pressure\n0,0,25000\n")
+    error = ingest_aimd_trajectory(tmp_path / "invalid.db", [spec])["error"]
+    assert "disagrees with tensor trace" in error["message"]
+    thermodynamic = dict(spec, pressure_kind="thermodynamic")
+    assert ingest_aimd_trajectory(tmp_path / "thermo.db", [thermodynamic])["status"] == "ok"
+    frame = get_aimd_frame(tmp_path / "thermo.db", 0)
+    assert frame["thermo"]["reported_thermodynamic_pressure_gpa"] == pytest.approx(2.5)
+    assert frame["thermo"]["hydrostatic_pressure_from_stress_gpa"] == pytest.approx(2.0)
+
+
+def test_variable_time_gap_repair_respects_both_physical_anchors(tmp_path):
+    source, repair = (tmp_path / name for name in ("run.xyz", "repair.xyz"))
+    atoms = [("H", [1, 0, 0])]
+    _positions(source, [(0, 0, -2, atoms), (2, 1.4, -2, atoms)])
+    spec = _cp2k(source, last=2)
+    patch = _cp2k(repair, last=2, fill_missing_steps=True)
+    store = tmp_path / "variable-gap.db"
+    assert ingest_aimd_trajectory(store, [spec])["discontinuities"] == 1
+    _positions(repair, [(0, 0, -2, atoms), (1, 1.5, -2, atoms), (2, 1.4, -2, atoms)])
+    denied = ingest_aimd_trajectory(store, [spec, patch])
+    assert denied["frame_count"] == 2
+    assert "bracketing frames" in denied["error"]["message"]
+    _positions(repair, [(0, 0, -2, atoms), (1, 0.3, -2, atoms), (2, 1.4, -2, atoms)])
+    completed = ingest_aimd_trajectory(store, [spec, patch])
+    assert completed["discontinuities"] == 0
+    assert get_aimd_frame(store, 1)["time_fs"] == pytest.approx(0.3)
 
 
 def test_cp2k_energy_force_log_labels_the_matching_single_point(tmp_path):

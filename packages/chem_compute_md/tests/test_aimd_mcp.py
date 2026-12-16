@@ -318,6 +318,44 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             assert loaded[0]["forces"] == [[0.1, -0.2, 0.3]]
             assert loaded[0]["stress_sign"] == "tensile_positive"
             assert loaded[0]["stress"][3] == pytest.approx(-0.3 / 160.21766208)
+            from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+            example = skill_example("chem-md-real-compute-runbook", TOOL)
+            request = example["request"]
+            assert request["operation"] == "select"
+            assert not example.get("execute")
+            example["project_root"] = str(project)
+            feedback = request["feedback"]
+            feedback["selection_manifest_sha256"] = selected["manifest_sha256"]
+            feedback["training_manifest_sha256"] = trained["manifest_sha256"]
+            reply = await client.call_tool(
+                "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=example)
+            )
+            next_batch = _ok(reply.structuredContent)
+            assert next_batch["selected_frame_count"] == 2
+            assert next_batch["feedback"]["accepted_count"] == 1
+            assert next_batch["omitted"]["feedback_previously_sampled"] == 1
+            assert selected["frames"][0]["step"] not in {
+                frame["step"] for frame in next_batch["frames"]
+            }
+            bad_feedback = await _call(
+                client,
+                project,
+                "select",
+                store_path="run.db",
+                options=request["options"],
+                feedback=dict(feedback, split="test"),
+            )
+            assert "feedback split disagrees" in bad_feedback["result"]["message"]
+            accepted_retry = await _call(
+                client,
+                project,
+                "select",
+                store_path="run.db",
+                options=request["options"],
+                feedback=dict(feedback, retry_steps=[selected["frames"][0]["step"]]),
+            )
+            assert "without accepted labels" in accepted_retry["result"]["message"]
             for split, reason in (
                 ("test", "different MLP split"),
                 ("train", "previous MLP iteration"),
