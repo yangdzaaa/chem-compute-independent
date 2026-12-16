@@ -12,6 +12,7 @@ from chem_compute_ml.regression_screen import Screen, evaluate_screen
 
 
 class PredictGrouped(_Record):
+    grid_rows: list[dict] | None = Field(default=None, min_length=1)
     dataset: dict | None = None
     datasets: list[dict] | None = None
     feature_matrices: list[DescriptorMatrix] | None = Field(default=None, min_length=1)
@@ -109,6 +110,52 @@ def export(model, result, batch, spec):
     )
 
 
+def _coarse_values(matrices, values, rows):
+    """Apply original minus coarse DOS moment differences with provenance checks."""
+    from math import isfinite
+
+    def signature(r):
+        return tuple(r[k] for k in ("site", "orbital", "spin"))
+
+    by_key = {(r["id"], signature(r)): r for r in rows}
+    if len(by_key) != len(rows):
+        raise ValueError("duplicate_grid_row")
+    coarse = []
+    for matrix in matrices:
+        for src in matrix.provenance:
+            vector = list(values[len(coarse)])
+            used = set()
+            for j, col in enumerate(matrix.columns):
+                key = (src["id"], signature(col))
+                r = by_key.get(key)
+                metric = col["metric"]
+                if (
+                    not r
+                    or r["source_sha256"] != src["source_sha256"]
+                    or r.get(metric) != vector[j]
+                ):
+                    raise ValueError("grid_source_or_value_mismatch:" + src["id"])
+                used.add(key)
+                check = r["grid_check"]
+                if (
+                    check["metrics"] != ["states", "center_ev", "width_ev"]
+                    or len(check["delta"]) != 3
+                    or not 2 <= check["coarse_points"] < check["points"]
+                ):
+                    raise ValueError("unavailable_grid_check")
+                if metric in check["metrics"]:
+                    delta = check["delta"][check["metrics"].index(metric)]
+                    if type(delta) not in (int, float) or not isfinite(delta):
+                        raise ValueError("missing_grid_delta")
+                    vector[j] -= delta
+            for key in used:
+                del by_key[key]
+            coarse.append(vector)
+    if by_key:
+        raise ValueError("unexpected_grid_row")
+    return coarse
+
+
 def predict(raw):
     import numpy as np
 
@@ -170,9 +217,16 @@ def predict(raw):
     ):
         raise ValueError("invalid_candidate_matrix")
     trees = artifact["trees"]
+    if request.grid_rows:
+        if not provenance:
+            raise ValueError("grid_requires_matrix")
+        coarse = np.array(_coarse_values(matrices, values, request.grid_rows), dtype=np.float32)
+        if not np.isfinite(coarse).all():
+            raise ValueError("invalid_coarse_values")
+        x = np.concatenate([x, coarse])
     if not isinstance(trees, list) or not 1 <= len(trees) <= 256:
         raise ValueError("invalid_forest_size")
-    sums = np.zeros(len(ids))
+    sums = np.zeros(len(x))
     for tree in trees:
         if not isinstance(tree, list) or not tree:
             raise ValueError("invalid_tree")
@@ -205,7 +259,8 @@ def predict(raw):
     if not np.isfinite(sums).all():
         raise ValueError("nonfinite_prediction")
     predictions = [
-        dict(sample_id=k, prediction=float(v)) for k, v in zip(ids, sums / len(trees), strict=True)
+        dict(sample_id=k, prediction=float(v))
+        for k, v in zip(ids, sums[: len(ids)] / len(trees), strict=True)
     ]
     calibration = artifact.get("calibration", {})
     if calibration.get("status") == "empirical":
@@ -224,6 +279,48 @@ def predict(raw):
         calibration=calibration,
         independent_validation=False,
     )
+    if provenance:
+        result["input_links"] = [
+            dict(
+                sample_id=s["id"],
+                task_id=s.get("task_id"),
+                source_sha256=s["source_sha256"],
+                values_sha256=digest(v),
+            )
+            for s, v in zip(provenance, values, strict=True)
+        ]
+        result["input_links_sha256"] = digest(result["input_links"])
+    if request.grid_rows:
+        result["grid_sensitivity"] = [
+            dict(
+                sample_id=p["sample_id"],
+                coarse_prediction=float(v),
+                delta_prediction=p["prediction"] - float(v),
+            )
+            for p, v in zip(predictions, sums[len(ids) :] / len(trees), strict=True)
+        ]
+        if request.screen:
+            by_id = {r["sample_id"]: r for r in result["grid_sensitivity"]}
+            lookup = {r["sample_id"]: r["prediction"] for r in predictions}
+            for group in {r.comparison_group for r in request.screen.rows}:
+                pool = [r.sample_id for r in request.screen.rows if r.comparison_group == group]
+                if len(pool) < request.screen.k or not set(pool) <= by_id.keys():
+                    raise ValueError("invalid_grid_screen_pool")
+                bound = (
+                    sorted(lookup[k] for k in pool)[request.screen.k - 1]
+                    + request.screen.degeneracy_ev
+                )
+                coarse_bound = (
+                    sorted(by_id[k]["coarse_prediction"] for k in pool)[request.screen.k - 1]
+                    + request.screen.degeneracy_ev
+                )
+                for key in pool:
+                    by_id[key]["selection_changed"] = (lookup[key] <= bound) != (
+                        by_id[key]["coarse_prediction"] <= coarse_bound
+                    )
+        result["grid_scope"] = (
+            "Only DOS states, center and width perturbed. No independent convergence or prediction interval."
+        )
     if "training_bounds" in artifact:
         low, high = artifact["training_bounds"]
         result["domain"] = [
@@ -251,6 +348,14 @@ def predict(raw):
         )
     if request.compact:
         result.update(count=len(predictions), prediction_sha256=digest(predictions))
+        result.pop("input_links", None)
+        if "domain" in result:
+            domain = result.pop("domain")
+            result["domain_summary"] = dict(
+                outside_count=sum(bool(item["outside_features"]) for item in domain),
+                seen_count=sum(item["seen_id"] for item in domain),
+                sha256=digest(domain),
+            )
         if request.screen:
             result.pop("predictions")
     return result

@@ -283,7 +283,9 @@ def grouped_regression(raw, *, matrix_spec=None):
         if batch.select_k:
             if len(train) < 2 or not np.ptp(y[train]):
                 raise ValueError("insufficient_training_variation_for_selection")
-            scores = np.abs(r_regression(x[train], y[train]))
+            centered = x[train] - x[train].mean(axis=0)
+            centered[:, np.ptp(x[train], axis=0) == 0] = 0
+            scores = np.abs(r_regression(centered, y[train] - y[train].mean(), center=False))
             selected = np.argsort(-scores, kind="stable")[: batch.select_k].tolist()
         model.fit(x[train][:, selected], y[train])
         return selected
@@ -326,6 +328,7 @@ def grouped_regression(raw, *, matrix_spec=None):
             fold=fold,
             **_metrics(results),
             selected_features=[names[j] for j in selected],
+            tied_predictions=len({p["prediction"] for p in results}) < len(results),
             train_rows=len(train),
             test_rows=len(test),
             train_groups=len({groups[i] for i in train}),

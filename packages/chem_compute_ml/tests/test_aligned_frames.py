@@ -143,6 +143,53 @@ def test_attempt_history(call):
     assert call(req)["status"] == "blocked"
 
 
+def test_running_and_drift(call):
+    args = plan()
+    origin = call(args)["abc"]["paired"]["origins"][0]
+    event = dict(
+        origin, system_id="A1", arm="A", attempt=1, state="RUNNING", source_sha256="a" * 64
+    )
+    args["abc_plan"]["origins"][0]["source_sha256"] = "a" * 64
+    args["abc_plan"]["attempts"] = [event]
+    assert call(args)["abc"]["pending"][0]["reason"] == "in_progress"
+    event["source_sha256"] = "b" * 64
+    assert call(args)["status"] == "blocked"
+
+
+def test_unequal_strata(call):
+    rows = [
+        dict(
+            candidate_id=str(i),
+            kept=i == 0,
+            valid=True if i == 0 else None,
+            stratum="a" if i < 5 else "b",
+        )
+        for i in range(13)
+    ]
+    screen = dict(
+        composition="AgNH",
+        model_version="m1",
+        dft_settings_hash="v1",
+        validity_rule="intact",
+        k=1,
+        degeneracy_ev=0.0,
+        sampling="stratified_srswor",
+        draw=dict(seed=7, rejected_per_stratum=2),
+        candidates=rows,
+    )
+    req = dict(result_rows=[], screens=[screen])
+    draw = call(req)["screens"][0]["draw"]
+    for i, item in enumerate(draw):
+        rows[int(item["candidate_id"])]["valid"] = bool(i % 2)
+    report = call(req)["screens"][0]
+    assert {r["inclusion_probability"] for r in draw} == {0.5, 0.25}
+    assert report["false_elimination_rate"] == pytest.approx(6 / 7)
+    assert report["top_k_recall"] is None
+    screen["expected_design_sha256"] = report["design_sha256"]
+    rows[2]["stratum"] = "b"
+    assert call(req)["status"] == "blocked"
+
+
 def test_wrong_start(call):
     req = plan()
     req["abc_plan"]["origins"][0]["relaxed"][0]["initial_hash"] = "different"
@@ -211,6 +258,23 @@ def test_two_weights_disagree_on_unverified_reference(call):
     assert item["action"] == "retain_alternatives" and not item["reference_eligible"]
     args["aligned_frames"][1]["normal"] = [0, 0, -1]
     assert not call(args)["aligned"]["summary"]["height_comparisons"]
+
+
+def test_projected_decision_and_conflicting_basis(call):
+    req = batch()
+    for row in req["aligned_frames"]:
+        row.update(adsorbate_indices=[1, 2], mask_basis="direct")
+        row["ml"]["active_mask"][2] = [1, 1, 0]
+        row["dft"]["active_mask"][1] = [1, 1, 0]
+        if row["ml"]["weight_ref"] == "m2":
+            row["ml"]["forces_ev_per_angstrom"][2][2] = 0.5
+    out = call(req)["aligned"]["summary"]
+    assert len(out["retain_candidates"]) == 3
+    raw, active = out["height_comparisons"][:2]
+    assert raw["normal_span"] == 1.5 and active["normal_span"] == 0
+    assert active["near_zero_weights"] == ["m1", "m2"]
+    req["aligned_frames"][0]["ml"]["mask_basis"] = "cartesian"
+    assert call(req)["aligned"]["frames"][0]["reason"] == "constraint_basis_conflict"
 
 
 def test_rigid_group(call):

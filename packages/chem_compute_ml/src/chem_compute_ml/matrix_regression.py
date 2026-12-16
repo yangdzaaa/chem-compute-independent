@@ -471,6 +471,8 @@ def _study_request(raw):
     request = dict(raw)
     study = request.pop("adsorption_study")
     handoff = study["ml_handoff"]
+    if handoff.get("leave_out_by") == "element" and not request.get("leave_out_by"):
+        request["leave_out_by"] = "element"
     content = study["observations_csv"]
     if (
         study["summary"]["blockers"]
@@ -516,6 +518,18 @@ def _study_request(raw):
         metadata = request["dataset"]["sample_metadata"][key] if request.get("dataset") else {}
         if (
             obs["reason"]
+            or (
+                "element" in line
+                and (
+                    obs.get("element") != line["element"] or label.get("element") != line["element"]
+                )
+            )
+            or any(
+                k in line and float(line[k]) != v
+                for k, v in zip(
+                    ("adsorbed_ev", "clean_ev", "isolated_ev"), (ads, clean, gas), strict=True
+                )
+            )
             or any(
                 metadata[k] != obs.get(k)
                 for k in ("parent_id", "species", "site_label", "substrate_id", "task_id")

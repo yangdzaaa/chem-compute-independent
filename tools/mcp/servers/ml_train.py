@@ -141,6 +141,7 @@ def tools() -> list[ToolSpec]:
                 " rotation_group, element and species per row. verify_reload checks local skops roundtrip."
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
                 " Supply adsorption_study alongside the electronic dataset to verify energy differences and infer target and labels from ml_handoff."
+                " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."
                 " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload domain reports marginal training ranges only."
                 " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
                 " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."

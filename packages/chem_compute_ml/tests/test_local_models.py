@@ -264,6 +264,13 @@ def test_relax_compact_keeps_initial_final_and_skips_loading_on_reuse(local_mode
     reordered = local_inference(multi)
     assert reordered["reused_frames"] == 2
     assert reordered["records"][0]["energy_ev"] == changed["records"][1]["energy_ev"]
+    other.positions[1, 2] += 0.3
+    write(source, [atoms, other])
+    partial = local_inference(dict(multi, max_new_frames=0))
+    assert partial["status"] == "partial" and partial["reused_frames"] == 1
+    assert not partial["model_loaded"] and "ranking" not in partial
+    resumed = local_inference(dict(multi, max_new_frames=1))
+    assert resumed["status"] == "ok" and resumed["reused_frames"] == 1
 
 
 def test_checkpoint_partial_hit_and_package_change(local_models, monkeypatch):
@@ -414,6 +421,14 @@ def test_joint_score_preserves_failures_and_compares_per_weight(local_models, mo
     assert insufficient["status"] == "partial"
     assert insufficient["agreement"]["status"] == "insufficient_evidence"
     assert not insufficient["agreement"]["physical_agreement"]
+
+
+def test_pending_weights_are_resumable(monkeypatch):
+    import chem_compute_ml.local_runtime as runtime
+    monkeypatch.setattr(runtime,"local_inference",lambda args:dict(status="partial",new_frames=0))
+    out=runtime.local_score_many(dict(weight_refs=["a","b"],dry_run=False,max_new_frames=0))
+    assert out["pending_weight_refs"]==["a","b"] and not out["failed_weight_refs"]
+    assert out["status"]=="partial" and not out["execution_completed"]
 
 
 def test_joint_score_only_matches_identical_geometry_and_input():

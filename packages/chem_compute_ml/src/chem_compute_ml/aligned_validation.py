@@ -41,6 +41,12 @@ def plan_branches(plan):
             )
         }
         pid = origin["pair_id"]
+        if "source_sha256" in item:
+            import re
+
+            if not re.fullmatch("[0-9a-f]{64}", item["source_sha256"]):
+                raise ValueError("invalid_origin_source")
+            origin["source_sha256"] = item["source_sha256"]
         if pid in ids or not all(origin.values()):
             raise ValueError("invalid_or_duplicate_origin")
         ids.add(pid)
@@ -211,7 +217,13 @@ def plan_branches(plan):
                 events[-1]["state"].upper() not in failed_states
                 and type(events[-1].get("accepted")) is not bool
             ):
-                pending.append(dict(pair_id=pid, arm=arm, reason="missing_label"))
+                state = events[-1]["state"].upper()
+                reason = (
+                    "in_progress"
+                    if state in {"RUNNING", "PENDING", "SUBMITTED", "QUEUED", "CONFIGURING"}
+                    else "missing_label"
+                )
+                pending.append(dict(pair_id=pid, arm=arm, reason=reason))
 
     return dict(
         paired=paired,
@@ -422,6 +434,12 @@ def summarize(aligned, rows, compact):
                         r["weight_ref"]: v for (_, r), v in zip(items, values, strict=True)
                     },
                     reference_normal=ref,
+                    normal_span=max(values) - min(values),
+                    near_zero_weights=[
+                        r["weight_ref"]
+                        for (_, r), v in zip(items, values, strict=True)
+                        if abs(v) <= floor
+                    ],
                     reference_near_zero=abs(ref) <= floor,
                     reference_eligible=eligible,
                     opposite_signs=reverse,
@@ -434,6 +452,23 @@ def summarize(aligned, rows, compact):
                 )
             )
     aligned["summary"] = dict(
+        retain_candidates=[
+            dict(comparison_group=g, candidate_id=k)
+            for g, k in sorted(
+                {
+                    (c["comparison_group"], c["candidate_id"])
+                    for c in comparisons
+                    if c["action"] == "retain_alternatives"
+                }
+                | {
+                    (r["comparison_group"], r["candidate_id"])
+                    for r in reports
+                    if r.get("height_review")
+                    in ("state_unverified", "retain_alternatives", "near_zero_or_constrained")
+                }
+            )
+        ],
+        uncertainty_scope="Force spans describe the supplied weights only. No calibrated coverage or reliability probability.",
         height_comparisons=comparisons,
         counts=dict(Counter(r["status"] for r in reports)),
         height_review=dict(Counter(r.get("height_review", "unavailable") for r in reports)),

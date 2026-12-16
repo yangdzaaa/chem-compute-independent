@@ -38,6 +38,7 @@ class Draw(_Record):
 
 
 class Screen(_Record):
+    expected_design_sha256: dict[str, str] | None = None
     rows: list[ScreenRow] = Field(min_length=1)
     k: int = Field(ge=1)
     degeneracy_ev: float = Field(ge=0)
@@ -106,6 +107,8 @@ def evaluate_screen(request, predictions, provenance):
             )
         grouped[row.comparison_group].append((row, group, pred))
     reports = []
+    if plan.expected_design_sha256 is not None and set(plan.expected_design_sha256) != set(grouped):
+        raise ValueError("screening_group_drift")
     for name, items in sorted(grouped.items()):
         if len({(r.composition, r.element, r.species) for r, _, _ in items}) != 1 or plan.k > len(
             items
@@ -118,6 +121,7 @@ def evaluate_screen(request, predictions, provenance):
             pred.update(comparison_group=name, kept=kept)
             candidate = dict(
                 candidate_id=row.sample_id,
+                source_sha256=row.source_sha256,
                 ml_ev=pred["prediction"],
                 kept=kept,
                 valid=row.valid,
@@ -140,6 +144,8 @@ def evaluate_screen(request, predictions, provenance):
             options["sampling"] = "stratified_srswor"
         if plan.draw:
             options["draw"] = plan.draw.model_dump()
+        if plan.expected_design_sha256 is not None:
+            options["expected_design_sha256"] = plan.expected_design_sha256[name]
         report = screening(options)
         if report["status"] == "insufficient_evidence" and not report["limitations"]:
             report["limitations"].append("no_valid_sample_support")

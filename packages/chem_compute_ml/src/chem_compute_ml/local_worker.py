@@ -272,6 +272,23 @@ def _candidates(payload: Any, records: list[Any]) -> Any:
 
 
 def _run_payload(payload: Any) -> Any:
+    if payload.get("checkpoint_dir") and os.name == "posix":
+        import fcntl
+
+        # Identical concurrent requests must see the first worker's completed cache.
+        batch = hashlib.sha256(
+            json.dumps(payload["candidates"], sort_keys=True).encode()
+        ).hexdigest()
+        path = Path(payload["checkpoint_dir"]) / (".batch-" + batch)
+        with path.open("a") as lock:
+            started = time.monotonic()
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waited = time.monotonic() - started
+            return dict(_evaluate(payload), checkpoint_wait_seconds=waited)
+    return _evaluate(payload)
+
+
+def _evaluate(payload: Any) -> Any:
     import numpy as np
     from ase import Atoms
     from ase.constraints import FixAtoms
@@ -280,9 +297,12 @@ def _run_payload(payload: Any) -> Any:
 
     calculator = None
     load_seconds = 0.0
-    package_version = _package_version(payload["model_id"]) if payload.get("checkpoint_dir") else None
+    package_version = (
+        _package_version(payload["model_id"]) if payload.get("checkpoint_dir") else None
+    )
     frames = {}
     records = []
+    fresh = 0
     for candidate in _candidates(payload, records):
         started = time.monotonic()
         cpu_start = time.process_time()
@@ -298,7 +318,10 @@ def _run_payload(payload: Any) -> Any:
             if checkpoint.exists():
                 envelope = json.loads(checkpoint.read_text())
                 data = envelope["record"]
-                if hashlib.sha256(data.encode()).hexdigest() != envelope["sha256"]:
+                if (
+                    envelope.get("key") != key
+                    or hashlib.sha256((key + data).encode()).hexdigest() != envelope["sha256"]
+                ):
                     raise ValueError("checkpoint_digest_mismatch")
                 previous = json.loads(data)
                 records.append(
@@ -313,6 +336,16 @@ def _run_payload(payload: Any) -> Any:
                     }
                 )
                 continue
+        if fresh >= payload.get("max_new_frames", 128):
+            return dict(
+                status="budget_exhausted",
+                completed_frames=len(records),
+                new_frames=fresh,
+                reused_frames=len(records) - fresh,
+                model_loaded=calculator is not None,
+                next_candidate=candidate["candidate_id"],
+            )
+        fresh += 1
         if calculator is None:
             load_start = time.monotonic()
             calculator, loaded_version = _calculator(payload)
@@ -349,13 +382,13 @@ def _run_payload(payload: Any) -> Any:
                     raise ValueError("source_frame_changed")
             if "positions" in candidate:
                 atoms.positions[:] = candidate["positions"]
-        for key, value in (
+        for field, value in (
             ("charge", payload.get("charge")),
             ("spin", payload.get("multiplicity")),
             ("external_field", payload.get("external_field")),
         ):
             if value is not None:
-                atoms.info[key] = value
+                atoms.info[field] = value
         # Different candidates and electronic states cannot reuse ASE result caches.
         calculator.reset()
         atoms.calc = calculator
@@ -434,7 +467,12 @@ def _run_payload(payload: Any) -> Any:
             partial = checkpoint.with_suffix(f".{os.getpid()}.tmp")
             with partial.open("x") as stream:
                 json.dump(
-                    {"record": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}, stream
+                    {
+                        "record": data,
+                        "key": key,
+                        "sha256": hashlib.sha256((key + data).encode()).hexdigest(),
+                    },
+                    stream,
                 )
             os.replace(partial, checkpoint)
         records.append(record)

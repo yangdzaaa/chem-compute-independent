@@ -103,6 +103,48 @@ def test_partitioned_train(call):
     assert call(req)["status"] == "BLOCK"
 
 
+def test_grid_replay(call):
+    receipt = call(training())["receipt"]
+    m = matrix(10, 2, 10)
+    rows = [
+        dict(
+            id=s["id"],
+            source_sha256=s["source_sha256"],
+            site="metal",
+            orbital="s",
+            spin="combined",
+            states=m["values"][i][0],
+            center_ev=0.0,
+            width_ev=1.0,
+            near_fermi_states=0.5,
+            grid_check=dict(
+                points=5,
+                coarse_points=3,
+                metrics=["states", "center_ev", "width_ev"],
+                delta=[-2.0, 0.0, 0.0],
+            ),
+        )
+        for i, s in enumerate(m["provenance"])
+    ]
+    req = dict(
+        operation="predict_grouped_v1",
+        artifact=receipt["artifact"],
+        expected_sha256=receipt["artifact_sha256"],
+        feature_matrix=m,
+        grid_rows=rows,
+    )
+    result = call(req)["receipt"]
+    assert result["grid_sensitivity"][0]["delta_prediction"] != 0
+    assert result["input_links"][0]["source_sha256"] == rows[0]["source_sha256"]
+    plan = screening_request(call)["screen"]
+    plan["rows"] = plan["rows"][:2]
+    req["screen"] = plan
+    sensitivity = call(req)["receipt"]["grid_sensitivity"]
+    assert all("selection_changed" in r for r in sensitivity)
+    rows[0]["source_sha256"] = "0" * 64
+    assert call(req)["status"] == "BLOCK"
+
+
 def test_calibrated_artifact(call):
     receipt = call(training())["receipt"]
     s = receipt["test_strata"][0]
@@ -190,6 +232,9 @@ def test_screen_chain(call):
         assert screen["independent_groups"] == 3
     req["compact"] = True
     summary = call(req)["receipt"]
+    assert summary["input_links_sha256"] == result["input_links_sha256"]
+    assert "input_links" not in summary and "domain" not in summary
+    assert summary["domain_summary"]["outside_count"] == 6
     assert summary["screens"] == result["screens"] and "predictions" not in summary
     for field, value in [
         ("parent_id", "s0"),
