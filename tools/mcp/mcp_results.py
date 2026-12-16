@@ -1,4 +1,5 @@
 """MCP result envelopes and compact receipt serialization."""
+
 from __future__ import annotations
 
 import hashlib
@@ -52,7 +53,21 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         "scheduler_mismatch",
     }:
         return "failed"
-    if raw_status in {"timeout", "interrupted", "in_progress", "partial", "partial_ok", "partial_failed", "warning", "warn", "parse_warning"} or payload.get("completeness") == "partial":
+    if (
+        raw_status
+        in {
+            "timeout",
+            "interrupted",
+            "in_progress",
+            "partial",
+            "partial_ok",
+            "partial_failed",
+            "warning",
+            "warn",
+            "parse_warning",
+        }
+        or payload.get("completeness") == "partial"
+    ):
         return "partial"
     if raw_status:
         return "ok"
@@ -127,14 +142,35 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
     receipt = {
         key: submission[key]
         for key in (
-            "status", "blockers", "warnings", "can_submit", "target", "workdir",
-            "task_family", "job_id", "job_name", "selected_nodes", "eligible_nodes",
+            "status",
+            "blockers",
+            "warnings",
+            "can_submit",
+            "target",
+            "workdir",
+            "task_family",
+            "job_id",
+            "job_name",
+            "selected_nodes",
+            "eligible_nodes",
             "authorized_nodes",
-            "selected_partition", "resources", "partition_limits", "walltime_policy", "input_identity",
-            "submission_attempted", "submission_performed", "retry_permitted",
-            "recording_error", "reviewed_slurm_script_sha256",
-            "script_sha256", "resource_plan_sha256", "input_sha256", "launcher",
-            "module", "executable", "lease_scope_sha256",
+            "selected_partition",
+            "resources",
+            "partition_limits",
+            "walltime_policy",
+            "input_identity",
+            "submission_attempted",
+            "submission_performed",
+            "retry_permitted",
+            "recording_error",
+            "reviewed_slurm_script_sha256",
+            "script_sha256",
+            "resource_plan_sha256",
+            "input_sha256",
+            "launcher",
+            "module",
+            "executable",
+            "lease_scope_sha256",
             "adsorption_scientific_review",
         )
         if key in submission
@@ -143,8 +179,14 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
         receipt["structure"] = {
             key: structure[key]
             for key in (
-                "symbols", "elements", "counts", "atom_count", "num_atoms", "selective_dynamics",
-                "selective_dynamics_policy", "problems",
+                "symbols",
+                "elements",
+                "counts",
+                "atom_count",
+                "num_atoms",
+                "selective_dynamics",
+                "selective_dynamics_policy",
+                "problems",
             )
             if key in structure
         }
@@ -153,19 +195,27 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
             receipt["structure"]["fixed_atom_count"] = sum(not any(row) for row in flags)
     if authorization:
         receipt["authorization"] = {
-            key: authorization[key] for key in ("status", "lease_id", "blockers")
+            key: authorization[key]
+            for key in ("status", "lease_id", "blockers")
             if key in authorization
         }
     if submission.get("jobsub"):
         receipt["jobsub"] = {
             key: submission["jobsub"][key]
-            for key in ("profile", "generation_argv", "script_filename", "sbatch_options", "generated_files")
+            for key in (
+                "profile",
+                "generation_argv",
+                "script_filename",
+                "sbatch_options",
+                "generated_files",
+            )
             if key in submission["jobsub"]
         }
     if submission.get("adsorption_centering"):
         normalization = submission["adsorption_centering"]
         receipt["adsorption_centering"] = {
-            key: value for key, value in normalization.items()
+            key: value
+            for key, value in normalization.items()
             if key not in {"files", "original_periodic_representation"}
         }
         receipt["adsorption_centering"]["files"] = {
@@ -256,13 +306,23 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
         if payload.get("job_id") and (status in {"submitted", "already_running"} or reused):
             receipt = {key: payload[key] for key in ("status", "task_id", "job_id")}
             if payload.get("persistence_status") == "failed" or payload.get("recording_error"):
-                receipt.update({
-                    key: payload[key] for key in (
-                        "persistence_status", "recording_error", "scheduler_accepted",
-                        "scheduler_request_sent", "retry_permitted", "next_action", "run_id",
-                        "scheduler_terminal_confirmed", "task_record_ref",
-                    ) if key in payload
-                })
+                receipt.update(
+                    {
+                        key: payload[key]
+                        for key in (
+                            "persistence_status",
+                            "recording_error",
+                            "scheduler_accepted",
+                            "scheduler_request_sent",
+                            "retry_permitted",
+                            "next_action",
+                            "run_id",
+                            "scheduler_terminal_confirmed",
+                            "task_record_ref",
+                        )
+                        if key in payload
+                    }
+                )
             if reused and status != "already_running":
                 receipt["submission_reused"] = True
             monitor = payload.get("background_monitor")
@@ -276,7 +336,9 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
             return receipt
         if payload.get("engine") == "ml" and (
             (payload.get("execution_performed") and status in {"ok", "completed"})
-            or (reused and status == "completed" and isinstance(payload.get("result_summary"), dict))
+            or (
+                reused and status == "completed" and isinstance(payload.get("result_summary"), dict)
+            )
         ):
             receipt = {
                 key: payload[key]
@@ -313,7 +375,8 @@ def mcp_success_call_result(
         details = structured_content.get("details") or {}
         if payload.get("action") == "submit" and isinstance(details.get("submission"), dict):
             structured_content["details"] = {
-                **details, "submission": _compact_vasp_submission_receipt(details["submission"]),
+                **details,
+                "submission": _compact_vasp_submission_receipt(details["submission"]),
             }
         if payload.get("action") == "status" and details:
             structured_content["details"] = _compact_vasp_status_receipt(details)
@@ -322,22 +385,39 @@ def mcp_success_call_result(
             summary = {
                 key: stages[key]
                 for key in (
-                    "local_bundle_dir", "remote_workdir", "readback_verified", "candidate_source",
-                    "local_potcar_source", "remote_potcar_source", "local_potcar_identity",
+                    "local_bundle_dir",
+                    "remote_workdir",
+                    "readback_verified",
+                    "candidate_source",
+                    "local_potcar_source",
+                    "remote_potcar_source",
+                    "local_potcar_identity",
                     "resource_plan",
                 )
                 if key in stages
             }
-            for key in ("remote_staging", "remote_potcar_generation", "local_generation", "local_check"):
+            for key in (
+                "remote_staging",
+                "remote_potcar_generation",
+                "local_generation",
+                "local_check",
+            ):
                 stage = stages.get(key)
                 if isinstance(stage, dict):
                     summary[key] = {
                         field: stage[field]
                         for field in (
-                            "status", "blockers", "problems", "readback_verified",
-                            "files_written", "reused_existing_inputs", "selective_dynamics_policy",
+                            "status",
+                            "blockers",
+                            "problems",
+                            "readback_verified",
+                            "files_written",
+                            "reused_existing_inputs",
+                            "selective_dynamics_policy",
                             "incar_template_version",
-                            "potcar_sha256", "potential_family", "potential_mapping",
+                            "potcar_sha256",
+                            "potential_family",
+                            "potential_mapping",
                         )
                         if field in stage
                     }
@@ -372,29 +452,52 @@ def mcp_success_call_result(
         structured_content["result"] = nested_result
         rich_content = (*rich_content, *nested_rich_content)
     text_payload = structured_content
-    if (summarize_discovery_text
-            and structured_content.get("contract_version") == "chem.mcp.discovery.v1"):
+    if (
+        summarize_discovery_text
+        and structured_content.get("contract_version") == "chem.mcp.discovery.v1"
+    ):
         text_fields = (
-            "contract_version", "status", "tool_count", "schema_version", "not_modified",
-            "empty_reason", "error", "unavailable_servers",
+            "contract_version",
+            "status",
+            "tool_count",
+            "schema_version",
+            "not_modified",
+            "empty_reason",
+            "error",
+            "unavailable_servers",
         )
         text_payload = {
-            key: structured_content[key] for key in text_fields
+            key: structured_content[key]
+            for key in text_fields
             if structured_content.get(key) is not None
         }
         text_payload["full_result"] = "structuredContent"
-        text_payload["full_text"] = 'Repeat with text_mode="full" and omit conditional versions to fetch all selected rows.'
+        text_payload["full_text"] = (
+            'Repeat with text_mode="full" and omit conditional versions to fetch all selected rows.'
+        )
         if text_payload.get("empty_reason") or text_payload.get("status") != "ok":
             for key in ("correction_call", "retry_call", "next_call"):
                 if key in structured_content:
                     text_payload[key] = structured_content[key]
-    elif (summarize_local_read_text and structured_content.get("contract_version") == "chem.mcp.invocation.v1"
-          and structured_content.get("result_status") in {"ok", "partial"}):
+    elif (
+        summarize_local_read_text
+        and structured_content.get("contract_version") == "chem.mcp.invocation.v1"
+        and structured_content.get("result_status") in {"ok", "partial"}
+    ):
         text_payload = {
-            key: structured_content[key] for key in (
-                "contract_version", "status", "server", "canonical_tool", "run_id", "result_status",
-                "stage_response", "selection", "can_promote_to_success",
-            ) if key in structured_content
+            key: structured_content[key]
+            for key in (
+                "contract_version",
+                "status",
+                "server",
+                "canonical_tool",
+                "run_id",
+                "result_status",
+                "stage_response",
+                "selection",
+                "can_promote_to_success",
+            )
+            if key in structured_content
         }
         result = structured_content.get("result") or {}
         if isinstance(result.get("items"), list):
@@ -404,11 +507,16 @@ def mcp_success_call_result(
             if reused_execution := sum(row.get("execution_reused", False) for row in items):
                 text_payload["execution_reused_count"] = reused_execution
             if failed_ids := set(result.get("unsuccessful_ids", ())):
-                text_payload["unsuccessful_items"] = [row for row in items if row["id"] in failed_ids]
+                text_payload["unsuccessful_items"] = [
+                    row for row in items if row["id"] in failed_ids
+                ]
         # A non-batch partial response keeps its original diagnostic shape.
         if structured_content["result_status"] == "ok" or "unsuccessful_items" in text_payload:
             text_payload["full_result"] = "structuredContent"
-            text_payload["full_text"] = 'Repeat the read with text_mode="full" and omit known_result_versions for complete text.'
+            text_payload["full_text"] = (
+                'Repeat with text_mode="full" for JSON text. Omit fields and known_result_versions '
+                "for every result field, or include only the batch IDs you need."
+            )
         else:
             text_payload = structured_content
     content: list[mcp_types.TextContent | mcp_types.ImageContent] = [
@@ -435,7 +543,10 @@ def mcp_success_call_result(
 
 
 def project_local_batch_versions(
-    payload: JsonDict, *, known: dict[str, str], binding: str,
+    payload: JsonDict,
+    *,
+    known: dict[str, str],
+    binding: str,
     project_roots: dict[str, str | None],
 ) -> JsonDict:
     """Leave invocation metadata fresh and reference only verified, client-held bodies."""
@@ -445,14 +556,19 @@ def project_local_batch_versions(
     items = []
     for item in result["items"]:
         body = item.get("result")
-        if (item.get("status") == "ok" and item.get("result_status", "ok") == "ok"
-                and (item.get("handler_executed") or item.get("execution_reused"))
-                and isinstance(body, dict)):
+        if (
+            item.get("status") == "ok"
+            and item.get("result_status", "ok") == "ok"
+            and (item.get("handler_executed") or item.get("execution_reused"))
+            and isinstance(body, dict)
+        ):
             try:
                 encoded = json.dumps(
                     [binding, project_roots.get(item["id"]), item["id"], body],
-                    sort_keys=True, separators=(",", ":"),
-                    ensure_ascii=True, allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                    allow_nan=False,
                 ).encode()
             except (TypeError, ValueError, RecursionError):
                 items.append(item)
@@ -467,7 +583,8 @@ def project_local_batch_versions(
 
 def _compact_vasp_status_receipt(details: JsonDict) -> JsonDict:
     summary = {
-        key: value for key, value in details.items()
+        key: value
+        for key, value in details.items()
         if key not in {"scheduler", "monitor_snapshot", "progress"}
     }
     progress = details.get("progress")
@@ -475,20 +592,34 @@ def _compact_vasp_status_receipt(details: JsonDict) -> JsonDict:
         observed = progress.get("result")
         observed = observed if isinstance(observed, dict) else progress
         summary["progress"] = {
-            key: observed[key] for key in (
-                "status", "snapshot_id", "ionic_steps", "electronic_steps", "blockers",
-            ) if key in observed
+            key: observed[key]
+            for key in (
+                "status",
+                "snapshot_id",
+                "ionic_steps",
+                "electronic_steps",
+                "blockers",
+            )
+            if key in observed
         }
         tasks = observed.get("tasks")
         if isinstance(tasks, list):
             summary["progress"]["tasks"] = [
                 {
-                    key: task[key] for key in (
-                        "workdir", "status", "path_status", "progress", "fatal_markers",
-                        "warning_classes", "error",
-                    ) if key in task
+                    key: task[key]
+                    for key in (
+                        "workdir",
+                        "status",
+                        "path_status",
+                        "progress",
+                        "fatal_markers",
+                        "warning_classes",
+                        "error",
+                    )
+                    if key in task
                 }
-                for task in tasks if isinstance(task, dict)
+                for task in tasks
+                if isinstance(task, dict)
             ]
     return summary
 
@@ -502,10 +633,23 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
     receipt = {
         key: payload[key]
         for key in (
-            "contract_version", "action", "status", "engine", "task_id", "execution_mode",
-            "run_id", "execute_requested", "execution_allowed", "execution_performed",
-            "parse_requested", "scientific_warnings", "can_promote_to_success",
-            "output_collected", "output_parsed", "parse_reused", "parse_seconds",
+            "contract_version",
+            "action",
+            "status",
+            "engine",
+            "task_id",
+            "execution_mode",
+            "run_id",
+            "execute_requested",
+            "execution_allowed",
+            "execution_performed",
+            "parse_requested",
+            "scientific_warnings",
+            "can_promote_to_success",
+            "output_collected",
+            "output_parsed",
+            "parse_reused",
+            "parse_seconds",
         )
         if key in payload
     }
@@ -521,10 +665,19 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
         receipt["analysis_result"] = {
             key: analysis[key]
             for key in (
-                "status", "parser_status", "energy_ev", "max_force_ev_per_ang",
-                "normal_termination", "error_termination", "last_scf_energy_hartree",
-                "imaginary_frequency_count", "failure_class", "suggested_next_action",
-                "diagnostic_summary", "parse_reused", "parse_seconds",
+                "status",
+                "parser_status",
+                "energy_ev",
+                "max_force_ev_per_ang",
+                "normal_termination",
+                "error_termination",
+                "last_scf_energy_hartree",
+                "imaginary_frequency_count",
+                "failure_class",
+                "suggested_next_action",
+                "diagnostic_summary",
+                "parse_reused",
+                "parse_seconds",
             )
             if key in analysis
         }

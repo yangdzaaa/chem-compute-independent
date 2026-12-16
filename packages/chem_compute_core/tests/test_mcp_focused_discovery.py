@@ -162,6 +162,157 @@ def test_inline_msd_reuses_execution_and_keeps_current_receipts(tmp_path):
             assert response["result"]["items"][0]["result"] == rows[0]["result"]
 
 
+def test_stdio_initializes_then_retries_a_failed_registration(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    from _mcp_test_helpers import ROOT
+
+    env = dict(
+        os.environ,
+        CHEM_COMPUTE_AUTHORITY_DB="",
+        CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
+        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path),
+        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+        PYTHONPATH=os.pathsep.join(
+            map(str, [ROOT / "tools/mcp", *sorted((ROOT / "packages").glob("*/src"))])
+        ),
+    )
+    script = """
+import os, runpy
+from pathlib import Path
+import mcp_sdk_requests
+dispatch = mcp_sdk_requests.dispatch_tools
+marker = Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]) / "catalog-attempts"
+def checked(server, build):
+    if server == "compute":
+        attempts = marker.read_text() if marker.exists() else ""
+        marker.write_text(attempts + "x")
+        if not attempts:
+            raise ModuleNotFoundError("fixture registration dependency unavailable")
+    return dispatch(server, build)
+mcp_sdk_requests.dispatch_tools = checked
+runpy.run_path("tools/mcp/chem_mcp_server.py", run_name="__main__")
+"""
+    with ExitStack() as stack:
+        proc = stack.enter_context(
+            subprocess.Popen(
+                [sys.executable, "-B", "-c", script],
+                cwd=ROOT,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        )
+        stack.callback(proc.terminate)
+        initialize_mcp(proc)
+        attempts = tmp_path / "catalog-attempts"
+        assert not attempts.exists()
+        req = dict(jsonrpc="2.0", method="tools/list", params={})
+        assert "error" in mcp_request(proc, dict(req, id=2))
+        res = mcp_request(proc, dict(req, id=3))
+        names = {tool["name"] for tool in res["result"]["tools"]}
+        assert {"chem_compute_list_tools", "chem_compute_call_tool"} <= names
+        assert attempts.read_text() == "xx"
+        servers = call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 4)
+        assert "vasp" in servers["servers"]
+        found = call_mcp_tool(
+            proc,
+            "chem_compute_list_tools",
+            dict(
+                server="vasp",
+                tool="vasp_kpoints_plan",
+                detail="full",
+            ),
+            5,
+        )
+        assert found["tools"][0]["execution_reuse_available"]
+        assert attempts.read_text() == "xx"
+
+
+def test_skill_spectrum_batch_delta_details_and_recovery(tmp_path):
+    args = skill_example(
+        "chem-real-compute-orchestration", "spectroscopy_broaden_ir", case="inline-infrared-batch"
+    )
+    env = dict(
+        CHEM_COMPUTE_AUTHORITY_DB="",
+        CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
+        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path),
+    )
+    with ExitStack() as stack:
+
+        def session():
+            proc = stack.enter_context(start_mcp_server("compute", env_overrides=env))
+            stack.callback(proc.terminate)
+            initialize_mcp(proc)
+            servers = call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)
+            assert "spectroscopy" in servers["servers"]
+            selections = {
+                "compute": ["chem_compute_call_tool"],
+                "spectroscopy": ["spectroscopy_broaden_ir", "spectroscopy_export_xy"],
+                "vasp": ["vasp_kpoints_plan"],
+                "md-analysis": ["md_analysis_diffusion_from_msd"],
+            }
+            schemas = call_mcp_tool(
+                proc,
+                "chem_compute_list_tools",
+                dict(selections=selections, detail="full"),
+                3,
+            )["tools"]
+            router, spectrum, output, *_ = schemas
+            assert len(schemas) == 5 and spectrum["execution_reuse_available"]
+            assert not output.get("execution_reuse_available") and not output.get("local_batch")
+            jsonschema.validate(args, router["inputSchema"])
+            for row in args["batch"]:
+                jsonschema.validate(args["arguments"] | row["arguments"], spectrum["inputSchema"])
+            return proc
+
+        def call(proc, arguments, request_id):
+            reply = mcp_request(
+                proc,
+                dict(
+                    jsonrpc="2.0",
+                    method="tools/call",
+                    id=request_id,
+                    params=dict(name="chem_compute_call_tool", arguments=arguments),
+                ),
+            )["result"]
+            return json.loads(reply["content"][0]["text"]), reply["structuredContent"]
+
+        first = session()
+        second = session()
+        _, original = call(first, args, 4)
+        items = original["result"]["items"]
+        assert [row["result"]["point_count"] for row in items] == [41, 21]
+        pins = {row["id"]: row["result_version"] for row in items}
+        failed_args = dict(
+            args,
+            known_result_versions=pins,
+            batch=[
+                args["batch"][0],
+                dict(id="coarse", arguments={"step": 0}),
+            ],
+        )
+        summary, failed = call(second, failed_args, 4)
+        fine, coarse = failed["result"]["items"]
+        assert fine["execution_reused"] and fine["result_reused"]
+        assert coarse["result"]["blockers"] == ["invalid_spectrum_grid"]
+        assert summary["unsuccessful_items"] == [coarse]
+        replay = dict(args, batch=args["batch"][1:], text_mode="full")
+        replay.pop("fields")
+        serialized, detailed = call(second, replay, 5)
+        assert serialized == detailed
+        (detail,) = detailed["result"]["items"]
+        assert detail["execution_reused"]
+        assert detail["result"]["xy"][10] == [1000, 2]
+        assert not detailed["stage_response"]["scientific_qualification_passed"]
+        _, denied = call(second, dict(args, tool="spectroscopy_export_xy"), 6)
+        assert not denied["handler_executed"]
+
+
 def test_inline_cache_recovers_if_stdio_writer_is_killed(tmp_path):
     import os
     import subprocess
@@ -827,6 +978,45 @@ def test_exact_selection_scopes_cache_and_refresh(monkeypatch):
     assert calls == ["vasp", "gaussian"]
     assert not discover(dict(conditional, refresh=True))["not_modified"]
     assert calls == ["vasp", "gaussian"] * 2
+
+
+def test_refresh_revalidates_only_selected_domain_and_its_other_schema_details():
+    discovery = load_mcp_module("mcp_discovery")
+    server = load_chem_mcp_server()
+    calls = []
+    vasp_default = "initial"
+
+    def catalog(name):
+        calls.append(name)
+        default = vasp_default if name == "vasp" else "unchanged"
+        return {
+            "example": server.ToolSpec(
+                name="example",
+                description=default,
+                handler=lambda _: None,
+                input_schema=server.object_schema(
+                    {"choice": {"type": "string", "default": default}}
+                ),
+            ),
+        }
+
+    gaussian = dict(server="gaussian", tool="example", detail="full")
+    vasp = dict(gaussian, server="vasp")
+    call = discovery.chem_compute_list_tools
+    before = call(gaussian, catalog=catalog)
+    old_vasp = call(vasp, catalog=catalog)["tools"][0]
+    vasp_default = "updated"
+    refreshed = call(dict(vasp, detail="index", refresh=True), catalog=catalog)
+    assert refreshed["tools"][0]["description"] == "updated"
+    pinned = {"vasp": {"example": old_vasp["schema_version"]}}
+    updated = call(dict(vasp, known_tool_versions=pinned), catalog=catalog)
+    assert updated["tools"][0]["inputSchema"]["properties"]["choice"]["default"] == "updated"
+    assert updated["invalidated_tools"] == [
+        dict(server="vasp", name="example", reason="version_mismatch")
+    ]
+    unchanged = call(dict(gaussian, if_schema_version=before["schema_version"]), catalog=catalog)
+    assert unchanged["not_modified"]
+    assert calls == ["gaussian", "vasp", "vasp"]
 
 
 def test_ambiguous_discovery_cannot_trigger_catalog_loads():

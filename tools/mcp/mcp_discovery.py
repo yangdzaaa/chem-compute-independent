@@ -133,6 +133,7 @@ class _MCPDiscoveryView:
 _MCP_DISCOVERY_CACHE_LOCK = Lock()
 _DEFAULT_LOADER = mcp_loader.load_server_module
 _DISCOVERY_SCOPE: str | None = None
+_REFRESH_GENERATIONS: dict[str, int] = {}
 _MAX_SCHEMA_BYTES = 2_000_000
 _SCHEMA_SLOT_COUNT = 4096
 _VERSION = re.compile(r"[a-f0-9]{64}\Z")
@@ -319,8 +320,12 @@ def _save_schemas(path: Path, key: str, item: _NamedTool) -> None:
                 temporary.unlink(missing_ok=True)
 
 
-@lru_cache(maxsize=64)
 def _mcp_discovery_catalog(server: str, catalog: Callable, loader: Callable) -> dict:
+    return _registered_catalog(server, catalog, loader, _REFRESH_GENERATIONS.get(server, 0))
+
+
+@lru_cache(maxsize=64)
+def _registered_catalog(server: str, catalog: Callable, loader: Callable, generation: int) -> dict:
     # The catalog can delegate through a scoped loader. Never reuse its tools
     # (or derived schemas) after that loader has been replaced.
     return catalog(server)
@@ -328,16 +333,19 @@ def _mcp_discovery_catalog(server: str, catalog: Callable, loader: Callable) -> 
 
 def _clear_discovery_caches() -> None:
     _mcp_discovery_view.cache_clear()
-    _mcp_discovery_catalog.cache_clear()
+    _registered_catalog.cache_clear()
     _named_tool.cache_clear()
     _catalog_index.cache_clear()
 
 
-def _use_discovery_scope(scope: str, refresh: bool) -> None:
+def _use_discovery_scope(scope: str, refresh_servers=()) -> None:
     global _DISCOVERY_SCOPE
-    if refresh or (_DISCOVERY_SCOPE is not None and scope != _DISCOVERY_SCOPE):
+    if _DISCOVERY_SCOPE is not None and scope != _DISCOVERY_SCOPE:
         _clear_discovery_caches()
+        _REFRESH_GENERATIONS.clear()
     _DISCOVERY_SCOPE = scope
+    for server in refresh_servers:
+        _REFRESH_GENERATIONS[server] = _REFRESH_GENERATIONS.get(server, 0) + 1
 
 
 @dataclass(frozen=True)
@@ -377,11 +385,11 @@ def _catalog_index(
     catalog: Callable,
     loader: Callable,
     directory: Path | None,
-    refresh: bool,
+    generation: int,
 ) -> _CatalogIndex:
     # This record holds descriptions for keyword search. Handlers and schemas are loaded on demand.
     slot = _schema_slot(directory, server, "", mode, "catalog-index", scope) if directory else None
-    saved = _read_schemas(*slot) if slot and not refresh else None
+    saved = _read_schemas(*slot) if slot and not generation else None
     if saved is not None:
         with suppress(ValueError, RecursionError):
             rows = json.loads(saved.row_json)
@@ -426,16 +434,16 @@ def _named_tool(
     catalog: Callable,
     loader: Callable,
     directory: Path | None,
-    refresh: bool,
+    generation: int,
 ) -> _NamedTool:
     if detail == "index":
-        index = _catalog_index(server, mode, scope, catalog, loader, directory, refresh)
+        index = _catalog_index(server, mode, scope, catalog, loader, directory, generation)
         return _index_tool(server, name, mode, scope, index)
     slot = _schema_slot(directory, server, name, mode, detail, scope) if directory else None
-    saved = _read_schemas(*slot) if slot and not refresh else None
+    saved = _read_schemas(*slot) if slot and not generation else None
     if saved is not None and saved.name == name and _schema_row_matches(saved, detail):
         return saved
-    if directory and not refresh:
+    if directory and not generation:
         for prefix in mcp_tool_compatibility_prefixes(server):
             if name.startswith(prefix):
                 candidate = name[len(prefix) :].lstrip("._-")
@@ -622,7 +630,7 @@ def _named_selection(
     unique_repairs = True
     grouped = "selections" in arguments
     with _MCP_DISCOVERY_CACHE_LOCK:
-        _use_discovery_scope(scope, refresh)
+        _use_discovery_scope(scope, requests if refresh else ())
         loader = mcp_loader.load_server_module
         for server, names in requests.items():
             try:
@@ -636,7 +644,7 @@ def _named_selection(
                         catalog,
                         loader,
                         directory,
-                        refresh,
+                        _REFRESH_GENERATIONS.get(server, 0),
                     )
                     for name in names
                 ]
@@ -823,11 +831,11 @@ def _mcp_discovery_view(
     query: str | None = None,
     stage_tools: frozenset[str] | None = None,
     directory: Path | None = None,
-    refresh: bool = False,
+    generation: int = 0,
 ) -> _MCPDiscoveryView:
     index_from_disk = False
     if detail == "index":
-        index = _catalog_index(server, mode, scope, catalog, loader, directory, refresh)
+        index = _catalog_index(server, mode, scope, catalog, loader, directory, generation)
         descriptions, index_from_disk = index.descriptions, index.from_disk
         selected_names = _matching_descriptions(descriptions, query, stage_tools)
         available_names = index.available
@@ -935,11 +943,19 @@ def _catalog_search(
     catalogs = {}
     index_hits = 0
     with _MCP_DISCOVERY_CACHE_LOCK:
-        _use_discovery_scope(scope, refresh)
+        _use_discovery_scope(scope, servers if refresh else ())
         loader = mcp_loader.load_server_module
         for server in servers:
             try:
-                index = _catalog_index(server, mode, scope, catalog, loader, directory, refresh)
+                index = _catalog_index(
+                    server,
+                    mode,
+                    scope,
+                    catalog,
+                    loader,
+                    directory,
+                    _REFRESH_GENERATIONS.get(server, 0),
+                )
                 catalogs[server] = index
                 index_hits += index.from_disk
             except (ImportError, FileNotFoundError) as exc:
@@ -986,7 +1002,15 @@ def _catalog_search(
             else:
                 try:
                     item = _named_tool(
-                        server, name, mode, detail, scope, catalog, loader, directory, refresh
+                        server,
+                        name,
+                        mode,
+                        detail,
+                        scope,
+                        catalog,
+                        loader,
+                        directory,
+                        _REFRESH_GENERATIONS.get(server, 0),
                     )
                 except (ImportError, FileNotFoundError) as exc:
                     issue = _unavailable_domain(server, exc)
@@ -1299,7 +1323,7 @@ def _discover(
     scope = _schema_scope()
     directory = _schema_directory(execution_mode, catalog) if detail == "index" else None
     with _MCP_DISCOVERY_CACHE_LOCK:
-        _use_discovery_scope(scope, refresh)
+        _use_discovery_scope(scope, (server,) if refresh else ())
         loader = mcp_loader.load_server_module
         try:
             view = _mcp_discovery_view(
@@ -1313,7 +1337,7 @@ def _discover(
                 query,
                 frozenset(MCP_DISCOVERY_STAGE_TOOLS[stage]) if stage else None,
                 directory,
-                refresh,
+                _REFRESH_GENERATIONS.get(server, 0),
             )
         except (ImportError, FileNotFoundError) as exc:
             return dict(

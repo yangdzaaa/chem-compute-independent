@@ -1,9 +1,9 @@
 """SDK stdio lifecycle; dispatch and tool bindings are supplied by the host."""
+
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from functools import lru_cache
 from typing import Any
 
 import anyio
@@ -32,7 +32,11 @@ def _recover_persisted_work(server: str) -> None:
     try:
         recover_background_monitors()
     except DurableStateIntegrityError as exc:
-        reason = "task database unavailable" if database_unavailable(exc) else "task database read failed"
+        reason = (
+            "task database unavailable"
+            if database_unavailable(exc)
+            else "task database read failed"
+        )
         logging.getLogger(__name__).warning("Monitor recovery deferred: %s", reason)
     if server == "compute":
         recover_project_workflows()
@@ -40,32 +44,51 @@ def _recover_persisted_work(server: str) -> None:
 
 async def run_sdk_mcp_server(
     server: str,
-    tools: dict[str, ToolSpec],
+    load_tools: Callable[[], dict[str, ToolSpec]],
     call_tool_handler: Callable,
     server_version: str,
 ) -> None:
     server_name = "chem-compute" if server == "compute" else f"chem-{server}-mcp"
     app = Server(server_name)
+    tools: dict[str, ToolSpec] | None = None
+    schemas: dict[str, list[mcp_types.Tool]] = {}
+    registration = anyio.Lock()
 
-    @lru_cache(maxsize=3)
-    def published_tools(mode: str) -> list[mcp_types.Tool]:
-        # The host binds the direct tools once per process. Their schemas depend on mode.
-        return [mcp_sdk_tool(server, tools[name]) for name in sorted(tools)]
+    async def registered_tools() -> dict[str, ToolSpec]:
+        nonlocal tools
+        if tools is None:
+            async with registration:
+                if tools is None:
+                    tools = await anyio.to_thread.run_sync(load_tools)
+        return tools
 
     @app.list_tools()
     async def list_tools() -> list[mcp_types.Tool]:
-        return published_tools(configured_execution_mode().value)
+        registered = await registered_tools()
+        mode = configured_execution_mode().value
+        if mode not in schemas:
+            async with registration:
+                if mode not in schemas:
+                    schemas[mode] = await anyio.to_thread.run_sync(
+                        lambda: [
+                            mcp_sdk_tool(server, registered[name]) for name in sorted(registered)
+                        ]
+                    )
+        return schemas[mode]
 
     @app.call_tool(validate_input=False)
     async def call_tool(
         name: str, arguments: dict[str, Any] | None
     ) -> mcp_types.CallToolResult | JsonDict:
-        return await call_tool_handler(app, server, tools, name, arguments)
+        return await call_tool_handler(app, server, await registered_tools(), name, arguments)
 
     async def recover() -> None:
         await anyio.to_thread.run_sync(_recover_persisted_work, server, abandon_on_cancel=True)
 
-    async with stdio_server() as (read_stream, write_stream), anyio.create_task_group() as background:
+    async with (
+        stdio_server() as (read_stream, write_stream),
+        anyio.create_task_group() as background,
+    ):
         # The persisted registry can wait for its database while the MCP
         # transport continues to serve discovery and unrelated tools.
         background.start_soon(recover)
