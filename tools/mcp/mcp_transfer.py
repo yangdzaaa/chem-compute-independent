@@ -127,13 +127,23 @@ def _download_lock(destination: Path) -> Path:
 
 
 def _publish_verified_file(
-    staged, destination, size, digest, readback, *, atomic_only=False, expected_file=None
+    staged,
+    destination,
+    size,
+    digest,
+    readback,
+    *,
+    atomic_only=False,
+    expected_file=None,
+    remaining=None,
 ):
     if destination.parent.resolve(strict=True) != destination.parent:
         raise ValueError("local_destination_parent_changed")
     with staged.open("rb") as source:
         os.fsync(source.fileno())
         verified = os.fstat(source.fileno())
+    if remaining is not None:
+        remaining()
     identity_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
     if expected_file is not None and any(
         getattr(verified, key) != getattr(expected_file, key) for key in identity_keys
@@ -201,6 +211,29 @@ def _seed_partial(seed: Path, staged: Path, snapshot: JsonDict, check_budget) ->
     return True
 
 
+def _verified_prefix(path, authoritative, remaining):
+    if authoritative is None:
+        return 0
+    block_size, digests = authoritative
+    offset = 0
+    with path.open("rb") as stream:
+        for expected in digests:
+            remaining()
+            digest = hashlib.sha256()
+            count = 0
+            while count < block_size:
+                data = stream.read(min(1024 * 1024, block_size - count))
+                if not data:
+                    return offset
+                digest.update(data)
+                count += len(data)
+                remaining()
+            if digest.hexdigest() != expected:
+                break
+            offset += block_size
+    return offset
+
+
 def _resume_output(
     *,
     target,
@@ -216,17 +249,17 @@ def _resume_output(
     recheck=None,
     deadline=None,
     atomic_only=False,
+    verified_segments=None,
+    require_current=False,
 ):
     """Serialize transfers to this destination and never resume across source revisions."""
     from chem_compute_ops._file_lock import project_file_lock
-    from mcp_collection_files import _project_facade_readback_file_facts
+    from mcp_collection_files import _local_file_identity, _project_facade_readback_file_facts
 
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("invalid_output_download_identity")
-    key = hashlib.sha256(
-        f"{target}\0{remote_path}\0{destination.name}\0{digest}".encode()
-    ).hexdigest()
-    directory = destination.parent / f".chem-xml-{key}"
+    key = hashlib.sha256(f"{target}\0{remote_path}\0{destination.name}".encode()).hexdigest()
+    directory = destination.parent / f".chem-xml-{key}-{digest}"
     staged = directory / destination.name
 
     def remaining():
@@ -266,7 +299,7 @@ def _resume_output(
         if destination.is_symlink():
             raise ValueError("download_symlink_forbidden")
         if destination.exists():
-            size, actual = readback(destination)
+            size, actual, destination_stat = readback(destination, with_identity=True)
             if digest != actual or (snapshot and size != snapshot["snapshot_size"]):
                 return {
                     "status": "blocked",
@@ -278,6 +311,15 @@ def _resume_output(
                     "artifacts": [],
                     "can_promote_to_success": False,
                 }
+            if not directory.is_symlink() and not staged.is_symlink():
+                with suppress(OSError):
+                    stage_stat = staged.lstat()
+                    if (stage_stat.st_dev, stage_stat.st_ino) == (
+                        destination_stat.st_dev,
+                        destination_stat.st_ino,
+                    ):
+                        staged.unlink()
+                        directory.rmdir()
             return {
                 "status": "completed",
                 "transfer_status": "reused",
@@ -292,10 +334,19 @@ def _resume_output(
                     {"path": str(destination), "size": size, "exists": True, "sha256": actual}
                 ],
             }
-        changed = any(
-            path.parent != directory
-            for path in destination.parent.glob(f".chem-xml-*/{destination.name}")
+        older = next(
+            (
+                path
+                for path in destination.parent.glob(f".chem-xml-{key}-*/{destination.name}")
+                if path.parent != directory
+                and not path.parent.is_symlink()
+                and not path.is_symlink()
+                and path.is_file()
+                and path.stat().st_nlink == 1
+            ),
+            None,
         )
+        changed = older is not None
         directory.mkdir(mode=0o700, exist_ok=True)
         if (
             directory.is_symlink()
@@ -303,6 +354,22 @@ def _resume_output(
             or (staged.exists() and (not staged.is_file() or staged.stat().st_nlink != 1))
         ):
             raise ValueError("unsafe_download_checkpoint")
+        recovered_prefix = 0
+        identity = None
+        if (
+            verified_segments
+            and older
+            and not staged.exists()
+            and older.stat().st_size >= 4 * 1024 * 1024
+        ):
+            recovered_prefix = _verified_prefix(older, verified_segments(), remaining)
+            if recovered_prefix:
+                # Move the private old revision under the same destination lock.
+                older.rename(staged)
+                with staged.open("r+b") as stream:
+                    stream.truncate(recovered_prefix)
+                with suppress(OSError):
+                    older.parent.rmdir()
         if seed is not None and not staged.exists():
             if not _seed_partial(seed, staged, snapshot, remaining):
                 return {
@@ -317,7 +384,10 @@ def _resume_output(
             # match the snapshot, so avoid hashing the same prefix twice.
             offset, existing = staged.stat().st_size, None
         else:
-            offset, existing = readback(staged) if staged.exists() else (0, None)
+            if staged.exists():
+                offset, existing, identity = readback(staged, with_identity=True)
+            else:
+                offset, existing = 0, None
         if max_bytes is not None and offset > max_bytes:
             raise ValueError("download_file_too_large")
 
@@ -363,6 +433,8 @@ def _resume_output(
             staging_path=str(staged),
             can_promote_to_success=False,
         )
+        if recovered_prefix:
+            result["verified_prefix_bytes"] = recovered_prefix
         if result.get("status") != "completed":
             if (
                 result.get("failure_class") == "transport_failed"
@@ -393,7 +465,10 @@ def _resume_output(
             result["bytes_present"] = snapshot["snapshot_size"]
         started = time.monotonic()
         try:
-            size, actual, verified_file = readback(staged, with_identity=True)
+            if existing == digest and identity is not None:
+                actual, verified_file = existing, identity
+            else:
+                size, actual, verified_file = readback(staged, with_identity=True)
         except TimeoutError:
             return {
                 **result,
@@ -443,6 +518,16 @@ def _resume_output(
                     "source_change": "rewritten_or_truncated",
                 }
             current = final["snapshot_size"] == snapshot["snapshot_size"]
+            if require_current and not current:
+                return {
+                    **result,
+                    "status": "interrupted",
+                    "failure_class": "source_changed",
+                    "source_change": "appended_during_transfer",
+                    "observed_source_size": final["snapshot_size"],
+                    "retryable": True,
+                    "next_action": "retry_snapshot_probe",
+                }
             result.update(
                 snapshot_current=current,
                 observed_source_size=final["snapshot_size"],
@@ -450,13 +535,21 @@ def _resume_output(
                 source_change="unchanged" if current else "appended_during_transfer",
             )
         if actual != digest or (snapshot and size != snapshot["snapshot_size"]):
-            staged.unlink()
+            prefix = 0
+            if verified_segments and size >= 4 * 1024 * 1024:
+                prefix = _verified_prefix(staged, verified_segments(), remaining)
+            if prefix:
+                with staged.open("r+b") as stream:
+                    stream.truncate(prefix)
+            else:
+                staged.unlink()
             return {
                 **result,
                 "status": "blocked",
                 "failure_class": "checksum_mismatch",
                 "blockers": ["download_digest_changed"],
-                "staging_path": None,
+                "staging_path": str(staged) if prefix else None,
+                "verified_prefix_bytes": prefix,
             }
         if deadline is not None and time.monotonic() >= deadline:
             return {
@@ -475,25 +568,42 @@ def _resume_output(
                 readback,
                 atomic_only=atomic_only,
                 expected_file=verified_file,
+                remaining=remaining,
             )
+        except TimeoutError:
+            return {
+                **result,
+                "status": "timeout",
+                "failure_class": "timeout",
+                "retryable": True,
+                "next_action": "retry_publication",
+            }
         except FileExistsError:
             return {**result, "status": "blocked", "blockers": ["local_destination_exists"]}
         except (OSError, ValueError) as exc:
             return {
                 **result,
                 "status": "blocked",
-                "failure_class": "local_publication",
+                "failure_class": (
+                    "local_storage_exhausted"
+                    if getattr(exc, "errno", None) in {errno.ENOSPC, errno.EDQUOT}
+                    else "local_publication"
+                ),
                 "blockers": ["download_publish_failed"],
                 "publication_error": type(exc).__name__,
             }
         staged.unlink(missing_ok=atomic_only and os.name == "nt")
         if not any(directory.iterdir()):
             directory.rmdir()
+        published = _local_file_identity(destination.lstat())
+        if published[:4] != _local_file_identity(verified_file)[:4]:
+            published = None
         return {
             **result,
             "local_path": str(destination),
             "staging_path": None,
             "local_sha256": actual,
+            **({"destination_identity": published} if published is not None else {}),
             "transfer_status": result.get(
                 "transfer_status", "incremental" if offset else "downloaded"
             ),
@@ -511,6 +621,7 @@ def remote_transfer_get(
     deadline=None,
     source_snapshot=None,
     atomic_only=False,
+    verified_segments=None,
 ) -> JsonDict:
     target = normalize_remote_target(optional_string(arguments.get("target")))
     requested_remote_path = str(arguments["remote_path"])
@@ -709,6 +820,8 @@ def remote_transfer_get(
                 max_bytes=arguments.get("max_bytes"),
                 process_executor=process_executor,
                 atomic_only=atomic_only,
+                verified_segments=verified_segments,
+                require_current=arguments.get("_require_current_snapshot") is True,
             )
         except TimeoutError:
             return {
