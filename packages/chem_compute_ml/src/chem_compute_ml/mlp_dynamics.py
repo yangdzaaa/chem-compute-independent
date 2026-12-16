@@ -13,6 +13,7 @@ from chem_compute_ml.mlp_fitting import PotentialArtifact, _failure, load_mlp_ca
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
     AtomIndex,
+    MlpElectronicState,
     MlpError,
     MlpGeometry,
     MlpInput,
@@ -32,6 +33,9 @@ class DynamicsRequest(MlpInput):
     trajectory_id: Name
     parent_id: Name
     geometry: MlpGeometry
+    electronic_state: MlpElectronicState | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     ensemble: Literal["nve", "nvt"]
     timestep_fs: Annotated[FiniteFloat, Field(gt=0, le=5)]
     seed: Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
@@ -244,6 +248,8 @@ def run_mlp_dynamics(
         if type(segment_steps) is not int or not 1 <= segment_steps <= 500:
             raise MlpError("segment_steps_out_of_range")
         payload = PotentialArtifact.model_validate(artifact)
+        if spec.electronic_state != payload.electronic_state:
+            raise MlpError("dynamics_electronic_state_mismatch")
         calculator = load_mlp_calculator(payload, model_sha256)
         return _run_segment(
             spec,
@@ -351,6 +357,9 @@ def _run_segment(
         "model_sha256": model_sha,
         "trajectory_id": spec.trajectory_id,
         "parent_id": spec.parent_id,
+        "electronic_state": None
+        if spec.electronic_state is None
+        else spec.electronic_state.model_dump(),
         "segment_start_step": step_start,
         "end_step": new_checkpoint["step"],
         "completed_steps": completed,
