@@ -199,6 +199,9 @@ def static_inputs(root):
 
 
 def test_bond_window_skill_example_stdio(tmp_path):
+    import hashlib
+    from xml.etree import ElementTree as ET
+
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     args = joined_inputs(tmp_path)
@@ -214,7 +217,7 @@ def test_bond_window_skill_example_stdio(tmp_path):
         (directory / "lobsterout").write_text(
             f"setting up local basis functions...\n{metal} (pbeVaspFit2015) 3d 4s\n"
             "H (pbeVaspFit2015) 1s\nINFO: projected\n"
-            "finished successfully\nTotal spilling: 1 %\n"
+            "finished successfully\nabs. total spilling: 1.0e0 %\nabs. charge spilling: .75 %\n"
         )
         for kind in ("COHP", "COOP"):
             (directory / f"{kind}CAR.lobster").write_text(
@@ -248,6 +251,8 @@ def test_bond_window_skill_example_stdio(tmp_path):
         assert row["cohp_window.unpolarized"] == pytest.approx(1)
         assert row["coop_window.unpolarized"] == pytest.approx(1)
         assert good["sources"]["1"]["cohp"]["endpoint_basis"]["H"]["orbitals"] == ["1s"]
+        assert good["sources"]["1"]["cohp"]["spilling_percent"] == [1]
+        assert good["sources"]["1"]["cohp"]["charge_spilling_percent"] == [0.75]
         path = tmp_path / "1" / "ICOHPLIST.lobster"
         content = path.read_text()
         path.write_text(content.removesuffix(" 0\n") + " 2\n")
@@ -264,6 +269,51 @@ def test_bond_window_skill_example_stdio(tmp_path):
         assert revised["dataset_summary"]["disk_hits"] >= 3 * len(config["files"])
         config["bond_window_ev"] = example["dataset"]["bond_window_ev"]
         assert run(8)["dataset"] == good
+        profile = tmp_path / "1" / "lobsterout"
+        quality = profile.read_text()
+        profile.write_text(quality + "abs. total spilling: 1.2 %\n")
+        assert run(9)["dataset"]["sources"]["1"]["issues"]["cohp"] == "lobster_spilling_spin_count_mismatch"
+        profile.write_text(quality)
+        assert run(10)["dataset"] == good
+        config["components"].append("bader")
+        del config["files"]["1"]["valence_e"]
+        no_valence = run(11)["dataset"]
+        assert no_valence["rows"][0]["metal.bader_basin"] == pytest.approx(7.5)
+        assert no_valence["rows"][0]["metal.bader_net"] is None
+        assert no_valence["sources"]["1"]["bader"]["feature_issues"]["metal.bader_net"] == "bader_valence_not_declared"
+        config["files"]["1"]["valence_e"] = [8]
+        malformed = run(12)["dataset"]
+        assert malformed["rows"][0]["metal.bader_basin"] == pytest.approx(7.5)
+        assert malformed["sources"]["1"]["bader"]["feature_issues"]["metal.bader_net"] == "bader_valence_atom_count_mismatch"
+        config["files"]["1"]["valence_e"] = [8, 1]
+        assert run(13)["dataset"]["rows"][0]["metal.bader_net"] == pytest.approx(0.5)
+        sample = args["dos_batch"]["samples"][0]
+        source = tmp_path / sample["path"]
+        root = ET.fromstring(source.read_bytes())
+        atomtypes = root.find(".//array[@name='atomtypes']")
+        for i, label in enumerate(("atomspertype", "element", "mass", "valence", "pseudopotential")):
+            node = ET.Element("field")
+            node.text = label
+            atomtypes.insert(i, node)
+        atomtypes.find("set/rc/c[4]").text = "16"
+        atoms = root.find(".//array[@name='atoms']")
+        for i, label in enumerate(("element", "atomtype")):
+            node = ET.Element("field")
+            node.text = label
+            atoms.insert(i, node)
+        for i, node in enumerate(atoms.findall("set/rc"), 1):
+            ET.SubElement(node, "c").text = str(i)
+        payload = ET.tostring(root)
+        source.write_bytes(payload)
+        sample["source_sha256"] = hashlib.sha256(payload).hexdigest()
+        mismatch = run(14)["dataset"]
+        assert mismatch["rows"][0]["metal.bader_net"] is None
+        assert mismatch["rows"][0]["metal.bader_basin"] == pytest.approx(7.5)
+        assert mismatch["sources"]["1"]["bader"]["feature_issues"]["metal.bader_net"] == "bader_valence_vasprun_mismatch"
+        config["files"]["1"]["valence_e"] = [16, 1]
+        recovered = run(15)["dataset"]
+        assert recovered["rows"][0]["metal.bader_net"] == pytest.approx(8.5)
+        assert recovered["sources"]["1"]["bader"]["valence_source"] == "vasprun.xml.atominfo"
     finally:
         server.kill()
         server.wait()
@@ -846,6 +896,24 @@ def test_observation_shard_skill_example_stdio(tmp_path):
         layout_file.write_bytes(payload)
         options["sample_manifest"]["source_sha256"] = hashlib.sha256(payload).hexdigest()
         assert run(13)["observations_page"] == warm["observations_page"]
+        alias = tmp_path / "copy.xml"
+        alias.write_bytes((tmp_path / samples[0]["path"]).read_bytes())
+        samples[1] = dict(samples[0], id="different-id", task_id="different-task", path=alias.name)
+        payload = json.dumps(samples).encode()
+        layout_file.write_bytes(payload)
+        options["sample_manifest"]["source_sha256"] = hashlib.sha256(payload).hexdigest()
+        shard.pop("expected_layout_sha256")
+        shared = run(14)
+        assert shared["dataset_summary"]["reused_dos"] == 2
+        aliases = list(csv.DictReader(io.StringIO(shared["observations_page"]["csv"])))
+        total = [r for r in aliases if r["feature"] == "dos.cell.total.unpolarized.states"]
+        assert [(r["sample_id"], r["task_id"]) for r in total] == [("1", samples[0]["task_id"]), ("different-id", "different-task")]
+        assert total[0]["value"] == total[1]["value"]
+        assert shared["dataset_summary"]["compatibility"] == "incompatible"
+        layout_file.unlink()
+        assert run(15)["reason"] == "missing_or_oversized_local_file"
+        layout_file.write_bytes(payload)
+        assert run(16)["observations_page"] == shared["observations_page"]
     finally:
         server.kill()
         server.wait()
@@ -896,6 +964,33 @@ def test_locpot_reduction_survives_window_revision(tmp_path, monkeypatch):
     compressed.write_bytes(valid_gzip)
     assert render(args)["paired_changes"] == second["paired_changes"]
     assert len(calls) == 3
+
+
+def test_manifest_disappearance_after_layout(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    tool = load_mcp_module("servers.electronic_post")
+    dataset = load_mcp_module("servers.electronic_dataset")
+    manifest = tmp_path / "manifest.json"
+    original = json.dumps([{"id": "first", "path": "first.xml", "source_sha256": "0" * 64}]).encode()
+    manifest.write_bytes(original)
+    reference = {"id": "manifest", "path": manifest.name, "source_sha256": hashlib.sha256(original).hexdigest()}
+    schema = tool.dos_schema()["properties"]["samples"]
+    shard = {"index": 0, "size": 1}
+    before = dataset.manifest_layout
+
+    def withdraw(*args):
+        digest = before(*args)
+        manifest.unlink()
+        return digest
+
+    monkeypatch.setattr(dataset, "manifest_layout", withdraw)
+    with pytest.raises(ValueError, match="observation_shard_manifest_unreadable"):
+        dataset.read_shard_manifest(tmp_path, reference, shard, schema)
+    monkeypatch.setattr(dataset, "manifest_layout", before)
+    manifest.write_bytes(original)
+    assert dataset.read_shard_manifest(tmp_path, reference, shard, schema)[0][0]["id"] == "first"
 
 
 def test_fragment_name_isolation(tmp_path):

@@ -31,7 +31,7 @@ def reference_data(verified, digest):
     from chem_compute_vasp.electronic_bands import read_band_run
     from chem_compute_vasp.electronic_descriptors import unchanged
 
-    run = read_band_run(verified[0])
+    run = read_band_run(verified[0], parse_eigen=False)
     unchanged([verified])
     return dict(
         **energy_fields(run),
@@ -228,6 +228,30 @@ def structure_context(source):
 GEOMETRY_SITE_TOLERANCE_ANGSTROM = 1e-4
 
 
+def within_geometry_tolerance(residuals, tolerance):
+    """Test whether one common translation can absorb the mapped roundoff."""
+    import numpy as np
+    from scipy.optimize import minimize
+
+    scaled = np.asarray(residuals) / tolerance
+    if np.linalg.norm(scaled, axis=1).max() <= 1:
+        return True
+
+    def margin(offset):
+        return 1 - np.sum((scaled + offset) ** 2, axis=1)
+
+    start = -scaled.mean(axis=0)
+    if margin(start).min() >= -1e-9:
+        return True
+    fit = minimize(
+        lambda shift: float(shift @ shift), start, method="SLSQP",
+        jac=lambda shift: 2 * shift,
+        constraints={"type": "ineq", "fun": margin, "jac": lambda shift: -2 * (scaled + shift)},
+        options={"maxiter": 24, "ftol": 1e-10},
+    )
+    return bool(margin(fit.x).min() >= -1e-9)
+
+
 def same_periodic_geometry(left, right):
     """Match ordered lattice vectors and species after a shared origin shift."""
     import numpy as np
@@ -253,13 +277,29 @@ def same_periodic_geometry(left, right):
     tolerance = GEOMETRY_SITE_TOLERANCE_ANGSTROM
     for position in b_sites[anchor]:
         shift = a_sites[anchor][0] - position
+        assignments = []
         for element in species:
-            out_of_range = lattice.get_all_distances(a_sites[element], b_sites[element] + shift) > tolerance
-            rows, columns = linear_sum_assignment(out_of_range)
-            if out_of_range[rows, columns].any():
+            before, after = a_sites[element], b_sites[element] + shift
+            distances = lattice.get_all_distances(before, after)
+            outside = distances > tolerance
+            rows, columns = linear_sum_assignment(outside)
+            if outside[rows, columns].any():
+                # A single anchored atom can carry its own coordinate roundoff.
+                # Keep only assignments that can still fit inside twice the tolerance.
+                outside = distances > 2 * tolerance
+                rows, columns = linear_sum_assignment(np.where(outside, 4 * tolerance * len(before), distances))
+            if outside[rows, columns].any():
                 break
+            assignments.extend(zip(before[rows], after[columns], distances[rows, columns], strict=True))
         else:
-            return True
+            if all(distance <= tolerance for _, _, distance in assignments):
+                return True
+            residuals = []
+            for before, after, _ in assignments:
+                _, image = lattice.get_distance_and_image(before, after)
+                residuals.append((after + image - before) @ left_basis)
+            if within_geometry_tolerance(residuals, tolerance):
+                return True
     return False
 
 

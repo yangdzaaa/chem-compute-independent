@@ -1581,14 +1581,16 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
             batch_options = arguments["dos_batch"]
             config = arguments.get("dataset")
             shard = (config or {}).get("observation_page", {}).get("shard")
+            layout = None
             if "sample_manifest" in batch_options:
                 if shard is None or "samples" in batch_options:
                     raise ValueError("sample_manifest_requires_observation_shard")
                 from servers.electronic_dataset import read_shard_manifest
 
-                batch_options = dict(batch_options, samples=read_shard_manifest(
+                samples, layout = read_shard_manifest(
                     workdir, batch_options["sample_manifest"], shard, dos_schema()["properties"]["samples"],
-                ))
+                )
+                batch_options = dict(batch_options, samples=samples)
             if "samples" not in batch_options:
                 raise ValueError("dos_samples_required")
             if len(batch_options["samples"]) > 32 and shard is None:
@@ -1597,7 +1599,7 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
                 from servers.electronic_dataset import material_dataset, observation_shard
 
                 if shard is not None:
-                    return observation_shard(workdir, batch_options, config, shard, cache=cache)
+                    return observation_shard(workdir, batch_options, config, shard, cache=cache, layout=layout)
                 return material_dataset(
                     workdir, batch_options, config, cache=cache,
                 )
@@ -1842,10 +1844,9 @@ def parse_lobster_output(path: Path) -> JsonDict:
         return {"exists": False, "path": str(path), "finished": False}
     content = path.read_bytes()
     text = content.decode("utf-8", errors="replace")
-    spilling = None
-    match = re.search(r"Total spilling:\s*([+-]?(?:\d+\.\d+|\d+))\s*%", text, flags=re.I)
-    if match:
-        spilling = float(match.group(1))
+    spelling = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)\s*%"
+    total = [float(v) for v in re.findall(r"\btotal spilling:\s*" + spelling, text, re.I)]
+    charge = [float(v) for v in re.findall(r"\bcharge spilling:\s*" + spelling, text, re.I)]
     basis = {}
     _, marker, block = text.partition("setting up local basis functions...")
     if marker:
@@ -1863,11 +1864,10 @@ def parse_lobster_output(path: Path) -> JsonDict:
         "finished": bool(
             re.search(r"^\s*(?:LOBSTER\s+)?finished\b(?!\s+with errors)", text, re.I | re.M)
         ),
-        "spilling_by_occurrence_percent": [
-            float(v) for v in re.findall(r"total spilling:\s*([+-]?\d+(?:\.\d+)?)\s*%", text, re.I)
-        ],
+        "spilling_by_occurrence_percent": total,
+        "charge_spilling_by_occurrence_percent": charge,
         "source_sha256": hashlib.sha256(content).hexdigest(),
-        "total_spilling_percent": spilling,
+        "total_spilling_percent": total[0] if total else None,
         "reported_basis": basis,
     }
 
