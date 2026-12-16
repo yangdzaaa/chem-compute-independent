@@ -13,6 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from chem_compute_core.slurm_queue import validate_dependency
+from chem_compute_ops.job_execution import active_queue_guard as _active_queue_guard
+from chem_compute_ops.job_execution import (
+    resolve_partition_walltime,
+    submission_receipt_owned_by_caller,
+    submit_job_script,
+)
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
 from chem_mcp_shared import (
     JsonDict,
@@ -24,12 +30,6 @@ from cluster_jobsub import (
     jobsub_generation_guard,
     plan_jobsub_submission,
     resolve_jobsub_profile,
-)
-from daily_execution import active_queue_guard as _active_queue_guard
-from daily_execution import (
-    resolve_partition_walltime,
-    submission_receipt_owned_by_caller,
-    submit_daily_script,
 )
 
 from servers import vasp
@@ -63,7 +63,7 @@ _NO_OVERWRITE = (
 
 def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
     """Re-read the exact candidate-bound image tree before the scheduler boundary."""
-    from chem_compute_vasp.daily_science import incar_values
+    from chem_compute_vasp.calculation_analysis import incar_values
     from chem_compute_vasp.modeling import NebCandidatePath, review_neb_candidate_path
 
     result: JsonDict = {"status": "blocked", "blockers": [], "input_identity": {}}
@@ -316,8 +316,8 @@ def _json_digest(value) -> str:
 
 
 @dataclass(frozen=True)
-class VaspDailyRequest:
-    """Validated submission parameters shared by the daily VASP steps."""
+class VaspSubmissionRequest:
+    """Validated submission parameters shared by the VASP steps."""
 
     dry_run: bool
     launcher_name: str
@@ -348,7 +348,7 @@ class VaspDailyRequest:
 
 
 
-def _normalize_daily_request(arguments, result, *, render_only, plan_only):
+def _normalize_submission_request(arguments, result, *, render_only, plan_only):
     blockers = result["blockers"]
     dry_run = arguments.get("dry_run", True)
     launcher_name = arguments.get("launcher", "srun")
@@ -599,7 +599,7 @@ def _normalize_daily_request(arguments, result, *, render_only, plan_only):
     if maximum_nodes is not None and resources["nodes"] > maximum_nodes:
         blockers.append("project_concurrency_budget_exceeded")
         return None
-    return VaspDailyRequest(
+    return VaspSubmissionRequest(
         dry_run=dry_run,
         launcher_name=launcher_name,
         dependency=dependency,
@@ -867,7 +867,7 @@ def _validate_staged_inputs(request, result, arguments, expected_plan):
         blockers.append("input_snapshot_missing")
         return None
     if arguments.get("scientific_spec"):
-        from chem_compute_vasp.daily_science import compare_geometry_text
+        from chem_compute_vasp.calculation_analysis import compare_geometry_text
 
         spec = arguments["scientific_spec"]
         parent = Path(spec.get("parent_path") or snapshot / "POSCAR").resolve()
@@ -916,7 +916,7 @@ def _validate_staged_inputs(request, result, arguments, expected_plan):
             blockers.append("restart_target_inputs_changed:" + name)
         hashes[name] = str(digest or "")
     if restart_identity and not blockers:
-        from chem_compute_vasp.daily_science import incar_values
+        from chem_compute_vasp.calculation_analysis import incar_values
         from chem_compute_vasp.electronic_restart import validate_restart
 
         try:
@@ -1052,7 +1052,7 @@ def _validate_staged_inputs(request, result, arguments, expected_plan):
 
 
 
-def _observe_daily_submission(request, result):
+def _observe_job_submission(request, result):
     blockers = result["blockers"]
     dry_run = request.dry_run
     target = request.target
@@ -1083,7 +1083,7 @@ def _observe_daily_submission(request, result):
 
 
 
-def _execute_daily_submission(request, result, arguments, script, hashes, protected, neb):
+def _execute_job_submission(request, result, arguments, script, hashes, protected, neb):
     blockers = result["blockers"]
     dependency = request.dependency
     target = request.target
@@ -1137,7 +1137,7 @@ def _execute_daily_submission(request, result, arguments, script, hashes, protec
         centering = result.get("adsorption_centering")
         if centering:
             from chem_compute_core.file_output import write_new_bytes
-            from daily_execution import daily_input_guard
+            from chem_compute_ops.job_execution import submission_input_guard
 
             from servers.vasp_adsorption_centering import centering_submit_guard
 
@@ -1145,7 +1145,7 @@ def _execute_daily_submission(request, result, arguments, script, hashes, protec
                 raise ValueError("adsorption_centering_source_identity_changed")
             pre_submit_guard = (
                 *pre_submit_guard,
-                *daily_input_guard(root, workdir, hashes, protected),
+                *submission_input_guard(root, workdir, hashes, protected),
                 *centering_submit_guard(centering),
             )
             submit_hashes.update({name: change["sha256"] for name, change in centering["files"].items()})
@@ -1174,7 +1174,7 @@ def _execute_daily_submission(request, result, arguments, script, hashes, protec
                 "scheduler_options": tuple(jobsub_plan["sbatch_options"]),
                 "reviewed_script_sha256": jobsub_plan["script_sha256"],
             }
-        submission = submit_daily_script(
+        submission = submit_job_script(
             target=target,
             workdir=workdir,
             remote_root=root,
@@ -1238,7 +1238,7 @@ def _execute_daily_submission(request, result, arguments, script, hashes, protec
 
 
 
-def daily_vasp_submit(
+def submit_vasp_job(
     arguments: JsonDict, *, render_only: bool = False, plan_only: bool = False,
     expected_plan: JsonDict | None = None,
 ) -> JsonDict:
@@ -1255,7 +1255,7 @@ def daily_vasp_submit(
         "side_effect_level": "P0_readonly",
     }
     blockers = result["blockers"]
-    request = _normalize_daily_request(arguments, result, render_only=render_only, plan_only=plan_only)
+    request = _normalize_submission_request(arguments, result, render_only=render_only, plan_only=plan_only)
     if request is None:
         return result
     if plan_only:
@@ -1269,7 +1269,7 @@ def daily_vasp_submit(
     if inputs is None:
         return result
     hashes, protected, neb = inputs
-    nodes = _observe_daily_submission(request, result)
+    nodes = _observe_job_submission(request, result)
     script = _render_resource_plan(nodes, request, result, arguments, plan_only=plan_only)
     if expected_plan:
         verified = {
@@ -1294,7 +1294,7 @@ def daily_vasp_submit(
     result.update({"status": "planned", "can_submit": True})
     if request.dry_run or render_only:
         return result
-    return _execute_daily_submission(request, result, arguments, script, hashes, protected, neb)
+    return _execute_job_submission(request, result, arguments, script, hashes, protected, neb)
 
 
 def resources_array(arguments: JsonDict) -> bool:

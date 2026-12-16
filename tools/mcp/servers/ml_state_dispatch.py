@@ -56,7 +56,7 @@ from servers.ml_state_collection import (
     _verify_file,
     _verify_published_state_inputs,
 )
-from servers.vasp_daily_publication import _project_path
+from servers.vasp_input_publication import _project_path
 
 _COLLECT_FILES = ("POSCAR", "INCAR", "KPOINTS", "POTCAR", "OUTCAR", "vasprun.xml", "CONTCAR")
 _MAX_SCRIPT_BYTES = 1024 * 1024
@@ -67,7 +67,7 @@ class PublishedVaspStateRunConfiguration(BaseModel):
 
     The script is trusted executable configuration. Its scientific launcher,
     environment and backend limits still require independent runner validation.
-    No final-input research approval is required for these daily modes.
+    No final-input research approval is required for these assist and reproducible modes.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -227,7 +227,7 @@ class PublishedVaspStateMaterializer:
         )
         mode = ExecutionMode(config.execution_mode)
         if active_execution_mode() not in {None, mode}:
-            raise ValueError("current execution mode differs from configured daily mode")
+            raise ValueError("current execution mode differs from configured execution mode")
         with execution_mode_scope(mode):
             return self._build(request, config, mode, digest)
 

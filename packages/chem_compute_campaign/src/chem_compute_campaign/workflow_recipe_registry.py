@@ -1499,7 +1499,7 @@ def _prepare_vasp_candidate(
         )
     # The facade may complete the remote write and verify its input readback,
     # then report that its preflight still blocks promotion (for example when
-    # the daily submit checks reject the task).  Keep that status on the
+    # the project submit checks reject the task).  Keep that status on the
     # prepare receipt so the orchestrator cannot advance to submit and so the
     # returned facts about the performed write remain auditable.
     result_state = _receipt_state(result)

@@ -69,7 +69,7 @@ def tools() -> list[ToolSpec]:
                 "replay_request. No caller metrics or replacement training configuration; all paths "
                 "admitted before reads. Read only, no model loading/training/inference, writes, "
                 "queue mutation or execution permission. No issuer/science authentication or "
-                "atomic snapshot across sources. Daily modes only."
+                "atomic snapshot across sources. Assist and reproducible modes only."
                 " Optional artifact_read_root admits historical model/prediction reads under "
                 "current caller scope; CSV/state/queue remain project-local. Canonical scope "
                 "binds evaluation identity and replay. Redeclare on every replay; saved "
@@ -111,7 +111,7 @@ def ml_train_evaluate_collected_next_round(arguments):
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_round_evaluation_daily_mode_required"])
+        return result(blockers=["ml_round_evaluation_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):

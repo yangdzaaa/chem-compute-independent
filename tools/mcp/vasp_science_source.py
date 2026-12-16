@@ -1,4 +1,4 @@
-"""Separate original daily VASP inputs from their retained result directory."""
+"""Separate original VASP inputs from their retained result directory."""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def infer_vasp_stage(values, record, input_directory, *, binding=None):
         expected = original_input_digest(record, "INCAR")
         if digest != expected:
             raise ValueError("upstream_input_identity_changed:INCAR")
-    from chem_compute_vasp.daily_science import incar_values
+    from chem_compute_vasp.calculation_analysis import incar_values
 
     values_by_key = incar_values(_read_stable_text(project, path))
     try:

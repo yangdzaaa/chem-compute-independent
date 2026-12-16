@@ -34,7 +34,7 @@ def _seed_record(project, *, target, cpu, task_id="same-task"):
     store = project.application.durable_store
     store.compare_and_set(DurableStateWriteRequest(
         key=DurableStateKey(scope="daily_task", entity_id=prefix + ":" + task_id),
-        schema_ref="chem_compute.daily-task-authority.v1", expected_revision=0,
+        schema_ref="chem_compute.task-authority.v1", expected_revision=0,
         payload={"task_id": task_id, "record": {"task_id": task_id,
             "project_root": str(project.root), "status": "prepared", "lifecycle_stage": "prepared",
             "context": {"display_name": project.root.name, "backend": "remote", "target": target,

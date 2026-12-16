@@ -9,8 +9,8 @@ from chem_compute_core.execution_mode import (
     execution_mode_scope,
     normalize_execution_mode,
 )
+from chem_compute_ops.job_execution import call_with_output_guard, local_output_block
 from chem_mcp_shared import JsonDict, ToolSpec
-from daily_execution import call_with_output_guard, local_output_block
 from execution_authority import (
     active_decision_authority_receipt,
     active_decision_context,

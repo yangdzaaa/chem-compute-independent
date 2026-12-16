@@ -62,7 +62,7 @@ def ranking_arguments(tmp_path, input_request):  # noqa: F811 - imported pytest 
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_ranking_and_snapshot_replay_preserve_lineage_without_writes(
+def test_project_ranking_and_snapshot_replay_preserve_lineage_without_writes(
     tmp_path, ranking_arguments, monkeypatch, mode
 ):
     monkeypatch.setattr(
@@ -237,7 +237,7 @@ def test_direct_controlled_ranking_stops_before_request_handling(monkeypatch, re
     handler = ml_train.ml_train_validate_ranking if restore else ml_train.ml_train_rank_candidates
     with execution_mode_scope("controlled"):
         result = handler({"request": {"execution_mode": "assist"}})
-    assert result["blockers"] == ["ml_preview_daily_mode_required"]
+    assert result["blockers"] == ["ml_preview_requires_assist_or_reproducible"]
     assert result["side_effects_executed"] is False
 
 

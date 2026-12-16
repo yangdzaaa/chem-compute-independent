@@ -75,7 +75,7 @@ def test_failed_process_cannot_bind_complete_input_manifest(monkeypatch):
     assert result["retry_permitted"] is False
 
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def test_energy_analysis_does_not_silently_accept_unused_index(monkeypatch):

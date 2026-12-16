@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 from chem_compute_core.durable_state import durable_state_payload_sha256 as sha
-from test_daily_vasp_publication_mcp import publication_case as publication_case
 from test_ml_artifact_uri_mcp import _call
 from test_ml_collected_feedback_mcp import _mutate_task
 from test_ml_external_queue_mcp import _files
@@ -29,6 +28,7 @@ from test_ml_state_collection_mcp import published_collection as published_colle
 from test_ml_state_publication_mcp import _queue
 from test_ml_state_publication_mcp import queued_publication as queued_publication
 from test_ml_vasp_preparation_mcp import preparation_case as preparation_case
+from test_vasp_input_publication_mcp import publication_case as publication_case
 
 import chem_compute_ml as ml
 from chem_compute_vasp import modeling
@@ -377,7 +377,7 @@ def test_replay_revalidates_external_sources_and_current_environment(
     [
         "input",
         "potential",
-        "published-manifest",
+        "potcar-policy",
         "binding",
         "collected-copy",
         "queue-spec",
@@ -393,10 +393,10 @@ def test_external_scope_preserves_original_collection_evidence_checks(
     assert first["result_status"] == "ok", first
     raw = copy.deepcopy(first["result"]["replay_request"])
     target = Path(case.publication["workdir"])
-    if kind in {"input", "published-manifest", "binding"}:
+    if kind in {"input", "potcar-policy", "binding"}:
         name = {
             "input": "INCAR",
-            "published-manifest": "daily-input-publication.json",
+            "potcar-policy": "POTCAR.manifest.json",
             "binding": "candidate-state-inputs.json",
         }[kind]
         (target / name).write_bytes(b"x" * (target / name).stat().st_size)

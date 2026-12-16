@@ -10,13 +10,13 @@ import pytest
 
 import chem_compute_ml as ml
 
-HELPERS = runpy.run_path(str(Path(__file__).with_name("test_daily_training_preview.py")))
+HELPERS = runpy.run_path(str(Path(__file__).with_name("test_training_preview_routing.py")))
 
 
 @pytest.fixture
 def preparation_payload(tmp_path):
     payload = HELPERS["training_payload"](
-        HELPERS["prepare_daily"](HELPERS["daily_input_payload"](tmp_path))
+        HELPERS["prepare_project"](HELPERS["explicit_input_payload"](tmp_path))
     )
     payload.pop("metric_results")
     return payload
@@ -93,7 +93,7 @@ def test_preparation_rejects_invalid_inputs_and_budget(tmp_path, preparation_pay
     elif failure == "unready":
         p["input_preview"]["input_object_ready"] = False
     elif failure == "source_bytes":
-        (tmp_path / "daily.csv").write_text("changed data")
+        (tmp_path / "submission_case.csv").write_text("changed data")
     elif failure == "empty_train":
         p["input_preview"]["dataset_snapshot"]["split_refs"][0]["row_count"] = 0
     else:

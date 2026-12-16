@@ -1,6 +1,6 @@
 # Chem Compute MCP 实现
 
-Codex 注册一个 `chem-compute` 入口。安装与更新见[安装说明](../../docs/MCP_PORTABLE_INSTALL.md)，任务操作见[日常指南](../../docs/MCP_DAILY_USE.md)。
+Codex 注册一个 `chem-compute` 入口。安装与更新见[安装说明](../../docs/MCP_PORTABLE_INSTALL.md)，任务操作见[日常指南](../../docs/MCP_USAGE.md)。
 
 ## 从调用定位实现
 

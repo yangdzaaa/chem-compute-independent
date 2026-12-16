@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import pytest
 from chem_compute_core.durable_state import DurableStateKey, DurableStateRecord
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def test_large_project_task_pages_filter_before_loading_records(project, monkeypatch):
@@ -31,7 +31,7 @@ def test_large_project_task_pages_filter_before_loading_records(project, monkeyp
             }
             record = DurableStateRecord.issue(
                 key=DurableStateKey(scope="daily_task", entity_id=project_prefix + task_id),
-                schema_ref="chem_compute.daily-task-authority.v1", revision=1,
+                schema_ref="chem_compute.task-authority.v1", revision=1,
                 payload=payload, recorded_at=recorded_at,
             )
             rows.append((record.key.scope, record.key.entity_id, record.schema_ref,

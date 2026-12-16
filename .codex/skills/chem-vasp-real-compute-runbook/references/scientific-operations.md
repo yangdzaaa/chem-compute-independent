@@ -64,7 +64,7 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ## Remote POTCAR Preparation
 
-For daily remote VASP preparation, a local licensed `POTCAR` is not always required. If the configured remote VASPKIT profile is available, `chem_compute_project_prepare` can stage the other inputs, generate POTCAR on the remote host, and verify safe element order plus redacted hash/size metadata. `execute=false` only previews; `execute=true` performs preparation and still does not submit. POTCAR contents are not returned or copied to the local machine. This route is currently unavailable to `controlled` execution because its remote POTCAR bundle-binding gate is not implemented; do not describe the controlled path as supported.
+For remote VASP preparation, a local licensed `POTCAR` is not always required. If the configured remote VASPKIT profile is available, `chem_compute_project_prepare` can stage the other inputs, generate POTCAR on the remote host, and verify safe element order plus redacted hash/size metadata. `execute=false` only previews; `execute=true` performs preparation and still does not submit. POTCAR contents are not returned or copied to the local machine. This route is currently unavailable to `controlled` execution because its remote POTCAR bundle-binding gate is not implemented; do not describe the controlled path as supported.
 
 ## VASPKIT Execution Location
 

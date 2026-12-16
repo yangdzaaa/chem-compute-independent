@@ -1,4 +1,4 @@
-"""Daily memory inputs -> local exclusive files; synthetic potentials only."""
+"""Project memory inputs -> local exclusive files; synthetic potentials only."""
 
 from __future__ import annotations
 
@@ -13,22 +13,21 @@ from pathlib import Path
 
 import pytest
 from _mcp_router_helpers import load_chem_mcp_server
-from chem_compute_vasp.input_compile import replay_legacy_daily_vasp_input_bundle
 from test_ml_vasp_preparation_mcp import preparation_case as preparation_case
 
 from chem_compute_vasp import (
-    VaspDailyInputRenderingRequest,
-    render_daily_vasp_input_bundle,
-    vasp_daily_input_receipt_sha256,
+    VaspExplicitInputRenderingRequest,
+    render_explicit_vasp_input_bundle,
+    vasp_explicit_input_receipt_sha256,
 )
 
 
 @pytest.fixture
 def publication_case(tmp_path, request):
     helpers = runpy.run_path(
-        str(Path(__file__).parents[2] / "chem_compute_vasp/tests/test_daily_input_rendering.py")
+        str(Path(__file__).parents[2] / "chem_compute_vasp/tests/test_explicit_input_rendering.py")
     )
-    payload = helpers["daily_payload"]()
+    payload = helpers["explicit_payload"]()
     payload["execution_mode"] = getattr(request, "param", "assist")
     sources = tmp_path / "potentials"
     sources.mkdir()
@@ -45,14 +44,15 @@ def publication_case(tmp_path, request):
     ]
     payload["potcar_content_sha256"] = sha256(b"".join(parts)).hexdigest()
     payload["potcar_byte_length"] = sum(map(len, parts))
-    receipt = render_daily_vasp_input_bundle(
-        VaspDailyInputRenderingRequest.model_validate_json(json.dumps(payload))
+    receipt = render_explicit_vasp_input_bundle(
+        VaspExplicitInputRenderingRequest.model_validate_json(json.dumps(payload))
     )
     return {
         "project_root": str(tmp_path),
+        "record_manifest": True,
         "workdir": str(tmp_path / "state-inputs"),
         "receipt": receipt.model_dump(mode="json"),
-        "receipt_sha256": vasp_daily_input_receipt_sha256(receipt),
+        "receipt_sha256": vasp_explicit_input_receipt_sha256(receipt),
         "potcar_component_paths": paths,
     }
 
@@ -61,14 +61,23 @@ def call(arguments, mode="assist"):
     return load_chem_mcp_server().chem_compute_call_tool(
         {
             "server": "vasp",
-            "tool": "vasp_input_publish_daily",
+            "tool": "vasp_input_publish",
             "execution_mode": mode,
             "arguments": arguments,
         }
     )
 
 
-def test_daily_receipt_publishes_exact_inputs_and_replays(publication_case):
+def test_publication_returns_manifest_in_memory_by_default(publication_case):
+    publication_case.pop("record_manifest")
+    first = call(publication_case)["result"]
+    assert first["manifest"]["receipt"] == publication_case["receipt"]
+    assert "manifest_path" not in first
+    assert not (Path(publication_case["workdir"]) / "input-publication.json").exists()
+    assert not call(first["replay_request"])["result"]["side_effects_executed"]
+
+
+def test_project_receipt_publishes_exact_inputs_and_replays(publication_case):
     first = call(publication_case)
     assert first["result_status"] == "ok", first
     result = first["result"]
@@ -80,7 +89,7 @@ def test_daily_receipt_publishes_exact_inputs_and_replays(publication_case):
     assert potcar.decode() not in json.dumps(result)
     assert not result["runner_dispatch_permitted"]
     assert result["filesystem_materialized"]
-    manifest = json.loads((workdir / "daily-input-publication.json").read_text())
+    manifest = json.loads((workdir / "input-publication.json").read_text())
     assert manifest == result["manifest"]
     assert manifest["receipt"] == publication_case["receipt"]
     before = {
@@ -98,12 +107,12 @@ def test_daily_receipt_publishes_exact_inputs_and_replays(publication_case):
 def test_publication_requires_task_reason_for_every_new_active_assignment(publication_case):
     raw = publication_case["receipt"]["request"]
     raw["parameter_reasons"].pop("ENCUT")
-    incomplete = render_daily_vasp_input_bundle(
-        VaspDailyInputRenderingRequest.model_validate_json(json.dumps(raw))
+    incomplete = render_explicit_vasp_input_bundle(
+        VaspExplicitInputRenderingRequest.model_validate_json(json.dumps(raw))
     )
     publication_case.update(
         receipt=incomplete.model_dump(mode="json"),
-        receipt_sha256=vasp_daily_input_receipt_sha256(incomplete),
+        receipt_sha256=vasp_explicit_input_receipt_sha256(incomplete),
     )
     blocked = call(publication_case)
     assert blocked["result_status"] == "blocked", blocked
@@ -112,24 +121,13 @@ def test_publication_requires_task_reason_for_every_new_active_assignment(public
     assert not blocked["result"]["write_attempted"]
     assert not Path(publication_case["workdir"]).exists()
 
-    # A saved v1 receipt still publishes its original, independently pinned bytes.
-    for key in ("parameter_reasons", "vasp_version"):
-        raw.pop(key)
-    legacy = replay_legacy_daily_vasp_input_bundle(
-        VaspDailyInputRenderingRequest.model_validate_json(json.dumps(raw))
-    )
-    publication_case.update(
-        receipt=legacy.model_dump(mode="json"),
-        receipt_sha256=vasp_daily_input_receipt_sha256(legacy),
-    )
-    restored = call(publication_case)
-    assert restored["result_status"] == "ok", restored
-    incar = next(item for item in legacy.rendered_files if item.relative_path == "INCAR")
-    assert (Path(publication_case["workdir"]) / "INCAR").read_bytes() == incar.content.encode()
+    publication_case["receipt"]["schema_version"] = "withdrawn.v1"
+    assert call(publication_case)["result_status"] == "failed"
+    assert not Path(publication_case["workdir"]).exists()
 
 
 NAMES = [
-    "daily-input-publication.json",
+    "input-publication.json",
     "POSCAR",
     "INCAR",
     "KPOINTS",
@@ -199,7 +197,7 @@ def test_interrupted_publication_resumes_without_rewriting(
     )
     assert len(before) == position + int(after_link)
     if before:
-        assert "daily-input-publication.json" in before
+        assert "input-publication.json" in before
     monkeypatch.setattr(vasp, "publish_new_bytes", publish)
     recovered = call(publication_case)
     assert recovered["result_status"] == "ok", recovered
@@ -264,12 +262,12 @@ def test_source_or_receipt_drift_blocks_before_writing(publication_case, change,
                 else (129 * 1024 * 1024 if change == "bound" else 1)
             )
         # Keep receipt derivation valid so this reaches the source comparison.
-        receipt = render_daily_vasp_input_bundle(
-            VaspDailyInputRenderingRequest.model_validate_json(json.dumps(payload))
+        receipt = render_explicit_vasp_input_bundle(
+            VaspExplicitInputRenderingRequest.model_validate_json(json.dumps(payload))
         )
         arguments.update(
             receipt=receipt.model_dump(mode="json"),
-            receipt_sha256=vasp_daily_input_receipt_sha256(receipt),
+            receipt_sha256=vasp_explicit_input_receipt_sha256(receipt),
         )
     result = call(arguments)
     assert result["result_status"] != "ok", result
@@ -321,7 +319,7 @@ def test_all_paths_admitted_before_source_reads(
     else:
         (tmp_path / "linked-dir").symlink_to(outside, target_is_directory=True)
         arguments["workdir"] = str(tmp_path / "linked-dir" / "destination")
-    module = importlib.import_module("servers.vasp_daily_publication")
+    module = importlib.import_module("servers.vasp_input_publication")
     monkeypatch.setattr(
         module,
         "_potcar_snapshot",
@@ -365,14 +363,15 @@ def test_concurrent_same_request_recovers_same_manifest(publication_case):
 
 
 @pytest.mark.parametrize("publication_case", ["assist", "reproducible"], indirect=True)
-def test_daily_modes_and_new_source_process_recovery(publication_case):
+def test_project_modes_and_new_source_process_recovery(publication_case):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
     mode = publication_case["receipt"]["request"]["execution_mode"]
     first = call(publication_case, mode)
     assert first["result_status"] == "ok", first
     saved = json.loads(Path(first["result"]["manifest_path"]).read_text())
-    arguments = {key: saved[key] for key in publication_case}
+    arguments = {key: saved[key] for key in publication_case if key != "record_manifest"}
+    arguments["record_manifest"] = True
     arguments["expected_manifest_sha256"] = first["result"]["manifest_sha256"]
     process = start_mcp_server(
         "compute",
@@ -387,15 +386,15 @@ def test_daily_modes_and_new_source_process_recovery(publication_case):
     )
     try:
         initialize_mcp(process)
-        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "vasp", "tool": "vasp_input_publish_daily"}, 2)
-        spec = next(t for t in listing["tools"] if t["name"] == "vasp_input_publish_daily")
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"server": "vasp", "tool": "vasp_input_publish"}, 2)
+        spec = next(t for t in listing["tools"] if t["name"] == "vasp_input_publish")
         assert spec["annotations"]["readOnlyHint"] is False
         recovered = call_mcp_tool(
             process,
             "chem_compute_call_tool",
             {
                 "server": "vasp",
-                "tool": "vasp_input_publish_daily",
+                "tool": "vasp_input_publish",
                 "execution_mode": mode,
                 "arguments": arguments,
             },
@@ -411,7 +410,7 @@ def test_daily_modes_and_new_source_process_recovery(publication_case):
 
 def test_controlled_and_mode_drift_reject_before_reads(publication_case, monkeypatch):
     load_chem_mcp_server()
-    module = importlib.import_module("servers.vasp_daily_publication")
+    module = importlib.import_module("servers.vasp_input_publication")
     monkeypatch.setattr(module, "_potcar_snapshot", lambda *a: pytest.fail("source read"))
     for mode in ("controlled", "reproducible"):
         result = call(publication_case, mode)
@@ -474,12 +473,12 @@ def test_saved_publication_cannot_hide_source_or_request_drift(publication_case,
     else:
         raw = arguments["receipt"]["request"]
         raw["incar_tags"]["ENCUT"] += 50
-        changed = render_daily_vasp_input_bundle(
-            VaspDailyInputRenderingRequest.model_validate_json(json.dumps(raw))
+        changed = render_explicit_vasp_input_bundle(
+            VaspExplicitInputRenderingRequest.model_validate_json(json.dumps(raw))
         )
         arguments.update(
             receipt=changed.model_dump(mode="json"),
-            receipt_sha256=vasp_daily_input_receipt_sha256(changed),
+            receipt_sha256=vasp_explicit_input_receipt_sha256(changed),
         )
         # Even a new caller-pinned valid receipt cannot overwrite the old bundle.
         arguments.pop("expected_manifest_sha256")
@@ -511,11 +510,11 @@ def test_direct_invalid_schema_cannot_trigger_source_reads(publication_case, mon
     from chem_compute_core.execution_mode import execution_mode_scope
 
     load_chem_mcp_server()
-    module = importlib.import_module("servers.vasp_daily_publication")
+    module = importlib.import_module("servers.vasp_input_publication")
     jsonschema.Draft202012Validator.check_schema(module.tools()[0].input_schema)
     monkeypatch.setattr(module, "_potcar_snapshot", lambda *a: pytest.fail("source read"))
     with execution_mode_scope("assist"):
         for field, value in (("overwrite", True), ("write", "yes"), ("execution_mode", "assist")):
-            result = module.vasp_input_publish_daily({**publication_case, field: value})
+            result = module.vasp_input_publish({**publication_case, field: value})
             assert result["status"] == "BLOCK", result
             assert not result["write_attempted"]

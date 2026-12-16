@@ -123,7 +123,9 @@ def test_catalog_keyword_filter_is_case_insensitive_and_combines_with_stage():
     discover = load_chem_mcp_server().chem_compute_list_tools
     args = {"server": "vasp", "query": "InPuT validate", "stage": "prepare"}
     result = discover(args)
-    assert [row["name"] for row in result["tools"]] == ["vasp_validate_input_set"]
+    assert {row["name"] for row in result["tools"]} == {
+        "vasp_input_restore", "vasp_validate_input_set",
+    }
     assert result["tool_count"] < result["available_tool_count"]
     assert discover(dict(args, if_schema_version=result["schema_version"]))["not_modified"]
     assert discover(dict(args, query="nonexistent"))["empty_reason"] == "query_matches_no_tools"

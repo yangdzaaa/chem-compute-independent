@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from test_project_task_continuation import task_tool
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 @pytest.fixture(params=["sqlite", "postgresql"])

@@ -114,9 +114,19 @@ def _copy_local_collection_entries(
         raise ValueError("collection file conflicts with a directory path")
     for path in reserved_paths:
         _check_new_collection_manifest(path, targets)
-    for target in targets:
+    reused = set()
+    for target, source in targets.items():
         assert_no_reparse_path(destination_root, target)
         if target.exists() or target.is_symlink():
+            if (
+                source.is_file() and target.is_file() and not target.is_symlink()
+                and not target.samefile(source)
+                and target.stat().st_size == source.stat().st_size
+                and _project_facade_readback_file_facts(source)
+                == _project_facade_readback_file_facts(target)
+            ):
+                reused.add(target)
+                continue
             raise FileExistsError(f"cannot replace existing collection destination: {target}")
     for path in directories:
         assert_no_reparse_path(destination_root, path)
@@ -127,7 +137,7 @@ def _copy_local_collection_entries(
         assert_no_reparse_path(destination_root, path)
         path.mkdir(exist_ok=True)
     for target, source in targets.items():
-        if source.is_dir():
+        if target in reused or source.is_dir():
             continue
         assert_no_reparse_path(source_root, source)
         assert_no_reparse_path(destination_root, target)

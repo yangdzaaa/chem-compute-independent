@@ -159,7 +159,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_rank_candidates",
             description=(
-                "Revalidate a full daily evaluation_request and rank caller-supplied candidate "
+                "Revalidate a full project evaluation_request and rank caller-supplied candidate "
                 "scores using the established ML proposal contract. Return a replayable JSON "
                 "snapshot without training, inference, saving or queueing tasks. "
                 "request contains bridge parameters without training_preview; it is derived here. "
@@ -172,7 +172,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_validate_ranking",
             description=(
-                "Restore a daily ranking JSON snapshot, verify its SHA-256 and rederive "
+                "Restore a project ranking JSON snapshot, verify its SHA-256 and rederive "
                 "the full bridge/proposals. Attached prediction evaluations also reverify "
                 "project-local sources; external artifacts require artifact_read_root redeclared on replay. "
                 "Previews without evaluations retain historical replay. "
@@ -186,7 +186,7 @@ def tools() -> list[ToolSpec]:
             name="ml_train_prepare_inputs",
             description=(
                 "Prepare a read-only ML input preview from a frozen project-local dataset. "
-                "Daily assist/reproducible modes only; omitted request execution_mode uses "
+                "Assist/reproducible modes only; omitted request execution_mode uses "
                 "the active route. No training, dispatch, writes or scientific qualification. "
                 "The current helper has no training execution backend."
             ),
@@ -197,10 +197,10 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_evaluation_preview",
             description=(
-                "Recheck daily ML inputs and package preview metrics, optionally recomputed "
+                "Recheck project ML inputs and package preview metrics, optionally recomputed "
                 "from a complete prediction_evaluation receipt, "
                 "with frozen data, group and budget bindings. Does not train, dispatch, evaluate a model "
-                "or write results. The input preview mode must match the active daily route. "
+                "or write results. The input preview mode must match the active project route. "
                 "Explicit artifact_read_root admits historical model/prediction files, never dataset sources."
             ),
             input_schema=_preview_schema(evaluation=True),
@@ -279,7 +279,7 @@ def _preview_schema(*, evaluation: bool) -> JsonDict:
         properties["execution_mode"] = {
             "type": "string",
             "enum": [ExecutionMode.ASSIST.value, ExecutionMode.REPRODUCIBLE.value],
-            "description": "Omitted mode inherits the active daily route.",
+            "description": "Omitted mode inherits the active project route.",
         }
     return _artifact_scope_schema(schema) if evaluation else schema
 
@@ -377,12 +377,12 @@ def _scoped_preview_request(
     if not isinstance(input_payload, dict):
         raise ValueError("ML input preview must be an object")
     if "decision_context" in input_payload:
-        raise ValueError("embedded decision_context is not accepted by daily preview tools")
+        raise ValueError("embedded decision_context is not accepted by project preview tools")
     # New preparation requests inherit the route. Existing preview objects retain
     # their historical controlled default; missing mode never downgrades them.
     default = ExecutionMode.CONTROLLED.value if evaluation else mode.value
     if input_payload.get("execution_mode", default) != mode.value:
-        raise ValueError("ML input execution_mode must match the active daily route mode")
+        raise ValueError("ML input execution_mode must match the active project route mode")
     if not evaluation:
         payload["execution_mode"] = mode.value
     snapshot = input_payload.get("dataset_snapshot")
@@ -469,7 +469,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
     operation = "evaluate_predictions"
     if mode is ExecutionMode.CONTROLLED:
         return _preview_result(
-            operation, mode, status="BLOCK", blockers=["ml_preview_daily_mode_required"]
+            operation, mode, status="BLOCK", blockers=["ml_preview_requires_assist_or_reproducible"]
         )
     try:
         project = resolve_project_root(arguments["project_root"])
@@ -585,7 +585,7 @@ def ml_train_import_candidate_predictions(arguments: JsonDict) -> JsonDict:
     operation = "import_candidate_predictions"
     if mode is ExecutionMode.CONTROLLED:
         return _preview_result(
-            operation, mode, status="BLOCK", blockers=["ml_preview_daily_mode_required"]
+            operation, mode, status="BLOCK", blockers=["ml_preview_requires_assist_or_reproducible"]
         )
     try:
         project = resolve_project_root(arguments["project_root"])
@@ -664,7 +664,7 @@ def _ranking_operation(arguments: JsonDict, *, restore: bool) -> JsonDict:
         )
 
     if mode is ExecutionMode.CONTROLLED:
-        return result(status="BLOCK", blockers=["ml_preview_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_preview_requires_assist_or_reproducible"])
     try:
         scope = _artifact_read_scope(arguments)
         if restore:
@@ -726,7 +726,7 @@ def _ranking_operation(arguments: JsonDict, *, restore: bool) -> JsonDict:
             snapshot = build_ml_ranking_snapshot(request)
         if snapshot.request.training_preview.execution_mode is not mode:
             raise ValueError(
-                "ranking snapshot execution_mode must match the active daily route mode"
+                "ranking snapshot execution_mode must match the active project route mode"
             )
         exported = snapshot.model_dump(mode="json")
         return result(
@@ -784,7 +784,7 @@ def _preview_operation(arguments: JsonDict, *, evaluation: bool) -> JsonDict:
     operation = "evaluation_preview" if evaluation else "prepare_inputs"
     if mode is ExecutionMode.CONTROLLED:
         return _preview_result(
-            operation, mode, status="BLOCK", blockers=["ml_preview_daily_mode_required"]
+            operation, mode, status="BLOCK", blockers=["ml_preview_requires_assist_or_reproducible"]
         )
     try:
         scope = _artifact_read_scope(arguments) if evaluation else None

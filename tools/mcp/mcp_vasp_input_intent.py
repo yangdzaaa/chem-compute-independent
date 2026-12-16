@@ -30,7 +30,7 @@ class VaspPreparationIntent:
     input_bundle_arguments: JsonDict
     execute: bool
     remote_workdir: str | None
-    daily_mode: bool
+    remote_project_execution: bool
     previous_plan: JsonDict
     local_bundle_path: Path
     neb_contents: dict[str, bytes]
@@ -94,7 +94,7 @@ def _read_preparation_intent(arguments, *, project_root, workdir, backend):
         nested_workdir = optional_string(nested_preflight.get("workdir"))
         if nested_workdir and nested_workdir.startswith("/"):
             remote_workdir = nested_workdir
-    daily_mode = (
+    remote_project_execution = (
         backend != "local"
         and normalize_execution_mode(
             arguments.get("execution_mode"),
@@ -227,7 +227,7 @@ def _read_preparation_intent(arguments, *, project_root, workdir, backend):
         input_bundle_arguments=input_bundle_arguments,
         execute=execute,
         remote_workdir=remote_workdir,
-        daily_mode=daily_mode,
+        remote_project_execution=remote_project_execution,
         previous_plan=previous_plan,
         local_bundle_path=local_bundle_path,
         neb_contents=neb_contents,

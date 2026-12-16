@@ -28,14 +28,14 @@ from chem_compute_core.execution_mode import (
 from chem_compute_core.local_process import local_science_environment, run_local_process
 from chem_compute_vasp.incar_annotations import missing_task_parameter_reasons
 from chem_compute_vasp.input_compile import (
-    VaspDailyInputRenderingReceipt,
-    VaspDailyInputRenderingRequest,
+    VaspExplicitInputRenderingReceipt,
+    VaspExplicitInputRenderingRequest,
     VaspKpointsSpec,
     VaspPotcarPolicyManifest,
-    render_daily_vasp_input_bundle,
+    render_explicit_vasp_input_bundle,
     render_vasp_input_bundle,
-    restore_daily_vasp_input_bundle,
-    vasp_daily_input_receipt_sha256,
+    restore_explicit_vasp_input_bundle,
+    vasp_explicit_input_receipt_sha256,
 )
 from chem_compute_vasp.modeling import (
     AdsorbateModelingRequest,
@@ -979,8 +979,8 @@ def vasp_modeling_reevaluation_render(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _daily_render_schema(*, restore: bool) -> JsonDict:
-    model = VaspDailyInputRenderingReceipt if restore else VaspDailyInputRenderingRequest
+def _explicit_render_schema(*, restore: bool) -> JsonDict:
+    model = VaspExplicitInputRenderingReceipt if restore else VaspExplicitInputRenderingRequest
     schema = model.model_json_schema()
     definitions = schema.pop("$defs", {})
     for name in (
@@ -1008,21 +1008,21 @@ def _daily_render_schema(*, restore: bool) -> JsonDict:
     }
 
 
-def _daily_render(arguments: JsonDict, *, restore: bool) -> JsonDict:
+def _explicit_render(arguments: JsonDict, *, restore: bool) -> JsonDict:
     mode = active_execution_mode() or configured_execution_mode()
     if mode is ExecutionMode.CONTROLLED:
-        raise ValueError("daily VASP rendering requires assist or reproducible mode")
+        raise ValueError("VASP rendering requires assist or reproducible mode")
     allowed = (
         {"receipt", "receipt_sha256", "execution_mode"}
         if restore
         else {"request", "execution_mode"}
     )
     if set(arguments) - allowed:
-        raise ValueError("unsupported daily VASP rendering arguments")
+        raise ValueError("unsupported VASP rendering arguments")
     if arguments.get("execution_mode", mode.value) != mode.value:
-        raise ValueError("daily VASP rendering mode must match active route")
+        raise ValueError("VASP rendering mode must match active route")
     if restore:
-        receipt = restore_daily_vasp_input_bundle(
+        receipt = restore_explicit_vasp_input_bundle(
             arguments["receipt"], expected_sha256=arguments["receipt_sha256"]
         )
         if receipt.request.execution_mode != mode.value:
@@ -1032,16 +1032,16 @@ def _daily_render(arguments: JsonDict, *, restore: bool) -> JsonDict:
         if payload.get("execution_mode", mode.value) != mode.value:
             raise ValueError("request mode must match active route")
         payload["execution_mode"] = mode.value
-        request = VaspDailyInputRenderingRequest.model_validate_json(
+        request = VaspExplicitInputRenderingRequest.model_validate_json(
             json.dumps(payload, allow_nan=False)
         )
-        receipt = render_daily_vasp_input_bundle(request)
+        receipt = render_explicit_vasp_input_bundle(request)
     return {
         "status": "ok",
-        "operation": "vasp_input_restore_daily" if restore else "vasp_input_render_daily",
+        "operation": "vasp_input_restore" if restore else "vasp_input_render",
         "execution_mode": mode.value,
         "render_receipt": receipt.model_dump(mode="json"),
-        "receipt_sha256": vasp_daily_input_receipt_sha256(receipt),
+        "receipt_sha256": vasp_explicit_input_receipt_sha256(receipt),
         "missing_incar_parameter_reasons": list(receipt.missing_incar_parameter_reasons),
         "side_effects_executed": False,
         "qualification_ceiling": "engineering_validation",
@@ -1054,12 +1054,12 @@ def _daily_render(arguments: JsonDict, *, restore: bool) -> JsonDict:
     }
 
 
-def vasp_input_render_daily(arguments: JsonDict) -> JsonDict:
-    return _daily_render(arguments, restore=False)
+def vasp_input_render(arguments: JsonDict) -> JsonDict:
+    return _explicit_render(arguments, restore=False)
 
 
-def vasp_input_restore_daily(arguments: JsonDict) -> JsonDict:
-    return _daily_render(arguments, restore=True)
+def vasp_input_restore(arguments: JsonDict) -> JsonDict:
+    return _explicit_render(arguments, restore=True)
 
 
 def _spec(
@@ -1079,7 +1079,7 @@ def vasp_modeling_tools() -> list[ToolSpec]:
             ToolSpec(
                 name=name,
                 description=description,
-                input_schema=_daily_render_schema(restore=restore),
+                input_schema=_explicit_render_schema(restore=restore),
                 handler=handler,
                 annotations={
                     "readOnlyHint": True,
@@ -1090,16 +1090,16 @@ def vasp_modeling_tools() -> list[ToolSpec]:
             )
             for name, description, restore, handler in (
                 (
-                    "vasp_input_render_daily",
+                    "vasp_input_render",
                     "Preview explicit canonical structure, constraints, method and VASP parameters in memory in assist/reproducible mode. INCAR includes active assignments, relevant omitted tags, and significant VASP defaults.",
                     False,
-                    vasp_input_render_daily,
+                    vasp_input_render,
                 ),
                 (
-                    "vasp_input_restore_daily",
-                    "Revalidate saved daily input content and lineage against a separately retained receipt digest; no file reads, writes or execution.",
+                    "vasp_input_restore",
+                    "Revalidate saved project input content and lineage against a separately retained receipt digest; no file reads, writes or execution.",
                     True,
-                    vasp_input_restore_daily,
+                    vasp_input_restore,
                 ),
             )
         ],

@@ -8,7 +8,7 @@ from chem_compute_campaign.autonomous_orchestration import (
 )
 from chem_compute_core.runtime_support import REMOTE_DEFAULT_TARGET
 
-from chem_compute_md import daily_runtime
+from chem_compute_md import gromacs_runtime
 
 
 @pytest.fixture
@@ -18,7 +18,7 @@ def md_entry(tmp_path, monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
     calls = []
     server.load_server_module("md-engine")
-    engine = daily_runtime
+    engine = gromacs_runtime
 
     def no_remote(**_kwargs):
         pytest.fail("prepare preview must not access the cluster")
@@ -45,7 +45,7 @@ def md_entry(tmp_path, monkeypatch):
     return server, args, calls, engine
 
 
-def test_daily_prepare_validates_prepared_input_without_research_refs(md_entry):
+def test_project_prepare_validates_prepared_input_without_research_refs(md_entry):
     server, args, calls, _ = md_entry
     result = server.chem_compute_project_prepare({**args, "execute": False})
 
@@ -56,7 +56,7 @@ def test_daily_prepare_validates_prepared_input_without_research_refs(md_entry):
     assert calls[0]["arguments"]["execute"] is False
 
 
-def test_daily_prepare_keeps_existing_resource_limits(md_entry):
+def test_project_prepare_keeps_existing_resource_limits(md_entry):
     server, args, _, _engine = md_entry
     result = server.chem_compute_project_prepare(
         {**args, "resources": {**args["resources"], "nodes": 2}}

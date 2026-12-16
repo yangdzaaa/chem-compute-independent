@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from chem_compute_vasp.daily_science import (
+from chem_compute_vasp.calculation_analysis import (
     _read_single_vasp,
     adjust_relaxation_incar,
     compare_geometry_text,

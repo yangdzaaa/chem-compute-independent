@@ -22,7 +22,7 @@ def project(monkeypatch, tmp_path):
     server = load_chem_mcp_server()
     args = {
         "project_root": str(root),
-        "task_id": "daily-1",
+        "task_id": "submission_case-1",
         "engine": "vasp",
         "backend": "remote",
         "target": "test-cluster",
@@ -58,7 +58,8 @@ def test_vasp_prepare_infers_remote_path_domain_only_when_backend_omitted(projec
         assert response["blockers"] == ["remote_workdir_outside_project"]
 
 
-def test_assist_vasp_mcp_receipt_preserves_decision_fields_and_hashes(project):
+@pytest.mark.parametrize("mode", ["assist", "reproducible"])
+def test_vasp_mcp_receipt_preserves_decision_fields_and_hashes(project, mode):
     server, _, _ = project
     identity = {"POSCAR": {"sha256": "c" * 64}}
     preflight = {
@@ -69,7 +70,7 @@ def test_assist_vasp_mcp_receipt_preserves_decision_fields_and_hashes(project):
     }
     payload = {
         "contract_version": server.PROJECT_FACADE_CONTRACT_VERSION,
-        "action": "prepare", "engine": "vasp", "execution_mode": "assist",
+        "action": "prepare", "engine": "vasp", "execution_mode": mode,
         "input_identity": identity, "prepare_stages": {
             "submission_preflight": preflight, "remote_potcar_source": "vaspkit_default",
         },
@@ -100,12 +101,12 @@ def test_assist_vasp_mcp_receipt_preserves_decision_fields_and_hashes(project):
 @pytest.mark.parametrize("engine", ["vasp", "gaussian", "md", "ml"])
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
 @pytest.mark.parametrize("status", ["submitted", "already_running", "completed"])
-def test_daily_submit_mcp_receipt_only_exposes_job_and_monitor(project, engine, mode, status):
+def test_engine_submit_mcp_receipt_only_exposes_job_and_monitor(project, engine, mode, status):
     server, _, _ = project
     payload = {
         "contract_version": server.PROJECT_FACADE_CONTRACT_VERSION,
         "action": "submit", "engine": engine, "execution_mode": mode,
-        "status": status, "task_id": "daily-1", "job_id": "123",
+        "status": status, "task_id": "submission_case-1", "job_id": "123",
         "run_id": "test-run", "execution_allowed": True, "execute_requested": True,
         "can_promote_to_success": False,
         "submission_reused": status != "submitted",
@@ -120,7 +121,7 @@ def test_daily_submit_mcp_receipt_only_exposes_job_and_monitor(project, engine, 
     validator = Draft202012Validator(schema)
     validator.validate(result.structuredContent)
     assert result.structuredContent == json.loads(result.content[0].text) == {
-        "status": status, "task_id": "daily-1", "job_id": "123",
+        "status": status, "task_id": "submission_case-1", "job_id": "123",
         "background_monitor": {"status": "registered", "monitor_id": "monitor.1"},
         **({"submission_reused": True} if status == "completed" else {}),
     }
@@ -135,7 +136,7 @@ def test_ml_batch_mcp_receipt_without_scheduler_job(project, status, reused):
     summary = {"manifest_path": "outputs/manifest.json", "manifest_sha256": "a" * 64, "task_count": 3}
     receipt = {
         "status": status,
-        "task_id": "daily-ml-batch",
+        "task_id": "submission_case-ml-batch",
         "result_summary": summary,
         **({"submission_reused": True} if reused else {}),
     }
@@ -164,12 +165,12 @@ def test_ml_batch_mcp_receipt_without_scheduler_job(project, status, reused):
 
 
 @pytest.mark.parametrize("monitor_status", ["failed", "skipped"])
-def test_daily_submit_mcp_receipt_exposes_monitor_without_id(project, monitor_status):
+def test_engine_submit_mcp_receipt_exposes_monitor_without_id(project, monitor_status):
     server, _, _ = project
     payload = {
         "contract_version": server.PROJECT_FACADE_CONTRACT_VERSION,
         "action": "submit", "engine": "gaussian", "execution_mode": "assist",
-        "status": "submitted", "task_id": "daily-1", "job_id": "job-123",
+        "status": "submitted", "task_id": "submission_case-1", "job_id": "job-123",
         "background_monitor": {
             "status": monitor_status, "reason": "monitor_unavailable", "error": "internal",
             "details": {"thread_id": "internal"},
@@ -222,7 +223,7 @@ def test_submit_projection_requires_a_single_safe_job_id(project, job_id, accept
 
 
 @pytest.mark.parametrize("engine", ["vasp", "gaussian"])
-def test_daily_analysis_public_dispatch_accepts_minimal_real_outputs(project, engine):
+def test_project_analysis_public_dispatch_accepts_minimal_real_outputs(project, engine):
     server, args, _ = project
     root = Path(args["project_root"])
     if engine == "vasp":
@@ -256,7 +257,7 @@ def test_daily_analysis_public_dispatch_accepts_minimal_real_outputs(project, en
 
 
 @pytest.mark.parametrize("engine", ["vasp", "gaussian"])
-def test_daily_analysis_infers_local_backend_for_existing_outputs(project, engine):
+def test_project_analysis_infers_local_backend_for_existing_outputs(project, engine):
     """Omitting backend must not block local output analysis on remote_workdir."""
 
     server, args, _ = project
@@ -291,7 +292,7 @@ def test_daily_analysis_infers_local_backend_for_existing_outputs(project, engin
 
 
 @pytest.mark.parametrize("kind", ["sp", "freq", "partial"])
-def test_gaussian_daily_observations_are_hash_bound_and_task_appropriate(project, kind):
+def test_gaussian_submission_observations_are_hash_bound_and_task_appropriate(project, kind):
     server, args, _ = project
     root = Path(args["project_root"])
     output = root / "observed.log"
@@ -345,11 +346,11 @@ def test_gaussian_daily_observations_are_hash_bound_and_task_appropriate(project
     "engine,action",
     [("vasp", "submit_canonical_vasp_task"), ("gaussian", "submit_canonical_slurm")],
 )
-def test_daily_submit_reuses_project_lease_and_records_execution(
+def test_engine_submit_reuses_project_lease_and_records_execution(
     project, monkeypatch, engine, action
 ):
     server, args, evidence = project
-    from servers import authorization, gaussian_daily, vasp_daily
+    from servers import authorization, gaussian_submission, vasp_submission
 
     args["engine"] = engine
     lease = authorization.authorization_create_project_lease(
@@ -389,7 +390,7 @@ def test_daily_submit_reuses_project_lease_and_records_execution(
         }
 
     monkeypatch.setattr(
-        vasp_daily if engine == "vasp" else gaussian_daily, "daily_" + engine + "_submit", submit
+        vasp_submission if engine == "vasp" else gaussian_submission, f"submit_{engine}_job", submit
     )
     result = server.chem_compute_project_submit(
         {**args, "execute": True, "background_monitor": False}
@@ -412,23 +413,23 @@ def test_daily_submit_reuses_project_lease_and_records_execution(
     assert len({row["run_id"] for row in records}) == 1
 
 
-def test_daily_submit_missing_lease_never_calls_engine(project, monkeypatch):
+def test_engine_submit_missing_lease_never_calls_engine(project, monkeypatch):
     server, args, _ = project
-    from servers import vasp_daily
+    from servers import vasp_submission
 
     monkeypatch.setattr(
-        vasp_daily, "daily_vasp_submit", lambda _: pytest.fail("submission without lease")
+        vasp_submission, "submit_vasp_job", lambda _: pytest.fail("submission without lease")
     )
     result = server.chem_compute_project_submit({**args, "execute": True})
     assert result["status"] == "blocked"
     assert result["execution_performed"] is False
 
 
-def test_vasp_daily_submit_keeps_unlimited_walltime_when_nested_resources_are_partial(
+def test_vasp_submission_submit_keeps_unlimited_walltime_when_nested_resources_are_partial(
     project, monkeypatch
 ):
     server, args, _ = project
-    from servers import authorization, vasp_daily
+    from servers import authorization, vasp_submission
 
     lease = authorization.authorization_create_project_lease(
         {
@@ -452,7 +453,7 @@ def test_vasp_daily_submit_keeps_unlimited_walltime_when_nested_resources_are_pa
             "submission_performed": True,
         }
 
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", submit)
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", submit)
     result = server.chem_compute_project_submit(
         {
             **args,
@@ -522,7 +523,7 @@ def test_derived_ticket_rechecks_parent_for_low_level_calls(project, parent_chan
     assert authorization.validate_authorization_ticket_scope(**query)["status"] == "denied"
 
 
-def test_daily_claim_output_cannot_replace_existing_file(project, monkeypatch):
+def test_project_claim_output_cannot_replace_existing_file(project, monkeypatch):
     server, args, _ = project
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", args["project_root"])
     path = Path(args["project_root"]) / "claim.json"
@@ -692,13 +693,13 @@ def test_controlled_md_submission_reuses_project_lease(project, monkeypatch):
     assert result["status"] == "submitted", result
 
 
-def test_daily_unknown_submission_explains_retry_risk(project, monkeypatch):
+def test_project_unknown_submission_explains_retry_risk(project, monkeypatch):
     server, args, _ = project
-    from servers import vasp_daily
+    from servers import vasp_submission
 
     monkeypatch.setattr(
-        vasp_daily,
-        "daily_vasp_submit",
+        vasp_submission,
+        "submit_vasp_job",
         lambda _: {
             "status": "BLOCK",
             "submission_attempted": True,
@@ -779,7 +780,7 @@ def test_declared_memory_budget_is_enforced(project, memory, blockers):
         ("gaussian", ["checkpoint.fchk"]),
     ],
 )
-def test_daily_collection_reuses_read_only_transfers_without_tickets(
+def test_project_collection_reuses_read_only_transfers_without_tickets(
     project, monkeypatch, engine, names
 ):
     server, args, _ = project
@@ -853,7 +854,7 @@ def test_daily_collection_reuses_read_only_transfers_without_tickets(
         ("gaussian", ["input.gjf"]),
     ],
 )
-def test_daily_collection_rejects_missing_unsafe_or_unsupported_files(
+def test_project_collection_rejects_missing_unsafe_or_unsupported_files(
     project, monkeypatch, engine, names
 ):
     server, args, _ = project
@@ -879,7 +880,7 @@ def test_daily_collection_rejects_missing_unsafe_or_unsupported_files(
     assert result["blockers"] == ["explicit_safe_artifact_names_required"]
 
 
-def test_daily_status_includes_observed_job_progress(project, monkeypatch):
+def test_project_status_includes_observed_job_progress(project, monkeypatch):
     server, args, _ = project
     monkeypatch.setattr(
         load_mcp_module('mcp_project_observation'),
@@ -895,9 +896,9 @@ def test_daily_status_includes_observed_job_progress(project, monkeypatch):
     assert result["details"]["progress"]["electronic_steps"] == 7
 
 
-def test_daily_submit_exception_is_recorded_and_cannot_be_blindly_retried(project, monkeypatch):
+def test_engine_submit_exception_is_recorded_and_cannot_be_blindly_retried(project, monkeypatch):
     server, args, evidence = project
-    from servers import authorization, vasp_daily
+    from servers import authorization, vasp_submission
 
     authorization.authorization_create_project_lease(
         {
@@ -913,7 +914,7 @@ def test_daily_submit_exception_is_recorded_and_cannot_be_blindly_retried(projec
     def uncertain(_):
         raise TimeoutError("no response")
 
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", uncertain)
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", uncertain)
     result = server.chem_compute_project_submit({**args, "execute": True})
     assert result["status"] == "uncertain"
     assert result["next_action"] == "reconcile"

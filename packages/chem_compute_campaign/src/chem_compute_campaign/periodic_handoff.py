@@ -1,4 +1,4 @@
-"""Bind selected trajectory frames to the existing daily VASP renderer."""
+"""Bind selected trajectory frames to the explicit VASP renderer."""
 
 import hashlib
 import json

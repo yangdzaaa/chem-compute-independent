@@ -1,4 +1,4 @@
-"""Daily ML previews through the current-source router, without training or writes."""
+"""Project ML previews through the current-source router, without training or writes."""
 
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def _evaluation_request(preview):
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_json_chain_without_authority_process_or_writes(
+def test_project_json_chain_without_authority_process_or_writes(
     tmp_path, input_request, monkeypatch, mode
 ):
     monkeypatch.setattr(
@@ -171,7 +171,7 @@ def test_daily_json_chain_without_authority_process_or_writes(
     assert list(tmp_path.iterdir()) == [source]
 
 
-def test_discovery_publishes_full_schema_and_daily_boundary():
+def test_discovery_publishes_full_schema_and_project_boundary():
     server = load_chem_mcp_server()
     listing = server.chem_compute_list_tools({"server": "ml-train", "execution_mode": "assist", "detail": "full"})
     tools = {row["name"]: row for row in listing["tools"]}
@@ -307,7 +307,7 @@ def test_direct_controlled_handler_stops_before_parsing_or_reading(monkeypatch, 
     )
     with execution_mode_scope("controlled"):
         result = handler({"request": {"execution_mode": "assist"}})
-    assert result["blockers"] == ["ml_preview_daily_mode_required"]
+    assert result["blockers"] == ["ml_preview_requires_assist_or_reproducible"]
     assert result["execution_mode"] == "controlled"
     assert result["side_effects_executed"] is False
 

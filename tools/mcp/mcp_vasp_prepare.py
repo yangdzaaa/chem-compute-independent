@@ -15,7 +15,7 @@ from chem_mcp_shared import (
 from mcp_operation_values import optional_string as optional_string
 from mcp_project_context import _project_facade_delegated_blocked, _project_facade_projection
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
-from mcp_results import _daily_vasp_submission_receipt as _daily_vasp_submission_receipt
+from mcp_results import _compact_vasp_submission_receipt as _compact_vasp_submission_receipt
 from mcp_vasp_input_compile import (
     _compile_and_check_inputs,
     _plan_potential_inputs,
@@ -37,12 +37,12 @@ def _plan_preparation_resources(intent, *, target):
     arguments = intent.arguments
     nested_preflight = intent.nested_preflight
     remote_workdir = intent.remote_workdir
-    daily_mode = intent.daily_mode
+    remote_project_execution = intent.remote_project_execution
     resource_plan: JsonDict = {}
-    if daily_mode and remote_workdir and arguments.get("resources"):
-        from servers.vasp_daily import daily_vasp_submit
+    if remote_project_execution and remote_workdir and arguments.get("resources"):
+        from servers.vasp_submission import submit_vasp_job
 
-        planned = daily_vasp_submit(
+        planned = submit_vasp_job(
             {
                 **nested_preflight,
                 **arguments,
@@ -56,7 +56,7 @@ def _plan_preparation_resources(intent, *, target):
             },
             plan_only=True,
         )
-        resource_plan = _daily_vasp_submission_receipt(planned)
+        resource_plan = _compact_vasp_submission_receipt(planned)
         if planned.get("blockers"):
             return None, (
                 planned,
@@ -77,12 +77,12 @@ def _reuse_prepared_inputs(intent, resource_plan):
     input_bundle_arguments = intent.input_bundle_arguments
     execute = intent.execute
     remote_workdir = intent.remote_workdir
-    daily_mode = intent.daily_mode
+    remote_project_execution = intent.remote_project_execution
     previous_plan = intent.previous_plan
     local_bundle_path = intent.local_bundle_path
     if (
         execute
-        and daily_mode
+        and remote_project_execution
         and previous_plan.get("input_sha256")
         and previous_plan.get("local_bundle_dir") == str(local_bundle_path)
         and previous_plan.get("local_hashes")
@@ -118,9 +118,9 @@ def _reuse_prepared_inputs(intent, resource_plan):
                     with path.open("rb") as source:
                         local_hashes[name] = hashlib.file_digest(source, "sha256").hexdigest()
         if local_hashes == expected_local_hashes:
-            from servers.vasp_daily import daily_vasp_submit
+            from servers.vasp_submission import submit_vasp_job
 
-            cached = daily_vasp_submit(
+            cached = submit_vasp_job(
                 {**nested_preflight, **arguments, "workdir": remote_workdir, "dry_run": True},
                 expected_plan=previous_plan,
             )
@@ -170,20 +170,20 @@ def _preflight_prepared_inputs(intent, potentials, resource_plan, stage_info, ha
     nested_preflight = intent.nested_preflight
     execute = intent.execute
     remote_workdir = intent.remote_workdir
-    daily_mode = intent.daily_mode
+    remote_project_execution = intent.remote_project_execution
     local_bundle_path = intent.local_bundle_path
     neb_contents = intent.neb_contents
     preflight_workdir = remote_workdir if backend != "local" else str(local_bundle_path)
-    if daily_mode:
+    if remote_project_execution:
         if not execute:
             return (
                 {"status": "planned", "blockers": [], "side_effects_executed": False},
                 stage_info,
                 None,
             )
-        from servers.vasp_daily import daily_vasp_submit
+        from servers.vasp_submission import submit_vasp_job
 
-        daily_arguments = {
+        submit_arguments = {
             **nested_preflight,
             **arguments,
             "workdir": preflight_workdir,
@@ -191,15 +191,15 @@ def _preflight_prepared_inputs(intent, potentials, resource_plan, stage_info, ha
             "task_family": arguments.get("task_family"),
             "dry_run": True,
         }
-        daily = (
-            daily_vasp_submit(daily_arguments, expected_plan=resource_plan)
+        engine_check = (
+            submit_vasp_job(submit_arguments, expected_plan=resource_plan)
             if resource_plan.get("script_sha256")
-            else daily_vasp_submit(daily_arguments)
+            else submit_vasp_job(submit_arguments)
         )
-        if neb_contents and isinstance(daily.get("input_identity"), dict):
+        if neb_contents and isinstance(engine_check.get("input_identity"), dict):
             from project_neb import neb_input_identity_matches
 
-            actual = daily["input_identity"]
+            actual = engine_check["input_identity"]
             previous_identity = stage_info.get("input_identity") or {}
             unchanged = all(
                 actual.get(name, {}).get("sha256") == identity.get("sha256")
@@ -216,16 +216,16 @@ def _preflight_prepared_inputs(intent, potentials, resource_plan, stage_info, ha
                 }
             else:
                 stage_info["readback_verified"] = False
-                daily = {
-                    **daily,
+                engine_check = {
+                    **engine_check,
                     "status": "BLOCK",
                     "blockers": [
-                        *(daily.get("blockers") or []),
+                        *(engine_check.get("blockers") or []),
                         "neb_prepared_input_readback_changed",
                     ],
                 }
-        stage_info["submission_preflight"] = daily
-        return {"result": daily, "status": daily["status"]}, stage_info, None
+        stage_info["submission_preflight"] = engine_check
+        return {"result": engine_check, "status": engine_check["status"]}, stage_info, None
     nested_preflight.update(
         {
             "workdir": preflight_workdir,

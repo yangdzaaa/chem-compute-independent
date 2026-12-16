@@ -263,7 +263,7 @@ def test_native_workbench_never_runs_controlled_without_its_existing_gates(appli
     app, _, root, _ = application
     result = prepare_gaussian(app, execution_mode="controlled")
     assert result["status"] == "blocked"
-    assert result["blockers"] == ["native_project_workbench_requires_daily_mode"]
+    assert result["blockers"] == ["native_project_workbench_requires_assist_or_reproducible"]
     assert not (root / "03_计算").exists()
 
 
@@ -578,7 +578,7 @@ def test_vasp_logs_survive_empty_progress_and_reach_authority_and_listing(applic
     assert not list(evidence.glob("vasp-log-observation-*"))
 
 
-def test_submit_uses_existing_stage_and_daily_reservation_once(application):
+def test_submit_uses_existing_stage_and_project_reservation_once(application):
     app, runtime, _root, _ = application
     lease = authorization_create_project_lease({**app.configuration, "lease_id": "lease.test.native",
         "ttl_seconds": 3600, "resource_budget": "nodes<=1; ntasks<=1; memory<=1GB", "walltime_budget": "00:01:00"})

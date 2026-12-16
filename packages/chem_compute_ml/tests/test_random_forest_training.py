@@ -13,13 +13,13 @@ import pytest
 
 import chem_compute_ml as ml
 
-HELPERS = runpy.run_path(str(Path(__file__).with_name("test_daily_training_preview.py")))
+HELPERS = runpy.run_path(str(Path(__file__).with_name("test_training_preview_routing.py")))
 
 
 @pytest.fixture
 def training_manifest(tmp_path):
     prep = HELPERS["training_payload"](
-        HELPERS["prepare_daily"](HELPERS["daily_input_payload"](tmp_path))
+        HELPERS["prepare_project"](HELPERS["explicit_input_payload"](tmp_path))
     )
     prep.pop("metric_results")
     return ml.compile_ml_training_manifest(
@@ -263,9 +263,9 @@ def test_invalid_source_or_copied_context_rejected_before_backend(
     adapter, calls, _ = recording_backend
     manifest = training_manifest
     if mutation == "source":
-        (tmp_path / "daily.csv").write_text("changed")
+        (tmp_path / "submission_case.csv").write_text("changed")
     elif mutation == "missing_source":
-        (tmp_path / "daily.csv").unlink()
+        (tmp_path / "submission_case.csv").unlink()
     elif mutation == "hash":
         manifest = manifest.model_copy(update={"training_data_sha256": "0" * 64})
     else:
@@ -390,7 +390,7 @@ def test_recipe_order_and_interleaved_partitions_reach_backend(
     tmp_path, training_manifest, recording_backend
 ):
     adapter, calls, _ = recording_backend
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     source.write_text(
         "structure_group,reaction_group,b,a,target,split\n"
         "s1,r1,10,1,2,train\ns3,r3,30,3,4,validation\n"
@@ -455,7 +455,7 @@ def test_electrochemical_labels_and_member_groups_reach_training_adapter(
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_modes_use_same_adapter_without_controlled_admission(
+def test_project_modes_use_same_adapter_without_controlled_admission(
     training_manifest, recording_backend, mode
 ):
     adapter, _, _ = recording_backend
@@ -476,7 +476,7 @@ def test_finite_float64_feature_overflow_is_rejected_before_float32_backend(
     tmp_path, training_manifest, recording_backend, feature
 ):
     adapter, calls, _ = recording_backend
-    path = tmp_path / "daily.csv"
+    path = tmp_path / "submission_case.csv"
     path.write_text(path.read_text().replace("s1,r1,1,2", f"s1,r1,{feature},2"))
     raw = training_manifest.request.model_dump(mode="json")
     helpers = runpy.run_path(str(Path(__file__).with_name("test_training_manifest.py")))
@@ -541,10 +541,10 @@ def test_recorded_predictions_feed_existing_row_evaluator_and_replay(
 ):
     adapter, _, _ = recording_backend
     helpers = runpy.run_path(str(Path(__file__).with_name("test_prediction_evaluation.py")))
-    evaluation, payload, daily = helpers["_case"](tmp_path, targets=(4,))
+    evaluation, payload, submission_case = helpers["_case"](tmp_path, targets=(4,))
     # Opaque fixture model bytes are never a serialization of our fake forest
     # and do not claim that a stored model generated these predictions.
-    preparation = HELPERS["training_payload"](HELPERS["prepare_daily"](daily))
+    preparation = HELPERS["training_payload"](HELPERS["prepare_project"](submission_case))
     preparation.pop("metric_results")
     raw = training_manifest.request.model_dump(mode="json")
     raw["training_preparation"] = preparation

@@ -1,4 +1,4 @@
-"""Project submission with explicit daily and controlled strategies."""
+"""Project submission with explicit project and controlled strategies."""
 from __future__ import annotations
 
 import hashlib
@@ -32,8 +32,8 @@ from mcp_project_context import (
     _project_facade_remote_ml_manifest_error as _project_facade_remote_ml_manifest_error,
 )
 from mcp_project_context import normalize_engine_name as normalize_engine_name
-from mcp_project_daily_submit import _project_facade_daily_submit as _project_facade_daily_submit
-from mcp_project_daily_submit import (
+from mcp_project_engine_submit import _project_facade_engine_submit as _project_facade_engine_submit
+from mcp_project_engine_submit import (
     _project_facade_prepare_and_submit_vasp as implementation__project_facade_prepare_and_submit_vasp,
 )
 from mcp_project_gaussian import (
@@ -59,7 +59,7 @@ def _project_facade_prepare_and_submit_vasp(
     # The caller already holds the submit reservation. Reuse the prepare handler
     # without recording a second project operation under that reservation.
     # Compatibility port binding until the public host exports are assembled in R12.
-    return implementation__project_facade_prepare_and_submit_vasp(arguments, project_root=project_root, task_id=task_id, workdir=workdir, backend=backend, submit=_project_facade_daily_submit, prepare=_project_facade_prepare)
+    return implementation__project_facade_prepare_and_submit_vasp(arguments, project_root=project_root, task_id=task_id, workdir=workdir, backend=backend, submit=_project_facade_engine_submit, prepare=_project_facade_prepare)
 
 
 def _project_facade_prepare_and_submit_gaussian(
@@ -72,7 +72,7 @@ def _project_facade_prepare_and_submit_gaussian(
 ) -> JsonDict:
     # Reuse molecular prepare within the caller's existing submit reservation.
     # Compatibility port binding until the public host exports are assembled in R12.
-    return implementation__project_facade_prepare_and_submit_gaussian(arguments, project_root=project_root, task_id=task_id, workdir=workdir, backend=backend, submit=_project_facade_daily_submit, prepare=_project_facade_prepare)
+    return implementation__project_facade_prepare_and_submit_gaussian(arguments, project_root=project_root, task_id=task_id, workdir=workdir, backend=backend, submit=_project_facade_engine_submit, prepare=_project_facade_prepare)
 
 
 @project_authorization_call
@@ -142,7 +142,7 @@ def chem_compute_project_submit(arguments: JsonDict) -> JsonDict:
         arguments.get("execution_mode"),
         default=configured_execution_mode(),
     )
-    daily_bounded_md_submit = (
+    bounded_md_submit = (
         engine == "md"
         and backend != "local"
         and execution_mode in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}
@@ -175,7 +175,7 @@ def chem_compute_project_submit(arguments: JsonDict) -> JsonDict:
                     workdir=workdir,
                     backend=backend,
                 )
-            return _project_facade_daily_submit(
+            return _project_facade_engine_submit(
                 arguments,
                 project_root=project_root,
                 task_id=task_id,
@@ -226,7 +226,7 @@ def chem_compute_project_submit(arguments: JsonDict) -> JsonDict:
     if engine == "ml" and isinstance(arguments.get("structures"), list):
         submit_remote_paths.extend(str(path) for path in arguments["structures"])
     lease_block = None
-    if not daily_bounded_md_submit:
+    if not bounded_md_submit:
         lease_block = _project_facade_remote_lease_block(
             arguments,
             project_root=project_root,
@@ -252,7 +252,7 @@ def chem_compute_project_submit(arguments: JsonDict) -> JsonDict:
         if backend != "local" and arguments.get("execute") is True and (
             optional_string(arguments.get("project_lease_path"))
             or optional_string(arguments.get("lease_id"))
-            or not daily_bounded_md_submit
+            or not bounded_md_submit
         ):
             project_authorization = validate_project_lease_scope(
                 {**arguments, "project_root": str(project_root)},

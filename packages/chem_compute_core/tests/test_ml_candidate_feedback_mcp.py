@@ -32,7 +32,7 @@ def candidate_feedback_case(tmp_path):
     candidates = runpy.run_path(str(tests / "test_candidate_predictions.py"))
     electrochem = runpy.run_path(str(tests / "test_electrochemical_dataset.py"))
     helpers = candidates["HELPERS"]
-    request, predictions, daily = candidates["candidate_case"](tmp_path)
+    request, predictions, submission_case = candidates["candidate_case"](tmp_path)
     rows = [electrochem["_row"](f"edge.base.{i}") for i in range(4)]
     rows[2]["split"], rows[3]["split"] = "validation", "test"
     freeze = electrochem["_request"](tmp_path, rows)
@@ -100,13 +100,13 @@ def candidate_feedback_case(tmp_path):
     )
     candidates["rewrite_candidates"](request, predictions, tmp_path)
     imported = candidates["import_candidates"](request)
-    daily.update(
+    submission_case.update(
         dataset_snapshot=base.model_dump(mode="json"),
         target_spec={"column": recipe.target_column},
         feature_spec={"columns": list(recipe.feature_columns)},
         split_spec=base.split_spec,
     )
-    training = helpers["HELPERS"]["training_payload"](helpers["HELPERS"]["prepare_daily"](daily))
+    training = helpers["HELPERS"]["training_payload"](helpers["HELPERS"]["prepare_project"](submission_case))
     training["model_output_contract"].update(
         target_column=recipe.target_column, feature_columns=list(recipe.feature_columns)
     )
@@ -117,7 +117,7 @@ def candidate_feedback_case(tmp_path):
         benchmark_metric_targets={},
         prediction_evaluation=evaluation.model_dump(mode="json"),
     )
-    preview = helpers["HELPERS"]["compile_daily"](training)
+    preview = helpers["HELPERS"]["compile_project"](training)
     ranking = ml.MlActiveLearningBridgeRequest.model_validate_json(
         json.dumps(
             {

@@ -387,7 +387,7 @@ class MlTrainingEvaluationPreview(BaseModel):
             require_non_empty(self.task_graph_ref, "controlled task_graph_ref")
         elif self.research_decision_package_ref is not None or self.task_graph_ref is not None:
             raise MlQualificationBoundaryError(
-                "daily training preview cannot carry controlled decision bindings"
+                "project training preview cannot carry controlled decision bindings"
             )
         require_non_empty(self.preview_id, "preview_id")
         require_non_empty(self.request_id, "request_id")

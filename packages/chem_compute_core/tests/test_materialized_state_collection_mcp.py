@@ -288,5 +288,5 @@ def test_controlled_refuses_before_schema_or_runtime(monkeypatch):
     monkeypatch.setattr(module, "_schema", lambda: pytest.fail("controlled parsed"))
     with execution_mode_scope("controlled"):
         result = module.ml_train_prepare_materialized_state_collection({})
-    assert result["blockers"] == ["materialized_state_collection_daily_mode_required"]
+    assert result["blockers"] == ["materialized_state_collection_requires_assist_or_reproducible"]
     assert not result["readback_attempted"]

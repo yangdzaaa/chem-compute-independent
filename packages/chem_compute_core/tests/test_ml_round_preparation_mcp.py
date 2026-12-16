@@ -296,4 +296,4 @@ def test_controlled_preparation_stops_before_request_handling(monkeypatch):
     monkeypatch.setattr(ml_round_preparation, "_schema", lambda: pytest.fail("request handled"))
     with execution_mode_scope("controlled"):
         result = ml_round_preparation.ml_train_prepare_collected_next_round({})
-    assert result["blockers"] == ["ml_round_preparation_daily_mode_required"]
+    assert result["blockers"] == ["ml_round_preparation_requires_assist_or_reproducible"]

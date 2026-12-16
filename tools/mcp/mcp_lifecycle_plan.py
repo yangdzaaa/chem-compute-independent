@@ -40,7 +40,7 @@ def chem_compute_real_run_plan(arguments: JsonDict) -> JsonDict:
             "authorization": "Reuse the project lease for remote writes; internal tickets and records are automatic.",
             **(
                 {
-                    "daily_project_tools": {
+                    "project_tools": {
                         "route": "chem_compute_project_route",
                         "existing_job": "chem_compute_project_adopt",
                         "independent_tasks": "chem_compute_project_batch",

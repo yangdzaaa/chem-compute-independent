@@ -5,7 +5,7 @@
 ## 文档入口与适用范围
 
 - 读代码使用 `code-review-graph` MCP 定位依赖、调用链和测试，用 `Serena` MCP 查看符号、定义和引用。核对当前工作区源码，保留 `.code-review-graph/`、`.serena/` 和 `.codex/`。
-- 项目操作查 [日常指南](docs/MCP_DAILY_USE.md)，开发查 [贡献指南](CONTRIBUTING.md)和[架构地图](docs/ARCHITECTURE_MAP.md)。按任务读取相关包的 `AGENTS.md` 和适用技能。
+- 项目操作查 [日常指南](docs/MCP_USAGE.md)，开发查 [贡献指南](CONTRIBUTING.md)和[架构地图](docs/ARCHITECTURE_MAP.md)。按任务读取相关包的 `AGENTS.md` 和适用技能。
 - [文档目录](docs/README.md)区分当前程序、开发约束、科学参考和历史决策。历史计划、会话摘要、示例和旧验收记录不能授予权限或自动发起新任务。
 
 ## 科学能力开发与日常修复

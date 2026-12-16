@@ -12,7 +12,7 @@ import anyio
 import pytest
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def task_tool(server, name, executor):
@@ -282,7 +282,7 @@ def test_prepare_revision_restores_original_goal_and_next_action(project, monkey
         submit_calls.append(values)
         return {"status": "submitted", "job_id": "123"}
 
-    monkeypatch.setattr(load_mcp_module("mcp_project_submission"), "_project_facade_daily_submit", submit)
+    monkeypatch.setattr(load_mcp_module("mcp_project_submission"), "_project_facade_engine_submit", submit)
     submitted = call("submit", {**key, "engine": "vasp", "execute": True})
     assert submitted["task_card"]["stage"] == "submitted"
     assert submitted["task_card"]["next_action"] == "done"
@@ -534,7 +534,7 @@ def test_submit_does_not_use_prepare_record_revised_after_hydration(project, mon
 
     monkeypatch.setattr(project_tasks, "save_task_event", revise_before_intent)
     monkeypatch.setattr(
-        load_mcp_module('mcp_project_submission'), "_project_facade_daily_submit",
+        load_mcp_module('mcp_project_submission'), "_project_facade_engine_submit",
         lambda *a, **k: pytest.fail("stale plan reached submit"),
     )
 
@@ -662,11 +662,11 @@ def test_project_task_operation_updates_workbench_projection(project):
     projection = ResearchWorkbenchProjection.model_validate_json(
         projection_path.read_text(encoding="utf-8")
     )
-    assert projection.tasks[0].task_id == "vasp:daily-1"
+    assert projection.tasks[0].task_id == "vasp:submission_case-1"
     assert projection.figures[0].series[0].points[0].y == -4.25
 
 
-def test_daily_task_authority_round_trip_redacts_context_and_survives_new_store(project):
+def test_project_task_authority_round_trip_redacts_context_and_survives_new_store(project):
     _, args, _evidence = project
     from project_tasks import read_task_authority, save_task_event, task_directory
 
@@ -726,7 +726,7 @@ def test_authority_rebuilds_a_clean_workbench_projection(project):
         projection_path.read_text(encoding="utf-8")
     )
     assert projection.projection_state == "live"
-    assert projection.tasks[0].task_id == "vasp:daily-1"
+    assert projection.tasks[0].task_id == "vasp:submission_case-1"
     assert projection.tasks[0].stages[0].status == "running"
 
 
@@ -964,7 +964,7 @@ def test_cluster_environment_failure_is_persisted_as_review_without_retry(projec
     assert "failure_codes" not in task_recovery_card(latest_task(args))
 
 
-def test_stale_daily_task_event_cannot_replace_newer_authority(project):
+def test_stale_project_task_event_cannot_replace_newer_authority(project):
     _, args, _ = project
     from project_tasks import _persist_task_authority, read_task_authority, save_task_event
 

@@ -556,7 +556,7 @@ def test_project_structure_screen_top_k_overflow_returns_structured_blocker(monk
     assert result["local_backend_executed"] is False
 
 
-def test_incomplete_remote_native_vasp_bundle_selects_existing_daily_potcar_route(tmp_path):
+def test_incomplete_remote_native_vasp_bundle_selects_existing_project_potcar_route(tmp_path):
     _vasp_module()
     import project_host
     from mcp_project_adapters import _remote_vasp_bundle_using_legacy_potcar
@@ -587,7 +587,7 @@ def test_incomplete_remote_native_vasp_bundle_selects_existing_daily_potcar_rout
     }
     assert _remote_vasp_bundle_using_legacy_potcar(native_arguments) == native_arguments
     assert project_host.native_application_result(
-        "prepare", {**arguments, "_project_preparation_plan": {"engine_adapter_version": "daily.vasp.v1"}},
+        "prepare", {**arguments, "_project_preparation_plan": {"engine_adapter_version": "submission_case.vasp.v1"}},
         executor=lambda **_: pytest.fail("saved legacy task must remain on its prepared adapter"),
         transfer=lambda **_: pytest.fail("saved legacy task must remain on its prepared adapter"),
     ) is None

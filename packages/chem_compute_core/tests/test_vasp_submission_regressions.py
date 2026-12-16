@@ -1,4 +1,4 @@
-"""Regressions for the three reported daily VASP MCP submission failures."""
+"""Regressions for the three reported VASP MCP submission failures."""
 
 from __future__ import annotations
 
@@ -26,12 +26,12 @@ def case(monkeypatch, tmp_path):
     server = load_chem_mcp_server()
     arguments = {
         "project_root": str(project),
-        "task_id": "daily-regression",
+        "task_id": "submission_case-regression",
         "engine": "vasp",
         "backend": "remote",
         "target": "test-cluster",
         "remote_root": "/scratch/test",
-        "remote_workdir": "/scratch/test/calculations/daily_regression_01",
+        "remote_workdir": "/scratch/test/calculations/project_regression_01",
         "task_family": "static",
         "resources": {"nodes": 1, "ntasks": 1, "walltime": "00:01:00", "partition": "test"},
     }
@@ -39,7 +39,7 @@ def case(monkeypatch, tmp_path):
 
 
 def bundle_at(project):
-    bundle = project / "03_计算" / "daily_regression_01"
+    bundle = project / "03_计算" / "project_regression_01"
     bundle.mkdir(parents=True)
     for name in ("INCAR", "KPOINTS", "POSCAR", "POTCAR"):
         (bundle / name).write_text(f"{name} transfer-test bytes; not scientific input\n")
@@ -48,7 +48,7 @@ def bundle_at(project):
 
 def test_inline_submit_records_centered_identity_and_retains_prepared_source(case):
     _, args, project, _ = case
-    from mcp_project_daily_submit import _project_facade_prepare_and_submit_vasp
+    from mcp_project_engine_submit import _project_facade_prepare_and_submit_vasp
 
     original = {name: {"sha256": "a" * 64, "bytes": 10} for name in ("INCAR", "POSCAR", "KPOINTS", "POTCAR")}
     centered = {**original, "POSCAR": {"sha256": "b" * 64, "bytes": 20}}
@@ -70,7 +70,7 @@ def test_inline_submit_records_centered_identity_and_retains_prepared_source(cas
 
 def test_prepare_passes_explicit_root_through_materialization(case, monkeypatch):
     server, args, project, _ = case
-    bundle = project / "03_计算" / "daily_regression_01"
+    bundle = project / "03_计算" / "project_regression_01"
     write_minimal_vasp_input_set(bundle)
     staged = []
 
@@ -81,13 +81,13 @@ def test_prepare_passes_explicit_root_through_materialization(case, monkeypatch)
         staged.append(arguments)
         return {"call_status": "ok", "result": {"status": "ok", "readback_verified": True}}
 
-    from servers import vasp_daily
+    from servers import vasp_submission
 
     monkeypatch.setattr(load_mcp_module('mcp_lifecycle_preflight'), "lifecycle_delegate_tool", delegate)
     monkeypatch.setattr(load_mcp_module('mcp_project_adapters'), "lifecycle_delegate_tool", delegate)
     monkeypatch.setattr(load_mcp_module('mcp_project_preparation'), "lifecycle_delegate_tool", delegate)
     monkeypatch.setattr(__import__("mcp_vasp_staging"), "_project_facade_remote_lease_block", lambda *a, **k: None)
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", lambda a, **opts: {"status": "planned"})
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", lambda a, **opts: {"status": "planned"})
     result = server.chem_compute_project_prepare(
         {**args, "local_bundle_dir": str(bundle), "execute": True}
     )
@@ -105,12 +105,12 @@ def test_submit_reuses_authorized_nodes_from_preparation_plan(case, monkeypatch)
         captured["expected_plan"] = expected_plan
         return {"status": "planned", "can_submit": True, "submission_performed": False}
 
-    import mcp_project_daily_submit
-    from servers import vasp_daily
+    import mcp_project_engine_submit
+    from servers import vasp_submission
 
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", planned)
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", planned)
     monkeypatch.setattr(
-        mcp_project_daily_submit,
+        mcp_project_engine_submit,
         "validate_project_lease_scope",
         lambda *args, **kwargs: {
             "status": "authorized",
@@ -119,7 +119,7 @@ def test_submit_reuses_authorized_nodes_from_preparation_plan(case, monkeypatch)
             "remote_root": "/scratch/test",
         },
     )
-    monkeypatch.setattr(mcp_project_daily_submit, "record_project_execution", lambda *args, **kwargs: {"status": "ok"})
+    monkeypatch.setattr(mcp_project_engine_submit, "record_project_execution", lambda *args, **kwargs: {"status": "ok"})
     prepared_plan = {
         "resources": args["resources"],
         "authorized_nodes": ["n2"],
@@ -132,7 +132,7 @@ def test_submit_reuses_authorized_nodes_from_preparation_plan(case, monkeypatch)
         "resource_plan_sha256": "b" * 64,
         "input_sha256": "c" * 64,
     }
-    result = load_mcp_module('mcp_project_daily_submit')._project_facade_daily_submit(
+    result = load_mcp_module('mcp_project_engine_submit')._project_facade_engine_submit(
         {
             **args,
             "_project_preparation_plan": prepared_plan,
@@ -182,7 +182,7 @@ def test_prepare_rejects_invalid_resources_before_staging(case, monkeypatch, exe
 @pytest.mark.parametrize("nested", [True, False])
 def test_prepare_preview_resolves_partition_and_script_before_any_write(case, monkeypatch, nested):
     server, args, project, _ = case
-    from servers import vasp_daily
+    from servers import vasp_submission
 
     bundle = bundle_at(project)
     if nested:
@@ -209,7 +209,7 @@ def test_prepare_preview_resolves_partition_and_script_before_any_write(case, mo
         else pytest.fail("preview ran a write tool"),
     )
     monkeypatch.setattr(
-        vasp_daily.vasp, "collect_vasp_scheduler_snapshot",
+        vasp_submission.vasp, "collect_vasp_scheduler_snapshot",
         lambda *a: ([
             {"node": node, "cpus": 16, "eligible_partitions": ["test"]}
             for node in ("n1", "n2")
@@ -245,9 +245,9 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
 ):
     server, args, project, _ = case
     from project_tasks import latest_task, save_task_event
-    from servers import authorization, vasp_daily
+    from servers import authorization, vasp_submission
 
-    bundle = project / "03_计算" / "daily_regression_01"
+    bundle = project / "03_计算" / "project_regression_01"
     write_minimal_vasp_input_set(bundle)
     staged = []
     scheduler_calls = []
@@ -284,16 +284,16 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
     monkeypatch.setattr(load_mcp_module('mcp_lifecycle_submit'), "lifecycle_delegate_tool", delegate)
     monkeypatch.setattr(load_mcp_module('mcp_project_adapters'), "lifecycle_delegate_tool", delegate)
     monkeypatch.setattr(load_mcp_module('mcp_project_preparation'), "lifecycle_delegate_tool", delegate)
-    monkeypatch.setattr(vasp_daily.vasp, "vasp_validate_input_set", lambda _: snapshot)
-    monkeypatch.setattr(vasp_daily.vasp, "vasp_task_family_check", lambda _: {"status": "ok"})
+    monkeypatch.setattr(vasp_submission.vasp, "vasp_validate_input_set", lambda _: snapshot)
+    monkeypatch.setattr(vasp_submission.vasp, "vasp_task_family_check", lambda _: {"status": "ok"})
     monkeypatch.setattr(
-        vasp_daily.vasp, "build_vasp_submit_structure_preflight_gate", lambda *a, **k: {"status": "PASS"}
+        vasp_submission.vasp, "build_vasp_submit_structure_preflight_gate", lambda *a, **k: {"status": "PASS"}
     )
     monkeypatch.setattr(
-        vasp_daily.vasp, "vasp_active_submit_conflict", lambda *a, **k: {"status": "PASS", "execution": observed}
+        vasp_submission.vasp, "vasp_active_submit_conflict", lambda *a, **k: {"status": "PASS", "execution": observed}
     )
     monkeypatch.setattr(
-        vasp_daily.vasp, "collect_vasp_scheduler_snapshot",
+        vasp_submission.vasp, "collect_vasp_scheduler_snapshot",
         lambda *a: ([
             {"node": node, "cpus": 16, "eligible_partitions": ["test"]}
             for node in ("n1", "n2", "n3")
@@ -307,7 +307,7 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
             "submission_performed": True,
         }
 
-    monkeypatch.setattr(vasp_daily, "submit_daily_script", submit)
+    monkeypatch.setattr(vasp_submission, "submit_job_script", submit)
     tools = server.build_tools("compute")
 
     def call(action, values):
@@ -360,7 +360,7 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
         poscar.write_text(poscar.read_text().replace("0 0 0", "0 0 1"))
         poscar_row = next(row for row in snapshot["remote"]["files"] if row["name"] == "POSCAR")
         poscar_row["sha256"] = hashlib.sha256(poscar.read_bytes()).hexdigest()
-        request["remote_workdir"] = args["remote_root"] + "/calculations/daily_revision_01"
+        request["remote_workdir"] = args["remote_root"] + "/calculations/project_revision_01"
         revised = server.chem_compute_project_prepare({
             **prepare_args,
             "remote_workdir": request["remote_workdir"],
@@ -393,7 +393,7 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
     })
 
     retry = {"project_root": str(project), "task_id": "retry", "engine": "vasp", "execute": True}
-    new_remote = args["remote_root"] + "/calculations/daily_retry_01"
+    new_remote = args["remote_root"] + "/calculations/project_retry_01"
     recovered = call("recover", {
         "project_root": str(project), "task_id": args["task_id"], "new_task_id": retry["task_id"],
         "new_remote_workdir": new_remote, "execute": True,
@@ -469,7 +469,8 @@ def test_destination_guard_default_resolves_current_configuration(case, monkeypa
     assert "destination_outside_configured_root" in command
 
 
-def test_materialization_optional_manifest_matches_public_schema(case):
+@pytest.mark.parametrize("save", [False, True])
+def test_materialization_optional_manifest_matches_public_schema(case, save):
     server, _args, project, _ = case
     bundle = bundle_at(project)
     result = server.invoke_mcp_tool(
@@ -480,12 +481,18 @@ def test_materialization_optional_manifest_matches_public_schema(case):
             "backend": "local",
             "local_bundle_dir": str(bundle),
             "remote_workdir": str(project / "staged"),
+            **({"record_manifest": True} if save else {}),
         },
         execution_mode="assist",
     )
     assert result["call_status"] == "ok", result
     payload = result["payload"]
     assert payload["status"] == "ok", payload
+    if not save:
+        assert "manifest_path" not in payload
+        assert not (bundle / "vasp_stage_manifest.json").exists()
+        assert payload["readback_verified"] is True
+        return
     assert payload["manifest_path"] == str(bundle / "vasp_stage_manifest.json")
     manifest = json.loads(Path(payload["manifest_path"]).read_text())
     assert manifest["readback_verified"] is True
@@ -610,9 +617,9 @@ def test_transfer_put_passes_request_root_to_lexical_and_canonical_checks(case, 
 def test_submit_preview_does_not_connect_to_durable_authority(case, monkeypatch, mode):
     server, args, _, evidence = case
     import project_tasks
-    from servers import vasp_daily
+    from servers import vasp_submission
 
-    monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", "postgresql://example.invalid/daily")
+    monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", "postgresql://example.invalid/submission_case")
     monkeypatch.setattr(
         project_tasks, "hydrate_task", lambda a: pytest.fail("preview read authority")
     )
@@ -623,7 +630,7 @@ def test_submit_preview_does_not_connect_to_durable_authority(case, monkeypatch,
         assert values["dry_run"] is True
         return {"status": "planned", "can_submit": False, "submission_attempted": False}
 
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", preview)
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", preview)
     result = server.invoke_mcp_tool(
         "compute",
         "chem_compute_project_submit",

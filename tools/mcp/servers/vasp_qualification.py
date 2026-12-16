@@ -8,8 +8,8 @@ from chem_compute_vasp.analyze import (
     VaspRealAdsorptionAnalysisRequest,
     analyze_vasp_real_adsorption_outputs,
 )
-from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
-from chem_compute_vasp.daily_science import assess_directory
+from chem_compute_vasp.calculation_analysis import assess_directory
+from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
 from chem_mcp_shared import JsonDict, optional_string
 from pydantic import ValidationError

@@ -1,4 +1,4 @@
-"""Small durable daily-task context; history never grants execution authority."""
+"""Small durable project-task context; history never grants execution authority."""
 
 from __future__ import annotations
 
@@ -26,7 +26,11 @@ from chem_compute_ops.project_authorization import (
     configured_authorization_context,
 )
 from chem_compute_ops.task_record_storage import (
+    DB_SCHEMA,
     EVENT_SCHEMA,
+    IMPORTED_EVENT_SCOPE,
+    TASK_DIRECTORY,
+    TASK_SCOPE,
     apply_record_changes,
     parse_task_record_ref,
 )
@@ -148,8 +152,8 @@ CONTEXT_FIELDS = (
     "input_paths",
 )
 IDENTITY_FIELDS = ("engine", "target", "remote_workdir")
-TASK_AUTHORITY_SCHEMA = "chem_compute.daily-task-authority.v1"
-TASK_AUTHORITY_SCOPE = "daily_task"
+TASK_AUTHORITY_SCHEMA = "chem_compute.task-authority.v1"
+TASK_AUTHORITY_SCOPE = TASK_SCOPE
 _AUTHORITY_MAX_TEXT_LENGTH = 160
 _AUTHORITY_MAX_LIST_ITEMS = 32
 _TASK_STAGES = (
@@ -807,7 +811,7 @@ def _task_authority_database(arguments: JsonDict) -> Path:
     project_root = Path(context["project_root"]).resolve()
     if evidence_root == project_root or evidence_root.is_relative_to(project_root):
         raise ValueError("task_authority_root_must_be_external")
-    path = evidence_root / "daily-tasks" / "authority.sqlite3"
+    path = evidence_root / TASK_DIRECTORY / "authority.sqlite3"
     assert_no_reparse_path(evidence_root, path)
     return path
 
@@ -825,7 +829,7 @@ def _task_authority_store(arguments: JsonDict, *, read_only: bool = False) -> An
 
         return PostgresqlDurableStateStore(
             dsn=dsn,
-            schema=(os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA") or "chem_compute_daily"),
+            schema=(os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA") or DB_SCHEMA),
             read_only=read_only,
         )
     from chem_compute_ops.sqlite_durable_state_store import SqliteDurableStateStore
@@ -1159,7 +1163,7 @@ def read_task_authority_page(
 
 def task_directory(arguments: JsonDict, *, task_id: str | None = None) -> tuple[Path, Path]:
     context = configured_authorization_context(arguments)
-    root = Path(context["evidence_root"]) / "daily-tasks"
+    root = Path(context["evidence_root"]) / TASK_DIRECTORY
     task = task_id or str(arguments.get("task_id") or arguments.get("task") or "")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", task):
         raise ValueError("task_id_invalid")
@@ -1281,7 +1285,7 @@ def _read_imported_task_event(
 
     key = _task_authority_key(arguments)
     legacy = _task_authority_store(arguments, read_only=True).read(
-        DurableStateKey(scope="daily_task_legacy_event", entity_id=key.entity_id + ":" + event_id)
+        DurableStateKey(scope=IMPORTED_EVENT_SCOPE, entity_id=key.entity_id + ":" + event_id)
     )
     if legacy is None:
         return None

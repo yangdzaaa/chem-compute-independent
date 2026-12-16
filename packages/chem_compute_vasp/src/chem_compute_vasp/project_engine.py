@@ -12,7 +12,7 @@ from chem_compute_core.contracts import ArtifactReceipt
 from chem_compute_core.project_engine import NativeProjectEngine, project_source, resource_blockers
 from chem_compute_core.runtime_support import quote_linux
 
-from chem_compute_vasp.daily_inputs import (
+from chem_compute_vasp.input_validation import (
     check_relax,
     check_static,
     parse_potcar_metadata_bytes,
@@ -131,7 +131,10 @@ class VaspProjectEngine(NativeProjectEngine):
         return "CONTCAR"
 
     def adjust_recovery_inputs(self, inputs: Any, arguments: Any) -> Any:
-        from chem_compute_vasp.daily_science import adjust_relaxation_incar, relaxation_overrides
+        from chem_compute_vasp.calculation_analysis import (
+            adjust_relaxation_incar,
+            relaxation_overrides,
+        )
 
         raw, changes = adjust_relaxation_incar(inputs["INCAR"], relaxation_overrides(arguments))
         return {**inputs, "INCAR": raw}, changes
@@ -168,7 +171,7 @@ class VaspProjectEngine(NativeProjectEngine):
         return {**inputs, "POSCAR": observed_bytes}
 
     def progress(self, logs: Any, arguments: Any) -> Any:
-        from chem_compute_vasp.daily_science import incar_values
+        from chem_compute_vasp.calculation_analysis import incar_values
         from chem_compute_vasp.oszicar_electronic import parse_oszicar_electronic_history
 
         texts = {item["name"]: item.get("text", "") for item in logs}

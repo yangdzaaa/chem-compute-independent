@@ -1,4 +1,4 @@
-"""Project-event-owned daily VASP collection recovery; never grants transport authority."""
+"""Project-event-owned VASP collection recovery; never grants transport authority."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ _NAME = re.compile(
 )
 
 
-def _daily_mode(value: Any=None) -> Any:
+def _is_assist_or_reproducible(value: Any=None) -> Any:
     return normalize_execution_mode(
         value, default=active_execution_mode() or configured_execution_mode()
     ) in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}
@@ -159,7 +159,7 @@ def retain_vasp_collection(record: Any, previous: Any, action: Any, result: dict
     old = deepcopy(previous.get(_FIELD)) if same else None
     collection = result.get("vasp_collection")
     if (
-        not _daily_mode(execution_mode)
+        not _is_assist_or_reproducible(execution_mode)
         or record.get("context", {}).get("backend") == "local"
         or action not in {"collect", "analyze"}
         or record.get("context", {}).get("engine") != "vasp"
@@ -218,7 +218,7 @@ def load_retained_vasp_collection(arguments: dict[str, Any]) -> Any:
     """Load only an authority-indexed event's exact current calculation source."""
     from chem_compute_ops.project_task_store import _calculation_id
 
-    if not _daily_mode(arguments.get("execution_mode")) or arguments.get("backend") == "local":
+    if not _is_assist_or_reproducible(arguments.get("execution_mode")) or arguments.get("backend") == "local":
         return None
     record = _trusted_task(arguments)
     if record is None or record.get(_FIELD) is None:

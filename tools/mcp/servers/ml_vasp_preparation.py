@@ -12,10 +12,6 @@ from chem_compute_core.execution_mode import (
     active_execution_mode,
     configured_execution_mode,
 )
-from chem_compute_vasp.input_compile import (
-    HISTORICAL_DAILY_VASP_RENDERING_VERSIONS,
-    replay_daily_vasp_input_bundle,
-)
 from chem_mcp_shared import JsonDict, ToolSpec
 from jsonschema import Draft202012Validator
 
@@ -27,13 +23,13 @@ from chem_compute_campaign import (
 )
 from chem_compute_core import InMemoryQueueConsumer, QueueTaskState, read_sqlite_queue_tasks
 from chem_compute_vasp import (
-    VaspDailyInputRenderingRequest,
-    render_daily_vasp_input_bundle,
-    vasp_daily_input_receipt_sha256,
+    VaspExplicitInputRenderingRequest,
+    render_explicit_vasp_input_bundle,
+    vasp_explicit_input_receipt_sha256,
 )
 from servers.authorization import AuthorizationTicketRootPolicyError, resolve_project_root
 from servers.ml_queue_admission import _queue_path
-from servers.vasp_modeling_tools import _daily_render_schema
+from servers.vasp_modeling_tools import _explicit_render_schema
 
 
 def _schema(*, artifact_scope: bool = False) -> JsonDict:
@@ -45,7 +41,7 @@ def _schema_template(*, artifact_scope: bool = False) -> JsonDict:
     from servers.ml_train import _artifact_scope_schema, _ranking_schema
 
     schema = _ranking_schema(restore=True)
-    render = _daily_render_schema(restore=False)
+    render = _explicit_render_schema(restore=False)
     schema["$defs"].update(render["$defs"])
     digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
     schema["properties"].update(
@@ -76,10 +72,10 @@ def tools() -> list[ToolSpec]:
                 "queue record against their pinned digests. Require explicit structure_requests "
                 "keyed by every canonical structure identity in the selected candidate's label roles. "
                 "Reconstruct its campaign proposal spec, then render every supplied structure in "
-                "memory using the existing daily VASP renderer. Return a deterministic preparation "
+                "memory using the existing VASP renderer. Return a deterministic preparation "
                 "and replay_request with expected_preparation_sha256; replay rereads original "
                 "sources and queue. No geometry inference, file materialization, training, dispatch "
-                "or qualification. Daily modes only; no model is loaded. WAL readers may coordinate "
+                "or qualification. Assist and reproducible modes only; no model is loaded. WAL readers may coordinate "
                 "queue sidecars. References/geometry remain caller declarations."
                 " Optional artifact_read_root admits historical model/prediction files within "
                 "the current evidence root. CSV, pool and queue remain project-local; normalized "
@@ -104,7 +100,7 @@ def tools() -> list[ToolSpec]:
                 "input receipts. Saved replay_request rederives and compares the complete plan. "
                 "Does not enqueue, materialize, dispatch or grant authorization; inherited "
                 "authority references are provenance only. Aggregate budget fields are sums "
-                "across all states, not per-state defaults or scheduler enforcement. Daily modes "
+                "across all states, not per-state defaults or scheduler enforcement. Assist and reproducible modes "
                 "only; no training, geometry inference, model or scientific qualification."
                 " Its preparation_request may explicitly redeclare artifact_read_root; shared "
                 "schemas used by later enqueue/publication do not opt in automatically."
@@ -181,7 +177,7 @@ def ml_train_plan_vasp_states(arguments: JsonDict) -> JsonDict:
         }
 
     if mode is ExecutionMode.CONTROLLED:
-        return result(status="BLOCK", blockers=["ml_vasp_state_plan_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_vasp_state_plan_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_state_plan_schema(artifact_scope=True)).is_valid(payload):
@@ -316,7 +312,7 @@ def ml_train_prepare_vasp_candidate(arguments: JsonDict) -> JsonDict:
         }
 
     if mode is ExecutionMode.CONTROLLED:
-        return result(status="BLOCK", blockers=["ml_vasp_preparation_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_vasp_preparation_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema(artifact_scope=True)).is_valid(payload):
@@ -374,7 +370,6 @@ def ml_train_prepare_vasp_candidate(arguments: JsonDict) -> JsonDict:
                 "explicit inputs must cover exactly every candidate structure identity"
             )
         prepared = {}
-        render_requests = {}
         render_ids = set()
         sources = [
             task.spec.task_id,
@@ -390,17 +385,16 @@ def ml_train_prepare_vasp_candidate(arguments: JsonDict) -> JsonDict:
                 raise ValueError("canonical structure identity differs from candidate role")
             raw["execution_mode"] = mode.value
             raw["source_refs"] = list(dict.fromkeys([*raw["source_refs"], *sources]))
-            request = VaspDailyInputRenderingRequest.model_validate_json(
+            request = VaspExplicitInputRenderingRequest.model_validate_json(
                 json.dumps(raw, allow_nan=False)
             )
             if request.render_id in render_ids:
                 raise ValueError("candidate structures require distinct render identities")
             render_ids.add(request.render_id)
-            render_requests[identity] = request
-            rendered = render_daily_vasp_input_bundle(request)
+            rendered = render_explicit_vasp_input_bundle(request)
             prepared[identity] = {
                 "render_receipt": rendered.model_dump(mode="json"),
-                "receipt_sha256": vasp_daily_input_receipt_sha256(rendered),
+                "receipt_sha256": vasp_explicit_input_receipt_sha256(rendered),
             }
         preparation = {
             "schema_version": "chem.compute.ml.vasp-candidate-preparation.v1",
@@ -422,31 +416,7 @@ def ml_train_prepare_vasp_candidate(arguments: JsonDict) -> JsonDict:
         digest = sha(preparation)
         expected_digest = payload.get("expected_preparation_sha256", digest)
         if expected_digest != digest:
-            # Historical requests pin the digest of a whole preparation.
-            # Only recover an older representation when that digest matches.
-            for version in HISTORICAL_DAILY_VASP_RENDERING_VERSIONS:
-                try:
-                    legacy_receipts = {
-                        identity: replay_daily_vasp_input_bundle(request, schema_version=version)
-                        for identity, request in render_requests.items()
-                    }
-                except ValueError:
-                    continue
-                legacy_preparation = {
-                    **preparation,
-                    "structure_inputs": {
-                        identity: {
-                            "render_receipt": receipt.model_dump(mode="json"),
-                            "receipt_sha256": vasp_daily_input_receipt_sha256(receipt),
-                        }
-                        for identity, receipt in legacy_receipts.items()
-                    },
-                }
-                if sha(legacy_preparation) == expected_digest:
-                    preparation, digest = legacy_preparation, expected_digest
-                    break
-            else:
-                raise ValueError("candidate preparation digest differs from pinned preparation")
+            raise ValueError("candidate preparation digest differs from pinned preparation")
         return result(
             **scope_result,
             preparation=preparation,

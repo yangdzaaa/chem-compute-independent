@@ -472,7 +472,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         electrochemical_reservoir_corrections,
     )
 
-    from chem_compute_vasp.daily_science import outcar_harmonic_thermochemistry
+    from chem_compute_vasp.calculation_analysis import outcar_harmonic_thermochemistry
 
     report = result["details"]
     if report.get("observable") not in {"surface_energy", "adsorption_energy"}:

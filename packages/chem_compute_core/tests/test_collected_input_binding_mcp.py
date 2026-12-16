@@ -161,7 +161,7 @@ def test_new_source_paths_are_checked_before_domain_reads(
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
 def test_published_inputs_bind_and_restore_in_new_source_process(tmp_path, mode):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
-    from test_daily_vasp_publication_mcp import call as publish
+    from test_vasp_input_publication_mcp import call as publish
 
     request = HELPERS["bound_request"](tmp_path)
     inputs = request.input_binding

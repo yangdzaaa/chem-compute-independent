@@ -1,4 +1,4 @@
-"""Read-only daily preparation of fixed local training inputs."""
+"""Read-only project preparation of fixed local training inputs."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def tools():
                 "explicit parameters, finite_float64 value_encoding and data_limits. Revalidate "
                 "frozen CSV provenance/groups and budgets, consume only fixed train/validation "
                 "partitions, withhold all other partition values. Return manifest, summary, SHA-256 "
-                "and replay_request; expected_manifest_sha256 rejects drift on replay. Daily modes "
+                "and replay_request; expected_manifest_sha256 rejects drift on replay. Assist and reproducible modes "
                 "only, project paths checked before domain reads. No file writes, model loading, "
                 "training, dispatch or qualification. Original sources must remain available."
             ),
@@ -73,7 +73,7 @@ def ml_train_prepare_training_manifest(arguments):
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(status="BLOCK", blockers=["ml_training_manifest_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_training_manifest_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):
@@ -82,7 +82,7 @@ def ml_train_prepare_training_manifest(arguments):
         preparation = payload["request"]["training_preparation"]
         preview = preparation["input_preview"]
         if preview["execution_mode"] != mode.value:
-            raise ValueError("training preparation mode must match active daily mode")
+            raise ValueError("training preparation mode must match active execution mode")
         _check_dataset_paths(
             project, {row["source_path"] for row in preview["dataset_snapshot"]["source_hashes"]}
         )

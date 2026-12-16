@@ -1,4 +1,4 @@
-"""Daily original-state archival over synthetic transport and external local stores."""
+"""Project original-state archival over synthetic transport and external local stores."""
 
 import copy
 import json
@@ -27,7 +27,7 @@ def test_original_state_archive_and_readback_are_callable_source_tools():
 
     found = {t.name: t for t in tools()}
     for name in ("ml_train_archive_vasp_state_artifact", "ml_train_inspect_vasp_state_archive"):
-        assert name in found, "original artifact archival has no daily source tool"
+        assert name in found, "original artifact archival has no project source tool"
     assert not found["ml_train_archive_vasp_state_artifact"].annotations["readOnlyHint"]
     assert found["ml_train_inspect_vasp_state_archive"].annotations["readOnlyHint"]
 
@@ -42,7 +42,7 @@ def test_controlled_handler_refuses_before_parsing_or_opening_state(monkeypatch,
     monkeypatch.setattr(module, "_schema", lambda **kw: pytest.fail("controlled parsed"))
     with execution_mode_scope("controlled"):
         value = module._operation({}, inspect=inspect)
-    assert value["blockers"] == ["state_artifact_archive_daily_mode_required"]
+    assert value["blockers"] == ["state_artifact_archive_requires_assist_or_reproducible"]
     assert not value["side_effects_executed"]
 
 

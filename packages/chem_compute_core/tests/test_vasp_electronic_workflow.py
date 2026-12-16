@@ -6,7 +6,7 @@ from pathlib import Path
 from _mcp_router_helpers import load_mcp_module
 from chem_compute_ops.workbench_projection import workbench_projection_path
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 HEADER = " N E dE d eps ncg rms rms(c)\n"
 
 

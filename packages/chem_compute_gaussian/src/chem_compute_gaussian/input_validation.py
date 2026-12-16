@@ -1,4 +1,4 @@
-"""Shared native input checks and batch rendering for daily project use."""
+"""Shared native input checks and batch rendering for project use."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _input_checks(text: str, resources: JsonDict) -> tuple[JsonDict, list[str], 
             else:
                 directives[match[1].lower()] = match[2]
     if set(directives) - {"nprocshared", "mem", "chk"}:
-        blockers.append("daily_unsupported_link0_use_specialized_path")
+        blockers.append("project_unsupported_link0_use_specialized_path")
     if directives.get("nprocshared") != str(resources["ntasks"]):
         blockers.append("link0_cpu_mismatch")
     if not re.fullmatch(r"\d+[KMGT]B", directives.get("mem", ""), re.I):
@@ -47,7 +47,7 @@ def _input_checks(text: str, resources: JsonDict) -> tuple[JsonDict, list[str], 
         text,
         re.I,
     ) or any(line.strip().startswith("@") for line in text.splitlines()):
-        blockers.append("daily_external_or_restart_input_requires_specialized_path")
+        blockers.append("project_external_or_restart_input_requires_specialized_path")
     lines = text.splitlines()
     route: list[str] = []
     for line in lines:
@@ -56,7 +56,7 @@ def _input_checks(text: str, resources: JsonDict) -> tuple[JsonDict, list[str], 
                 break
             route.append(line)
     if re.search(r"\boutput\b", " ".join(route), re.I):
-        blockers.append("daily_explicit_output_requires_specialized_path")
+        blockers.append("project_explicit_output_requires_specialized_path")
     charge_index = next(
         (index for index, line in enumerate(lines) if re.fullmatch(r"\s*-?\d+\s+\d+\s*", line)),
         None,
@@ -83,7 +83,7 @@ def _input_checks(text: str, resources: JsonDict) -> tuple[JsonDict, list[str], 
             for line in geometry
         )
     ):
-        blockers.append("daily_explicit_cartesian_geometry_required")
+        blockers.append("project_explicit_cartesian_geometry_required")
     if any(
         len(line.split()) == 4 and toolkit.token_is_int(line.split()[1])
         for line in geometry

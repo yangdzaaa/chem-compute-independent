@@ -30,9 +30,9 @@ def _call(project, name, arguments, mode="assist"):
     )
 
 
-def _training(request, daily):
+def _training(request, submission_case):
     receipt = FIXTURE["_evaluate"](request)
-    training = FIXTURE["HELPERS"]["training_payload"](FIXTURE["HELPERS"]["prepare_daily"](daily))
+    training = FIXTURE["HELPERS"]["training_payload"](FIXTURE["HELPERS"]["prepare_project"](submission_case))
     training["resource_profile"]["max_validation_rows"] = 4
     training.update(
         metrics=["mae", "rmse"],
@@ -46,12 +46,12 @@ def _training(request, daily):
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
 @pytest.mark.parametrize("intervals", [False, True])
-def test_daily_source_tool_evaluates_without_model_or_writes(
+def test_project_source_tool_evaluates_without_model_or_writes(
     tmp_path, monkeypatch, mode, intervals
 ):
-    request, _, daily = (INTERVALS if intervals else FIXTURE)["_case"](tmp_path)
+    request, _, submission_case = (INTERVALS if intervals else FIXTURE)["_case"](tmp_path)
     # The test fixture makes a ready preview in the same active route mode.
-    daily["execution_mode"] = mode
+    submission_case["execution_mode"] = mode
     from servers import ml_train
 
     monkeypatch.setattr(
@@ -76,7 +76,7 @@ def test_daily_source_tool_evaluates_without_model_or_writes(
         assert data["receipt"]["interval_coverage"]["uncertainty_calibrated"] is False
     else:
         assert "interval_calibration_evidence" not in data
-    training = _training(request, daily)
+    training = _training(request, submission_case)
     preview = _call(tmp_path, "ml_train_evaluation_preview", {"request": training}, mode)
     assert preview["result_status"] == "ok", preview
     assert preview["result"]["metric_origin"] == "recomputed_supplied_predictions"
@@ -120,8 +120,8 @@ def test_all_sources_scoped_before_domain_evaluator(tmp_path, monkeypatch, field
 
 
 def test_embedded_receipt_paths_checked_before_preview_model(tmp_path, monkeypatch):
-    request, _, daily = FIXTURE["_case"](tmp_path)
-    training = _training(request, daily)
+    request, _, submission_case = FIXTURE["_case"](tmp_path)
+    training = _training(request, submission_case)
     training["prediction_evaluation"]["request"]["model_artifact"]["uri"] = str(
         tmp_path.parent / "outside.bin"
     )
@@ -141,8 +141,8 @@ def test_embedded_receipt_paths_checked_before_preview_model(tmp_path, monkeypat
 def test_ranking_restore_checks_new_sources_before_model_and_preserves_origin(
     tmp_path, monkeypatch, intervals
 ):
-    request, _, daily = (INTERVALS if intervals else FIXTURE)["_case"](tmp_path)
-    training = _training(request, daily)
+    request, _, submission_case = (INTERVALS if intervals else FIXTURE)["_case"](tmp_path)
+    training = _training(request, submission_case)
     benchmark = json.loads(
         (ROOT / "packages/chem_compute_ml/tests/fixtures/ml_screening_metrics.json").read_text()
     )

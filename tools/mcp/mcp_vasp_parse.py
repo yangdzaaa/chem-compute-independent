@@ -241,7 +241,7 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
             collection=collection,
             relative_root=output_dir,
         ) as snapshot:
-            from chem_compute_vasp.daily_science import incar_values
+            from chem_compute_vasp.calculation_analysis import incar_values
 
             incar_path = snapshot.directory / "INCAR"
             incar = incar_values(incar_path.read_text()) if incar_path.is_file() else {}

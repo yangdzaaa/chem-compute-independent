@@ -27,10 +27,10 @@ def _call(project, name, arguments, mode="assist"):
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_import_rank_and_restore(tmp_path, monkeypatch, mode):
-    request, _, daily = FIXTURE["candidate_case"](tmp_path)
-    daily["execution_mode"] = mode
-    payload, training = FIXTURE["ranking_request"](request, daily)
+def test_project_import_rank_and_restore(tmp_path, monkeypatch, mode):
+    request, _, submission_case = FIXTURE["candidate_case"](tmp_path)
+    submission_case["execution_mode"] = mode
+    payload, training = FIXTURE["ranking_request"](request, submission_case)
     payload.pop("training_preview")
     load_chem_mcp_server()
     from servers import ml_train
@@ -115,8 +115,8 @@ def test_every_source_scoped_before_import_model(tmp_path, monkeypatch, field, k
 
 @pytest.mark.parametrize("restore", [False, True])
 def test_embedded_import_paths_scoped_before_any_domain_read(tmp_path, monkeypatch, restore):
-    request, _, daily = FIXTURE["candidate_case"](tmp_path)
-    payload, training = FIXTURE["ranking_request"](request, daily)
+    request, _, submission_case = FIXTURE["candidate_case"](tmp_path)
+    payload, training = FIXTURE["ranking_request"](request, submission_case)
     payload.pop("training_preview")
     ranked = _call(
         tmp_path, "ml_train_rank_candidates", {"request": payload, "evaluation_request": training}

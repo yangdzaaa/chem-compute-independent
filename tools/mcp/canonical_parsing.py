@@ -85,7 +85,7 @@ class CanonicalParserInput(BaseModel):
     task_id: StrictStr | None = Field(
         default=None,
         min_length=1,
-        description="Required for unbound daily parsing; must match any active durable task.",
+        description="Required for unbound project parsing; must match any active durable task.",
     )
 
     @field_validator("task_id")

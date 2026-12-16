@@ -1,4 +1,4 @@
-"""Daily lost-reply recovery retains original preparations without new writes."""
+"""Project lost-reply recovery retains original preparations without new writes."""
 
 import copy
 import json
@@ -378,5 +378,5 @@ def test_controlled_reconciliation_refuses_before_schema_or_runtime(monkeypatch)
     monkeypatch.setattr(module, "_schema", lambda **kw: pytest.fail("controlled parsed"))
     with execution_mode_scope("controlled"):
         result = module.ml_train_reconcile_vasp_state_materialization({})
-    assert result["blockers"] == ["state_materialization_daily_mode_required"]
+    assert result["blockers"] == ["state_materialization_requires_assist_or_reproducible"]
     assert not result["side_effects_executed"]

@@ -79,7 +79,7 @@ def tools() -> list[ToolSpec]:
                 "authority and full readback under external CHEM_COMPUTE_EVIDENCE_ROOT. Replay "
                 "revalidates sources and fills missing tasks after partial failure; no overwrite, "
                 "claim, dispatch, model or scientific execution. Group writes are not atomic. "
-                "Daily modes only. A failed write attempt may leave tasks/evidence; reuse replay_request."
+                "Assist and reproducible modes only. A failed write attempt may leave tasks/evidence; reuse replay_request."
                 " Optional plan_request.preparation_request.artifact_read_root admits external "
                 "model/prediction reads only. Its normalized value binds operation/intent/authority; "
                 "sources are revalidated after authority recording and before missing "
@@ -178,7 +178,7 @@ def ml_train_enqueue_vasp_states(arguments: JsonDict) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(status="BLOCK", blockers=["ml_state_queue_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_state_queue_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema(artifact_scope=True)).is_valid(payload):

@@ -14,7 +14,7 @@ chem-compute services --help
 `project` 接收动作名和 UTF-8 JSON 对象文件。查询已有任务时可使用 `{"project_root":"/absolute/path/to/project","view":"summary"}`，替换为实际项目。请求体直接传项目工具参数。manager 按 `--manager-root`、`CHEM_COMPUTE_MANAGER_ROOT`、平台默认路径解析。写入须满足执行参数和项目授权。
 
 - 任务生命周期包括 `prepare`、`submit`、`status`、`collect`、`analyze`、`tasks`、`cancel`、`reconcile`、`recover`、`adopt`。
-- 其他项目动作包括 `batch`、`workflow`、`advance`、`vasp_assess`、`route`、`free_energy`。各动作参数见[日常指南](MCP_DAILY_USE.md)。
+- 其他项目动作包括 `batch`、`workflow`、`advance`、`vasp_assess`、`route`、`free_energy`。各动作参数见[日常指南](MCP_USAGE.md)。
 - [工作台](local-project-workbench.md)支持 `start`、`status`、`open` 和 `stop`。[服务命令](../packages/chem_compute_cli/src/chem_compute_cli/services.py)管理连接、存储、检索和迁移。
 
 ## 开发与受控流程

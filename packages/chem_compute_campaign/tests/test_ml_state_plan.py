@@ -83,7 +83,7 @@ def case():
                 "prediction_provenance_sha256": sha(lineage),
             },
             authorization_ref=DomainRef(ref_type="authorization", ref_id="enqueue-only.fixture"),
-            decision_package_ref=DomainRef(ref_type="preparation", ref_id="daily.fixture"),
+            decision_package_ref=DomainRef(ref_type="preparation", ref_id="submission_case.fixture"),
             evidence_refs=("evidence.fixture",),
             depends_on_task_ids=("external.prerequisite",),
             enqueued_at=datetime(2026, 10, 29, tzinfo=UTC),

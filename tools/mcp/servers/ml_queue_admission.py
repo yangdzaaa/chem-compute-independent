@@ -1,4 +1,4 @@
-"""Daily local queue insertion, with durable intent and enqueue-only authority."""
+"""Project local queue insertion, with durable intent and enqueue-only authority."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def tools() -> list[ToolSpec]:
                 "CHEM_COMPUTE_EVIDENCE_ROOT outside the source tree. Repeating replay_request "
                 "recovers the same task; never overwrite or dispatch. Explicit local preparation "
                 "does not require research decisions or a remote project lease. Does not grant "
-                "queue.dispatch/runner.dispatch, train, infer or qualify science. Daily modes only. "
+                "queue.dispatch/runner.dispatch, train, infer or qualify science. Assist and reproducible modes only. "
                 "Errors after a write attempt may leave complete artifacts; retry the same request."
                 " Optional ranking_request.artifact_read_root explicitly admits historical "
                 "model/prediction files within the current evidence root; CSV, pool and queue "
@@ -242,7 +242,7 @@ def ml_train_enqueue_candidate(arguments: JsonDict) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(status="BLOCK", blockers=["ml_queue_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_queue_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):

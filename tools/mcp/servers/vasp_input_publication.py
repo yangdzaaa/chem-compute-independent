@@ -1,4 +1,4 @@
-"""Publish explicit daily VASP receipts locally without changing parameters."""
+"""Publish explicit VASP receipts locally without changing parameters."""
 
 from __future__ import annotations
 
@@ -14,24 +14,25 @@ from chem_compute_core.execution_mode import (
 from chem_mcp_shared import JsonDict, ToolSpec
 from jsonschema import Draft202012Validator
 
-from chem_compute_vasp import VaspDailyInputRenderingRequest, restore_daily_vasp_input_bundle
+from chem_compute_vasp import VaspExplicitInputRenderingRequest, restore_explicit_vasp_input_bundle
 from servers.authorization import (
     AuthorizationTicketRootPolicyError,
     assert_no_reparse_path,
     resolve_project_root,
 )
-from servers.vasp_modeling_tools import _daily_render_schema
+from servers.vasp_modeling_tools import _explicit_render_schema
 
 MAX_POTCAR_BYTES = 128 * 1024 * 1024
-MANIFEST_NAME = "daily-input-publication.json"
+MANIFEST_NAME = "input-publication.json"
 
 
 def _schema() -> JsonDict:
-    schema = _daily_render_schema(restore=True)
+    schema = _explicit_render_schema(restore=True)
     text = {"type": "string", "minLength": 1}
     schema["properties"].update(
         project_root=dict(text),
         workdir=dict(text),
+        record_manifest={"type": "boolean", "default": False},
         potcar_component_paths={
             "type": "array",
             "minItems": 1,
@@ -47,21 +48,21 @@ def _schema() -> JsonDict:
 def tools() -> list[ToolSpec]:
     return [
         ToolSpec(
-            name="vasp_input_publish_daily",
+            name="vasp_input_publish",
             description=(
-                "Publish a hash-pinned daily rendering receipt into an explicit project child "
+                "Publish a hash-pinned project rendering receipt into an explicit project child "
                 "workdir, preserving exact rendered bytes and all caller parameters. New receipts "
                 "require task-specific Chinese reasons for all active INCAR values. Require "
                 "ordered project-local POTCAR component paths matching every policy hash, "
-                "combined hash and byte length (maximum 128 MiB). Persist a deterministic "
-                "receipt/source/file manifest before input publication. Existing identical files "
+                "combined hash and byte length (maximum 128 MiB). Return a deterministic "
+                "manifest and save it only with record_manifest=true. Existing identical files "
                 "are reused; conflicts/links are refused, never overwritten. Replay rechecks "
                 "original receipt and sources and resumes partial publication. No multi-file "
                 "transaction, scientific/license authentication, queue changes, execution or "
                 "remote writes. assist/reproducible only. POTCAR bytes are never returned."
             ),
             input_schema=_schema(),
-            handler=vasp_input_publish_daily,
+            handler=vasp_input_publish,
             annotations={
                 "readOnlyHint": False,
                 "destructiveHint": False,
@@ -75,14 +76,14 @@ def tools() -> list[ToolSpec]:
 def _project_path(project: Path, value: str) -> Path:
     path = Path(value)
     if not path.is_absolute() or ".." in path.parts or not path.is_relative_to(project):
-        raise AuthorizationTicketRootPolicyError("vasp_daily_publication_path_out_of_scope")
+        raise AuthorizationTicketRootPolicyError("vasp_input_publication_path_out_of_scope")
     assert_no_reparse_path(project, path)
     if not path.resolve().is_relative_to(project):
-        raise AuthorizationTicketRootPolicyError("vasp_daily_publication_path_out_of_scope")
+        raise AuthorizationTicketRootPolicyError("vasp_input_publication_path_out_of_scope")
     return path
 
 
-def _potcar_snapshot(paths: list[Path], request: VaspDailyInputRenderingRequest) -> bytes:
+def _potcar_snapshot(paths: list[Path], request: VaspExplicitInputRenderingRequest) -> bytes:
     if len(paths) != len(request.potcar_policy.content_hashes):
         raise ValueError("POTCAR component count differs from explicit policy")
     expected_length = request.potcar_byte_length
@@ -111,7 +112,7 @@ def _potcar_snapshot(paths: list[Path], request: VaspDailyInputRenderingRequest)
 def _manifest(project, workdir, mode, receipt, receipt_sha256, sources, planned):
     """Pure manifest construction shared with read-only published-state recovery."""
     return {
-        "schema_version": "chem.compute.vasp.daily-input-publication.v1",
+        "schema_version": "chem.compute.vasp.input-publication.v1",
         "project_root": str(project),
         "workdir": str(workdir),
         "execution_mode": mode.value,
@@ -129,7 +130,7 @@ def _manifest(project, workdir, mode, receipt, receipt_sha256, sources, planned)
     }
 
 
-def vasp_input_publish_daily(arguments: JsonDict) -> JsonDict:
+def vasp_input_publish(arguments: JsonDict) -> JsonDict:
     from servers.vasp import _publish_vasp_compiled_inputs
 
     mode = active_execution_mode() or configured_execution_mode()
@@ -137,7 +138,7 @@ def vasp_input_publish_daily(arguments: JsonDict) -> JsonDict:
 
     def result(**values: object) -> JsonDict:
         return {
-            "schema_version": "chem.compute.vasp.daily-input-publication-operation.v1",
+            "schema_version": "chem.compute.vasp.input-publication-operation.v1",
             "status": "BLOCK",
             "execution_mode": mode.value,
             "side_effect_level": "P2_local_file_write",
@@ -154,16 +155,16 @@ def vasp_input_publish_daily(arguments: JsonDict) -> JsonDict:
         }
 
     if mode is ExecutionMode.CONTROLLED:
-        return result(blockers=["vasp_daily_publication_daily_mode_required"])
+        return result(blockers=["vasp_input_publication_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):
-            raise ValueError("daily input publication request schema is invalid")
-        receipt = restore_daily_vasp_input_bundle(
+            raise ValueError("project input publication request schema is invalid")
+        receipt = restore_explicit_vasp_input_bundle(
             payload["receipt"], expected_sha256=payload["receipt_sha256"]
         )
         if receipt.request.execution_mode != mode.value:
-            raise ValueError("daily input receipt mode differs from current route")
+            raise ValueError("project input receipt mode differs from current route")
         if missing := receipt.missing_incar_parameter_reasons:
             return result(
                 blockers=["missing_incar_parameter_reasons"],
@@ -182,7 +183,9 @@ def vasp_input_publish_daily(arguments: JsonDict) -> JsonDict:
         for path in sources:
             if not path.is_file():
                 raise ValueError("POTCAR source must be an existing regular file")
-        names = [item.relative_path for item in receipt.rendered_files] + ["POTCAR", MANIFEST_NAME]
+        names = [item.relative_path for item in receipt.rendered_files] + ["POTCAR"]
+        if payload.get("record_manifest"):
+            names.append(MANIFEST_NAME)
         for name in names:
             _project_path(project, str(workdir / name))
         planned = {
@@ -197,10 +200,10 @@ def vasp_input_publish_daily(arguments: JsonDict) -> JsonDict:
         ).encode()
         digest = hashlib.sha256(manifest_bytes).hexdigest()
         if payload.get("expected_manifest_sha256", digest) != digest:
-            raise ValueError("daily input publication manifest differs from pinned digest")
+            raise ValueError("project input publication manifest differs from pinned digest")
         write_attempted = True
         publication = _publish_vasp_compiled_inputs(
-            workdir, {MANIFEST_NAME: manifest_bytes, **planned}
+            workdir, {MANIFEST_NAME: manifest_bytes, **planned} if payload.get("record_manifest") else planned
         )
         return result(
             status="ok",
@@ -209,7 +212,7 @@ def vasp_input_publish_daily(arguments: JsonDict) -> JsonDict:
             side_effects_may_have_occurred=bool(publication["written_files"]),
             publication=publication,
             manifest=manifest,
-            manifest_path=str(workdir / MANIFEST_NAME),
+            **({"manifest_path": str(workdir / MANIFEST_NAME)} if payload.get("record_manifest") else {}),
             manifest_sha256=digest,
             replay_request={**payload, "expected_manifest_sha256": digest},
             warnings=[
@@ -224,8 +227,8 @@ def vasp_input_publish_daily(arguments: JsonDict) -> JsonDict:
     except FileExistsError:
         return result(blockers=["local_output_exists"])
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        return result(blockers=["vasp_daily_publication_invalid"], message=str(exc)[:500])
+        return result(blockers=["vasp_input_publication_invalid"], message=str(exc)[:500])
     except OSError as exc:
         return result(
-            blockers=["vasp_daily_publication_io_failed"], exception_type=type(exc).__name__
+            blockers=["vasp_input_publication_io_failed"], exception_type=type(exc).__name__
         )

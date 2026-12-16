@@ -14,7 +14,7 @@ def md_analysis_refs(ref: str = "fixture") -> dict[str, str]:
     }
 
 
-def test_md_analysis_tools_allow_daily_statistics_without_research_refs(
+def test_md_analysis_tools_allow_project_statistics_without_research_refs(
     tmp_path: Path,
 ) -> None:
     table = tmp_path / "energy.dat"

@@ -130,7 +130,7 @@ def test_vasp_potcar_generation_accepts_project_lease_binding_fields() -> None:
         process.wait()
 
 
-def test_daily_mcp_catalog_exposes_historical_job_recovery(tmp_path: Path) -> None:
+def test_project_mcp_catalog_exposes_historical_job_recovery(tmp_path: Path) -> None:
     project_root = tmp_path / "project"
     project_root.mkdir()
     process = start_mcp_server(
@@ -187,7 +187,7 @@ def test_daily_mcp_catalog_exposes_historical_job_recovery(tmp_path: Path) -> No
         process.wait()
 
 
-def test_daily_mcp_catalog_indexes_existing_gromacs_operations(tmp_path: Path) -> None:
+def test_project_mcp_catalog_indexes_existing_gromacs_operations(tmp_path: Path) -> None:
     process = start_mcp_server(
         "compute",
         env_overrides={

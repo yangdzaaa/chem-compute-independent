@@ -14,11 +14,11 @@ from packages.chem_compute_campaign.tests.test_runner_adapter_restart import _du
 from packages.chem_compute_campaign.tests.test_ssh_slurm_runner_adapter import (
     _authorization,
 )
-from test_daily_vasp_publication_mcp import publication_case as publication_case
 from test_ml_candidate_predictions_mcp import _call
 from test_ml_state_publication_mcp import queued_publication as queued_publication
 from test_ml_vasp_preparation_mcp import preparation_case as preparation_case
 from test_published_vasp_state_materializer import BoundRecordingRunner, configuration
+from test_vasp_input_publication_mcp import publication_case as publication_case
 
 from chem_compute_campaign import CampaignDagNodeSpec, CampaignQueueOrchestrator
 from chem_compute_core import (

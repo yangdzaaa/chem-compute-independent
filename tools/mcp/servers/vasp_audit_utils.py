@@ -122,7 +122,7 @@ def read_metadata(workdir: Path, raw: object) -> JsonDict:
 
 
 def parse_incar(path: Path) -> JsonDict:
-    from chem_compute_vasp.daily_science import incar_values
+    from chem_compute_vasp.calculation_analysis import incar_values
 
     if not path.exists():
         return {"exists": False, "settings": {}}

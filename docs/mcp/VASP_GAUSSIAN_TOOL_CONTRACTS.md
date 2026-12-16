@@ -40,9 +40,9 @@ Call through `chem_compute_call_tool` with this server name. Direct server invoc
 | `vasp_electrochemistry_source_context` | `project_root`, `source` | `true` |
 | `vasp_hybrid_check` | `workdir` | `unspecified` |
 | `vasp_input_bundle_compile` | `workdir`, `task_family` | `unspecified` |
-| `vasp_input_publish_daily` | `receipt`, `receipt_sha256`, `project_root`, `workdir`, `potcar_component_paths` | `false` |
-| `vasp_input_render_daily` | `request` | `true` |
-| `vasp_input_restore_daily` | `receipt`, `receipt_sha256` | `true` |
+| `vasp_input_publish` | `receipt`, `receipt_sha256`, `project_root`, `workdir`, `potcar_component_paths` | `false` |
+| `vasp_input_render` | `request` | `true` |
+| `vasp_input_restore` | `receipt`, `receipt_sha256` | `true` |
 | `vasp_kpoints_plan` | `strategy` | `unspecified` |
 | `vasp_materialize_input_bundle` | `local_bundle_dir`, `remote_workdir` | `unspecified` |
 | `vasp_modeling_adsorbate_candidates` | `request_id`, `slab`, `adsorbate`, `distance_angstrom` | `unspecified` |

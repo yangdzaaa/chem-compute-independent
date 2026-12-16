@@ -118,7 +118,7 @@ def tools() -> list[ToolSpec]:
                 "Advisory and read-only: no queue scan, exhaustive scope, reservation, admission "
                 "enforcement, enqueue, retry, dispatch or scientific equivalence. Original sources "
                 "must remain; file/queue observations are not atomic. WAL readers may coordinate "
-                "sidecars. Daily modes only, no model loading, training or inference."
+                "sidecars. Assist and reproducible modes only, no model loading, training or inference."
                 " Optional artifact_read_root explicitly admits historical model/prediction "
                 "files for all supplied rankings within the current evidence root; CSV, pool "
                 "and queue remain project-local. Redeclare on replay; the admitted scope binds "
@@ -252,7 +252,7 @@ def ml_train_check_queued_candidates(arguments: JsonDict) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_queued_candidate_check_daily_mode_required"])
+        return result(blockers=["ml_queued_candidate_check_requires_assist_or_reproducible"])
     try:
         from servers.ml_train import _artifact_read_scope, _artifact_scope_result
 

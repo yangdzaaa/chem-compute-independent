@@ -1,8 +1,8 @@
-"""PostgreSQL implementation of the durable state store used by daily task records.
+"""PostgreSQL implementation of the durable state store used by project task records.
 
 Same contract and semantics as ``SqliteDurableStateStore``: one current row per
 key, an immutable revision history, and optimistic compare-and-set. It is selected
-for the daily MCP path when ``CHEM_COMPUTE_TASK_AUTHORITY_DSN`` is configured.
+for the project MCP path when ``CHEM_COMPUTE_TASK_AUTHORITY_DSN`` is configured.
 
 Credentials never appear in the DSN: the password comes from the standard libpq
 ``PGPASSFILE`` (or ``~/.pgpass``), so nothing secret is logged or stored here.
@@ -30,6 +30,7 @@ from chem_compute_ops.sqlite_durable_state_store import (
     _payload_json_and_sha256,
     _validate_recent_page,
 )
+from chem_compute_ops.task_record_storage import DB_SCHEMA
 
 _SCHEMA_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
@@ -52,7 +53,7 @@ class PostgresqlDurableStateStore:
         self,
         *,
         dsn: str,
-        schema: str = "chem_compute_daily",
+        schema: str = DB_SCHEMA,
         read_only: bool = False,
         connect_timeout: int = 10,
     ) -> None:

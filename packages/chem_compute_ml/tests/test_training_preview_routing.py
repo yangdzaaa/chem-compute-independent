@@ -1,4 +1,4 @@
-"""Daily preparation consumes the same frozen data without inventing governance."""
+"""Project preparation consumes the same frozen data without inventing governance."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from chem_compute_ml.input_objects import decision_bound_manifest_for_preview
 import chem_compute_ml as ml
 
 
-def daily_input_payload(tmp_path: Path, mode: str = "assist") -> dict:
-    path = tmp_path / "daily.csv"
+def explicit_input_payload(tmp_path: Path, mode: str = "assist") -> dict:
+    path = tmp_path / "submission_case.csv"
     path.write_text(
         "structure_group,reaction_group,feature,target,split\n"
         "s1,r1,1,2,train\ns2,r2,2,3,train\n"
@@ -23,11 +23,11 @@ def daily_input_payload(tmp_path: Path, mode: str = "assist") -> dict:
     )
     snapshot = ml.freeze_dataset_snapshot(
         ml.DatasetFreezeRequest(
-            dataset_id="dataset.daily",
+            dataset_id="dataset.submission_case",
             source_path=str(path),
             source_refs=("source.synthetic",),
             split_strategy=ml.SplitStrategySpec(
-                strategy_id="split.daily",
+                strategy_id="split.submission_case",
                 strategy="fixed_column",
                 split_column="split",
                 group_columns=("structure_group", "reaction_group"),
@@ -35,7 +35,7 @@ def daily_input_payload(tmp_path: Path, mode: str = "assist") -> dict:
                 source_refs=("source.split",),
             ),
             feature_recipe=ml.FeatureRecipeSpec(
-                recipe_id="recipe.daily",
+                recipe_id="recipe.submission_case",
                 feature_columns=("feature",),
                 target_column="target",
                 method_profile_ref="method.features.fixture",
@@ -44,7 +44,7 @@ def daily_input_payload(tmp_path: Path, mode: str = "assist") -> dict:
         )
     )
     return {
-        "request_id": "prepare.daily",
+        "request_id": "prepare.submission_case",
         "execution_mode": mode,
         "task_family_decision": "active_learning",
         "method_profile_ref": "method.ml.fixture",
@@ -58,7 +58,7 @@ def daily_input_payload(tmp_path: Path, mode: str = "assist") -> dict:
     }
 
 
-def prepare_daily(payload: dict) -> ml.MlInputObjectPreview:
+def prepare_project(payload: dict) -> ml.MlInputObjectPreview:
     return ml.prepare_ml_input_object_preview(
         ml.MlInputObjectPreviewRequest.model_validate_json(json.dumps(payload))
     )
@@ -66,7 +66,7 @@ def prepare_daily(payload: dict) -> ml.MlInputObjectPreview:
 
 def training_payload(preview: ml.MlInputObjectPreview) -> dict:
     return {
-        "request_id": "training.daily",
+        "request_id": "training.submission_case",
         "input_preview": preview.model_dump(mode="json"),
         "model_family": "random_forest",
         "training_profile_ref": "training.fixture",
@@ -104,17 +104,17 @@ def training_payload(preview: ml.MlInputObjectPreview) -> dict:
     }
 
 
-def compile_daily(payload: dict) -> ml.MlTrainingEvaluationPreview:
+def compile_project(payload: dict) -> ml.MlTrainingEvaluationPreview:
     return ml.compile_ml_training_evaluation_preview(
         ml.MlTrainingEvaluationPreviewRequest.model_validate_json(json.dumps(payload))
     )
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_input_and_training_preview_without_governance(tmp_path, mode):
-    payload = daily_input_payload(tmp_path, mode)
-    before = (tmp_path / "daily.csv").read_bytes()
-    preview = prepare_daily(payload)
+def test_project_input_and_training_preview_without_governance(tmp_path, mode):
+    payload = explicit_input_payload(tmp_path, mode)
+    before = (tmp_path / "submission_case.csv").read_bytes()
+    preview = prepare_project(payload)
     assert preview.execution_mode == mode
     assert preview.input_object_ready
     assert preview.research_decision_package_ref is None
@@ -128,7 +128,7 @@ def test_daily_input_and_training_preview_without_governance(tmp_path, mode):
     assert "research_question" not in preview.planned_input_roles
     restored = ml.MlInputObjectPreview.model_validate_json(preview.model_dump_json())
     assert restored == preview
-    training = compile_daily(training_payload(restored))
+    training = compile_project(training_payload(restored))
     assert training.execution_mode == mode
     assert training.research_decision_package_ref is None
     assert training.task_graph_ref is None
@@ -140,31 +140,31 @@ def test_daily_input_and_training_preview_without_governance(tmp_path, mode):
     assert (
         ml.MlTrainingEvaluationPreview.model_validate_json(training.model_dump_json()) == training
     )
-    assert compile_daily(training_payload(restored)).determinism_key == training.determinism_key
-    assert list(tmp_path.iterdir()) == [tmp_path / "daily.csv"]
-    assert (tmp_path / "daily.csv").read_bytes() == before
+    assert compile_project(training_payload(restored)).determinism_key == training.determinism_key
+    assert list(tmp_path.iterdir()) == [tmp_path / "submission_case.csv"]
+    assert (tmp_path / "submission_case.csv").read_bytes() == before
 
 
 def test_missing_mode_keeps_existing_controlled_request_boundary(tmp_path):
-    payload = daily_input_payload(tmp_path)
+    payload = explicit_input_payload(tmp_path)
     payload.pop("execution_mode")
     with pytest.raises(ValueError, match="decision_context"):
-        prepare_daily(payload)
+        prepare_project(payload)
 
 
 @pytest.mark.parametrize(
     "field", ["research_decision_package_ref", "task_graph_ref", "method_decision_ref"]
 )
-def test_daily_mode_does_not_silently_accept_controlled_references(tmp_path, field):
-    payload = daily_input_payload(tmp_path)
+def test_project_mode_does_not_silently_accept_controlled_references(tmp_path, field):
+    payload = explicit_input_payload(tmp_path)
     payload[field] = "unverified.research.reference"
-    with pytest.raises(ValueError, match=r"daily.*decision|daily.*controlled"):
-        prepare_daily(payload)
+    with pytest.raises(ValueError, match="cannot carry controlled decision bindings"):
+        prepare_project(payload)
 
 
-def test_daily_preview_cannot_be_cast_to_controlled_input_or_manifest(tmp_path):
+def test_project_preview_cannot_be_cast_to_controlled_input_or_manifest(tmp_path):
     request = ml.MlInputObjectPreviewRequest.model_validate_json(
-        json.dumps(daily_input_payload(tmp_path))
+        json.dumps(explicit_input_payload(tmp_path))
     )
     with pytest.raises(ValueError, match="decision_context"):
         ml.prepare_ml_input_object_preview(
@@ -175,16 +175,16 @@ def test_daily_preview_cannot_be_cast_to_controlled_input_or_manifest(tmp_path):
         decision_bound_manifest_for_preview(preview)
     forged = preview.model_copy(update={"execution_mode": ExecutionMode.CONTROLLED})
     with pytest.raises(ValueError, match=r"controlled|decision"):
-        compile_daily(training_payload(forged))
+        compile_project(training_payload(forged))
     gate = ml.validate_ml_final_input_approval(preview, None)
     assert gate.status is GateStatus.FAIL
 
 
 @pytest.mark.parametrize("drift", ["file", "groups", "target", "features", "split"])
-def test_daily_preparation_revalidates_content_and_specs(tmp_path, drift):
-    payload = daily_input_payload(tmp_path)
+def test_project_preparation_revalidates_content_and_specs(tmp_path, drift):
+    payload = explicit_input_payload(tmp_path)
     if drift == "file":
-        path = tmp_path / "daily.csv"
+        path = tmp_path / "submission_case.csv"
         path.write_text(path.read_text().replace("s4,r4", "s1,r4"))
     elif drift == "groups":
         payload["dataset_snapshot"]["group_columns"] = []
@@ -195,16 +195,16 @@ def test_daily_preparation_revalidates_content_and_specs(tmp_path, drift):
     else:
         payload["split_spec"].pop("group_columns")
     with pytest.raises(ValueError, match=r"split_leakage|snapshot|split_spec|target|feature"):
-        prepare_daily(payload)
+        prepare_project(payload)
 
 
 @pytest.mark.parametrize(
     "fault", ["train_rows", "validation_rows", "walltime", "missing_validation"]
 )
 def test_training_preview_refuses_conflicting_data_or_stop_budgets(tmp_path, fault):
-    source = daily_input_payload(tmp_path)
+    source = explicit_input_payload(tmp_path)
     if fault in {"missing_validation", "validation_rows"}:
-        path = tmp_path / "daily.csv"
+        path = tmp_path / "submission_case.csv"
         path.write_text(
             path.read_text().replace(",validation", ",test")
             if fault == "missing_validation"
@@ -222,42 +222,42 @@ def test_training_preview_refuses_conflicting_data_or_stop_budgets(tmp_path, fau
         )
         source["dataset_snapshot"] = snap.model_dump(mode="json")
         source["split_spec"] = snap.split_spec
-    payload = training_payload(prepare_daily(source))
+    payload = training_payload(prepare_project(source))
     if fault == "train_rows":
         payload["resource_profile"]["max_train_rows"] = 1
     elif fault == "walltime":
         payload["stop_conditions"][0]["max_walltime_minutes"] = 6
     with pytest.raises(ValueError, match=r"budget|snapshot|partition"):
-        compile_daily(payload)
+        compile_project(payload)
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, 10**400])
 @pytest.mark.parametrize("field", ["metric_results", "benchmark_metric_targets"])
 def test_training_preview_rejects_invalid_numeric_metrics(tmp_path, field, value):
-    payload = training_payload(prepare_daily(daily_input_payload(tmp_path)))
+    payload = training_payload(prepare_project(explicit_input_payload(tmp_path)))
     payload[field]["mae_ev"] = value
     with pytest.raises(ValueError, match=r"finite|numeric"):
-        compile_daily(payload)
+        compile_project(payload)
 
 
-def test_daily_determinism_binds_mode_and_explicit_method_profile(tmp_path):
-    payload = daily_input_payload(tmp_path)
-    first = compile_daily(training_payload(prepare_daily(payload))).determinism_key
+def test_project_determinism_binds_mode_and_explicit_method_profile(tmp_path):
+    payload = explicit_input_payload(tmp_path)
+    first = compile_project(training_payload(prepare_project(payload))).determinism_key
     payload["execution_mode"] = "reproducible"
-    assert compile_daily(training_payload(prepare_daily(payload))).determinism_key != first
+    assert compile_project(training_payload(prepare_project(payload))).determinism_key != first
     payload["execution_mode"] = "assist"
     payload["method_profile_sha256"] = "b" * 64
-    assert compile_daily(training_payload(prepare_daily(payload))).determinism_key != first
+    assert compile_project(training_payload(prepare_project(payload))).determinism_key != first
 
 
-def test_daily_training_preview_remains_consumable_by_existing_ranking_archive(tmp_path):
+def test_training_preview_routing_remains_consumable_by_existing_ranking_archive(tmp_path):
     from datetime import UTC, datetime
 
     from chem_compute_ops import SqliteDurableStateStore
 
-    training = compile_daily(training_payload(prepare_daily(daily_input_payload(tmp_path))))
+    training = compile_project(training_payload(prepare_project(explicit_input_payload(tmp_path))))
     request = ml.MlActiveLearningBridgeRequest(
-        request_id="ranking.daily",
+        request_id="ranking.submission_case",
         training_preview=training,
         candidate_pool_ref="pool.fixture",
         benchmark_payload=json.loads(
@@ -286,14 +286,14 @@ def test_daily_training_preview_remains_consumable_by_existing_ranking_archive(t
     )
     assert (
         ml.read_ml_active_learning_bridge(
-            "ranking.daily", state_store=SqliteDurableStateStore(database_path=database)
+            "ranking.submission_case", state_store=SqliteDurableStateStore(database_path=database)
         )
         == result
     )
 
 
 def test_compiler_revalidates_copied_requests(tmp_path):
-    preview = prepare_daily(daily_input_payload(tmp_path))
+    preview = prepare_project(explicit_input_payload(tmp_path))
     request = ml.MlTrainingEvaluationPreviewRequest.model_validate_json(
         json.dumps(training_payload(preview))
     )
@@ -309,10 +309,10 @@ def test_compiler_revalidates_copied_requests(tmp_path):
 
 @pytest.mark.parametrize("field", ["memory", "threshold"])
 def test_preview_refuses_nonfinite_memory_or_stop_threshold(tmp_path, field):
-    payload = training_payload(prepare_daily(daily_input_payload(tmp_path)))
+    payload = training_payload(prepare_project(explicit_input_payload(tmp_path)))
     if field == "memory":
         payload["resource_profile"]["memory_gb"] = float("inf")
     else:
         payload["stop_conditions"][0]["threshold"] = float("nan")
     with pytest.raises(ValueError, match="finite numeric"):
-        compile_daily(payload)
+        compile_project(payload)

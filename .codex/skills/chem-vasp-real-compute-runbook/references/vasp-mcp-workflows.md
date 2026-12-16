@@ -1,6 +1,6 @@
 # VASP MCP workflows
 
-With the daily profile, use `chem_compute_list_tools` with the named domain and tool to read the current schema, then use `chem_compute_call_tool` to invoke it. If the installed server returns an older schema, reconnect to the upgraded MCP before relying on these fields.
+Use `chem_compute_list_tools` with the named domain and tool to read the current schema, then use `chem_compute_call_tool` to invoke it. If the installed server returns an older schema, reconnect to the upgraded MCP before relying on these fields.
 
 ## Audit and queue
 

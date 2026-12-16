@@ -64,6 +64,7 @@ def collect_named_or_glob_artifacts(arguments: JsonDict, *, default_artifacts: l
             gaussian_boundary=gaussian_boundary,
             local_dir=local_dir,
             manifest_name=manifest_name,
+            record_manifest=arguments.get("record_manifest", False),
             recursive=recursive,
             source_dir=source_dir,
         )
@@ -188,7 +189,7 @@ def safe_extract_tar(
             shutil.copyfileobj(reader, writer, length=1024 * 1024)
 
 
-def _collect_local_named_artifacts(*, artifact_names, backend, gaussian_boundary, local_dir, manifest_name, recursive, source_dir) -> JsonDict:
+def _collect_local_named_artifacts(*, record_manifest, artifact_names, backend, gaussian_boundary, local_dir, manifest_name, recursive, source_dir) -> JsonDict:
     """Copy selected local artifacts with the existing exclusive publication contract."""
     local_dir.mkdir(parents=True, exist_ok=True)
     source = Path(source_dir).resolve()
@@ -197,7 +198,8 @@ def _collect_local_named_artifacts(*, artifact_names, backend, gaussian_boundary
     manifest_path = local_dir / manifest_name
     planned: dict[Path, tuple[Path, str, bool]] = {}
     try:
-        _check_new_collection_manifest(manifest_path, ())
+        if record_manifest:
+            _check_new_collection_manifest(manifest_path, ())
         if not source.exists() or not source.is_dir():
             blockers.append("source_dir_missing")
         else:
@@ -215,12 +217,13 @@ def _collect_local_named_artifacts(*, artifact_names, backend, gaussian_boundary
                     if dst in planned and planned[dst][0] != src:
                         raise ValueError("different collection sources map to one destination")
                     planned[dst] = (src, relative_source, src.is_file())
-        _check_new_collection_manifest(manifest_path, planned)
+        if record_manifest:
+            _check_new_collection_manifest(manifest_path, planned)
         _copy_local_collection_entries(
             ((src, dst) for dst, (src, _, present) in planned.items() if present),
             source_root=source,
             destination_root=local_dir,
-            reserved_paths=(manifest_path,),
+            reserved_paths=(manifest_path,) if record_manifest else (),
         )
         for dst, (src, relative_source, present) in planned.items():
             exists = present and dst.is_file()
@@ -263,7 +266,8 @@ def _collect_local_named_artifacts(*, artifact_names, backend, gaussian_boundary
         "artifacts": artifacts,
     }
     try:
-        publish_new_bytes(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
+        if record_manifest:
+            publish_new_bytes(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
     except OSError as exc:
         return gaussian_boundary(
             {
@@ -283,8 +287,8 @@ def _collect_local_named_artifacts(*, artifact_names, backend, gaussian_boundary
         {
             **manifest,
             "blockers": blockers,
-            "manifest_path": str(manifest_path),
-            "output_refs": [str(manifest_path)],
+            **({"manifest_path": str(manifest_path)} if record_manifest else {}),
+            "output_refs": [str(manifest_path)] if record_manifest else [],
         },
         status="BLOCK" if blockers else "ok",
         side_effect_level="P2_local_file_write",
@@ -472,9 +476,10 @@ def _download_named_artifact_archive(*, arguments, backend, source_dir, requeste
             side_effect_level="P3_remote_read",
         )
     artifacts = []
+    record_manifest = arguments.get("record_manifest", False)
     manifest_path = local_dir / manifest_name
     try:
-        if manifest_path.exists() or manifest_path.is_symlink():
+        if record_manifest and (manifest_path.exists() or manifest_path.is_symlink()):
             raise FileExistsError(f"cannot replace existing collection manifest: {manifest_path}")
         with tarfile.open(archive, "r:gz") as handle:
             safe_extract_tar(
@@ -482,7 +487,7 @@ def _download_named_artifact_archive(*, arguments, backend, source_dir, requeste
                 local_dir,
                 expected_paths=existing,
                 expected_files_only=True,
-                reserved_names=(archive.name, manifest_name),
+                reserved_names=(archive.name, manifest_name) if record_manifest else (archive.name,),
             )
         for name in existing:
             path = local_dir / name
@@ -534,7 +539,8 @@ def _download_named_artifact_archive(*, arguments, backend, source_dir, requeste
         "authorization": authorization,
     }
     try:
-        publish_new_bytes(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
+        if record_manifest:
+            publish_new_bytes(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
     except OSError as exc:
         return gaussian_boundary(
             {
@@ -551,7 +557,8 @@ def _download_named_artifact_archive(*, arguments, backend, source_dir, requeste
             side_effect_level="P3_remote_read",
         )
     return gaussian_boundary(
-        {**manifest, "manifest_path": str(manifest_path), "output_refs": [str(manifest_path)]},
+        {**manifest, **({"manifest_path": str(manifest_path)} if record_manifest else {}),
+         "output_refs": [str(manifest_path)] if record_manifest else []},
         status="ok" if get_result.get("status") == "completed" else "BLOCK",
         side_effect_level="P3_remote_read",
     )

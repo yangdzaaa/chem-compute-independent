@@ -1,4 +1,4 @@
-"""Small daily-use boundaries composed over existing project authorization."""
+"""Job submission, queue checks and execution receipts under project authorization."""
 
 from __future__ import annotations
 
@@ -21,10 +21,11 @@ from chem_compute_ops.project_authorization import (
     configured_authorization_context,
     resolve_project_root,
 )
+from chem_compute_ops.task_record_storage import EXECUTION_SCOPE, SUBMIT_LOCK
 
-_DAILY_EXECUTION_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_DAILY_EXECUTION_JOB_ID_RE = re.compile(r"^[0-9]+(?:_[0-9]+)?$")
-_DAILY_EXECUTION_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_JOB_EXECUTION_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_JOB_EXECUTION_JOB_ID_RE = re.compile(r"^[0-9]+(?:_[0-9]+)?$")
+_JOB_EXECUTION_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
 def resolve_partition_walltime(
@@ -89,7 +90,7 @@ def _partition_time_seconds(value: str) -> int | None:
     return (days * 86400 + hours * 3600 + minutes * 60 + seconds) or None
 
 
-def record_daily_execution(
+def record_job_execution(
     arguments: JsonDict | None = None,
     *,
     run_id: str,
@@ -99,23 +100,23 @@ def record_daily_execution(
     job_id: str | None = None,
     execution_mode: str | None = None,
 ) -> JsonDict:
-    """Persist a redacted execution receipt for bounded daily operations.
+    """Persist a redacted execution receipt for bounded project operations.
 
-    Daily operations do not expose a ticket to the user, but a real remote
+    Project operations do not expose a ticket to the user, but a real remote
     mutation still needs an external, durable record.  The record intentionally
     contains no credentials, ticket material, command text, or remote paths.
     """
 
-    if not _DAILY_EXECUTION_RUN_ID_RE.fullmatch(run_id):
-        raise ValueError("daily_execution_run_id_invalid")
+    if not _JOB_EXECUTION_RUN_ID_RE.fullmatch(run_id):
+        raise ValueError("job_execution_run_id_invalid")
     if command != "md_engine_gromacs_run":
-        raise ValueError("daily_execution_command_not_allowed")
-    if not _DAILY_EXECUTION_TARGET_RE.fullmatch(target):
-        raise ValueError("daily_execution_target_invalid")
-    if job_id is not None and not _DAILY_EXECUTION_JOB_ID_RE.fullmatch(job_id):
-        raise ValueError("daily_execution_job_id_invalid")
+        raise ValueError("job_execution_command_not_allowed")
+    if not _JOB_EXECUTION_TARGET_RE.fullmatch(target):
+        raise ValueError("job_execution_target_invalid")
+    if job_id is not None and not _JOB_EXECUTION_JOB_ID_RE.fullmatch(job_id):
+        raise ValueError("job_execution_job_id_invalid")
     if not isinstance(status, str) or not status.strip():
-        raise ValueError("daily_execution_status_invalid")
+        raise ValueError("job_execution_status_invalid")
 
     from chem_compute_core.execution_mode import (
         ExecutionMode,
@@ -125,12 +126,12 @@ def record_daily_execution(
 
     mode = execution_mode or (active_execution_mode() or configured_execution_mode()).value
     if mode not in {item.value for item in ExecutionMode}:
-        raise ValueError("daily_execution_mode_invalid")
+        raise ValueError("job_execution_mode_invalid")
 
     context = configured_authorization_context(arguments or {})
     recorded_at_ns = time.time_ns()
     payload: JsonDict = {
-        "schema_version": "chem.compute.daily-execution.v1",
+        "schema_version": "chem.compute.job-execution.v1",
         "run_id": run_id,
         "command": command,
         "target": target,
@@ -146,7 +147,7 @@ def record_daily_execution(
     from chem_compute_ops.project_task_store import _task_authority_store
 
     identity = hashlib.sha256(str(context["project_root"]).encode()).hexdigest()
-    key = DurableStateKey(scope="daily_execution", entity_id=f"{identity}:{run_id}:{recorded_at_ns}")
+    key = DurableStateKey(scope=EXECUTION_SCOPE, entity_id=f"{identity}:{run_id}:{recorded_at_ns}")
     _task_authority_store(arguments or {}).compare_and_set(DurableStateWriteRequest(
         key=key, schema_ref=payload["schema_version"], expected_revision=0,
         payload=payload, recorded_at=datetime.now(UTC),
@@ -154,7 +155,7 @@ def record_daily_execution(
     return {"status": "ok", "record_ref": f"chem-execution://{key.entity_id}", "record": payload}
 
 
-def daily_automation_mode(arguments: dict[str, Any]) -> Any:
+def require_project_execution_mode(arguments: dict[str, Any]) -> Any:
     from chem_compute_core.execution_mode import (
         ExecutionMode,
         active_execution_mode,
@@ -167,7 +168,7 @@ def daily_automation_mode(arguments: dict[str, Any]) -> Any:
         default=active_execution_mode() or configured_execution_mode(),
     )
     if mode is ExecutionMode.CONTROLLED:
-        raise ValueError("controlled_daily_automation_not_supported")
+        raise ValueError("controlled_project_automation_not_supported")
     return mode.value
 
 
@@ -325,12 +326,12 @@ def local_output_block(tool: str, arguments: JsonDict) -> JsonDict | None:
             return {
                 "status": "BLOCK",
                 "blockers": ["local_output_exists"],
-                "message": "Use a new task/output path; daily input generation never overwrites files.",
+                "message": "Use a new task/output path; project input generation never overwrites files.",
             }
     return None
 
 
-def daily_input_guard(
+def submission_input_guard(
     remote_root: Any, workdir: Any, input_hashes: Any, protected_outputs: Any, protected_symlink_paths: Any=()
 ) -> Any:
     return [
@@ -386,7 +387,7 @@ def active_queue_guard(workdir: str, logical_id: str = "") -> tuple[str, ...]:
     )
 
 
-def submit_daily_script(
+def submit_job_script(
     *,
     target: str,
     workdir: str,
@@ -446,7 +447,7 @@ def submit_daily_script(
         ]
         startup = "set -euo pipefail\n" + "\n".join([*workdir_guard, *startup_outputs, *input_guard]) + "\n"
         if "set -euo pipefail\n" not in script:
-            raise ValueError("daily submission script lacks the startup guard marker")
+            raise ValueError("project submission script lacks the startup guard marker")
         script = script.replace("set -euo pipefail\n", startup, 1)
     else:
         if hashlib.sha256(script.encode("utf-8")).hexdigest() != reviewed_script_sha256:
@@ -475,13 +476,14 @@ def submit_daily_script(
         submit_command = f'job=$(printf %s {quote_linux(script)} | sbatch "${{sbatch_args[@]}}")'
     options = " ".join(quote_linux(option) for option in scheduler_options)
     guard = [
+        f"submit_lock_name={quote_linux(SUBMIT_LOCK)}",
         r"""set -euo pipefail
 submission_blocker=remote_submit_workdir_invalid
 submission_started=0
 previous_submission=0
 acquired_locks=()
 acquire_submit_lock() {
-    local lock="$1/.chem-compute-daily-submit.lock"
+    local lock="$1/$submit_lock_name"
     if mkdir -- "$lock"; then
         acquired_locks+=("$lock")
     else
@@ -534,7 +536,7 @@ trap finish_submit EXIT""",
         ] if prepare_only else []),
         "submission_started=1",
         submit_command,
-        'printf "%s\\n" "$job" > .chem-compute-daily-submit.lock/job-id',
+        f'printf "%s\\n" "$job" > {SUBMIT_LOCK}/job-id',
         'printf "%s\\n" "$job"',
     ]
     try:

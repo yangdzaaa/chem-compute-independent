@@ -45,7 +45,7 @@ def electrochemical_candidate(monkeypatch):
         return payload
 
     def candidate(project):
-        request, predictions, daily = original(project)
+        request, predictions, submission_case = original(project)
         helpers = FIXTURE["HELPERS"]
         electrochem = runpy.run_path(
             str(Path(__file__).parents[2] / "chem_compute_ml/tests/test_electrochemical_dataset.py")
@@ -96,14 +96,14 @@ def electrochemical_candidate(monkeypatch):
         writer.writeheader()
         writer.writerows(pool_rows)
         pool.write_text(buffer.getvalue())
-        daily.update(
+        submission_case.update(
             dataset_snapshot=base.model_dump(mode="json"),
             target_spec={"column": recipe.target_column},
             feature_spec={"columns": list(recipe.feature_columns)},
             split_spec=base.split_spec,
         )
         context["base"] = base
-        return request, predictions, daily
+        return request, predictions, submission_case
 
     monkeypatch.setitem(FIXTURE, "_label_identity_case", candidate)
     monkeypatch.setitem(training_helpers, "training_payload", training_payload)

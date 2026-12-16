@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from _mcp_router_helpers import load_mcp_module
 
-pytest_plugins = ["test_daily_project_flow", "test_vasp_daily"]
+pytest_plugins = ["test_project_execution_flow", "test_vasp_submission"]
 
 
 def tool(name, executor, facade=None):
@@ -27,8 +27,8 @@ def calculation_bundle(arguments, name="Cu111_static_01"):
     return path
 
 
-def test_busy_nodes_queue_and_launcher_is_explicit(daily, monkeypatch):
-    module, args, _, _ = daily
+def test_busy_nodes_queue_and_launcher_is_explicit(submission_case, monkeypatch):
+    module, args, _, _ = submission_case
     monkeypatch.setattr(
         module.vasp,
         "collect_vasp_scheduler_snapshot",
@@ -41,7 +41,7 @@ def test_busy_nodes_queue_and_launcher_is_explicit(daily, monkeypatch):
             {"node_status": {"status": "completed"}, "queue": {"status": "completed"}},
         ),
     )
-    result = module.daily_vasp_submit({**args, "launcher": "mpirun", "authorized_nodes": ["n1"]})
+    result = module.submit_vasp_job({**args, "launcher": "mpirun", "authorized_nodes": ["n1"]})
     assert result["can_submit"], result
     assert "mpirun -np 2 vasp_std" in result["slurm_script"]
     assert "#SBATCH --exclude=n2" in result["slurm_script"]
@@ -56,9 +56,9 @@ def test_busy_nodes_queue_and_launcher_is_explicit(daily, monkeypatch):
         ({"array": "0-3%2"}, "array_requires_independent_task_workdirs_use_project_batch"),
     ],
 )
-def test_scheduler_options_cannot_be_silently_ignored(daily, changes, blocker):
-    module, args, _, _ = daily
-    assert blocker in module.daily_vasp_submit({**args, **changes})["blockers"]
+def test_scheduler_options_cannot_be_silently_ignored(submission_case, changes, blocker):
+    module, args, _, _ = submission_case
+    assert blocker in module.submit_vasp_job({**args, **changes})["blockers"]
 
 
 def queue_dependency(tmp_path, rows, cap=2, requested=1):
@@ -95,7 +95,7 @@ def test_project_queue_counts_jobs_running_at_project_root(tmp_path):
 
 def test_one_locked_queue_source_keeps_cross_owner_workdir_conflicts(tmp_path):
     from chem_compute_core.slurm_queue import project_queue_guard
-    from chem_compute_ops.daily_execution import active_queue_guard
+    from chem_compute_ops.job_execution import active_queue_guard
 
     workdir = str(tmp_path / "run")
     count = tmp_path / "queue-calls"
@@ -482,7 +482,7 @@ def test_batch_uncertain_submission_never_reports_completion(project):
 @pytest.mark.parametrize("potential_metadata", [{}, {"potential_family": "PBE", "potential_mapping": {"Sn": "Sn_d"}}])
 def test_public_prepare_accepts_cluster_only_potcar_and_runs_preflight(project, monkeypatch, potential_metadata):
     import project_vasp
-    from servers import vasp_daily
+    from servers import vasp_submission
 
     server, args, _ = project
     seen = []
@@ -496,8 +496,8 @@ def test_public_prepare_accepts_cluster_only_potcar_and_runs_preflight(project, 
         ),
     )
     monkeypatch.setattr(
-        vasp_daily,
-        "daily_vasp_submit",
+        vasp_submission,
+        "submit_vasp_job",
         lambda values, plan_only=False: {"status": "planned"} if plan_only else (
             preflight_seen.append(values) or {"status": "planned", "can_submit": True, "blockers": []}
         ),
@@ -531,7 +531,7 @@ def test_public_prepare_generates_missing_potcar_remotely_and_records_identity(
     import json
 
     import project_vasp
-    from servers import vasp_daily
+    from servers import vasp_submission
 
     server, args, evidence = project
     from servers import authorization
@@ -626,7 +626,7 @@ def test_public_prepare_generates_missing_potcar_remotely_and_records_identity(
 
     monkeypatch.setattr(project_vasp, "stage_remote_inputs", stage)
     monkeypatch.setattr("mcp_project_preparation.lifecycle_delegate_tool", delegate)
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", preflight)
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", preflight)
 
     result = server.invoke_mcp_tool(
         "compute",
@@ -695,7 +695,7 @@ def test_public_prepare_generates_missing_potcar_remotely_and_records_identity(
 
 def test_public_prepare_stops_after_remote_potcar_generation_failure(project, monkeypatch):
     import project_vasp
-    from servers import vasp_daily
+    from servers import vasp_submission
 
     server, args, evidence = project
     from servers import authorization
@@ -755,7 +755,7 @@ def test_public_prepare_stops_after_remote_potcar_generation_failure(project, mo
 
     monkeypatch.setattr("mcp_project_preparation.lifecycle_delegate_tool", delegate)
     monkeypatch.setattr(
-        vasp_daily, "daily_vasp_submit",
+        vasp_submission, "submit_vasp_job",
         lambda values, plan_only=False: {"status": "planned"} if plan_only else calls.append("preflight"),
     )
     result = server.invoke_mcp_tool(
@@ -781,7 +781,7 @@ def test_public_prepare_stops_after_remote_potcar_generation_failure(project, mo
 
 def test_public_prepare_checks_potcar_scope_before_remote_staging(project, monkeypatch):
     import project_vasp
-    from servers import authorization, vasp_daily
+    from servers import authorization, vasp_submission
 
     server, args, evidence = project
     lease = authorization.authorization_create_project_lease(
@@ -804,7 +804,7 @@ def test_public_prepare_checks_potcar_scope_before_remote_staging(project, monke
         return {"call_status": "ok", "result": {"status": "partial"}}
 
     monkeypatch.setattr("mcp_project_preparation.lifecycle_delegate_tool", delegate)
-    monkeypatch.setattr(vasp_daily, "daily_vasp_submit", lambda *a, **kw: {"status": "planned"})
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", lambda *a, **kw: {"status": "planned"})
     monkeypatch.setattr(
         project_vasp, "stage_remote_inputs",
         lambda *_a, **_kw: pytest.fail("remote staging started before the POTCAR scope check"),
@@ -831,11 +831,11 @@ def test_public_prepare_checks_potcar_scope_before_remote_staging(project, monke
 
 def test_public_prepare_preview_cannot_write_local_inputs_or_remote_potcar(project, monkeypatch):
     import project_vasp
-    from servers import vasp_daily
+    from servers import vasp_submission
 
     server, args, _ = project
     monkeypatch.setattr(
-        vasp_daily.vasp, "collect_vasp_scheduler_snapshot",
+        vasp_submission.vasp, "collect_vasp_scheduler_snapshot",
         lambda *a: (
             [{"node": "node-a", "cpus": 32, "eligible_partitions": [args["resources"]["partition"]]}],
             [],
@@ -1033,7 +1033,7 @@ def test_advance_failed_science_creates_no_next_task(project):
         }
     )
     assert result["status"] == "blocked"
-    assert not (Path(args["project_root"]) / "03_计算" / "daily_1_静态计算_01").exists()
+    assert not (Path(args["project_root"]) / "03_计算" / "project_1_静态计算_01").exists()
 
 
 def test_force_converged_dissociated_species_cannot_advance(project):
@@ -1315,7 +1315,7 @@ def test_final_geometry_recovery_executes_remote_script_and_records_receipt(proj
     import project_vasp
 
     _, source, _ = project
-    new_task_id = "daily-1-geometry-v1"
+    new_task_id = "submission_case-1-geometry-v1"
     new_remote_workdir = f"{source['remote_root']}/calculations/{new_task_id}_01"
     request = {
         **source,
@@ -1347,7 +1347,7 @@ def test_final_geometry_recovery_executes_remote_script_and_records_receipt(proj
 
     def fake_mutation(arguments, executor, script, *, paths, action):
         assert paths == [source["remote_workdir"], new_remote_workdir]
-        assert action == "daily_vasp_prepare"
+        assert action == "prepare_vasp_inputs"
         return executor(
             target=arguments["target"],
             remote_command="bash -lc " + project_vasp.quote_linux(script),
@@ -1368,7 +1368,7 @@ def test_final_geometry_recovery_executes_remote_script_and_records_receipt(proj
     assert result["potcar"]["action"] == "reused_parent"
     assert result["task_record_ref"] == "chem-task://test/recovered"
     assert len(execution_calls) == 1
-    assert execution_calls[0]["tool_id"] == "daily_vasp_prepare"
+    assert execution_calls[0]["tool_id"] == "prepare_vasp_inputs"
     remote_script = shlex.split(execution_calls[0]["remote_command"])[-1]
     assert "def recover_on_cluster(config)" in remote_script
     assert "CONTCAR" in remote_script

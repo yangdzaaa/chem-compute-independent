@@ -86,6 +86,7 @@ def collector_case(request, tmp_path, monkeypatch):
     monkeypatch.setattr(load_mcp_module('mcp_vasp_archive_collection'), "run_remote_process", run_remote)
     monkeypatch.setattr(load_mcp_module('mcp_artifact_collection'), "remote_pack", lambda *a, **kw: {"status": "completed"})
     arguments = {
+        "record_manifest": True,
         "backend": "remote",
         "target": "synthetic.invalid",
         "remote_workdir": remote,

@@ -40,14 +40,14 @@ def test_generated_recovery_program_has_complete_python36_helpers(tmp_path):
     {"NSW": "10; ISTART=1"}, {"ENCUT": 450},
 ])
 def test_reject_unsafe_recovery_updates(updates):
-    from chem_compute_vasp.daily_science import relaxation_overrides
+    from chem_compute_vasp.calculation_analysis import relaxation_overrides
 
     with pytest.raises(ValueError):
         relaxation_overrides({"incar_overrides": updates})
 
 
 def test_incar_patch_only_changes_active_settings():
-    from chem_compute_vasp.daily_science import adjust_relaxation_incar
+    from chem_compute_vasp.calculation_analysis import adjust_relaxation_incar
 
     raw = b"# NSW = 3\r\nibrion = 1 ; ENCUT = 500 ! NSW=4\r\n"
     patched, changes = adjust_relaxation_incar(raw, {"IBRION": 2, "NSW": 40})

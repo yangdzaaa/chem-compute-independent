@@ -37,10 +37,10 @@ def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_pat
         assert expected_plan["local_hashes"]["POTCAR"] == "a" * 64
         return {"status": "blocked", "can_submit": False, "blockers": ["input_hash_mismatch"]} if damage == "remote_potcar_changed" else {"status": "planned", "can_submit": True}
 
-    monkeypatch.setattr(load_mcp_module("servers.vasp_daily"), "daily_vasp_submit", recheck)
+    monkeypatch.setattr(load_mcp_module("servers.vasp_submission"), "submit_vasp_job", recheck)
     intent = SimpleNamespace(
         arguments={}, remote_input_sources={}, nested_preflight={}, input_bundle_arguments={},
-        execute=True, remote_workdir="/scratch/task", daily_mode=True,
+        execute=True, remote_workdir="/scratch/task", remote_project_execution=True,
         previous_plan=previous, local_bundle_path=tmp_path,
     )
     result = load_mcp_module("mcp_vasp_prepare")._reuse_prepared_inputs(intent, resource)

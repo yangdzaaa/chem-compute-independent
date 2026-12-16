@@ -52,7 +52,7 @@ def compare_spin_seeds(
     """Compare fixed-geometry collinear spin starts. Keep all solutions and failures."""
     from pymatgen.io.vasp.inputs import Incar
 
-    from chem_compute_vasp.daily_science import _check_relaxation_geometry
+    from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
     from chem_compute_vasp.text_output import stream_outcar_summary
 
     if not math.isfinite(tolerance_ev) or tolerance_ev < 0 or len(set(workdirs)) != len(workdirs):

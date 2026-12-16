@@ -20,7 +20,6 @@ from packages.chem_compute_campaign.tests.test_ssh_slurm_runner_adapter import (
     RecordingRunner,
     _authorization,
 )
-from test_daily_vasp_publication_mcp import publication_case as publication_case
 from test_ml_candidate_predictions_mcp import _call
 from test_ml_collected_feedback_mcp import _mutate_task
 from test_ml_external_state_publication_mcp import (
@@ -32,6 +31,7 @@ from test_ml_external_vasp_preparation_mcp import (
 from test_ml_state_publication_mcp import _queue
 from test_ml_state_publication_mcp import queued_publication as queued_publication
 from test_ml_vasp_preparation_mcp import preparation_case as preparation_case
+from test_vasp_input_publication_mcp import publication_case as publication_case
 
 from chem_compute_core import (
     DomainRef,
@@ -254,7 +254,7 @@ def test_full_dispatch_drift_is_rejected_before_authority(materialization_case, 
         "KPOINTS",
         "POTCAR",
         "POTCAR.manifest.json",
-        "daily-input-publication.json",
+        "input-publication.json",
         "candidate-state-inputs.json",
         "submit.sh",
     ],

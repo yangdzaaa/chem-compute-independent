@@ -33,7 +33,7 @@ def _fixture_parse(text):
 
 
 @pytest.mark.parametrize("token", INVALID)
-def test_invalid_final_scf_cannot_borrow_previous_energy_in_public_parser_or_daily_gate(token):
+def test_invalid_final_scf_cannot_borrow_previous_energy_in_public_parser_or_project_gate(token):
     text = PREFIX + _scf(token) + NORMAL
     parsed = parse_gaussian_text(text)
     fixture = _fixture_parse(text)

@@ -977,7 +977,7 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="transfer_collect_task_artifacts_with_hash",
-            description="Collect task artifacts and write a SHA-256 manifest.",
+            description="Collect task artifacts with SHA-256 hashes.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
@@ -985,6 +985,7 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
                     "source_dir": {"type": "string"},
                     "local_dir": {"type": "string"},
                     "artifact_names": {"type": "array", "items": {"type": "string"}},
+                    "record_manifest": {"type": "boolean", "default": False, "description": "Also save the receipt to disk. An explicit manifest_path opts in unless disabled."},
                     "manifest_path": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
                     "resources": {"type": "object"},
@@ -997,13 +998,14 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_stage_gaussian_bundle",
-            description="Stage a Gaussian input bundle to a local or remote workdir and write a manifest.",
+            description="Stage a Gaussian input bundle to a local or remote workdir with a receipt.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "local_bundle_dir": {"type": "string"},
                     "remote_workdir": {"type": "string"},
+                    "record_manifest": {"type": "boolean", "default": False, "description": "Also save the receipt to disk. An explicit manifest_path opts in unless disabled."},
                     "manifest_path": {"type": "string"},
                     "recursive": {"type": "boolean"},
                     "runtime_files": {
@@ -1024,6 +1026,7 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
             description="Collect Gaussian log/checkpoint/fchk/cube outputs to a local directory.",
             input_schema=object_schema(
                 {
+                    "record_manifest": {"type": "boolean", "default": False, "description": "Also save gaussian_collect_manifest.json in local_dir."},
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "remote_workdir": {"type": "string"},

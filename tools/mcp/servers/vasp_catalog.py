@@ -9,8 +9,8 @@ from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 from servers.parser_checkpoint_inspection import parser_checkpoint_inspection_tool
-from servers.vasp_daily_publication import tools as vasp_daily_publication_tools
 from servers.vasp_electrochemistry_tools import tools as vasp_electrochemistry_tools
+from servers.vasp_input_publication import tools as vasp_input_publication_tools
 from servers.vasp_modeling_tools import vasp_modeling_tools
 from servers.vasp_submission_archive import tools as vasp_submission_archive_tools
 from servers.vasp_submission_materialization import tools as vasp_submission_materialization_tools
@@ -115,7 +115,7 @@ def tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
 
 def specialized_tools(_handlers) -> list[ToolSpec]:
     return [
-        *vasp_daily_publication_tools(),
+        *vasp_input_publication_tools(),
         *vasp_electrochemistry_tools(),
         *vasp_modeling_tools(),
         *vasp_submission_output_tools(),
@@ -175,7 +175,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
-                    "compact": {"type": "boolean", "description": "Omit per-atom POSCAR arrays after validation."},
+                    "compact": {"type": "boolean", "default": True, "description": "Omit per-atom POSCAR arrays after validation. Set false for full arrays."},
                     "expected_kpoints": {
                         "type": "object",
                         "description": "Verify an automatic Gamma or Monkhorst mesh, centering and shift using the same expectation as vasp_input_bundle_compile.",
@@ -1290,7 +1290,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Materialize an approved VASP input bundle into a new exact local or "
                 "remote workdir with authorization and per-file SHA-256 readback."
-                " Without manifest_path, writes vasp_stage_manifest.json in local_bundle_dir."
+                " Returns a receipt. Set record_manifest=true or supply manifest_path to save it."
             ),
             input_schema=object_schema(
                 {
@@ -1300,6 +1300,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "remote_workdir": {"type": "string"},
                     "remote_root": {"type": "string"},
                     "record_manifest": {
+                        "default": False,
                         "type": "boolean",
                         "description": "Write a separate local manifest; the project facade stores receipts in its task database instead.",
                     },

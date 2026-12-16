@@ -85,7 +85,7 @@ def tools():
                 "saved context and current permission. Returns the existing reconcile tool hint for "
                 "separate authorized observation/collection. No remote operation, staging/download, "
                 "training or scientific approval. Sources, authority and local stores are not one "
-                "transaction; failed calls may leave repaired routes or queue progress. Daily modes only."
+                "transaction; failed calls may leave repaired routes or queue progress. Assist and reproducible modes only."
             ),
             input_schema=_schema(),
             handler=ml_train_recover_vasp_state,
@@ -160,7 +160,7 @@ def ml_train_recover_vasp_state(arguments):
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_state_recovery_daily_mode_required"])
+        return result(blockers=["ml_state_recovery_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):
@@ -178,7 +178,7 @@ def ml_train_recover_vasp_state(arguments):
             or auth.resolve_project_root(config.project_root) != project
             or runtime.authorization_context.get("project_root") != str(project)
         ):
-            raise ValueError("explicit current project or daily mode mismatch")
+            raise ValueError("explicit current project or execution mode mismatch")
         inspection = {k: payload[k] for k in inspection_schema()["properties"]}
 
         def revalidate():

@@ -23,7 +23,7 @@ FIXTURE = runpy.run_path(str(Path(__file__).with_name("test_prediction_evaluatio
 
 
 def _case(tmp_path, *, split="validation"):
-    request, payload, daily = FIXTURE["_case"](tmp_path, split=split)
+    request, payload, submission_case = FIXTURE["_case"](tmp_path, split=split)
     spec = {
         "nominal_coverage": 0.75,
         "max_absolute_coverage_error": 0.0,
@@ -40,7 +40,7 @@ def _case(tmp_path, *, split="validation"):
         row["lower_bound"] = truth if index < 3 else truth + 0.25
         row["upper_bound"] = truth + 0.25 if index < 3 else truth + 1
     FIXTURE["_rewrite"](request, payload)
-    return request, payload, daily
+    return request, payload, submission_case
 
 
 def _evaluate(request):
@@ -200,7 +200,7 @@ def test_intervals_must_cover_exact_complete_holdout(tmp_path, change):
     elif change == "extra":
         payload["predictions"].append({**payload["predictions"][0], "row_sha256": "f" * 64})
     else:
-        rows = list(csv.DictReader(io.StringIO((tmp_path / "daily.csv").read_text())))
+        rows = list(csv.DictReader(io.StringIO((tmp_path / "submission_case.csv").read_text())))
         payload["predictions"][0]["row_sha256"] = FIXTURE["_sha"](
             next(row for row in rows if row["split"] == change)
         )
@@ -219,7 +219,7 @@ def test_interval_evaluation_keeps_all_existing_budgets(tmp_path, budget):
         _evaluate(request)
 
 
-@pytest.mark.parametrize("source", ["daily.csv", "predictions.json", "model.bin"])
+@pytest.mark.parametrize("source", ["submission_case.csv", "predictions.json", "model.bin"])
 def test_source_drift_blocks_receipt_recovery_and_calibration_export(tmp_path, source):
     request, _, _ = _case(tmp_path)
     receipt = _evaluate(request)
@@ -316,10 +316,10 @@ def test_exported_counts_enter_existing_calibration_gate_without_certifying(tmp_
     assert receipt.interval_coverage.uncertainty_calibrated is False
 
 
-def _training(request, daily):
+def _training(request, submission_case):
     receipt = _evaluate(request)
     helpers = FIXTURE["HELPERS"]
-    training = helpers["training_payload"](helpers["prepare_daily"](daily))
+    training = helpers["training_payload"](helpers["prepare_project"](submission_case))
     training["resource_profile"]["max_validation_rows"] = 4
     training.update(
         metrics=["mae", "rmse"],
@@ -332,14 +332,14 @@ def _training(request, daily):
 
 
 def test_interval_receipt_is_consumed_and_rechecked_in_existing_preview(tmp_path):
-    request, _, daily = _case(tmp_path)
-    training = _training(request, daily)
-    preview = FIXTURE["HELPERS"]["compile_daily"](training)
+    request, _, submission_case = _case(tmp_path)
+    training = _training(request, submission_case)
+    preview = FIXTURE["HELPERS"]["compile_project"](training)
     assert preview.prediction_evaluation.interval_coverage.covered_count == 3
     damaged = copy.deepcopy(training)
     damaged["prediction_evaluation"]["interval_coverage"]["covered_count"] = 4
     with pytest.raises(ValueError):
-        FIXTURE["HELPERS"]["compile_daily"](damaged)
+        FIXTURE["HELPERS"]["compile_project"](damaged)
 
 
 def test_interval_evidence_survives_sqlite_ranking_restart_and_refuses_drift(tmp_path):
@@ -347,9 +347,9 @@ def test_interval_evidence_survives_sqlite_ranking_restart_and_refuses_drift(tmp
 
     from chem_compute_ops import SqliteDurableStateStore
 
-    request, _, daily = _case(tmp_path)
+    request, _, submission_case = _case(tmp_path)
     receipt = _evaluate(request)
-    preview = FIXTURE["HELPERS"]["compile_daily"](_training(request, daily))
+    preview = FIXTURE["HELPERS"]["compile_project"](_training(request, submission_case))
     ranking = ml.MlActiveLearningBridgeRequest(
         request_id="ranking.interval",
         training_preview=preview,
@@ -397,10 +397,10 @@ def test_interval_evidence_survives_sqlite_ranking_restart_and_refuses_drift(tmp
 
 
 def test_test_intervals_cannot_replace_validation_preview(tmp_path):
-    request, _, daily = _case(tmp_path, split="test")
-    training = _training(request, daily)
+    request, _, submission_case = _case(tmp_path, split="test")
+    training = _training(request, submission_case)
     with pytest.raises(ValueError, match="evaluation"):
-        FIXTURE["HELPERS"]["compile_daily"](training)
+        FIXTURE["HELPERS"]["compile_project"](training)
 
 
 def test_new_process_recovery_reads_current_sources(tmp_path):

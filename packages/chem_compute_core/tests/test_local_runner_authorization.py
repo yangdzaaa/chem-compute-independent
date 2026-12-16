@@ -273,7 +273,7 @@ def test_default_fixture_skip_does_not_resolve_or_change_payload():
     assert runner.submissions[0]["task_payload"] == request.task_payload
 
 
-def test_daily_operation_reference_does_not_require_research_decision():
+def test_project_operation_reference_does_not_require_research_decision():
     ticket = _ticket(allowed_actions=["runner.dispatch"])
     dispatcher, runner = _dispatcher(lambda ref: ticket)
     request = _request(

@@ -8,9 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import test_daily_project_flow as project_cases
+import test_project_execution_flow as project_cases
 from _mcp_router_helpers import load_mcp_module
-from test_daily_usability import STATIC_PARAMETER_REASONS, scientific_source
+from test_project_usability import STATIC_PARAMETER_REASONS, scientific_source
 
 project = project_cases.project
 
@@ -180,7 +180,7 @@ def _collect(case, monkeypatch):
         monkeypatch.setattr(load_mcp_module("mcp_project_results"), name, forbidden)
 
 
-def test_daily_task_card_connects_vasp_status_collection_and_assessment(
+def test_project_task_card_connects_vasp_status_collection_and_assessment(
     science_source_case, monkeypatch
 ):
     from project_tasks import save_task_event

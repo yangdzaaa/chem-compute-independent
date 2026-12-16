@@ -85,7 +85,7 @@ def test_local_gaussian_preserves_existing_outputs_and_manifest_before_any_copy(
     _write(case.source / "job.log", b"new Gaussian output\n")
     _write(case.destination / collision, b"user-owned prior output or manifest\n")
     before = _files(case.destination)
-    result = case.server.remote_collect_gaussian_outputs(_arguments(case, ["first.log", "job.log"]))
+    result = case.server.remote_collect_gaussian_outputs(_arguments(case, ["first.log", "job.log"], record_manifest=True))
     assert _files(case.destination) == before, result
     _assert_not_published(result)
 
@@ -191,6 +191,28 @@ def test_local_vasp_structure_rename_respects_existing_vesta_file(collection_cas
     _assert_not_published(result)
 
 
+@pytest.mark.parametrize("engine", ["gaussian", "hash"])
+def test_default_collection_reuses_verified_bytes_without_manifest(collection_case, engine):
+    case = collection_case
+    name = "job.log" if engine == "gaussian" else "OUTCAR"
+    _write(case.source / name, b"output\n")
+    args = _arguments(case, [name])
+    if engine == "gaussian":
+        collect = case.server.remote_collect_gaussian_outputs
+    else:
+        collect = case.server.transfer_collect_task_artifacts_with_hash
+        args["source_dir"] = args.pop("remote_workdir")
+    first = collect(args)
+    assert first["status"] == "ok", first
+    path = case.destination / name
+    before = path.stat()
+    second = collect(args)
+    assert second["status"] == "ok", second
+    assert "manifest_path" not in first and "manifest_path" not in second
+    assert list(case.destination.iterdir()) == [path]
+    assert (before.st_ino, before.st_mtime_ns) == (path.stat().st_ino, path.stat().st_mtime_ns)
+
+
 @pytest.mark.parametrize("recursive", [False, True])
 def test_local_gaussian_collects_globbed_files_and_preserves_recursive_paths(
     collection_case, recursive
@@ -199,7 +221,7 @@ def test_local_gaussian_collects_globbed_files_and_preserves_recursive_paths(
     _write(case.source / "job.log", b"top-level Gaussian output\n")
     _write(case.source / "nested" / "result.log", b"nested Gaussian output\n")
     result = case.server.remote_collect_gaussian_outputs(
-        _arguments(case, ["*.log"], recursive=recursive)
+        _arguments(case, ["*.log"], recursive=recursive, record_manifest=True)
     )
     assert result["status"] == "ok", result
     expected = {"job.log", "nested/result.log"} if recursive else {"job.log"}
@@ -362,13 +384,14 @@ def test_local_manifest_publication_race_preserves_the_concurrent_manifest(
 
     monkeypatch.setattr(os, "link", racing_link)
     if engine == "gaussian":
-        result = case.server.remote_collect_gaussian_outputs(_arguments(case, [name]))
+        result = case.server.remote_collect_gaussian_outputs(_arguments(case, [name], record_manifest=True))
     else:
         result = case.server.transfer_collect_task_artifacts_with_hash(
             {
                 "backend": "local",
                 "source_dir": str(case.source),
                 "local_dir": str(case.destination),
+                "record_manifest": True,
                 "artifact_names": [name],
             }
         )
@@ -496,6 +519,7 @@ def test_hash_wrapper_preserves_a_dangling_manifest_link_before_collection(
             "backend": "local",
             "source_dir": str(case.source),
             "local_dir": str(case.destination),
+            "record_manifest": True,
             "artifact_names": ["OUTCAR"],
         }
     )

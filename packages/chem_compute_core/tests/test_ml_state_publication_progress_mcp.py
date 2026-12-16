@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 from chem_compute_core.durable_state import durable_state_payload_sha256 as sha
-from test_daily_vasp_publication_mcp import publication_case as publication_case
 from test_ml_artifact_uri_mcp import _call
 from test_ml_collected_feedback_mcp import _mutate_task
 from test_ml_external_queue_mcp import _files
@@ -27,6 +26,7 @@ from test_ml_state_collection_mcp import _completed_collection, _review
 from test_ml_state_publication_mcp import _queue, _records
 from test_ml_state_publication_mcp import queued_publication as queued_publication
 from test_ml_vasp_preparation_mcp import preparation_case as preparation_case
+from test_vasp_input_publication_mcp import publication_case as publication_case
 
 from chem_compute_vasp import modeling
 
@@ -157,7 +157,7 @@ def _at_boundary(monkeypatch, stage, change):
 
         monkeypatch.setattr(module, "_observe", changed)
     elif stage == "before-binding":
-        original = module.vasp_input_publish_daily
+        original = module.vasp_input_publish
 
         def changed(*args):
             value = original(*args)
@@ -165,7 +165,7 @@ def _at_boundary(monkeypatch, stage, change):
             change()
             return value
 
-        monkeypatch.setattr(module, "vasp_input_publish_daily", changed)
+        monkeypatch.setattr(module, "vasp_input_publish", changed)
     else:
         original = vasp.publish_new_bytes
 
@@ -189,11 +189,11 @@ def test_other_task_progress_at_write_boundaries_does_not_replan(
     result = _publish(case)
     assert result["result_status"] == "ok", result
     assert result["result"]["binding"]["operation_id"] == case.admitted["operation_id"]
-    assert len(_files(Path(case.publication["workdir"]))) == 7
+    assert len(_files(Path(case.publication["workdir"]))) == 6
 
 
 @pytest.mark.parametrize(
-    "stage,count", [("before-inputs", 0), ("before-binding", 6), ("before-success", 7)]
+    "stage,count", [("before-inputs", 0), ("before-binding", 5), ("before-success", 6)]
 )
 def test_selected_state_progress_blocks_and_preserves_published_prefix(
     external_publication_case, monkeypatch, stage, count
@@ -214,7 +214,7 @@ def test_selected_state_progress_blocks_and_preserves_published_prefix(
 
 @pytest.mark.parametrize("kind", ["model", "prediction"])
 @pytest.mark.parametrize(
-    "stage,count", [("before-inputs", 0), ("before-binding", 6), ("before-success", 7)]
+    "stage,count", [("before-inputs", 0), ("before-binding", 5), ("before-success", 6)]
 )
 def test_project_sources_revalidated_at_all_write_boundaries(
     tmp_path, queued_publication, monkeypatch, kind, stage, count
@@ -236,11 +236,11 @@ def test_project_sources_revalidated_at_all_write_boundaries(
     path.write_bytes(saved)
     restored = _call(tmp_path, TOOL, rejected["result"]["replay_request"])
     assert restored["result_status"] == "ok", restored
-    assert len(_files(Path(queued_publication["workdir"]))) == 7
+    assert len(_files(Path(queued_publication["workdir"]))) == 6
     assert all(_files(Path(queued_publication["workdir"]))[p] == v for p, v in before.items())
 
 
-@pytest.mark.parametrize("position", range(7))
+@pytest.mark.parametrize("position", range(6))
 @pytest.mark.parametrize("after", [False, True])
 def test_partial_files_resume_after_parent_progress_without_rewriting(
     external_publication_case, monkeypatch, position, after
@@ -274,7 +274,7 @@ def test_partial_files_resume_after_parent_progress_without_rewriting(
     assert restored["result_status"] == "ok", restored
     assert restored["result"]["binding_sha256"] == first["result"]["binding_sha256"]
     facts = _files(Path(case.publication["workdir"]))
-    assert len(facts) == 7 and all(facts[p] == v for p, v in before.items())
+    assert len(facts) == 6 and all(facts[p] == v for p, v in before.items())
 
 
 @pytest.mark.parametrize(
@@ -380,7 +380,7 @@ print(json.dumps(response["result"]))
         assert restored["binding"] == first["result"]["binding"]
     assert restored["binding"]["task_spec_sha256"] == case.publication["task_spec_sha256"]
     facts = _files(Path(case.publication["workdir"]))
-    assert len(facts) == 7 and all(facts[p] == v for p, v in before.items())
+    assert len(facts) == 6 and all(facts[p] == v for p, v in before.items())
 
 
 def test_unchanged_initial_binding_and_replay_contract(external_publication_case):

@@ -7,12 +7,12 @@ import re
 from itertools import pairwise
 from pathlib import Path
 
-from chem_compute_vasp.daily_inputs import check_relax as check_relax
-from chem_compute_vasp.daily_inputs import check_static as check_static
-from chem_compute_vasp.daily_inputs import existing_names as existing_names
-from chem_compute_vasp.daily_inputs import int_or_none as int_or_none
-from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
-from chem_compute_vasp.daily_science import incar_values, outcar_harmonic_thermochemistry
+from chem_compute_vasp.calculation_analysis import incar_values, outcar_harmonic_thermochemistry
+from chem_compute_vasp.input_validation import check_relax as check_relax
+from chem_compute_vasp.input_validation import check_static as check_static
+from chem_compute_vasp.input_validation import existing_names as existing_names
+from chem_compute_vasp.input_validation import int_or_none as int_or_none
+from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.text_output import (
     parse_poscar_summary,
     parse_runbook_summary,
@@ -884,7 +884,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
 
     import numpy as np
     from ase.io.vasp import read_vasp
-    from chem_compute_vasp.daily_inputs import parse_potcar_metadata_bytes
+    from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
     from chem_compute_vasp.modeling.formation_energy import (
         DefectFormationEnergyRequest,
         calculate_defect_formation_energy,

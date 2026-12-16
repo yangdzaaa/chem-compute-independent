@@ -670,7 +670,7 @@ def test_restore_rechecks_original_source_and_can_resume_after_repair(
     tmp_path, archive_case, missing
 ):
     archive, document, _, store, _, read = _saved(tmp_path, archive_case)
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     before = source.read_bytes()
     if missing:
         source.unlink()

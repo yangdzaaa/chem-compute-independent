@@ -1,4 +1,4 @@
-"""Optional daily backends. Existing retained scientific archives keep their contracts."""
+"""Optional project backends. Existing retained scientific archives keep their contracts."""
 
 from __future__ import annotations
 

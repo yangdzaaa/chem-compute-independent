@@ -1,4 +1,4 @@
-"""Daily parsing preserves original collected identities over verified local bytes."""
+"""Project parsing preserves original collected identities over verified local bytes."""
 
 import copy
 import json
@@ -63,12 +63,12 @@ def stable_observation(value):
     return result
 
 
-def test_daily_parser_tool_is_discovered_with_a_pure_parse_schema():
+def test_project_parser_tool_is_discovered_with_a_pure_parse_schema():
     load_chem_mcp_server()
     from servers.ml_train import tools
 
     tool = next((t for t in tools() if t.name == TOOL), None)
-    assert tool is not None, "verified local VASP outputs have no daily parser consumer"
+    assert tool is not None, "verified local VASP outputs have no project parser consumer"
     assert tool.annotations["readOnlyHint"] and tool.annotations["idempotentHint"]
     assert not tool.annotations["destructiveHint"] and not tool.annotations["openWorldHint"]
     assert "energy_selection" not in tool.input_schema["properties"]
@@ -149,7 +149,7 @@ def test_controlled_parser_refuses_before_schema_or_runtime(monkeypatch):
     from servers import ml_materialized_state_collection as module
 
     handler = getattr(module, TOOL, None)
-    assert handler is not None, "daily parser handler is absent"
+    assert handler is not None, "project parser handler is absent"
     monkeypatch.setattr(module, "_schema", lambda *a, **kw: pytest.fail("controlled parsed"))
     with execution_mode_scope("controlled"):
         value = handler({})
@@ -320,7 +320,7 @@ profile = SshSlurmTransportProfile.model_validate(c['profile'])
 class Forbidden:
     transport_profile = profile
     def run(self, **kwargs):
-        raise AssertionError('daily parser invoked executor')
+        raise AssertionError('project parser invoked executor')
 runtime._transport_profile = lambda: profile
 runtime._runner = lambda p, store, namespace: SshSlurmRunner(transport_profile=p, executor=Forbidden(), state_store=store, state_namespace=namespace)
 print(json.dumps(router.chem_compute_call_tool({'server':'ml-train','tool':'ml_train_parse_materialized_vasp_state','execution_mode':'assist','arguments':c['arguments']})))

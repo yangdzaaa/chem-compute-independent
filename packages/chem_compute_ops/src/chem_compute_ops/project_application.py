@@ -1,6 +1,6 @@
 """Ordinary project application service; independent of MCP and Codex.
 
-Task transitions, reservations, event history and layout are the existing daily
+Task transitions, reservations, event history and layout are the existing project
 project implementation. Host adapters supply engine ports at composition time.
 """
 
@@ -40,7 +40,7 @@ from chem_compute_ops.task_record_storage import EVENT_SCHEMA, apply_record_chan
 
 
 class ProjectApplication:
-    """Execute daily actions against the authority used by existing MCP tasks.
+    """Execute project actions against the authority used by existing MCP tasks.
 
     ``configuration`` contains only the already selected backend/profile and
     authorization context. ``engines`` are ordinary production adapters, never
@@ -85,7 +85,7 @@ class ProjectApplication:
             request["input_path"] = request["input_file"]
         mode = normalize_execution_mode(request.get("execution_mode"))
         if mode.value == "controlled" and action not in {"tasks", "history", "rebuild_projection"}:
-            return {"status": "blocked", "blockers": ["native_project_workbench_requires_daily_mode"],
+            return {"status": "blocked", "blockers": ["native_project_workbench_requires_assist_or_reproducible"],
                     "execution_mode": mode.value, "execution_allowed": False,
                     "side_effects_executed": False}
         with (
@@ -126,7 +126,7 @@ class ProjectApplication:
         project_task_call wrapper and delegates here without recording twice.
         """
         mode = normalize_execution_mode(arguments.get("execution_mode"))
-        outcome = ({"status": "blocked", "blockers": ["native_project_workbench_requires_daily_mode"]}
+        outcome = ({"status": "blocked", "blockers": ["native_project_workbench_requires_assist_or_reproducible"]}
                    if mode.value == "controlled" else self._engine_action(action, arguments))
         return {"contract_version": "chem.mcp.project-facade.v1", "action": action,
             "project_root": str(self.project_root), "task_id": arguments.get("task_id"),
@@ -328,7 +328,7 @@ class ProjectApplication:
         from chem_compute_ops.project_identity import assert_project_directory
 
         if normalize_execution_mode(arguments.get("execution_mode")).value == "controlled":
-            return {"status": "blocked", "blockers": ["native_project_workbench_requires_daily_mode"],
+            return {"status": "blocked", "blockers": ["native_project_workbench_requires_assist_or_reproducible"],
                     "execution_allowed": False, "side_effects_executed": False}
         assert_project_directory(self.project_root, self.directory_identity)
         engine = self.engines.get(str(source.get("engine") or ""))

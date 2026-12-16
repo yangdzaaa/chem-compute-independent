@@ -43,15 +43,15 @@ def restoration_case(tmp_path, monkeypatch, request):
 
         monkeypatch.setitem(helpers, "training_manifest", SimpleNamespace(__wrapped__=manifest))
     elif parameter == "with_unit":
-        daily = helpers["HELPERS"]
-        original_payload = daily["daily_input_payload"]
+        submission_case = helpers["HELPERS"]
+        original_payload = submission_case["explicit_input_payload"]
 
         def payload(*args, **kwargs):
             value = original_payload(*args, **kwargs)
             value["target_spec"]["unit"] = "eV"
             return value
 
-        monkeypatch.setitem(daily, "daily_input_payload", payload)
+        monkeypatch.setitem(submission_case, "explicit_input_payload", payload)
     return HELPERS["restoration_case"].__wrapped__(tmp_path, monkeypatch, request)
 
 

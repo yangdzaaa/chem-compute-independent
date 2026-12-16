@@ -7,7 +7,7 @@ import shlex
 import subprocess
 
 import pytest
-from chem_compute_ops.daily_execution import submit_daily_script
+from chem_compute_ops.job_execution import submit_job_script
 
 
 @pytest.mark.parametrize("existing_output", [None, "vasp.out", "OUTCAR"])
@@ -33,7 +33,7 @@ def test_submit_preserves_existing_outputs_and_allows_scheduler_created_logs(tmp
         return {"status": "completed" if completed.returncode == 0 else "failed",
                 "exit_code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
 
-    result = submit_daily_script(
+    result = submit_job_script(
         target="fixture", workdir=str(workdir), remote_root=str(tmp_path),
         script=("#!/bin/bash\n#SBATCH --output=vasp.out\n#SBATCH --error=vasp.err\n"
                 "set -euo pipefail\nprintf completed > OUTCAR\n"),

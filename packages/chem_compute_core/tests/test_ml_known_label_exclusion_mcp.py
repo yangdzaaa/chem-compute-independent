@@ -17,14 +17,14 @@ FIXTURE = runpy.run_path(str(ROOT / "packages/chem_compute_ml/tests/test_known_l
 
 
 def _arguments(project, mode="assist", *, all_known=False):
-    request, predictions, daily = FIXTURE["case"](project)
+    request, predictions, submission_case = FIXTURE["case"](project)
     request["known_label_exclusion"] = FIXTURE["policy"]()
     if all_known:
         rows = FIXTURE["_rows"](request)
         rows[1].update(structure_ref="s1", reaction_ref="r1", feature="1")
         FIXTURE["_pool"](request, predictions, project, rows)
-    daily["execution_mode"] = mode
-    ranking, evaluation = FIXTURE["FIXTURE"]["ranking_request"](request, daily)
+    submission_case["execution_mode"] = mode
+    ranking, evaluation = FIXTURE["FIXTURE"]["ranking_request"](request, submission_case)
     ranking.pop("training_preview")
     return request, {"request": ranking, "evaluation_request": evaluation}
 

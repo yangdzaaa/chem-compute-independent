@@ -1,4 +1,4 @@
-"""Daily original-archive materialization through the existing exclusive publisher."""
+"""Project original-archive materialization through the existing exclusive publisher."""
 
 from __future__ import annotations
 
@@ -135,7 +135,7 @@ def tools():
                 "receipt for read-only full replay. Before final publication, save the exact preparation under the same current "
                 "write scope; retain its returned pin for explicit read-only reconciliation after a lost reply. "
                 "No remote reads, archive writes, queue mutations, training or scientific approval. "
-                "Daily modes only; explicit environment evidence scope required for writes; payload cap excludes record overhead."
+                "Assist and reproducible modes only; explicit environment evidence scope required for writes; payload cap excludes record overhead."
             ),
             input_schema=_schema(),
             handler=ml_train_materialize_vasp_state_artifact,
@@ -173,7 +173,7 @@ def tools():
                 "links block. Return reconciliation_document containing the full preparation and receipt, and its canonical "
                 "UTF-8 JSON byte SHA-256; caller retains/persists that complete document for the ordinary inspector and "
                 "seven-file source tool. No record/file/object write, ticket, current lease, environment write permission, "
-                "transport, retry, cleanup, queue change, training or scientific qualification. Daily modes only."
+                "transport, retry, cleanup, queue change, training or scientific qualification. Assist and reproducible modes only."
             ),
             input_schema=_schema(reconcile=True),
             handler=ml_train_reconcile_vasp_state_materialization,
@@ -197,7 +197,7 @@ def tools():
                 "receipt pin accepted by the original inspector and seven-file source recovery. Current evidence environment "
                 "required. No original payload write, transport, cleanup, retry, queue mutation, training or scientific review. "
                 "A failed post-save check preserves the actual pin; uncertain saves retain attempts without adoption. "
-                "Issuer/directory overhead is outside the two-record JSON budget. Daily modes only."
+                "Issuer/directory overhead is outside the two-record JSON budget. Assist and reproducible modes only."
             ),
             input_schema=_schema(reconcile=True, persist=True),
             handler=ml_train_persist_vasp_state_materialization_reconciliation,
@@ -330,7 +330,7 @@ class _MaterializationOperation:
 
     def run(self, arguments, *, inspect=False, reconcile=False, persist=False):
         if self.mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-            return self.result(blockers=["state_materialization_daily_mode_required"])
+            return self.result(blockers=["state_materialization_requires_assist_or_reproducible"])
         try:
             self.payload = json.loads(json.dumps(arguments, allow_nan=False))
             if (

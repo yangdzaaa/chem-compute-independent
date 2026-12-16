@@ -13,7 +13,7 @@ import pytest
 from _mcp_router_helpers import load_mcp_module
 from test_project_task_continuation import task_tool
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def clean_arguments(arguments, **extra):
@@ -353,7 +353,7 @@ def test_legacy_active_submit_retry_reuses_job_before_layout_allocation(project,
     legacy.mkdir(parents=True)
     args = {**args, "workdir": str(legacy), "remote_workdir": "/scratch/project/old/nested/run"}
     save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
-    monkeypatch.setattr(load_mcp_module('mcp_project_submission'), "_project_facade_daily_submit", lambda *_a, **_k: pytest.fail("retry submitted twice"))
+    monkeypatch.setattr(load_mcp_module('mcp_project_submission'), "_project_facade_engine_submit", lambda *_a, **_k: pytest.fail("retry submitted twice"))
     result = server.chem_compute_project_submit({"project_root": str(root), "task_id": args["task_id"], "execute": True})
     assert result["status"] == "already_running", result
     assert result["job_ids"] == ["123"]

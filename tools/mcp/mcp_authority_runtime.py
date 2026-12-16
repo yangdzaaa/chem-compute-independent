@@ -111,7 +111,7 @@ def _configure_persistent_authority_from_environment(
     if execution_mode is not ExecutionMode.CONTROLLED:
         status["status"] = "not_required"
         status["next_step"] = (
-            "Daily calls use operation-level safety checks. Persistent research authority "
+            "Project calls use operation-level safety checks. Persistent research authority "
             "is initialized on demand for explicit controlled calls."
         )
         _record_authority_configuration_status(**status)

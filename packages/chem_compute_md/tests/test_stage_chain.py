@@ -1,7 +1,7 @@
 import subprocess
 
 import pytest
-from chem_compute_md.daily_runtime import md_system_preflight
+from chem_compute_md.gromacs_runtime import md_system_preflight
 
 
 def plan(**options):

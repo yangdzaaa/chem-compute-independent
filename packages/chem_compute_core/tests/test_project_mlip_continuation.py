@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 def test_completed_local_mlip_records_completion_and_releases_submission_reservation(project):

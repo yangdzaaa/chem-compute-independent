@@ -79,7 +79,7 @@ def tools() -> list[ToolSpec]:
                 "All bound input contents are rechecked. The candidate task must participate in those sources. "
                 "Prepared state tasks additionally require their fixed input receipt and one shared candidate plan. "
                 "Return a deterministic next-round preparation plan; no label writes, training, "
-                "dispatch or scientific qualification. Daily modes only; all paths checked first. "
+                "dispatch or scientific qualification. Assist and reproducible modes only; all paths checked first. "
                 "Collection/review issuers remain unauthenticated; WAL readers may coordinate sidecars."
                 " Optional current collected_read_root admits external collected files only within "
                 "the evidence root; CSV/queue stay project-local and saved receipts grant no scope."
@@ -103,7 +103,7 @@ def _derive_collected_reactions(raw_reactions):
     for raw in raw_reactions:
         checked = _CollectedReaction.model_validate_json(json.dumps(raw, allow_nan=False))
         if checked.request.decision_context is not None:
-            raise ValueError("daily collected feedback cannot contain decision_context")
+            raise ValueError("project collected feedback cannot contain decision_context")
         label = derive_collected_electrochemical_reaction_label(
             checked.request, energy_receipts=checked.energy_receipts
         )
@@ -185,7 +185,7 @@ def ml_train_plan_collected_next_round(arguments: JsonDict) -> JsonDict:
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(status="BLOCK", blockers=["ml_collected_feedback_daily_mode_required"])
+        return result(status="BLOCK", blockers=["ml_collected_feedback_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):
@@ -196,7 +196,7 @@ def ml_train_plan_collected_next_round(arguments: JsonDict) -> JsonDict:
         task_ids = set(payload["label_task_bindings"])
         for reaction in payload["collected_reactions"]:
             if reaction["request"].get("decision_context") is not None:
-                raise ValueError("daily collected feedback cannot contain decision_context")
+                raise ValueError("project collected feedback cannot contain decision_context")
             for receipt in reaction["energy_receipts"]:
                 _check_source_paths(
                     project, receipt["request"], collected_read_root=collection_scope

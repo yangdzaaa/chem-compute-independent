@@ -59,7 +59,7 @@ def _request(key, revision, payload):
 
 
 def test_compare_and_set_lifecycle(store) -> None:
-    key = DurableStateKey(scope="daily", entity_id="project:task-1")
+    key = DurableStateKey(scope="submission_case", entity_id="project:task-1")
     assert store.compare_and_set(_request(key, 0, {"a": 1})).status.value == "created"
     assert store.compare_and_set(_request(key, 1, {"a": 2})).status.value == "updated"
     stale = store.compare_and_set(_request(key, 0, {"a": 3}))
@@ -70,13 +70,13 @@ def test_compare_and_set_lifecycle(store) -> None:
     current = store.read(key)
     assert current is not None and current.revision == 2 and current.payload == {"a": 2}
     assert store.read_revision(key, 1).payload == {"a": 1}
-    assert [r.key.entity_id for r in store.read_scope("daily", entity_prefix="project:")] == [
+    assert [r.key.entity_id for r in store.read_scope("submission_case", entity_prefix="project:")] == [
         "project:task-1"
     ]
 
 
 def test_read_only_store_refuses_writes(store) -> None:
-    key = DurableStateKey(scope="daily", entity_id="project:task-2")
+    key = DurableStateKey(scope="submission_case", entity_id="project:task-2")
     store.compare_and_set(_request(key, 0, {"a": 1}))
     reader = PostgresqlDurableStateStore(dsn=DSN, schema=store.schema, read_only=True)
     assert reader.read(key).payload == {"a": 1}

@@ -1,4 +1,4 @@
-"""Narrow byte-binding adapter for existing daily collectors and parsers.
+"""Narrow byte-binding adapter for existing project collectors and parsers.
 
 No storage authority or scientific qualification is created here. Parsers read a
 private snapshot; directory discovery can never extend a remote collection.

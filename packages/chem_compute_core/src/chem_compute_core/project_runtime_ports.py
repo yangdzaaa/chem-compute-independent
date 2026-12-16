@@ -40,8 +40,8 @@ def run_process(*args: Any, **kwargs: Any) -> Any:
     return _invoke("run_process", *args, **kwargs)
 
 
-def record_daily_execution(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    return cast(dict[str, Any], _invoke("record_daily_execution", *args, **kwargs))
+def record_job_execution(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    return cast(dict[str, Any], _invoke("record_job_execution", *args, **kwargs))
 
 
 def authorization_record_execution(*args: Any, **kwargs: Any) -> dict[str, Any]:

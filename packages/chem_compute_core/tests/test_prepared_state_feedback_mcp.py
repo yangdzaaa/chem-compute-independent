@@ -22,9 +22,9 @@ from chem_compute_core import (
     SqliteQueueConsumer,
 )
 from chem_compute_vasp import (
-    VaspDailyInputRenderingRequest,
+    VaspExplicitInputRenderingRequest,
     modeling,
-    render_daily_vasp_input_bundle,
+    render_explicit_vasp_input_bundle,
 )
 
 
@@ -140,8 +140,8 @@ def test_collection_cannot_replace_the_fixed_state_input(tmp_path, prepared_feed
         # A completely valid alternative input, same task/structure/method.
         request = prepared["render_receipt"]["request"]
         request["incar_tags"]["ENCUT"] = 450
-        other = render_daily_vasp_input_bundle(
-            VaspDailyInputRenderingRequest.model_validate_json(json.dumps(request))
+        other = render_explicit_vasp_input_bundle(
+            VaspExplicitInputRenderingRequest.model_validate_json(json.dumps(request))
         )
         old = prepared["receipt_sha256"]
         prepared.update(
@@ -149,8 +149,8 @@ def test_collection_cannot_replace_the_fixed_state_input(tmp_path, prepared_feed
             receipt_sha256=sha(other.model_dump(mode="json")),
         )
         refs = record["spec"]["evidence_refs"]
-        refs.remove("vasp.daily-input-receipt." + old)
-        refs.append("vasp.daily-input-receipt." + prepared["receipt_sha256"])
+        refs.remove("vasp.input-receipt." + old)
+        refs.append("vasp.input-receipt." + prepared["receipt_sha256"])
 
     _mutate_task(arguments["queue_database_path"], source.request.task_id, change)
     response = _call(tmp_path, arguments)
@@ -383,8 +383,8 @@ def test_self_consistent_replacement_collection_is_rejected(tmp_path, prepared_f
     binding = raw["input_binding"]
     request = binding["receipt"]["request"]
     request["incar_tags"]["ENCUT"] = 450
-    other = render_daily_vasp_input_bundle(
-        VaspDailyInputRenderingRequest.model_validate_json(json.dumps(request))
+    other = render_explicit_vasp_input_bundle(
+        VaspExplicitInputRenderingRequest.model_validate_json(json.dumps(request))
     )
     binding.update(
         receipt=other.model_dump(mode="json"), receipt_sha256=sha(other.model_dump(mode="json"))

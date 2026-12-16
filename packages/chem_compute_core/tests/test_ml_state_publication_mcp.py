@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 from chem_compute_core.durable_state import durable_state_payload_sha256 as sha
-from test_daily_vasp_publication_mcp import publication_case as publication_case
 from test_ml_candidate_predictions_mcp import _call
 from test_ml_collected_feedback_mcp import _mutate_task
 from test_ml_state_plan_mcp import state_plan_request
 from test_ml_vasp_preparation_mcp import preparation_case as preparation_case
+from test_vasp_input_publication_mcp import publication_case as publication_case
 
 from chem_compute_core import read_sqlite_queue_tasks
 
@@ -197,7 +197,7 @@ def test_progressed_state_cannot_publish(tmp_path, queued_publication, field, va
 
 
 @pytest.mark.parametrize(
-    "name", ["candidate-state-inputs.json", "daily-input-publication.json", "POSCAR", "POTCAR"]
+    "name", ["candidate-state-inputs.json", "POTCAR.manifest.json", "POSCAR", "POTCAR"]
 )
 @pytest.mark.parametrize("kind", ["conflict", "symlink"])
 def test_known_conflict_never_publishes_or_overwrites(tmp_path, queued_publication, name, kind):
@@ -218,7 +218,7 @@ def test_known_conflict_never_publishes_or_overwrites(tmp_path, queued_publicati
     assert target.read_bytes() == sentinel.read_bytes()
 
 
-@pytest.mark.parametrize("position", range(7))
+@pytest.mark.parametrize("position", range(6))
 @pytest.mark.parametrize("after", [False, True])
 def test_every_partial_publication_resumes_without_rewriting(
     tmp_path, queued_publication, monkeypatch, position, after
@@ -254,7 +254,7 @@ def test_every_partial_publication_resumes_without_rewriting(
     assert len(facts) == position + int(after)
     replay = _call(tmp_path, "ml_train_publish_vasp_state", result["result"]["replay_request"])
     assert replay["result_status"] == "ok", replay
-    assert len(list(target.iterdir())) == 7
+    assert len(list(target.iterdir())) == 6
     for name, value in facts.items():
         path = target / name
         assert (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns) == value
@@ -270,7 +270,7 @@ def test_same_request_concurrency_reuses_the_same_binding(tmp_path, queued_publi
         )
     assert all(r["result_status"] == "ok" for r in results), results
     assert len({r["result"]["binding_sha256"] for r in results}) == 1
-    assert len(list(Path(queued_publication["workdir"]).iterdir())) == 7
+    assert len(list(Path(queued_publication["workdir"]).iterdir())) == 6
 
 
 @pytest.mark.parametrize(
@@ -302,7 +302,7 @@ def test_task_changing_during_publication_leaves_files_and_explicit_failure(
 ):
     from servers import ml_state_publication as module
 
-    original = module.vasp_input_publish_daily
+    original = module.vasp_input_publish
 
     def changed(arguments):
         result = original(arguments)
@@ -314,12 +314,12 @@ def test_task_changing_during_publication_leaves_files_and_explicit_failure(
         )
         return result
 
-    monkeypatch.setattr(module, "vasp_input_publish_daily", changed)
+    monkeypatch.setattr(module, "vasp_input_publish", changed)
     result = _call(tmp_path, "ml_train_publish_vasp_state", queued_publication)
     assert result["result_status"] != "ok", result
     assert result["result"]["side_effects_may_have_occurred"]
     assert not result["result"]["queue_binding_verified"]
-    assert len(list(Path(queued_publication["workdir"]).iterdir())) == 6
+    assert len(list(Path(queued_publication["workdir"]).iterdir())) == 5
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -419,7 +419,7 @@ def test_another_state_cannot_reuse_the_same_directory(tmp_path, queued_publicat
     assert before == {p.name: p.read_bytes() for p in directory.iterdir()}
 
 
-@pytest.mark.parametrize("name", ["INCAR", "POTCAR", "daily-input-publication.json"])
+@pytest.mark.parametrize("name", ["INCAR", "POTCAR", "POTCAR.manifest.json"])
 def test_final_input_drift_cannot_report_a_verified_binding(
     tmp_path, queued_publication, monkeypatch, name
 ):
@@ -439,4 +439,4 @@ def test_final_input_drift_cannot_report_a_verified_binding(
     assert rejected["result_status"] != "ok", rejected
     assert rejected["result"]["side_effects_may_have_occurred"]
     assert not rejected["result"]["queue_binding_verified"]
-    assert len(list(Path(queued_publication["workdir"]).iterdir())) == 7
+    assert len(list(Path(queued_publication["workdir"]).iterdir())) == 6

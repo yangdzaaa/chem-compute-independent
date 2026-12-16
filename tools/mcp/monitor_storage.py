@@ -13,6 +13,7 @@ from pathlib import Path
 
 from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
 from chem_compute_ops.sqlite_durable_state_store import DurableStateIntegrityError
+from chem_compute_ops.task_record_storage import DB_SCHEMA, TASK_DIRECTORY
 
 SCOPE = "background_monitor"
 REGISTRY_SCOPE = "background_monitor_registry"
@@ -52,13 +53,13 @@ def store(directory: Path, *, read_only: bool = False):
 
         return PostgresqlDurableStateStore(
             dsn=dsn,
-            schema=os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA") or "chem_compute_daily",
+            schema=os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA") or DB_SCHEMA,
             read_only=read_only,
         )
     from chem_compute_ops.sqlite_durable_state_store import SqliteDurableStateStore
 
     return SqliteDurableStateStore(
-        database_path=directory.parent.parent / "daily-tasks" / "authority.sqlite3",
+        database_path=directory.parent.parent / TASK_DIRECTORY / "authority.sqlite3",
         read_only=read_only,
     )
 
@@ -70,7 +71,7 @@ def prefix(directory: Path) -> str:
 def available(directory: Path) -> bool:
     return (
         bool(os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN"))
-        or (directory.parent.parent / "daily-tasks" / "authority.sqlite3").is_file()
+        or (directory.parent.parent / TASK_DIRECTORY / "authority.sqlite3").is_file()
     )
 
 

@@ -54,9 +54,9 @@ Retain the complete task specification and compare its canonical identity on enq
 Preserve input types, task selection and execution context when restoring a queued item.
 A successful local enqueue does not establish remote submission or scientific success.
 
-## Daily project-tool branch failures
+## Project project-tool branch failures
 
-Daily autonomous tool plans retain successful-data edges in `depends_on`.
+Project autonomous tool plans retain successful-data edges in `depends_on`.
 The additive `after_terminal` resource edge references a status monitor with
 one submit parent. It requires confirmed scheduler termination and matching
 job identity, or a provably unsubmitted skipped branch whose preceding
@@ -73,9 +73,9 @@ are never replayed. A final mixed outcome is `partial_failed`, not completed;
 the same initial request returns the saved mixed outcome. Existing plans are
 not rewritten to adopt new edges.
 
-## Per-material daily quantum plans
+## Per-material project quantum plans
 
-Daily generated VASP/Gaussian chains accept exact material-keyed configuration
+Project generated VASP/Gaussian chains accept exact material-keyed configuration
 in `available_resources.material_settings`. Branch fields replace shared fields
 at the top level, with independent deep copies; nested scientific/resource maps
 are not recursively merged. Project, target, remote root, engine and execution
@@ -125,4 +125,4 @@ The typed graph may expose a read-only `graph_id` semantic property to generic T
 
 提交前核对任务、输入、资源和目标。保留每次执行的尝试标识和原始回复。调度器接受、程序终止、产物回收与科学验收是不同状态。出现未知提交结果时先对账，禁止自动重复派发。
 
-队列和跨引擎工作流属于 [campaign](../packages/chem_compute_campaign/)。常规作业优先使用[项目操作](MCP_DAILY_USE.md)，按[执行范围](14_REAL_COMPUTE_AUTHORIZATION.md)核对副作用。
+队列和跨引擎工作流属于 [campaign](../packages/chem_compute_campaign/)。常规作业优先使用[项目操作](MCP_USAGE.md)，按[执行范围](14_REAL_COMPUTE_AUTHORIZATION.md)核对副作用。

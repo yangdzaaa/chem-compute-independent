@@ -14,13 +14,13 @@ import pytest
 
 import chem_compute_ml as ml
 
-HELPERS = runpy.run_path(str(Path(__file__).with_name("test_daily_training_preview.py")))
+HELPERS = runpy.run_path(str(Path(__file__).with_name("test_training_preview_routing.py")))
 
 
 @pytest.fixture
 def manifest_request(tmp_path):
     preparation = HELPERS["training_payload"](
-        HELPERS["prepare_daily"](HELPERS["daily_input_payload"](tmp_path))
+        HELPERS["prepare_project"](HELPERS["explicit_input_payload"](tmp_path))
     )
     preparation.pop("metric_results")
     return {
@@ -110,7 +110,7 @@ def test_actual_engine_checks_materializes_and_fake_consumer_reads_fixed_data(
         consumed[0].train.targets = (99.0,)
     with pytest.raises(ValueError, match="new_absolute_directory"):
         engine.render_inputs(task, workdir)
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     source.write_text(source.read_text().replace("s1,r1,1,2", "s1,r1,1,9"))
     assert engine.validate_task(task).status == GateStatus.BLOCKED
 
@@ -120,7 +120,7 @@ def test_actual_engine_checks_materializes_and_fake_consumer_reads_fixed_data(
 def test_freshly_frozen_non_numeric_or_nonfinite_values_are_not_training_inputs(
     tmp_path, manifest_request, field, invalid
 ):
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     rows = list(csv.DictReader(source.read_text().splitlines()))
     rows[0][field] = invalid
     with source.open("w", newline="") as stream:
@@ -157,7 +157,7 @@ def test_manifest_rejects_invalid_preparation_and_limits(tmp_path, manifest_requ
     elif failure == "budget":
         manifest_request["training_preparation"]["resource_profile"]["max_train_rows"] = 1
     else:
-        (tmp_path / "daily.csv").write_text("changed data")
+        (tmp_path / "submission_case.csv").write_text("changed data")
     with pytest.raises(ValueError):
         ml.MlTrainingManifestRequest.model_validate_json(json.dumps(manifest_request))
 
@@ -202,7 +202,7 @@ def test_copied_objects_cannot_bypass_load_validation(manifest_request):
 
 
 def test_feature_order_uses_recipe_and_not_csv_order(tmp_path, manifest_request):
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     source.write_text(
         "structure_group,reaction_group,b,a,target,split\ns1,r1,10,1,2,train\ns2,r2,20,2,3,train\ns3,r3,30,3,4,validation\ns4,r4,40,4,5,test\n"
     )
@@ -276,7 +276,7 @@ def test_electrochemical_provenance_and_per_member_groups_reach_manifest(
 def test_interleaved_rows_preserve_frozen_order_and_holdout_values_are_withheld(
     tmp_path, manifest_request
 ):
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     source.write_text(
         "structure_group,reaction_group,feature,target,split\n"
         "s4,r4,unused,not-a-target,test\ns2,r2,2,3,train\n"
@@ -324,7 +324,7 @@ def test_change_between_snapshot_validation_and_projection_is_rejected(
     manifest = ml.compile_ml_training_manifest(
         ml.MlTrainingManifestRequest.model_validate_json(json.dumps(manifest_request))
     )
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     original = Path.open
     reads = 0
 

@@ -41,6 +41,9 @@ from chem_compute_ops.project_task_store import (
     task_recovery_card,
 )
 from chem_compute_ops.task_record_storage import (
+    IMPORTED_EVENT_SCOPE,
+    SUBMIT_LOCK,
+    TASK_DIRECTORY,
     parse_task_record_ref,
     task_record_receipt,
     task_record_ref,
@@ -244,7 +247,7 @@ class _ProjectTaskActions:
                     _task_authority_key(arguments)
                 )
                 legacy = _task_authority_store(arguments, read_only=True).read_scope(
-                    "daily_task_legacy_event", entity_prefix=_task_authority_key(arguments).entity_id+":"
+                    IMPORTED_EVENT_SCOPE, entity_prefix=_task_authority_key(arguments).entity_id+":"
                 )
                 combined = {entry.payload["event_id"]: dict(entry.payload) for entry in [*events, *legacy]}
                 ordered = sorted(combined.values(), key=lambda item: item.get("recorded_at_ns") or item.get("event_recorded_at_ns") or 0)
@@ -266,7 +269,7 @@ class _ProjectTaskActions:
                 "history_is_authorization": False,
             }
         context = configured_authorization_context(arguments)
-        root = Path(context["evidence_root"]) / "daily-tasks"
+        root = Path(context["evidence_root"]) / TASK_DIRECTORY
         limit = min(int(arguments.get("limit", 20)), 100)
         if limit < 1:
             return self.blocked("limit_invalid")
@@ -390,7 +393,7 @@ class _ProjectTaskActions:
             return self.blocked("array_task_index_invalid")
         lock_name = ".chem-compute-gromacs-submit.lock" if (
             (record.get("preparation_plan") or {}).get("engine_adapter_version") == "chem.compute.md.prepared-tpr.v1"
-        ) else ".chem-compute-daily-submit.lock"
+        ) else SUBMIT_LOCK
         lock_path = str(scheduler_workdir).rstrip("/") + "/" + lock_name + "/job-id"
         command = "\n".join(
             [

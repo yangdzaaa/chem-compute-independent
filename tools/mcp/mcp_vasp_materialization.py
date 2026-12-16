@@ -189,6 +189,7 @@ def materialize_vasp_input_bundle(arguments: JsonDict) -> JsonDict:
     backend = str(arguments.get("backend") or "remote").lower()
     source = Path(str(arguments["local_bundle_dir"])).expanduser().resolve()
     requested_workdir = str(arguments["remote_workdir"])
+    record_manifest = arguments.get("record_manifest", bool(arguments.get("manifest_path")))
     manifest_path = Path(
         optional_string(arguments.get("manifest_path")) or source / "vasp_stage_manifest.json"
     ).expanduser().resolve()
@@ -250,11 +251,11 @@ def materialize_vasp_input_bundle(arguments: JsonDict) -> JsonDict:
     if backend == "local":
         return _materialize_local_vasp_inputs(
             arguments, source=source, requested_workdir=requested_workdir,
-            manifest_path=manifest_path, expected_files=expected_files, refs=refs,
+            manifest_path=manifest_path if record_manifest else None, expected_files=expected_files, refs=refs,
         )
     return _materialize_remote_vasp_inputs(
         arguments, source=source, requested_workdir=requested_workdir,
-        manifest_path=manifest_path, expected_files=expected_files, refs=refs,
+        manifest_path=manifest_path if record_manifest else None, expected_files=expected_files, refs=refs,
         backend=backend, timeout_seconds=timeout_seconds,
     )
 
@@ -317,13 +318,13 @@ def _materialize_local_vasp_inputs(
                 "temporary_cleanup": "not_needed",
             },
         }
-        if arguments.get("record_manifest", True):
+        if manifest_path is not None:
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
             write_text_lf(manifest_path, json.dumps(manifest, indent=2))
         return {
             **manifest,
             "status": "ok",
-            **({"manifest_path": str(manifest_path)} if arguments.get("record_manifest", True) else {}),
+            **({"manifest_path": str(manifest_path)} if manifest_path is not None else {}),
             "blockers": [],
             "side_effect_level": "P2_local_file_write",
             "can_promote_to_success": False,
@@ -364,13 +365,13 @@ def _materialize_local_vasp_inputs(
             "temporary_cleanup": "removed",
         },
     }
-    if arguments.get("record_manifest", True):
+    if manifest_path is not None:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         write_text_lf(manifest_path, json.dumps(manifest, indent=2))
     return {
         **manifest,
         "status": "ok" if not readback_blockers else "BLOCK",
-        **({"manifest_path": str(manifest_path)} if arguments.get("record_manifest", True) else {}),
+        **({"manifest_path": str(manifest_path)} if manifest_path is not None else {}),
         "blockers": readback_blockers,
         "side_effect_level": "P2_local_file_write",
         "can_promote_to_success": False,
@@ -533,13 +534,13 @@ def _materialize_remote_vasp_inputs(
             "temporary_cleanup": "not_needed" if reused else "removed" if unpack_result.get("status") == "completed" else "check_required",
         },
     }
-    if arguments.get("record_manifest", True):
+    if manifest_path is not None:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         write_text_lf(manifest_path, json.dumps(manifest, indent=2))
     return {
         **manifest,
         "status": "ok" if not readback_blockers else "BLOCK",
-        **({"manifest_path": str(manifest_path)} if arguments.get("record_manifest", True) else {}),
+        **({"manifest_path": str(manifest_path)} if manifest_path is not None else {}),
         "blockers": list(dict.fromkeys(readback_blockers)),
         "mkdir_result": mkdir_result,
         "put_result": put_result,

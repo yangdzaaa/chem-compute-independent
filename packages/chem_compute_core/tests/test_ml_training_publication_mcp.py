@@ -1,4 +1,4 @@
-"""Daily archive publication uses current source, synthetic local data and no models."""
+"""Project archive publication uses current source, synthetic local data and no models."""
 
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def _resume(case, result, index):
     }
 
 
-def test_daily_archive_publication_is_discoverable():
+def test_project_archive_publication_is_discoverable():
     result = load_chem_mcp_server().chem_compute_list_tools(
         {"server": "ml-train", "execution_mode": "assist", "detail": "full"}
     )
@@ -140,7 +140,7 @@ def test_daily_archive_publication_is_discoverable():
     [(f, m) for f in ["plain", "electrochemical"] for m in ["assist", "reproducible"]],
     indirect=True,
 )
-def test_daily_publication_persists_original_handoff_and_replays_without_writes(case, monkeypatch):
+def test_project_publication_persists_original_handoff_and_replays_without_writes(case, monkeypatch):
     before = list(case.calls)
     result = _ok(_call(case.payload, mode=case.mode))
     assert result["write_attempted"] is result["side_effects_executed"] is True
@@ -788,7 +788,7 @@ def test_direct_controlled_handler_rejects_before_parse(monkeypatch, tool):
     )
     with execution_mode_scope("controlled"):
         result = getattr(ml_training_publication, tool)({})
-    assert result["blockers"] == ["ml_publication_daily_mode_required"]
+    assert result["blockers"] == ["ml_publication_requires_assist_or_reproducible"]
 
 
 @pytest.mark.parametrize(

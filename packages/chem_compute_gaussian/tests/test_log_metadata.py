@@ -15,7 +15,7 @@ FIXTURE = Path(__file__).parent / "fixtures/gaussian_opt_freq_thermo_realistic.t
 
 
 @pytest.mark.parametrize("buffer", [128, 256, 4000000])
-def test_daily_stream_retains_route_conditions_and_thermal_values(tmp_path, buffer):
+def test_project_stream_retains_route_conditions_and_thermal_values(tmp_path, buffer):
     text = FIXTURE.read_text().replace(
         "#p B3LYP/6-31G(d) Opt Freq SCF=Tight",
         "#p Opt B3LYP/6-31G(d)\n Freq SCF=Tight",

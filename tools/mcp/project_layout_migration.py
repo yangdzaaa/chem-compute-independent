@@ -1,4 +1,4 @@
-"""Resumable project reorganization using existing daily-task persistence.
+"""Resumable project reorganization using existing project-task persistence.
 
 Only explicitly mapped material moves. Inventory and unknown-purpose material
 remain visible until resolved; a partial migration is never reported complete.
@@ -562,7 +562,7 @@ def organize_project(arguments, executor=None):
                     imported.append(import_document(arguments, document))
                     if document.suffix == ".json":
                         payload = json.loads(document.read_text(encoding="utf-8-sig"))
-                        if isinstance(payload, dict) and payload.get("version") == "chem.compute.daily-task.v1":
+                        if isinstance(payload, dict) and payload.get("version") == "chem.compute.task.v1":
                             import_task_events(arguments, [document])
             state["imported_records"] = imported
 

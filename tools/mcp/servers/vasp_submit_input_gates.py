@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from chem_compute_vasp.daily_inputs import positive_int as positive_int
+from chem_compute_vasp.input_validation import positive_int as positive_int
 from chem_mcp_shared import JsonDict, optional_string
 
 from servers.vasp_input_contracts import STRUCTURE_PACKAGE_REQUIRED_FAMILIES

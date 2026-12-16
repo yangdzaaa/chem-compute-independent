@@ -1,4 +1,4 @@
-"""Daily materialization over original synthetic archives and external local files."""
+"""Project materialization over original synthetic archives and external local files."""
 
 import copy
 import json
@@ -41,7 +41,7 @@ def test_prepared_publication_has_an_explicit_readonly_source_reconciler():
     tool = next(
         (t for t in tools() if t.name == "ml_train_reconcile_vasp_state_materialization"), None
     )
-    assert tool is not None, "daily publication cannot recover its retained preparation"
+    assert tool is not None, "project publication cannot recover its retained preparation"
     assert tool.annotations["readOnlyHint"] and tool.annotations["idempotentHint"]
     assert {"preparation_path", "preparation_sha256"} <= set(tool.input_schema["required"])
     assert "materialization_project_lease_path" not in tool.input_schema["properties"]
@@ -575,7 +575,7 @@ def test_controlled_handlers_refuse_before_parsing(monkeypatch, inspect):
     monkeypatch.setattr(module, "_schema", lambda **kw: pytest.fail("controlled parsed"))
     with execution_mode_scope("controlled"):
         value = module._operation({}, inspect=inspect)
-    assert value["blockers"] == ["state_materialization_daily_mode_required"]
+    assert value["blockers"] == ["state_materialization_requires_assist_or_reproducible"]
     assert not value["side_effects_executed"]
 
 

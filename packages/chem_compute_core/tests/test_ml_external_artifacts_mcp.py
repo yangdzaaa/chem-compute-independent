@@ -1,4 +1,4 @@
-"""External synthetic worker results enter daily read-only tools, without models."""
+"""External synthetic worker results enter submission_case read-only tools, without models."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ HELPERS = runpy.run_path(
 
 
 @pytest.fixture
-def daily_case(tmp_path, monkeypatch, request):
+def project_case(tmp_path, monkeypatch, request):
     load_chem_mcp_server()
     importlib.import_module("servers.ml_train")
     mode, flavor = getattr(request, "param", ("assist", "plain"))
@@ -84,7 +84,7 @@ def _files(root):
 
 
 @pytest.mark.parametrize(
-    "daily_case",
+    "project_case",
     [
         (mode, flavor)
         for mode in ("assist", "reproducible")
@@ -92,8 +92,8 @@ def _files(root):
     ],
     indirect=True,
 )
-def test_external_worker_outputs_evaluate_import_rank_and_restore_readonly(daily_case, monkeypatch):
-    case = daily_case
+def test_external_worker_outputs_evaluate_import_rank_and_restore_readonly(project_case, monkeypatch):
+    case = project_case
     calls = (list(case.fake.calls), list(case.fake.predict_calls))
     monkeypatch.setattr(
         sys.modules["chem_mcp_shared"], "run_process", lambda **kw: pytest.fail("runner launched")
@@ -128,8 +128,8 @@ def test_external_worker_outputs_evaluate_import_rank_and_restore_readonly(daily
     assert before == _files(case.root.parent)
 
 
-def test_new_source_process_restores_external_ranking_without_models_or_writes(daily_case):
-    case = daily_case
+def test_new_source_process_restores_external_ranking_without_models_or_writes(project_case):
+    case = project_case
     ranked = _call(
         case.worker.project_root,
         "ml_train_rank_candidates",
@@ -227,8 +227,8 @@ def _forbid_domain_reads(monkeypatch):
         "control",
     ],
 )
-def test_bad_scope_blocks_all_five_tools_before_domain_reads(daily_case, monkeypatch, kind):
-    case = daily_case
+def test_bad_scope_blocks_all_five_tools_before_domain_reads(project_case, monkeypatch, kind):
+    case = project_case
     operations = [*_operations(case), _restore(case)]
     scope = str(case.root)
     if kind == "no-evidence":
@@ -269,9 +269,9 @@ def test_bad_scope_blocks_all_five_tools_before_domain_reads(daily_case, monkeyp
 
 @pytest.mark.parametrize("role", ["source", "pool", "model", "validation", "candidate"])
 def test_explicit_scope_does_not_relax_source_pool_or_other_artifact_paths(
-    daily_case, monkeypatch, role
+    project_case, monkeypatch, role
 ):
-    case = daily_case
+    case = project_case
     operations = [*_operations(case), _restore(case)]
 
     # Change every occurrence before constructing any domain object. Sources and
@@ -346,8 +346,8 @@ def test_explicit_scope_does_not_relax_source_pool_or_other_artifact_paths(
         "fragment",
     ],
 )
-def test_external_uri_gate_still_precedes_domain_reads(daily_case, monkeypatch, kind):
-    case = daily_case
+def test_external_uri_gate_still_precedes_domain_reads(project_case, monkeypatch, kind):
+    case = project_case
     raw = copy.deepcopy(_operations(case)[0][1])
     artifact = raw["request"]["model_artifact"]
     original = local_reference_path(artifact["uri"])
@@ -381,8 +381,8 @@ def test_external_uri_gate_still_precedes_domain_reads(daily_case, monkeypatch, 
 
 
 @pytest.mark.parametrize("role", ["model_artifact", "prediction_artifact", "candidate"])
-def test_external_content_drift_blocks_saved_ranking(daily_case, role):
-    case = daily_case
+def test_external_content_drift_blocks_saved_ranking(project_case, role):
+    case = project_case
     tool, replay = _restore(case)
     request = replay["snapshot"]["request"]
     artifact = (
@@ -398,11 +398,11 @@ def test_external_content_drift_blocks_saved_ranking(daily_case, role):
     assert response["result"]["blockers"] == ["ml_ranking_validation_failed"]
 
 
-def test_scope_environment_drift_is_rechecked_at_external_uri(daily_case, monkeypatch):
-    case = daily_case
-    import chem_compute_core.engine_worker as worker
+def test_scope_environment_drift_is_rechecked_at_external_uri(project_case, monkeypatch):
+    case = project_case
+    from chem_compute_core import local_engine_files
 
-    original = worker.worker_local_input
+    original = local_engine_files.local_reference_path
 
     def check(*args, **kwargs):
         # The top-level declaration has passed; change the environment as the
@@ -410,7 +410,7 @@ def test_scope_environment_drift_is_rechecked_at_external_uri(daily_case, monkey
         monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(case.worker.project_root))
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(worker, "worker_local_input", check)
+    monkeypatch.setattr(local_engine_files, "local_reference_path", check)
     _forbid_domain_reads(monkeypatch)
     response = _call(
         case.worker.project_root,
@@ -443,8 +443,8 @@ def test_scope_schema_is_opt_in_without_expanding_shared_defaults():
 
 
 @pytest.mark.parametrize("kind", ["snapshot-hash", "model-ref", "recipe", "groups", "source-refs"])
-def test_external_scope_retains_original_snapshot_and_lineage_validation(daily_case, kind):
-    case = daily_case
+def test_external_scope_retains_original_snapshot_and_lineage_validation(project_case, kind):
+    case = project_case
     tool, replay = _restore(case)
     request = replay["snapshot"]["request"]
     evaluation = request["training_preview"]["prediction_evaluation"]["request"]

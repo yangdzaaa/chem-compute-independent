@@ -484,7 +484,7 @@ def test_recovered_receipt_rechecks_content_and_sources(validation_case, tmp_pat
             update={"request": request.model_copy(update={"request_id": "other"})}
         )
     elif change in {"source", "missing_source"}:
-        source = tmp_path / "daily.csv"
+        source = tmp_path / "submission_case.csv"
         if change == "source":
             source.write_bytes(b"changed")
         else:
@@ -503,7 +503,7 @@ def test_recovered_receipt_rechecks_content_and_sources(validation_case, tmp_pat
 def test_restore_source_after_failed_replay_can_resume(validation_case, tmp_path):
     request = _evaluation_request(validation_case)
     receipt = ml.evaluate_ml_random_forest_validation(request, artifact_store=validation_case[3])
-    source = tmp_path / "daily.csv"
+    source = tmp_path / "submission_case.csv"
     original = source.read_bytes()
     source.write_bytes(b"changed")
     with pytest.raises(ValueError):
@@ -521,7 +521,7 @@ def test_source_change_after_port_reads_is_caught_by_original_evaluator(validati
     request = _evaluation_request(validation_case)
 
     def change_source(receipt):
-        (tmp_path / "daily.csv").write_bytes(b"changed between readers")
+        (tmp_path / "submission_case.csv").write_bytes(b"changed between readers")
         return receipt
 
     probe = ReadProbe(validation_case[3], role="raw_output", transform=change_source)

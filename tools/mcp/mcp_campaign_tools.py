@@ -308,10 +308,10 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                 selected = select_snapshot(data)
                 if settings is not None or observation is not None:
                     from chem_compute_campaign.periodic_handoff import periodic_plan
-                    from servers.vasp_modeling_tools import vasp_input_render_daily
+                    from servers.vasp_modeling_tools import vasp_input_render
 
                     selected["vasp"] = periodic_plan(
-                        selected, settings, observation, vasp_input_render_daily
+                        selected, settings, observation, vasp_input_render
                     )
                 followups.append(selected)
                 caveats.append("sample_mode_only_not_sampling_convergence")
@@ -323,10 +323,10 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                 if "periodic_state" in data:
                     from chem_compute_campaign.periodic_handoff import bind_periodic_state
                     from project_vasp import _ProjectVaspActions
-                    from servers.vasp_modeling_tools import vasp_input_render_daily
+                    from servers.vasp_modeling_tools import vasp_input_render
 
                     data, mapped = bind_periodic_state(
-                        data, vasp_input_render_daily, _ProjectVaspActions(None).free_energy
+                        data, vasp_input_render, _ProjectVaspActions(None).free_energy
                     )
                 prediction = open_transient(data)
                 if mapped:

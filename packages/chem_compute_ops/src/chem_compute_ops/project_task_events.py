@@ -116,7 +116,7 @@ def _retain_input_snapshots(directory: Any, result: dict[str, Any], previous: An
 def _base_task_record(action: Any, arguments: dict[str, Any], result: dict[str, Any], previous: Any, project: Any, context: dict[str, Any], job_ids: Any, identity: Any, thread_id: Any) -> Any:
     record = {
         **tasks.validate_research_references(arguments, previous),
-        "version": "chem.compute.daily-task.v1",
+        "version": "chem.compute.task.v1",
         "authority_schema": tasks.TASK_AUTHORITY_SCHEMA,
         "project_root": str(project),
         "project_root_sha256": hashlib.sha256(str(project).encode("utf-8")).hexdigest(),

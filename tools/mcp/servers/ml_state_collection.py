@@ -18,7 +18,7 @@ from chem_compute_core.execution_mode import (
     active_execution_mode,
     configured_execution_mode,
 )
-from chem_compute_vasp.input_compile import replay_daily_vasp_input_bundle
+from chem_compute_vasp.input_compile import render_explicit_vasp_input_bundle
 from chem_compute_vasp.modeling import (
     VaspCollectedEnergySource,
     VaspCollectedInputBinding,
@@ -30,8 +30,8 @@ from jsonschema import Draft202012Validator
 from chem_compute_campaign import MlCandidateStatePlan
 from chem_compute_core import QueueTaskSpec, QueueTaskState, read_sqlite_queue_tasks
 from chem_compute_vasp import (
-    VaspDailyInputRenderingRequest,
-    restore_daily_vasp_input_bundle,
+    VaspExplicitInputRenderingRequest,
+    restore_explicit_vasp_input_bundle,
 )
 from servers.authorization import (
     AuthorizationTicketRootPolicyError,
@@ -42,13 +42,13 @@ from servers.ml_queue_admission import _queue_path
 from servers.ml_state_admission import _admitted_specs
 from servers.ml_state_admission import _schema as admission_schema
 from servers.ml_state_publication import BINDING_NAME, _binding
-from servers.vasp_daily_publication import MANIFEST_NAME, _manifest, _potcar_snapshot, _project_path
 from servers.vasp_electrochemistry_tools import (
     _check_source_paths,
     _collected_read_scope,
     _collected_scope_result,
     _collected_scope_schema,
 )
+from servers.vasp_input_publication import _potcar_snapshot, _project_path
 
 MAX_BINDING_BYTES = 32 * 1024 * 1024
 
@@ -108,7 +108,7 @@ def tools() -> list[ToolSpec]:
                 "and artifact identities; independent reviews are still required by bind_state. "
                 "Read-only: never repairs files, mutates queue, approves reviews or runs science. "
                 "Historical commitments are content integrity, not issuer/execution authentication; "
-                "sources must remain available and observations are not atomic. Daily modes only."
+                "sources must remain available and observations are not atomic. Assist and reproducible modes only."
                 " Optional artifact_read_root is a current caller declaration for historical "
                 "model/prediction reads. It must match the saved canonical preparation scope; "
                 "a manifest never grants read scope. Optional collected_read_root admits only "
@@ -215,19 +215,14 @@ def _revalidate_inputs(project, request, plan, mode, *, artifact_scope=False):
         *proposal["evidence_refs"],
     ]
     inputs = {}
-    committed_inputs = {
-        spec["task_payload"]["structure_identity_ref"]: spec["task_payload"]["prepared_input"]
-        for spec in plan["task_specs"]
-    }
     for identity in sorted(structures):
         raw = dict(request["structure_requests"][identity])
         if raw["canonical_structure"]["canonical_object_id"] != identity:
             raise ValueError("explicit structure identity mismatch")
         raw["execution_mode"] = mode.value
         raw["source_refs"] = list(dict.fromkeys([*raw["source_refs"], *sources]))
-        request_model = VaspDailyInputRenderingRequest.model_validate_json(json.dumps(raw))
-        committed_version = committed_inputs[identity]["render_receipt"]["schema_version"]
-        receipt = replay_daily_vasp_input_bundle(request_model, schema_version=committed_version)
+        request_model = VaspExplicitInputRenderingRequest.model_validate_json(json.dumps(raw))
+        receipt = render_explicit_vasp_input_bundle(request_model)
         rendered = receipt.model_dump(mode="json")
         inputs[identity] = {"render_receipt": rendered, "receipt_sha256": sha(rendered)}
     preparation = {
@@ -320,7 +315,7 @@ def _restore_published_state_inputs(payload, task_id):
     historical_workdir = _project_path(project, historical_publication["workdir"])
     for value in historical_publication["potcar_component_paths"]:
         _project_path(project, value)
-    for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR", "POTCAR.manifest.json", MANIFEST_NAME):
+    for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR", "POTCAR.manifest.json"):
         _project_path(project, str(historical_workdir / name))
     plan = MlCandidateStatePlan.model_validate_json(
         json.dumps(plan_request["expected_plan"])
@@ -338,7 +333,7 @@ def _restore_published_state_inputs(payload, task_id):
     if path != workdir / BINDING_NAME or workdir == project:
         raise ValueError("publication binding workdir mismatch")
     sources = [_project_path(project, p) for p in publication["potcar_component_paths"]]
-    for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR", "POTCAR.manifest.json", MANIFEST_NAME):
+    for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR", "POTCAR.manifest.json"):
         _project_path(project, str(workdir / name))
     expected_publication = {
         "project_root": str(project),
@@ -375,24 +370,12 @@ def _verify_published_state_inputs(context, mode):
     project, preparation, plan = context.project, context.preparation, context.plan
     workdir, sources, raw = context.workdir, context.sources, context.raw
     _revalidate_inputs(project, preparation, plan, mode, artifact_scope=True)
-    receipt = restore_daily_vasp_input_bundle(
+    receipt = restore_explicit_vasp_input_bundle(
         context.selected.task_payload["prepared_input"]["render_receipt"],
         expected_sha256=context.selected.task_payload["prepared_input"]["receipt_sha256"],
     )
     planned = {f.relative_path: f.content.encode() for f in receipt.rendered_files}
     planned["POTCAR"] = _potcar_snapshot(sources, receipt.request)
-    manifest_raw = _bytes(
-        _manifest(
-            project,
-            workdir,
-            mode,
-            receipt,
-            context.selected.task_payload["prepared_input"]["receipt_sha256"],
-            sources,
-            planned,
-        )
-    )
-    planned[MANIFEST_NAME] = manifest_raw
     planned[BINDING_NAME] = raw
     for name, content in planned.items():
         _verify_file(project, workdir / name, hashlib.sha256(content).hexdigest(), len(content))
@@ -423,7 +406,7 @@ def ml_train_prepare_published_state_collection(arguments: JsonDict) -> JsonDict
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_state_collection_daily_mode_required"])
+        return result(blockers=["ml_state_collection_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):

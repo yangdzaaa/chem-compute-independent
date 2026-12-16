@@ -27,7 +27,7 @@ def _prepare_existing_remote_potcar(intent, resource_plan, *, project_root, back
     candidate_source_path = intent.candidate_source_path
     if backend != "local" and "POTCAR" in remote_input_sources:
         from project_vasp import stage_remote_inputs
-        from servers.vasp_daily import daily_vasp_submit
+        from servers.vasp_submission import submit_vasp_job
 
         staged = stage_remote_inputs(
             {
@@ -59,9 +59,9 @@ def _prepare_existing_remote_potcar(intent, resource_plan, *, project_root, back
             "dry_run": True,
         }
         checked = (
-            daily_vasp_submit(preflight, expected_plan=resource_plan)
+            submit_vasp_job(preflight, expected_plan=resource_plan)
             if resource_plan.get("script_sha256")
-            else daily_vasp_submit(preflight)
+            else submit_vasp_job(preflight)
         )
         info["submission_preflight"] = checked
         return checked, info, None
@@ -77,7 +77,7 @@ def _prepare_remote_source_inputs(intent, potentials, resource_plan, *, project_
     remote_potcar_generation = potentials.remote_potcar_generation
     if backend != "local" and remote_input_sources and not remote_potcar_generation:
         from project_vasp import stage_remote_inputs
-        from servers.vasp_daily import daily_vasp_submit
+        from servers.vasp_submission import submit_vasp_job
 
         staged = stage_remote_inputs(
             {
@@ -101,9 +101,9 @@ def _prepare_remote_source_inputs(intent, potentials, resource_plan, *, project_
             return staged, info, None
         preflight = {**nested_preflight, **arguments, "workdir": remote_workdir, "dry_run": True}
         checked = (
-            daily_vasp_submit(preflight, expected_plan=resource_plan)
+            submit_vasp_job(preflight, expected_plan=resource_plan)
             if resource_plan.get("script_sha256")
-            else daily_vasp_submit(preflight)
+            else submit_vasp_job(preflight)
         )
         info["submission_preflight"] = checked
         return checked, info, None

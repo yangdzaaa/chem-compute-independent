@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 from _md_runtime_helpers import gromacs_request, load_md_engine
-from _md_runtime_helpers import isolated_daily_authority as isolated_daily_authority
+from _md_runtime_helpers import isolated_project_authority as isolated_project_authority
 from chem_compute_core.execution_mode import execution_mode_scope
 
 
@@ -282,7 +282,7 @@ def test_gromacs_prepared_identity_is_checked_before_submit_lock_and_sbatch(tmp_
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_gromacs_assist_submit_uses_bounded_daily_record_without_ticket(
+def test_gromacs_assist_submit_uses_bounded_project_record_without_ticket(
     monkeypatch: Any,
     mode: str,
 ) -> None:
@@ -299,11 +299,11 @@ def test_gromacs_assist_submit_uses_bounded_daily_record_without_ticket(
     )
     records: list[dict[str, Any]] = []
 
-    def record_daily(values=None, **kwargs):
+    def record_project(values=None, **kwargs):
         records.append({**(values or {}), **kwargs})
-        return {"status": "ok", "record_path": "/tmp/daily-record.json"}
+        return {"status": "ok", "record_path": "/tmp/submission_case-record.json"}
 
-    monkeypatch.setattr(module, "record_daily_execution", record_daily)
+    monkeypatch.setattr(module, "record_job_execution", record_project)
 
     monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", mode)
     with execution_mode_scope(mode):
@@ -374,7 +374,7 @@ def test_gromacs_assist_submit_blocks_over_cap_before_transport(monkeypatch: Any
         ({"tpr_path": ["a.tpr", "b.tpr"]}, "gromacs_assist_tpr_input_required"),
     ],
 )
-def test_gromacs_configured_daily_mode_blocks_unsafe_submit_before_side_effects(
+def test_gromacs_configured_project_mode_blocks_unsafe_submit_before_side_effects(
     monkeypatch, mode, overrides, blocker
 ) -> None:
     module = load_md_engine()
@@ -383,7 +383,7 @@ def test_gromacs_configured_daily_mode_blocks_unsafe_submit_before_side_effects(
         module, "run_remote_process", lambda **_: pytest.fail("unsafe request reached SSH")
     )
     monkeypatch.setattr(
-        module, "record_daily_execution", lambda *_, **__: pytest.fail("unsafe request recorded")
+        module, "record_job_execution", lambda *_, **__: pytest.fail("unsafe request recorded")
     )
 
     result = module.md_engine_gromacs_run(
@@ -403,7 +403,7 @@ def test_gromacs_explicit_controlled_request_keeps_ticket_gate(monkeypatch, conf
         module, "run_remote_process", lambda **_: pytest.fail("controlled request reached SSH")
     )
     monkeypatch.setattr(
-        module, "record_daily_execution", lambda *_, **__: pytest.fail("controlled used daily path")
+        module, "record_job_execution", lambda *_, **__: pytest.fail("controlled used submission_case path")
     )
 
     result = module.md_engine_gromacs_run(
@@ -427,10 +427,10 @@ def test_gromacs_scoped_controlled_cannot_be_downgraded_by_request(monkeypatch) 
     assert "authorization_ticket_path_required" in result["blockers"]
 
 
-def test_gromacs_daily_start_record_failure_prevents_remote_submit(monkeypatch) -> None:
+def test_gromacs_project_start_record_failure_prevents_remote_submit(monkeypatch) -> None:
     module = load_md_engine()
     monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
-    monkeypatch.setattr(module, "record_daily_execution", lambda *_, **__: {"status": "failed"})
+    monkeypatch.setattr(module, "record_job_execution", lambda *_, **__: {"status": "failed"})
     monkeypatch.setattr(
         module, "run_remote_process", lambda **_: pytest.fail("unrecorded submit reached SSH")
     )
@@ -439,7 +439,7 @@ def test_gromacs_daily_start_record_failure_prevents_remote_submit(monkeypatch) 
     assert "execution_record_not_saved" in result["blockers"]
 
 
-def test_gromacs_daily_final_record_failure_preserves_submitted_job(monkeypatch) -> None:
+def test_gromacs_project_final_record_failure_preserves_submitted_job(monkeypatch) -> None:
     module = load_md_engine()
     monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
     calls = []
@@ -453,7 +453,7 @@ def test_gromacs_daily_final_record_failure_preserves_submitted_job(monkeypatch)
         calls.append(kwargs)
         return {"status": "completed", "stdout": "JOB_ID=12345\n", "exit_code": 0}
 
-    monkeypatch.setattr(module, "record_daily_execution", record)
+    monkeypatch.setattr(module, "record_job_execution", record)
     monkeypatch.setattr(module, "run_remote_process", remote)
     result = module.md_engine_gromacs_run(gromacs_request(operation="submit", execute=True))
     assert result["status"] == "submitted"
@@ -464,7 +464,7 @@ def test_gromacs_daily_final_record_failure_preserves_submitted_job(monkeypatch)
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_gromacs_configured_daily_submit_persists_real_receipts(tmp_path, monkeypatch, mode, isolated_daily_authority):
+def test_gromacs_configured_engine_submit_persists_real_receipts(tmp_path, monkeypatch, mode, isolated_project_authority):
     module = load_md_engine()
     project = tmp_path / "project"
     project.mkdir()
@@ -482,7 +482,7 @@ def test_gromacs_configured_daily_submit_persists_real_receipts(tmp_path, monkey
             project_root=str(project),
             operation="submit",
             execute=True,
-            run_id="daily-valid",
+            run_id="submission_case-valid",
             resources={"nodes": 1, "cpus_per_task": 16, "walltime": "00:30:00"},
         )
     )

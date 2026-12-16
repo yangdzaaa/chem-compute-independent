@@ -151,7 +151,7 @@ def test_energy_mapping(multi):
 
 
 def test_aimd(multi, tmp_path):
-    from test_daily_vasp_render_mcp import call
+    from test_vasp_input_render_mcp import call
 
     data = request(multi, "aimd")
     v = rendered(data)

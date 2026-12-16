@@ -7,10 +7,10 @@ import sys
 from pathlib import Path, PurePosixPath
 
 import pytest
-from test_daily_usability import tool
 from test_project_task_continuation import seed
+from test_project_usability import tool
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -298,9 +298,9 @@ def test_submit_receipt_survives_final_database_failure(project, monkeypatch, pr
         first = sample_submit({**args, "execute": True})
     assert first["scheduler_accepted"] is True and first["job_id"] == "123"
     assert first["persistence_status"] == "failed"
-    from mcp_results import _daily_project_receipt
+    from mcp_results import _compact_project_receipt
 
-    compact = _daily_project_receipt({**first, "task_id": args["task_id"], "action": "submit",
+    compact = _compact_project_receipt({**first, "task_id": args["task_id"], "action": "submit",
                                       "contract_version": "chem.mcp.project-facade.v1", "execution_mode": "assist"})
     assert compact["next_action"] == "reconcile" and compact["job_id"] == "123"
     assert sample_submit({**args, "execute": True})["next_action"] == "reconcile"

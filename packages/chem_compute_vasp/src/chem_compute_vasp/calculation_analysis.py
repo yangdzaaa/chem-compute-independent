@@ -1,4 +1,4 @@
-"""Project-defined structure, convergence and thermochemistry checks for daily work."""
+"""Project-defined structure, convergence and thermochemistry checks for project work."""
 
 from __future__ import annotations
 

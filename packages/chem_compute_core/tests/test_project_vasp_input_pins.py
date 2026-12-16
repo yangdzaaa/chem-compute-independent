@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from _mcp_router_helpers import load_mcp_module
 
-pytest_plugins = ["test_daily_project_flow"]
+pytest_plugins = ["test_project_execution_flow"]
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def pinned_task(project, monkeypatch):
         return {"status": "planned"}
 
     monkeypatch.setattr(load_mcp_module("mcp_project_preparation"), "_project_facade_vasp_prepare", prepare)
-    monkeypatch.setattr(load_mcp_module("mcp_project_submission"), "_project_facade_daily_submit", submit)
+    monkeypatch.setattr(load_mcp_module("mcp_project_submission"), "_project_facade_engine_submit", submit)
     return server, args, calls
 
 

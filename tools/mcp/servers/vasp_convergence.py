@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from chem_compute_vasp.daily_inputs import int_or_none as int_or_none
-from chem_compute_vasp.daily_inputs import positive_int as positive_int
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
+from chem_compute_vasp.input_validation import int_or_none as int_or_none
+from chem_compute_vasp.input_validation import positive_int as positive_int
 from chem_compute_vasp.text_output import (
     ionic_stop_check,
     parse_poscar_summary,

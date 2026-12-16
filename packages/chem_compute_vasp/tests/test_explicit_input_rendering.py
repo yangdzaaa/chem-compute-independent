@@ -12,7 +12,7 @@ import pytest
 from chem_compute_vasp import input_compile as renderer
 
 
-def daily_payload() -> dict:
+def explicit_payload() -> dict:
     return {
         "execution_mode": "assist",
         "render_id": "candidate.pt-ni-co.1",
@@ -79,15 +79,15 @@ def daily_payload() -> dict:
 
 
 def render(payload: dict | None = None):
-    request = renderer.VaspDailyInputRenderingRequest.model_validate_json(
-        json.dumps(daily_payload() if payload is None else payload, allow_nan=False)
+    request = renderer.VaspExplicitInputRenderingRequest.model_validate_json(
+        json.dumps(explicit_payload() if payload is None else payload, allow_nan=False)
     )
-    return renderer.render_daily_vasp_input_bundle(request)
+    return renderer.render_explicit_vasp_input_bundle(request)
 
 
 @pytest.mark.parametrize("mode", ["assist", "reproducible"])
-def test_daily_structure_renders_without_research_decisions(mode):
-    payload = daily_payload()
+def test_project_structure_renders_without_research_decisions(mode):
+    payload = explicit_payload()
     payload["execution_mode"] = mode
     receipt = render(payload)
     assert receipt.request.source_refs == payload["source_refs"]
@@ -115,17 +115,17 @@ def test_daily_structure_renders_without_research_decisions(mode):
         "execution_mode",
     ],
 )
-def test_daily_requires_explicit_inputs(field):
-    payload = daily_payload()
+def test_project_requires_explicit_inputs(field):
+    payload = explicit_payload()
     payload.pop(field)
     with pytest.raises(ValueError):
         render(payload)
 
 
-def test_daily_receipt_recovers_and_rejects_content_drift():
+def test_project_receipt_recovers_and_rejects_content_drift():
     receipt = render()
-    digest = renderer.vasp_daily_input_receipt_sha256(receipt)
-    recovered = renderer.restore_daily_vasp_input_bundle(
+    digest = renderer.vasp_explicit_input_receipt_sha256(receipt)
+    recovered = renderer.restore_explicit_vasp_input_bundle(
         json.loads(receipt.model_dump_json()), expected_sha256=digest
     )
     assert recovered == receipt
@@ -135,11 +135,11 @@ def test_daily_receipt_recovers_and_rejects_content_drift():
         changed["rendered_files"][0]["content"].encode()
     ).hexdigest()
     with pytest.raises(ValueError):
-        renderer.restore_daily_vasp_input_bundle(changed, expected_sha256=digest)
+        renderer.restore_explicit_vasp_input_bundle(changed, expected_sha256=digest)
 
 
 def test_annotated_receipt_binds_caller_reasons_and_reference_version():
-    payload = daily_payload()
+    payload = explicit_payload()
     payload["task_family"] = "relax"
     payload["parameter_reasons"] = {
         "ENCUT": "示例沿用前序相同赝势与截断能以便比较能量变化。",
@@ -148,7 +148,7 @@ def test_annotated_receipt_binds_caller_reasons_and_reference_version():
     receipt = render(payload)
     incar = next(item.content for item in receipt.rendered_files if item.relative_path == "INCAR")
     lines = incar.splitlines()
-    assert receipt.schema_version == "chem.compute.vasp.daily-input-rendering.v3"
+    assert receipt.schema_version == "chem.compute.vasp.explicit-input-rendering.v1"
     assert receipt.request.vasp_version == "6.6.1"
     assert any(
         line.startswith("ENCUT = 400 ") and payload["parameter_reasons"]["ENCUT"] in line
@@ -160,59 +160,28 @@ def test_annotated_receipt_binds_caller_reasons_and_reference_version():
     )
     assert not any(line.startswith("# ML_CX ") for line in lines)
     assert (
-        renderer.restore_daily_vasp_input_bundle(
-            receipt, expected_sha256=renderer.vasp_daily_input_receipt_sha256(receipt)
+        renderer.restore_explicit_vasp_input_bundle(
+            receipt, expected_sha256=renderer.vasp_explicit_input_receipt_sha256(receipt)
         )
         == receipt
     )
 
 
-def test_v2_daily_input_replay_matches_historical_digest():
-    request = renderer.VaspDailyInputRenderingRequest.model_validate_json(
-        json.dumps(daily_payload())
-    )
-    receipt = renderer.replay_daily_vasp_input_bundle(
-        request, schema_version="chem.compute.vasp.daily-input-rendering.v2"
-    )
-    incar = next(item for item in receipt.rendered_files if item.relative_path == "INCAR")
-    assert (
-        incar.content_sha256 == "f6553cebc3841c7eb451259c6d7f08794e2d899feef811ffc9b860b477329b07"
-    )
-    digest = "38352bdbed47ba5d99f591b2544e2c0e6312fe9c0652d25e2c67ccc31895ecb1"
-    assert renderer.vasp_daily_input_receipt_sha256(receipt) == digest
-    assert (
-        renderer.restore_daily_vasp_input_bundle(
-            receipt.model_dump(mode="json"), expected_sha256=digest
-        )
-        == receipt
-    )
-
-
-def test_legacy_receipt_restores_original_bytes_and_historical_digest():
+def test_restore_rejects_unknown_rendering_version():
     receipt = render().model_dump(mode="json")
-    receipt["schema_version"] = "chem.compute.vasp.daily-input-rendering.v1"
-    receipt["request"].pop("vasp_version")
-    receipt["request"].pop("parameter_reasons")
-    # Both hashes were captured from v1 before this change.
-    receipt["request_sha256"] = "a8ee7286b99f0b71f96b8890d7f869245d63b16df95d97d9d1613299611ff771"
-    legacy_incar = "EDIFF = 1e-05\nENCUT = 400\nISMEAR = 0\nISPIN = 2\nMAGMOM = 1 2 0 0"
-    incar = next(item for item in receipt["rendered_files"] if item["relative_path"] == "INCAR")
-    incar.update(content=legacy_incar, content_sha256=sha256(legacy_incar.encode()).hexdigest())
-    digest = "4a9e9f9e2f7df0acbc1b3c88a78e4ef04fbbed5a1fe01ef72d1c78038cc660c1"
-    restored = renderer.restore_daily_vasp_input_bundle(receipt, expected_sha256=digest)
-    assert restored.model_dump(mode="json") == receipt
-    assert renderer.vasp_daily_input_receipt_sha256(restored) == digest
-    assert renderer.replay_legacy_daily_vasp_input_bundle(restored.request) == restored
+    receipt["schema_version"] = "withdrawn.v1"
+    with pytest.raises(ValueError, match="schema_version"):
+        renderer.VaspExplicitInputRenderingReceipt.model_validate(receipt)
 
 
 def test_external_digest_rejects_coherent_rewrite():
     receipt = render()
-    changed = daily_payload()
+    changed = explicit_payload()
     changed["incar_tags"]["ENCUT"] = 520
     replacement = render(changed)
     with pytest.raises(ValueError, match="digest"):
-        renderer.restore_daily_vasp_input_bundle(
-            replacement, expected_sha256=renderer.vasp_daily_input_receipt_sha256(receipt)
+        renderer.restore_explicit_vasp_input_bundle(
+            replacement, expected_sha256=renderer.vasp_explicit_input_receipt_sha256(receipt)
         )
 
 
@@ -237,8 +206,8 @@ def test_external_digest_rejects_coherent_rewrite():
         (("decision_context",), {}),
     ],
 )
-def test_invalid_daily_input_is_rejected(path, value):
-    payload = daily_payload()
+def test_invalid_project_input_is_rejected(path, value):
+    payload = explicit_payload()
     target = payload
     for key in path[:-1]:
         target = target[key]
@@ -251,11 +220,11 @@ def test_mutated_nested_model_is_revalidated_at_render_boundary():
     request = render().request.model_copy(deep=True)
     request.coordinate_set.coordinates[0] = (float("nan"), 0, 0)
     with pytest.raises(ValueError):
-        renderer.render_daily_vasp_input_bundle(request)
+        renderer.render_explicit_vasp_input_bundle(request)
 
 
 def test_repeated_element_groups_are_rejected_without_reordering():
-    payload = daily_payload()
+    payload = explicit_payload()
     payload["canonical_structure"]["element_symbols"] = ["Pt", "Ni", "Pt", "O"]
     payload["coordinate_set"]["atom_labels"] = ["Pt", "Ni", "Pt", "O"]
     before = deepcopy(payload)
@@ -302,13 +271,13 @@ def test_recovery_rejects_mutated_receipts(change):
         }[change]
         payload[field] = "scientific" if change == "ceiling" else True
     with pytest.raises(ValueError):
-        renderer.restore_daily_vasp_input_bundle(
-            payload, expected_sha256=renderer.vasp_daily_input_receipt_sha256(receipt)
+        renderer.restore_explicit_vasp_input_bundle(
+            payload, expected_sha256=renderer.vasp_explicit_input_receipt_sha256(receipt)
         )
 
 
-def test_daily_cartesian_coordinates_and_explicit_constraints_are_preserved():
-    payload = daily_payload()
+def test_project_cartesian_coordinates_and_explicit_constraints_are_preserved():
+    payload = explicit_payload()
     payload["coordinate_mode"] = "cartesian"
     payload["coordinate_set"].update(coordinate_system="cartesian", unit="angstrom")
     payload["canonical_structure"]["coordinate_units"] = "angstrom"
@@ -328,7 +297,7 @@ def test_nonfinite_geometry_and_parameters_cannot_be_rendered(value):
         ("kpoints", original.kpoints.model_copy(update={"shift": (value, 0, 0)})),
     ):
         with pytest.raises(ValueError):
-            renderer.render_daily_vasp_input_bundle(original.model_copy(update={field: update}))
+            renderer.render_explicit_vasp_input_bundle(original.model_copy(update={field: update}))
 
 
 def test_receipt_recovers_in_new_source_process(tmp_path):
@@ -336,12 +305,12 @@ def test_receipt_recovers_in_new_source_process(tmp_path):
     script = tmp_path / "restore.py"
     script.write_text(
         "import json,sys\n"
-        "from chem_compute_vasp import restore_daily_vasp_input_bundle, vasp_daily_input_receipt_sha256\n"
+        "from chem_compute_vasp import restore_explicit_vasp_input_bundle, vasp_explicit_input_receipt_sha256\n"
         "payload=json.load(sys.stdin)\n"
-        "receipt=restore_daily_vasp_input_bundle(payload['receipt'],expected_sha256=payload['digest'])\n"
-        "print(vasp_daily_input_receipt_sha256(receipt))\n"
+        "receipt=restore_explicit_vasp_input_bundle(payload['receipt'],expected_sha256=payload['digest'])\n"
+        "print(vasp_explicit_input_receipt_sha256(receipt))\n"
     )
-    digest = renderer.vasp_daily_input_receipt_sha256(receipt)
+    digest = renderer.vasp_explicit_input_receipt_sha256(receipt)
     result = subprocess.run(
         [sys.executable, str(script)],
         input=json.dumps({"receipt": receipt.model_dump(mode="json"), "digest": digest}),

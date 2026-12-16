@@ -6,9 +6,9 @@ import hashlib
 import re
 from pathlib import Path
 
-from chem_compute_vasp.daily_inputs import normalize_task_family as normalize_task_family
-from chem_compute_vasp.daily_inputs import parse_potcar_metadata as parse_potcar_metadata
-from chem_compute_vasp.daily_inputs import positive_int as positive_int
+from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
+from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
+from chem_compute_vasp.input_validation import positive_int as positive_int
 from chem_compute_vasp.text_output import parse_poscar_summary
 from chem_mcp_shared import JsonDict, optional_string
 

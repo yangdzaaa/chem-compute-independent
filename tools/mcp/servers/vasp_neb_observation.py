@@ -24,10 +24,10 @@ from chem_compute_core.transport_observation import (
     TransportPathStatus,
     TransportReceiptStatus,
 )
-from chem_compute_vasp.daily_inputs import (
+from chem_compute_vasp.calculation_analysis import outcar_harmonic_thermochemistry
+from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
-from chem_compute_vasp.daily_science import outcar_harmonic_thermochemistry
 from chem_compute_vasp.neb_barrier_qualification import (
     VaspNebBarrierQualificationRequest,
     qualify_vasp_neb_barrier,

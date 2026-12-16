@@ -92,7 +92,7 @@ def tools():
                 "retains its claim for separate recovery. No retry/recovery, observe/collect, "
                 "staging/download, cancellation/logs, training or scientific approval. Failed "
                 "calls may have local or remote effects; sources, authority, stores and scheduler "
-                "are not one transaction. Daily assist/reproducible modes only."
+                "are not one transaction. Assist/reproducible modes only."
             ),
             input_schema=_schema(),
             handler=ml_train_submit_vasp_state,
@@ -138,7 +138,7 @@ def ml_train_submit_vasp_state(arguments):
         }
 
     if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-        return result(blockers=["ml_state_submission_daily_mode_required"])
+        return result(blockers=["ml_state_submission_requires_assist_or_reproducible"])
     try:
         payload = json.loads(json.dumps(arguments, allow_nan=False))
         if not Draft202012Validator(_schema()).is_valid(payload):

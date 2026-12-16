@@ -108,7 +108,7 @@ def tools():
                 "and hash-pinned replay_request. No current lease or environment write permission needed. Collected files "
                 "remain project-local unless current collected_read_root explicitly admits them within the configured "
                 "evidence root; original materialization evidence scope remains required. "
-                "No transport, tickets, writes, queue changes, reviews, training or scientific qualification. Daily modes "
+                "No transport, tickets, writes, queue changes, reviews, training or scientific qualification. Assist and reproducible modes "
                 "only. Receipt pins do not grant read scope or authenticate issuers; observations are not atomic."
             ),
             input_schema=_schema(),
@@ -132,7 +132,7 @@ def tools():
                 "of OUTCAR, vasprun.xml, CONTCAR and POSCAR with the real VASP directory parser, then recheck all seven "
                 "sources before returning a stable parser package/receipt and hash-pinned replay_request. Top-level "
                 "ok means engineering parsing completed; inspect parser_quality_gate separately. The original "
-                "materialization evidence scope and current collected-file read scope remain required. Daily "
+                "materialization evidence scope and current collected-file read scope remain required. Project "
                 "assist/reproducible only. No current lease, transport, ticket, source writes, queue mutation, "
                 "training, scientific qualification, claim release or capability promotion. Receipt pins do not "
                 "grant read scope or authenticate issuers; observations are not atomic."
@@ -206,7 +206,7 @@ class _MaterializedStateRead:
 
     def run(self, arguments):
         if self.mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE}:
-            return self.result(blockers=["materialized_state_collection_daily_mode_required"])
+            return self.result(blockers=["materialized_state_collection_requires_assist_or_reproducible"])
         try:
             self.payload = json.loads(json.dumps(arguments, allow_nan=False))
             if (
