@@ -373,6 +373,7 @@ def fit_mlp(
     initial_artifact=None,
     initial_sha256=None,
     protected_holdouts=(),
+    dataset_holdout=None,
     trained=None,
     on_trained=None,
 ):
@@ -381,8 +382,10 @@ def fit_mlp(
     stage = "validate_input"
     try:
         spec = FitRequest.model_validate(request)
-        lineage, groups, keys = check_dataset(spec.frames)
         canonical = [(frame, canonical_labels(frame)) for frame in spec.frames]
+        lineage, groups, keys = check_dataset(
+            spec.frames, geometries_in_order=(labels[0] for _, labels in canonical)
+        )
         train = [(frame, labels) for frame, labels in canonical if frame.split == "train"]
         held_out = [(frame, labels) for frame, labels in canonical if frame.split != "train"]
         if trained is not None:
@@ -392,11 +395,27 @@ def fit_mlp(
                 artifact.dataset_sha256 != digest(spec.model_dump(mode="json"))
                 or artifact.previous_model_sha256 != initial_sha256
                 or not trained["training_completed"]
+                or (
+                    dataset_holdout is not None
+                    and (
+                        not dataset_holdout[0] <= set(artifact.held_out_groups)
+                        or not dataset_holdout[1] <= set(artifact.held_out_geometry_sha256)
+                    )
+                )
             ):
                 raise MlpError("mlp_training_checkpoint_binding_mismatch")
             return _finish_fit(trained, held_out, started)
         holdout_groups = {group for frame, _ in held_out for group in frame_groups(frame)}
         holdout_keys = {split_geometry_key(labels[0]) for _, labels in held_out}
+        if dataset_holdout is not None:
+            reserved_groups, reserved_keys = dataset_holdout
+            for frame, labels in train:
+                if any(group in reserved_groups for group in frame_groups(frame)) or (
+                    split_geometry_key(labels[0]) in reserved_keys
+                ):
+                    raise MlpError("mlp_training_overlaps_dataset_holdout", frame.frame_id)
+            holdout_groups.update(reserved_groups)
+            holdout_keys.update(reserved_keys)
         references = spec.atomic_reference_ev
         if references and set(references) != {
             symbol for _, (a, *_) in train for symbol in composition(a)
