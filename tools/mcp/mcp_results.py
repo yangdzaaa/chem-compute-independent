@@ -92,6 +92,8 @@ def mcp_invocation_envelope(
     payload = outcome.get("payload") if call_status == "ok" else None
     envelope["stage_response"] = stage_response_projection(payload)
     envelope["execution_mode"] = execution_mode or outcome.get("execution_mode")
+    if outcome.get("execution_reused"):
+        envelope["execution_reused"] = True
     envelope["run_id"] = run_id or outcome.get("run_id") or f"run.{uuid.uuid4().hex[:16]}"
     if server is not None:
         envelope.update(
@@ -399,6 +401,8 @@ def mcp_success_call_result(
             items = result["items"]
             text_payload["item_count"] = len(items)
             text_payload["reused_count"] = sum(row.get("result_reused", False) for row in items)
+            if reused_execution := sum(row.get("execution_reused", False) for row in items):
+                text_payload["execution_reused_count"] = reused_execution
             if failed_ids := set(result.get("unsuccessful_ids", ())):
                 text_payload["unsuccessful_items"] = [row for row in items if row["id"] in failed_ids]
         # A non-batch partial response keeps its original diagnostic shape.
@@ -442,7 +446,8 @@ def project_local_batch_versions(
     for item in result["items"]:
         body = item.get("result")
         if (item.get("status") == "ok" and item.get("result_status", "ok") == "ok"
-                and item.get("handler_executed") and isinstance(body, dict)):
+                and (item.get("handler_executed") or item.get("execution_reused"))
+                and isinstance(body, dict)):
             try:
                 encoded = json.dumps(
                     [binding, project_roots.get(item["id"]), item["id"], body],

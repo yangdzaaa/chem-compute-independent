@@ -341,6 +341,10 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "type": "boolean", "default": False,
                         "description": "Return content versions for successful items in an eligible local read batch.",
                     },
+                    "reuse_execution": {
+                        "type": "boolean", "default": False,
+                        "description": "With batch, opt into execution reuse for definitions advertising execution_reuse_available. Each item is validated again. Row execution_reused indicates a cache hit.",
+                    },
                     "known_result_versions": {
                         "type": "object", "maxProperties": 100,
                         "propertyNames": {"minLength": 1, "maxLength": 128},

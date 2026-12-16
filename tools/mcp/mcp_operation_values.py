@@ -5,31 +5,86 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar, copy_context
 from pathlib import Path
+from threading import BoundedSemaphore, Event
 from typing import Any
 
 from chem_mcp_shared import JsonDict
 from chem_mcp_shared import local_command_path as resolve_local_command
 from chem_mcp_shared import normalize_remote_target as resolve_remote_target
 
+local_read_check_cancelled = ContextVar("local_read_check_cancelled", default=None)
+local_read_cancelled = ContextVar[Event | None]("local_read_cancelled", default=None)
+_LOCAL_READ_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="chem-read")
+_LOCAL_READ_SLOTS = BoundedSemaphore(16)
 
-def ordered_local_reads(handler, requests, workers):
-    """Bound queued snapshots and keep a separate authorization context per item."""
+
+def ordered_local_reads(handler, requests, workers, *, shared_pool=False):
+    """Keep a separate authorization context per item and return in input order."""
     if type(workers) is not int or not 1 <= workers <= 8:
         raise ValueError("invalid_local_worker_count")
-    if workers == 1:
-        yield from map(handler, requests)
+    if not shared_pool:
+        if workers == 1:
+            yield from map(handler, requests)
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="chem-read") as pool:
+                yield from _ordered_pool_reads(pool, handler, requests, workers)
         return
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="chem-read") as pool:
-        pending = deque()
+    yield from _ordered_pool_reads(
+        _LOCAL_READ_POOL, handler, requests, workers, slots=_LOCAL_READ_SLOTS,
+        check=local_read_check_cancelled.get(),
+    )
+
+
+def _ordered_pool_reads(pool, handler, requests, workers, *, slots=None, check=None):
+    pending = deque()
+    cancelled = Event() if check is not None else None
+
+    def completed():
+        future = pending[0]
+        if check is not None:
+            while not future.done():
+                check()
+                wait((future,), timeout=0.05)
+            check()
+        pending.popleft()
+        return future.result()
+
+    try:
         for request in requests:
             if len(pending) == workers:
-                yield pending.popleft().result()
-            pending.append(pool.submit(copy_context().run, handler, request))
+                yield completed()
+            if check is not None:
+                check()
+            while slots is not None and not slots.acquire(timeout=0.05):
+                if check is not None:
+                    check()
+            try:
+                if check is not None:
+                    check()
+                context = copy_context()
+                if cancelled is not None:
+                    context.run(local_read_cancelled.set, cancelled)
+                future = pool.submit(context.run, handler, request)
+            except BaseException:
+                if slots is not None:
+                    slots.release()
+                raise
+            if slots is not None:
+                future.add_done_callback(lambda _: slots.release())
+            pending.append(future)
         while pending:
-            yield pending.popleft().result()
+            yield completed()
+    finally:
+        # Stop submitting after cancellation. Let entered handlers finish
+        # their own cleanup, without touching work in other requests.
+        if cancelled is not None:
+            cancelled.set()
+        for future in pending:
+            future.cancel()
+        wait(pending)
 
 
 def parse_marker(stdout: str, marker: str) -> str | None:
