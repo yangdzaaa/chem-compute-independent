@@ -780,7 +780,7 @@ def _direction(request, result, corrections):
     return report
 
 
-def _parse_relaxation(out, digest, ts, check_frame):
+def _parse_relaxation(out, ts, check_frame):
     import numpy as np
     from chem_compute_core.log_stream import scan_text_log
     from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
@@ -818,6 +818,8 @@ def _parse_relaxation(out, digest, ts, check_frame):
             if re.match(r"^\s*vasp\.\d", line, re.I) and (cycles or rows):
                 raise ValueError("changed_or_concatenated_outcar")
             if (iteration := ElectronicCycleTracker.ITERATION.search(line)) and int(iteration[2]) == 1:
+                if int(iteration[1]) != cycles + 1:
+                    raise ValueError("nonconsecutive_ionic_iterations")
                 if cycles:
                     finish_frame()
                 cycles += 1
@@ -858,7 +860,7 @@ def _parse_relaxation(out, digest, ts, check_frame):
 
     source = scan_text_log(out, consume)
     summary = snapshot()
-    if source["source_sha256"] != digest or not source["source_unchanged"] or summary["run_header_count"] > 1:
+    if not source["source_unchanged"] or summary["run_header_count"] > 1:
         raise ValueError("changed_or_concatenated_outcar")
     if (not terminated or source["truncated"] or summary["error_markers"]
             or not summary["electronic_cycles"]["all_cycles_converged"]):
@@ -868,7 +870,8 @@ def _parse_relaxation(out, digest, ts, check_frame):
     finish_frame()
     return dict(start=start, end=last.tolist(), initial=initial, final=energy,
                 forces=values[:, 3:].tolist(), frames=frames, converged=converged,
-                effective_settings=effective_settings)
+                effective_settings=effective_settings, outcar_sha256=source["source_sha256"],
+                outcar_size_bytes=source["consumed_bytes"])
 
 
 def _mobile_force(forces, mask, cell):
@@ -899,8 +902,12 @@ def _downhill(report, spec, images, peak, mask, energies):
     root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
     if spec.get("reuse_observations") and root:
         folder = Path(root)/"neb-relaxations"
-        folder.mkdir(parents=True, exist_ok=True)
-        cache = folder, "downhill-v4"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if not folder.is_symlink():
+                cache = folder, "downhill-v5"
+        except OSError:
+            pass
 
     ts = images[peak]
     tol = spec["distance_tolerance_angstrom"]
@@ -961,14 +968,15 @@ def _downhill(report, spec, images, peak, mask, energies):
                     if file == "POSCAR":
                         check_frame(atoms.positions, previous)
                 out = directory/"OUTCAR"
+                if out.is_symlink() or not out.is_file():
+                    raise ValueError("missing_or_invalid:OUTCAR")
                 stat = out.stat()
                 stamps = {"OUTCAR": (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)}
-                with out.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                key = [digest, ts.numbers.tolist(), ts.positions.tolist(), ts.cell.array.tolist(), mask]
+                key = [str(out), stat.st_dev, stamps, ts.numbers.tolist(),
+                       ts.positions.tolist(), ts.cell.array.tolist(), mask]
                 data, reused = replay_observation(
                     directory, key, cache, stamps,
-                    partial(_parse_relaxation, out, digest, ts, check_frame))
+                    partial(_parse_relaxation, out, ts, check_frame))
                 for tag, actual in data["effective_settings"].items():
                     expected = tags.get(tag, "2" if tag == "ISIF" else None)
                     if tag == "ICHARG" and int(actual) not in {0, 1, 2}:
@@ -984,7 +992,8 @@ def _downhill(report, spec, images, peak, mask, energies):
                 energy = data["final"]
                 previous, previous_energy = atoms.positions, energy
                 force = _mobile_force(data["forces"], mask, ts.cell)
-                rows.append(dict(outcar_sha256=digest, frames=data["frames"], reused=reused,
+                rows.append(dict(outcar_sha256=data["outcar_sha256"], frames=data["frames"], reused=reused,
+                                 outcar_bytes_read=0 if reused else data["outcar_size_bytes"],
                                  initial_toten_ev=data["initial"], final_toten_ev=energy,
                                  effective_settings=data["effective_settings"], max_force_ev_ang=force,
                                  threshold_ev_ang=threshold))
