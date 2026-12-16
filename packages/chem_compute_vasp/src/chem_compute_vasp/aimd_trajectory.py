@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from typing import Any, TextIO
@@ -14,6 +15,15 @@ from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.diagnostic_trends import analyze_md_temperature
 from chem_compute_vasp.input_validation import int_or_none, last_finite_record_float
 from chem_compute_vasp.text_output import stream_outcar_summary
+
+
+@dataclass(frozen=True)
+class XdatcarCoverage:
+    count: int = 0
+    complete: bool = False
+    starts_at_one_and_sequential: bool = False
+    first_marker: int | None = None
+    uniform_marker_stride: int | None = None
 
 
 def parse_poscar_counts(line: str) -> list[int] | None:
@@ -38,7 +48,7 @@ def parse_aimd_result(workdir: Path, *, window: int | None = None) -> JsonDict:
     outcar = workdir / "OUTCAR"
     input_path = workdir / "INCAR"
     incar = incar_values(input_path.read_text()) if input_path.is_file() else {}
-    frame_evidence = (0, True)
+    frame_evidence = XdatcarCoverage()
     steps = []
     if xdatcar.is_file():
         with xdatcar.open(errors="replace") as stream:
@@ -61,9 +71,9 @@ def analyze_collected_aimd(workdir: Path, incar: dict[str, Any], contents: dict[
                        nsw if nsw and nsw > 0 else None, outcar)
 
 
-def _review(workdir: Path, incar: dict[str, str], frame_evidence: tuple[int, bool],
+def _review(workdir: Path, incar: dict[str, str], frame_evidence: XdatcarCoverage,
             md_steps: list[JsonDict], window: int | None, outcar: JsonDict | None) -> JsonDict:
-    xdat_steps, broken = frame_evidence
+    xdat_steps = frame_evidence.count
     temperatures = [step["temperature"] for step in md_steps if step.get("temperature") is not None]
     energies = [step["energy"] for step in md_steps if step.get("energy") is not None]
     blockers = []
@@ -74,11 +84,28 @@ def _review(workdir: Path, incar: dict[str, str], frame_evidence: tuple[int, boo
     if len(md_steps) != int_or_none(incar.get("NSW")):
         blockers.append("md_step_count_unverified")
     stride = int_or_none(incar.get("NBLOCK", "1"))
-    trajectory_broken = broken or not stride or stride < 1 or xdat_steps != len(md_steps) // stride
+    trajectory_broken = (not frame_evidence.complete or not stride or stride < 1
+                         or xdat_steps != len(md_steps) // stride)
     if trajectory_broken:
         blockers.append("incomplete_trajectory")
     dt = _number(incar.get("POTIM"))
     segments = {}
+    handoff = {}
+    if not trajectory_broken and not blockers and dt is not None and dt > 0 and stride:
+        scale = None
+        if frame_evidence.starts_at_one_and_sequential:
+            scale = stride
+        elif (frame_evidence.first_marker == stride and
+              frame_evidence.uniform_marker_stride in {None, stride}):
+            scale = 1
+        if scale is None:
+            blockers.append("xdatcar_configurations_cannot_be_bound_to_ionic_steps")
+        else:
+            handoff = {
+                "format": "vasp_xdatcar", "first_native_step": stride,
+                "step_interval": stride, "timestep_fs": dt, "xdatcar_step_scale": scale,
+                "expected_last_step": xdat_steps * stride,
+            }
     continuous = "md_step_discontinuity" not in blockers
     if window:
         if dt is None or not 0 < dt < math.inf or incar.get("IBRION") != "0":
@@ -102,6 +129,7 @@ def _review(workdir: Path, incar: dict[str, str], frame_evidence: tuple[int, boo
                 segments["temperature_crosscheck"] = cross
     return {
         **segments,
+        **({"trajectory_segment_parameters": handoff} if handoff and not blockers else {}),
         "status": "partial" if blockers else "ok",
         "blockers": blockers,
         "ensemble_equilibration_verified": False,
@@ -160,31 +188,44 @@ def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonD
     return rows
 
 
-def _trajectory_frames(handle: TextIO) -> tuple[int, bool]:
+def _trajectory_frames(handle: TextIO) -> XdatcarCoverage:
     header = [handle.readline() for _ in range(6)]
     counts = parse_poscar_counts(header[5]) or parse_poscar_counts(handle.readline())
     if not counts:
-        return 0, True
+        return XdatcarCoverage()
     atoms = sum(counts)
     count = 0
     last_configuration = 0
+    first_configuration = None
+    interval = None
+    regular = True
     for line in handle:
         match = re.fullmatch(r"\s*Direct\s+configuration=\s*(\d+)\s*", line, re.I)
         if not match:
             continue
         configuration = int(match[1])
         if configuration <= last_configuration:
-            return count, True
+            return XdatcarCoverage(count=count)
+        if count == 0:
+            first_configuration = configuration
+        elif count == 1:
+            interval = configuration - last_configuration
+        else:
+            regular &= configuration - last_configuration == interval
         last_configuration = configuration
         for _ in range(atoms):
             tokens = handle.readline().split()
             try:
                 if len(tokens) < 3 or not all(math.isfinite(float(x)) for x in tokens[:3]):
-                    return count, True
+                    return XdatcarCoverage(count=count)
             except ValueError:
-                return count, True
+                return XdatcarCoverage(count=count)
         count += 1
-    return count, not count
+    return XdatcarCoverage(
+        count=count, complete=count > 0, first_marker=first_configuration,
+        starts_at_one_and_sequential=first_configuration == 1 and regular and interval in {1, None},
+        uniform_marker_stride=interval if regular else 0,
+    )
 
 
 def _oszicar_steps(stream: TextIO) -> list[JsonDict]:

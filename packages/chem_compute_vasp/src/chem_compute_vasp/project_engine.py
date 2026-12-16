@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -154,6 +155,20 @@ def _defect_charge_evidence(contents: dict[str, bytes], spec: dict[str, Any],
             "expected_nelect": expected, "potential_datasets": datasets}
 
 
+def _parent_geometry(contents: dict[str, bytes], spec: dict[str, Any]) -> dict[str, Any]:
+    expected = spec.get("vasp_parent_geometry")
+    if expected is None:
+        return {}
+    if (not isinstance(expected, dict) or set(expected) != {"sha256", "bytes"}
+            or not isinstance(expected["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", expected["sha256"])
+            or type(expected["bytes"]) is not int or expected["bytes"] <= 0):
+        raise ValueError("vasp_parent_geometry_requires_output_sha256_and_bytes")
+    raw = contents["POSCAR"]
+    if len(raw) != expected["bytes"] or hashlib.sha256(raw).hexdigest() != expected["sha256"]:
+        raise ValueError("vasp_parent_geometry_poscar_bytes_mismatch")
+    return {"child_input": "POSCAR", **expected}
+
+
 def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, structure: Any,
                        kpoints: Any, family: str) -> dict[str, Any]:
     spec = arguments.get("scientific_spec") or {}
@@ -223,9 +238,12 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
         "task_family": family, "blockers": blockers, "qualification_ceiling": "not_qualified",
     }
     incar = prepared.get("incar_tags") or {}
+    if prepared.get("parent_geometry"):
+        result["parent_geometry"] = prepared["parent_geometry"]
     if not contents.get("OUTCAR"):
         blockers.append("specialized_verified_outcar_bytes_unavailable")
-    elif (not summary["completed"] or summary.get("truncated") or summary["error_markers"]):
+    elif (not summary["completed"] or summary.get("truncated") or summary["error_markers"]
+          or summary["run_header_count"] > 1):
         blockers.append("specialized_output_incomplete")
     elif not summary["electronic_cycles"]["all_cycles_converged"]:
         blockers.append("specialized_electronic_cycles_unverified")
@@ -252,6 +270,27 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
     if family in _RELAXATION_FAMILIES:
         if not contents.get("CONTCAR"):
             blockers.append("collected_final_geometry_unavailable")
+        elif contents.get("POSCAR") and contents.get("OUTCAR"):
+            from chem_compute_vasp.calculation_analysis import (
+                _check_relaxation_geometry,
+                compare_geometry_text,
+            )
+
+            step = dict(summary.get("final_ionic_step") or {})
+            if not step.get("force_table_is_final") or not step.get("force_table_complete"):
+                blockers.append("final_geometry_force_frame_unavailable")
+            else:
+                initial, final = (contents[name].decode("utf-8") for name in ("POSCAR", "CONTCAR"))
+                variable_cell = incar.get("ISIF") in {3, 4, 5, 6, 7, 8}
+                geometry = compare_geometry_text(initial, final, {}, allow_cell_change=variable_cell)
+                blockers.extend(geometry["blockers"])
+                blockers.extend(_check_relaxation_geometry(step, initial, final, allow_cell_change=variable_cell))
+                result["final_geometry"] = {key: step.get(key) for key in (
+                    "ionic_iteration", "input_geometry_matches", "input_cell_matches", "cell_source",
+                    "max_position_delta_ang",
+                )}
+        else:
+            blockers.append("collected_force_frame_or_prepared_poscar_unavailable")
         if "EDIFFG" in incar and contents.get("OUTCAR"):
             stop = ionic_stop_check(float(incar["EDIFFG"]), summary["ionic_stop"], summary)
             result["ionic_stop"] = stop
@@ -260,6 +299,15 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
             blockers.append("recorded_ionic_stop_unavailable")
         if family == "dimer":
             result["next_scientific_step"] = "Match a TS frequency calculation to the final saddle geometry."
+        if not blockers:
+            final_bytes = contents["CONTCAR"]
+            result["frequency_child_source"] = {
+                "artifact_name": "CONTCAR",
+                "task_family": "ts_frequency" if family == "dimer" else "frequency",
+                "vasp_parent_geometry": {
+                    "sha256": hashlib.sha256(final_bytes).hexdigest(), "bytes": len(final_bytes),
+                },
+            }
     if family in _FREQUENCY_FAMILIES and contents.get("OUTCAR"):
         mode_count = summary["frequency_mode_count"]
         imaginary_count = summary["frequency_imaginary_mode_count"]
@@ -281,6 +329,16 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
         trajectory = analyze_collected_aimd(workdir, incar, contents, summary)
         result["trajectory"] = trajectory
         blockers.extend(trajectory["blockers"])
+        if not blockers and trajectory.get("trajectory_segment_parameters"):
+            result["trajectory_handoff"] = {
+                "segment": {
+                    **trajectory["trajectory_segment_parameters"],
+                    "path": str(workdir / "XDATCAR"), "thermo_path": str(workdir / "OSZICAR"),
+                    "log_path": str(workdir / "OUTCAR"),
+                },
+                "source_sha256": {name: hashlib.sha256(contents[name]).hexdigest()
+                                  for name in ("XDATCAR", "OSZICAR", "OUTCAR")},
+            }
     result["status"] = "partial" if blockers else "observed"
     return result
 
@@ -288,7 +346,7 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
 class VaspProjectEngine(NativeProjectEngine):
     engine_id = "vasp"
     adapter_version = "chem.compute.vasp.native-project.v1"
-    analysis_version = "vasp.output.real_directory.v2.native-method.v2"
+    analysis_version = "vasp.output.real_directory.v2.native-method.v3"
     analysis_reads_bytes = True
     analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {
@@ -358,12 +416,22 @@ class VaspProjectEngine(NativeProjectEngine):
         if conflicts:
             blockers.append("vasp_prepared_input_conflicts_with_output:" + ",".join(sorted(conflicts)))
         parent_inputs = _electronic_inputs(contents, arguments, incar, structure, kpoints, family)
-        charge_evidence = (_defect_charge_evidence(contents, arguments.get("scientific_spec") or {}, incar, structure)
+        scientific_spec = arguments.get("scientific_spec") or {}
+        parent_geometry = _parent_geometry(contents, scientific_spec)
+        charge_evidence = (_defect_charge_evidence(contents, scientific_spec, incar, structure)
                            if family == "defect" else {})
         method_errors = _native_method_blockers(family, incar, structure, arguments)
         expected_modes = None
-        if family in _FREQUENCY_FAMILIES and structure.selective_dynamics is None:
-            expected_modes = 3 * len(structure.structure)
+        if family in _FREQUENCY_FAMILIES:
+            if structure.selective_dynamics is None:
+                expected_modes = 3 * len(structure.structure)
+            declared_modes = scientific_spec.get("expected_frequency_modes")
+            if declared_modes is not None:
+                if (type(declared_modes) is not int or not 1 <= declared_modes <= 3 * len(structure.structure)
+                        or (expected_modes is not None and declared_modes != expected_modes)):
+                    method_errors.append("frequency_expected_mode_count_inconsistent_with_structure")
+                else:
+                    expected_modes = declared_modes
         checker = None
         if family in _RELAXATION_FAMILIES:
             checker = check_relax
@@ -386,6 +454,7 @@ class VaspProjectEngine(NativeProjectEngine):
                 "prepared_task_family": family,
                 "expected_frequency_modes": expected_modes,
                 "parent_artifact_inputs": parent_inputs,
+                "parent_geometry": parent_geometry,
                 "defect_charge_evidence": charge_evidence,
                 "species": structure.site_symbols, "incar_tags": dict(incar),
                 "kpoints_style": str(kpoints.style),
@@ -529,17 +598,23 @@ class VaspProjectEngine(NativeProjectEngine):
         package = parse_vasp_real_output_directory(VaspRealOutputDirectoryRequest(
             task_id=arguments["task_id"], run_label=workdir.name, output_directory=str(workdir)), contents=contents)
         payload = package.model_dump(mode="json")
-        summary = stream_outcar_summary(workdir / "OUTCAR", poscar_path=workdir / "POSCAR", contents=contents.get("OUTCAR"))
+        family = _project_family(arguments)
+        summary = stream_outcar_summary(
+            workdir / "OUTCAR", poscar_path=workdir / "POSCAR", contents=contents.get("OUTCAR"),
+            capture_relaxation_step=family in _RELAXATION_FAMILIES and bool(contents.get("OUTCAR")),
+        )
         analysis = {"energy_ev": summary.get("total_energy_ev"),
             "max_force_ev_per_ang": summary.get("max_force_ev_per_ang"), "outcar_summary": summary,
             "convergence": payload["parsed_result"]["data"].get("convergence_summary"),
             "scientific_warnings": list(payload.get("parser_quality_gate", {}).get("blockers") or []),
             "qualification_ceiling": "not_qualified"}
-        family = _project_family(arguments)
         if family not in {"static", "band", "dos", "charge_post", "bader", "elf", "locpot"}:
             prepared = (arguments.get("_project_preparation_plan") or {}).get("check", {})
             analysis["specialized_observation"] = _native_method_observation(
                 workdir, family, prepared, summary, contents)
+        if step := summary.get("final_ionic_step"):
+            step.pop("positions_ang", None)
+            step.pop("input_positions_direct", None)
         geometry = workdir / "CONTCAR"
         structures = ([{"role": "observed", "format": "vasp", "source_name": "CONTCAR",
                         "data": contents["CONTCAR"].decode("utf-8") if "CONTCAR" in contents else geometry.read_text(encoding="utf-8")}]

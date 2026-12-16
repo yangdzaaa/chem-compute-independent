@@ -156,6 +156,37 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         wrong_method = analyze_dfpt()
         assert "effective_setting_mismatch:IBRION" in wrong_method["blockers"]
 
+        cell_relax = project_root / "03_计算" / "cell_relax_01"
+        final_geometry = POSCAR.replace("4 0 0", "4.1 0 0").replace("Direct\n0 0 0", "Direct\n0.1 0 0")
+        outcar_relax = (
+            "vasp.6.4\nENCUT = 400\nIBRION = 2\nISIF = 3\n"
+            "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "direct lattice vectors     reciprocal lattice vectors\n4.1 0 0\n0 4 0\n0 0 4\n"
+            "POSITION TOTAL-FORCE (eV/Angst)\n--------\n0.41 0 0 0.01 0 0\n--------\n"
+            "FREE ENERGIE OF THE ION-ELECTRON SYSTEM\nfree energy TOTEN = -1.0 eV\n"
+            "reached required accuracy\n" + footer
+        )
+        (cell_relax / "OUTCAR").write_text(outcar_relax)
+        (cell_relax / "OSZICAR").write_text(" 1 F= -1.0 E0= -1.0 d E = 0.0\n")
+        contcar = cell_relax / "CONTCAR"
+        contcar.write_text(final_geometry.replace("4.1 0 0", "4.2 0 0"))
+        artifacts = ["OUTCAR", "CONTCAR", "OSZICAR"]
+        wrong_cell = collect_and_analyze("cell_relax", artifacts)
+        assert "relaxation_final_force_cell_mismatch" in wrong_cell["blockers"]
+        assert "frequency_child_source" not in wrong_cell
+        contcar.write_text(final_geometry)
+        optimized = collect_and_analyze("cell_relax", artifacts)
+        assert optimized["status"] == "observed", optimized["blockers"]
+        child_options = {"task_family": "frequency", "input_path": str(contcar),
+                         "scientific_spec": optimized["frequency_child_source"]}
+        (source / "dfpt" / "INCAR").write_text("ENCUT=400\nNSW=1\nIBRION=5\nNFREE=2\nPOTIM=0.01\n")
+        child = prepare("frequency-child", source / "dfpt", **child_options)
+        assert child["status"] == "prepared", child.get("blockers")
+        assert child["parent_geometry"]["sha256"] == optimized["frequency_child_source"]["vasp_parent_geometry"]["sha256"]
+        contcar.write_text(final_geometry.replace("0.1 0 0", "0.2 0 0"))
+        rejected = prepare("frequency-stale-parent", source / "dfpt", **child_options)
+        assert "vasp_parent_geometry_poscar_bytes_mismatch" in rejected["blockers"]
+
         aimd = project_root / "03_计算" / "aimd_01"
         xdat = POSCAR.removesuffix("Direct\n0 0 0\n") + "".join(
             f"Direct configuration= {i}\n0 0 0\n" for i in range(1, 6))
@@ -167,14 +198,30 @@ def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
         (aimd / "OUTCAR").write_text(md_out + footer)
         artifacts = ["OUTCAR", "OSZICAR", "XDATCAR"]
         (aimd / "XDATCAR").write_text(xdat.replace("configuration= 4", "configuration= 3"))
-        trajectory = collect_and_analyze("aimd", artifacts)["trajectory"]
-        assert "incomplete_trajectory" in trajectory["blockers"]
+        damaged = collect_and_analyze("aimd", artifacts)
+        assert "incomplete_trajectory" in damaged["trajectory"]["blockers"]
+        assert "trajectory_handoff" not in damaged
         (aimd / "XDATCAR").write_text(xdat)
-        trajectory = collect_and_analyze("aimd", artifacts)["trajectory"]
+        sampled = collect_and_analyze("aimd", artifacts)
+        trajectory = sampled["trajectory"]
         assert trajectory["status"] == "ok"
         assert trajectory["segments"][0]["energy_slope_ev_ps"] == pytest.approx(1)
         assert trajectory["temperature_crosscheck"]["status"] == "consistent"
         assert not trajectory["ensemble_equilibration_verified"]
+        handoff = sampled["trajectory_handoff"]
+        assert handoff["source_sha256"] == {
+            name: hashlib.sha256((aimd / name).read_bytes()).hexdigest() for name in artifacts
+        }
+        # Test-only integration with the independent trajectory consumer.
+        from chem_compute_md.aimd_trajectory import get_aimd_frame, ingest_aimd_trajectory
+
+        store = evidence / "aimd.sqlite"
+        source_segment = {**handoff["segment"], "source_kind": "synthetic"}
+        imported = ingest_aimd_trajectory(store, [source_segment])
+        assert imported["frame_count"] == 5, imported
+        frame = get_aimd_frame(store, 5)
+        assert frame["thermo"]["temperature_k"] == 305
+        assert frame["time_fs"] == 5
     finally:
         process.kill()
         process.wait()

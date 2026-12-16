@@ -554,6 +554,8 @@ def vasp_family_result(
     files = {path.name: path for path in workdir.iterdir()} if workdir.exists() else {}
     if requested in SPECIAL_METHODS:
         result = method_evidence(requested, incar, files, mode, options or {})
+    elif family == "neb":
+        result = check_neb(workdir, incar, files, diagnosis, mode, options=options)
     else:
         result = TASK_FAMILY_CHECKS[family](workdir, incar, files, diagnosis, mode)
     if requested in {"ci_neb", "cineb"} and incar.get("LCLIMB", "").strip(".").upper() not in {"T", "TRUE"}:
@@ -562,7 +564,8 @@ def vasp_family_result(
         saddle = {"status": "blocked", "blockers": [], "images": [], "can_promote_to_success": False}
         result["details"]["saddle"] = saddle
         try:
-            _review_saddle(workdir, family, incar, mode, options, saddle)
+            _review_saddle(workdir, family, incar, mode, options, saddle,
+                           image_observations=result["details"].get("image_observations", {}))
         except (ValueError, OSError, IndexError, KeyError, TypeError, RuntimeError, StopIteration) as exc:
             saddle["blockers"].append(str(exc) or "incomplete_saddle_evidence")
             saddle["recovery"] = "Restore the identified image or rerun matching vib at the final saddle geometry."
@@ -602,6 +605,20 @@ def vasp_family_result(
     if (mode != "preflight" and family in SPECIAL_METHODS | {"soc_magnetism", "phonon", "hybrid", "defect"}
             and (workdir / "OUTCAR").is_file()):
         _compare_method_settings(workdir / "OUTCAR", incar, result)
+        if options and "interface_readback" in options:
+            from chem_compute_vasp.interface_readback import interface_readback
+
+            if family in {"explicit_water", "implicit_solvent", "electric_field", "constant_potential"}:
+                try:
+                    report = interface_readback(
+                        workdir / "OUTCAR", family, incar, result["details"]["effective_settings"],
+                        expected_sha256=result["details"]["source_sha256"],
+                        potential_tolerance_ev=options["interface_readback"].get("potential_tolerance_ev"),
+                    )
+                    result["details"]["interface_readback"] = report
+                    result["blockers"].extend(report["blockers"])
+                except (KeyError, OSError, ValueError) as exc:
+                    result["blockers"].append(str(exc) or "interface_readback_unavailable")
         if family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
             from chem_compute_vasp.magnetic_observation import final_spinor_moment
 
@@ -681,7 +698,10 @@ def parse_incar_text(text: str) -> dict[str, str]:
     return incar_values(text)
 
 
-def _review_saddle(root, family, tags, mode, options, report):
+def _review_saddle(root, family, tags, mode, options, report, *, image_observations):
+    import hashlib
+    from io import StringIO
+
     import numpy as np
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
@@ -711,7 +731,10 @@ def _review_saddle(root, family, tags, mode, options, report):
         filename = "CONTCAR" if internal and mode != "preflight" else "POSCAR"
         if not (directory / filename).is_file():
             raise ValueError("missing_" + filename.lower() + ":" + label)
-        atoms = read_vasp(directory / filename)
+        if (directory / filename).is_symlink():
+            raise ValueError("symlink_path_geometry:" + label)
+        geometry = (directory / filename).read_bytes()
+        atoms = read_vasp(StringIO(geometry.decode("utf-8")))
         if geometries and (not np.array_equal(atoms.numbers, geometries[0].numbers)
                            or not np.allclose(atoms.cell, geometries[0].cell, atol=1e-6, rtol=0)):
             raise ValueError("cell_or_index_mapping_mismatch:" + label)
@@ -727,6 +750,16 @@ def _review_saddle(root, family, tags, mode, options, report):
         out = directory / "OUTCAR"
         if not out.is_file():
             raise ValueError("missing_outcar:" + label)
+        if internal and label in image_observations:
+            observation = image_observations[label]
+            if observation["status"] != "ok":
+                raise ValueError("image_convergence_unverified:" + label)
+            if hashlib.sha256(geometry).hexdigest() != observation["verified_contcar_sha256"]:
+                raise ValueError("image_geometry_changed_after_review:" + label)
+            energies.append(observation["final_toten_ev"])
+            row.update(energy_ev=energies[-1], outcar_sha256=observation["outcar_sha256"],
+                       max_force_ev_ang=observation["max_force_ev_per_ang"])
+            continue
         summary = stream_outcar_summary(out)
         tail = read_campaign_outcar_tail(out, 2_000_000)
         cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", tail)[-1]
@@ -804,39 +837,60 @@ def _review_saddle(root, family, tags, mode, options, report):
 
 
 def check_neb(
-    workdir: Path, incar: dict[str, str], _files: dict[str, Path], _diagnosis: JsonDict, _mode: str
+    workdir: Path, incar: dict[str, str], _files: dict[str, Path], _diagnosis: JsonDict, _mode: str,
+    *, options: JsonDict | None = None,
 ) -> JsonDict:
-    image_dirs = sorted(
-        (
-            path
-            for path in workdir.glob("*")
-            if path.is_dir() and re.fullmatch(r"\d{2,}", path.name)
-        ),
-        key=lambda path: int(path.name),
-    )
+    from concurrent.futures import ThreadPoolExecutor
+
+    from chem_compute_vasp.neb_image_review import image_review_cache, image_sequence, review_image
+
+    options = options or {}
     blockers = []
     warnings = []
+    missing, unexpected = [], []
+    try:
+        indexed, missing, unexpected = image_sequence(workdir, incar.get("IMAGES"))
+    except (OSError, ValueError) as exc:
+        indexed = {}
+        blockers.append(str(exc))
+    image_dirs = list(indexed.values())
     if len(image_dirs) < 3:
         blockers.append("neb_requires_endpoint_and_image_directories")
     if "IMAGES" not in incar:
         blockers.append("incar_missing_images")
-    elif str(len(image_dirs) - 2) != incar["IMAGES"] or any(
-        int(path.name) != index for index, path in enumerate(image_dirs)
-    ):
+    elif not image_dirs or missing or unexpected:
         blockers.append("neb_image_count_or_sequence_mismatch")
-    converged, retry = [], []
+    converged, observed = [], {}
+    internal_limit = int(incar["IMAGES"]) if indexed else 0
+    retry = [f"{index:02d}" for index in missing if 0 < index <= internal_limit]
     if _mode != "preflight":
-        from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
-
-        for path in image_dirs[1:-1]:
-            output = path / "OUTCAR"
-            summary = stream_outcar_summary(output) if output.is_file() else {}
-            tail = read_campaign_outcar_tail(output, 2_000_000) if summary else ""
-            cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", tail)[-1].lower()
-            if (not summary.get("completed") or summary.get("error_markers")
-                    or "reached required accuracy" not in cycle
-                    or not summary["electronic_cycles"]["all_cycles_converged"]
-                    or "toten" not in cycle or summary["total_energy_ev"] is None):
+        cache = image_review_cache(options.get("reuse_observations", False))
+        internal = [path for index, path in indexed.items() if 0 < index <= internal_limit]
+        workers = options.get("workers", 1)
+        if workers > 1 and len(internal) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                reviews = list(pool.map(lambda path: review_image(path, cache=cache), internal))
+        else:
+            reviews = [review_image(path, cache=cache) for path in internal]
+        for path, review in zip(internal, reviews, strict=True):
+            executed = review.get("effective_settings", {})
+            matching = {}
+            for key in sorted(executed.keys() & incar.keys()):
+                intended, observed_value = incar[key], executed[key]
+                try:
+                    matching[key] = math.isclose(float(intended), float(observed_value), rel_tol=1e-6, abs_tol=1e-8)
+                except ValueError:
+                    left, right = (part.strip(".").upper() for part in (intended, observed_value))
+                    flags = {"TRUE": "T", "FALSE": "F"}
+                    matching[key] = flags.get(left, left) == flags.get(right, right)
+            review["not_echoed"] = sorted(
+                ({"IMAGES", "ISIF", "IBRION", "SPRING", "LCLIMB", "ENCUT", "NELECT"} & incar.keys()) - executed.keys()
+            )
+            conflicts = ["executed_setting_mismatch:" + key for key, match in matching.items() if not match]
+            if conflicts:
+                review = {**review, "status": "needs_attention", "blockers": [*review["blockers"], *conflicts]}
+            observed[path.name] = review
+            if review["status"] != "ok":
                 retry.append(path.name)
                 blockers.append(f"neb_image_incomplete_or_unconverged:{path.name}")
             else:
@@ -854,7 +908,10 @@ def check_neb(
             "image_dirs": [path.name for path in image_dirs],
             "outcar_ready_images": outcar_ready,
             "converged_internal_images": converged,
-            "retry_internal_images": retry,
+            "retry_internal_images": sorted(retry),
+            "missing_image_dirs": [f"{index:02d}" for index in missing],
+            "unexpected_image_dirs": unexpected,
+            "image_observations": observed,
             "missing_poscar_images": missing_poscar,
             "ibrion": incar.get("IBRION"),
             "images": incar.get("IMAGES"),
@@ -1350,8 +1407,10 @@ def method_evidence(
         blockers.append("method_outcar_missing")
         return result
     summary = stream_outcar_summary(out)
-    details.update(normal_termination=summary.get("completed"), energy_ev=summary.get("total_energy_ev"))
-    if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
+    details.update(normal_termination=summary.get("completed"), energy_ev=summary.get("total_energy_ev"),
+                   source_sha256=summary["source_sha256"])
+    if (not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached")
+            or summary["run_header_count"] > 1 or summary["truncated"] or not summary["source_unchanged"]):
         blockers.append("method_outcar_incomplete_or_failed")
         return result
     if family not in {"gw", "bse", "wannier90", "optics"}:

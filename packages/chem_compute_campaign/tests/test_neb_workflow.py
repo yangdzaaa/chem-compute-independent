@@ -186,7 +186,7 @@ def test_neb_submit_without_scheduler_acceptance_never_completes(tmp_path):
 
 
 @pytest.mark.parametrize("relative_local_dir", [False, True])
-@pytest.mark.parametrize("collected_input_mutation", [None, "neb-path.json", "01/POSCAR"])
+@pytest.mark.parametrize("collected_input_mutation", [None, "neb-path.json", "01/POSCAR", "partial"])
 def test_neb_lifecycle_preserves_images_and_scheduler_attempt_to_honest_qualification(
     tmp_path, collected_input_mutation, relative_local_dir
 ):
@@ -203,7 +203,7 @@ def test_neb_lifecycle_preserves_images_and_scheduler_attempt_to_honest_qualific
     contents = {image["image_id"] + "/POSCAR": image["poscar_content"] for image in images}
     contents["neb-path.json"] = json.dumps(inputs["neb_path"], sort_keys=True, separators=(",", ":"))
     contents["INCAR"] = "IMAGES = 1\n"
-    if collected_input_mutation:
+    if collected_input_mutation and collected_input_mutation != "partial":
         contents[collected_input_mutation] += "changed after preparation\n"
     for name in inputs["artifact_names"]:
         path = local / name
@@ -228,6 +228,19 @@ def test_neb_lifecycle_preserves_images_and_scheduler_attempt_to_honest_qualific
             assert arguments["local_dir"] == str(local)
             assert arguments["artifact_names"] == inputs["artifact_names"]
             assert arguments["task_family"] == "neb"
+            if collected_input_mutation == "partial" and sum(t == tool for t, _ in calls) == 1:
+                missing = "01/OUTCAR"
+                return {
+                    "status": "blocked", "collect_executed": True,
+                    "blockers": [f"vasp_artifact_transfer_timeout:{missing}", "vasp_output_collection_failed"],
+                    "vasp_collection": {
+                        "collection_status": "failed", "missing": [missing],
+                        "artifacts": [
+                            {**item, "remote_sha256": item["local_sha256"]} for item in artifacts
+                            if item["name"] != missing
+                        ],
+                    },
+                }
             return {"status": "collected", "collect_executed": True,
                     "vasp_collection": {"collection_status": "completed", "artifacts": artifacts}}
         if tool == "chem_compute_project_analyze":
@@ -253,8 +266,17 @@ def test_neb_lifecycle_preserves_images_and_scheduler_attempt_to_honest_qualific
     assert first.status == "waiting"
     monitor_attempt = first.stage_receipts[-1].attempt_id
     final = continue_autonomous_research(request, first, invoke)
+    if collected_input_mutation == "partial":
+        assert final.status == "waiting", final.model_dump(mode="json")
+        receipt = final.stage_receipts[-1]
+        assert receipt.result_summary["missing_artifacts"] == ["01/OUTCAR"]
+        assert receipt.result_summary["verified_artifacts"] == inputs["artifact_names"][:-1]
+        assert not any(name == "chem_compute_project_analyze" for name, _ in calls)
+        final = continue_autonomous_research(request, final, invoke)
+        assert final.stage_receipts[-3].attempt_id == receipt.attempt_id
+        assert sum(name == "chem_compute_project_collect" for name, _ in calls) == 2
     assert final.status == "blocked"
-    if collected_input_mutation:
+    if collected_input_mutation and collected_input_mutation != "partial":
         assert [item.stage_id for item in final.stage_receipts] == ["review", "prepare", "submit", "monitor", "collect"]
         assert final.stage_receipts[-1].blockers == ("workflow_neb_collected_path_input_hash_mismatch",)
         assert not any(name == "chem_compute_project_analyze" for name, _ in calls)
