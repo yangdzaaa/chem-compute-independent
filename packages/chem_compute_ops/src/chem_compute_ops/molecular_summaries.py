@@ -6,6 +6,18 @@ from chem_compute_core.molecular_analysis import identity
 
 from chem_compute_ops.molecular_polling import snapshot
 
+EVIDENCE_ARRAYS = {
+    "atomnos", "coordinates_angstrom", "isotope_masses_amu",
+    "mode_indices", "frequencies_cm1", "ir_intensities_km_mol",
+}
+
+
+def compact_evidence(evidence):
+    return {
+        name: {key: value for key, value in values.items() if key not in EVIDENCE_ARRAYS}
+        for name, values in evidence.items()
+    }
+
 
 def summaries(service, request):
     p = request["parameters"]
@@ -20,6 +32,8 @@ def summaries(service, request):
         try:
             if not isinstance(spec, dict) or not spec.get("level"):
                 raise ValueError("explicit_summary_level_required")
+            if type(spec.get("include_evidence", False)) is not bool:
+                raise ValueError("include_evidence_must_be_boolean")
             version, reader = service.readers[spec["engine"]]
             return snapshot(service.files, cache, reader, version, spec, p.get("refresh", False))
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
@@ -33,6 +47,12 @@ def summaries(service, request):
         }
         result = parsed.copy()
         try:
+            if (
+                result["status"] == "available"
+                and "expected_segment_sha256" in spec
+                and spec["expected_segment_sha256"] != result["reviewed_segment"]["sha256"]
+            ):
+                raise ValueError("reviewed_segment_revision_mismatch")
             if (
                 result["status"] == "available"
                 and "candidate_id" in spec
@@ -52,7 +72,7 @@ def summaries(service, request):
     operation_keys = {}
     for key, spec in unique.items():
         parsing_spec = (
-            {k: v for k, v in spec.items() if k != "candidate_id"}
+            {k: v for k, v in spec.items() if k not in ("candidate_id", "expected_segment_sha256")}
             if isinstance(spec, dict)
             else spec
         )
@@ -77,6 +97,9 @@ def summaries(service, request):
             }
             for row in rows
         ]
+        for row in rows:
+            if "evidence" in row:
+                row["evidence"] = compact_evidence(row["evidence"])
     return {
         "schema_version": "molecular.summary.v1",
         "rows": rows,

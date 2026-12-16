@@ -213,6 +213,40 @@ def test_native_crosscheck_snapshots_source_once_and_keeps_compact_identity(appl
     assert len(observed) == 6
 
 
+def test_native_cache_rebuild_keeps_conflicting_artifact_revisions(application, monkeypatch):
+    from chem_compute_ops import project_analysis
+
+    app, _, root, evidence = application
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    service = ProjectAnalysisService(files)
+    (root / "native.fchk").write_bytes(b"wavefunction")
+    invocations = []
+
+    def run(request, *, workspace):
+        workspace.mkdir()
+        artifact = workspace / "report.txt"
+        invocations.append(artifact)
+        artifact.write_text(str(len(invocations)))
+        return dict(
+            status="ok", analysis_id="analysis.fixed", native_artifact_paths=[str(artifact)],
+            source_sha256=request["source"]["sourceRevision"], result={"unit": "e", "atoms": []},
+        )
+
+    monkeypatch.setattr(project_analysis.multiwfn_backend, "run", run)
+    monkeypatch.setattr(project_analysis.multiwfn_backend, "backend_identity", lambda: "test")
+    request = dict(operation="multiwfn", family="wavefunction", source_path="native.fchk", resources={})
+    first = service.execute(request)["result"]["artifacts"][0]
+    cache, = (Path(evidence) / "molecular-native-results").rglob("*.json")
+    cache.write_text("{broken")
+    second = service.execute(request)["result"]["artifacts"][0]
+    assert second["path"] != first["path"] and second["sha256"] != first["sha256"]
+    assert (root / first["path"]).read_bytes() == b"1"
+    assert (root / second["path"]).read_bytes() == b"2"
+    replay = service.execute(request)
+    assert replay["analysis_reused"] and replay["result"]["artifacts"] == [second]
+    assert len(invocations) == 2
+
+
 def test_native_charge_comparison_requires_mapped_source_revisions(application, monkeypatch):
     import hashlib
 

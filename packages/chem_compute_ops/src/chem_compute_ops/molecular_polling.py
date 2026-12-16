@@ -94,6 +94,9 @@ def opened(files, spec):
 
 def snapshot(files, cache, reader, version, spec, refresh):
     path = spec["path"]
+    budget = spec.get("read_budget_bytes")
+    if budget is not None and (type(budget) is not int or budget < 0):
+        raise ValueError("nonnegative_integer_read_budget_required")
     key = identity(
         [
             version,
@@ -102,7 +105,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec["level"],
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
-            "poll.v5",
+            spec.get("include_evidence", False),
+            "poll.v6",
         ]
     )
     target = cache / (key + ".json")
@@ -122,6 +126,14 @@ def snapshot(files, cache, reader, version, spec, refresh):
         before = stamp(stream)
         size = before[2]
         io = dict(read_bytes=0, parsed_bytes=0, final_review_bytes=0)
+
+        def read_block(length):
+            if budget is not None and io["read_bytes"] + length > budget:
+                raise InterruptedError("molecular_read_budget_exhausted")
+            block = stream.read(length)
+            io["read_bytes"] += len(block)
+            return block
+
         if before == old.get("stamp"):
             state = old["state"]
             row = old["row"]
@@ -157,12 +169,11 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 else:
                     remaining = previous[2]
                     while remaining:
-                        block = stream.read(min(remaining, 1024 * 1024))
+                        block = read_block(min(remaining, 1024 * 1024))
                         if not block:
                             raise ValueError("source_changed_during_analysis_read")
                         h.update(block)
                         remaining -= len(block)
-                        io["read_bytes"] += len(block)
                     if h.hexdigest() == old["row"]["sha256"]:
                         state = old["state"]
                         mode = "append"
@@ -184,13 +195,12 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         "state": {**deepcopy(state), "partial": pending.hex()},
                     }
                 stop = checkpoint_offset if offset < checkpoint_offset else size
-                block = stream.read(min(stop - offset, 262144))
+                block = read_block(min(stop - offset, 262144))
                 if not block:
                     raise ValueError("source_changed_during_analysis_read")
                 h.update(block)
                 if stream.tell() > buffer_start:
                     review_buffer.extend(block[max(0, buffer_start - offset) :])
-                io["read_bytes"] += len(block)
                 data = pending + block
                 cut = data.rfind(b"\n") + 1
                 pending = data[cut:]
@@ -250,10 +260,10 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         raw = bytes(review_buffer[start - buffer_start : stop - buffer_start])
                         io["buffered_review_bytes"] = len(raw)
                     else:
-                        raw = stream.read(stop - start)
-                        io["read_bytes"] += len(raw)
+                        raw = read_block(stop - start)
                         io["final_review_bytes"] = len(raw)
-                    result = reader(path, raw, summary_level=spec["level"])
+                    options = {"summary_evidence": True} if spec.get("include_evidence") else {}
+                    result = reader(path, raw, summary_level=spec["level"], **options)
                     result["segment"] = p["segment"] if selected is None else selected
                     result["reviewed_segment"] = {
                         "start_byte": start,

@@ -51,6 +51,8 @@ def endpoint_record(segment, role):
     if len(states) != 1 or re.search(r"Counterpoise:|Counterpoise corrected energy", segment, re.I):
         raise ValueError(role + "_ambiguous_state_or_layer")
     headers = list(re.finditer(r"(?im)^[ \t]*(?:Standard|Input) orientation:[ \t]*$", segment))
+    if role == "observation":
+        headers = headers[-1:]
     frames = []
     for i, header in enumerate(headers):
         lines = segment[
@@ -73,6 +75,8 @@ def endpoint_record(segment, role):
     record = {"frames": frames, "state": list(map(int, states.pop()))}
     if frames and frames[-1][0] and (masses := _printed_masses(segment, frames[-1][0])) is not None:
         record["isotope_masses_amu"] = masses
+    if role == "observation":
+        return record
     evidence = extract_family_evidence(segment)
     route = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))
     if role in ("optimization", "frequency"):

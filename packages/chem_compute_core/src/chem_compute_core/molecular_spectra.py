@@ -323,6 +323,62 @@ def select_sample(text, segment, s, kind):
     )
 
 
+def printed_summary(segment, source, engine, printed, geometry_reader):
+    """Keep the observations tied to a single normally terminated segment."""
+    gaussian = engine == "gaussian"
+    result = {}
+    try:
+        geometry = geometry_reader(segment, "observation")
+        numbers, coordinates = geometry["frames"][-1]
+        if not numbers or len(numbers) != len(coordinates) or not all(
+            len(row) == 3 and all(finite(v) for v in row) for row in coordinates
+        ):
+            raise ValueError("invalid_final_printed_coordinates")
+        result["geometry"] = dict(
+            status="available", atomnos=numbers, coordinates_angstrom=coordinates,
+            state=geometry["state"], source="last_printed_frame", atom_count=len(numbers),
+        )
+        if "isotope_masses_amu" in geometry:
+            result["geometry"]["isotope_masses_amu"] = geometry["isotope_masses_amu"]
+    except (ValueError, KeyError, IndexError) as exc:
+        result["geometry"] = dict(status="unavailable", reason=str(exc) or "no_printed_frame")
+
+    try:
+        text, scope = select_sample(segment, source, {"engine": engine}, "ir")
+        if not gaussian and scope["sample_count"] != 1:
+            raise ValueError("ambiguous_orca_vibration_blocks")
+        if gaussian:
+            frequencies = [num(v) for line in re.findall(r"(?m)^[ \t]*Frequencies\s+--[ \t]*(.+)$", text)
+                           for v in line.split()]
+        else:
+            frequencies = printed.get("vibfreqs", [])
+        if not frequencies or not all(finite(v) for v in frequencies):
+            raise ValueError("printed_frequencies_missing")
+        vibration = dict(
+            status="available",
+            frequencies_cm1=frequencies,
+            frequency_count=len(frequencies),
+            imaginary_count=sum(v < 0 for v in frequencies),
+            line_scope="reviewed_segment",
+            **scope,
+        )
+        vibration.pop("historical_segment")
+        if not gaussian:
+            vibration["mode_indices"] = printed["mode_indices"]
+        try:
+            data = vibrational(text, printed, "ir", gaussian)
+            strengths = data.get("vibirs", [])
+            if len(strengths) != len(frequencies) or not all(finite(v) and v >= 0 for v in strengths):
+                raise ValueError(data.get("reason") or "incomplete_mode_intensities")
+            vibration["ir_intensities_km_mol"] = strengths
+        except ValueError as exc:
+            vibration["ir_reason"] = str(exc)
+        result["vibrations"] = vibration
+    except (ValueError, KeyError, IndexError) as exc:
+        result["vibrations"] = dict(status="unavailable", reason=str(exc))
+    return result
+
+
 def compare_sticks(request, rows):
     """Compare explicitly assigned lines in the physical axis reported by both spectra."""
     result = {"request": request, "status": "blocked"}

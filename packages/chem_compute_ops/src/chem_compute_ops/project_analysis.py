@@ -488,8 +488,19 @@ class ProjectAnalysisService:
                                 or self.files.get(current, content=False).get("type") != "directory"
                             ):
                                 raise
-                outcome["artifacts"] = [self._binary(directory + "/" + Path(path).name, Path(path).read_bytes())
-                    for path in outcome.pop("native_artifact_paths")]
+                artifacts = []
+                for path in map(Path, outcome.pop("native_artifact_paths")):
+                    raw_artifact = path.read_bytes()
+                    try:
+                        artifact = self._binary(directory + "/" + path.name, raw_artifact)
+                    except ProjectFileError as exc:
+                        if exc.status_code != 409 or request.get("artifact_directory"):
+                            raise
+                        # Native reports can include changing run metadata for the same inputs.
+                        digest = hashlib.sha256(raw_artifact).hexdigest()
+                        artifact = self._binary(f"{directory}/{digest}-{path.name}", raw_artifact)
+                    artifacts.append(artifact)
+                outcome["artifacts"] = artifacts
             if outcome["status"] != "blocked":
                 from chem_compute_ops.project_field_store import ProjectFieldStore
 
