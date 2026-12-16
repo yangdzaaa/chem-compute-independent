@@ -71,6 +71,8 @@ def pair_method(source):
 def one(
     root, batch, config, cache, ads, row, audit, units, components, render, ads_survey, ads_missing
 ):
+    import numpy as np
+
     key = ads["id"]
     spec = config["files"][key]
     pair = spec["pair"]
@@ -153,6 +155,7 @@ def one(
     clean = result["sources"][0]
     shifts, images = mapping(ads, clean, meta["atoms"], pair)
     areas = cell_geometry(ads, clean, pair.get("allow_rigid_rotation", False))
+    rotated = not np.allclose(ads["lattice_angstrom"], clean["lattice_angstrom"], atol=1e-5, rtol=0)
     normalize = config.get("cell_dos_normalization", "per_cell")
     if any(
         s["method_issues"] or not s["electronic_converged"] or not s["ionic_converged"]
@@ -174,6 +177,10 @@ def one(
     clean_static, ads_static = old.get("static_evidence"), audit.get("static_evidence")
     if bool(clean_static) != bool(ads_static):
         raise ValueError("incomplete_pair_static_evidence")
+    potential_types = [potential_definition(source) for source in (clean, ads)]
+    vacuum_conflict = len(set(potential_types) - {None}) > 1
+    if clean_static:
+        vacuum_conflict |= clean_static["local_potential"] != ads_static["local_potential"]
     axis_check = spin_alignment(
         old.get("moments_mu_b"),
         audit.get("moments_mu_b"),
@@ -213,7 +220,27 @@ def one(
         original = data["rows"][0].get(name)
         clean_reason = clean_missing.get(name) or old["issues"].get(kind)
         ads_reason = ads_missing.get(name) or audit["issues"].get(kind)
+        if kind == "locpot":
+            if original is not None and clean_reason == "nonflat_vacuum_window":
+                clean_reason = None
+            if value is not None and ads_reason == "nonflat_vacuum_window":
+                ads_reason = None
         reason = ads_reason or clean_reason
+        feature_reference = {}
+        if kind in {"dos", "occupied"}:
+            orbital = name.split(".")[2]
+            feature_reference = {
+                "reference": "fermi",
+                "window_ev": (
+                    [-batch["near_fermi_ev"], batch["near_fermi_ev"]]
+                    if name.endswith(".near_fermi_states")
+                    else [batch["window_ev"][0], 0]
+                    if kind == "occupied"
+                    else batch["window_ev"]
+                ),
+            }
+            if rotated and orbital not in {"total", "s", "p", "d", "f"}:
+                reason = reason or "orbital_frame_rotated"
         if name in data["feature_units"] and data["feature_units"][name] != unit:
             reason = reason or "unit_mismatch"
         elif value is None or original is None:
@@ -240,11 +267,7 @@ def one(
                 reason = "valence_mismatch"
         elif kind == "locpot" and "surface" not in config:
             reason = "surface_orientation_unchecked"
-        elif (
-            kind == "locpot"
-            and clean_static
-            and clean_static["local_potential"] != ads_static["local_potential"]
-        ):
+        elif kind == "locpot" and vacuum_conflict:
             reason = "pair_potential_definition_mismatch"
         elif kind in ("cohp", "coop"):
             prev = old[kind]
@@ -258,6 +281,16 @@ def one(
             actual = [current["indices"], current["translation"]]
             if actual not in ([endpoints, image], [endpoints[::-1], [-value for value in image]]):
                 reason = "bond_identity_mismatch"
+            elif prev["orbital_pairs"] != current["orbital_pairs"]:
+                reason = "bond_orbital_basis_mismatch"
+            elif rotated and prev["orbital_pairs"]:
+                reason = "bond_orbital_frame_rotated"
+            feature_reference = {
+                "reference": "lobster_fermi",
+                "orbital_pairs": prev["orbital_pairs"],
+            }
+            if "_window." in name:
+                feature_reference["window_ev"] = config.get("bond_window_ev")
         if cell_dos and unit == "states" and normalize == "per_area":
             original = None if original is None else original / areas[0]
             value = None if value is None else value / areas[1]
@@ -270,6 +303,7 @@ def one(
             reason=reason,
             clean_reason=clean_reason,
             adsorbed_reason=ads_reason,
+            **feature_reference,
         )
     for name, change in window_changes(
         site,
@@ -277,9 +311,8 @@ def one(
         ads_survey,
         result.get("survey", {}).get("records", {}).get(cid, {}),
         expected=[(s["orbital"], channel) for s in declared for channel in ads["spin_channels"]],
-        vacuum_conflict=bool(
-            clean_static and clean_static["local_potential"] != ads_static["local_potential"]
-        ),
+        vacuum_conflict=vacuum_conflict,
+        rotated=rotated,
     ).items():
         changes[name] = change
     for cell_site in sorted(cell_sites):
@@ -291,13 +324,10 @@ def one(
                 result.get("survey", {}).get("records", {}).get(cid, {}),
                 expected=[("total", channel) for channel in ads["spin_channels"]],
                 areas=areas if normalize == "per_area" else None,
-                vacuum_conflict=bool(
-                    clean_static
-                    and clean_static["local_potential"] != ads_static["local_potential"]
-                ),
+                vacuum_conflict=vacuum_conflict,
             )
         )
-    if axis_check == "mapped_sign_reversal":
+    if axis_check in {"mapped_sign_reversal", "mixed_mapped_sign_changes"}:
         for name, change in changes.items():
             spin_resolved = ".up." in name or ".down." in name or name.endswith((".up", ".down"))
             if spin_resolved and not change["reason"]:
@@ -337,7 +367,18 @@ def one(
         sampled_edges=[r.get("sampled_edges") for r in (old, audit)],
         fermi_ev=[clean["fermi_ev"], ads["fermi_ev"]],
         spin_alignment=axis_check,
+        potential_definitions=potential_types,
+        method_sha256=pair_digest([pair_method(ads), ads["corrections"]]),
     )
+
+
+def potential_definition(source):
+    params = source.get("output_parameters", {})
+    if params.get("LVHAR") is True:
+        return "ionic_hartree"
+    if params.get("LVTOT") is True:
+        return "total_local"
+    return None
 
 
 def spin_alignment(clean, adsorbed, mapping, threshold):
@@ -348,12 +389,14 @@ def spin_alignment(clean, adsorbed, mapping, threshold):
         for a, j in zip(clean, mapping, strict=True)
         if abs(a) > threshold and abs(adsorbed[j - 1]) > threshold
     ]
-    if products and max(products) < 0:
-        return "mapped_sign_reversal"
+    if any(product < 0 for product in products):
+        return "mapped_sign_reversal" if max(products) < 0 else "mixed_mapped_sign_changes"
     return "mapped_signs_observed" if products else "no_resolved_mapped_moments"
 
 
-def window_changes(site, windows, adsorbed, clean, *, expected, vacuum_conflict, areas=None):
+def window_changes(
+    site, windows, adsorbed, clean, *, expected, vacuum_conflict, areas=None, rotated=False
+):
     def index(record):
         return {
             (value["reference"], tuple(value["window_ev"]), value["orbital"], value["spin"]): value
@@ -378,6 +421,8 @@ def window_changes(site, windows, adsorbed, clean, *, expected, vacuum_conflict,
                 None if ads_value else "missing_orbital_or_spin_projection"
             )
             reason = clean_reason or ads_reason
+            if not reason and rotated and orbital not in {"total", "s", "p", "d", "f"}:
+                reason = "orbital_frame_rotated"
             if not reason and request["reference"] != "fermi" and vacuum_conflict:
                 reason = "pair_potential_definition_mismatch"
             for metric, unit in (("states", "states"), ("center_ev", "eV"), ("width_ev", "eV")):
@@ -509,6 +554,102 @@ def pair_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def uses_local_potential(name, change):
+    return (
+        name.startswith("work_function.")
+        or name.endswith(".potential_minus_ef")
+        or change.get("reference", "").startswith("vacuum_")
+    )
+
+
+def grouped_exports(records, config, batch):
+    """Export each complete feature set with its own method and reference."""
+    grouped = {}
+    excluded = {}
+    for sample_id, record in records.items():
+        changes = record["changes"]
+        features = list(record["available_features"])
+        if not features:
+            excluded[sample_id] = "no_comparable_features"
+            continue
+        static = record["static_evidence"][0] or {}
+        recipe = {
+            "method_sha256": record["method_sha256"],
+            "facet": record["facet"],
+            "site": record["site"],
+            "adsorbate": record["adsorbate"],
+            "cell_dos_normalization": record["cell_dos_normalization"],
+            "dos_window_ev": batch["window_ev"],
+            "near_fermi_ev": batch["near_fermi_ev"],
+            "features": [
+                {
+                    "name": name,
+                    "unit": changes[name]["unit"],
+                    **{
+                        field: changes[name][field]
+                        for field in ("reference", "window_ev", "orbital_pairs")
+                        if field in changes[name]
+                    },
+                }
+                for name in features
+            ],
+        }
+        if any(uses_local_potential(name, changes[name]) for name in features):
+            recipe["potential_definitions"] = record["potential_definitions"]
+            recipe["surface"] = config.get("surface")
+            recipe["vacuum_windows"] = config.get("windows")
+        if any(name.endswith((".bader_net", ".bader_basin", ".ddec_net")) for name in features):
+            recipe["charge_reference"] = static.get("charge_reference", "unverified")
+        if any(name.startswith(("cohp", "coop", "icohp", "icoop")) for name in features):
+            recipe["bond_window_ev"] = config.get("bond_window_ev")
+        if any(name.endswith(".chgdiff") for name in features):
+            recipe["grid_policy"] = config.get("grid_policy", "exact")
+        key = pair_digest(recipe)
+        entry = grouped.setdefault(key, {"recipe": recipe, "samples": []})
+        entry["samples"].append(sample_id)
+
+    groups = []
+    for key, entry in grouped.items():
+        samples = entry["samples"]
+        features = [feature["name"] for feature in entry["recipe"]["features"]]
+        materials = list(dict.fromkeys(records[sample]["material_id"] for sample in samples))
+        group = {"recipe_sha256": key, **entry, "materials": materials}
+        if config.get("detail"):
+            output = io.StringIO(newline="")
+            writer = csv.writer(output)
+            writer.writerow(
+                [
+                    "sample_id",
+                    "material_id",
+                    "parent_id",
+                    "clean_sha256",
+                    "adsorbed_sha256",
+                    *features,
+                ]
+            )
+            for sample in samples:
+                record = records[sample]
+                writer.writerow(
+                    [
+                        sample,
+                        *(
+                            record[field]
+                            for field in (
+                                "material_id",
+                                "parent_id",
+                                "clean_sha256",
+                                "adsorbed_sha256",
+                            )
+                        ),
+                        *(record["changes"][name]["delta"] for name in features),
+                    ]
+                )
+            group["csv"] = output.getvalue()
+            group["sha256"] = hashlib.sha256(group["csv"].encode()).hexdigest()
+        groups.append(group)
+    return groups, excluded
+
+
 def training_handoff(paired, analysis, options, config, batch):
     """Create the existing grouped regression request from verified pair deltas."""
     requested = options["features"]
@@ -542,12 +683,17 @@ def training_handoff(paired, analysis, options, config, batch):
                 continue
             values.append(delta)
             definitions[name] = {
-                k: change[k] for k in ("unit", "reference", "window_ev") if k in change
+                k: change[k]
+                for k in ("unit", "reference", "window_ev", "orbital_pairs")
+                if k in change
             }
             if name.endswith((".bader_net", ".bader_basin", ".ddec_net")):
                 definitions[name]["charge_reference"] = evidence.get("charge_reference")
-            if name.startswith("work_function.") or name.endswith(".potential_minus_ef"):
-                definitions[name]["local_potential"] = evidence.get("local_potential")
+            if uses_local_potential(name, change):
+                potentials = pair["potential_definitions"]
+                definitions[name]["local_potential"] = potentials
+                if None in potentials:
+                    blockers.append(f"{key}:{name}:potential_definition_unverified")
         if len(values) != len(requested):
             continue
         if conventions and conventions != definitions:

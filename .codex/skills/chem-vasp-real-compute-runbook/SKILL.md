@@ -275,7 +275,22 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 
 For campaign snapshots, read the effective `NSW` even after a semicolon. Ignore commented assignments. A zero value can identify a static calculation in an otherwise unclassified directory. Verify the final electronic and termination evidence separately. For a constrained relaxation, compare the allowed displacement subspace in the actual lattice with the force projection before interpreting the maximum. For NEB require matching images, constraints, endpoints and frequency references before promoting a saddle. Do not infer a constant potential from a fixed-charge run.
 
-For matched clean and adsorbed surfaces use `electronic-post` → `sumo_band_dos_render` with `parse_only=true`. Bind each clean reference and atom map through the dataset, use a common energy reference and declare DOS windows in eV. Read `paired_changes.records` and inspect missing-feature reasons. Total DOS can be usable when site projections or charge grids are missing. Keep those features unknown. Use `paired_changes.training_handoff` only with compatible methods and independent material groups. On source changes recheck the affected pair and its export digest before training.
+For matched clean and adsorbed surfaces discover the full schema for `electronic-post` → `sumo_band_dos_render`. Use the options below with your local `workdir`, `dos_batch` and `dataset.files`. Supply the two XML paths and SHA-256 values, the facet and a one-based clean-to-adsorbed atom map. Add `dataset.components` for the companion files you want to compare. Set `detail=false` to read group membership and blockers before requesting CSVs.
+
+```json mcp=sumo_band_dos_render
+{
+  "parse_only": true,
+  "dataset": {
+    "paired_groups": true,
+    "detail": true,
+    "dos_windows": [{"reference": "fermi", "window_ev": [-0.5, 0.5]}]
+  }
+}
+```
+
+Read `paired_changes.records` for clean and adsorbed values, their difference, the unit, and the reason a feature is missing. DOS windows are in eV. `cell_dos_normalization=per_area` applies the a–b cell area to total DOS state counts only. A vacuum-referenced window requires a flat plateau on the chosen side. Conflicting potential definitions invalidate the vacuum-based difference, and an unreported definition remains unknown. A failed plateau on the opposite side can leave the chosen side usable. A magnetic sign change on mapped sites leaves spin-resolved differences unverified. Bond comparisons require the same mapped periodic bond and orbital basis. Directional orbital comparisons also require a common orbital frame.
+
+Each entry of `paired_changes.groups` contains one method, reference and set of available features. Use its `recipe_sha256`, `samples`, `materials` and CSV SHA-256 to track the export. The CSV header carries both XML digests and the feature columns, with units and reference windows in the recipe. Groups are descriptive, including single-material groups and records with incomplete companion evidence. Use `paired_changes.training_handoff` only after its blockers clear and the selected features have independent material groups. Work functions, local potentials and vacuum-referenced DOS require matching reported potential definitions across all training samples. Total DOS may remain usable when PDOS or volumetric files are absent. Keep missing values empty. Recover the matching source for a missing projection, damaged gzip, incompatible reference or stale digest, then rerun and recheck the affected features and group digest.
 
 For a Gamma-centered grid pass the explicit mesh and shift through preparation. Compare the generated and staged KPOINTS and inspect `trajectory_health.kpoints` in OUTCAR. When analyzing a relaxation use `receipt_detail="full"`, one-based `adsorbate_indices_1based` and an outward `surface_normal`. Request `include_force_reference=true` only for a same-frame comparison. A null reference leaves the comparison unresolved. Never substitute a later step. The mask uses VASP direct-coordinate flags. The force vectors are raw Cartesian eV/Å.
 

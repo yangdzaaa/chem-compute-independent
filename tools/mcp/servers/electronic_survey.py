@@ -209,7 +209,7 @@ def survey_windows(root, config, batch, base, sources, audit, files):
                     platform = (
                         audit[key].get("platforms", {}).get(reference.removeprefix("vacuum_"), {})
                     )
-                    if not platform.get("surface_checked") or "locpot" in audit[key]["issues"]:
+                    if not platform.get("surface_checked") or not platform.get("plateau_flat"):
                         reason = "vacuum_unverified"
                         zero = None
                     else:
