@@ -194,7 +194,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                         **_agreement([item["source"] for item in results.values()], arguments),
                     }
                 )
-        if len(candidates) < 2:
+        if len(candidates) < 2 and "abc_structures_sha256" not in arguments.get("pair_plan", {}):
             issues.append({"comparison_group": group, "reason": "fewer_than_two_candidates"})
             continue
         model_results: dict[str, dict[str, JsonDict]] = {}
@@ -309,7 +309,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.aligned_validation import paired_export
 
         try:
-            paired_export(arguments, comparisons, audits["aligned"])
+            paired_export(arguments, comparisons, audits["aligned"], audits.get("abc"))
         except (KeyError, TypeError, ValueError) as exc:
             issues.append(dict(reason="paired_export_failed", detail=str(exc)))
     if "aligned" in audits:
@@ -338,11 +338,13 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _parent_strata(refs, errors, force_errors):
+def _parent_strata(refs, errors, force_errors, predicted_ev, reference_ev):
     from statistics import mean
 
     groups = {}
+    facet_groups = {}
     missing = []
+    missing_facet = []
     for key, ref in refs.items():
         metal = ref.get("metal")
         species = ref.get("species_label") or ref.get("adsorbate")
@@ -354,6 +356,11 @@ def _parent_strata(refs, errors, force_errors):
             missing.append(key)
             continue
         groups.setdefault((metal, species), {}).setdefault(parent, []).append(key)
+        facet = ref.get("facet")
+        if not isinstance(facet, str) or facet.strip().lower() in ("", "unknown", "?", "n/a"):
+            missing_facet.append(key)
+        else:
+            facet_groups.setdefault((metal, facet, species), {}).setdefault(parent, []).append(key)
     strata = []
     for (metal, species), parents in sorted(groups.items()):
         force = [
@@ -375,8 +382,32 @@ def _parent_strata(refs, errors, force_errors):
                 status="descriptive" if len(parents) > 1 else "single_parent",
             )
         )
+    by_facet = []
+    for (metal, facet, species), parents in sorted(facet_groups.items()):
+        keys = [key for siblings in parents.values() for key in siblings]
+        predicted_anchor = min(predicted_ev[k] for k in keys)
+        reference_anchor = min(reference_ev[k] for k in keys)
+        force_parents = [
+            mean(force_errors[k] for k in siblings if k in force_errors)
+            for siblings in parents.values()
+            if any(k in force_errors for k in siblings)
+        ]
+        by_facet.append(dict(
+            metal=metal, facet=facet, species=species, parents=len(parents),
+            candidates=len(keys), force_parents=len(force_parents),
+            parent_mean_relative_mae_ev=mean(
+                mean(abs((predicted_ev[k] - predicted_anchor) - (reference_ev[k] - reference_anchor))
+                     for k in siblings)
+                for siblings in parents.values()
+            ) if len(keys) > 1 else None,
+            parent_mean_vector_rmse_ev_per_angstrom=mean(force_parents) if force_parents else None,
+            energy_scope="Relative to the minimum within each metal, facet and species.",
+            status="descriptive" if len(parents) > 1 else "single_parent",
+        ))
     return dict(
         strata=strata,
+        facet_strata=by_facet,
+        missing_facet_ids=sorted(missing_facet),
         missing_stratum_ids=sorted(missing),
         missing_force_ids=sorted(refs.keys() - force_errors.keys()),
     )
@@ -422,7 +453,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
             source = candidates[key][model]["source"]
             if source.get("dft_settings_hash", settings) != settings:
                 raise ValueError("prediction_reference_settings_mismatch")
-            for field in ("metal", "species_label", "adsorbate", "parent_id"):
+            for field in ("metal", "facet", "species_label", "adsorbate", "parent_id"):
                 if field in source and field in ref and source[field] != ref[field]:
                     raise ValueError("prediction_reference_mismatch:" + field)
             species = source.get("geometry", {}).get("species")
@@ -456,7 +487,10 @@ def _check_reference(comparison, candidates, rows, tolerance):
                 covered.append(key)
         kept = set(data["top_k_candidate_ids_including_boundary_ties"])
         models[model] = dict(
-            **_parent_strata(refs, errors, force_errors),
+            **_parent_strata(
+                refs, errors, force_errors,
+                {key: row["energy_ev"] for key, row in data["ranking"].items()}, energies,
+            ),
             relative_mae_ev=sum(errors.values()) / len(errors),
             top_k_recall=len(best & kept) / len(best),
             missed_dft_top_k=sorted(best - kept),

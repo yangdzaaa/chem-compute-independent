@@ -360,6 +360,34 @@ def test_checkpoint_partial_hit_and_package_change(local_models, monkeypatch):
     assert len(loads) == 4
 
 
+def test_scan_checkpoint_tracks_geometry_when_indices_move(local_models, monkeypatch):
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+    from ase.io import write
+
+    from chem_compute_ml import local_worker
+
+    source = local_models / "scan.extxyz"
+    write(source, Atoms("Cu2", positions=[[0, 0, 0], [0, 0, 2]]))
+    monkeypatch.setattr(local_worker, "_calculator", lambda _: (EMT(), "fixture"))
+    monkeypatch.setattr(local_worker, "_package_version", lambda _: "fixture")
+    monkeypatch.setattr(local_worker, "runtime_resources", lambda: {})
+    payload = dict(model_id="chgnet", optimizer_id="none", checkpoint_dir=str(local_models))
+
+    def run(positions, limit):
+        candidates = [
+            dict(path=str(source), candidate_id=f"frame-{i}", frame=-1,
+                 positions=[[0, 0, 0], [0, 0, z]])
+            for i, z in enumerate(positions)
+        ]
+        return local_worker._run_payload(dict(payload, candidates=candidates, max_new_frames=limit))
+
+    run([2, 3, 4], 3)
+    refined = run([2, 2.5, 3, 4], 1)
+    assert [bool(r.get("reused")) for r in refined["records"]] == [True, False, True, True]
+    assert [r["candidate_id"] for r in refined["records"]] == [f"frame-{i}" for i in range(4)]
+
+
 def test_joint_score_is_local_explicit_and_preview_by_default(local_models, monkeypatch):
     import chem_compute_ml.local_runtime as runtime
     from ase import Atoms

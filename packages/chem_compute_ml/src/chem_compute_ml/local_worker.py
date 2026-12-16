@@ -325,6 +325,10 @@ def _evaluate(payload: Any) -> Any:
             identity = candidate
             if candidate.get("frame_sha256"):
                 identity = {"frame_sha256": candidate["frame_sha256"]}
+            elif "positions" in candidate:
+                # The namespace already includes the source bytes and calculator settings.
+                # The same rigid geometry can move to a different scan index on refinement.
+                identity = {"scan_positions_angstrom": candidate["positions"]}
             key = hashlib.sha256(
                 json.dumps([package_version, identity], sort_keys=True).encode()
             ).hexdigest()

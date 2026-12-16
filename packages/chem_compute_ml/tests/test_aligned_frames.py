@@ -485,6 +485,129 @@ def paired_case():
     return args
 
 
+def branch_case():
+    args = paired_case()
+    template = plan()["abc_plan"]["origins"][0]
+    args["abc_plan"] = dict(origins=[], holdout_metals=["Cu"])
+    for row in args["aligned_frames"]:
+        model = row["ml"]
+        model["weights_sha256"] = digest(model["weight_ref"])
+        initial = {key: model[key] for key in ("geometry", "active_mask")}
+        row["initial_hash"] = digest(initial)
+        if model["weight_ref"] != "m2":
+            continue
+        metadata = {
+            key: row[key]
+            for key in ("pair_id", "parent_id", "metal", "facet", "adsorbate", "environment",
+                        "acceptance_rule")
+        }
+        args["abc_plan"]["origins"].append(dict(
+            metadata, dft_settings_hash="pbe", initial=initial,
+            adsorption=dict(adsorbate_indices=[0, 2]), height_scan=template["height_scan"],
+            relaxed=[dict(model, initial_hash=row["initial_hash"],
+                          trajectory=dict(identity="graph_preserved",
+                                          retain_original_label=row["candidate_id"] != "0"))],
+        ))
+    return args
+
+
+def test_skill_paired_branch_replay_through_stdio(tmp_path, monkeypatch):
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    sample = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement")
+    assert (sample["server"], sample["tool"]) == ("mlip", "mlip_compare_model_agreement")
+    case = branch_case()
+    args = sample["arguments"]
+    args.update(abc_plan=case["abc_plan"], aligned_frames=case["aligned_frames"])
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    requests = count(2)
+
+    def invoke(name, data):
+        return call_mcp_tool(process, name, data, next(requests))
+
+    def compare():
+        reply = invoke("chem_compute_call_tool", sample)
+        assert reply["handler_executed"]
+        return reply["result"]
+
+    try:
+        initialize_mcp(process)
+        servers = invoke("chem_compute_list_servers", {"compact": True})
+        assert "mlip" in servers["servers"]
+        catalog = invoke("chem_compute_list_tools", dict(server="mlip", tool=sample["tool"], detail="full"))
+        assert catalog["tools"][0]["inputSchema"]["properties"]["pair_plan"]["type"] == "object"
+        pending = [r for r in args["aligned_frames"] if r["candidate_id"] == "1"]
+        refs = [row.pop("dft") for row in pending]
+        for row in pending:
+            row["reference_pending"] = True
+        branches = compare()["abc"]
+        args["pair_plan"]["abc_structures_sha256"] = branches["structures_sha256"]
+        first = compare()["aligned"]
+        screen = first["screening"][0]
+        assert tuple(screen["branch_links"]["0"]["retain_reasons"]) == (
+            "endpoint_identity_or_coordination_review",
+        )
+        assert screen["retained_count"] == 2
+        assert screen["false_elimination_bounds"]["upper"] == pytest.approx(1 / 3)
+        args["pair_plan"]["expected_design_sha256"] = {"CuNO": {"C": screen["design_sha256"]}}
+        for row, reference in zip(pending, refs, strict=True):
+            row["dft"] = reference
+        result = compare()["aligned"]
+        assert result["screening"][0]["status"] == "census"
+        assert result["screening"][0]["design_pinned"]
+        assert result["paired"]["runs"][0]["branch_evidence"]["structure_sha256"]
+        external = invoke("chem_compute_campaign_evidence_matrix", {"paired": result["paired"]})
+        assert external["paired"]["missing"]
+        frames = args["aligned_frames"]
+        args["aligned_frames"] = [row for row in frames if row["candidate_id"] == "0"]
+        args["pair_plan"].pop("expected_design_sha256")
+        single = compare()["aligned"]["screening"][0]
+        assert single["total"] == 1 and single["retained_count"] == 1
+        args["aligned_frames"] = frames
+        args["pair_plan"]["abc_structures_sha256"] = "0" * 64
+        mismatch = compare()
+        assert any(item.get("detail") == "paired_abc_structure_digest_mismatch"
+                   for item in mismatch["issues"])
+        from test_mlp_dynamics import analytic_segment, settings
+
+        candidate = analytic_segment(settings(), 3)["relabel_candidates"][0]
+        delta = candidate["geometry"]["positions_angstrom"][1][0] - 2.3
+        forces = [[0.0, 0.0, 0.0], [-1.5 * delta, 0.0, 0.0]]
+        energy = candidate["prediction"]["energy_ev"]
+        label = dict(
+            frame_id=candidate["candidate_id"], parent_id=candidate["parent_id"],
+            trajectory_id=candidate["trajectory_id"], split="test", geometry=candidate["geometry"],
+            energy=energy, energy_unit="eV", forces=forces, force_unit="eV/angstrom", force_basis="raw",
+            source=dict(evidence_kind="synthetic", source_ref="harmonic", source_sha256=digest(candidate),
+                        source_frame_index=candidate["step"], source_version="analytic.v1",
+                        method_ref="harmonic", energy_reference="pair_minimum",
+                        energy_kind="total_energy", electronic_converged=True),
+        )
+        bundle = dict(
+            candidate=candidate, label=label,
+            state=dict(active_mask=[[False] * 3, [True] * 3], charge=0, magnetic_state="nonmagnetic"),
+            score=dict(model_sha256=candidate["model_sha256"], record=dict(
+                status="ok", energy_ev=energy, forces_ev_per_angstrom=forces,
+                geometry_sha256=candidate["geometry_sha256"])),
+        )
+        trajectory = dict(
+            comparison_group="harmonic", candidate_id=candidate["candidate_id"],
+            trajectory_reference=dict(bundle, expected_sha256=digest(bundle)), atom_map=[0, 1],
+            near_zero_ev_per_angstrom=0.01, normal=[1, 0, 0], geometry_tolerance_angstrom=1e-6,
+        )
+        sample["arguments"] = dict(result_rows=[], aligned_frames=[trajectory])
+        observation = compare()["aligned"]["frames"][0]
+        assert observation["geometry_checked"] and observation["reason"] == "unverified_magnetic_state"
+        assert observation["groups"]["all"]["vector_rmse"] == pytest.approx(0)
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def test_paired_export(call):
     from _mcp_router_helpers import load_mcp_module
 
@@ -530,6 +653,20 @@ def test_dft_energy_conventions_cannot_mix(call):
     result = call(args)
     assert result["comparisons"][0]["dft_check"]["reason"] == "mixed_dft_energy_conventions"
     assert not result["aligned"]["screening"]
+
+
+def test_facet_strata_have_parent_weighted_local_energy_reference(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        index = int(row["candidate_id"])
+        row["facet"] = "100" if index == 2 else "111"
+        row["ml"]["energy_ev"] = [100, 102, 1][index]
+        row["dft"]["energy_ev"] = [0, 1, 2][index]
+    models = call(args)["comparisons"][0]["dft_check"]["models"]
+    one, two = models["m1"]["facet_strata"]
+    assert one["facet"] == "100" and one["parent_mean_relative_mae_ev"] is None
+    assert two["facet"] == "111" and two["parents"] == 2
+    assert two["parent_mean_relative_mae_ev"] == 0.5
 
 
 def test_paired_retains_unsampled_reject_and_replays_design(call):

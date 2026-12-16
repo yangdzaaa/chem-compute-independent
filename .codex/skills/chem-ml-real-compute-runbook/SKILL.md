@@ -53,9 +53,31 @@ For model-quality claims, assess leakage, independent validation, uncertainty, s
 
 ## Compare against a DFT reference
 
-Use a full local score record and `trajectory_health.first_force_reference` from a matching project analysis. Supply them as `validation.frames[].ml` and `.dft` to `chem_compute_campaign_evidence_matrix`. Map each DFT atom to its zero-based ML index, specify groups in DFT order and declare position and near-zero force tolerances with units. Require matching cells, periodicity, masks and force basis. Keep near-zero vectors separate. Opposing net forces warrant retaining alternatives.
+Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. Use full MLIP score records and forces from a matching DFT frame, such as `trajectory_health.first_force_reference`. Supply the DFT convergence, charge, magnetic state, method and energy convention separately from the force array. Map each DFT atom to its zero-based ML index in `atom_map`. Give groups in DFT order and match the cells, periodicity, constraint masks and force basis. Position tolerances use Å, force and near-zero thresholds use eV/Å, energies and torques use eV. Review raw and active rigid-force components separately. Unverified electronic states limit the result to geometry and force observations.
 
-For validation of discarded candidates, fix the candidate pool, validity rule, k and degeneracy tolerance first. Under `sampling="stratified_srswor"`, request `draw` with an integer seed and rejected_per_stratum. Save the selected IDs and probabilities before seeing DFT outcomes. Preserve failed runs. Missing rejected labels prevent a census claim. Keep parent rotations together across splits. Any group-specific reduction of decision weight needs held-out independent DFT labels and a declared error criterion.
+Run the example with the fixture's aligned frames and original A/B/C plan. Replace the example model and settings with the values in your receipts. Set `pair_plan.abc_structures_sha256` to the earlier `abc.structures_sha256` and replay `abc_plan` in the same call. The branch, mother structure, geometry, mask and weight are checked before branch review flags augment the energy-based retained set. Use full scored scan records, recovered from the verified details file if the score receipt was compact.
+
+```json mcp=mlip_compare_model_agreement
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [],
+    "top_k": 1,
+    "tie_tolerance_ev": 0.001,
+    "compact": true,
+    "pair_plan": {
+      "arms": {"C": "m2"},
+      "holdout_metals": ["Cu"],
+      "validity_rule": "intact",
+      "allow_pending_references": true,
+      "dft_settings_hash": "pbe"
+    }
+  }
+}
+```
+
+Freeze the pool, validity rule and near-degeneracy tolerance before reading DFT labels. With `sampling="stratified_srswor"`, preserve the seeded draw, candidate IDs, inclusion probabilities and `design_sha256`. Linked branches default to metal, facet and adsorbate strata unless rows declare `stratum`. Pass the design hash back as `expected_design_sha256[group][arm]` when the labels arrive. Keep missing and failed labels in the pool with no validity value. Inspect `missing_planned_validation_ids` and finite-pool bounds when DFT coverage is incomplete. Use the weighted rate and sampling interval only when the stated sampling design and denominator are supported. Inspect group counts and missing evidence by metal, facet, species and parent before interpreting differences. Refined scan grids can reuse previously scored geometries with `checkpoint=true`. Send the paired digest and observed task attempts to `chem_compute_campaign_evidence_matrix` for costs and outcomes. Opposing forces and changed endpoints justify reviewing alternatives. Accuracy and cost gains require independent DFT evidence.
 
 ## Preoptimization Handoff
 
