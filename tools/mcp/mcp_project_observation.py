@@ -1,4 +1,5 @@
 """Project task status and current running-job observations."""
+
 from __future__ import annotations
 
 import posixpath
@@ -42,9 +43,10 @@ from servers.authorization import project_authorization_call
 
 def chem_compute_project_status(arguments: JsonDict) -> JsonDict:
     """Observe a project task, recording the observation by default."""
-    if any(k in arguments for k in ("expected_jobs", "task_ids", "monitor_id", "status_scope")) or (
-        arguments.get("anomalies_only") or arguments.get("anomaly_reasons")
-    ):
+    if any(
+        k in arguments
+        for k in ("expected_jobs", "task_ids", "monitor_id", "status_scope", "page_cursor")
+    ) or (arguments.get("anomalies_only") or arguments.get("anomaly_reasons")):
         from project_status_overview import project_status_overview
 
         return project_status_overview(arguments)
@@ -206,7 +208,9 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
             from quantum_failure_diagnosis import vasp_launch_evidence
 
             status_extra["launch_evidence"] = vasp_launch_evidence(delegated)
-        status_extra["observed_at"] = observation.get("observed_at") or datetime.now(UTC).isoformat()
+        status_extra["observed_at"] = (
+            observation.get("observed_at") or datetime.now(UTC).isoformat()
+        )
         if (
             engine == "vasp"
             and backend == "remote"

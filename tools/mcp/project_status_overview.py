@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,14 +72,27 @@ def _project_records(args):
                     raise ValueError("task_record_project_or_identity_mismatch")
                 yield record
         return
+    seen = set()
+    expected_total = None
     while True:
-        page = read_task_authority_page(query, limit=250)
+        # The storage port admits up to 1,000 rows including the lookahead.
+        page = read_task_authority_page(query, limit=999)
+        if expected_total is None:
+            expected_total = page["total"]
+        elif page["total"] != expected_total:
+            raise ValueError("task_bindings_changed_retry_overview")
         for entry in page["entries"]:
             record = entry["payload"].get("record") or {}
             if record.get("project_root") != project:
                 raise ValueError("task_record_project_mismatch")
+            task = record["task_id"]
+            if task in seen:
+                raise ValueError("task_bindings_changed_retry_overview")
+            seen.add(task)
             yield record
         if not page["has_more"]:
+            if len(seen) != expected_total:
+                raise ValueError("task_bindings_changed_retry_overview")
             break
         query["cursor"] = page["next_cursor"]
 
@@ -267,29 +280,32 @@ def _multi_site_live(args, sites, *, resume=None):
             prior.setdefault((row["site"], row["site_root"], row["engine"]), []).append(row)
         pending = {kind: set(keys) for kind, keys in resume["pending_batches"].items()}
 
-    def read_site(site):
+    def site_resume_for(site):
+        if not resume:
+            return None
+        engine, (target, root, _, _, _, _, _, _) = site
+        previous_rows = prior[target, root, engine]
+        batches = {
+            kind: [row["job_id"] for row in previous_rows if row["allocation_key"] in keys]
+            for kind, keys in pending.items()
+        }
+        return dict(observed_at=stamp, jobs=previous_rows, pending_batches=batches)
+
+    def read_site(site, site_resume, *, deferred=False):
         engine, (target, root, paths, _, _, _, _, _) = site
         remaining = math.ceil(deadline - time.monotonic())
-        site_resume = None
-        if resume:
-            previous_rows = prior[target, root, engine]
-            batches = {
-                kind: [row["job_id"] for row in previous_rows if row["allocation_key"] in keys]
-                for kind, keys in pending.items()
-            }
-            if not any(batches.values()):
-                return dict(
-                    jobs=[dict(row) for row in previous_rows],
-                    issues=[],
-                    reads=0,
-                    query_seconds={},
-                    pending_batches={},
-                    site=target,
-                    engine=engine,
-                    remote_root=root,
-                )
-            site_resume = dict(observed_at=stamp, jobs=previous_rows, pending_batches=batches)
-        if remaining < 1:
+        if site_resume and not any(site_resume["pending_batches"].values()):
+            return dict(
+                jobs=[dict(row) for row in site_resume["jobs"]],
+                issues=[],
+                reads=0,
+                query_seconds={},
+                pending_batches={},
+                site=target,
+                engine=engine,
+                remote_root=root,
+            )
+        if deferred or remaining < 1:
             result = _deferred_site(paths, "overview_deadline_exceeded", site_resume)
         else:
             site_args = dict(
@@ -323,8 +339,20 @@ def _multi_site_live(args, sites, *, resume=None):
         result.update(site=target, engine=engine, remote_root=root)
         return result
 
-    with ThreadPoolExecutor(max_workers=min(3, max(1, len(sites)))) as pool:
-        results = list(pool.map(read_site, sites))
+    if not sites:
+        results = []
+    else:
+        pool = ThreadPoolExecutor(max_workers=min(3, len(sites)))
+        try:
+            work = [(site, site_resume_for(site)) for site in sites]
+            futures = [pool.submit(read_site, *item) for item in work]
+            finished, _ = wait(futures, timeout=max(0, deadline - time.monotonic()))
+            results = [
+                future.result() if future in finished else read_site(*item, deferred=True)
+                for future, item in zip(futures, work, strict=True)
+            ]
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     timings = Counter()
     for result in results:
         timings.update(result["query_seconds"])
@@ -495,6 +523,20 @@ def _monitor(args):
         issues.append("monitor_snapshot_time_unverified")
     if snapshot.get("status") in {"partial", "failed", "blocked"}:
         issues.append("monitor_snapshot_incomplete")
+    health_status = (
+        "overdue"
+        if any(issue.startswith("monitor_") and issue.endswith(("overdue", "unverified"))
+               for issue in issues)
+        else heartbeat.get("status", "unknown")
+    )
+    worker_status = "failed" if monitor_status == "failed" else (
+        "interrupted" if monitor_status == "interrupted" else monitor_status
+    )
+    for row in rows:
+        row["monitor_health"] = dict(
+            heartbeat, status=health_status, worker_status=worker_status,
+            issues=list(issues),
+        )
     return dict(
         source="monitor",
         freshness="historical",
@@ -942,6 +984,7 @@ def _hash(value):
 _CACHE_PREFIX = b'{"sha256":"'
 _CACHE_RESULT = b'","result":'
 _CACHE_DECODER = json.JSONDecoder()
+_CACHE_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
 
 
 def _cache_digest(slot, body):
@@ -1009,21 +1052,21 @@ def _write_saved(slot, result, *, preserve_previous=False):
 
 
 def _cache_blocks(result):
-    """Encode large row arrays in bounded batches to avoid a second in-memory snapshot."""
+    """Hash and write the same bytes, with bounded encoding for large row arrays."""
     yield b"{"
-    for index, (key, value) in enumerate(sorted(result.items())):
+    for index, (key, value) in enumerate(result.items()):
         if index:
             yield b","
-        yield _json_bytes(key)[:-1] + b":"
+        yield _CACHE_ENCODER.encode(key).encode() + b":"
         if isinstance(value, list) and len(value) > 128:
             yield b"["
             for start in range(0, len(value), 128):
                 if start:
                     yield b","
-                yield _json_bytes(value[start : start + 128])[1:-2]
+                yield _CACHE_ENCODER.encode(value[start : start + 128])[1:-1].encode()
             yield b"]"
         else:
-            yield _json_bytes(value)[:-1]
+            yield _CACHE_ENCODER.encode(value).encode()
     yield b"}\n"
 
 
@@ -1034,6 +1077,7 @@ _DETAILED_FIELDS = {
     "progress",
     "numerical_evidence",
     "engine_evidence",
+    "runtime_evidence",
     "warnings",
     "anomalies",
 }
@@ -1051,11 +1095,22 @@ def _changed_fields(row):
         }
     monitor = row.get("monitor_health") or {}
     engine = row.get("engine_evidence") or {}
+    runtime = row.get("runtime_evidence") or {}
     return (
         progress or None,
         evidence or None,
         (monitor.get("status"), monitor.get("worker_status")),
         row.get("recorded_evidence"),
+        tuple(
+            runtime.get(key)
+            for key in (
+                "ionic_iteration",
+                "electronic_iteration",
+                "last_reported_total_moment_mu_b",
+            )
+        )
+        if runtime
+        else None,
         (
             engine.get("status"),
             engine.get("allocation_epoch"),
@@ -1080,6 +1135,7 @@ def _changed_fields(row):
                 "allocation_epoch",
                 "exit_code",
                 "native_read_status",
+                "terminal_unconfirmed",
             )
         ),
     )
@@ -1094,15 +1150,12 @@ def _observation_changed(before, after):
         and _DETAILED_FIELDS.isdisjoint(before)
         and _DETAILED_FIELDS.isdisjoint(after)
     ):
-        return any(
-            before.get(field) != after.get(field)
-            for field in (
-                "reason",
-                "dependency_status",
-                "dependency",
-                "partition",
-                "scheduler_state",
-            )
+        return (
+            before.get("reason") != after.get("reason")
+            or before.get("dependency_status") != after.get("dependency_status")
+            or before.get("dependency") != after.get("dependency")
+            or before.get("partition") != after.get("partition")
+            or before.get("scheduler_state") != after.get("scheduler_state")
         )
     return _changed_fields(before) != _changed_fields(after)
 
@@ -1121,7 +1174,7 @@ def _binding_change(before, after):
     return None
 
 
-def _overview_slot(args):
+def _overview_directory():
     evidence = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT", "")
     directory = Path(evidence) / "status-overviews"
     if (
@@ -1130,6 +1183,25 @@ def _overview_slot(args):
         and not directory.is_symlink()
         and not directory.parent.is_symlink()
     ):
+        return directory
+    return None
+
+
+def _cursor_scope(args):
+    return _hash(
+        [
+            str(Path(args["project_root"]).resolve()),
+            os.geteuid() if hasattr(os, "geteuid") else Path.home().resolve().as_posix(),
+            os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN"),
+            os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA"),
+            args["execution_mode"],
+            runtime_server_version(),
+        ]
+    )
+
+
+def _overview_slot(args):
+    if directory := _overview_directory():
         selector = next(key for key in ("expected_jobs", "task_ids", "status_scope") if key in args)
         selected = args[selector]
         if selector == "task_ids":
@@ -1137,8 +1209,8 @@ def _overview_slot(args):
         key = _hash(
             [
                 runtime_server_version(),
-                "project-status-overview-v4",
-                str(Path(args.get("project_root") or ".").resolve()),
+                "project-status-overview-v5",
+                _cursor_scope(dict(args, project_root=args.get("project_root") or ".")),
                 normalize_remote_target(args["target"]) if args.get("target") else None,
                 args.get("remote_root"),
                 selector,
@@ -1152,6 +1224,42 @@ def _overview_slot(args):
         )
         return directory / (key + ".json")
     return None
+
+
+_PAGE_CURSOR = re.compile(r"([a-f0-9]{64})\.([a-f0-9]{64})\.([1-9][0-9]{0,9})")
+_PAGE_FIELDS = (
+    "engine",
+    "receipt_detail",
+    "include_progress",
+    "include_intermediate",
+    "anomalies_only",
+    "anomaly_reasons",
+    "changes_only",
+    "limit",
+)
+
+
+def _page_context(args):
+    if args.get("project_root"):
+        return dict(
+            scope=_cursor_scope(args),
+            view={key: args[key] for key in _PAGE_FIELDS if key in args},
+        )
+    return None
+
+
+def _cursor_page(args):
+    cursor = _PAGE_CURSOR.fullmatch(args["page_cursor"])
+    directory = _overview_directory()
+    if not cursor or not directory:
+        raise ValueError("overview_cursor_invalid")
+    scope_key, token, offset = cursor.groups()
+    slot = directory / (scope_key + ".json")
+    found = _page(dict(args, page_token=token), slot)
+    context = found.get("_page_context") or {}
+    if context.get("scope") != _cursor_scope(args):
+        raise ValueError("overview_cursor_scope_mismatch")
+    return found, dict(args, **context["view"], offset=int(offset)), slot
 
 
 def _page(args, slot):
@@ -1382,6 +1490,7 @@ def _observe(
             "previous_workdir",
             "cleared_anomaly_reasons",
             "unconfirmed_anomaly_reasons",
+            "previous_allocation_anomaly_reasons",
         ):
             row.pop(field, None)
         job = _allocation_key(row)
@@ -1435,7 +1544,11 @@ def _observe(
             observed_at=result["observed_at"],
             identity="not_applicable",
         )
-        | ({"cleared_anomaly_reasons": reasons} if (reasons := anomaly_reasons(before)) else {})
+        | (
+            {"previous_allocation_anomaly_reasons": reasons}
+            if (reasons := _prior_anomaly_reasons(before))
+            else {}
+        )
         for job, before in old.items()
         if job not in paths
     ]
@@ -1450,6 +1563,8 @@ def _observe(
         previous_observed_at=previous["observed_at"] if previous else None,
         previous_token=current_token,
     )
+    if context := _page_context(args):
+        result["_page_context"] = context
     if manifest_identity:
         result["manifest_identity"] = manifest_identity
     if any(
@@ -1484,16 +1599,22 @@ def _failure_type(row):
     return row["status"] if row["status"] in {"unknown", "failed", "cancelled"} else None
 
 
+def _prior_anomaly_reasons(row):
+    return list(dict.fromkeys((*anomaly_reasons(row), *row.get("unconfirmed_anomaly_reasons", ()))))
+
+
 def _carry_cleared_reasons(before, row):
-    # Keep the previous reasons on the delta only, including when the job ID is reused.
-    previous = anomaly_reasons(before) + before.get("unconfirmed_anomaly_reasons", [])
+    previous = _prior_anomaly_reasons(before)
     if not previous:
         return
+    if row.get("binding_change"):
+        row["previous_allocation_anomaly_reasons"] = previous
+        return
     current = anomaly_reasons(row)
-    for reason in dict.fromkeys(previous):
+    for reason in previous:
         if reason in current:
             continue
-        if reason_unconfirmed(reason, row) and not row.get("binding_change"):
+        if reason_unconfirmed(reason, row):
             row.setdefault("unconfirmed_anomaly_reasons", []).append(reason)
         else:
             row.setdefault("cleared_anomaly_reasons", []).append(reason)
@@ -1513,6 +1634,7 @@ def _row_for_page(row, by_anomalous_job, changed, *, args, result):
         result["anomaly_reasons"] = reasons
     if not changed:
         result.pop("cleared_anomaly_reasons", None)
+        result.pop("previous_allocation_anomaly_reasons", None)
     result = status_row(
         result,
         full=full,
@@ -1573,6 +1695,14 @@ def project_status_overview(args):
         )
         args = dict(args, execution_mode=mode.value, engine=base["engine"])
         base["execution_mode"] = mode.value
+        slot = None
+        cursor_page = "page_cursor" in args
+        if cursor_page:
+            allowed = {"project_root", "page_cursor", "execution_mode", "engine"}
+            if not args.get("project_root") or engine_requested or args.keys() - allowed:
+                raise ValueError("overview_cursor_requires_project_and_original_mode")
+            result, args, slot = _cursor_page(args)
+            base["engine"] = args["engine"]
         reason_filter = set(args.get("anomaly_reasons", ()))
         anomaly_view = bool(args.get("anomalies_only") or reason_filter)
         if reason_filter.difference(ANOMALY_REASONS):
@@ -1583,9 +1713,9 @@ def project_status_overview(args):
             return local_vasp_status(
                 args, base, lifecycle_delegate_tool, _project_facade_resolve_local_path
             )
-        if "expected_jobs" not in args and not args.get("project_root"):
+        if not cursor_page and "expected_jobs" not in args and not args.get("project_root"):
             raise ValueError("project_root_required_for_status_overview")
-        if (
+        if not cursor_page and (
             sum(k in args for k in ("expected_jobs", "task_ids", "status_scope", "monitor_id")) != 1
             or any(k in args for k in ("task_id", "job_ids", "remote_workdir"))
             or ("manifest_path" in args and "status_scope" not in args)
@@ -1620,22 +1750,26 @@ def project_status_overview(args):
             or (args.get("require_authenticated_source") is True)
         ):
             raise ValueError("conflicting_overview_selectors")
-        if "monitor_id" in args:
+        if cursor_page:
+            pass
+        elif "monitor_id" in args:
             if not base["execute_requested"]:
                 return dict(base, status="planned")
             result = _monitor(args)
             if result["monitor_kind"] == "slurm" and not engine_requested:
                 base["engine"] = "unknown"
         elif args.get("page_token") and base["execute_requested"]:
-            result = _page(args, _overview_slot(args))
+            slot = _overview_slot(args)
+            result = _page(args, slot)
         elif base["engine"] == "all":
-            result = _multi_site(args, _overview_slot(args) if base["execute_requested"] else None)
+            slot = _overview_slot(args) if base["execute_requested"] else None
+            result = _multi_site(args, slot)
             if result.get("status") == "planned":
                 return dict(base, **result)
         elif (
             "manifest_path" in args
             and base["execute_requested"]
-            and (cached := _cached_manifest(args, _overview_slot(args)))
+            and (cached := _cached_manifest(args, slot := _overview_slot(args)))
         ):
             result = cached
         else:
@@ -1644,6 +1778,7 @@ def project_status_overview(args):
                 return dict(
                     base, status="planned", total=len(paths), target=target, skipped_tasks=skipped
                 )
+            slot = _overview_slot(args)
             result = _batch(
                 args,
                 target,
@@ -1654,13 +1789,14 @@ def project_status_overview(args):
                 monitors,
                 skipped,
                 recorded,
-                _overview_slot(args),
+                slot,
             )
         rows = result.pop("jobs")
         skipped = result.pop("skipped_tasks", [])
         removed = result.pop("removed_bindings", [])
         result.pop("bindings", None)
         result.pop("manifest_identity", None)
+        context = result.pop("_page_context", None)
         pending = sum(map(len, result.pop("pending_batches", {}).values()))
         result["pending_recheck_count"] = pending
         if pending and result.get("page_token") and result["source"] in {"live", "resumed"}:
@@ -1673,7 +1809,7 @@ def project_status_overview(args):
             and args.get("include_progress", True)
         ):
             result["issues"] = [*result["issues"], "engine_progress_requires_single_task_status"]
-        counts = Counter(r["status"] for r in rows)
+        counts = Counter()
         failure_types = Counter()
         pending_reasons = Counter()
         dependency_counts = Counter()
@@ -1684,6 +1820,7 @@ def project_status_overview(args):
         missing_progress = 0
         for row in rows:
             status = row["status"]
+            counts[status] += 1
             progress = row.get("progress_status") or "unknown"
             progress_counts[progress] += 1
             if status == "pending":
@@ -1722,6 +1859,7 @@ def project_status_overview(args):
                 if changed:
                     reasons = reasons + row.get("cleared_anomaly_reasons", [])
                     reasons += row.get("unconfirmed_anomaly_reasons", [])
+                    reasons += row.get("previous_allocation_anomaly_reasons", [])
                 return reason_filter.intersection(reasons) if reason_filter else bool(reasons)
             return changed or args.get("receipt_detail") == "full" or priority(row) < 4
 
@@ -1729,7 +1867,7 @@ def project_status_overview(args):
             []
             if result.get("unchanged")
             or (args.get("changes_only") and result.get("changes_unavailable"))
-            else [r for r in (*rows, *removed) if selected(r)]
+            else [row for group in (rows, removed) for row in group if selected(row)]
         )
 
         def order(row):
@@ -1745,6 +1883,16 @@ def project_status_overview(args):
         start = args.get("offset", 0)
         end = start + args.get("limit", 50)
         page = heapq.nsmallest(end, shown, key=order)[start:end]
+        next_offset = end if end < len(shown) else None
+        next_cursor = {}
+        if (
+            next_offset is not None
+            and slot
+            and result.get("page_token")
+            and context
+            and (cursor_page or context == _page_context(args))
+        ):
+            next_cursor["next_page_cursor"] = f"{slot.stem}.{result['page_token']}.{next_offset}"
         partial = skipped or result["issues"] or counts["unknown"]
         jobs = [
             _row_for_page(row, by_anomalous_job, changed, args=args, result=result) for row in page
@@ -1753,6 +1901,7 @@ def project_status_overview(args):
         return dict(
             base,
             **result,
+            **next_cursor,
             status="partial" if partial else "ok",
             progress_unavailable=missing_progress,
             anomalies=dict(raw_anomalies),
@@ -1766,7 +1915,7 @@ def project_status_overview(args):
             jobs=jobs,
             selected_count=len(shown),
             anomaly_jobs=len(by_anomalous_job),
-            next_offset=end if end < len(shown) else None,
+            next_offset=next_offset,
             execution_performed=bool(result.get("reads")),
             pending_reasons=dict(pending_reasons),
         )

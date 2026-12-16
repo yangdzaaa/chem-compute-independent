@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import posixpath
+import re
 import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta, timezone
@@ -75,6 +77,20 @@ class SnapshotRows:
         row.setdefault("workdir", path)
         row["observed_at"] = self.snapshot.get("observed_at")
         row["scheduler_source"] = "slurm_snapshot"
+        if row.get("scheduler_terminal_confirmed") is not True and str(
+            allocation.get("JobState") or allocation.get("State") or ""
+        ).split(" ", 1)[0] in {
+            "COMPLETED",
+            "FAILED",
+            "CANCELLED",
+            "TIMEOUT",
+            "NODE_FAIL",
+            "OUT_OF_MEMORY",
+            "BOOT_FAIL",
+            "DEADLINE",
+            "PREEMPTED",
+        }:
+            row["terminal_unconfirmed"] = True
         if row.get("identity") == "matched":
             row["allocation_epoch"] = allocation.get("allocation_epoch") or allocation.get(
                 "StartTime"
@@ -95,7 +111,58 @@ class SnapshotRows:
             except (ArithmeticError, KeyError, TypeError, ValueError):
                 row.setdefault("warnings", []).append("invalid_numerical_evidence")
                 row["numerical_evidence"] = _vasp_evidence(row, {}, None, allocation)
+            if iteration := _vasp_tail_iteration(task, path):
+                row["runtime_evidence"] = iteration
         return advise(row)
+
+
+def _vasp_tail_iteration(task, path):
+    from chem_compute_vasp.text_output import (
+        _OUTCAR_MAGNETIZATION_RECORD,
+        ElectronicCycleTracker,
+        _finite_outcar_energy_number,
+    )
+
+    meta = (task.get("files") or {}).get("OUTCAR") or {}
+    body = task.get("outcar_tail") or ""
+    if (
+        not isinstance(body, str)
+        or not body
+        or (
+            task.get("path_status"),
+            task.get("resolved_workdir"),
+            meta.get("path_status"),
+            meta.get("resolved_path"),
+        )
+        != ("observed", path, "observed", posixpath.join(path, "OUTCAR"))
+    ):
+        return None
+    lines = body.splitlines()
+    if not body.endswith("\n"):
+        lines = lines[:-1]
+    headers = [index for index, line in enumerate(lines) if re.match(r"^\s*vasp\.\d", line)]
+    if headers:
+        lines = lines[headers[-1] :]
+    tracker = ElectronicCycleTracker()
+    moment = None
+    for line in lines:
+        tracker.consume_line(line)
+        match = _OUTCAR_MAGNETIZATION_RECORD.search(line)
+        if match:
+            moment = _finite_outcar_energy_number(match[1])
+    if not (headers or tracker.last_iteration or moment is not None):
+        return None
+    ionic, electronic = tracker.last_iteration or (None, None)
+    return dict(
+        source="OUTCAR",
+        scope="latest_visible_complete_lines",
+        sha256=hashlib.sha256(body.encode()).hexdigest(),
+        mtime_epoch_seconds=meta.get("mtime_epoch_seconds"),
+        run_header_observed=bool(headers),
+        ionic_iteration=ionic,
+        electronic_iteration=electronic,
+        last_reported_total_moment_mu_b=moment,
+    )
 
 
 def _allocation_started(allocation, evidence):
