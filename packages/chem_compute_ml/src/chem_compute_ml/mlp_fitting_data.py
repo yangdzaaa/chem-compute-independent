@@ -75,6 +75,20 @@ class MlpLabelSource(MlpInput):
     energy_reference: Name
     energy_kind: Literal["total_energy", "free_energy", "sigma_zero_energy"]
     electronic_converged: Literal[True]
+    electronic_state: MlpElectronicState | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    origin_trajectory_ref: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class MlpElectronicState(MlpInput):
+    charge: Annotated[int, Field(strict=True, ge=-32, le=32)]
+    multiplicity: Annotated[int, Field(strict=True, ge=1, le=65)]
+
+    def check_atoms(self, atoms):
+        electrons = sum(int(n) for n in atoms.numbers) - self.charge
+        if electrons < self.multiplicity - 1 or (electrons + self.multiplicity) % 2 != 1:
+            raise MlpError("invalid_charge_multiplicity_for_composition")
 
 
 class MlpLabeledFrame(MlpInput):
@@ -291,6 +305,8 @@ def canonical_labels(frame):
     from ase.stress import voigt_6_to_full_3x3_stress
 
     atoms = frame.geometry.to_ase()
+    if frame.source.electronic_state is not None:
+        frame.source.electronic_state.check_atoms(atoms)
     n = len(atoms)
     mapping = tuple(range(n)) if frame.label_to_geometry is None else frame.label_to_geometry
     if len(frame.forces) != n or sorted(mapping) != list(range(n)):
@@ -331,10 +347,7 @@ def check_dataset(frames, *, require_train=True):
     splits = {frame.split for frame in frames}
     if require_train and not {"train", "test"} <= splits:
         raise MlpError("train_and_test_splits_required")
-    lineage = {
-        (frame.source.method_ref, frame.source.energy_reference, frame.source.energy_kind)
-        for frame in frames
-    }
+    lineage = {label_lineage(frame.source) for frame in frames}
     if len(lineage) != 1:
         raise MlpError("incompatible_method_or_energy_reference")
     groups = {}
@@ -347,14 +360,28 @@ def check_dataset(frames, *, require_train=True):
         if source_frame in source_frames:
             raise MlpError("duplicate_source_frame", frame.frame_id)
         source_frames.add(source_frame)
-        for kind, key in (
-            ("parent", frame.parent_id),
-            ("trajectory", frame.trajectory_id),
-            ("source", frame.source.source_sha256),
-        ):
+        for kind, key in frame_groups(frame):
             if groups.setdefault((kind, key), frame.split) != frame.split:
                 raise MlpError(f"cross_split_{kind}_leakage", key)
         key = geometry_key(frame.geometry.to_ase())
         if geometries.setdefault(key, frame.split) != frame.split:
             raise MlpError("cross_split_duplicate_geometry", frame.frame_id)
     return next(iter(lineage)), set(groups), set(geometries)
+
+
+def label_lineage(source):
+    state = source.electronic_state
+    return (
+        source.method_ref,
+        source.energy_reference,
+        source.energy_kind,
+        None if state is None else (state.charge, state.multiplicity),
+    )
+
+
+def frame_groups(frame):
+    yield "parent", frame.parent_id
+    yield "trajectory", frame.trajectory_id
+    yield "source", frame.source.source_sha256
+    if frame.source.origin_trajectory_ref is not None:
+        yield "origin_trajectory", frame.source.origin_trajectory_ref

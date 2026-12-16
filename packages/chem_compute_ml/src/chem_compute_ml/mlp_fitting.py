@@ -7,6 +7,7 @@ import binascii
 import importlib.metadata
 import math
 from collections import defaultdict
+from threading import Lock
 from time import perf_counter
 from typing import Annotated, ClassVar, Literal
 
@@ -14,6 +15,7 @@ from pydantic import Field, FiniteFloat, ValidationError
 
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
+    MlpElectronicState,
     MlpError,
     MlpGeometry,
     MlpInput,
@@ -25,7 +27,9 @@ from chem_compute_ml.mlp_fitting_data import (
     digest,
     frame_from_force_reference,
     frame_from_vasp_ionic_health,
+    frame_groups,
     geometry_key,
+    label_lineage,
     labeled_frames_from_extxyz,
 )
 
@@ -44,10 +48,10 @@ __all__ = [
 MODEL_VERSION = "chem_compute_mlp.chgnet_small.v1"
 CUTOFF_ANGSTROM = 4.5
 STRESS_GPA_PER_EV_ANGSTROM3 = 160.21766208  # CHGNet 0.4.2 internal factor
+_MODEL_INITIALIZATION_LOCK = Lock()
 
 
-class FitRequest(MlpInput):
-    frames: tuple[MlpLabeledFrame, ...] = Field(min_length=2, max_length=128)
+class FitSettings(MlpInput):
     seed: Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
     epochs: Annotated[int, Field(strict=True, ge=1, le=100)]
     learning_rate: Annotated[FiniteFloat, Field(gt=0, le=0.1)]
@@ -59,6 +63,10 @@ class FitRequest(MlpInput):
     atomic_reference_ev: dict[str, FiniteFloat] = Field(default_factory=dict, max_length=94)
 
 
+class FitRequest(FitSettings):
+    frames: tuple[MlpLabeledFrame, ...] = Field(min_length=2, max_length=128)
+
+
 class PotentialArtifact(MlpInput):
     version: Literal["chem_compute_mlp.chgnet_small.v1"]
     runtime_versions: dict[str, str] = Field(max_length=4)
@@ -67,10 +75,13 @@ class PotentialArtifact(MlpInput):
     method_ref: Name
     energy_reference: Name
     energy_kind: Literal["total_energy", "free_energy", "sigma_zero_energy"]
-    atomic_reference_ev: dict[str, FiniteFloat] = Field(max_length=94)
-    seen_groups: tuple[tuple[Literal["parent", "trajectory", "source"], Name], ...] = Field(
-        max_length=8192
+    electronic_state: MlpElectronicState | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
+    atomic_reference_ev: dict[str, FiniteFloat] = Field(max_length=94)
+    seen_groups: tuple[
+        tuple[Literal["parent", "trajectory", "source", "origin_trajectory"], Name], ...
+    ] = Field(max_length=8192)
     seen_geometry_sha256: tuple[SHA256, ...] = Field(max_length=8192)
     evidence_kinds: tuple[Literal["synthetic", "replay", "native"], ...] = Field(
         min_length=1, max_length=3
@@ -97,7 +108,7 @@ def _backend():
 
 def _new_model(torch, chgnet, seed):
     # CHGNet uses Torch's global CPU RNG during layer initialization. Restore it afterward.
-    with torch.random.fork_rng(devices=[]):
+    with _MODEL_INITIALIZATION_LOCK, torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
         model = chgnet(
             atom_fea_dim=12,
@@ -217,6 +228,8 @@ def load_mlp_calculator(artifact, expected_sha256):
             super().calculate(atoms, properties, system_changes)
             try:
                 clean = MlpGeometry.from_ase(self.atoms).to_ase()
+                if payload.electronic_state is not None:
+                    payload.electronic_state.check_atoms(clean)
                 _check_structure(clean, payload.min_distance_angstrom, payload)
                 # Runtime requires derivatives even during inference.
                 with torch.enable_grad():
@@ -344,6 +357,7 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
             method_ref=lineage[0],
             energy_reference=lineage[1],
             energy_kind=lineage[2],
+            electronic_state=train[0][0].source.electronic_state,
             atomic_reference_ev=references,
             seen_groups=sorted(groups),
             seen_geometry_sha256=sorted(keys),
@@ -378,16 +392,14 @@ def fit_mlp(request, *, initial_artifact=None, initial_sha256=None):
 
 
 def _lineage(payload):
-    return payload.method_ref, payload.energy_reference, payload.energy_kind
+    return label_lineage(payload)
 
 
 def _check_independence(payload, frames):
     seen, geometries = set(payload.seen_groups), set(payload.seen_geometry_sha256)
     for frame in frames:
         if (
-            ("parent", frame.parent_id) in seen
-            or ("trajectory", frame.trajectory_id) in seen
-            or ("source", frame.source.source_sha256) in seen
+            any(group in seen for group in frame_groups(frame))
             or geometry_key(frame.geometry.to_ase()) in geometries
         ):
             raise MlpError("evaluation_overlaps_prior_dataset", frame.frame_id)

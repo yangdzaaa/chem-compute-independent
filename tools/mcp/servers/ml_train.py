@@ -26,6 +26,12 @@ from chem_compute_ml.input_objects import (
     prepare_ml_input_object_preview,
 )
 from chem_compute_ml.matrix_regression import MatrixRegression, StudyRegression, convert
+from chem_compute_ml.mlp_workflow import (
+    MlpReadRequest,
+    MlpWorkflowRequest,
+    inspect_mlp_workflow,
+    run_mlp_workflow,
+)
 from chem_compute_ml.portable_forest import PredictGrouped, predict
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationRequest,
@@ -99,6 +105,36 @@ def tools() -> list[ToolSpec]:
         ),
         *state_recovery_tools(),
         *state_submission_tools(),
+        ToolSpec(
+            name="ml_train_mlp",
+            description=(
+                "Execute a bounded local CHGNet workflow and publish one complete JSON receipt "
+                "in an existing output_dir inside CHEM_COMPUTE_EVIDENCE_ROOT. Operations: "
+                "import_aimd, fit (optional same-architecture initial model), validate, score, "
+                "dynamics (optional previous segment), and plan_relabel using a label budget. "
+                "Use file and model SHA-256 values returned by prior calls. Exact repeat calls "
+                "reuse the verified receipt. Compact replies omit arrays and weights. "
+                "Inputs stay in project_root or the explicit evidence artifact read scope. "
+                "Use mlp_read_receipt for details and trajectory extxyz."
+            ),
+            input_schema=MlpWorkflowRequest.model_json_schema(),
+            handler=ml_train_mlp,
+            annotations={
+                "readOnlyHint": False, "destructiveHint": False,
+                "idempotentHint": True, "openWorldHint": False,
+            },
+        ),
+        ToolSpec(
+            name="mlp_read_receipt",
+            description=(
+                "Read a SHA-256-bound MLP workflow receipt. Inspect the summary, model, checkpoint, "
+                "relabel manifest, paged frames or records, or a paged extxyz trajectory. "
+                "Set artifact_read_root explicitly for an evidence directory outside the project."
+            ),
+            input_schema=MlpReadRequest.model_json_schema(),
+            handler=mlp_read_receipt,
+            annotations=_preview_annotations(),
+        ),
         ToolSpec(
             name="ml_train_import_candidate_predictions",
             description=(
@@ -872,6 +908,22 @@ def ml_train_profile(_arguments: JsonDict) -> JsonDict:
         "python": MAIN_PYTHON,
         "libraries": {"mlflow": "main-python", "dvc": "main-python", "torch": "main-python"},
     }
+
+
+def ml_train_mlp(arguments: JsonDict) -> JsonDict:
+    try:
+        project = resolve_project_root(arguments["project_root"])
+    except (KeyError, ValueError, OSError, AuthorizationTicketRootPolicyError):
+        return {"status": "blocked", "code": "mlp_project_scope_invalid"}
+    return run_mlp_workflow(arguments, project=project)
+
+
+def mlp_read_receipt(arguments: JsonDict) -> JsonDict:
+    try:
+        project = resolve_project_root(arguments["project_root"])
+    except (KeyError, ValueError, OSError, AuthorizationTicketRootPolicyError):
+        return {"status": "blocked", "code": "mlp_project_scope_invalid"}
+    return inspect_mlp_workflow(arguments, project=project)
 
 
 def ml_train_mlflow_version(arguments: JsonDict) -> JsonDict:
