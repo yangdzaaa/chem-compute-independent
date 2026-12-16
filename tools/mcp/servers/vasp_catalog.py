@@ -670,6 +670,26 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             },
                             "minimum_frequency_cm1": {"type": "number", "exclusiveMinimum": 0},
                             "expected_mode_count": {"type": "integer", "minimum": 2},
+                            "reuse_frequency_observations": {
+                                "type": "boolean",
+                                "description": "Reuse validated local frequency spectra and mode vectors across temperature grids and processes under CHEM_COMPUTE_EVIDENCE_ROOT.",
+                            },
+                            "frequency_input_sha256": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Bind each collected frequency INCAR, KPOINTS and POTCAR to a reviewed digest. Requires frequency_structures and the matching POSCAR beside each OUTCAR.",
+                                "required": ["initial", "transition", "final"],
+                                "properties": {
+                                    role: {
+                                        "type": "object", "additionalProperties": False,
+                                        "required": ["INCAR", "KPOINTS", "POTCAR"],
+                                        "properties": {
+                                            name: {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+                                            for name in ("INCAR", "KPOINTS", "POTCAR")
+                                        },
+                                    }
+                                    for role in ("initial", "transition", "final")
+                                },
+                            },
                             "initial_outcar": {"type": "string"},
                             "transition_outcar": {"type": "string"},
                             "direction": {
