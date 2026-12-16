@@ -733,6 +733,9 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 cycles = call({key: value for key, value in cycle_args.items() if key != "output_path"}, 15)["result"]
                 assert cycles["parsed_sources"] == 6
                 assert receipt["reused_sources"] == 0 and cycles["reused_sources"] == 6
+                concurrent = call({**cycle_args, "parameters": {"cases": cases, "workers": 2},
+                                   "output_path": "parallel-temperatures.json"}, 25)
+                assert concurrent["sha256"] == receipt["sha256"] and concurrent["reused_sources"] == 6
                 low, high, replica = cycles["runs"]
                 assert low["ensembles"] == replica["ensembles"]
                 assert high["ensembles"]["reactant"]["h_hartree"] == pytest.approx(-112.42)
@@ -747,6 +750,8 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 assert selected["temperature_k"] == 350
                 ratio = 3 * math.exp(-0.001 * physical_constants["Hartree energy"][0] / (Boltzmann * 350))
                 assert selected["members"][1]["weight"] == pytest.approx(ratio / (1 + ratio))
+                cache = sorted((tmp_path / "evidence").rglob("molecular-thermochemistry/*/*.json"))
+                assert len(cache) == 6
                 changed = project / "warm-second.out"
                 before = changed.read_text()
                 changed.write_text(before.replace("-112.459", "-112.458"))
@@ -766,7 +771,6 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
                 book.close()
                 changed.write_text(before)
                 binding.update(reaction_path="temperatures.json", reaction_sha256=receipt["sha256"])
-                cache = sorted((tmp_path / "evidence").rglob("molecular-thermochemistry/*/*.json"))
                 cache[0].write_text("{broken")
                 rebuilt = call({**cycle_args, "output_path": "rebuilt-temperatures.json"}, 24)
                 assert rebuilt["reused_sources"] == 5 and rebuilt["sha256"] == receipt["sha256"]
@@ -851,6 +855,8 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
         run = report["runs"][0]
         assert run["status"] == "complete", run["conformers"]
         assert run["closures"][0]["residual_kj_mol"] == pytest.approx(0)
+        assert run["closures"][0]["residual_h_kj_mol"] == pytest.approx(0)
+        assert run["closures"][0]["residual_s_j_mol_k"] == pytest.approx(0)
         assert run["enthalpy_evidence_status"] == "complete"
         handoff = dict(molecular=report, case_id="ambient", time_s=0.25,
                        initial=dict(reactant=1, product=0), enthalpy_evidence=run["enthalpy_evidence"])

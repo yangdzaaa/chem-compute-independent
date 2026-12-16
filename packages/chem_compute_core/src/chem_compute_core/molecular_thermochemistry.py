@@ -124,13 +124,15 @@ def reservoir_exchange(
         or not reference["source"].strip()
         or not isinstance(reference.get("label"), str)
         or not reference["label"].strip()
-        or reference["standard_state"] != "1M"
-        or reference["solvent"] != solvent
-        or reference["temperature_k"] != temperature_k
         or not finite(temperature_k)
         or temperature_k <= 0
     ):
         raise ValueError("incompatible_absolute_reference")
+    for field, expected in (
+        ("standard_state", "1M"), ("solvent", solvent), ("temperature_k", temperature_k),
+    ):
+        if reference.get(field) != expected:
+            raise ValueError("absolute_reference_mismatch:" + field)
     if (
         type(electrons) is not int
         or type(protons) is not int
