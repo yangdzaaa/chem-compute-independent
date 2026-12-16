@@ -70,6 +70,19 @@ def _unique(rows, fields):
     return list(unique.values())
 
 
+def check_distinct_allocations(rows):
+    places = defaultdict(set)
+    for row in rows:
+        if not row.get("job_id") or not row.get("remote_workdir"):
+            continue
+        identity = str(row["job_id"]), row["remote_workdir"]
+        target = row.get("target") or None
+        seen = places[identity]
+        if target in seen or None in seen or (target is None and seen):
+            raise ValueError("scheduler_allocation_reused_across_attempts")
+        seen.add(target)
+
+
 def _stats(rows, key):
     values = [r[key] for r in rows if r.get(key) is not None]
     if any(type(v) not in (float, int) or not isfinite(v) or v < 0 for v in values):
@@ -125,6 +138,50 @@ def _timeline(intervals):
         "busy_union_s": union,
         "cumulative_s": sum(b - a for a, b in ordered),
     }
+
+
+def execution_wall_time(rows, *, window_complete):
+    """Account for the union of observed execution intervals in seconds."""
+    intervals = []
+    incomplete = 0
+    for row in rows:
+        start = row.get("execution_started_s")
+        stop = row.get("execution_stopped_s")
+        if row.get("execution_skipped") is True:
+            if start is not None or stop is not None:
+                raise ValueError("execution_skipped_conflicts_with_interval")
+            continue
+        if stop is None or start is None:
+            incomplete += 1
+        if start is None:
+            if stop is not None:
+                raise ValueError("execution_stop_requires_start")
+            continue
+        end = row.get("observed_s") if stop is None else stop
+        if (
+            type(start) not in (int, float)
+            or not isfinite(start)
+            or (
+                end is not None
+                and (type(end) not in (int, float) or not isfinite(end) or end < start)
+            )
+        ):
+            raise ValueError("invalid_execution_interval")
+        if row.get("prepared_s") is not None and start < row["prepared_s"]:
+            raise ValueError("execution_precedes_task_preparation")
+        if end is not None:
+            if row.get("accepted_s") is not None and end > row["accepted_s"]:
+                raise ValueError("execution_ends_after_acceptance")
+            intervals.append(dict(start_s=start, end_s=end))
+    observed = _timeline(intervals)
+    lower = observed["busy_union_s"] if observed else None
+    if lower is None and rows and not incomplete:
+        lower = 0
+    return dict(
+        observed=observed,
+        incomplete_attempts=incomplete,
+        busy_union_s_bounds=[lower, lower if window_complete and not incomplete else None],
+    )
 
 
 def _decision(row):
@@ -392,14 +449,18 @@ def _workflow_cost(spec, attempts, history):
     missing, reused, billed, ends = [], [], [], []
     pending = []
     retries = 0
+    executions = []
+    execution_coverage_complete = True
     for key in stages:
         group = sorted(attempts.get(key, []), key=lambda r: r["attempt"])
+        gaps = any(row["attempt"] != i for i, row in enumerate(group, 1))
+        if (not group and key not in history) or gaps:
+            execution_coverage_complete = False
         if group:
             retries += len(group) - 1
             billed.extend(group)
-            if any(r["attempt"] != i for i, r in enumerate(group, 1)) or any(
-                _decision(r) is None for r in group
-            ):
+            executions.extend(group)
+            if gaps or any(_decision(r) is None for r in group):
                 missing.append(key)
                 pending.extend(r for r in group if _decision(r) is None)
                 continue
@@ -476,6 +537,10 @@ def _workflow_cost(spec, attempts, history):
         if exact is None:
             bounds[metric][1] = value
             caps_used[metric] = evidence
+    hardware = defaultdict(list)
+    if spec.get("report_execution") is True:
+        for row in executions:
+            hardware[row.get("hardware") or "unknown"].append(row)
     return dict(
         id=spec["id"],
         incomplete=missing,
@@ -493,6 +558,21 @@ def _workflow_cost(spec, attempts, history):
         observed_gpu_hours=gpu_hours,
         gpu_hours_bounds=bounds["gpu_hours"],
         upper_bound_sources=caps_used,
+        **(
+            dict(
+                execution_wall_time=execution_wall_time(
+                    executions, window_complete=window_complete and execution_coverage_complete
+                ),
+                execution_cost_by_hardware={
+                    key: {
+                        metric: _stats(group, metric) for metric in ("dft_core_hours", "gpu_hours")
+                    }
+                    for key, group in hardware.items()
+                },
+            )
+            if spec.get("report_execution") is True
+            else {}
+        ),
     )
 
 
@@ -502,14 +582,7 @@ def evaluate_efficiency(tasks, options):
     rows = _unique(
         [observed_attempt(t) for t in tasks if not t.get("preview")], ("system_id", "attempt")
     )
-    allocations = set()
-    for row in rows:
-        if not all(row.get(k) for k in ("job_id", "remote_workdir", "scheduler_state")):
-            continue
-        identity = row.get("target"), str(row["job_id"]), row["remote_workdir"]
-        if identity in allocations:
-            raise ValueError("scheduler_allocation_reused_across_attempts")
-        allocations.add(identity)
+    check_distinct_allocations(rows)
     for row in rows:
         cpus, elapsed = row.get("allocated_cpus"), row.get("elapsed_s")
         if cpus is not None and elapsed is not None:

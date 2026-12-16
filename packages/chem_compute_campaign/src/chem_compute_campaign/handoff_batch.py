@@ -34,15 +34,17 @@ def _uses_dynamic_evidence(value):
     return False
 
 
-def _evaluate(item, bound, invoke, refresh, snapshot):
+def _evaluate(item, bound, invoke, refresh, snapshot, *, dynamic, md_digests, results):
     family = item.get("task_family")
     if family not in {"periodic_review", "md_interface", "microkinetics"}:
         raise ValueError("unsupported_batch_family")
     # Re-read file evidence and rerender mode-sensitive inputs on every invocation.
-    cacheable = not _uses_dynamic_evidence(item)
+    cacheable = not dynamic
     if snapshot is not None:
         if not cacheable and not refresh:
-            cacheable = _verified_md_reuse(item, snapshot.previous or {})
+            cacheable = _verified_md_parent(item, results) or _verified_md_reuse(
+                item, snapshot.previous or {}, md_digests
+            )
         return snapshot.evaluate(item, bound, invoke, refresh or not cacheable)
     key = hashlib.sha256(
         json.dumps(bound, allow_nan=False, ensure_ascii=False).encode()
@@ -63,7 +65,32 @@ def _evaluate(item, bound, invoke, refresh, snapshot):
     return result, False
 
 
-def _verified_md_reuse(item, previous):
+def _verified_md_parent(item, results):
+    result = results.get(item.get("md_from_task_id"), {})
+    if (
+        result.get("status") != "ok"
+        or item["task_family"] != "microkinetics"
+        or item["handoff"].get("model") != "open"
+        or "md_analysis" in item["handoff"]
+    ):
+        return False
+    parent = result["required_followups"][0]
+    source = parent.get("md_source") or {}
+    if not (
+        source.get("input_identity_checked")
+        and source.get("input_sha256")
+        and ("periodic_state" not in item["handoff"] or parent.get("vasp"))
+    ):
+        return False
+    remaining = {key: val for key, val in item["handoff"].items() if key != "periodic_state"}
+    # The passing parent already verified all source hashes and rendered the
+    # periodic input in this request. Independently bound options still need checks.
+    return not _uses_dynamic_evidence(remaining) and not _uses_dynamic_evidence(
+        item["handoff"].get("periodic_state")
+    )
+
+
+def _verified_md_reuse(item, previous, md_digests):
     handoff = item["handoff"]
     old = previous.get(item["task_id"])
     if (
@@ -82,7 +109,9 @@ def _verified_md_reuse(item, previous):
         return False
     from .md_profile import verify_md_files
 
-    return verify_md_files(evidence["input_sha256"]) == evidence.get("input_resolved_paths")
+    return verify_md_files(evidence["input_sha256"], digests=md_digests) == evidence.get(
+        "input_resolved_paths"
+    )
 
 
 def _delta(rows, current, since):
@@ -119,13 +148,21 @@ def _with_md_parent(item, source_id, by_id, parents):
     if handoff.get("model") != "open" or "md_analysis" in handoff:
         raise ValueError("md_parent_requires_open_network_without_inline_md_analysis")
     handoff = dict(handoff, md_analysis=selected["md_analysis"])
+    if "replica_seed" in selected:
+        from .md_profile import md_replica
+
+        handoff["md_analysis"] = md_replica(selected["md_analysis"], selected["replica_seed"])
     if "periodic_state" in handoff:
         state = handoff["periodic_state"]
         if "selection" in state or "vasp" not in selected or selected.get("target") != "dft":
             raise ValueError("periodic_state_requires_parent_static_selection")
         if "assessment" in state and "vasp_result" in selected:
             raise ValueError("provide_one_periodic_assessment")
-        selection = {k: v for k, v in selected.items() if k not in {"md_analysis", "vasp_result"}}
+        selection = {
+            k: v
+            for k, v in selected.items()
+            if k not in {"md_analysis", "vasp_result", "replica_seed"}
+        }
         state = dict(state, selection=selection)
         if "vasp_result" in selected:
             state["assessment"] = selected["vasp_result"]
@@ -145,15 +182,21 @@ def _with_energy_parents(child, by_id, results):
         original = by_id[source]["handoff"]
         prediction = results[source]["required_followups"][0]
         binding = handoff["molecular_thermal"]
+        thermal_keys = {"enthalpy_evidence", "gibbs_entropy_evidence"}
         if (
             "molecular" not in original
             or "report" in binding
             or "case_id" in binding
+            or thermal_keys & binding.keys()
             or not prediction.get("rates")
             or not prediction.get("analysis_id")
         ):
             raise ValueError("molecular_dependency_requires_one_verified_report")
-        binding = dict(binding, report=original["molecular"])
+        binding = dict(
+            binding,
+            report=original["molecular"],
+            **{key: original[key] for key in thermal_keys if key in original},
+        )
         if "case_id" in original:
             binding["case_id"] = original["case_id"]
         handoff["molecular_thermal"] = binding
@@ -193,10 +236,38 @@ def replay(task, invoke):
     if timeout is not None and (type(timeout) not in (int, float) or not 0 < timeout <= 86400):
         raise ValueError("batch_timeout_s_must_be_positive_and_bounded")
     deadline = monotonic() + timeout if timeout is not None else None
+    summary_limit = task.get("summary_limit")
+    if "summary_limit" in task and (
+        "batch_ref" not in task or type(summary_limit) is not int or not 0 <= summary_limit <= 500
+    ):
+        raise ValueError("summary_limit_requires_persistent_batch_and_limit_between_0_and_500")
     if "batch_ref" in task:
         if task.get("changes_only") is not True:
             raise ValueError("persistent_batch_requires_changes_only")
-        snapshot = Snapshot(task)
+        unchanged_query = (
+            task.get("changes") == []
+            and not task.keys()
+            & {
+                "items",
+                "retry_ids",
+                "resume_ids",
+                "timeout_s",
+                "snapshot_page",
+            }
+            and (
+                task.get("removed_ids", []) == []
+                and task.get("detail_ids", []) == []
+                and task.get("refresh", False) is False
+            )
+        )
+        snapshot = Snapshot(task, index_only=unchanged_query or "snapshot_page" in task)
+        if unchanged_query:
+            unchanged = snapshot.validate_unchanged()
+            if unchanged is not None:
+                if summary_limit is not None:
+                    unchanged.update(matching_row_count=0, rows_truncated=False)
+                return unchanged
+            snapshot.load_previous()
     elif "changes" in task or "removed_ids" in task:
         raise ValueError("delta_inputs_require_batch_ref")
     if "snapshot_page" in task:
@@ -214,11 +285,6 @@ def replay(task, invoke):
         return snapshot.page(
             task.get("since_token"), task["snapshot_page"], task.get("detail_ids", [])
         )
-    summary_limit = task.get("summary_limit")
-    if "summary_limit" in task and (
-        snapshot is None or type(summary_limit) is not int or not 0 <= summary_limit <= 500
-    ):
-        raise ValueError("summary_limit_requires_persistent_batch_and_limit_between_0_and_500")
     items = snapshot.items(task) if snapshot else task["items"]
     resume = task.get("resume_ids", [])
     if not isinstance(resume, list) or len(set(resume)) != len(resume):
@@ -263,6 +329,8 @@ def replay(task, invoke):
     details = {}
     rows = []
     hits = failures = pending = attempts = 0
+    requires_replay = False
+    md_digests = {}
     by_id = {item["task_id"]: item for item in items}
     resume_ids = set(resume)
     resumed = {}
@@ -312,12 +380,16 @@ def replay(task, invoke):
                 child["task_family"] != "microkinetics"
                 or child.get("gate_status") != "PASS"
                 or child["handoff"] != {"model": "lattice_kmc"}
-                or child["spatial_bootstrap"] is not True
+                or (
+                    child["spatial_bootstrap"] is not True
+                    and not isinstance(child["spatial_bootstrap"], dict)
+                )
                 or not 3 <= len(child.get("depends_on", [])) <= 256
             ):
                 raise ValueError("spatial_bootstrap_requires_passed_paired_draw_dependencies")
             prediction = compare_bootstrap_conditions(
-                {key: results[key]["required_followups"][0] for key in child["depends_on"]}
+                {key: results[key]["required_followups"][0] for key in child["depends_on"]},
+                None if child["spatial_bootstrap"] is True else child["spatial_bootstrap"],
             )
             return dict(status="ok", required_followups=[prediction], can_promote_to_success=False)
         if "condition_network_from" in child:
@@ -419,6 +491,9 @@ def replay(task, invoke):
         if identifier not in by_id:
             continue
         item = by_id[identifier]
+        stored_item = item
+        dynamic = _uses_dynamic_evidence(item)
+        requires_replay |= dynamic
         parents = {k: fingerprints.get(k) for k in graph[identifier]}
         try:
             if system is not None and (
@@ -466,8 +541,21 @@ def replay(task, invoke):
             ):
                 result, hit = old["result"], True
             else:
-                result, hit = _evaluate(item, bound, run, task.get("refresh", False), snapshot)
+                result, hit = _evaluate(
+                    item,
+                    bound,
+                    run,
+                    task.get("refresh", False),
+                    snapshot,
+                    dynamic=dynamic,
+                    md_digests=md_digests,
+                    results=results,
+                )
             hits += int(hit)
+            if snapshot and hit:
+                # Reuse the validated object identity for an unchanged item
+                # supplied in full or repeated in a delta.
+                stored_item = old["item"]
         except BatchDeadline:
             result = dict(
                 status="partial", caveats=["batch_deadline_before_item"], required_followups=[]
@@ -522,7 +610,7 @@ def replay(task, invoke):
             row["reason"] = str(result["caveats"][0])[:240]
         rows.append(row)
         if snapshot:
-            record = dict(item=item, result=result, parents=parents, summary=row)
+            record = dict(item=stored_item, result=result, parents=parents, summary=row)
             if (
                 result["status"] != "ok"
                 and not any("checkpoint" in row for row in result["required_followups"])
@@ -538,7 +626,7 @@ def replay(task, invoke):
         if identifier in requested:
             details[identifier] = result
     delta = (
-        snapshot.finish(rows, since)
+        snapshot.finish(rows, since, requires_replay=requires_replay or bool(failures or pending))
         if snapshot
         else _delta(rows, current, since)
         if changes_only
@@ -590,4 +678,8 @@ def _dependency_evidence(bound, result, value):
                 )
             },
         ]
+    if bound["task_family"] == "md_interface" and "replica_seed" in bound["handoff"]:
+        # The passing result is already bound to the chosen trajectory, frame
+        # and freshly verified source. Other ensemble members were not consumed.
+        return [bound.get("_parent_digests"), result]
     return [bound, result]

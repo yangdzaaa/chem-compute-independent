@@ -5,6 +5,7 @@ import json
 import math
 import os
 import stat
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -138,6 +139,8 @@ class Analysis(Input):
     _elapsed_molecules: np.ndarray | None = PrivateAttr(default=None)
     _joint_residence: list | None = PrivateAttr(default=None)
     _elapsed_conditional: np.ndarray | None = PrivateAttr(default=None)
+    _elapsed_frame_data: dict = PrivateAttr(default_factory=dict)
+    _retain_elapsed_frames: bool = PrivateAttr(default=False)
     _elapsed_blocks_share_samples: bool = PrivateAttr(default=False)
     _elapsed_evidence: dict | None = PrivateAttr(default=None)
     result: Result
@@ -152,7 +155,8 @@ class Analysis(Input):
     nitrogen: Indices
     charge_mapping: ChargeMapping | None = None
 
-    def checked(self, *, allow_partial_elapsed=False):
+    def checked(self, *, allow_partial_elapsed=False, retain_elapsed_frames=False):
+        self._retain_elapsed_frames = retain_elapsed_frames
         r = self.result
         ids = self.particle_ids
         selected = self.surface + self.carbon + self.nitrogen
@@ -369,16 +373,23 @@ class Analysis(Input):
                 raise ValueError("snapshot_density_mismatch")
         if r.joint_blocks is not None:
             if "elapsed" in r.joint_blocks:
-                self._elapsed_geometry = self._elapsed_integrals(
-                    np.stack((counts[:, 0], counts[:, 1], bins), axis=1)
-                )
+                geometry = np.stack((counts[:, 0], counts[:, 1], bins), axis=1)
+                self._elapsed_geometry = self._elapsed_integrals(geometry)
+                if self._retain_elapsed_frames:
+                    self._elapsed_frame_data["geometry"] = geometry
                 if mapped:
-                    self._elapsed_molecules = self._elapsed_integrals(np.asarray(molecule_counts))
+                    molecules = np.asarray(molecule_counts)
+                    self._elapsed_molecules = self._elapsed_integrals(molecules)
+                    if self._retain_elapsed_frames:
+                        self._elapsed_frame_data["molecules"] = molecules
             charge = None
             if charges and self._elapsed_geometry is not None:
                 areal = np.asarray(charges) / areas[:, None]
+                charge_density = areal / np.diff(edges)
+                if self._retain_elapsed_frames:
+                    self._elapsed_frame_data["charge"] = charge_density[:, None, :]
                 charge = self._elapsed_integrals(
-                    np.stack((areal / np.diff(edges), np.cumsum(areal, axis=1), charges), axis=1)
+                    np.stack((charge_density, np.cumsum(areal, axis=1), charges), axis=1)
                 )
             self._verify_joint(paired, charge)
 
@@ -507,9 +518,10 @@ class Analysis(Input):
         ):
             matching_values(elapsed[key], expected, "elapsed_joint_statistics_mismatch")
         self._elapsed_blocks = blocks
-        self._elapsed_conditional = self._elapsed_integrals(
-            np.stack((carbon * occupied, nitrogen * occupied), axis=1)
-        )
+        conditional = np.stack((carbon * occupied, nitrogen * occupied), axis=1)
+        self._elapsed_conditional = self._elapsed_integrals(conditional)
+        if self._retain_elapsed_frames:
+            self._elapsed_frame_data.update(moments=raw, conditional=conditional)
         entries, self._joint_residence = residence_entries(times, boundaries, occupied)
         for expected, supplied in zip(self._joint_residence, summaries, strict=True):
             for key, value in expected.items():
@@ -558,11 +570,75 @@ class Analysis(Input):
     def elapsed_geometry(self, layer):
         return self._elapsed_geometry[:, :, layer]
 
+    def elapsed_window(self, layer, window, max_gap):
+        """Integrate one layer over a supported segment of the native time axis."""
+        times = np.asarray(self.result.time_ps)
+        start, end = window
+        if start < times[0] or end > times[-1]:
+            raise ValueError("MD_window_outside_replica_support")
+        overlap = np.maximum(0, np.minimum(times[1:], end) - np.maximum(times[:-1], start))
+        if np.any((overlap > 0) & (np.diff(times) > max_gap)):
+            raise ValueError("MD_window_contains_unresolved_gap")
+        weight = overlap / (end - start)
+        values = {
+            name: (weight @ rows[:-1, :, layer])[None, :]
+            for name, rows in self._elapsed_frame_data.items()
+        }
+        grid = np.r_[start, times[(times > start) & (times < end)], end]
+        held = np.searchsorted(times, grid, side="right") - 1
+        occupied = self._elapsed_frame_data["moments"][held, 3, layer, None].astype(bool)
+        occupied[-1] &= occupied[-2]
+        entries, summaries = residence_entries(grid, [start, end], occupied)
+        return dict(
+            values,
+            residence=dict(
+                summaries[0],
+                observed_entries=int(entries[0, :2, 0].sum()),
+                right_censored_entries=int(entries[0, 1, 0]),
+                fragment_intervals=int(np.count_nonzero(overlap)),
+            ),
+        )
+
     def elapsed_conditional(self, layer):
         return self._elapsed_conditional[:, :, layer]
 
     def elapsed_molecules(self, layer):
         return None if self._elapsed_molecules is None else self._elapsed_molecules[:, :, layer]
+
+    def marker_molecules(self, label, composition, charge):
+        markers = set(self.carbon if label == "C" else self.nitrogen)
+        other_markers = set(self.nitrogen if label == "C" else self.carbon)
+        seen = set()
+        mapped_atoms = set()
+        for row in self.result.molecules:
+            atoms = row.atom_indices
+            covered = markers.intersection(atoms)
+            if not covered:
+                continue
+            if (
+                len(covered) != 1
+                or covered & seen
+                or len(set(atoms)) != len(atoms)
+                or mapped_atoms.intersection(atoms)
+                or other_markers.intersection(atoms)
+                or any(not 0 <= i < len(self.symbols) or i in self.surface for i in atoms)
+                or Counter(self.symbols[i] for i in atoms) != composition
+            ):
+                raise ValueError(f"MD_marker_molecule_composition_mismatch:{label}")
+            if self.charge_mapping is not None:
+                mapped = math.fsum(self.charge_mapping.charges_e[i] for i in atoms)
+                if not math.isclose(mapped, charge, rel_tol=0, abs_tol=1e-6):
+                    raise ValueError(f"MD_marker_molecule_charge_mismatch:{label}")
+            elif charge:
+                raise ValueError(f"MD_charged_marker_requires_atom_charge_mapping:{label}")
+            seen.update(covered)
+            mapped_atoms.update(atoms)
+        if seen != markers:
+            raise ValueError(f"MD_marker_molecule_mapping_incomplete:{label}")
+        return dict(
+            count=len(seen),
+            charge_source=self.charge_mapping.source_ref if self.charge_mapping else None,
+        )
 
     @property
     def elapsed_blocks(self):
@@ -604,10 +680,10 @@ class Analysis(Input):
         }
 
 
-def checked_runs(data, *, allow_partial_elapsed=False):
+def checked_runs(data, **checks):
     request = dict(data)
     expected = request.pop("input_sha256", None)
-    runs, source = _checked_runs(request, allow_partial_elapsed=allow_partial_elapsed)
+    runs, source = _checked_runs(request, **checks)
     joint_runs = [run for run in runs if run.result.joint_blocks is not None]
     if joint_runs:
         if len(joint_runs) != len(runs):
@@ -647,8 +723,64 @@ def checked_runs(data, *, allow_partial_elapsed=False):
     return runs, source
 
 
-def verify_md_files(expected):
+def md_replica(data, seed):
+    """Project one explicitly selected replica from the producer's ensemble receipt."""
+    result = data.get("result") or {}
+    rows = result.get("replicas")
+    if (
+        type(seed) is not int
+        or seed < 1
+        or result.get("status") != "ok"
+        or result.get("blockers")
+        or (result.get("readiness") or {}).get("blockers")
+        or not isinstance(rows, list)
+        or not all(isinstance(row, dict) for row in rows)
+    ):
+        raise ValueError("replica_seed_requires_a_complete_ensemble_receipt")
+    indices = [i for i, row in enumerate(rows) if row.get("seed") == seed]
+    if len(indices) != 1:
+        raise ValueError("replica_seed_must_identify_one_MD_member")
+    i = indices[0]
+    selected = rows[i]
+    if selected.get("status", "ok") != "ok" or selected["edges_nm"] != result["edges_nm"]:
+        raise ValueError("invalid_selected_MD_replica")
+    snapshots = [
+        {k: v for k, v in frame.items() if k != "concentration_replica_sem_mol_L"}
+        for frame in selected["snapshots"]
+    ]
+    repeated = data.get("replica_paths")
+    if repeated is None:
+        paths = list(dict.fromkeys(row["source_path"] for row in snapshots))
+    elif isinstance(repeated, list) and len(repeated) == len(rows):
+        paths = repeated[i]
+    else:
+        raise ValueError("replica_paths_mismatch")
+    if not isinstance(paths, list) or not paths or any(not isinstance(path, str) for path in paths):
+        raise ValueError("selected_MD_replica_requires_source_paths")
+    projection = {
+        k: v for k, v in data.items() if k not in {"replica_paths", "independent_replicas_ref"}
+    }
+    projection.update(result={"status": "ok", **selected, "snapshots": snapshots}, paths=paths)
+    if selected.get("source_format") in {"extxyz", "vasp-xdatcar"}:
+        if len(paths) != 1:
+            raise ValueError("AIMD_requires_one_embedded_topology_per_replica")
+        projection["topology"] = paths[0]
+    if "input_sha256" in projection:
+        projection["input_sha256"] = {
+            key: data["input_sha256"][key]
+            for key in dict.fromkeys([projection["topology"], *paths])
+        }
+    return projection
+
+
+def verify_md_files(expected, *, digests=None):
     seen, resolved = set(), {}
+    if digests is None:
+        digests = {}
+
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
     for name, expected_digest in expected.items():
         try:
             path = Path(name)
@@ -660,23 +792,23 @@ def verify_md_files(expected):
                 before = os.fstat(stream.fileno())
                 if not stat.S_ISREG(before.st_mode):
                     raise ValueError("missing_md_input")
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                key = (target, stamp(before))
+                digest = digests.get(key)
+                if digest is None:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 after = os.fstat(stream.fileno())
             current = target.stat()
             if (
                 path.resolve(strict=True) != target
-                or not os.path.samestat(after, current)
-                or any(
-                    getattr(before, field) != getattr(after, field)
-                    or getattr(after, field) != getattr(current, field)
-                    for field in ("st_size", "st_mtime_ns", "st_ctime_ns")
-                )
+                or key[1] != stamp(after)
+                or key[1] != stamp(current)
             ):
                 raise ValueError("changed_or_duplicated_md_input")
         except OSError as exc:
             raise ValueError("unreadable_md_input") from exc
         if digest != expected_digest or digest in seen:
             raise ValueError("changed_or_duplicated_md_input")
+        digests[key] = digest
         seen.add(digest)
         resolved[name] = str(target)
     return resolved
@@ -697,14 +829,14 @@ def _replica_observation(values, supplied, mean_key, sem_key, independent, error
     }
 
 
-def _checked_runs(data, *, allow_partial_elapsed=False):
+def _checked_runs(data, **checks):
     """Keep the common topology and independent trajectory origins separate."""
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("result"), dict)
         or "replicas" not in data["result"]
     ):
-        md = Analysis.model_validate(data).checked(allow_partial_elapsed=allow_partial_elapsed)
+        md = Analysis.model_validate(data).checked(**checks)
         return [md], md.provenance()
     common = dict(data)
     result = common.pop("result")
@@ -757,9 +889,7 @@ def _checked_runs(data, *, allow_partial_elapsed=False):
             if len(files) != 1 or (i == 0 and common["topology"] != files[0]):
                 raise ValueError("AIMD_requires_one_embedded_topology_per_replica")
             context = dict(common, topology=files[0])
-        md = Analysis(**context, paths=files, result=r).checked(
-            allow_partial_elapsed=allow_partial_elapsed
-        )
+        md = Analysis(**context, paths=files, result=r).checked(**checks)
         for path in md.paths:
             try:
                 canonical = Path(path).resolve()

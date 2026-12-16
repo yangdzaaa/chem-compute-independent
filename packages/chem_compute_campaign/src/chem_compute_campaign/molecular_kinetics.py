@@ -20,7 +20,12 @@ from scipy.constants import (
 from scipy.linalg import expm
 from scipy.special import logsumexp
 
-from .bridge_thermochemistry import checked_enthalpy, checked_gibbs_entropy, directional_enthalpy
+from .bridge_thermochemistry import (
+    EV_TO_KJ_MOL,
+    checked_enthalpy,
+    checked_gibbs_entropy,
+    directional_enthalpy,
+)
 from .kinetic_handoff import eyring_pair
 
 EH = physical_constants["Hartree energy"][0]
@@ -152,8 +157,21 @@ def bind_thermal(data):
         stationary = _isotope_masses(masses, count)
         if not _same_isotope_masses(stationary, aligned):
             raise ValueError("molecular_thermal_isotope_alignment_mismatch")
-    molecular_transient(
-        dict(molecular=receipt, initial={k: float(k == name) for k in names}, time_s=0.0),
+    thermal = molecular_transient(
+        dict(
+            molecular=binding["report"],
+            initial={k: float(k == name) for k in names},
+            time_s=0.0,
+            **{
+                key: binding[key]
+                for key in (
+                    "case_id",
+                    "enthalpy_evidence",
+                    "gibbs_entropy_evidence",
+                )
+                if key in binding
+            },
+        ),
         validate_only=True,
     )
     correction = (
@@ -165,9 +183,11 @@ def bind_thermal(data):
         **request["species"],
         name: dict(row, g_ev=binding["aligned_electronic_ev"] + correction),
     }
+    enthalpy = thermal.get("standard_enthalpies_kj_mol", {}).get(name)
+    entropy = thermal.get("standard_entropies_j_mol_k", {}).get(name)
     return request, dict(
         species=name,
-        cycle=cycle,
+        cycle=thermal.get("cycle", cycle),
         aligned_electronic_ev=binding["aligned_electronic_ev"],
         components_ev=dict(
             thermal_correction=targets[0]["thermal_correction_hartree"] * EH / elementary_charge,
@@ -182,6 +202,17 @@ def bind_thermal(data):
         analysis_id=receipt["analysis_id"],
         conditions=conditions,
         correction_ev=correction,
+        standard_gibbs_ev=request["species"][name]["g_ev"],
+        standard_enthalpy_ev=(
+            binding["aligned_electronic_ev"]
+            + (enthalpy - targets[0]["electronic_hartree"] * KJ_PER_HARTREE) / EV_TO_KJ_MOL
+            if enthalpy is not None
+            else None
+        ),
+        standard_entropy_ev_per_k=(
+            entropy / (1000 * EV_TO_KJ_MOL) if entropy is not None else None
+        ),
+        thermal_sources=thermal.get("thermal_sources", {}).get(name),
         alignment_ref=binding["alignment_ref"],
         sha256=binding["sha256"],
     )
@@ -341,8 +372,6 @@ def molecular_transient(data, *, validate_only=False):
         request = dict(data)
         request["molecular"], audit = _cycle(report, request.pop("case_id"))
         result = molecular_transient(request, validate_only=validate_only)
-        if validate_only:
-            return None
         if enthalpies := result.get("standard_enthalpies_kj_mol"):
             full_run = next(row for row in report["runs"] if row["id"] == audit["case_id"])
             changes = {
@@ -472,6 +501,11 @@ def molecular_transient(data, *, validate_only=False):
                         electronic_kj_mol=electronic * KJ_PER_HARTREE,
                     )
                 )
+                source = dict(
+                    sha256=digest,
+                    segment_index=row["segment_index"],
+                    enthalpy=evidence["evidence_ref"],
+                )
                 if input_thermal is not None:
                     pair = input_thermal.get(digest, {}).get(segment)
                     if not isinstance(pair, dict) or set(pair) != {"gibbs", "entropy"}:
@@ -486,15 +520,11 @@ def molecular_transient(data, *, validate_only=False):
                             gibbs=row["g_hartree"] * KJ_PER_HARTREE,
                         )
                     )
-                    thermal_sources.setdefault(name, []).append(
-                        dict(
-                            sha256=digest,
-                            segment_index=row["segment_index"],
-                            enthalpy=evidence["evidence_ref"],
-                            gibbs=pair["gibbs"]["evidence_ref"],
-                            entropy=pair["entropy"]["evidence_ref"],
-                        )
+                    source.update(
+                        gibbs=pair["gibbs"]["evidence_ref"],
+                        entropy=pair["entropy"]["evidence_ref"],
                     )
+                thermal_sources.setdefault(name, []).append(source)
         energies[name] = float(-rt * logsumexp(terms))
         if not math.isclose(energies[name], entry["g_hartree"], rel_tol=0, abs_tol=1e-9):
             raise ValueError("inconsistent_ensemble_energy")
@@ -610,8 +640,23 @@ def molecular_transient(data, *, validate_only=False):
         )
     if set(idx) != {r[k] for r in rates for k in ("reactant", "product")}:
         raise ValueError("molecular_species_mismatch")
+    thermal = dict(
+        **(
+            {"standard_enthalpies_kj_mol": enthalpies, "thermal_sources": thermal_sources}
+            if enthalpies
+            else {}
+        ),
+        **(
+            {
+                "standard_entropies_j_mol_k": entropies,
+                "standard_gibbs_kj_mol": {k: v * KJ_PER_HARTREE for k, v in energies.items()},
+            }
+            if entropies
+            else {}
+        ),
+    )
     if validate_only:
-        return
+        return thermal
     x = expm(generator * data["time_s"]) @ np.array(list(initial.values()))
     if not np.isfinite(x).all() or min(x) < -1e-12 or abs(sum(x) - 1) > 1e-8:
         raise ValueError("molecular_balance_failure")
@@ -623,14 +668,5 @@ def molecular_transient(data, *, validate_only=False):
         time_s=data["time_s"],
         fractions=dict(zip(idx, x.tolist(), strict=True)),
         residual_s_inv=float(max(abs(generator @ x))),
-        **({"standard_enthalpies_kj_mol": enthalpies} if enthalpies else {}),
-        **(
-            {
-                "standard_entropies_j_mol_k": entropies,
-                "standard_gibbs_kj_mol": {k: v * KJ_PER_HARTREE for k, v in energies.items()},
-                "thermal_sources": thermal_sources,
-            }
-            if entropies
-            else {}
-        ),
+        **thermal,
     )

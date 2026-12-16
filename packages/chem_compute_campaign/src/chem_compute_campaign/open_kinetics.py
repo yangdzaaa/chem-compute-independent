@@ -224,6 +224,12 @@ class ActivityCoefficient(Input):
     evidence: Name
 
 
+class MDSupportWindow(Input):
+    time_ps: list[float] = Field(min_length=2, max_length=2)
+    max_sample_gap_ps: Positive
+    evidence: Name
+
+
 class LocalActivity(Input):
     exposure: Exposure | None = None
     model: Literal["ideal_dilute", "constant_activity_coefficient"]
@@ -239,12 +245,19 @@ class LocalActivity(Input):
     replica_groups: list[list[int]] | None = None
     independent_groups_ref: Name | None = None
     weighting: Literal["sampled_frames", "elapsed_time"] = "sampled_frames"
+    support_window: MDSupportWindow | None = None
+    verify_marker_molecules: bool = False
     products: list[Name] = Field(min_length=2)
     activity_scenarios: dict[Name, dict[Literal["C", "N"], ActivityCoefficient]] = Field(
         default_factory=dict, max_length=8
     )
 
     def checked(self):
+        if self.support_window and (
+            self.weighting != "elapsed_time"
+            or not self.support_window.time_ps[0] < self.support_window.time_ps[1]
+        ):
+            raise ValueError("MD_support_window_requires_ordered_elapsed_time")
         if self.activity_scenarios and (
             self.exposure or self.reference_state != "solution-1M" or self.standard_mol_L != 1.0
         ):
@@ -389,6 +402,7 @@ def _profile_transient(data):
     analysis = data["md_analysis"]
     streamed = "stream_request" in analysis
     elapsed = None
+    aligned = None
     if cfg.weighting == "elapsed_time" and (streamed or cfg.exposure):
         raise ValueError("elapsed_profile_requires_full_MD_analysis")
     if streamed:
@@ -399,13 +413,21 @@ def _profile_transient(data):
         multi = len(source["replicas"]) > 1
     else:
         runs, source = checked_runs(
-            analysis, allow_partial_elapsed=cfg.weighting == "sampled_frames" and not cfg.exposure
+            analysis,
+            allow_partial_elapsed=cfg.weighting == "sampled_frames" and not cfg.exposure,
+            retain_elapsed_frames=cfg.support_window is not None,
         )
         md = runs[0]
         temperature = md.temperature_k
         multi = len(runs) > 1
     if streamed and cfg.replica_groups is not None:
         raise ValueError("replica_groups_require_full_MD_analysis")
+    if cfg.verify_marker_molecules and (
+        streamed
+        or not source.get("input_identity_checked")
+        or any(len(run.result.snapshots) != run.result.frames for run in runs)
+    ):
+        raise ValueError("MD_marker_verification_requires_full_bound_coordinates")
     groups = _replica_groups(source, cfg, multi)
     raw = {
         k: v
@@ -423,6 +445,15 @@ def _profile_transient(data):
         if any(run.elapsed_blocks is None for run in runs):
             raise ValueError("elapsed_profile_requires_verified_joint_windows")
         elapsed = [run.elapsed_blocks[:, :, bins[0]] for run in runs]
+        if cfg.support_window:
+            if not multi:
+                raise ValueError("MD_support_window_requires_multiple_replicas")
+            window = cfg.support_window
+            aligned = [
+                run.elapsed_window(bins[0], window.time_ps, window.max_sample_gap_ps)
+                for run in runs
+            ]
+            elapsed = [row["moments"] for row in aligned]
     scenarios = {
         name: cfg.model_copy(
             update={
@@ -433,6 +464,7 @@ def _profile_transient(data):
         for name, coefficients in cfg.activity_scenarios.items()
     }
     columns = []
+    marker_identity = {}
     for label, key in cfg.markers.items():
         s = net.species[key]
         if (
@@ -443,6 +475,17 @@ def _profile_transient(data):
             or Formula(s.formula, strict=True).count().get(label) != 1
         ):
             raise ValueError(f"incompatible_marker_or_standard:{key}")
+        if cfg.verify_marker_molecules:
+            marker_identity[key] = [
+                dict(
+                    seed=run.result.seed,
+                    formula=s.formula,
+                    **run.marker_molecules(
+                        label, Formula(s.formula, strict=True).count(), s.charge
+                    ),
+                )
+                for run in runs
+            ]
         if streamed:
             for run in source["replicas"]:
                 cfg.check_range(label, *run["block_bounds_mol_L"][label])
@@ -475,7 +518,10 @@ def _profile_transient(data):
             raise ValueError("use_exposure_windows_without_static_sensitivity")
         if any(len(run.result.snapshots) != run.result.frames for run in runs):
             raise ValueError("exposure_windows_require_complete_coordinates")
-        return propagate(runs, source, cfg, net, open_transient)
+        prediction = propagate(runs, source, cfg, net, open_transient)
+        if marker_identity:
+            prediction["marker_molecule_identity"] = marker_identity
+        return prediction
 
     def evaluate(mean, ts=None, shift=0.0, *, activity=cfg):
         request = net.model_dump()
@@ -525,6 +571,8 @@ def _profile_transient(data):
         local_activity=cfg.model_dump(),
         selectivity_basis="molar_net_production_of_listed_products",
     )
+    if marker_identity:
+        result["marker_molecule_identity"] = marker_identity
     if source.get("joint_blocks"):
         layer = bins[0]
         pairs = []
@@ -557,6 +605,17 @@ def _profile_transient(data):
                     charge=observation["charge"],
                     residence=replica["residence"][layer],
                 )
+                if aligned is not None:
+                    pairs[-1]["elapsed_evidence"].update(
+                        window_ps=cfg.support_window.time_ps,
+                        residence=aligned[i]["residence"],
+                        charge=dict(
+                            observation["charge"],
+                            mean_density_e_nm3=float(aligned[i]["charge"].item()),
+                        )
+                        if "charge" in aligned[i]
+                        else observation["charge"],
+                    )
         result["joint_exposure_observation"] = dict(
             bin_nm=cfg.bin_nm,
             weighting="equal_group" if groups is not None else "equal_replica",
@@ -592,11 +651,20 @@ def _profile_transient(data):
     result["uncertainty"] = info
     if elapsed is not None:
         fields = ["C_marker_count", "N_marker_count", "volume_nm3", "joint_occupied_fraction"]
+        geometry_rows = (
+            [row["geometry"] for row in aligned]
+            if aligned is not None
+            else [run.elapsed_geometry(bins[0]) for run in runs]
+        )
         geometric = [
-            np.column_stack((run.elapsed_geometry(bins[0]), moments[:, 3]))
-            for run, moments in zip(runs, elapsed, strict=True)
+            np.column_stack((row, moments[:, 3]))
+            for row, moments in zip(geometry_rows, elapsed, strict=True)
         ]
-        molecule_counts = [run.elapsed_molecules(bins[0]) for run in runs]
+        molecule_counts = (
+            [row.get("molecules") for row in aligned]
+            if aligned is not None
+            else [run.elapsed_molecules(bins[0]) for run in runs]
+        )
         if all(row is not None for row in molecule_counts):
             fields.extend(("C_bearing_molecule_count", "N_bearing_molecule_count"))
             geometric = [
@@ -606,18 +674,29 @@ def _profile_transient(data):
         charge = [row["elapsed"] for row in source["joint_blocks"]]
         if all(row["charge"]["status"] == "recomputed" for row in charge):
             fields.append("charge_density_e_nm3")
+            densities = (
+                [row["charge"] for row in aligned]
+                if aligned is not None
+                else [
+                    [block["charge_density_e_nm3"][bins[0]] for block in evidence["blocks"]]
+                    for evidence in charge
+                ]
+            )
             geometric = [
-                np.column_stack(
-                    (row, [block["charge_density_e_nm3"][bins[0]] for block in evidence["blocks"]])
-                )
-                for row, evidence in zip(geometric, charge, strict=True)
+                np.column_stack((row, density))
+                for row, density in zip(geometric, densities, strict=True)
             ]
         geometry = np.asarray([rows.mean(0) for rows in geometric]) if multi else geometric[0]
         if groups is not None:
             geometry = _group_means(geometry, groups)
+        occupancy = (
+            [row["conditional"] for row in aligned]
+            if aligned is not None
+            else [run.elapsed_conditional(bins[0]) for run in runs]
+        )
         conditional = [
-            np.column_stack((run.elapsed_conditional(bins[0]), moments[:, 3]))
-            for run, moments in zip(runs, elapsed, strict=True)
+            np.column_stack((row, moments[:, 3]))
+            for row, moments in zip(occupancy, elapsed, strict=True)
         ]
         conditional = (
             np.asarray([rows.mean(0) for rows in conditional]) if multi else conditional[0]

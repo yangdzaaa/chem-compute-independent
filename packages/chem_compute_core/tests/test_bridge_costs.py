@@ -85,7 +85,7 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         (observed,) = result["required_followups"]
         assert observed["energy_sigma0_ev"] == -1.0
         assert observed["scientific_qualification_passed"] is False
-        cost_request = skill_example(skill, costs)
+        cost_request = skill_example(skill, costs, case="allocation-bounds")
         result = call_mcp_tool(process, costs, cost_request, 4)
         (workflow,) = result["efficiency"]["workflows"]
         assert workflow["dft_core_hours_bounds"] == [1, 3]
@@ -99,6 +99,31 @@ def test_orchestration_skill_examples_source_stdio(tmp_path, monkeypatch):
         cap = cost_request["efficiency"]["workflows"][0]["upper_bounds"]["dft_core_hours"]
         cap["value"] = 0.5
         assert call_mcp_tool(process, costs, cost_request, 5)["status"] == "BLOCK"
+        overlap = skill_example(skill, costs, case="execution-overlap")
+        workflow = call_mcp_tool(process, costs, overlap, 19)["efficiency"]["workflows"][0]
+        execution = workflow["execution_wall_time"]
+        assert execution["busy_union_s_bounds"] == [14, None]
+        assert execution["observed"]["cumulative_s"] == 20
+        assert set(workflow["execution_cost_by_hardware"]) == {"cpu-a", "cpu-b"}
+        second = overlap["tasks"][1]
+        second["execution_stopped_s"] = 14
+        assert call_mcp_tool(process, costs, overlap, 20)["reason"] == "invalid_execution_interval"
+        second.update(execution_stopped_s=25, state="DONE", accepted=True, accepted_s=27)
+        overlap["efficiency"]["workflows"][0]["window_complete"] = True
+        resolved = call_mcp_tool(process, costs, overlap, 21)["efficiency"]["workflows"][0]
+        assert resolved["execution_wall_time"]["busy_union_s_bounds"] == [14, 14]
+        assert resolved["elapsed_s"] == 17
+        overlap["efficiency"]["workflows"][0]["stages"].append("missing")
+        missing = call_mcp_tool(process, costs, overlap, 22)["efficiency"]["workflows"][0]
+        assert missing["execution_wall_time"]["busy_union_s_bounds"] == [14, None]
+        overlap["efficiency"]["workflows"][0]["stages"].pop()
+        first_task, second_task = overlap["tasks"]
+        first_task.update(target="machine-a", job_id="25", remote_workdir="/synthetic/job")
+        second_task.update(job_id="25", remote_workdir="/synthetic/job")
+        refused = call_mcp_tool(process, costs, overlap, 23)
+        assert refused["reason"] == "scheduler_allocation_reused_across_attempts"
+        second_task["target"] = "machine-b"
+        assert call_mcp_tool(process, costs, overlap, 24)["status"] == "ok"
         baseline = skill_example(skill, lifecycle, case="retry-baseline")
         blocked = call_mcp_tool(process, lifecycle, baseline, 6)
         assert blocked["status"] == "BLOCK" and blocked["failed"] == 2
@@ -348,6 +373,8 @@ def test_stdio_1079_delivery_cost_and_paired_screening(tmp_path, monkeypatch):
                 accepted_s=61,
                 fee=2,
                 currency="CNY",
+                execution_started_s=2,
+                execution_stopped_s=60,
             )
             if arm == "B" and i % 2 == 0:
                 first = dict(
@@ -362,12 +389,21 @@ def test_stdio_1079_delivery_cost_and_paired_screening(tmp_path, monkeypatch):
                     elapsed_s=30,
                     fee=1,
                     currency="CNY",
+                    execution_started_s=2,
+                    execution_stopped_s=38,
                 )
                 tasks.append(first)
-                success.update(attempt=2, prepared_s=31, accepted_s=91)
+                success.update(
+                    attempt=2,
+                    prepared_s=31,
+                    accepted_s=91,
+                    execution_started_s=32,
+                    execution_stopped_s=90,
+                )
             if i == 0 and arm == "B":
                 success.update(state="RUNNING", accepted=None, accepted_s=None, observed_s=65)
                 success.pop("fee")
+                success.pop("execution_stopped_s")
             tasks.append(success)
         workflows.append(
             dict(
@@ -375,6 +411,7 @@ def test_stdio_1079_delivery_cost_and_paired_screening(tmp_path, monkeypatch):
                 stages=[f"{i}.A", f"{i}.B", f"{i}.C"],
                 currency="CNY",
                 window_complete=i != 0,
+                report_execution=i in (0, 1, 2),
             )
         )
     args = dict(
@@ -412,6 +449,9 @@ def test_stdio_1079_delivery_cost_and_paired_screening(tmp_path, monkeypatch):
         assert control["elapsed_s_bounds"] == [60, 60]
         assert retried["gpu_hours_bounds"] == [0.25, 0.25] and retried["retries"] == 1
         assert retried["elapsed_s_bounds"] == [90, 90]
+        assert retried["execution_wall_time"]["busy_union_s_bounds"] == [88, 88]
+        assert retried["execution_wall_time"]["observed"]["cumulative_s"] == 210
+        assert outstanding["execution_wall_time"]["busy_union_s_bounds"] == [63, None]
         assert result["paired"]["missing"] == [["0", "C"]]
         assert all(
             row["decision"] == "insufficient_evidence" for row in result["paired"]["comparisons"]

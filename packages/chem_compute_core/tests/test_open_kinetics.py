@@ -130,6 +130,13 @@ def test_potential_interpolation(competition):
     assert out["coverage"]["CO*"] == pytest.approx(ratio / (2 + ratio))
     assert out["rates"][0]["forward_barrier_ev"] == pytest.approx(0.81)
     assert out["rates"][0]["reverse_barrier_ev"] == pytest.approx(0.77)
+    assert out["potential_response"]["constant_potential_verified"] is False
+    config["require_verified_constant_potential"] = True
+    blocked = plan(competition, "microkinetics")
+    assert blocked["caveats"] == [
+        "caller_potential_grid_has_no_verified_constant_potential_evidence"
+    ]
+    del config["require_verified_constant_potential"]
     config["potential_v"] = 1.1
     assert plan(competition, "microkinetics")["status"] == "BLOCK"
     config["potential_v"] = 0.5

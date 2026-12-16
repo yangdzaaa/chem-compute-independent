@@ -48,9 +48,10 @@ def test_cross_process(batch, tmp_path):
     assert batch(since_token=token, changes=[])["reused"] == 2
 
 
-@pytest.mark.parametrize("size", [1079, 4096])
+@pytest.mark.parametrize("size", [1079, 4096, 10000])
 def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     import json
+    import os
     from concurrent.futures import ThreadPoolExecutor
     from time import perf_counter
 
@@ -71,8 +72,32 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     items[1]["depends_on"] = ["0"]
     items[2]["depends_on"] = ["1"]
 
-    def call(label, **fields):
-        process = start_mcp_server("compute")
+    def call(label, *, crash=False, **fields):
+        env_overrides = None
+        if crash:
+            hook = tmp_path / "crash-hook"
+            hook.mkdir()
+            # Abort only manifest publication for this process and this fixture.
+            (hook / "sitecustomize.py").write_text(
+                """
+import os
+from pathlib import Path
+
+replace = os.replace
+root = Path(os.environ["CHEM_COMPUTE_EVIDENCE_ROOT"]) / "bridge-snapshots"
+
+def publish(source, target, *args, **kw):
+    if Path(target).parent == root:
+        os._exit(75)
+    return replace(source, target, *args, **kw)
+
+os.replace = publish
+"""
+            )
+            env_overrides = {
+                "PYTHONPATH": os.pathsep.join([str(hook), os.environ.get("PYTHONPATH", "")]),
+            }
+        process = start_mcp_server("compute", env_overrides=env_overrides)
         try:
             initialize_mcp(process)
             assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
@@ -99,6 +124,9 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
             process.stdin.flush()
             reply = process.stdout.readline()
             elapsed = perf_counter() - start
+            if crash:
+                assert not reply and process.wait(timeout=10) == 75
+                return
             response = json.loads(reply)
             result = json.loads(response["result"]["content"][0]["text"])
             print(
@@ -114,7 +142,8 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
             )
             return result, len(raw), len(reply)
         finally:
-            process.terminate()
+            if process.poll() is None:
+                process.terminate()
             process.communicate(timeout=10)
 
     cold, cold_request, cold_reply = call("cold", items=items)
@@ -143,6 +172,17 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     assert hot["snapshot_io"] == dict(
         read_bytes=cold["snapshot_io"]["written_bytes"], written_bytes=0
     )
+    if size == 1079:
+        compact, *_ = call(
+            "warm-compact",
+            since_token=baseline,
+            changes=[],
+            removed_ids=[],
+            detail_ids=[],
+            refresh=False,
+            summary_limit=0,
+        )
+        assert compact == dict(hot, matching_row_count=0, rows_truncated=False)
     new = item("0", 2.0)
     if size == 1079:
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -238,7 +278,7 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     assert limited["snapshot_io"]["written_bytes"] == 0 and limited_reply < cold_reply / 50
 
     # Compare a truncated change collection against the complete result from both inputs.
-    revisions = [item(str(i), 7.0) for i in range(4, size, 59)]
+    revisions = [item(str(i), 7.0) for i in range(4, size, max(59, size // 72))]
     bulk, *_ = call(
         "bulk-change",
         since_token=token,
@@ -291,9 +331,20 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
         since_token=token,
         snapshot_page={"limit": 500, "unavailable_only": True},
     )
-    assert {row["task_id"] for row in audit_rows["rows"]} == {
-        row["task_id"] for row in replacements
-    }
+    observed_missing = [row["task_id"] for row in audit_rows["rows"]]
+    if "next_cursor" in audit_rows:
+        remainder, *_ = call(
+            "unavailable-next",
+            since_token=token,
+            snapshot_page={
+                "limit": 500,
+                "unavailable_only": True,
+                "cursor": audit_rows["next_cursor"],
+            },
+        )
+        observed_missing.extend(row["task_id"] for row in remainder["rows"])
+        assert remainder["next_after"] is None
+    assert observed_missing == sorted(row["task_id"] for row in replacements)
     first_missing, *_ = call(
         "unavailable-first", since_token=token, snapshot_page={"limit": 1, "unavailable_only": True}
     )
@@ -314,6 +365,17 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     assert stale_view["caveats"] == ["snapshot_cursor_requires_original_tokens_and_view"]
     inspected, *_ = call("inspect-repaired", **projection)
     assert inspected["detail_status"] == "available" and inspected["input"] == new
+    if size == 10000:
+        version_after_crash = item("0", 6.0)
+        indexed = set(snapshot_root.glob("*.json"))
+        call("crash", crash=True, since_token=token, changes=[version_after_crash])
+        assert set(snapshot_root.glob("*.json")) == indexed
+        unchanged, *_ = call("read-after-crash", since_token=token, changes=[])
+        assert unchanged["reused"] == size and unchanged["snapshot_token"] == token
+        recovered, *_ = call("resume-after-crash", since_token=token, changes=[version_after_crash])
+        reference, *_ = call("crash-full-reference", items=[version_after_crash, *items[1:]])
+        assert recovered["solver_invocations"] == 3
+        assert recovered["snapshot_token"] == reference["snapshot_token"]
     if size == 1079:
         invalid = dict(item("extra"), gate_status="PENDING")
         rejected, *_ = call("failed-added-item", since_token=token, changes=[invalid])

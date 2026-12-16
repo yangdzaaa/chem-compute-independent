@@ -197,20 +197,45 @@ def test_paired_spatial_interval_withholds_near_zero_flux_denominator():
         row["status"] == "denominator_unresolved" and row["ci95"] is None
         for row in result["paired_flux_uncertainty"]
     )
+    second_design = deepcopy(parents)
+    for row in second_design.values():
+        row["mean_field_comparison"]["spatial_design_sha256"] = "new-size"
+        for replica in row["replicas"]:
+            replica["seed"] += 10
+    combined = parents | {f"larger-{key}": row for key, row in second_design.items()}
+    grouped = compare_bootstrap_conditions(combined, {"group_by_design": True})
+    assert set(grouped["conditions"]["source"]) == {"fixture", "new-size"}
+    assert all(row["draw_indices"] == [0, 1, 2] for row in grouped["conditions"]["source"].values())
 
 
-def _md_receipt(process, workdir, aimd=False, irregular=False, double=False, revised=False):
+def _md_receipt(
+    process,
+    workdir,
+    aimd=False,
+    irregular=False,
+    double=False,
+    revised=False,
+    changing_cell=False,
+    two_surface_sites=False,
+):
     top = workdir / "top.gro"
     top.write_text(
-        "sample\n3\n    1ELE     PT    1   0.000   0.000   0.000\n"
-        "    2MOL      C    2   0.100   0.100   0.100\n"
-        "    2MOL      N    3   0.200   0.100   0.100\n 5 5 5\n"
+        ("sample\n4\n" if two_surface_sites else "sample\n3\n")
+        + "    1ELE     PT    1   0.000   0.000   0.000\n"
+        + "    2MOL      C    2   0.100   0.100   0.100\n"
+        + "    2MOL      N    3   0.200   0.100   0.100\n"
+        + ("    3ELE     PT    4   0.800   0.000   0.000\n" if two_surface_sites else "")
+        + " 5 5 5\n"
     )
     path = workdir / "samples.xtc"
     times = np.arange(6, dtype=np.float32)
-    coords = np.zeros((6, 3, 3), np.float32)
+    symbols = ["Pt", "C", "N", "Pt"] if two_surface_sites else ["Pt", "C", "N"]
+    surface = [0, 3] if two_surface_sites else [0]
+    coords = np.zeros((6, len(symbols), 3), np.float32)
     coords[:, 1, 2] = np.where(times % 3 == 0, 0.4, 0.1)
     coords[:, 2, 2] = 0.15
+    if two_surface_sites:
+        coords[:, 3, 0] = 0.8
     if double:
         coords[:, 1, 0] = 0.1
         coords[:, 2, 0] = 0.2
@@ -218,6 +243,10 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False, rev
     if irregular:
         times = np.array([0, 1, 3, 4, 6, 8], dtype=np.float32)
         source_options.update(sampling_tick_ps=1.0, max_interval_ps=2.0)
+    if changing_cell:
+        source_options["molecules"] = [
+            dict(atom_index=index, masses_da=[mass]) for index, mass in ((1, 12), (2, 14))
+        ]
     if aimd:
         from ase import Atoms
         from ase.io import write
@@ -231,12 +260,15 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False, rev
         mdtraj = pytest.importorskip("mdtraj")
 
         def save(file, coordinates, grid):
+            boxes = np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(grid), axis=0)
+            if changing_cell:
+                boxes[2, 0, 0] = 4.0
             with mdtraj.open(str(file), "w") as stream:
                 stream.write(
                     coordinates,
                     time=grid,
                     step=(100 * np.arange(6, dtype=np.int32) if double else grid.astype(np.int32)),
-                    box=np.repeat((5 * np.eye(3, dtype=np.float32))[None], len(grid), axis=0),
+                    box=boxes,
                 )
 
         save(path, coords, times)
@@ -271,7 +303,7 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False, rev
                 stride=1,
                 block_frames=2,
                 extract=list(range(6)),
-                surface=[0],
+                surface=surface,
                 carbon=[1],
                 nitrogen=[2],
                 edges_nm=[0.0, 0.25, 0.5],
@@ -288,9 +320,9 @@ def _md_receipt(process, workdir, aimd=False, irregular=False, double=False, rev
         topology=str(top),
         sampling_ref="fixture",
         temperature_k=300.0,
-        symbols=["Pt", "C", "N"],
-        particle_ids=[1, 2, 3],
-        surface=[0],
+        symbols=symbols,
+        particle_ids=list(range(1, len(symbols) + 1)),
+        surface=surface,
         carbon=[1],
         nitrogen=[2],
         **({"charge_mapping": example["charge_profile"]} if double else {}),
@@ -393,6 +425,91 @@ def test_elapsed_joint_profile_matches_left_held_integral(tmp_path, monkeypatch)
         process.communicate(timeout=10)
 
 
+def test_common_elapsed_support_with_variable_cells(tmp_path, monkeypatch):
+    from test_md_profile_handoff import coupled
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    process = start_mcp_server("compute")
+    call = "chem_compute_campaign_plan_followups"
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=call, detail="full"),
+            2,
+        )["tools"][0]["inputSchema"]
+        md = _md_receipt(process, tmp_path, irregular=True, double=True, changing_cell=True)
+        network = coupled(md)
+        options = skill_example("chem-reaction-kinetics", call, case="common-md-support")
+        local = network["local_activity"]
+        local.update(options["task"]["handoff"]["local_activity"])
+        arguments = dict(task=task("common-support", network))
+        result = call_mcp_tool(process, call, arguments, 5)
+        assert result["status"] == "ok", result
+        solved = result["required_followups"][0]
+        obs = solved["joint_exposure_observation"]
+        first, second = obs["replicas"]
+        assert obs["occupied_fraction"] == pytest.approx(0.45)
+        assert first["occupied_fraction"] == pytest.approx(0.6)
+        assert second["occupied_fraction"] == pytest.approx(0.3)
+        expected_c = (2 / 6.25 + 1 / 5) / (5 * 0.602214076)
+        assert [first["C_mean_mol_L"], second["C_mean_mol_L"]] == pytest.approx([expected_c] * 2)
+        assert first["elapsed_evidence"]["residence"]["left_censored"]
+        assert first["elapsed_evidence"]["residence"]["right_censored"]
+        assert second["elapsed_evidence"]["residence"]["complete_events"] == 1
+        assert first["elapsed_evidence"]["window_ps"] == [1.5, 6.5]
+        assert first["elapsed_evidence"]["charge"]["status"] == "recomputed"
+        assert solved["uncertainty"]["paired_observations"]["covariance"] is None
+        support = local["support_window"]
+        support["max_sample_gap_ps"] = 1.9
+        assert call_mcp_tool(process, call, arguments, 6)["caveats"] == [
+            "MD_window_contains_unresolved_gap"
+        ]
+        support.update(max_sample_gap_ps=2, time_ps=[1.5, 8.5])
+        assert call_mcp_tool(process, call, arguments, 7)["caveats"] == [
+            "MD_window_outside_replica_support"
+        ]
+        support["time_ps"] = [1.5, 6.5]
+        assert call_mcp_tool(process, call, arguments, 8) == result
+        marker_example = skill_example(
+            "chem-reaction-kinetics",
+            call,
+            case="verify-marker-molecules",
+        )
+        local.update(marker_example["task"]["handoff"]["local_activity"])
+        assert call_mcp_tool(process, call, arguments, 9)["caveats"] == [
+            "MD_marker_molecule_composition_mismatch:C"
+        ]
+        for name, label in (("CO", "C"), ("NH3", "N")):
+            for suffix in ("", "*", "out"):
+                network["species"][name + suffix]["formula"] = label
+        assert call_mcp_tool(process, call, arguments, 10)["caveats"] == [
+            "MD_marker_molecule_charge_mismatch:C"
+        ]
+        for name, charge in (("CO", 1), ("NH3", -1)):
+            for suffix in ("", "*", "out"):
+                network["species"][name + suffix]["charge"] = charge
+        matched = call_mcp_tool(process, call, arguments, 11)
+        assert matched["status"] == "ok", matched
+        checked = matched["required_followups"][0]
+        assert checked["marker_molecule_identity"]["CO"][0] == dict(
+            seed=1,
+            formula="C",
+            count=1,
+            charge_source=md["charge_mapping"]["source_ref"],
+        )
+        assert checked["pool_totals"] == pytest.approx({"M": 1})
+        network["species"]["COout"]["charge"] = 0
+        assert call_mcp_tool(process, call, arguments, 12)["caveats"] == [
+            "atom_or_charge_balance_failure:COout"
+        ]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def test_revised_md_condition_snapshot_inspection_and_cost(tmp_path, monkeypatch):
     import os
     from contextlib import contextmanager
@@ -451,6 +568,33 @@ def test_revised_md_condition_snapshot_inspection_and_cost(tmp_path, monkeypatch
         dependent = dict(observation("review-a"), depends_on=["condition-a"])
         initial = send(process, 5, items=[a, b, dependent])
         assert initial["status"] == "ok" and initial["solver_invocations"] == 3
+        fragment = skill_example(
+            "chem-real-compute-orchestration", lifecycle, case="select-md-replica"
+        )["task"]["handoff"]
+        second = task("frame-2", request(md_a) | fragment, "md_interface")
+        first_frame = task("frame-1", request(md_a) | {"replica_seed": 1}, "md_interface")
+        reduced = []
+        for index in (1, 2):
+            model = coupled(md_a)
+            del model["md_analysis"]
+            model["local_activity"]["weighting"] = "elapsed_time"
+            reduced.append(
+                task(
+                    f"mean-{index}",
+                    model,
+                    md_from_task_id=f"frame-{index}",
+                    depends_on=[f"frame-{index}"],
+                )
+            )
+        scopes = dict(batch_ref="replica-scope", detail_ids=["mean-1", "mean-2", "frame-2"])
+        split = send(process, 30, items=[first_frame, second, *reduced], **scopes)
+        assert split["status"] == "ok", split
+        frame = split["details"]["frame-2"]["required_followups"][0]
+        assert frame["md_source"]["selected_frame"]["seed"] == 2
+        assert set(frame["md_source"]["input_sha256"]) == {
+            md_a["topology"],
+            str(home_a / "second.xtc"),
+        }
     token = initial["snapshot_token"]
 
     with server() as process:
@@ -485,8 +629,27 @@ def test_revised_md_condition_snapshot_inspection_and_cost(tmp_path, monkeypatch
         assert stale["failed"] == 2 and stale["solver_invocations"] == 0
         revision = review("condition-a", revised_md)
         baseline = stale["snapshot_token"]
+        split_stale = send(process, 31, since_token=split["snapshot_token"], changes=[], **scopes)
+        assert split_stale["failed"] == 2
+        assert {row["task_id"] for row in split_stale["rows"]} == {"frame-2", "mean-2"}
 
     with server() as process:
+        second["handoff"]["md_analysis"] = revised_md
+        split_fixed = send(
+            process, 32, since_token=split_stale["snapshot_token"], changes=[second], **scopes
+        )
+        assert split_fixed["status"] == "ok", split_fixed
+        assert split_fixed["reused"] == 1
+        assert split_fixed["details"]["mean-1"] == split["details"]["mean-1"]
+        assert split_fixed["details"]["mean-2"] != split["details"]["mean-2"]
+        path_view = send(
+            process,
+            33,
+            batch_ref="replica-scope",
+            since_token=split_fixed["snapshot_token"],
+            snapshot_page={"md_source_path": str(trajectory)},
+        )
+        assert {row["task_id"] for row in path_view["rows"]} == {"frame-2", "mean-2"}
         restored = send(
             process,
             11,
@@ -514,6 +677,38 @@ def test_revised_md_condition_snapshot_inspection_and_cost(tmp_path, monkeypatch
         assert new_middle["N_mean_mol_L"] == old_middle["N_mean_mol_L"]
         full = send(process, 13, items=[revision, b, dependent])
         assert restored["snapshot_token"] == full["snapshot_token"]
+        query = skill_example(
+            "chem-real-compute-orchestration", lifecycle, case="md-source-changes"
+        )
+        source_query = query["task"]
+        source_query["since_token"] = restored["snapshot_token"]
+        page = source_query["snapshot_page"]
+        page.update(compare_to_token=token, md_source_path=str(trajectory))
+        found = call_mcp_tool(process, lifecycle, query, 17)
+        assert found["matching_row_count"] == 2 and found["solver_invocations"] == 0
+        assert [row["task_id"] for row in found["rows"]] == ["condition-a"]
+        page["cursor"] = found["next_cursor"]
+        tail = call_mcp_tool(process, lifecycle, query, 18)
+        assert [row["task_id"] for row in tail["rows"]] == ["review-a"]
+        page["md_source_path"] = b["handoff"]["md_analysis"]["paths"][0]
+        assert call_mcp_tool(process, lifecycle, query, 19)["caveats"] == [
+            "snapshot_cursor_requires_original_tokens_and_view"
+        ]
+        page.pop("cursor")
+        assert call_mcp_tool(process, lifecycle, query, 20)["matching_row_count"] == 0
+        page["md_source_path"] = str(trajectory)
+        withdrawn = send(
+            process,
+            21,
+            since_token=restored["snapshot_token"],
+            changes=[],
+            removed_ids=["condition-a"],
+        )
+        source_query["since_token"] = withdrawn["snapshot_token"]
+        page["compare_to_token"] = restored["snapshot_token"]
+        impact = call_mcp_tool(process, lifecycle, query, 22)
+        assert impact["removed_ids"] == ["condition-a"]
+        assert impact["rows"][0]["task_id"] == "review-a"
         cost_report = call_mcp_tool(
             process,
             costs,
@@ -709,6 +904,21 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         assert call_mcp_tool(process, call, task_request, 19)["status"] == "ok"
         assert no_evidence["uncertainty"]["paired_observations"]["covariance"] is None
         assert "selectivity_covariance" not in no_evidence["uncertainty"]
+        aligned_example = skill_example("chem-reaction-kinetics", call, case="common-md-support")
+        cfg.update(
+            aligned_example["task"]["handoff"]["local_activity"],
+            independent_groups_ref="independent synthetic groups",
+        )
+        aligned = call_mcp_tool(process, call, task_request, 23)["required_followups"][0]
+        # Independently sum the occupied half-open intervals on [1.5, 6.5] ps.
+        counts = np.array([[3, 4], [2, 4], [2.5, 3.5]]) / 5
+        mapped = counts / np.array([6.25, 6.25, 9])[:, None] / 0.602214076
+        error = aligned["uncertainty"]
+        assert error["status"] == "paired_delete_one_group"
+        np.testing.assert_allclose(error["mean_covariance_mol2_L2"], np.cov(mapped.T) / 3)
+        dropped = mapped.sum(0) - mapped
+        fractions = dropped[:, 0] / dropped.sum(1)
+        assert error["selectivity_covariance"][0][0] == pytest.approx(2 * fractions.var())
         cfg["replica_groups"] = [[1, 2], [2], [4]]
         assert call_mcp_tool(process, call, task_request, 8)["caveats"] == [
             "replica_groups_must_partition_seeds"
@@ -828,7 +1038,14 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
             2,
         )["tools"]
         double = mode == "double_irregular"
-        md = _md_receipt(process, tmp_path, mode == "aimd", irregular=double, double=double)
+        md = _md_receipt(
+            process,
+            tmp_path,
+            mode == "aimd",
+            irregular=double,
+            double=double,
+            two_surface_sites=mode == "xtc",
+        )
         parent = task("frame", request(md), "md_interface")
         view = call_mcp_tool(process, call, dict(task=parent), 5)
         assert view["status"] == "ok", view
@@ -914,6 +1131,12 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
             conformer["g_hartree"] - conformer["electronic_hartree"]
         ) * hartree_ev
         assert solved["molecular_thermal"]["correction_ev"] == pytest.approx(expected_correction)
+        thermal = solved["molecular_thermal"]
+        assert thermal["standard_entropy_ev_per_k"] > 0
+        assert thermal["standard_enthalpy_ev"] - 300 * thermal[
+            "standard_entropy_ev_per_k"
+        ] == pytest.approx(thermal["standard_gibbs_ev"])
+        assert thermal["thermal_sources"][0]["sha256"] == conformer["sha256"]
         corrected = solved["periodic_state"]["free_energy"]["rows"][0]
         assert corrected["delta_static_ev"] == pytest.approx(0)
         assert corrected["delta_frequency_ev"] == pytest.approx(0.01)
@@ -956,6 +1179,17 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
             misaligned["items"][1]["handoff"]["periodic_state"]["state"]["temperature_k"] += 5.0
             denied = call_mcp_tool(process, call, dict(task=misaligned), 52)
             assert denied["details"]["mean"]["status"] == "BLOCK", denied["details"]["mean"]
+            conflicting = deepcopy(options)
+            conflicting_parent = conflicting["items"][3]["handoff"]
+            h = conflicting_parent["enthalpy_evidence"][conformer["sha256"]]["0"]
+            h["reference_state"] = "1atm"
+            conflict = call_mcp_tool(process, call, dict(task=conflicting), 53)
+            assert conflict["failed"] == 3
+            assert any(
+                row["reason"] == "enthalpy_source_temperature_or_standard_state_mismatch"
+                for row in conflict["rows"]
+                if row["task_id"] == "molecule"
+            )
             assert denied["details"]["spatial"]["caveats"] == [
                 "dependency_failed_or_missing:['mean']"
             ]
@@ -1209,10 +1443,19 @@ def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):
     assert {row["task_id"] for row in recovered["rows"]} == {"aimd", "mean", "spatial"}
     comparison = recovered["details"]["spatial"]["required_followups"][0]["mean_field_comparison"]
     assert comparison["aimd_evidence"]["observation"]["frame_ref"] == vasp["frame_ref"]
+    warm = call_mcp_tool(
+        process,
+        call,
+        dict(task=dict(linked_batch, since_token=recovered["snapshot_token"], changes=[])),
+        32,
+    )
+    assert warm["details"] == recovered["details"] and warm["rows"] == []
+    assert warm["solver_invocations"] == 2 and warm["reused"] == 4
 
 
 def _rotor_molecular_parent(network):
     from chem_compute_core.molecular_thermochemistry import classical_rotor
+    from scipy.constants import Avogadro, physical_constants
     from test_campaign_molecular_kinetics import model
 
     molecule = model()
@@ -1249,6 +1492,40 @@ def _rotor_molecular_parent(network):
     for key in ("forward_barrier_kj_mol", "delta_g_kj_mol"):
         reaction[key] -= rotor["replacement_minus_rrho_kj_mol"]
     report["conformers"][-1]["irc"]["atomnos"] = [6, 8, 1, 1, 1, 1]
+    factor = physical_constants["Hartree energy"][0] * Avogadro / 1000
+    molecule["enthalpy_evidence"] = {}
+    molecule["gibbs_entropy_evidence"] = {}
+    for conformer in report["conformers"]:
+        digest = conformer["sha256"]
+        record = dict(temperature_k=300, reference_state="1M", source_sha256=digest)
+        g = conformer["g_hartree"] * factor
+        molecule["enthalpy_evidence"][digest] = {
+            "0": dict(
+                record,
+                kind="standard_enthalpy",
+                unit="kJ/mol",
+                value=g + 5,
+                evidence_ref="independent fixture enthalpy",
+            )
+        }
+        molecule["gibbs_entropy_evidence"][digest] = {
+            "0": {
+                "gibbs": dict(
+                    record,
+                    kind="standard_gibbs",
+                    unit="kJ/mol",
+                    value=g,
+                    evidence_ref="independent fixture Gibbs",
+                ),
+                "entropy": dict(
+                    record,
+                    kind="standard_entropy",
+                    unit="J/mol/K",
+                    value=5000 / 300,
+                    evidence_ref="independent fixture entropy",
+                ),
+            }
+        }
     product = network["species"]["Cout"]
     for species, formula in (("H2", "H2"), ("O", "O")):
         network["species"][species] = dict(product, formula=formula, activity=1.0)
@@ -1390,6 +1667,7 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
         spatial_draw["handoff"]["document"]["seeds"] = [
             10000 + index * 10 + replica for replica in range(4)
         ]
+        spatial_draw["handoff"]["document"]["track_exposure"] = ["C_hop"]
         spatial_tasks.append(spatial_draw)
         paired_tasks.extend((forward, spatial_draw))
     reducer = task(
@@ -1457,6 +1735,72 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
         result["difference_between_draw_variance"], (kmc - mkm).var(0, ddof=1)
     )
     assert result["kmc_selectivity"]["values"]["Cout"] == pytest.approx(kmc[:, 0].sum() / kmc.sum())
+    projected = deepcopy(reducer)
+    example = skill_example("chem-reaction-kinetics", call, case="spatial-bootstrap-exposure")
+    projected["spatial_bootstrap"] = example["task"]["spatial_bootstrap"]
+    larger = []
+    for model in spatial_tasks:
+        sibling = deepcopy(model)
+        sibling["task_id"] += "-2-sites"
+        doc = sibling["handoff"]["document"]
+        doc["seeds"] = [seed + 10_000 for seed in doc["seeds"]]
+        doc["lattice"]["sites"].append(dict(id="R", site_type="top", initial="*"))
+        sibling["spatial_from_task"]["site_particle_ids"]["R"] = 4
+        larger.append(sibling)
+        projected["depends_on"].append(sibling["task_id"])
+    projected_result = call_mcp_tool(
+        process,
+        call,
+        dict(
+            task=dict(
+                envelope,
+                since_token=resumed["snapshot_token"],
+                changes=[projected, *larger],
+                detail_ids=["paired", *(row["task_id"] for row in larger), *reducer["depends_on"]],
+            )
+        ),
+        64,
+    )
+    assert projected_result["status"] == "ok", projected_result
+    output = projected_result["details"]["paired"]["required_followups"][0]
+    by_design = output["conditions"]["source"]
+    assert {row["site_count"] for row in by_design.values()} == {1, 2}
+    design = next(row for row in by_design.values() if row["site_count"] == 1)
+    (contrast,) = output["design_contrasts"]["source"]
+    values = []
+    for digest in contrast["designs"]:
+        values.append(
+            np.array(
+                [
+                    [
+                        projected_result["details"][key]["required_followups"][0][
+                            "mean_field_comparison"
+                        ]["kmc_flux_per_site_s"][name]["mean"]
+                        for name in contrast["products"]
+                    ]
+                    for key in by_design[digest]["spatial_task_ids"]
+                ]
+            )
+        )
+    np.testing.assert_allclose(contrast["mean_delta_per_site_s"], (values[1] - values[0]).mean(0))
+    assert design["draw_indices"] == indices
+    for row, source in zip(design["first_passage_by_draw"], paired, strict=True):
+        exposure = row["rules"]["C_hop"]
+        assert exposure == source["kmc_event_exposure"][0]
+        assert exposure["first_passage"]["completed_replicas"] == 4
+        assert exposure["window_event_probability"]["ci95"] is not None
+    projected["spatial_bootstrap"]["first_passage_rules"] = ["missing"]
+    denied_projection = call_mcp_tool(
+        process,
+        call,
+        dict(
+            task=dict(envelope, since_token=projected_result["snapshot_token"], changes=[projected])
+        ),
+        65,
+    )
+    assert denied_projection["details"]["paired"]["caveats"] == [
+        "paired_spatial_first_passage_requires_tracked_rules"
+    ]
     mismatched = deepcopy(spatial_tasks[-1])
     mismatched["handoff"]["document"]["seeds"] = target["handoff"]["document"]["seeds"]
     denied = call_mcp_tool(
