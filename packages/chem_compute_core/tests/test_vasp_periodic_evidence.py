@@ -141,10 +141,12 @@ def test_barrier_requires_three_complete_frequency_runs(tmp_path):
 
 
 @pytest.fixture
-def route():
+def route(tmp_path):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
-    process = start_mcp_server("vasp")
+    evidence = tmp_path / "mcp-evidence"
+    evidence.mkdir()
+    process = start_mcp_server("vasp", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence)})
     try:
         initialize_mcp(process)
         yield lambda name, root, **kw: call_mcp_tool(process, name, {"workdir": str(root), **kw})
@@ -159,7 +161,9 @@ def test_neb_restart_and_stress_stdio(tmp_path, route):
     for label in ("00", "01", "02"):
         write_minimal_vasp_input_set(tmp_path / label)
     image = tmp_path / "01" / "OUTCAR"
+    (image.parent / "CONTCAR").write_bytes((image.parent / "POSCAR").read_bytes())
     complete = ("Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+                "POSITION TOTAL-FORCE (eV/Angst)\n--------\n0 0 0 0 0 0\n--------\n"
                 "free energy TOTEN = -5 eV\nreached required accuracy\n"
                 "General timing and accounting informations\n")
     image.write_text(complete + "vasp.6.4\nIteration 1( 1)\n")
@@ -333,6 +337,43 @@ def test_md_segments_stdio(tmp_path, route):
     assert all("energy_slope_ev_ps" not in s for s in run()["segments"])
 
 
+def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=2\nIBRION=3\nLCLIMB=T\n")
+    for label in ("00", "01", "02", "03"):
+        directory = tmp_path / label
+        write_minimal_vasp_input_set(directory)
+        (directory / "CONTCAR").write_bytes((directory / "POSCAR").read_bytes())
+        (directory / "OUTCAR").write_text(
+            "vasp.6.4\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            "POSITION TOTAL-FORCE (eV/Angst)\n--------\n0 0 0 0.01 0 0\n--------\n"
+            f"free energy TOTEN = {-5 + int(label) * .1} eV\n"
+            "reached required accuracy\nGeneral timing and accounting informations\n"
+        )
+
+    def details(**options):
+        return route("vasp_task_family_check", tmp_path, task_family="ci_neb",
+                     reuse_observations=True, workers=2, **options)["details"]
+
+    cold = details()
+    assert cold["converged_internal_images"] == ["01", "02"]
+    assert not any(row["reused"] for row in cold["image_observations"].values())
+    assert all(row["reused"] for row in details()["image_observations"].values())
+    outcar = tmp_path / "01/OUTCAR"
+    good = outcar.read_text()
+    outcar.write_text(good + "Iteration 2( 1)\n")
+    damaged = details()
+    assert damaged["retry_internal_images"] == ["01"]
+    assert damaged["image_observations"]["02"]["reused"]
+    assert damaged["image_observations"]["01"]["verified_contcar_sha256"] is None
+    outcar.write_text(good)
+    assert details()["converged_internal_images"] == ["01", "02"]
+    (tmp_path / "02").rename(tmp_path / "02-offline")
+    gap = details()
+    assert gap["missing_image_dirs"] == ["02"] and gap["retry_internal_images"] == ["02"]
+    assert gap["converged_internal_images"] == ["01"]
+
+
 def test_saddle_path_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
@@ -345,7 +386,7 @@ def test_saddle_path_stdio(tmp_path, route):
         for file in ("POSCAR", "CONTCAR"):
             (d / file).write_text(pos)
         (d / "OUTCAR").write_text(start + "POSITION TOTAL-FORCE (eV/Angst)\n----------\n"
-            + f"{x} 0 0 0.01 0 0\ntotal drift: 0 0 0\nfree energy TOTEN = {e} eV\n"
+            + f"{x} 0 0 0.01 0 0\n----------\ntotal drift: 0 0 0\nfree energy TOTEN = {e} eV\n"
             + "reached required accuracy\n" + end)
     vib = tmp_path / "01/vib"
     write_minimal_vasp_input_set(vib)
@@ -353,11 +394,18 @@ def test_saddle_path_stdio(tmp_path, route):
     mode = start + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n0 0 0 -1 0 0\n" + end
     (vib / "OUTCAR").write_text(mode)
     def run():
-        return route("vasp_task_family_check", tmp_path, task_family="ci_neb", expected_frequency_modes=1,
-                     saddle_review=dict(min_overlap=.9, force_limit_ev_ang=.03))["details"]["saddle"]
+        details = route("vasp_task_family_check", tmp_path, task_family="ci_neb", expected_frequency_modes=1,
+                        saddle_review=dict(min_overlap=.9, force_limit_ev_ang=.03))["details"]
+        return {**details["saddle"], "image_observations": details["image_observations"]}
     result = run()
+    assert result["status"] == "review", result["image_observations"]["01"]
     assert result["absolute_overlap"] == pytest.approx(1)
     assert result["reverse_ev"] == pytest.approx(.8)
+    terminal = tmp_path / "01/CONTCAR"
+    correct_geometry = terminal.read_text()
+    terminal.write_text(correct_geometry.replace("Cartesian\n0 0 0", "Cartesian\n0.01 0 0"))
+    assert "relaxation_final_force_geometry_mismatch" in run()["image_observations"]["01"]["blockers"]
+    terminal.write_text(correct_geometry)
     (vib / "INCAR").write_text("IBRION=5\nLSOL=T\n")
     assert "saddle_frequency_method_mismatch" in run()["blockers"]
     (vib / "INCAR").write_text("IBRION=5\n")
