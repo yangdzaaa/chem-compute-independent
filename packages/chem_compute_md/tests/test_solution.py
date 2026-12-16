@@ -374,3 +374,40 @@ def test_salt_rounds_formula_units_before_expanding_ions():
     salt["ions"][1]["coefficient"] = 1
     with pytest.raises(ValueError, match="charge neutral"):
         packing(spec, "test.gro")
+
+
+def test_mixed_salts_share_anion_in_distinct_slabs():
+    from chem_compute_md.solution import packing
+
+    spec = dict(
+        box_nm=[3.0, 3.0, 4.0],
+        seed=19,
+        tolerance_angstrom=2.0,
+        salts=[
+            dict(
+                name="NaCl",
+                target_mol_L=0.3,
+                z_nm=[0.0, 1.0],
+                ions=[
+                    dict(name="NA", charge_e=1, coefficient=1),
+                    dict(name="CL", charge_e=-1, coefficient=1),
+                ],
+            ),
+            dict(
+                name="MgCl2",
+                target_mol_L=0.2,
+                z_nm=[2.0, 3.0],
+                ions=[
+                    dict(name="MG", charge_e=2, coefficient=1),
+                    dict(name="CL", charge_e=-1, coefficient=2),
+                ],
+            ),
+        ],
+    )
+    plan = packing(spec, "cell.gro")
+    assert plan["counts"] == {"NA": 2, "CL": 4, "MG": 1}
+    assert plan["molecules"].splitlines() == ["[ molecules ]", "NA 2", "CL 4", "MG 1"]
+    assert plan["input"].count("structure CL.pdb") == 2
+    assert plan["net_charge_e"] == 0
+    assert plan["region_mol_L"]["CL"] == pytest.approx(4 / (18 * 0.602214076))
+    assert [row["count"] for row in plan["packing_regions"]["CL"]] == [2, 2]
