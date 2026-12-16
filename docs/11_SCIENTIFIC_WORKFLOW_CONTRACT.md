@@ -94,6 +94,11 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   the same time and initial conditions. Provide species order, source and
   matching conditions. Residuals use the local generator. No steady-state
   or turnover claim follows from a finite-time endpoint.
+* Query spatial kMC with `task={"task_family":"microkinetics","schema":"lattice_kmc"}`.
+  For a gated run set `handoff.model` to `lattice_kmc` and provide `handoff.document`
+  and `handoff.options.event_budget` per replica. If status is `partial`, pass
+  `required_followups[0].checkpoint` back as `handoff.checkpoint` with the original
+  document. Check production windows, sampling and lattice size separately.
 * For open `microkinetics`, set `handoff.model` to `open`. See the
   [competition and transfer cases](../packages/chem_compute_core/tests/test_open_kinetics.py).
   Use standard Gibbs energies `g_ev` per species and `forward_barrier_ev` per event
