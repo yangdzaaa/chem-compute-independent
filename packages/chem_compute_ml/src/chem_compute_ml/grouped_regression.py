@@ -3,6 +3,7 @@
 import hashlib
 import json
 import platform
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -44,6 +45,7 @@ class Sample(Candidate):
     split: Literal["train", "calibration", "test"] | None = None
     element: str | None = None
     species: str | None = None
+    reference_available_at: str | None = None
 
 
 class GroupedRegression(_Record):
@@ -61,6 +63,55 @@ class GroupedRegression(_Record):
     coverage: float | None = Field(default=None, gt=0, lt=1)
     verify_reload: bool = False
     export_model: bool = False
+    prospective_holdout: bool = False
+
+
+def timestamp(value):
+    try:
+        result = datetime.fromisoformat(value)
+        if result.utcoffset() is not None:
+            return result
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise ValueError("reference_timestamp_requires_timezone")
+
+
+def _dataset_version(batch):
+    partitions = {}
+    times = {}
+    for row in batch.rows:
+        split = row.split or "grouped_cv"
+        partitions.setdefault(split, []).append(row.model_dump(mode="json"))
+        if row.reference_available_at is not None:
+            times[row.sample_id] = timestamp(row.reference_available_at)
+    historical = [row for row in batch.rows if row.split != "test"]
+    held = [row for row in batch.rows if row.split == "test"]
+    cutoff = None
+    first_test = None
+    status = "unverified"
+    if historical and all(row.sample_id in times for row in historical):
+        cutoff = max(times[row.sample_id] for row in historical)
+        if held and all(row.sample_id in times for row in held):
+            first_test = min(times[row.sample_id] for row in held)
+            status = "prospective_timing_declared" if cutoff < first_test else "temporal_overlap"
+    if batch.prospective_holdout and status != "prospective_timing_declared":
+        raise ValueError("prospective_holdout_requires_nonoverlapping_label_times")
+    parts = {
+        split: dict(
+            count=len(rows),
+            sha256=hashlib.sha256(
+                json.dumps(sorted(rows, key=lambda row: row["sample_id"]), sort_keys=True).encode()
+            ).hexdigest(),
+        )
+        for split, rows in partitions.items()
+    }
+    return dict(
+        sha256=hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest(),
+        partitions=parts,
+        timing=status,
+        training_and_calibration_latest=cutoff.isoformat() if cutoff else None,
+        test_earliest=first_test.isoformat() if first_test else None,
+    )
 
 
 def _roundtrip(model, features, samples, selected):
@@ -259,6 +310,7 @@ def grouped_regression(raw, *, matrix_spec=None):
             raise ValueError(f"duplicate_sample_or_wrong_feature_count: {row.sample_id}")
         seen.add(row.sample_id)
     _check_groups(rows, batch.leave_out_by)
+    dataset_version = _dataset_version(batch)
     ids = components(rows)
     independent = batch.coverage is not None
     if independent:
@@ -367,6 +419,7 @@ def grouped_regression(raw, *, matrix_spec=None):
         selected = fit(np.arange(len(rows)))
     result = dict(
         request=request,
+        dataset_version=dataset_version,
         request_sha256=hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest(),
         python=platform.python_version(),
         numpy=np.__version__,

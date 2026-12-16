@@ -7,7 +7,12 @@ from typing import Literal
 
 from pydantic import Field
 
-from chem_compute_ml.grouped_regression import GroupedRegression, _Record
+from chem_compute_ml.grouped_regression import (
+    GroupedRegression,
+    _dataset_version,
+    _Record,
+    timestamp,
+)
 from chem_compute_ml.split_calibration import components
 
 
@@ -33,6 +38,7 @@ class Acquisition(_Record):
     cost_unit: str
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
+    predicted_at: str | None = None
 
 
 def propose(request, predictions, input_links, domain, scale, vectors, context):
@@ -44,6 +50,12 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
     artifact = request.artifact
     if not input_links or not artifact.get("identity_bound"):
         raise ValueError("acquisition_requires_bound_electronic_matrix")
+    training_data = artifact["dataset_version"]
+    if plan.predicted_at is not None:
+        predicted = timestamp(plan.predicted_at)
+        cutoff = training_data["training_and_calibration_latest"]
+        if cutoff is None or predicted < timestamp(cutoff):
+            raise ValueError("acquisition_prediction_predates_training_or_calibration")
     by_id = {p["sample_id"]: p for p in predictions}
     links = {p["sample_id"]: p for p in input_links}
     domains = {row["sample_id"]: row for row in domain}
@@ -58,6 +70,7 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
         for key, vector in zip(by_id, vectors, strict=True)
     }
     eligible, unavailable = {}, Counter()
+    protected_groups = set()
     for group, row in zip(groups, plan.rows, strict=True):
         key = row.sample_id
         identity = row.model_dump()
@@ -79,12 +92,19 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
             for field, prior in seen.items()
         ):
             unavailable["seen_identity"] += 1
+            protected_groups.add(group)
         elif held_out and (not identity.get(category) or identity[category] in held_out):
             unavailable["holdout_category_or_missing"] += 1
+            if identity.get(category) in held_out:
+                protected_groups.add(group)
         elif plan.outside == "exclude" and domains[key]["status"] != "inside":
             unavailable["outside_or_unverified"] += 1
         else:
             eligible[key] = (group, identity)
+    for key, (group, _) in list(eligible.items()):
+        if group in protected_groups:
+            del eligible[key]
+            unavailable["linked_to_seen_or_holdout_family"] += 1
     # Rank by tree disagreement, then favor descriptor distance from the chosen batch.
     spreads = {key: by_id[key]["tree_std"] for key in eligible}
     maximum = max(spreads.values(), default=0) or 1
@@ -120,6 +140,7 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
         parameters=plan.model_dump(exclude={"rows"}),
         artifact_sha256=request.expected_sha256,
         parent_request_sha256=artifact["request_sha256"],
+        dataset_sha256=training_data["sha256"],
         pool_sha256=digest([row.model_dump() | links[row.sample_id] for row in plan.rows]),
         selected=selected,
         available=len(eligible),
@@ -127,13 +148,22 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
         cost=plan.budget - remaining,
         cost_unit=plan.cost_unit,
         uncertainty_basis="Tree prediction spread is a heuristic.",
+        selection_scope="Deterministic budget selection. Inclusion probabilities are unavailable.",
     )
     return result | {"plan_sha256": digest(result)}
+
+
+class FeedbackOutcome(_Record):
+    sample_id: str
+    status: Literal["completed", "failed", "running", "pending"]
+    reason: str | None = None
 
 
 class AcquisitionFeedback(_Record):
     plan: dict
     expected_plan_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    expected_artifact_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    outcomes: list[FeedbackOutcome] = Field(default_factory=list)
     new_batches: int = Field(default=1, ge=1)
     previous: AcquisitionFeedback | None = None
 
@@ -152,10 +182,24 @@ def bind_feedback(previous, incoming, provenance, raw):
     model = GroupedRegression.model_validate(previous)
     if digest(model.model_dump()) != plan["parent_request_sha256"]:
         raise ValueError("acquisition_parent_request_mismatch")
+    if _dataset_version(model)["sha256"] != plan["dataset_sha256"]:
+        raise ValueError("acquisition_parent_dataset_mismatch")
+    if (
+        feedback.expected_artifact_sha256 is not None
+        and feedback.expected_artifact_sha256 != plan["artifact_sha256"]
+    ):
+        raise ValueError("acquisition_artifact_version_mismatch")
     selected = {r["sample_id"]: r for r in plan["selected"]}
     ids = [r["sample_id"] for r in incoming]
     if not ids or len(ids) != len(set(ids)) or not set(ids) <= selected.keys():
         raise ValueError("acquisition_feedback_sample_mismatch")
+    outcomes = {row.sample_id: row for row in feedback.outcomes}
+    if len(outcomes) != len(feedback.outcomes) or not outcomes.keys() <= selected.keys():
+        raise ValueError("acquisition_feedback_outcome_identity_mismatch")
+    for key, outcome in outcomes.items():
+        if (outcome.status == "completed") != (key in ids):
+            raise ValueError("acquisition_feedback_label_status_mismatch:" + key)
+    predicted_at = plan["parameters"].get("predicted_at")
     for row, source in zip(incoming, provenance, strict=True):
         key = row["sample_id"]
         choice = selected[key]
@@ -176,10 +220,19 @@ def bind_feedback(previous, incoming, provenance, raw):
             )
         ):
             raise ValueError("acquisition_feedback_source_or_split_mismatch:" + key)
+        if predicted_at is not None and (
+            row.get("reference_available_at") is None
+            or timestamp(row["reference_available_at"]) <= timestamp(predicted_at)
+        ):
+            raise ValueError("acquisition_feedback_reference_predates_prediction:" + key)
+    failed = {key: row.reason for key, row in outcomes.items() if row.status == "failed"}
     return dict(
         plan_sha256=feedback.expected_plan_sha256,
         previous_artifact_sha256=plan["artifact_sha256"],
         appended=ids,
-        pending=sorted(selected.keys() - set(ids)),
+        previous_dataset_sha256=plan["dataset_sha256"],
+        pending=sorted(selected.keys() - set(ids) - failed.keys()),
+        failed=failed,
+        running=sorted(key for key, row in outcomes.items() if row.status == "running"),
         holdout_reused=bool(model.coverage),
     )

@@ -267,6 +267,8 @@ def _state(ml, dft):
         raise ValueError("unverified_" + missing[0])
     if any(type(f["charge"]) not in (int, float) or not isfinite(f["charge"]) for f in (ml, dft)):
         raise ValueError("invalid_charge")
+    if dft.get("label_scope") == "observation":
+        raise ValueError("reference_observation_only")
 
 
 def align(rows):
@@ -277,16 +279,31 @@ def align(rows):
     seen = set()
     fingerprints = {}
     aliases = {}
-    for row in rows:
+    normalized = list(rows)
+    for index, row in enumerate(rows):
         name = row.get("comparison_group")
         key = row.get("candidate_id")
         model = row["ml"].get("weight_ref") if isinstance(row.get("ml"), dict) else None
         report = dict(comparison_group=name, candidate_id=key, weight_ref=model)
         reports.append(report)
         try:
-            if not all(isinstance(v, str) and v.strip() for v in (name, key, model)):
+            if not all(isinstance(v, str) and v.strip() for v in (name, key)):
                 raise ValueError("missing_comparison_identity")
-            ml, dft = row["ml"], row["dft"]
+            if "trajectory_reference" in row:
+                from chem_compute_ml.trajectory_reference import adapt_trajectory_reference
+
+                ml, dft = adapt_trajectory_reference(row, digest)
+                row = {**row, "ml": ml, "dft": dft}
+                normalized[index] = row
+                report["trajectory_ref"] = {
+                    **dft["trajectory_ref"],
+                    "bundle_sha256": row["trajectory_reference"]["expected_sha256"],
+                }
+            else:
+                ml, dft = row["ml"], row["dft"]
+            model = report["weight_ref"] = ml.get("weight_ref")
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("missing_comparison_identity")
             sha = ml.get("weights_sha256")
             if sha is not None:
                 if (
@@ -315,7 +332,9 @@ def align(rows):
             try:
                 _state(ml, dft)
             except ValueError as exc:
-                if str(exc) not in ("unverified_magnetic_state", "unverified_charge"):
+                if str(exc) not in (
+                    "unverified_magnetic_state", "unverified_charge", "reference_observation_only"
+                ):
                     raise
                 report.update(metrics, status="geometry_only", reason=str(exc))
                 failed.add(name)
@@ -382,6 +401,7 @@ def align(rows):
         ),
         accepted,
         refs,
+        normalized,
     )
 
 

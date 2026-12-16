@@ -48,8 +48,8 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
 
             if arguments.get("result_rows") or "dft_rows" in arguments:
                 raise ValueError("ambiguous_reference_paths")
-            aligned, mapped, refs = align(arguments["aligned_frames"])
-            arguments = dict(arguments, result_rows=mapped, dft_rows=refs)
+            aligned, mapped, refs, normalized = align(arguments["aligned_frames"])
+            arguments = dict(arguments, aligned_frames=normalized, result_rows=mapped, dft_rows=refs)
             audits["aligned"] = aligned
         if "screens" in arguments:
             from chem_compute_ml.dft_validation import screening

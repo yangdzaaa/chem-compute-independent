@@ -27,6 +27,7 @@ class MatrixLabel(_Record):
     split: Literal["train", "calibration", "test"] | None = None
     species: str | None = None
     element: str | None = None
+    reference_available_at: str | None = None
 
 
 class DescriptorMatrix(_Record):
@@ -85,6 +86,7 @@ class MatrixRegression(_Record):
     folds: int | None = None
     leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None = None
     coverage: float | None = None
+    prospective_holdout: bool = False
 
 
 class StudyRegression(MatrixRegression):

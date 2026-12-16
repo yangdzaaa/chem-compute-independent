@@ -309,6 +309,20 @@ def screening(data):
         "design_sha256": binding,
         "total": len(rows),
         "validity_rule": data["validity_rule"],
+        "pool_counts": {
+            "kept": sum(r["kept"] for r in rows),
+            "rejected": sum(not r["kept"] for r in rows),
+            "kept_validated": sum(r["kept"] and type(r.get("valid")) is bool for r in rows),
+            "rejected_validated": sum(not r["kept"] and type(r.get("valid")) is bool for r in rows),
+        },
+        "sampling_evidence": (
+            "complete_candidate_pool"
+            if complete
+            else "replayed_seeded_draw" if "draw" in data
+            else "declared_inclusion_probabilities" if data.get("sampling") == "stratified_srswor"
+            else "selection_mechanism_unverified"
+        ),
+        "design_pinned": "expected_design_sha256" in data,
         "k": k,
         "degeneracy_ev": tol,
         "false_elimination_rate": None,

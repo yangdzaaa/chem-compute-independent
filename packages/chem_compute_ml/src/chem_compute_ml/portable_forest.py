@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from chem_compute_ml.grouped_regression import Candidate, Column, _Record
+from chem_compute_ml.grouped_regression import Candidate, Column, _dataset_version, _Record
 from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, electronic_features
 from chem_compute_ml.regression_acquisition import Acquisition, propose
 from chem_compute_ml.regression_screen import Screen, evaluate_screen
@@ -23,6 +23,7 @@ class PredictGrouped(_Record):
     operation: Literal["predict_grouped_v1"]
     artifact: dict
     expected_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    expected_dataset_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     feature_matrix: DescriptorMatrix | None = None
     features: list[Column] | None = None
     candidates: list[Candidate] | None = None
@@ -58,8 +59,12 @@ def export(model, result, batch, spec):
                 )
             ]
         )
+    dataset_version = result.get("dataset_version")
+    if dataset_version is None:
+        dataset_version = _dataset_version(batch)
     artifact = dict(
         format="grouped_rf_json_v1",
+        dataset_version=dataset_version,
         versions=versions(),
         preprocessing="ordered_float32",
         selected_features=result["selected_features"],
@@ -180,6 +185,11 @@ def predict(raw):
     artifact = request.artifact
     if digest(artifact) != request.expected_sha256:
         raise ValueError("artifact_digest_mismatch")
+    if (
+        request.expected_dataset_sha256 is not None
+        and artifact.get("dataset_version", {}).get("sha256") != request.expected_dataset_sha256
+    ):
+        raise ValueError("prediction_dataset_version_mismatch")
     if (
         artifact.get("format") != "grouped_rf_json_v1"
         or artifact.get("preprocessing") != "ordered_float32"
