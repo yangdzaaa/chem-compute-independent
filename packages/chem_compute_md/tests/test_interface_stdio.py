@@ -160,6 +160,19 @@ def test_router(tmp_path):
             assert charge_page["recovery"]["indexed_frames_decoded"] == 3
             assert [row["source_frame"] for row in charge_page["indexed_snapshots"]] == [3, 0, 2]
             assert [row["step"] for row in charge_page["indexed_snapshots"]] == [500, 0, 400]
+            await stream(
+                online_example
+                | dict(resume_state=continued["resume_state"], elapsed_window_ps=[-1, 5]),
+                expected="error",
+            )
+            subwindow = await stream(
+                online_example
+                | dict(resume_state=continued["resume_state"], elapsed_window_ps=[3, 5])
+            )
+            elapsed = subwindow["elapsed_window"]
+            assert elapsed["decoded_frames"] == 0 and elapsed["replayed_segments"] == []
+            assert elapsed["joint_occupied_time_fraction"] == [1]
+            assert elapsed["charge_profile"]["cumulative_e_nm2"] == [0, 0]
             live_path = tmp_path / "open.xtc"
             live_path.write_bytes(Path(online_example["paths"][1]).read_bytes()[:-8])
             live_args = online_example | dict(paths=[str(live_path)], growing=True, extract=[2])

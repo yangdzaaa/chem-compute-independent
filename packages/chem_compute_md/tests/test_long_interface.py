@@ -215,6 +215,32 @@ def test_insert_overlapping_segment_restores_nearest_available_checkpoint(series
         )
 
 
+def test_elapsed_window_reuses_middle_integral_and_clips_nonuniform_ends(series):
+    args, write = series
+    groups = [[0, 1, 3], [4, 6, 8], [9, 10, 11], [12, 13, 15]]
+    paths = [write(f"window-{i}.trr", group) for i, group in enumerate(groups)]
+    settings = args | dict(
+        detail="density",
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        joint_blocks=True,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="signed fixture"),
+    )
+    baseline = analyze_segments(paths, **settings)
+    low, high = 0.6, 3.12
+    window = analyze_segments(
+        paths, **settings, resume_state=baseline["resume_state"], elapsed_window_ps=[low, high]
+    )["elapsed_window"]
+    all_ids = np.concatenate(groups)
+    times = all_ids * 0.25
+    weights = np.maximum(0, np.minimum(high, times[1:]) - np.maximum(low, times[:-1]))
+    fraction = float(weights @ (all_ids[:-1] % 4 != 0) / (high - low))
+    assert window["replayed_segments"] == [0, 3]
+    assert window["C_mean_mol_L"][0] == pytest.approx(fraction / (4 * 0.3 * 0.602214076))
+    assert window["joint_occupied_time_fraction"] == pytest.approx([0, 1 - fraction])
+    assert window["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
+
+
 def test_triclinic_replica_residence_at_nonuniform_times(series, tmp_path):
     from pathlib import Path
 

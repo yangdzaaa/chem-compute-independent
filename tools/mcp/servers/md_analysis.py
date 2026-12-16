@@ -121,6 +121,10 @@ def tools() -> list[ToolSpec]:
                     "alignment": indices,
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates."},
                     "rebuild_changed":{"type":"boolean","description":"For density only. After checking revised sources, reuse the latest checkpoint within the unchanged prefix and replay the suffix. Requires unchanged analysis settings."},
+                    "elapsed_window_ps": {
+                        "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"},
+                        "description": "Density with explicit sampling grid. Return left-held moments clipped to these observed start/end times in ps.",
+                    },
                     "response_detail":{"enum":["auto","compact","full"],"description":"Auto compacts full runs over 1024 frames unless snapshots were requested. For bridge replay request full."},
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
