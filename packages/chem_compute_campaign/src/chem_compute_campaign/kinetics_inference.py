@@ -153,6 +153,7 @@ def _assess(prepared, ids, parameters, values, budget):
         try:
             out = predict(entry, parameters, values, budget.solve, with_endpoints=True)
             residuals = []
+            scoring_rows = []
             for row, prediction, transformed, target in _observation_rows(entry, out):
                 residual = _residual(
                     transformed, target, row.noise.mean_sigma, condition_id, row.id
@@ -174,6 +175,12 @@ def _assess(prepared, ids, parameters, values, budget):
                 )
                 if valid:
                     residuals.append(residual)
+                    scoring_rows.append(prediction)
+            if entry.error_factor is not None and residuals:
+                mask = [row["valid_for_scoring"] for row in out["observations"]]
+                residuals = entry.whiten(residuals, None if all(mask) else mask).tolist()
+            for row, residual in zip(scoring_rows, residuals, strict=True):
+                row["whitened_residual"] = residual
             out.update(status="steady_unresolved" if _steady_failures([out]) else "evaluated")
             out["metrics"] = _metrics(residuals)
         except PredictionError as exc:
@@ -215,12 +222,14 @@ class _Objective:
         for condition_id, count in self.counts.items():
             entry = self.prepared[condition_id]
             result = predict(entry, self.parameters, values, self.budget.solve)
+            standardized = []
             for row, _, transformed, target in _observation_rows(entry, result):
                 target = self.targets.get((condition_id, row.id), target)
                 residual = _residual(
                     transformed, target, row.noise.mean_sigma, condition_id, row.id
                 )
-                residuals.append(residual * math.sqrt(count))
+                standardized.append(residual)
+            residuals.extend(entry.whiten(standardized) * math.sqrt(count))
             predictions.append(result)
         self.last = values.copy()
         self.residuals = np.asarray(residuals)
@@ -488,8 +497,33 @@ def _holdout_intervals(prepared, validation, parameters, settings, values, covar
         if all(g["status"] == "estimated" for g in groups.values())
         else "partial",
         level=level,
-        method="pointwise_delta_method_with_independent_declared_noise",
+        method="pointwise_delta_method_with_declared_marginal_noise",
         conditions=groups,
+    )
+
+
+def _holdout_interval_check(prepared, validation, holdout_intervals):
+    intervals = holdout_intervals.get("conditions", {})
+    if not intervals:
+        return None
+    total = eligible = covered = 0
+    for condition in validation["conditions"]:
+        condition_intervals = intervals.get(condition["condition_id"], {}).get("observations", {})
+        total += len(prepared[condition["condition_id"]].specification.observations)
+        for row in condition.get("observations", ()):
+            interval = condition_intervals.get(row["id"], {})
+            if interval.get("status") != "estimated":
+                continue
+            lower, upper = interval["future_observation_interval"]
+            eligible += 1
+            covered += int(lower <= row["observation"]["value"] <= upper)
+    return dict(
+        status="descriptive_only",
+        nominal_level=holdout_intervals["level"],
+        observed_coverage=covered / eligible if eligible else None,
+        covered=covered,
+        eligible=eligible,
+        observation_rows=total,
     )
 
 
@@ -512,9 +546,14 @@ def _bootstrap_replicate(prepared, training_groups, specification, best, trainin
         counts = {row["condition_id"]: 1 for row in training["conditions"]}
         for result in training["conditions"]:
             entry = prepared[result["condition_id"]]
-            for row, _, predicted, _ in _observation_rows(entry, result):
-                targets[(result["condition_id"], row.id)] = predicted + rng.normal(
-                    0, row.noise.mean_sigma
+            noise = rng.standard_normal(len(entry.specification.observations))
+            if entry.error_factor is not None:
+                noise = entry.error_factor @ noise
+            for (row, _, predicted, _), deviation in zip(
+                _observation_rows(entry, result), noise, strict=True
+            ):
+                targets[(result["condition_id"], row.id)] = (
+                    predicted + deviation * row.noise.mean_sigma
                 )
     estimate = _fit_start(
         prepared, counts, cfg, parameters, best["values_ev"], budget, targets=targets
@@ -731,6 +770,7 @@ def _bindings(prepared):
             },
             che=item.che_evidence,
             potential_response=item.potential_evidence,
+            observation_correlation=item.specification.observation_correlation,
         )
         for item in prepared.values()
     ]
@@ -1012,8 +1052,8 @@ def fit_kinetics(
         settings=settings.model_dump(),
         input_conditions=_bindings(prepared),
         objective=dict(
-            residual="(prediction - observation) / (sigma / sqrt(repeats)) in declared noise space",
-            independence_assumption="independent_gaussian_measurement_errors_in_declared_space",
+            residual="Standardize by sigma / sqrt(repeats), then whiten using within-condition error correlation.",
+            independence_assumption="Gaussian measurement error blocks are independent across conditions",
             steady_policy="fit_finite_endpoint_then_require_steady_window_for_acceptance",
         ),
         starts=starts,
@@ -1024,6 +1064,7 @@ def fit_kinetics(
         sensitivity=diagnostics,
         local_parameter_uncertainty=local,
         holdout_intervals=holdout_intervals,
+        holdout_interval_check=_holdout_interval_check(prepared, validation, holdout_intervals),
         uncertainty=_intervals(settings, replicates, diagnostics, parameters),
         profiles=profiles,
         forward_solves=budget.used,
