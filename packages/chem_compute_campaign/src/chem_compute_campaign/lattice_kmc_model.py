@@ -373,6 +373,11 @@ def _rates(model: Model) -> list[Rate]:
             "source": binding.source,
             "evidence_kind": binding.evidence_kind,
             "upstream_rate": row,
+            "rate_basis": "upstream_standard_state_times_reservoir_activity_powers_and_assignment_factor",
+            "reservoir_activity_exponents": {
+                direction: {name: count for name, count in row[side].items() if name in activities}
+                for direction, side in (("forward", "reactants"), ("reverse", "products"))
+            },
             "reservoir_activities": {
                 n: activities[n]
                 for n in sorted(row["reactants"].keys() | row["products"].keys())

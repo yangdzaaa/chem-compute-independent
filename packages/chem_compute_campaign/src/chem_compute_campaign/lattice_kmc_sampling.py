@@ -3,6 +3,7 @@
 import math
 from bisect import bisect_right
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import islice, pairwise
 from statistics import stdev
 
@@ -52,6 +53,13 @@ class Sampling:
         if not self.boundaries:
             return (1,)
         return (1, bisect_right(self.boundaries, event_time) + 1)
+
+    def windows(self):
+        return (
+            (0.0, self.equilibration),
+            (self.equilibration, self.end),
+            *pairwise(self.boundaries),
+        )
 
 
 def _series_error(values):
@@ -108,7 +116,7 @@ def block_errors(window, observations, compiled, definition=None):
                 [[block[4][direction][name] for block in replica] for replica in observations]
             )
     if definition is not None:
-        blocks = selectivity_block_series(definition, observations)
+        blocks, paired = selectivity_block_series(definition, observations)
         report = window["selectivity"]
         report["defined_block_count"] = sum(block is not None for block in blocks)
         for index, row in enumerate(report["products"]):
@@ -117,23 +125,30 @@ def block_errors(window, observations, compiled, definition=None):
                 if all(block is not None for block in blocks)
                 else None
             )
+            row["paired_block_flux_uncertainty"] = (
+                paired[index]
+                if paired is not None and all(block is not None for block in blocks)
+                else None
+            )
 
 
 class ReviewTolerance(Input):
     coverage: Positive
     pair_probability: Positive
     tof_per_site_s: Positive
+    selectivity: Positive | None = None
 
 
-def exposure_report(model, tracked, trajectories, limit=None):
+def exposure_report(model, tracked, trajectories, start, end, limit=None):
     """Observed event counts and integrated propensities in the realized states."""
     rows = []
     for column, (rule, _, _) in islice(enumerate(tracked), limit):
-        expected = math.fsum(exposure[column] / len(trajectories) for exposure, _ in trajectories)
-        observed = sum(counts[2 * rule] + counts[2 * rule + 1] for _, counts in trajectories)
+        expected = math.fsum(exposure[column] / len(trajectories) for exposure, *_ in trajectories)
+        observed = sum(counts[2 * rule] + counts[2 * rule + 1] for _, counts, *_ in trajectories)
         replicas = len(trajectories)
-        hits = sum(bool(counts[2 * rule] or counts[2 * rule + 1]) for _, counts in trajectories)
-        exposed = sum(exposure[column] > 0 for exposure, _ in trajectories)
+        hits = sum(bool(counts[2 * rule] or counts[2 * rule + 1]) for _, counts, *_ in trajectories)
+        exposed = sum(exposure[column] > 0 for exposure, *_ in trajectories)
+        complete = all(time >= end for *_, time, _ in trajectories)
         rows.append(
             {
                 "rule_id": model.rules[rule].id,
@@ -141,17 +156,20 @@ def exposure_report(model, tracked, trajectories, limit=None):
                 "observed_events": observed,
                 "zero_event_replica_count": replicas - hits,
                 "replicas_with_exposure": exposed,
+                "first_passage": _first_passage(trajectories, column, start, end),
                 "window_event_probability": {
-                    "estimate": hits / replicas,
+                    "estimate": hits / replicas if complete else None,
                     "hit_replicas": hits,
                     "replica_count": replicas,
                     "ci95": _binomial_interval(hits, replicas)
-                    if replicas > 1 and (exposed or hits)
+                    if replicas > 1 and (exposed or hits) and complete
                     else None,
                     "method": "Clopper-Pearson across independent replicas with the same physical window",
                 },
                 "status": "observed"
                 if observed
+                else "incomplete"
+                if not complete
                 else "exposed_without_event"
                 if exposed
                 else "no_exposure",
@@ -160,10 +178,66 @@ def exposure_report(model, tracked, trajectories, limit=None):
     return rows
 
 
+def _first_passage(trajectories, column, start, end):
+    waits = []
+    completed = 0
+    absorbing = 0
+    for _, _, first_times, time, absorbed_at in trajectories:
+        hit = first_times[column]
+        complete = time >= end
+        completed += complete
+        if hit is not None:
+            waits.append({"status": "hit", "wait_s": hit - start})
+        elif absorbed_at is not None and absorbed_at <= end:
+            absorbing += 1
+            waits.append(
+                {
+                    "status": "absorbed_without_hit",
+                    "observed_s": max(0.0, min(time, end) - start),
+                    "absorbed_at_elapsed_s": max(0.0, absorbed_at - start),
+                }
+            )
+        else:
+            waits.append(
+                {
+                    "status": "right_censored" if complete else "incomplete",
+                    "observed_s": max(0.0, min(time, end) - start),
+                }
+            )
+    result = {
+        "completed_replicas": completed,
+        "absorbed_without_hit_replicas": absorbing,
+        "method": "fixed-window empirical first-hit probabilities across independent replicas; pointwise exact intervals",
+    }
+    if len(waits) == 1:
+        result["observation"] = waits[0]
+        return result
+    if completed == len(waits):
+        hit_times = sorted(row["wait_s"] for row in waits if row["status"] == "hit")
+        halfway = (len(waits) - 1) // 2
+        result["median_wait_s"] = hit_times[halfway] if len(hit_times) > halfway else None
+        duration = end - start
+        has_exposure = any(exposure[column] > 0 for exposure, *_ in trajectories)
+        result["checkpoints"] = []
+        for fraction in (0.25, 0.5, 0.75, 1.0):
+            elapsed = duration * fraction
+            hits = sum(wait < elapsed for wait in hit_times) if fraction != 1 else len(hit_times)
+            result["checkpoints"].append(
+                {
+                    "elapsed_s": elapsed,
+                    "hit_replicas": hits,
+                    "probability": hits / len(waits),
+                    "ci95": _binomial_interval(hits, len(waits)) if has_exposure or hits else None,
+                }
+            )
+    return result
+
+
+@lru_cache(maxsize=1024)
 def _binomial_interval(hits, trials):
     lower = float(beta.ppf(0.025, hits, trials - hits + 1)) if hits else 0.0
     upper = float(beta.isf(0.025, hits + 1, trials - hits)) if hits < trials else 1.0
-    return [lower, upper]
+    return (lower, upper)
 
 
 def _difference_evidence(shifts, left_count, right_count, tolerance):
@@ -254,10 +328,49 @@ def compare_windows(previous, current, tolerances, *, independent=False):
                 if "witness" in evidence:
                     evidence["witness"] = dict(zip(identity, evidence["witness"], strict=True))
                 change[field]["uncertainty_evidence"] = evidence
+    if independent and tolerances.selectivity is not None:
+        change["selectivity"] = _compare_selectivity(previous, current, tolerances.selectivity)
     return {
         "status": "within_tolerance"
         if all(row["within_tolerance"] for row in change.values())
         else "above_tolerance",
         "comparison_basis": "point estimates",
         "observables": change,
+    }
+
+
+def _compare_selectivity(previous, current, tolerance):
+    left = previous.get("selectivity")
+    right = current.get("selectivity")
+    if not left or not right or any(report["status"] != "defined" for report in (left, right)):
+        return {
+            "within_tolerance": False,
+            "uncertainty_evidence": {"status": "undefined_selectivity"},
+        }
+    shifts = []
+    for a, b in zip(left["products"], right["products"], strict=True):
+        if (a["reservoir"], a["weight"], left["basis"]) != (
+            b["reservoir"],
+            b["weight"],
+            right["basis"],
+        ):
+            raise ValueError("lattice_size_selectivity_identity_mismatch")
+        errors = []
+        for product in (a, b):
+            paired = product["paired_flux_uncertainty"]
+            errors.append(
+                paired["paired_standard_error"]
+                if paired and paired["status"] == "bounded"
+                else None
+            )
+        shifts.append((b["fraction"] - a["fraction"], a["reservoir"], *errors))
+    difference, reservoir, *_ = max(shifts, key=lambda row: abs(row[0]))
+    return {
+        "maximum_absolute_difference": abs(difference),
+        "observable": {"reservoir": reservoir},
+        "tolerance": tolerance,
+        "within_tolerance": abs(difference) <= tolerance,
+        "uncertainty_evidence": _difference_evidence(
+            shifts, previous["replica_count"], current["replica_count"], tolerance
+        ),
     }

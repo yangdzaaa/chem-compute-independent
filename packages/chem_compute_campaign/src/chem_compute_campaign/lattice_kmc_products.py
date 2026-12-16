@@ -4,7 +4,9 @@ import math
 from statistics import stdev
 from typing import Literal
 
+import numpy as np
 from pydantic import Field
+from scipy.stats import t
 
 from .kinetic_handoff import Input, Name
 from .lattice_kmc_model import Positive
@@ -40,11 +42,72 @@ def _mean(rows):
     return [math.fsum(value / len(rows) for value in column) for column in zip(*rows, strict=True)]
 
 
+def paired_ratio_evidence(rows, weights, fractions):
+    """Fieller intervals and the sampling impact of paired product flux."""
+    count = len(rows)
+    if count < 2 or fractions is None:
+        return None
+    flux = np.asarray(rows, dtype=float)
+    with np.errstate(divide="ignore"):
+        logarithms = np.log(np.abs(flux)) + np.log(weights)
+    scaled = np.sign(flux) * np.exp(logarithms - np.max(logarithms))
+    denominator = scaled.sum(axis=1)
+    mean_denominator = float(denominator.mean())
+    var_denominator = float(denominator.var(ddof=1)) / count
+    mean_products = scaled.mean(axis=0)
+    covariance = ((scaled - mean_products) * (denominator - mean_denominator)[:, None]).sum(
+        axis=0
+    ) / (count * (count - 1))
+    multiplier = float(t.isf(0.025, count - 1)) ** 2
+    quadratic = mean_denominator**2 - multiplier * var_denominator
+    variance_per_product = scaled.var(axis=0, ddof=1) / count
+    # Sums from each end avoid subtracting a dominant variance to get the
+    # contribution from the other products.
+    before = np.concatenate(([0.0], np.cumsum(variance_per_product[:-1])))
+    after = np.concatenate((np.cumsum(variance_per_product[:0:-1])[::-1], [0.0]))
+    evidence = []
+    for index, fraction in enumerate(fractions):
+        numerator = scaled[:, index]
+        mean_numerator = float(mean_products[index])
+        cov = float(covariance[index])
+        var_numerator = float(variance_per_product[index])
+        paired_variance = float(np.var(numerator - fraction * denominator, ddof=1)) / count
+        independent_variance = (1 - fraction) ** 2 * var_numerator + fraction**2 * float(
+            before[index] + after[index]
+        )
+        row = {
+            "status": "denominator_unresolved",
+            "ci95": None,
+            "paired_standard_error": None,
+            "standard_error_ignoring_product_covariance": None,
+        }
+        if mean_denominator > 0:
+            for name, variance in (
+                ("paired_standard_error", paired_variance),
+                ("standard_error_ignoring_product_covariance", independent_variance),
+            ):
+                error = math.sqrt(variance) / mean_denominator
+                row[name] = error if math.isfinite(error) else None
+        if quadratic > 0 and mean_denominator > 0:
+            linear = mean_numerator * mean_denominator - multiplier * cov
+            constant = mean_numerator**2 - multiplier * var_numerator
+            discriminant = linear**2 - quadratic * constant
+            # Cauchy-Schwarz makes this discriminant nonnegative when the
+            # denominator is resolved. Roundoff can leave a small negative.
+            radius = math.sqrt(max(0.0, discriminant))
+            lower, upper = (linear - radius) / quadratic, (linear + radius) / quadratic
+            if math.isfinite(lower) and math.isfinite(upper):
+                row.update(status="bounded", ci95=[lower, upper])
+        evidence.append(row)
+    return evidence
+
+
 def selectivity_report(definition, windows):
     matrices = [product_values(definition, window) for window in windows]
     weights = list(definition.products.values())
     means = _mean(matrices)
     fractions, status = _fractions(means, weights)
+    paired = paired_ratio_evidence(matrices, weights, fractions)
     uncertainty = None
     if fractions is not None and len(matrices) > 1:
         leave_one = [
@@ -69,6 +132,7 @@ def selectivity_report(definition, windows):
                 "mean_flux_molecules_per_s": means[index],
                 "fraction": fractions[index] if fractions is not None else None,
                 "standard_error": uncertainty[index] if uncertainty is not None else None,
+                "paired_flux_uncertainty": paired[index] if paired is not None else None,
             }
             for index, (name, weight) in enumerate(definition.products.items())
         ],
@@ -76,8 +140,12 @@ def selectivity_report(definition, windows):
 
 
 def selectivity_block_series(definition, observations):
-    weights = list(definition.products.values())
-    return [
-        _fractions(_mean([product_values(definition, window) for window in block]), weights)[0]
+    means = [
+        _mean([product_values(definition, window) for window in block])
         for block in zip(*observations, strict=True)
     ]
+    weights = list(definition.products.values())
+    fractions, _ = _fractions(_mean(means), weights)
+    return [_fractions(row, weights)[0] for row in means], paired_ratio_evidence(
+        means, weights, fractions
+    )
