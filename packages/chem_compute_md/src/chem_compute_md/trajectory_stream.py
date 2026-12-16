@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from functools import partial
 from pathlib import Path
 
@@ -377,7 +377,7 @@ def _segment_page(page, state, summarize):
     )
 
 
-def _read_indices(path, indices, atoms, open_cursor, counters):
+def _read_indices(path, indices, atoms, open_cursor, counters, left_time=None):
     if open_cursor:
         # Byte anchors are located only while decoding complete records.
         from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
@@ -388,6 +388,25 @@ def _read_indices(path, indices, atoms, open_cursor, counters):
         with reader(path) as stream:
             current = -1
             try:
+                if left_time is not None:
+
+                    def time_at(anchor):
+                        stream._bytes_seek(anchors[anchor])
+                        frame = stream.read()
+                        counters["indexed_anchor_seeks"] += 1
+                        counters["time_search_reads"] += 1
+                        counters["indexed_frames_decoded"] += 1
+                        if stream._bytes_tell() > open_cursor["bytes"] or not np.isfinite(
+                            frame.time
+                        ):
+                            raise ValueError("time anchor lies outside the validated XDR prefix")
+                        return frame.time
+
+                    previous = bisect_right(keys, left_time, key=time_at) - 1
+                    if previous >= 0:
+                        indices = range(max(indices.start, keys[previous]), indices.stop)
+                    elif keys:
+                        stream._bytes_seek(0)
                 for index in indices:
                     anchor_pos = bisect_right(keys, index) - 1
                     if anchor_pos >= 0 and keys[anchor_pos] > current:
@@ -423,13 +442,13 @@ def _read_indices(path, indices, atoms, open_cursor, counters):
             yield xyz[0], time[0], step[0], box[0]
 
 
-def _read_span(path, start, stop, atoms, open_cursor, counters):
+def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None):
     """Stream consecutive records in native batches where file length is validated."""
     from itertools import batched
 
     size = min(128, max(1, 100000 // atoms))
     if open_cursor:
-        source = _read_indices(path, range(start, stop), atoms, open_cursor, counters)
+        source = _read_indices(path, range(start, stop), atoms, open_cursor, counters, left_time)
         try:
             for batch in batched(source, size):
                 yield tuple(map(np.asarray, zip(*batch, strict=True)))
@@ -440,7 +459,17 @@ def _read_span(path, start, stop, atoms, open_cursor, counters):
     import mdtraj as md
 
     with md.open(path, "r") as stream:
-        if start:
+        if left_time is not None:
+
+            def time_at(index):
+                stream.seek(index)
+                _, time, _, _ = _read(stream, 1, atoms)
+                counters["time_search_reads"] += 1
+                counters["indexed_frames_decoded"] += 1
+                return time[0]
+
+            start += bisect_right(range(start, stop), left_time, key=time_at) - 1
+        if start or left_time is not None:
             stream.seek(start)
         for offset in range(start, stop, size):
             batch = _read(stream, min(size, stop - offset), atoms)
@@ -516,13 +545,17 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     joint = options.get("joint_blocks", False)
     rdf = options.get("elapsed_rdf", False)
     surface, carbon, nitrogen = (options[key] for key in ("surface", "carbon", "nitrogen"))
-    counters = dict(indexed_frames_decoded=0, indexed_anchor_seeks=0, native_batch_reads=0)
+    counters = dict(
+        indexed_frames_decoded=0, indexed_anchor_seeks=0, native_batch_reads=0, time_search_reads=0
+    )
     boundary_indices = sorted(map(int, summary["checkpoints"]))
     boundary_times = [history[i - 1][-1] for i in boundary_indices]
     replayed = set()
 
-    def prefix(start, stops):
-        carried = json.loads(summary["checkpoints"][str(start)]) if start else {}
+    def prefix(start, stops, left_time=None):
+        carried = (
+            json.loads(summary["checkpoints"][str(start)]) if start and left_time is None else {}
+        )
         density = carried.get(
             "elapsed",
             dict(integral=np.zeros((2, len(widths))).tolist(), first_time=None, last_time=None),
@@ -566,6 +599,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 atoms,
                 cursor,
                 counters,
+                left_time,
             )
             replayed.add(i)
             try:
@@ -613,18 +647,26 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
 
     keys = ["elapsed", *(["joint"] if joint else []), *(["charge"] if charges is not None else [])]
     integrals = {}
-    queries = {}
-    for stop in sorted({v for window in windows for v in window}):
-        if stop == full["last_time"]:
-            integrals[stop] = [summary[key]["integral"] for key in keys]
-            if rdf:
-                integrals[stop].append(summary["observables"]["rdf_elapsed"]["integral"])
-            continue
-        nearest = bisect_right(boundary_times, stop) - 1
-        start = boundary_indices[nearest] if nearest >= 0 else 0
-        queries.setdefault(start, []).append(stop)
-    for start, stops in queries.items():
-        prefix(start, stops)
+    stops = sorted({v for window in windows for v in window})
+    segment_ends = [row[-1] for row in history]
+    local = bisect_left(segment_ends, stops[0])
+    _, _, size, first, end = history[local]
+    # Within one long segment the earlier integral cancels, even on an irregular grid.
+    if size >= 512 and first + (end - first) / 8 <= stops[0] < stops[-1] <= end:
+        prefix(local, stops, left_time=stops[0])
+    else:
+        queries = {}
+        for stop in stops:
+            if stop == full["last_time"]:
+                integrals[stop] = [summary[key]["integral"] for key in keys]
+                if rdf:
+                    integrals[stop].append(summary["observables"]["rdf_elapsed"]["integral"])
+                continue
+            nearest = bisect_right(boundary_times, stop) - 1
+            start = boundary_indices[nearest] if nearest >= 0 else 0
+            queries.setdefault(start, []).append(stop)
+        for start, query in queries.items():
+            prefix(start, query)
     results = []
     for left, right in windows:
         averages = [
@@ -656,6 +698,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
         replayed_segments=sorted(replayed),
         decoded_frames=counters["indexed_frames_decoded"],
         native_batch_reads=counters["native_batch_reads"],
+        time_search_reads=counters["time_search_reads"],
         weighting="left-held observations clipped to the explicit time interval",
         atom_indices={"C": carbon, "N": nitrogen, "surface": surface},
     )

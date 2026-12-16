@@ -159,7 +159,7 @@ def tools() -> list[ToolSpec]:
                     "elapsed_windows_ps": {
                         "type": "array", "minItems": 1, "maxItems": 16,
                         "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
-                        "description": "Density. Query multiple left-held intervals on the same sampling grid. Returns replayed segments and counts of decoded frames and native closed-segment batches.",
+                        "description": "Density. Query multiple left-held intervals on the explicit sampling grid. Reports replayed segments, decoded frames, closed-segment batch reads and time searches.",
                     },
                     "elapsed_rdf": {
                         "type": "boolean",

@@ -264,6 +264,45 @@ def test_elapsed_window_in_one_segment_decodes_each_frame_once(series):
     )
 
 
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+@pytest.mark.parametrize("growing", [False, True])
+def test_late_elapsed_windows_skip_weight_before_the_first_query(series, suffix, growing):
+    args, write = series
+    ids = np.delete(np.arange(1700), np.arange(4, 1700, 9))
+    first = write(f"local-prefix.{suffix}", ids[:16])
+    last = write(f"local-tail.{suffix}", ids[14:])
+    settings = args | dict(
+        detail="density",
+        growing=growing,
+        sampling_tick_ps=0.25,
+        max_interval_ps=0.5,
+        joint_blocks=True,
+        discard_ps=4.25,
+        rdf_edges_nm=[0, 0.2, 0.4],
+        elapsed_rdf=True,
+        charge_profile=dict(charges_e=[0, 1, -1, 0], source_ref="signed fixture"),
+    )
+    state = analyze_segments([first, last], **settings)["resume_state"]
+    intervals = [[417.11, 420.62], [420.6, float(ids[-1]) * 0.25], [417.11, 420.62]]
+    bounded = analyze_segments(
+        [first, last],
+        **settings,
+        resume_state=state,
+        elapsed_windows_ps=intervals,
+    )["elapsed_windows"]
+    assert bounded["decoded_frames"] < 100
+    assert bounded["time_search_reads"] <= 11
+    assert bounded["replayed_segments"] == [1]
+    t = ids * 0.25
+    for (low, high), row in zip(intervals, bounded["windows"], strict=True):
+        weights = np.maximum(0, np.minimum(high, t[1:]) - np.maximum(low, t[:-1]))
+        fraction = weights @ (ids[:-1] % 4 != 0) / (high - low)
+        assert row["C_mean_mol_L"][0] == pytest.approx(fraction / (4 * 0.3 * 0.602214076))
+        assert row["joint_occupied_time_fraction"] == pytest.approx([0, 1 - fraction])
+        assert row["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, fraction / 4, 0])
+        assert row["elapsed_rdf"]["coordination"] == pytest.approx([1 - fraction, 1])
+
+
 def test_elapsed_rdf_uses_observed_time_and_instantaneous_volume(series, tmp_path):
     import mdtraj as md
     from MDAnalysis.lib.distances import calc_bonds
