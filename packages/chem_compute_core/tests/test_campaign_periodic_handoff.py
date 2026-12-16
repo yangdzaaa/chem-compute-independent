@@ -156,15 +156,23 @@ def test_aimd(multi, tmp_path):
     data = request(multi, "aimd")
     v = rendered(data)
     (tmp_path / "OSZICAR").write_text("1 T= 300. E= -11.0\n2 T= 304. E= -10.9\n")
-    (tmp_path / "XDATCAR").write_text("Direct configuration= 1\nDirect configuration= 2\n")
-    (tmp_path / "INCAR").write_text("TEBEG = 300\n")
+    inputs = {f["relative_path"]: f["content"] for f in v["render"]["render_receipt"]["rendered_files"]}
+    (tmp_path / "INCAR").write_text(inputs["INCAR"])
+    poscar = inputs["POSCAR"].splitlines()
+    xyz = [" ".join(line.split()[:3]) for line in poscar[9:9 + len(v["particle_ids"])]]
+    trajectory = [*poscar[:7], "Direct configuration= 1", *xyz, "Direct configuration= 2", *xyz]
+    (tmp_path / "XDATCAR").write_text("\n".join(trajectory) + "\n")
     parsed = call("vasp_parse_aimd", {"workdir": str(tmp_path)}, "assist")
     assert parsed["status"] == "ok", parsed
     data["vasp_result"] = dict(
         parsed["result"], input_sha256=v["input_sha256"], frame_ref=v["frame_ref"]
     )
     assert rendered(data)["observation"]["temperature_last_k"] == 304.0
-    data["vasp_result"]["trajectory_broken"] = True
+    (tmp_path / "XDATCAR").write_text("\n".join(trajectory[:-1]) + "\n")
+    incomplete = call("vasp_parse_aimd", {"workdir": str(tmp_path)}, "assist")
+    assert incomplete["status"] == "partial"
+    assert "incomplete_trajectory" in incomplete["result"]["blockers"]
+    data["vasp_result"].update(incomplete["result"])
     assert plan(data)["status"] == "BLOCK"
 
 
