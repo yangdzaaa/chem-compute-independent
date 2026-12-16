@@ -66,3 +66,14 @@ def test_tst_direction():
         reverse_log_s_inv=0.0,
     )
     assert plan(network(r), "microkinetics")["status"] == "BLOCK"
+
+
+def test_no_repeated_correction():
+    from test_kinetic_conditions import thermal
+    from test_open_kinetics import competition
+
+    data = thermal(competition.__wrapped__())
+    out = plan(data, "microkinetics")["required_followups"][0]["molecular_thermal"]
+    assert sum(out["components_ev"].values()) == pytest.approx(out["correction_ev"])
+    data["molecular_thermal"]["applied_corrections"] = ["standard_state"]
+    assert plan(data, "microkinetics")["status"] == "BLOCK"

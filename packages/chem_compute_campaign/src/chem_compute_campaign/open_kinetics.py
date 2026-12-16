@@ -234,7 +234,8 @@ def _profile_transient(data):
         total = sum(rates.values())
         out["selectivity"] = (
             {k: v / total for k, v in rates.items()}
-            if total > 0 and min(rates.values()) >= 0
+            if total > sum(out["flux_resolution_per_site_s"][k] for k in cfg.products)
+            and min(rates.values()) >= 0
             else None
         )
         return out

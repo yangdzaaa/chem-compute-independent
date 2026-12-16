@@ -89,8 +89,9 @@ def bind_thermal(data):
     request = dict(data)
     binding = request.pop("molecular_thermal")
     receipt = _receipt(binding["report"])
+    cycle = None
     if receipt["schema_version"] == "molecular.cycles.v1":
-        receipt, _ = _cycle(receipt, binding["case_id"])
+        receipt, cycle = _cycle(receipt, binding["case_id"])
     conditions = receipt["conditions"]
     name = binding["species"]
     row = request["species"][name]
@@ -101,6 +102,8 @@ def bind_thermal(data):
         or targets[0]["degeneracy"] != 1
         or row["sites"]
         or "g_ev" in row
+        or binding.get("energy_kind", "electronic") != "electronic"
+        or binding.get("applied_corrections")
         or row["charge"] != targets[0]["state"][0]
         or row["temperature_k"] != conditions["temperature_k"]
         or row["reference_state"] != {"1atm": "gas-1atm", "1M": "solution-1M"}[conditions["target"]]
@@ -130,6 +133,17 @@ def bind_thermal(data):
     }
     return request, dict(
         species=name,
+        cycle=cycle,
+        aligned_electronic_ev=binding["aligned_electronic_ev"],
+        components_ev={
+            k.removesuffix("_hartree"): targets[0][k] * EH / elementary_charge
+            for k in (
+                "thermal_correction_hartree",
+                "standard_shift_hartree",
+                "qh_shift_hartree",
+                "bsse_hartree",
+            )
+        },
         analysis_id=receipt["analysis_id"],
         conditions=conditions,
         correction_ev=correction,
