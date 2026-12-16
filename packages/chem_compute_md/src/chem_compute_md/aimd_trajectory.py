@@ -28,6 +28,9 @@ UNITS = dict(
     forces="eV/angstrom",
     energy="eV",
     temperature="K",
+    stress="eV/angstrom^3",
+    stress_sign="tensile_positive",
+    stress_order=["xx", "yy", "zz", "yz", "xz", "xy"],
 )
 
 
@@ -242,6 +245,14 @@ def _check_overlap(old, incoming: SourceFrame, pbc) -> None:
         forces = np.frombuffer(old["forces"], dtype="<f8").reshape(incoming.forces.shape)
         if not np.allclose(forces, incoming.forces, rtol=0, atol=2e-5):
             raise ValueError("overlap forces differ by more than 2e-5 eV/Å")
+    if (
+        structure.get("stress_ev_per_angstrom3") is not None
+        and incoming.stress is not None
+        and not np.allclose(
+            structure["stress_ev_per_angstrom3"], incoming.stress, rtol=0, atol=1e-6
+        )
+    ):
+        raise ValueError("overlap stress differs")
     if "unknown" not in (old["scf"], incoming.scf_status) and old["scf"] != incoming.scf_status:
         raise ValueError("overlap SCF evidence disagrees")
 
@@ -250,6 +261,7 @@ def _insert(connection, index: int, step: int, frame: SourceFrame, gap: bool) ->
     structure = {
         "positions_angstrom": frame.positions.tolist(),
         "cell_angstrom": frame.cell.tolist(),
+        "stress_ev_per_angstrom3": frame.stress.tolist() if frame.stress is not None else None,
     }
     force_blob = (
         frame.forces.astype("<f8", copy=False).tobytes() if frame.forces is not None else None
@@ -326,10 +338,11 @@ def _append(connection, index: int, segment: Segment) -> dict:
     if prior_spec and (
         prior_spec["format"].startswith("vasp") != segment.format.startswith("vasp")
         or prior_spec["method_ref"] != segment.method_ref
+        or prior_spec.get("trajectory_id") != segment.trajectory_id
     ):
         raise TrajectorySourceError(
             "method_changed",
-            "use separate stores for distinct engines or method references",
+            "use separate stores for distinct engines, method references or trajectories",
             path=segment.path,
         )
     identity = connection.execute("SELECT symbols, pbc FROM atom_identity WHERE id=1").fetchone()
@@ -547,7 +560,11 @@ def _replace_open_segment(connection, index, segment):
             previous["forces"], frame["forces"]
         )
         lost_scf = previous["scf"] != "unknown" and previous["scf"] != frame["scf"]
-        if lost_fields or lost_forces or lost_scf:
+        stress_key = "stress_ev_per_angstrom3"
+        lost_stress = previous.get(stress_key) is not None and previous[stress_key] != frame.get(
+            stress_key
+        )
+        if lost_fields or lost_forces or lost_scf or lost_stress:
             raise TrajectorySourceError(
                 "tail_prefix_changed",
                 "rewritten tail changed committed electronic evidence",
@@ -558,17 +575,25 @@ def _replace_open_segment(connection, index, segment):
     return audit
 
 
-def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict:
-    """Append immutable closed segments. Repeat the ordered manifest to resume in a new process.
+def ingest_aimd_trajectory(
+    store_path: str | Path,
+    segments: list[dict],
+    *,
+    start_segment: int = 0,
+    replace_open_tail_paths: bool = False,
+) -> dict:
+    """Ingest segments atomically, with an optional explicit suffix window.
 
-    A segment and its source receipts commit together. On interruption retry with the
-    same prefix. Failed segments are rolled back and can be corrected before retrying.
-    Previously committed atoms are not reparsed, but source bytes are rehashed.
+    Full ingestion rehashes the submitted prefix. Window ingestion leaves earlier
+    segments untouched and ordinary reads still verify the full source manifest.
+    Replacement of the last open segment checks all its previously committed frames.
     """
     store_path = Path(store_path).resolve()
     if not segments:
         raise ValueError("at least one source segment is required")
     sources = [Segment.model_validate(document) for document in segments]
+    if start_segment < 0:
+        raise ValueError("segment window start must be nonnegative")
     if any(segment.allow_partial_tail for segment in sources[:-1]):
         raise ValueError("only the final segment can remain open")
     sources = [
@@ -581,17 +606,23 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
                 store_path.exists() and path.exists() and store_path.samefile(path)
             ):
                 raise ValueError("trajectory store must differ from source files")
+    if start_segment and not store_path.is_file():
+        raise ValueError("segment window requires an existing AIMD cache")
     _create_store_exclusively(store_path)
     with closing(_connect(store_path)) as connection:
         _check_store(connection)
         connection.execute("PRAGMA temp_store=FILE")
         existing = connection.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
-        if existing > len(sources):
+        if start_segment > existing or existing > start_segment + len(sources):
             raise ValueError("resupply the entire already-committed source manifest")
+        if start_segment:
+            prefix = connection.execute("SELECT spec FROM segments WHERE idx<?", (start_segment,))
+            if any(Segment.model_validate_json(row[0]).allow_partial_tail for row in prefix):
+                raise ValueError("segment window cannot skip an open segment")
         cached = 0
         added = 0
         updated = 0
-        for index, segment in enumerate(sources):
+        for index, segment in enumerate(sources, start_segment):
             previous = None
             try:
                 with connection:
@@ -612,12 +643,21 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
                             continue
                         old_spec = Segment.model_validate_json(previous["spec"])
                         last = connection.execute("SELECT MAX(idx) FROM segments").fetchone()[0]
+                        updated_paths = (
+                            segment.paths()
+                            if replace_open_tail_paths
+                            and segment.paths().keys() == old_spec.paths().keys()
+                            else {}
+                        )
                         if (
                             not old_spec.allow_partial_tail
                             or index != last
                             or segment
                             != old_spec.model_copy(
-                                update={"allow_partial_tail": segment.allow_partial_tail}
+                                update={
+                                    "allow_partial_tail": segment.allow_partial_tail,
+                                    **updated_paths,
+                                }
                             )
                         ):
                             raise TrajectorySourceError(
@@ -673,6 +713,8 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
             committed_segments_updated=updated,
             pending_tail=tail.get("pending_tail"),
             open_segment=bool(tail.get("open_segment")),
+            first_requested_segment=start_segment,
+            prefix_segments_skipped=start_segment,
             store_path=str(store_path),
             **metadata,
         )

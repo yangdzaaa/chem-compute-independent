@@ -40,6 +40,16 @@ class Request(BaseModel):
 
 class Ingest(Request):
     operation: Literal["ingest"]
+    start_segment: int = Field(
+        default=0,
+        ge=0,
+        le=127,
+        description="Zero-based start of a suffix window. Earlier segments are left untouched and verified on read.",
+    )
+    replace_open_tail_paths: bool = Field(
+        default=False,
+        description="Allow replacement artifact paths for the last open segment if its committed frames match.",
+    )
     segments: list[Segment] = Field(
         min_length=1,
         max_length=128,
@@ -98,6 +108,15 @@ class BoundLabel(LabelLocation):
     expected_artifact_sha256: Digest | None = None
 
 
+class MlpBackfill(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    split: Literal["train", "validation", "test"]
+    energy_reference: Annotated[str, Field(min_length=1, max_length=128)]
+    previous_manifest_path: PathText | None = None
+    previous_manifest_sha256: Digest | None = None
+
+
 class Bind(Request):
     operation: Literal["bind"]
     selection_manifest_path: PathText
@@ -106,6 +125,7 @@ class Bind(Request):
     method_ref: Annotated[str, Field(min_length=1, max_length=256)]
     energy_kind: Energy
     max_export_bytes: int | None = Field(default=None, ge=1)
+    mlp_backfill: MlpBackfill | None = None
     destination: PathText | None = Field(
         default=None, description="New project-local training bundle directory."
     )
@@ -201,23 +221,15 @@ def _manifest_receipt(result):
         result["files_written"] = True
 
 
-def _load_selection(paths, request):
-    path = paths.file(request.selection_manifest_path)
+def _load_pinned_manifest(paths, filename, sha256, kind):
+    path = paths.file(filename)
     with path.open("rb") as handle:
         raw = handle.read(MAX_MANIFEST_BYTES + 1)
-    if (
-        len(raw) > MAX_MANIFEST_BYTES
-        or hashlib.sha256(raw).hexdigest() != request.selection_manifest_sha256
-    ):
-        raise ValueError("selection_manifest_hash_or_size_mismatch")
+    if len(raw) > MAX_MANIFEST_BYTES or hashlib.sha256(raw).hexdigest() != sha256:
+        raise ValueError(f"{kind}_manifest_hash_or_size_mismatch")
     manifest = json.loads(raw)
-    if (
-        not isinstance(manifest, dict)
-        or manifest.get("schema_version") != EXPORT_SCHEMA
-        or not isinstance(manifest.get("frames"), list)
-        or not manifest["frames"]
-    ):
-        raise ValueError("selection_manifest_required")
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != EXPORT_SCHEMA:
+        raise ValueError(f"{kind}_manifest_required")
     return manifest
 
 
@@ -229,7 +241,22 @@ def _bind(paths, store, request, destination):
     )
     from .aimd_trajectory import read_aimd_frame, trajectory_snapshot
 
-    manifest = _load_selection(paths, request)
+    manifest = _load_pinned_manifest(
+        paths, request.selection_manifest_path, request.selection_manifest_sha256, "selection"
+    )
+    if not isinstance(manifest.get("frames"), list) or not manifest["frames"]:
+        raise ValueError("selection_manifest_required")
+    backfill = request.mlp_backfill
+    previous = None
+    if backfill is not None:
+        if bool(backfill.previous_manifest_path) != bool(backfill.previous_manifest_sha256):
+            raise ValueError("previous MLP manifest requires both path and SHA-256")
+        if backfill.previous_manifest_path is not None:
+            previous = _load_pinned_manifest(
+                paths, backfill.previous_manifest_path, backfill.previous_manifest_sha256, "MLP"
+            ).get("mlp_lineage")
+            if not isinstance(previous, dict):
+                raise ValueError("previous MLP manifest lacks lineage")
     with trajectory_snapshot(store, check_source=paths.file) as connection:
         for item in manifest["frames"]:
             expected = selection_frame_identity(read_aimd_frame(connection, item["step"]))
@@ -280,6 +307,9 @@ def _bind(paths, store, request, destination):
         destination=destination,
         max_export_bytes=request.max_export_bytes,
         source_rejections=rejected,
+        mlp_split=backfill.split if backfill is not None else None,
+        mlp_energy_reference=backfill.energy_reference if backfill is not None else None,
+        previous_mlp_lineage=previous,
     )
 
 
@@ -428,7 +458,14 @@ def _execute(operation, paths, store):
             resolved = {key: paths.file(value) for key, value in segment.paths().items()}
             segments.append(segment.model_copy(update=resolved).model_dump())
         existed = store.exists()
-        result, _ = _summary_metadata(ingest_aimd_trajectory(store, segments))
+        result, _ = _summary_metadata(
+            ingest_aimd_trajectory(
+                store,
+                segments,
+                start_segment=operation.start_segment,
+                replace_open_tail_paths=operation.replace_open_tail_paths,
+            )
+        )
         result["files_written"] = bool(
             (not existed and store.exists())
             or result["committed_segments_added"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from ase import Atoms, units
 from ase.data import atomic_numbers
 from ase.geometry import find_mic
 from ase.io.vasp import read_vasp
+from ase.stress import full_3x3_to_voigt_6_stress
 
 from .aimd_models import Segment, TrajectorySourceError
 from .aimd_trajectory_logs import cp2k_log, vasp_log
@@ -33,6 +35,7 @@ class SourceFrame:
     thermo: dict[str, Any] = field(default_factory=dict)
     scf_status: str = "unknown"
     calculation_mode: str = "unknown"
+    stress: np.ndarray | None = None
 
 
 def _number(text: str) -> float:
@@ -107,6 +110,8 @@ def _vasp_xml(segment: Segment) -> Iterator[SourceFrame]:
                         else "unknown"
                     )
                     frame.time_fs = step * dt if dt is not None else None
+                    if segment.time_path is not None:
+                        frame.time_fs = None
                     count += 1
                     yield frame
                 # Removing completed root children bounds the tree to one ionic step.
@@ -140,6 +145,12 @@ def _vasp_xml_frame(node, symbols, step, count, nelm, ediff, pstress) -> SourceF
     positions = _matrix(structure.find("varray[@name='positions']"), len(symbols)) @ cell
     force_data = node.find("varray[@name='forces']")
     forces = _matrix(force_data, len(symbols)) if force_data is not None else None
+    stress_data = node.find("varray[@name='stress']")
+    stress = (
+        _stress_voigt(_matrix(stress_data, 3), -0.1 * units.GPa)
+        if stress_data is not None
+        else None
+    )
     thermo = {}
     free = node.findtext("energy/i[@name='e_fr_energy']")
     if free is not None:
@@ -167,8 +178,64 @@ def _vasp_xml_frame(node, symbols, step, count, nelm, ediff, pstress) -> SourceF
     if status == "unknown" and nelm and scf and len(scf) >= nelm:
         status = "limit_or_convergence_at_last_iteration"
     return SourceFrame(
-        step, count, symbols, positions, cell, forces=forces, thermo=thermo, scf_status=status
+        step,
+        count,
+        symbols,
+        positions,
+        cell,
+        forces=forces,
+        thermo=thermo,
+        scf_status=status,
+        stress=stress,
     )
+
+
+def _stress_voigt(tensor, factor):
+    matrix = np.asarray(tensor)
+    if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
+        raise ValueError("invalid stress tensor")
+    if not np.allclose(matrix, matrix.T, rtol=0, atol=1e-6):
+        raise ValueError("stress tensor is not symmetric")
+    return full_3x3_to_voigt_6_stress(matrix) * factor
+
+
+def _indexed_csv(path, header, *, growing):
+    with path.open(newline="") as handle:
+        if next(csv.reader([_required_line(handle, growing=growing)])) != header:
+            raise ValueError(f"unexpected indexed CSV columns in {path.name}")
+        for line in handle:
+            if growing and not line.endswith(("\n", "\r")):
+                raise EOFError("indexed CSV ends in a partial row")
+            values = next(csv.reader([line]))
+            if len(values) != len(header):
+                raise ValueError(f"invalid indexed CSV row in {path.name}")
+            yield int(values[0]), tuple(_number(value) for value in values[1:])
+
+
+def _attach_indexed_evidence(frame, segment, companions):
+    step = frame.native_step
+    if "time" in companions:
+        row = companions["time"].frame_at(step, segment.allow_partial_tail)
+        if row is None:
+            raise ValueError(f"missing time at saved step {step}")
+        frame.time_fs = _check_time(frame.time_fs, row[0])
+    if "stress" in companions:
+        row = companions["stress"].frame_at(step, segment.allow_partial_tail)
+        if row is None:
+            raise ValueError(f"missing stress at saved step {step}")
+        time, *stress = row
+        frame.time_fs = _check_time(frame.time_fs, time)
+        factors = {
+            "GPa": units.GPa,
+            "kbar": 0.1 * units.GPa,
+            "eV/angstrom^3": 1,
+            "Ha/bohr^3": units.Hartree / units.Bohr**3,
+        }
+        sign = -1 if segment.stress_sign == "pressure_positive" else 1
+        converted = np.asarray(stress) * factors[segment.stress_unit] * sign
+        if frame.stress is not None and not np.allclose(frame.stress, converted, rtol=0, atol=1e-6):
+            raise ValueError("stress CSV disagrees with native stress")
+        frame.stress = converted
 
 
 _VASP_STEP = re.compile(r"^\s*Direct configuration\s*=\s*(\d+)\s*$", flags=re.I)
@@ -416,6 +483,7 @@ def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
                 )
             forces = components * force_scale
         status = "unknown"
+        stress = None
         calculation_mode = "md" if energy_row is not None else "unknown"
         log_row = companions["log"].at(step) if "log" in companions else None
         if log_row:
@@ -426,6 +494,8 @@ def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
             calculation_mode = log_row["calculation_mode"]
             if native_energy is not None:
                 status = log_row["scf_status"]
+                if log_row.get("pressure_stress_gpa") is not None:
+                    stress = _stress_voigt(log_row["pressure_stress_gpa"], -units.GPa)
                 native_forces = log_row["indexed_forces"]
                 if native_forces:
                     ids, labels, xyz = zip(*native_forces, strict=True)
@@ -449,6 +519,7 @@ def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
             thermo,
             status,
             calculation_mode,
+            stress,
         )
 
 
@@ -492,6 +563,12 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
     try:
         companions = {}
         growing = segment.allow_partial_tail
+        for role, columns in (
+            ("time", ["step", "time_fs"]),
+            ("stress", ["step", "time_fs", "xx", "yy", "zz", "yz", "xz", "xy"]),
+        ):
+            if path := getattr(segment, f"{role}_path"):
+                companions[role] = _Companion(_indexed_csv(path, columns, growing=growing), path)
         if segment.format == "cp2k_xyz":
             for name, path in segment.paths().items():
                 if name == "cell_path":
@@ -556,6 +633,7 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
                 log = companions["log"].at(step)
                 if log:
                     _vasp_log_alignment(frame, log, segment)
+            _attach_indexed_evidence(frame, segment, companions)
             if frame.time_fs is None and segment.timestep_fs is not None:
                 frame.time_fs = frame.native_step * segment.timestep_fs
             if frame.time_fs is not None:
