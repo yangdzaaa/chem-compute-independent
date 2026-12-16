@@ -768,7 +768,7 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route
     report = vasp_charge_post_check(args)
     assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
     assert report["target"]["constant_potential_verified"] is False
-    batch = dict(series, target_potentials_v=[-.25, .5, 1.2], electrode="SHE",
+    batch = dict(series, target_potentials_v=[-.25, .5, 1.2, .98, .04, .08], electrode="SHE",
                  reference_ref="test:absolute-SHE", reference_uncertainty_v=.05,
                  energy_convention="vacuum_minus_fermi", target_tolerance_v=.1)
     del batch["target_potential_v"]
@@ -776,6 +776,12 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route
     assert curve["targets"][0]["estimated_charge_e"] == pytest.approx(-.25)
     assert curve["targets"][1]["charge_interval_e"] == pytest.approx([.45, .55])
     assert curve["targets"][2]["status"] == "outside_range"
+    assert curve["observed_potential_range_v"] == [-1, 1]
+    assert curve["targets"][3]["status"] == "uncertainty_outside_range"
+    assert curve["targets"][3]["nominal_within_tolerance"]
+    assert not curve["targets"][3]["within_tolerance"]
+    assert curve["targets"][4]["within_tolerance"]
+    assert not curve["targets"][5]["within_tolerance"] and curve["targets"][5]["nominal_within_tolerance"]
     for i in (-1, 0, 1):
         p = tmp_path / str(i)
         p.write_text(f"NELECT = {10-i}\nLDIPOL = T\nIDIPOL = 3\n" + p.read_text())

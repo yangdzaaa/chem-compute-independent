@@ -174,22 +174,27 @@ def fixed_charge_work_function_series(
                 raise ValueError("finite_target_potential_required")
             closest = int(np.argmin(abs(v - requested)))
             deviation = float(v[closest] - requested)
+            lower, upper = requested - uncertainty, requested + uncertainty
+            covered = bool(v[0] <= lower <= upper <= v[-1])
+            if not all(map(math.isfinite, (deviation, lower, upper))):
+                raise ValueError("target_and_uncertainty_outside_numeric_range")
             item = {"potential_v": requested, "nearest_charge_e": float(q[closest]),
-                    "observed_minus_target_v": deviation, "within_tolerance": abs(deviation) <= tolerance,
+                    "observed_minus_target_v": deviation,
+                    "nominal_within_tolerance": abs(deviation) <= tolerance,
+                    "within_tolerance": covered and abs(deviation) + uncertainty <= tolerance,
+                    "target_interval_v": [lower, upper],
                     "status": "outside_range"}
             if v[0] <= requested <= v[-1]:
-                lower, upper = requested - uncertainty, requested + uncertainty
-                interval = None
-                if v[0] <= lower and upper <= v[-1]:
-                    interval = sorted(np.interp([lower, upper], v, q).tolist())
-                item.update(status="interpolated" if interval else "uncertainty_outside_range",
-                            estimated_charge_e=float(np.interp(requested, v, q)), charge_interval_e=interval)
+                item.update(status="interpolated" if covered else "uncertainty_outside_range",
+                            estimated_charge_e=float(np.interp(requested, v, q)),
+                            charge_interval_e=sorted(np.interp([lower, upper], v, q).tolist()) if covered else None)
             targets.append(item)
         target.update(targets=targets, reference={k: curve[k] for k in (
             "electrode", "reference_ref", "reference_uncertainty_v", "energy_convention",
             "target_tolerance_v", "ph", "temperature_k") if k in curve},
             potential_definition="vacuum_minus_fermi_minus_supplied_absolute_electrode_energy",
             uncertainty_scope="reference_shift_only_no_extrapolation",
+            observed_potential_range_v=[float(v[0]), float(v[-1])],
             charge_curve=[rows[i] for i in order])
     if target_potential_v is not None:
         order = np.argsort(potentials)
