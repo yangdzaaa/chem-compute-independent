@@ -43,6 +43,58 @@ from pydantic import (
 from chem_compute_vasp.modeling.common import ModelingRequestBase
 
 
+def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
+    from chem_compute_core.log_stream import scan_text_log
+
+    from chem_compute_vasp.input_validation import last_finite_record_float
+    from chem_compute_vasp.text_output import ElectronicCycleTracker, outcar_collector
+
+    fermi_marker = r"\bE-fermi[ \t]*:"
+    vacuum_marker = re.compile(r"vacuum level on the upper side and lower side of the slab\s*[:=]?", re.I)
+    fermi = upper = lower = nelect = None
+    settings: dict[str, Any] = {}
+    consume_outcar, take_summary = outcar_collector(path.parent / "POSCAR", history_limit=1)
+
+    def consume(text: str) -> None:
+        nonlocal nelect, fermi, upper, lower
+        consume_outcar(text)
+        for line in text.splitlines():
+            if re.match(r"\s*vasp\.\d", line):
+                settings.clear()
+                nelect = fermi = upper = lower = None
+            if (iteration := ElectronicCycleTracker.ITERATION.search(line)) and int(iteration[2]) == 1:
+                fermi = upper = lower = None
+            if match := re.search(r"\bNELECT\s*=\s*(\S+)", line):
+                nelect = float(match[1])
+            if match := re.search(r"\bDIPOL\s*=\s*(\S+\s+\S+\s+\S+)", line):
+                settings["DIPOL"] = list(map(float, match[1].split()))
+            if re.search(r"\bEFERMI_REF\s*=", line):
+                raise ValueError("constant_potential_control_in_fixed_charge_series")
+            for key, raw in re.findall(
+                r"\b(ENCUT|ISPIN|LSOL|EB_K|EFIELD|IDIPOL|LDIPOL|ISOL|LAMBDA_D_K|IVDW|NKPTS|NIONS|GGA|LHFCALC|HFSCREEN)\s*=\s*([^\s;]+)", line
+            ):
+                try:
+                    settings[key] = float(raw)
+                except ValueError:
+                    settings[key] = raw.strip(".").upper()
+            if re.search(fermi_marker, line, re.I):
+                fermi = last_finite_record_float(line, fermi_marker)
+            if match := vacuum_marker.search(line):
+                upper, lower = None, None
+                tokens = line[match.end():].split()
+                if len(tokens) >= 2:
+                    upper, lower = map(float, tokens[:2])
+
+    source = scan_text_log(path, consume)
+    summary = take_summary()
+    if (not source["source_unchanged"] or source["truncated"] or summary["run_header_count"] > 1
+            or not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
+            or not summary["electronic_cycles"]["all_cycles_converged"]):
+        raise ValueError(f"charge_point_incomplete_or_unconverged:{path}")
+    return {"fermi": fermi, "upper": upper, "lower": lower, "nelect": nelect,
+            "settings": settings, "sha256": source["source_sha256"]}
+
+
 def fixed_charge_work_function_series(
     sources: list[tuple[float, Path, Path | None]], *, vacuum_side: str, reference_ev: float,
     locpot_windows: dict[str, list[float]] | None = None,
@@ -52,16 +104,8 @@ def fixed_charge_work_function_series(
     """Read explicit vacuum levels and fit the charge series used in const_pot.py."""
     import numpy as np
 
-    from chem_compute_vasp.text_output import stream_outcar_summary
-
     if not math.isfinite(reference_ev):
         raise ValueError("finite_potential_reference_required")
-    number = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)"
-    fermi_record = re.compile(rf"E-fermi\s*:\s*{number}", re.I)
-    vacuum_record = re.compile(
-        rf"vacuum level on the upper side and lower side of the slab\s*[:=]?\s*{number}\s+{number}",
-        re.I,
-    )
     rows = []
     windows = locpot_windows or {}
     series_context = None
@@ -69,37 +113,11 @@ def fixed_charge_work_function_series(
         if not 0 <= start < stop <= 1:
             raise ValueError("invalid_locpot_fractional_window")
     for charge, path, locpot in sources:
-        summary = stream_outcar_summary(path)
-        if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
-                or summary["nelm_reached"] or not summary["electronic_cycles"]["all_cycles_converged"]):
-            raise ValueError(f"charge_point_incomplete_or_unconverged:{path}")
         if not math.isfinite(charge):
             raise ValueError("finite_charge_required")
-        fermi = upper = lower = None
-        context = {}
-        nelect = None
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                if re.match(r"\s*vasp\.\d", line):
-                    context.clear()
-                    nelect = fermi = upper = lower = None
-                if match := re.search(r"\bNELECT\s*=\s*(\S+)", line):
-                    nelect = float(match[1])
-                if match := re.search(r"\bDIPOL\s*=\s*(\S+\s+\S+\s+\S+)", line):
-                    context["DIPOL"] = list(map(float, match[1].split()))
-                if re.search(r"\bEFERMI_REF\s*=", line):
-                    raise ValueError("constant_potential_control_in_fixed_charge_series")
-                for key, raw in re.findall(
-                    r"\b(ENCUT|ISPIN|LSOL|EB_K|EFIELD|IDIPOL|LDIPOL|ISOL|LAMBDA_D_K|IVDW|NKPTS|NIONS|GGA|LHFCALC|HFSCREEN)\s*=\s*([^\s;]+)", line
-                ):
-                    try:
-                        context[key] = float(raw)
-                    except ValueError:
-                        context[key] = raw.strip(".").upper()
-                if match := fermi_record.search(line):
-                    fermi = float(match[1])
-                if match := vacuum_record.search(line):
-                    upper, lower = float(match[1]), float(match[2])
+        point = _fixed_charge_outcar(path)
+        fermi, upper, lower = point["fermi"], point["upper"], point["lower"]
+        context = point["settings"]
         if context.get("EFIELD", 0) and (
             context.get("LDIPOL") not in ("T", "TRUE", 1) or context.get("IDIPOL") != 3
             or vacuum_side == "mean"
@@ -129,9 +147,9 @@ def fixed_charge_work_function_series(
         vacuum = sum(cast(tuple[float, ...], needed_sides)) / len(needed_sides)
         work_function = vacuum - cast(float, fermi)
         rows.append({
-            "charge_e": charge, "nelect": nelect, "source_outcar": str(path), "fermi_energy_ev": fermi,
+            "charge_e": charge, "nelect": point["nelect"], "source_outcar": str(path), "fermi_energy_ev": fermi,
             "upper_vacuum_ev": upper, "lower_vacuum_ev": lower,
-            "vacuum_source": vacuum_source, "outcar_sha256": summary["source_sha256"],
+            "vacuum_source": vacuum_source, "outcar_sha256": point["sha256"],
             "work_function_ev": work_function, "potential_v": work_function - reference_ev,
         })
     neutral = None

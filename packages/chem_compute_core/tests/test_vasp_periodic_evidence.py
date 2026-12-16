@@ -800,6 +800,15 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route
     report = vasp_charge_post_check(args)
     assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
     assert report["target"]["constant_potential_verified"] is False
+    final_point = tmp_path / "1"
+    complete_point = final_point.read_text()
+    before_footer, footer = complete_point.split("General timing")
+    final_point.write_text(before_footer + "Iteration 2( 1)\naborting loop because EDIFF is reached\n"
+                           + "General timing" + footer)
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    final_point.write_text(complete_point.replace("E-fermi : 0.0", "E-fermi : 0.0unknown"))
+    assert vasp_charge_post_check(args)["status"] == "BLOCK"
+    final_point.write_text(complete_point)
     batch = dict(series, target_potentials_v=[-.25, .5, 1.2, .98, .04, .08], electrode="SHE",
                  reference_ref="test:absolute-SHE", reference_uncertainty_v=.05,
                  energy_convention="vacuum_minus_fermi", target_tolerance_v=.1)
