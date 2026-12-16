@@ -513,7 +513,13 @@ def _check_independence(payload, frames):
             raise MlpError("evaluation_overlaps_prior_dataset", frame.frame_id)
 
 
-def validate_mlp(artifact, expected_sha256, frames, *, previous=None):
+class GenerationTolerance(MlpInput):
+    energy_ev_per_atom: Annotated[FiniteFloat, Field(ge=0)] | None = None
+    force_ev_per_angstrom: Annotated[FiniteFloat, Field(ge=0)] | None = None
+    stress_ev_per_angstrom3: Annotated[FiniteFloat, Field(ge=0)] | None = None
+
+
+def validate_mlp(artifact, expected_sha256, frames, *, previous=None, tolerance=None):
     """Evaluate a saved model against separately provided independent labeled frames."""
     try:
         if not 1 <= len(frames) <= 128:
@@ -546,7 +552,9 @@ def validate_mlp(artifact, expected_sha256, frames, *, previous=None):
         calculator = load_mlp_calculator(artifact, expected_sha256)
         result = _evaluate(calculator, [(row, canonical_labels(row)) for row in rows])
         if previous is not None:
-            result["generation_comparison"] = _compare_generations(result["records"], previous)
+            result["generation_comparison"] = _compare_generations(
+                result["records"], previous, tolerance
+            )
         return {
             **result,
             "model_sha256": expected_sha256,
@@ -560,14 +568,16 @@ def validate_mlp(artifact, expected_sha256, frames, *, previous=None):
         return _failure(exc, "independent_evaluation")
 
 
-def _compare_generations(records, previous):
+def _compare_generations(records, previous, tolerance):
     old_records = {row["frame_id"]: row for row in previous["records"]}
     compared = []
-    metrics = (
-        "energy_error_ev_per_atom",
-        "force_rmse_ev_per_angstrom",
-        "stress_rmse_ev_per_angstrom3",
-    )
+    by_trajectory = defaultdict(list)
+    limits = tolerance.model_dump(exclude_none=True) if tolerance is not None else {}
+    metrics = {
+        "energy_error_ev_per_atom": "energy_ev_per_atom",
+        "force_rmse_ev_per_angstrom": "force_ev_per_angstrom",
+        "stress_rmse_ev_per_angstrom3": "stress_ev_per_angstrom3",
+    }
     if len(old_records) != len(records) or len(old_records) != len(previous["records"]):
         raise MlpError("mlp_generation_evaluation_dataset_mismatch")
     for row in records:
@@ -583,6 +593,8 @@ def _compare_generations(records, previous):
             {
                 "frame_id": row["frame_id"],
                 "label_sha256": row["label_sha256"],
+                "parent_id": row["parent_id"],
+                "trajectory_id": row["trajectory_id"],
                 "previous_status": old["status"],
                 "current_status": row["status"],
                 "previous_code": old.get("code"),
@@ -590,8 +602,62 @@ def _compare_generations(records, previous):
                 "absolute_error_delta": delta,
             }
         )
+        by_trajectory[(row["parent_id"], row["trajectory_id"])].append(compared[-1])
+    trajectory_diagnostics = []
+    for (parent, trajectory), pairs in sorted(by_trajectory.items()):
+        lost = sum(
+            pair["previous_status"] == "ok" and pair["current_status"] != "ok" for pair in pairs
+        )
+        common = sum(pair["previous_status"] == pair["current_status"] == "ok" for pair in pairs)
+        changes = {}
+        exceeded = []
+        for metric, quantity in metrics.items():
+            values = [
+                pair["absolute_error_delta"][metric]
+                for pair in pairs
+                if metric in pair["absolute_error_delta"]
+            ]
+            mean = math.fsum(values) / len(values) if values else None
+            changes[metric] = {"pairs": len(values), "mean_absolute_error_delta": mean}
+            if quantity in limits and mean is not None and mean > limits[quantity]:
+                exceeded.append(quantity)
+        trajectory_diagnostics.append(
+            {
+                "parent_id": parent,
+                "trajectory_id": trajectory,
+                "frames": len(pairs),
+                "common_supported_frames": common,
+                "lost_supported_frames": lost,
+                "error_changes": changes,
+                "tolerances_exceeded": exceeded,
+            }
+        )
+    regressed = sum(
+        bool(row["lost_supported_frames"] or row["tolerances_exceeded"])
+        for row in trajectory_diagnostics
+    )
+    common = sum(row["common_supported_frames"] for row in trajectory_diagnostics)
+    incomplete = common < len(compared) or any(
+        row["error_changes"][metric]["pairs"] == 0
+        for row in trajectory_diagnostics
+        for metric, quantity in metrics.items()
+        if quantity in limits
+    )
     return {
         "previous_model_sha256": previous["model_sha256"],
+        "tolerances": limits,
+        "regressed_trajectories": regressed,
+        "common_supported_frames": common,
+        "diagnosis": (
+            "regression_detected"
+            if regressed
+            else "incomplete_comparison"
+            if incomplete
+            else "within_declared_tolerances"
+            if limits
+            else "descriptive_only"
+        ),
+        "trajectories": trajectory_diagnostics,
         "status_counts": dict(
             Counter(f"{row['previous_status']}_to_{row['current_status']}" for row in compared)
         ),

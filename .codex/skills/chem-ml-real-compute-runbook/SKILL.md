@@ -265,6 +265,24 @@ freezing its bond. Early identity stopping is used only when requested/configure
 - Set `local.force_disagreement_ev_per_angstrom` and `local.window_steps` to select scored frames within a step window around frames that meet the threshold. The example sets zero for a smoke test. Choose a threshold for your model and record the scoring limit and stride. Local selection protects the comparison models' holdouts. With `dynamics.capture_boundary=true`, `local.include_support_boundary` can propose the last accepted geometry and first rejected geometry for DFT. The rejected geometry has no MLP score or restart state. The last accepted frame supplies the checkpoint. Exact duplicate geometries are excluded. Within a trajectory, `local.minimum_geometry_rmsd_angstrom` can also remove near duplicates using the same atom order and cell.
 - Set `record_stress=true` to store tensile-positive potential stress in eV/Å³ in sampled frames. Read `expected_sampled_frames`, `momenta_restored` and the random-state fields before combining segments. Recompute a missing tail with the previous intact receipt and original model, settings and step count. Compare checkpoint and frame digests. If a candidate model fails to reload or the new comparison regresses, use the previous fit receipt and its model SHA-256 with a matching checkpoint or start a new trajectory. Retain both evaluation receipts.
 - Set `sample_weight` on training frames or AIMD bindings to give a selected high-disagreement frame more weight in the fitting loss. Holdout errors are unweighted. For paired error changes, pass `previous_evaluation` with the same labels and order. Keep that receipt in `independent_holdouts` during fine-tuning to protect the labels from training. Read `generation_comparison` for per-frame changes in absolute energy error, force and stress RMSE and the status of each model. A paired error change on synthetic data leaves real DFT accuracy and model calibration unassessed.
+- Supply `regression_tolerance` in eV/atom, eV/Å and eV/Å³ for the metrics you can interpret. Read `generation_trajectories` for common support, support loss and the mean paired change in absolute error per trajectory. A trajectory that loses support or exceeds a declared tolerance triggers `regression_detected`. Missing common evidence yields an incomplete comparison. To recheck a rollback, run `validate` with the prior model and same labels in a fresh evidence directory. Match the dataset digest and the supported-frame errors before running dynamics with that model.
+
+```json mcp=ml_train_mlp case=generation_regression
+{
+  "project_root": "<project root>",
+  "output_dir": "<evidence directory>",
+  "request": {
+    "operation": "validate",
+    "model": {"receipt": {"path": "<new fit receipt>", "sha256": "<receipt SHA-256>"}, "model_sha256": "<model SHA-256>"},
+    "frames": {"imports": [{"path": "<fixed holdout import receipt>", "sha256": "<import SHA-256>"}]},
+    "previous_evaluation": {"path": "<prior evaluation receipt>", "sha256": "<evaluation SHA-256>"},
+    "regression_tolerance": {"energy_ev_per_atom": 0.01, "force_ev_per_angstrom": 0.05}
+  }
+}
+```
+
+- To merge event neighborhoods with the disagreement plan below, pass the full JSON selection manifests from `md-analysis/md_analysis_aimd` (`select` with a pair or interface event). Attach each manifest's path and SHA-256, mother structure, trajectory and declared electronic state. Match the exported trajectory ID where available. Boundary candidates come first. AIMD event frames use at most `max_event_candidates` of the shared budget and retain their upstream frame IDs. Remaining slots go to scored disagreement windows. AIMD event geometry alone provides a DFT proposal. Where used, RMSD de-duplication spans the same mother structure with the same ordered species and cell. Rebind incomplete labels against the selected plan and check missing and rejected frame IDs.
+- When one segment or budget changes, set `reuse_scoring` to the prior plan's path and SHA-256. The same ordered models and runtime versions can reuse successful comparisons on exact geometries. The current plan rechecks holdouts, spacing, eligibility and budget. Read `reused_scored_candidates` and `predictions_attempted` in the comparison summary. For an incompatible or damaged prior plan, remove `reuse_scoring` and recompute from the intact sources. Pass `previous_plans` separately when previously proposed frames should be excluded.
 
 ```json mcp=ml_train_mlp case=disagreement_plan
 {
@@ -278,7 +296,14 @@ freezing its bond. Early identity stopping is used only when requested/configure
       {"receipt": {"path": "<second fit receipt>", "sha256": "<second receipt SHA-256>"}, "model_sha256": "<second model SHA-256>"}
     ],
     "budget": {"max_candidates": 2, "budget": 2, "cost_per_label": 1, "cost_unit": "DFT calculation", "max_scored_candidates": 4},
-    "local": {"force_disagreement_ev_per_angstrom": 0, "window_steps": 1, "include_support_boundary": true}
+    "local": {"force_disagreement_ev_per_angstrom": 0, "window_steps": 1, "include_support_boundary": true},
+    "max_event_candidates": 1,
+    "aimd_events": [{
+      "selection": {"path": "<AIMD event selection manifest>", "sha256": "<manifest SHA-256>"},
+      "parent_id": "<mother structure ID>",
+      "trajectory_id": "<AIMD trajectory ID>",
+      "electronic_state": {"charge": 0, "multiplicity": 1}
+    }]
   }
 }
 ```
