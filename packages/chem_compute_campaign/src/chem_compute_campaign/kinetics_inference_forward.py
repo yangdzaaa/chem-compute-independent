@@ -277,6 +277,7 @@ def _predict_row(row, outputs, network):
     result = outputs[end]
     obs = row.observable
     steady = None
+    fractions = None
     if when.mode == "steady":
         assert start is not None and when.coverage_drift_tolerance_per_site is not None
         times = _steady_times(start, end)
@@ -317,7 +318,7 @@ def _predict_row(row, outputs, network):
         value = result["coverage"][obs.species]
         if obs.pool is not None:
             value *= network["species"][obs.species]["sites"][obs.pool] / network["pools"][obs.pool]
-        return value, resolution, steady
+        return value, resolution, steady, fractions
 
     products = obs.products if isinstance(obs, Selectivity) else [obs.product]
     fluxes = {}
@@ -343,7 +344,8 @@ def _predict_row(row, outputs, network):
         total = math.fsum(fluxes.values())
         if total <= math.fsum(floors.values()):
             raise ValueError("selectivity_denominator_below_flux_resolution")
-        value, resolution = fluxes[obs.product] / total, None
+        fractions = {name: flux / total for name, flux in fluxes.items()}
+        value, resolution = fractions[obs.product], None
     if isinstance(obs, TOF):
         denominator = obs.denominator
         count = (
@@ -353,7 +355,7 @@ def _predict_row(row, outputs, network):
         )
         value /= count
         resolution /= count
-    return value, resolution, steady
+    return value, resolution, steady, fractions
 
 
 def fitted_network(prepared, parameters, values):
@@ -384,6 +386,13 @@ def fitted_network(prepared, parameters, values):
 
 def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=False):
     network = fitted_network(prepared, parameters, values)
+    energy_key = digest(
+        [
+            prepared.forward_key,
+            [species["g_ev"] for species in network["species"].values()],
+            [step["forward_barrier_ev"] for step in network["steps"]],
+        ]
+    )
     item = prepared.specification
     outputs = {}
     plan = prepared.solves
@@ -403,7 +412,7 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
     for time, samples in plan.items():
         try:
             request = dict(network, time_s=time, sample_times_s=list(samples))
-            key = digest([prepared.forward_key, values.tolist(), time, samples, with_endpoints])
+            key = digest([energy_key, time, samples, with_endpoints])
 
             def integrate(request=request):
                 raw = open_transient(request)
@@ -428,7 +437,12 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
     observations = []
     for row in item.observations:
         try:
-            value, resolution, steady = _predict_row(row, outputs, network)
+            value, resolution, steady, fractions = _predict_row(row, outputs, network)
+            if row.conversion is not None:
+                factor = row.conversion.units_per_model_unit
+                value *= factor
+                if resolution is not None:
+                    resolution *= factor
             if not math.isfinite(value) or (
                 resolution is not None and not math.isfinite(resolution)
             ):
@@ -437,14 +451,15 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
                 raise ValueError("log_gaussian_prediction_requires_resolved_positive_value")
         except (ValueError, ArithmeticError) as exc:
             raise PredictionError(item.id, "observable", str(exc), observation_id=row.id) from exc
-        observations.append(
-            dict(
-                id=row.id,
-                predicted=value,
-                flux_resolution=resolution,
-                steady_check=steady,
-            )
+        observation = dict(
+            id=row.id,
+            predicted=value,
+            flux_resolution=resolution,
+            steady_check=steady,
         )
+        if fractions is not None:
+            observation["product_fractions"] = fractions
+        observations.append(observation)
     output = dict(
         condition_id=item.id,
         group=item.group,
