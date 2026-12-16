@@ -81,6 +81,46 @@ def call(monkeypatch):
     return run
 
 
+def test_candidate_support(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row["kept"] = row["candidate_id"] != "2"
+        row["ml"]["weights_sha256"] = digest(row["ml"]["weight_ref"])
+        if not row["kept"]:
+            row["dft"].pop("valid")
+    q = call(args)["aligned"]["summary"]["qualification"]
+    assert q["candidates"] == q["comparable"] == 3
+    assert q["elements"]["Cu"]["parents"] == 3
+    assert q["labels"] == {"valid": 2, "unknown": 1}
+    assert q["kept_only_labels"] and q["prospective"] == 0
+    args["aligned_frames"][0]["ml"]["weights_sha256"] = "a" * 64
+    out = call(args)["aligned"]
+    assert out["excluded_groups"] == ["CuNO"]
+    assert out["summary"]["qualification"]["comparable"] == 0
+
+
+def test_time_order_and_panel(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row["kept"] = False
+        row["ml"].update(
+            weights_sha256=digest(row["ml"]["weight_ref"]), predicted_at="2026-01-01T01:00:00+01:00"
+        )
+        row["dft"]["reference_available_at"] = "2026-01-01T00:00:01Z"
+
+    def audit():
+        return call(args)["aligned"]["summary"]["qualification"]
+
+    assert audit()["prospective"] == 3
+    args["aligned_frames"][0]["ml"]["predicted_at"] = "2026-01-01T00:00:02Z"
+    args["aligned_frames"].pop()
+    q = audit()
+    assert q["prospective"] == 1
+    assert q["reasons"]["incomplete_weight_panel"] == 1
+    args["aligned_frames"][1]["ml"]["weights_sha256"] = digest("m1")
+    assert audit()["reasons"]["duplicate_weight_alias"] == 1
+
+
 def plan():
     initial = batch()["aligned_frames"][0]["dft"]
     original = {k: initial[k] for k in ("geometry", "active_mask")}
@@ -184,6 +224,9 @@ def test_unequal_strata(call):
     report = call(req)["screens"][0]
     assert {r["inclusion_probability"] for r in draw} == {0.5, 0.25}
     assert report["false_elimination_rate"] == pytest.approx(6 / 7)
+    # One success per two draws leaves 1..3 and 1..7 possible successes.
+    assert report["false_elimination_interval"]["lower"] == pytest.approx(2 / 3)
+    assert report["false_elimination_interval"]["upper"] == pytest.approx(10 / 11)
     assert report["top_k_recall"] is None
     screen["expected_design_sha256"] = report["design_sha256"]
     rows[2]["stratum"] = "b"

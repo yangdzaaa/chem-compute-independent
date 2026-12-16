@@ -193,6 +193,10 @@ def test_adsorption_study(tmp_path, monkeypatch):
     assert receipt["matrix"]["study_scope"]["parent_verified"] is False
     assert receipt["metrics"]["mae"] == receipt["baseline"]["mae"] == 1
     study = data["adsorption_study"]
+    removed = study["observations"].pop()
+    message = route(tmp_path, monkeypatch, data)["result"]["message"]
+    assert "adsorption_sample_mismatch observations" in message and removed["sample_id"] in message
+    study["observations"].append(removed)
     study["summary"]["ml_blockers"] = ["missing_evidence"]
     assert "blocked_or_invalid" in route(tmp_path, monkeypatch, data)["result"]["message"]
     study["summary"]["ml_blockers"] = []

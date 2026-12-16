@@ -269,6 +269,8 @@ def align(rows):
     references = {}
     failed = set()
     seen = set()
+    fingerprints = {}
+    aliases = {}
     for row in rows:
         name = row.get("comparison_group")
         key = row.get("candidate_id")
@@ -279,6 +281,18 @@ def align(rows):
             if not all(isinstance(v, str) and v.strip() for v in (name, key, model)):
                 raise ValueError("missing_comparison_identity")
             ml, dft = row["ml"], row["dft"]
+            sha = ml.get("weights_sha256")
+            if sha is not None:
+                if (
+                    not isinstance(sha, str)
+                    or len(sha) != 64
+                    or any(c not in "0123456789abcdef" for c in sha)
+                ):
+                    raise ValueError("invalid_weights_sha256")
+                if fingerprints.setdefault((name, model), sha) != sha:
+                    raise ValueError("weight_fingerprint_drift")
+                if aliases.setdefault((name, sha), model) != model:
+                    raise ValueError("duplicate_weight_alias")
             if not isinstance(dft, dict):
                 raise ValueError("missing_dft_frame")
             for field in ("parent_id", "metal", "facet", "adsorbate"):
@@ -291,6 +305,7 @@ def align(rows):
                 raise ValueError("endpoint_constraint_mismatch")
             report["input_sha256"] = digest(row)
             metrics = compare_frame(row)
+            report["geometry_checked"] = not row.get("endpoint")
             try:
                 _state(ml, dft)
             except ValueError as exc:
@@ -361,6 +376,109 @@ def align(rows):
         ),
         accepted,
         refs,
+    )
+
+
+def _qualification(rows, reports, excluded):
+    from collections import Counter
+    from datetime import datetime
+
+    def before_reference(row):
+        try:
+            start = datetime.fromisoformat(row["ml"]["predicted_at"])
+            end = datetime.fromisoformat(row["dft"]["reference_available_at"])
+            return bool(start.tzinfo and end.tzinfo and start < end)
+        except (TypeError, KeyError, ValueError):
+            return False
+
+    pool = defaultdict(list)
+    panels = defaultdict(set)
+    compositions = defaultdict(set)
+    unidentified = 0
+    for row, report in zip(rows, reports, strict=True):
+        if row.get("endpoint"):
+            continue
+        key = report["comparison_group"], report["candidate_id"]
+        if all(isinstance(v, str) and v.strip() for v in key):
+            pool[key].append((row, report))
+            if isinstance(report["weight_ref"], str):
+                panels[key[0]].add(report["weight_ref"])
+            if report["status"] == "aligned":
+                compositions[key[0]].add(tuple(sorted(row["dft"]["geometry"]["species"])))
+        else:
+            unidentified += 1
+    elements = defaultdict(Counter)
+    parents = defaultdict(set)
+    labels, reasons, decisions, labelled = Counter(), Counter(), Counter(), Counter()
+    comparable = prospective = geometry = 0
+    for (group, _), items in pool.items():
+        issues = {r["reason"] for _, r in items if "reason" in r}
+        if len(compositions[group]) > 1:
+            issues.add("mixed_composition")
+        if len(items) != len(panels[group]):
+            issues.add("incomplete_weight_panel")
+        aligned = (
+            not issues and group not in excluded and all(r["status"] == "aligned" for _, r in items)
+        )
+        geometry += all(r.get("geometry_checked") for _, r in items)
+        comparable += aligned
+        if group in excluded:
+            issues.add("excluded_group")
+        refs = [row["dft"] if isinstance(row.get("dft"), dict) else {} for row, _ in items]
+        models = [row["ml"] if isinstance(row.get("ml"), dict) else {} for row, _ in items]
+        for field in ("charge", "magnetic_state"):
+            if any(v.get(field) in (None, "", "unknown", "uncontrolled") for v in refs + models):
+                issues.add("unverified_" + field)
+        if not all(m.get("weights_sha256") for m in models):
+            issues.add("missing_weight_fingerprint")
+        if not all(before_reference(row) for row, _ in items):
+            issues.add("prediction_precedence_unproven")
+        decision = "unknown"
+        if all(row.get("kept") is True for row, _ in items):
+            decision = "kept"
+        elif all(row.get("kept") is False for row, _ in items):
+            decision = "rejected"
+        decisions[decision] += 1
+        label = "unknown"
+        if all(ref.get("valid") is True for ref in refs):
+            label = "valid"
+        elif all(ref.get("valid") is False for ref in refs):
+            label = "invalid"
+        labels[label] += 1
+        if label == "unknown":
+            issues.add("missing_or_conflicting_validity")
+        elif aligned:
+            labelled[decision] += 1
+        if decision == "unknown":
+            issues.add("unknown_or_conflicting_selection")
+        prospective += aligned and not issues
+        reasons.update(issues)
+        species = set()
+        for frame in refs + models:
+            geo = frame.get("geometry")
+            if isinstance(geo, dict) and isinstance(geo.get("species"), list):
+                species.update(s for s in geo["species"] if isinstance(s, str))
+        for symbol in species:
+            elements[symbol]["candidates"] += 1
+            elements[symbol]["comparable"] += aligned
+            parent = items[0][0].get("parent_id")
+            if aligned and isinstance(parent, str) and parent.strip():
+                parents[symbol].add(parent)
+    return dict(
+        candidates=len(pool),
+        unidentified_rows=unidentified,
+        geometry_checked=geometry,
+        comparable=comparable,
+        prospective=prospective,
+        labels=dict(labels),
+        selection=dict(decisions),
+        comparable_labels=dict(labelled),
+        kept_only_labels=bool(
+            labelled["kept"] and not labelled["rejected"] and not labelled["unknown"]
+        ),
+        reasons=dict(reasons),
+        elements={s: dict(elements[s], parents=len(parents[s])) for s in sorted(elements)},
+        scope="Supplied non-endpoint candidates only. Declared timestamps do not prove independence or pool completeness.",
     )
 
 
@@ -471,6 +589,7 @@ def summarize(aligned, rows, compact):
         uncertainty_scope="Force spans describe the supplied weights only. No calibrated coverage or reliability probability.",
         height_comparisons=comparisons,
         counts=dict(Counter(r["status"] for r in reports)),
+        qualification=_qualification(rows, reports, set(aligned["excluded_groups"])),
         height_review=dict(Counter(r.get("height_review", "unavailable") for r in reports)),
         net_reversals=conflicts,
         decision_weight=None,

@@ -505,12 +505,31 @@ def _study_request(raw):
             ],
         ]
     )
-    labels = {r["sample_id"]: r for r in request.setdefault("labels", handoff["labels"])}
+    supplied_labels = request.setdefault("labels", handoff["labels"])
+    labels = {r["sample_id"]: r for r in supplied_labels}
+    lines = list(csv.DictReader(io.StringIO(content)))
+    expected = {r["sample_id"] for r in handoff["labels"]}
+    for field, records in (
+        ("handoff", handoff["labels"]),
+        ("observations", study["observations"]),
+        ("labels", supplied_labels),
+    ):
+        from collections import Counter
+
+        counts = Counter(r["sample_id"] for r in records)
+        if counts.keys() != expected or len(counts) != len(records):
+            raise ValueError(
+                f"adsorption_sample_mismatch {field} missing={sorted(expected - counts.keys())[:5]} "
+                f"extra={sorted(counts.keys() - expected)[:5]} "
+                f"duplicate={[k for k, n in counts.items() if n > 1][:5]}"
+            )
+    if len(lines) != len(expected):
+        raise ValueError(
+            f"adsorption_csv_count_mismatch expected={len(expected)} actual={len(lines)}"
+        )
     cleaned = {}
     references = {}
-    for line, obs, label in zip(
-        csv.DictReader(io.StringIO(content)), study["observations"], handoff["labels"], strict=True
-    ):
+    for line, obs, label in zip(lines, study["observations"], handoff["labels"], strict=True):
         key = obs["sample_id"]
         supplied = labels[key]
         ads, clean, gas = obs["terms_ev"]
