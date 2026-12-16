@@ -37,6 +37,7 @@ from .kinetics_inference_replay import (
     extrapolation,
     forward_sample,
     lattice_sample,
+    lattice_source_sha256,
     summarize_samples,
 )
 from .kinetics_inference_uncertainty import (
@@ -52,6 +53,7 @@ RUNTIME = {
     "scipy": scipy.__version__,
     "numpy": np.__version__,
     "forward_source_sha256": forward_source_sha256(),
+    "lattice_source_sha256": lattice_source_sha256(),
     "inference_source_sha256": digest(
         {
             name: getsource(sys.modules[name])

@@ -1348,6 +1348,8 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
                     math.exp(-row["reaction_ev"] / kt)
                 )
             prediction = sample_forward["observations"][-1]
+            assert prediction["unit"] == "fraction"
+            assert prediction["time"]["end_s"] == 1.0
             open_flux = rates["reservoir_production_per_site_s"]
             assert prediction["predicted"] == pytest.approx(
                 open_flux["B"] / (open_flux["B"] + open_flux["C"])
@@ -1381,6 +1383,13 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
             assert resumed["status"] == "ok", resumed
             production = resumed["required_followups"][0]["windows"]["production"]
             assert production["selectivity"] == first["lattice"]["selectivity"]
+            rejected = lattice_sample(
+                mapping.model_copy(update={"site_type_pools": {"A": "different-pool"}}),
+                first["forward"],
+                first["bootstrap_index"],
+            )
+            assert rejected["status"] == "lattice_mapping_or_rate_rejected"
+            assert "pool" in rejected["reason"]
     finally:
         process.terminate()
         process.communicate(timeout=10)

@@ -1,13 +1,23 @@
 """Propagate qualified fitted samples to open and optional lattice predictions."""
 
 import math
+from inspect import getsource
 from itertools import combinations
 
 import numpy as np
 from scipy.constants import Boltzmann, elementary_charge
 
+from . import lattice_kmc, lattice_kmc_model, lattice_kmc_products
 from .kinetics_inference_forward import PredictionError, digest, fitted_network, predict
-from .lattice_kmc import run_lattice_kmc
+
+
+def lattice_source_sha256():
+    return digest(
+        {
+            module.__name__: getsource(module)
+            for module in (lattice_kmc, lattice_kmc_model, lattice_kmc_products)
+        }
+    )
 
 
 def condition_coordinates(entry):
@@ -68,15 +78,29 @@ def forward_sample(entry, parameters, values, budget):
     except PredictionError as exc:
         return dict(status="prediction_failed", error=exc.diagnostic)
     network = fitted_network(entry, parameters, values)
+    observations, unresolved = [], []
+    for row, prediction in zip(
+        entry.specification.observations, result["observations"], strict=True
+    ):
+        if (
+            prediction["steady_check"]
+            and prediction["steady_check"]["status"] != "within_tolerance"
+        ):
+            unresolved.append(dict(id=row.id, steady_check=prediction["steady_check"]))
+            continue
+        observations.append(
+            dict(
+                prediction,
+                unit=row.conversion.unit if row.conversion else row.observable.unit,
+                time=row.time.model_dump(mode="json", exclude_none=True),
+            )
+        )
     return dict(
         status="evaluated",
         network=network,
         network_sha256=digest(network),
-        observations=[
-            obs
-            for obs in result["observations"]
-            if not obs["steady_check"] or obs["steady_check"]["status"] == "within_tolerance"
-        ],
+        observations=observations,
+        unresolved_steady_observations=unresolved,
     )
 
 
@@ -94,7 +118,7 @@ def lattice_sample(mapping, forward, sample_id):
         selectivity=mapping.selectivity.model_dump(mode="json"),
     )
     try:
-        sampled = run_lattice_kmc(document, options=options)
+        sampled = lattice_kmc.run_lattice_kmc(document, options=options)
     except (ValueError, ArithmeticError) as exc:
         return dict(status="lattice_mapping_or_rate_rejected", reason=str(exc))
     production = sampled["windows"]["production"]
