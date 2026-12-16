@@ -33,6 +33,7 @@ def tools() -> list[ToolSpec]:
     limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
     thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"potential_kj_mol":edges,"potential_limits":limits,"temperature_limits":limits,"pressure_limits":limits},required=["time_ps","temperature_k","pressure_bar","temperature_limits","pressure_limits"])
     return [
+        _aimd_tool(),
         ToolSpec(
             name="md_analysis_bias",
             description="1D PMF from equilibrated samples. Supply ordered harmonic umbrella windows (k in kJ/mol/CV²) for binned WHAM or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
@@ -221,6 +222,68 @@ def tools() -> list[ToolSpec]:
             handler=md_analysis_diffusion_from_msd,
         ),
     ]
+
+
+def _aimd_tool() -> ToolSpec:
+    from chem_compute_md.aimd_mcp import REQUEST
+
+    request = REQUEST.json_schema()
+    definitions = request.pop("$defs")
+    schema = object_schema(
+        {
+            "project_root": {"type": "string", "minLength": 1, "description": "Existing local project directory."},
+            "execute": {"type": "boolean", "default": False, "description": "True for ingest and explicit bundle publication."},
+            "request": request,
+        },
+        required=["project_root", "request"],
+    )
+    schema["$defs"] = definitions
+    return ToolSpec(
+        name="md_analysis_aimd",
+        description=(
+            "Read local VASP and CP2K AIMD outputs into a project-local resumable cache. "
+            "Operations: ingest, inspect, frame, analyze, select, label, bind. "
+            "Use execute=true to ingest closed segments or publish a new bundle. "
+            "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
+            "Steps are global after restart offsets, and atom maps are zero based."
+        ),
+        input_schema=schema,
+        handler=md_analysis_aimd,
+        annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    )
+
+
+def md_analysis_aimd(arguments: JsonDict) -> JsonDict:
+    from chem_compute_core.project_engine import project_source
+    from chem_compute_md.aimd_mcp import ProjectPaths, aimd_request
+
+    from servers.authorization import (
+        AuthorizationTicketRootPolicyError,
+        assert_no_reparse_path,
+        resolve_project_root,
+    )
+
+    try:
+        root = resolve_project_root(arguments["project_root"])
+        lexical_root = Path(arguments["project_root"])
+        assert_no_reparse_path(root, lexical_root)
+    except (AuthorizationTicketRootPolicyError, OSError, ValueError) as exc:
+        return {"status": "blocked", "blockers": ["aimd_project_scope_invalid"], "message": str(exc)}
+
+    def scoped(path: Path) -> Path:
+        if any(ord(char) < 32 or ord(char) == 127 for char in str(path)):
+            raise ValueError("project_path_contains_control_character")
+        candidate = project_source({"project_root": root}, str(path))
+        try:
+            assert_no_reparse_path(root, candidate)
+        except AuthorizationTicketRootPolicyError as exc:
+            raise ValueError(str(exc)) from exc
+        resolved = candidate.resolve()
+        if resolved == root:
+            raise ValueError("aimd_path_must_be_a_project_child")
+        return resolved
+
+    return aimd_request(arguments, ProjectPaths(root, scoped))
 
 
 def md_analysis_bias(arguments: JsonDict) -> JsonDict:
