@@ -5,6 +5,81 @@ from _mcp_router_helpers import load_mcp_module
 from test_electronic_sites import joined_inputs
 
 
+def test_cross_process_readback(tmp_path, monkeypatch):
+    import csv
+    import io
+    import os
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from test_electronic_survey import optical_inputs
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "cache"))
+    args = optical_inputs(tmp_path)
+    args["dos_batch"]["persistent_cache"] = True
+
+    def read():
+        server = start_mcp_server("electronic-post")
+        try:
+            initialize_mcp(server)
+            return call_mcp_tool(server, "sumo_band_dos_render", args, 4)
+        finally:
+            server.kill()
+            server.wait()
+
+    first = read()
+    ds = first["dataset"]
+    cols = ds["feature_columns"]
+    assert len(cols) == 23
+    rows = list(csv.DictReader(io.StringIO(ds["observations_csv"])))
+    assert len(rows) == 4 * len(cols)
+    for i, key in enumerate(ds["samples"]):
+        src = ds["sources"][key]
+        for j, name in enumerate(cols):
+            record = rows[i * len(cols) + j]
+            assert (record["sample_id"], record["task_id"], record["feature"]) == (
+                key,
+                src["task_id"],
+                name,
+            )
+            assert record["unit"] == ds["feature_units"][name]
+            assert record["source"] == ds["feature_source"][name]
+            assert record["source_sha256"] in [src["source_sha256"], *src["hashes"].values()]
+            assert float(record["value"]) == ds["rows"][i][name]
+    hot = read()
+    assert hot["dataset"] == ds
+    hits = hot["dataset_summary"]["disk_hits"]
+    path = tmp_path / "2" / "slab"
+    original = path.read_bytes()
+    stat = path.stat()
+    changed = original.replace(b"1 0 0", b"2 0 0", 1)
+    assert changed != original
+    path.write_bytes(changed)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert path.stat().st_size == stat.st_size
+    assert path.stat().st_mtime_ns == stat.st_mtime_ns
+    equivalent = read()
+    assert equivalent["dataset_summary"]["disk_hits"] == hits - 1
+    assert equivalent["dataset"]["csv"] == ds["csv"]
+    path.write_bytes(original.replace(b"\n8\n", b"\n7\n"))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert path.stat().st_size == stat.st_size
+    assert path.stat().st_mtime_ns == stat.st_mtime_ns
+    damaged = read()
+    assert damaged["dataset_summary"]["disk_hits"] == hits - 1
+    assert damaged["dataset"]["csv"] is None
+    path.write_bytes(original)
+    xml = tmp_path / "3.xml"
+    full = xml.read_bytes()
+    xml.write_bytes(full[:-22])
+    broken = read()
+    assert broken["errors"][0]["reason"] == "source_hash_mismatch"
+    assert broken["dataset"]["csv"] is None
+    xml.write_bytes(full)
+    restored = read()
+    assert restored["dataset"] == ds
+    assert restored["dataset_summary"]["disk_hits"] == hits
+
+
 def test_nonuniform_cross_fermi():
     import numpy as np
     from chem_compute_vasp.electronic_descriptors import moments

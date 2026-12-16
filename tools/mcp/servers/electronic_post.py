@@ -555,7 +555,15 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="sumo_band_dos_render",
-            description="Use parse_only with analysis_batch for XML bands, spin, projected weights, input previews, optical tensors, GW or Wannier .eig. Use dos_batch for XML PDOS and moments. One-based atoms, E-E_F windows and symmetric near_fermi_ev radius. Optional dataset joins per-sample files. Supply lower/upper fractional c windows and max_range_ev for LOCPOT, evidence.structure for CSV and detail=true for full data.",
+            description=(
+                "Use parse_only with analysis_batch for XML bands, spin, projections, input previews, optics, GW or Wannier .eig. "
+                "For DOS use dos_batch with one-based atoms, window_ev relative to each Fermi level and a positive near_fermi_ev radius. "
+                "Set dataset.detail=true and provide evidence.structure per sample for verified CSV. "
+                "For example, dataset.dos_windows=[{\"reference\":\"vacuum_upper\",\"window_ev\":[-6,-4]}] requires locpot, "
+                "lower/upper fractional c windows, max_range_ev and surface orientation. "
+                "Keep feature_matrix, dataset and adsorption_study together for ML. Check blockers and use dataset_subsets separately. "
+                "Use dos_batch.persistent_cache for hash-bound cross-process reuse. Correct missing or mismatched files before retrying."
+            ),
             input_schema=object_schema(
                 {
                     "analysis_batch": analysis_schema(),
