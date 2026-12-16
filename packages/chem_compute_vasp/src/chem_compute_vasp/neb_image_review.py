@@ -160,3 +160,21 @@ def _check_image_geometry(initial: str, final: str, step: dict[str, Any]) -> lis
     if np.any(abs(fixed_change - np.rint(fixed_change)) > 2e-6):
         return ["image_contcar_fixed_coordinates_changed"]
     return _check_relaxation_geometry(step, initial, final, allow_cell_change=False)
+
+
+def assert_periodic_atom_mapping(previous, current, cell, species) -> None:
+    """Reject a path segment whose same-element permutation has shorter displacement."""
+    import numpy as np
+    from ase.geometry import get_distances
+    from scipy.optimize import linear_sum_assignment
+
+    for element in np.unique(species):
+        group = species == element
+        if group.sum() < 2:
+            continue
+        _, distances = get_distances(previous[group], current[group], cell=cell, pbc=True)
+        indexed = distances.diagonal()
+        if np.any(indexed > distances.min(axis=1) + 1e-6):
+            best = distances[linear_sum_assignment(distances)].sum()
+            if best + 1e-6 < indexed.sum():
+                raise ValueError("ambiguous_atom_mapping")

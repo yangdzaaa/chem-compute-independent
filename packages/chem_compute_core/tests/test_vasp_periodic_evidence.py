@@ -399,6 +399,27 @@ def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
     }
 
 
+def test_saddle_path_rejects_same_species_permutation(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
+    for name, coords in (("00", [0, 4]), ("01", [0.1, 4.1]), ("02", [0.2, 4.2])):
+        image = tmp_path / name
+        image.mkdir()
+        (image / "POSCAR").write_text(
+            "H2\n1\n10 0 0\n0 10 0\n0 0 10\nH\n2\nCartesian\n"
+            + "".join(f"{x} 0 0\n" for x in coords)
+        )
+
+    def review():
+        return route("vasp_task_family_check", tmp_path, task_family="ci_neb", mode="preflight",
+                     saddle_review={"min_overlap": .9, "force_limit_ev_ang": .03})["details"]["saddle"]
+
+    assert review()["status"] == "geometry_review"
+    middle = tmp_path / "01/POSCAR"
+    middle.write_text(middle.read_text().replace("0.1 0 0\n4.1 0 0", "4.1 0 0\n0.1 0 0"))
+    assert review()["blockers"] == ["ambiguous_atom_mapping"]
+
+
 def test_saddle_path_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")

@@ -706,6 +706,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.force_metrics import parse_force_metrics
+    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
 
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
@@ -774,8 +775,10 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         valid_force = metrics["latest_force_block_complete"] and metrics["force_row_count"] == len(atoms)
         row.update(energy_ev=energies[-1], outcar_sha256=summary["source_sha256"],
                    max_force_ev_ang=metrics.get("max_force_ev_per_ang") if valid_force else None)
-    steps = [find_mic(b.positions - a.positions, a.cell)[0]
-             for a, b in pairwise(geometries)]
+    steps = []
+    for left, right in pairwise(geometries):
+        assert_periodic_atom_mapping(left.positions, right.positions, left.cell, left.numbers)
+        steps.append(find_mic(right.positions - left.positions, left.cell)[0])
     report.update(step_norms_ang=[float(np.linalg.norm(s)) for s in steps],
                   mapping="same_species_order_minimum_image", energy_reference="initial_TOTEN_eV")
     if not all(0 < n < math.inf for n in report["step_norms_ang"]):
