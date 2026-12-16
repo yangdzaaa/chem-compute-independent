@@ -6,12 +6,11 @@ import json
 import math
 from collections import Counter
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
 
-from .aimd_sampling_interface import InterfaceAnalysis, InterfaceOptions
+from .aimd_models import SamplingOptions
+from .aimd_sampling_interface import InterfaceAnalysis
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
 
 PROFILE = "chem.compute.md.aimd-sampling.v1"
@@ -25,40 +24,6 @@ OBSERVABLE_UNITS = dict(
     interfacial_water_count="count",
     volume_angstrom3="angstrom^3",
 )
-
-
-class SamplingWindow(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    first_step: int | None = None
-    last_step: int | None = None
-
-    def sql_args(self) -> tuple:
-        first = self.first_step if self.first_step is not None else -(2**63)
-        last = self.last_step if self.last_step is not None else 2**63 - 1
-        if first > last:
-            raise ValueError("analysis window first_step exceeds last_step")
-        return first, last
-
-
-class SamplingOptions(SamplingWindow):
-    ensemble: Literal["NVE", "NVT", "NPT", "unknown"] = "unknown"
-    target_temperature_k: float | None = Field(default=None, gt=0)
-    temperature_tolerance_k: float | None = Field(default=None, ge=0)
-    max_abs_drift_ev_per_atom_ps: float | None = Field(default=None, ge=0)
-    extended_energy_applicable: bool = False
-    observable: Literal[
-        "temperature_k",
-        "potential_ev",
-        "nve_total_ev",
-        "extended_conserved_ev",
-        "interface_oxygen_count",
-        "surface_coordination_sum",
-        "interfacial_water_count",
-        "volume_angstrom3",
-    ] = "potential_ev"
-    maximum_lag_frames: int = Field(default=128, ge=4, le=4096)
-    interface: InterfaceOptions | None = None
 
 
 def frame_observables(thermo: dict, volume: float | None) -> dict:
@@ -199,10 +164,12 @@ class _Correlation:
         )
 
 
-def analyze_aimd_trajectory(store_path: str | Path, options: dict | None = None) -> dict:
+def analyze_aimd_trajectory(
+    store_path: str | Path, options: dict | None = None, *, check_source=None
+) -> dict:
     """Describe a selected window, with explicit ensemble and evidence applicability."""
     request = SamplingOptions.model_validate(options or {})
-    with trajectory_snapshot(store_path) as connection:
+    with trajectory_snapshot(store_path, check_source=check_source) as connection:
         metadata = trajectory_metadata(connection)
         if not metadata["frame_count"]:
             raise ValueError("trajectory has no committed frames")

@@ -7,21 +7,8 @@ from typing import Literal
 
 import numpy as np
 from ase.geometry import find_mic
-from pydantic import BaseModel, ConfigDict, Field
 
-
-class InterfaceOptions(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    surface_atoms: list[int] = Field(min_length=1)
-    oxygen_atoms: list[int] = Field(min_length=1)
-    hydrogen_atoms: list[int] = Field(default_factory=list)
-    coordination_cutoff_angstrom: float = Field(gt=0)
-    oh_cutoff_angstrom: float = Field(default=1.25, gt=0)
-    oh_assignment_margin_angstrom: float = Field(default=0.1, ge=0)
-    transfer_confirmation_frames: int = Field(default=2, ge=1)
-    transfer_max_unknown_frames: int = Field(default=2, ge=0)
-    event_limit: int = Field(default=1000, ge=0, le=10000)
+from .aimd_models import InterfaceOptions
 
 
 def _indices(indices, symbols, expected: Literal["O", "H"] | None = None):

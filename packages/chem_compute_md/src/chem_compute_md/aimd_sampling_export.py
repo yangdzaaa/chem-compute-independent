@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Literal
@@ -14,56 +16,18 @@ from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.geometry import find_mic
 from ase.io import write
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-from .aimd_sampling import (
-    SamplingOptions,
-    SamplingWindow,
-    _analyze,
-    frame_observables,
-)
-from .aimd_sampling_interface import InterfaceAnalysis, InterfaceOptions
+from .aimd_models import EXPORT_SCHEMA, SamplingOptions, SelectionOptions
+from .aimd_sampling import _analyze, frame_observables
+from .aimd_sampling_interface import InterfaceAnalysis
 from .aimd_trajectory import (
     _json,
-    decode_frame,
     get_aimd_frame,
+    read_aimd_frame,
     trajectory_metadata,
     trajectory_snapshot,
 )
-
-EXPORT_SCHEMA = "chem.compute.md.aimd-relabel.v1"
-
-
-class SelectionOptions(SamplingWindow):
-    observable: Literal[
-        "temperature_k",
-        "potential_ev",
-        "volume_angstrom3",
-        "interface_oxygen_count",
-        "interfacial_water_count",
-        "surface_coordination_sum",
-    ] = "potential_ev"
-    edges: list[float] = Field(default_factory=list, max_length=100)
-    per_stratum: int = Field(default=1, ge=1, le=20)
-    minimum_spacing_fs: float | None = Field(default=None, gt=0)
-    seed: int = 0
-    maximum_lag_frames: int = Field(default=128, ge=4, le=4096)
-    interface: InterfaceOptions | None = None
-
-    @model_validator(mode="after")
-    def check_bins(self) -> SelectionOptions:
-        if self.edges and (
-            len(self.edges) < 2
-            or any(a >= b for a, b in zip(self.edges, self.edges[1:], strict=False))
-        ):
-            raise ValueError("edges must contain at least two strictly increasing boundaries")
-        if (
-            self.observable
-            in {"interface_oxygen_count", "interfacial_water_count", "surface_coordination_sum"}
-            and not self.interface
-        ):
-            raise ValueError("the selected observable requires interface options")
-        return self
 
 
 def _selection(connection, metadata, request):
@@ -197,7 +161,9 @@ def _write_new_bundle(destination: Path, files, manifest) -> str:
         with staged.open("x") as handle:
             created.append(staged)
             handle.write(_json(manifest) + "\n")
-        staged.rename(path)
+        os.link(staged, path)
+        created.append(path)
+        staged.unlink()
     except BaseException:
         for path in reversed(created):
             path.unlink(missing_ok=True)
@@ -207,14 +173,24 @@ def _write_new_bundle(destination: Path, files, manifest) -> str:
 
 
 def export_aimd_frames(
-    store_path: str | Path, options: dict, destination: str | Path | None = None
+    store_path: str | Path,
+    options: dict,
+    destination: str | Path | None = None,
+    *,
+    check_source=None,
+    max_selection_atoms: int | None = None,
 ) -> dict:
     """Select frames under one read snapshot and optionally export a re-label bundle."""
     request = SelectionOptions.model_validate(options)
-    with trajectory_snapshot(store_path) as connection:
+    with trajectory_snapshot(store_path, check_source=check_source) as connection:
         metadata = trajectory_metadata(connection)
         result = _selection(connection, metadata, request)
         entries = result.pop("selected", [])
+        if (
+            max_selection_atoms is not None
+            and len(entries) * len(metadata["symbols"]) > max_selection_atoms
+        ):
+            raise ValueError("selected_geometry_budget_exceeded_narrow_the_window_or_strata")
         manifest = dict(
             schema_version=EXPORT_SCHEMA,
             settings=request.model_dump(mode="json"),
@@ -225,41 +201,8 @@ def export_aimd_frames(
             file_sha256={},
         )
         for target in entries:
-            row = connection.execute(
-                "SELECT * FROM frames WHERE step=?", (target["step"],)
-            ).fetchone()
-            frame = decode_frame(row, len(metadata["symbols"]))
-            geometry = dict(
-                symbols=metadata["symbols"],
-                pbc=metadata["pbc"],
-                cell_angstrom=frame["cell_angstrom"],
-                positions_angstrom=frame["positions_angstrom"],
-            )
-            segment = metadata["segments"][frame["segment"]]
-            source = dict(
-                segment=frame["segment"],
-                native_step=frame["native_step"],
-                source_frame=frame["source_frame"],
-                task_ref=segment["source"]["task_ref"],
-                method_ref=segment["source"]["method_ref"],
-                source_kind=segment["source"]["source_kind"],
-                artifacts=segment["artifacts"],
-            )
-            frame_id = _digest(dict(geometry=geometry, source=source))
-            manifest["frames"].append(
-                dict(
-                    frame_id=frame_id,
-                    source=source,
-                    geometry=geometry,
-                    geometry_sha256=_digest(geometry),
-                    **target,
-                    filename=f"{frame_id}.extxyz",
-                    source_scf=frame["scf"],
-                    source_forces_present=frame["forces"] is not None,
-                    import_status="needs_dft_label",
-                    atom_index_base=0,
-                )
-            )
+            frame = read_aimd_frame(connection, target["step"])
+            manifest["frames"].append({**selection_frame_identity(frame), **target})
     if destination is not None and manifest["frames"]:
         files = (
             (frame["filename"], _atoms(frame["geometry"], frame["frame_id"]))
@@ -267,6 +210,28 @@ def export_aimd_frames(
         )
         manifest["manifest_path"] = _write_new_bundle(Path(destination).resolve(), files, manifest)
     return manifest
+
+
+def selection_frame_identity(frame) -> dict:
+    geometry = {
+        key: frame[key] for key in ("symbols", "pbc", "cell_angstrom", "positions_angstrom")
+    }
+    source = {
+        **{key: frame[key] for key in ("segment", "native_step", "source_frame", "artifacts")},
+        **{key: frame["source"][key] for key in ("task_ref", "method_ref", "source_kind")},
+    }
+    frame_id = _digest(dict(geometry=geometry, source=source))
+    return dict(
+        frame_id=frame_id,
+        source=source,
+        geometry=geometry,
+        geometry_sha256=_digest(geometry),
+        filename=f"{frame_id}.extxyz",
+        source_scf=frame["scf"],
+        source_forces_present=frame["forces_ev_per_angstrom"] is not None,
+        import_status="needs_dft_label",
+        atom_index_base=0,
+    )
 
 
 def _atoms(geometry, frame_id):
@@ -306,11 +271,16 @@ def aimd_dft_label_from_store(
     *,
     energy_kind: Literal["potential_ev", "electronic_free_energy_ev"],
     source_to_label_atom_index: list[int],
+    check_source=None,
 ) -> dict:
     """Build a relabel record from parsed VASP/CP2K output and its source receipts."""
+    frame = get_aimd_frame(label_store_path, label_step, check_source=check_source)
+    return aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom_index)
+
+
+def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom_index) -> dict:
     if energy_kind not in {"potential_ev", "electronic_free_energy_ev"}:
         raise ValueError("choose the explicitly parsed potential or electronic free energy")
-    frame = get_aimd_frame(label_store_path, label_step)
     energy = frame["thermo"].get(energy_kind)
     if energy is None or frame["forces_ev_per_angstrom"] is None:
         raise ValueError("the label step requires the chosen energy convention and native forces")
@@ -379,6 +349,8 @@ def bind_aimd_dft_labels(
     if len(frames) != len(manifest["frames"]):
         raise ValueError("duplicate frame IDs in manifest")
     for key, frame in frames.items():
+        if not re.fullmatch(r"[a-f0-9]{64}", key) or frame["filename"] != f"{key}.extxyz":
+            raise ValueError("selection filename must be the frame SHA-256 plus .extxyz")
         if (
             _digest(frame["geometry"]) != frame["geometry_sha256"]
             or _digest(dict(geometry=frame["geometry"], source=frame["source"])) != key

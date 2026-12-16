@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
-from contextlib import closing, contextmanager
+import tempfile
+from collections.abc import Callable
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import ase
 import numpy as np
 from ase.geometry import find_mic
 
-from .aimd_trajectory_sources import Segment, SourceFrame, TrajectorySourceError, read_frames
+from .aimd_models import Segment, TrajectorySourceError
+from .aimd_trajectory_sources import SourceFrame, read_frames
 
 SCHEMA = "chem.compute.md.aimd-trajectory.v1"
 APPLICATION_ID = 0x41494D44
@@ -45,9 +49,10 @@ def _receipt(path: Path) -> tuple[dict, tuple]:
 
 
 def _connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
-    mode = "ro" if read_only else "rwc"
+    mode = "ro" if read_only else "rw"
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=30)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA trusted_schema=OFF")
     return connection
 
 
@@ -78,12 +83,48 @@ def _check_store(connection: sqlite3.Connection, *, allow_create: bool = False) 
     """)
 
 
+def _create_store_exclusively(path: Path) -> None:
+    if path.exists():
+        return
+    fd, temporary = tempfile.mkstemp(prefix=".aimd-", suffix=".sqlite", dir=path.parent)
+    os.close(fd)
+    staging = Path(temporary)
+    try:
+        with closing(_connect(staging)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _check_store(connection, allow_create=True)
+        # Another process may have published the complete cache already.
+        with suppress(FileExistsError):
+            os.link(staging, path)
+    finally:
+        staging.unlink()
+
+
+def _verify_sources(connection, check_path: Callable[[Path], Path]) -> None:
+    verified = {}
+    for row in connection.execute("SELECT spec, receipts FROM segments ORDER BY idx"):
+        sources = Segment.model_validate_json(row["spec"]).paths()
+        receipts = json.loads(row["receipts"])
+        if sources.keys() != receipts.keys():
+            raise ValueError("cache_source_manifest_invalid")
+        for role, raw_path in sources.items():
+            path = check_path(raw_path)
+            if path not in verified:
+                verified[path], _ = _receipt(path)
+            if verified[path] != receipts[role]:
+                raise TrajectorySourceError(
+                    "committed_source_changed", "cached source bytes have changed", path=path
+                )
+
+
 @contextmanager
-def trajectory_snapshot(store_path: str | Path):
+def trajectory_snapshot(store_path: str | Path, *, check_source=None):
     """Read one consistent database snapshot, even during a concurrent append."""
     with closing(_connect(Path(store_path), read_only=True)) as connection:
         connection.execute("BEGIN")
         _check_store(connection)
+        if check_source is not None:
+            _verify_sources(connection, check_source)
         yield connection
 
 
@@ -127,32 +168,34 @@ def decode_frame(row: sqlite3.Row, natoms: int) -> dict:
     return frame
 
 
-def get_aimd_frame(store_path: str | Path, step: int) -> dict:
+def get_aimd_frame(store_path: str | Path, step: int, *, check_source=None) -> dict:
     """Return one serialized frame with its ordered atom identity and artifact receipts."""
-    with trajectory_snapshot(store_path) as connection:
-        row = connection.execute("SELECT * FROM frames WHERE step=?", (step,)).fetchone()
-        if row is None:
-            raise ValueError(f"no committed AIMD frame at step {step}")
-        identity = connection.execute(
-            "SELECT symbols, pbc FROM atom_identity WHERE id=1"
-        ).fetchone()
-        symbols = json.loads(identity["symbols"])
-        frame = decode_frame(row, len(symbols))
-        segment = connection.execute(
-            "SELECT spec, receipts FROM segments WHERE idx=?", (frame["segment"],)
-        ).fetchone()
-        forces = frame.pop("forces")
-        return dict(
-            schema_version=SCHEMA,
-            units=UNITS,
-            atom_index_base=0,
-            symbols=symbols,
-            pbc=json.loads(identity["pbc"]),
-            source=json.loads(segment["spec"]),
-            artifacts=json.loads(segment["receipts"]),
-            forces_ev_per_angstrom=forces.tolist() if forces is not None else None,
-            **frame,
-        )
+    with trajectory_snapshot(store_path, check_source=check_source) as connection:
+        return read_aimd_frame(connection, step)
+
+
+def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
+    row = connection.execute("SELECT * FROM frames WHERE step=?", (step,)).fetchone()
+    if row is None:
+        raise ValueError(f"no committed AIMD frame at step {step}")
+    identity = connection.execute("SELECT symbols, pbc FROM atom_identity WHERE id=1").fetchone()
+    symbols = json.loads(identity["symbols"])
+    frame = decode_frame(row, len(symbols))
+    segment = connection.execute(
+        "SELECT spec, receipts FROM segments WHERE idx=?", (frame["segment"],)
+    ).fetchone()
+    forces = frame.pop("forces")
+    return dict(
+        schema_version=SCHEMA,
+        units=UNITS,
+        atom_index_base=0,
+        symbols=symbols,
+        pbc=json.loads(identity["pbc"]),
+        source=json.loads(segment["spec"]),
+        artifacts=json.loads(segment["receipts"]),
+        forces_ev_per_angstrom=forces.tolist() if forces is not None else None,
+        **frame,
+    )
 
 
 def _check_overlap(old, incoming: SourceFrame, pbc) -> None:
@@ -381,14 +424,14 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
                 store_path.exists() and path.exists() and store_path.samefile(path)
             ):
                 raise ValueError("trajectory store must differ from source files")
+    _create_store_exclusively(store_path)
     with closing(_connect(store_path)) as connection:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            _check_store(connection, allow_create=True)
+        _check_store(connection)
         existing = connection.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
         if existing > len(sources):
             raise ValueError("resupply the entire already-committed source manifest")
         cached = 0
+        added = 0
         for index, segment in enumerate(sources):
             try:
                 with connection:
@@ -423,6 +466,7 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
                         "INSERT INTO segments VALUES (?, ?, ?, ?)",
                         (index, spec, receipts_json, _json(audit)),
                     )
+                added += 1
             except (OSError, TrajectorySourceError) as exc:
                 error = (
                     exc.as_dict()
@@ -433,6 +477,7 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
                     status="partial" if index else "failed",
                     failed_segment=index,
                     cached_segments=cached,
+                    committed_segments_added=added,
                     error=error,
                     store_path=str(store_path),
                     **trajectory_metadata(connection),
@@ -441,6 +486,7 @@ def ingest_aimd_trajectory(store_path: str | Path, segments: list[dict]) -> dict
         return dict(
             status="ok",
             cached_segments=cached,
+            committed_segments_added=added,
             store_path=str(store_path),
             **trajectory_metadata(connection),
         )

@@ -7,84 +7,16 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from xml.etree import ElementTree as ET
 
 import numpy as np
 from ase import Atoms, units
 from ase.data import atomic_numbers
 from ase.io.vasp import read_vasp
-from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .aimd_models import Segment, TrajectorySourceError
 from .aimd_trajectory_logs import cp2k_log, vasp_log
-
-
-class Segment(BaseModel):
-    """One file set from a single run or restart, in saved-frame order."""
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    format: Literal["vasprun_xml", "vasp_xdatcar", "cp2k_xyz"]
-    path: Path
-    source_kind: Literal["native_output", "replay", "synthetic", "unknown"] = "unknown"
-    task_ref: str | None = None
-    method_ref: str | None = None
-    first_native_step: int | None = Field(default=None, ge=0)
-    step_offset: int = 0
-    time_offset_fs: float = 0.0
-    step_interval: int = Field(default=1, ge=1)
-    timestep_fs: float | None = Field(default=None, gt=0)
-    expected_last_step: int | None = Field(default=None, ge=0)
-    thermo_path: Path | None = None
-    log_path: Path | None = None
-    force_path: Path | None = None
-    cell_path: Path | None = None
-    fixed_cell_angstrom: list[list[float]] | None = None
-    pbc: tuple[bool, bool, bool] = (True, True, True)
-    cp2k_force_unit: Literal["hartree/bohr", "eV/angstrom"] = "hartree/bohr"
-    cp2k_position_unit: Literal["angstrom", "bohr"] = "angstrom"
-    xdatcar_step_scale: int = Field(default=1, ge=1)
-    xdatcar_step_offset: int = 0
-
-    @model_validator(mode="after")
-    def check_format(self) -> Segment:
-        if self.format == "cp2k_xyz":
-            if (self.cell_path is None) == (self.fixed_cell_angstrom is None):
-                raise ValueError("CP2K requires exactly one .cell file or declared fixed cell")
-        elif any(
-            x is not None for x in (self.force_path, self.cell_path, self.fixed_cell_angstrom)
-        ):
-            raise ValueError("VASP geometry and cell must come from the trajectory itself")
-        if self.format != "vasp_xdatcar" and (
-            self.xdatcar_step_scale != 1 or self.xdatcar_step_offset
-        ):
-            raise ValueError("configuration-marker mapping is only for XDATCAR")
-        return self
-
-    def paths(self) -> dict[str, Path]:
-        return {
-            name: path
-            for name in ("path", "thermo_path", "force_path", "cell_path", "log_path")
-            if (path := getattr(self, name)) is not None
-        }
-
-
-class TrajectorySourceError(ValueError):
-    """Structured input diagnostic with a source location."""
-
-    def __init__(self, code: str, message: str, *, path: Path | None = None, step=None):
-        self.code = code
-        self.path = path
-        self.step = step
-        super().__init__(message)
-
-    def as_dict(self) -> dict:
-        return dict(
-            code=self.code,
-            message=str(self),
-            path=str(self.path) if self.path else None,
-            native_step=self.step,
-        )
 
 
 @dataclass
