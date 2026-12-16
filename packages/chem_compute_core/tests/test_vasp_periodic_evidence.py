@@ -173,9 +173,10 @@ def public_vasp_route(tmp_path):
         initialize_mcp(process)
         assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
         schema = call_mcp_tool(process, "chem_compute_list_tools", {
-            "server": "vasp", "tool": "vasp_task_family_check", "detail": "full",
+            "server": "vasp", "tools": ["vasp_task_family_check", "vasp_soc_magnetism_check"], "detail": "full",
         })
         assert "saddle_review" in schema["tools"][0]["inputSchema"]["properties"]
+        assert "anisotropy_directories" in schema["tools"][1]["inputSchema"]["properties"]
 
         def call(example, **arguments):
             call = call_mcp_tool(process, "chem_compute_call_tool", {
@@ -944,7 +945,10 @@ def test_defect_readback_stdio(tmp_path, route):
     assert run()["details"]["defect_total_energy_ev"] == -5
 
 
-def test_soc_axis_comparison_stdio(tmp_path, route):
+def test_soc_axis_comparison_stdio(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_soc_magnetism_check", case="static_axes")
     for label, axis, energy in (("z", "0 0 1", -10), ("x", "1 0 0", -9.998)):
         path = tmp_path / label
         write_minimal_vasp_input_set(path)
@@ -955,7 +959,7 @@ def test_soc_axis_comparison_stdio(tmp_path, route):
         )
 
     def compare():
-        return route("vasp_soc_magnetism_check", tmp_path, anisotropy_directories=["z", "x"])
+        return public_vasp_route(example)
 
     assert compare()["rows"][1]["relative_mev_per_cell"] == pytest.approx(2)
     original = (path / "OUTCAR").read_text()
@@ -964,6 +968,12 @@ def test_soc_axis_comparison_stdio(tmp_path, route):
     (path / "OUTCAR").write_text(original)
     (path / "OUTCAR").write_text((path / "OUTCAR").read_text().replace("1 0 0", "0 0 1"))
     assert compare()["retry_labels"] == ["x"]
+    (path / "OUTCAR").write_text("vasp.6.4\n" + original + "vasp.6.4\n" + original)
+    assert compare()["rows"][1]["blocker"] == "soc_output_changed_or_restarted"
+    (path / "OUTCAR").write_text(original)
+    recovered = compare()
+    assert recovered["axis_spread_mev_per_cell"] == pytest.approx(2)
+    assert recovered["final_moment_direction_verified"] is False
 
 
 def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route):

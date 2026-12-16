@@ -880,7 +880,7 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                     "anisotropy_directories": {
                         "type": "array", "minItems": 2, "uniqueItems": True,
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Static SOC subdirectories differing only in SAXIS. Compare TOTEN in meV/cell.",
+                        "description": "Static SOC subdirectories differing only in SAXIS. Supply one stable run per OUTCAR. Compare TOTEN in meV/cell. Final moment directions remain unverified.",
                     },
                     "spin_comparison": {
                         "type": "object",
