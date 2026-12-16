@@ -60,6 +60,7 @@ def _feedback_state(connection, metadata, feedback):
         return None
     selection, training, split, retry_steps = feedback
     segments = metadata["segments"]
+    verify_aimd_event_evidence(selection, segments)
     mother = segments[0]["source"].get("trajectory_id") if segments else None
     if not mother or selection.get("trajectory_id") != mother:
         raise ValueError("feedback requires the same explicit mother trajectory ID")
@@ -233,6 +234,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
     )
     proposals = defaultdict(list)
     potential, eligible, omitted = Counter(), Counter(), Counter()
+    reservoir_population = Counter()
     rng = random.Random(request.seed)
     previous_times = {}
     environment = request.local_environment
@@ -269,6 +271,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
     if novelty is not None:
         novelty *= np.sqrt(len(descriptor_species))
     retry_candidates = defaultdict(list)
+    disagreement = feedback.get("disagreement", {}).get("scores", {}) if feedback else {}
     reset_interface = False
     for row in connection.execute(query, request.sql_args()):
         time = row["time_fs"]
@@ -364,12 +367,15 @@ def _selection(connection, metadata, request, feedback, event_page=None):
         potential.update(keys)
         if len(potential) > 2048:
             raise ValueError("too_many_local_environment_strata_narrow_the_selection")
-        previous_time = previous_times.get(cohort)
-        if previous_time is not None and time - previous_time + 1e-8 < spacing:
-            omitted["spacing"] += 1
-            continue
-        previous_times[cohort] = time
+        if not (disagreement and retry):
+            previous_time = previous_times.get(cohort)
+            if previous_time is not None and time - previous_time + 1e-8 < spacing:
+                omitted["spacing"] += 1
+                continue
+            previous_times[cohort] = time
         sample = dict(step=step, time_fs=time, stratum=stratum, observable_value=value)
+        if retry and step in disagreement:
+            sample["force_disagreement_ev_per_angstrom"] = disagreement[step]
         if cohort:
             sample["event_cohort"] = cohort
         if event_context is not None and request.pair_event:
@@ -395,10 +401,11 @@ def _selection(connection, metadata, request, feedback, event_page=None):
             if retry:
                 retry_candidates[key].append(sample)
                 continue
+            reservoir_population[key] += 1
             bucket = proposals[key]
             if len(bucket) < request.per_stratum:
                 bucket.append(sample)
-            elif (index := rng.randrange(eligible[key])) < len(bucket):
+            elif (index := rng.randrange(reservoir_population[key])) < len(bucket):
                 bucket[index] = sample
     strata = (
         sorted(potential)
@@ -407,7 +414,10 @@ def _selection(connection, metadata, request, feedback, event_page=None):
     )
     indices = {key: index for index, key in enumerate(strata)}
     for key, candidates in retry_candidates.items():
-        proposals[key] = (candidates + proposals[key])[: request.per_stratum]
+        if disagreement:
+            candidates.sort(key=lambda row: (-disagreement.get(row["step"], -1), row["step"]))
+        pool = candidates + proposals[key]
+        proposals[key] = pool if disagreement else pool[: request.per_stratum]
     ranked = sorted(proposals, key=lambda key: (eligible[key], key))
     if request.include_event_background:
         cohort_rank = Counter()
@@ -417,12 +427,15 @@ def _selection(connection, metadata, request, feedback, event_page=None):
             order[key] = (cohort_rank[cohort], cohort == "background")
             cohort_rank[cohort] += 1
         ranked.sort(key=order.__getitem__)
+    if disagreement:
+        ranked.sort(key=lambda key: -disagreement.get(proposals[key][0]["step"], -1))
     picked = {}
     picked_times = []
     represented = Counter()
-    for ordinal in range(request.per_stratum):
+    rounds = max(map(len, proposals.values()), default=0) if disagreement else request.per_stratum
+    for ordinal in range(rounds):
         for key in ranked:
-            if ordinal >= len(proposals[key]):
+            if represented[key] >= request.per_stratum or ordinal >= len(proposals[key]):
                 continue
             sample = proposals[key][ordinal]
             step = sample["step"]
@@ -441,14 +454,14 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 ):
                     omitted["environment_similarity"] += 1
                     continue
-            if step not in picked and request.include_event_background:
+            if step not in picked and (request.include_event_background or disagreement):
                 time = sample["time_fs"]
                 index = bisect_left(picked_times, time)
                 if any(
                     abs(time - prior) + 1e-8 < spacing
                     for prior in picked_times[max(index - 1, 0) : index + 1]
                 ):
-                    omitted["cross_cohort_spacing"] += 1
+                    omitted["joint_retry_spacing" if disagreement else "cross_cohort_spacing"] += 1
                     continue
                 insort(picked_times, time)
             entry = picked.setdefault(step, {**sample, "environment_strata": []})
@@ -459,7 +472,9 @@ def _selection(connection, metadata, request, feedback, event_page=None):
     return dict(
         status="ok" if selected else "empty",
         selection_basis=(
-            "event_and_background_reservoirs_with_joint_spacing"
+            "force_disagreement_retry_priority_with_joint_spacing"
+            if disagreement
+            else "event_and_background_reservoirs_with_joint_spacing"
             if request.include_event_background
             else "global_chronological_spacing_then_seeded_uniform_reservoir_per_stratum"
         ),
@@ -491,6 +506,16 @@ def _digest(value) -> str:
     return hashlib.sha256(_json(value).encode()).hexdigest()
 
 
+def _event_source_digest(segments):
+    return _digest([(segment["source"], segment["artifacts"]) for segment in segments])
+
+
+def verify_aimd_event_evidence(manifest, segments):
+    pinned = manifest.get("event_source_sha256")
+    if pinned is not None and pinned != _event_source_digest(segments):
+        raise ValueError("selection event evidence changed; regenerate the selection")
+
+
 def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> str:
     """Stage all artifacts, then publish the manifest last. Readers use it as commit marker."""
     destination.mkdir()
@@ -501,7 +526,12 @@ def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> 
             path = destination / filename
             with path.open("x") as handle:
                 created.append(path)
-                write(handle, atoms, format="extxyz", write_results=True)
+                if filename.endswith(".vasp"):
+                    write(handle, atoms, format="vasp", sort=False)
+                elif filename.endswith(".xyz"):
+                    write(handle, atoms, format="xyz")
+                else:
+                    write(handle, atoms, format="extxyz", write_results=True)
             with path.open("rb") as handle:
                 manifest["file_sha256"][filename] = hashlib.file_digest(
                     handle, "sha256"
@@ -661,18 +691,25 @@ def export_aimd_frames(
     check_source=None,
     max_selection_atoms: int | None = None,
     feedback=None,
+    retry_disagreement=None,
     event_page=None,
 ) -> dict:
     """Select frames under one read snapshot and optionally export a re-label bundle."""
     request = SelectionOptions.model_validate(options)
     if request.event_clip_max_frames is not None and destination is None:
         raise ValueError("event clip export requires a new destination")
+    if request.static_geometry_format is not None and destination is None:
+        raise ValueError("static geometry export requires a new destination")
     clip_files = []
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
         metadata = trajectory_metadata(
             connection, extent=event_page is None and request.minimum_spacing_fs is None
         )
         previous = _feedback_state(connection, metadata, feedback)
+        if retry_disagreement is not None:
+            if previous is None or not retry_disagreement["scores"].keys() <= previous["retries"]:
+                raise ValueError("force disagreement scores require explicit retry steps")
+            previous["disagreement"] = retry_disagreement
         result = _selection(connection, metadata, request, previous, event_page=event_page)
         entries = result.pop("selected", [])
         if (
@@ -692,6 +729,8 @@ def export_aimd_frames(
         for target in entries:
             frame = read_aimd_frame(connection, target["step"])
             manifest["frames"].append({**selection_frame_identity(frame), **target})
+        if event_page is None and (request.pair_event or request.interface_event):
+            manifest["event_source_sha256"] = _event_source_digest(metadata["segments"])
         if request.event_clip_max_frames is not None:
             clips, clip_files, omitted = _event_clips(
                 connection, request, entries, len(metadata["symbols"]), max_selection_atoms
@@ -718,11 +757,32 @@ def export_aimd_frames(
                     previous["retries"] & {item["step"] for item in manifest["frames"]}
                 ),
             )
+            if retry_disagreement is not None:
+                manifest["feedback"]["force_disagreement"] = dict(
+                    source_ref=retry_disagreement["source_ref"],
+                    unit="eV/angstrom",
+                )
     if destination is not None and manifest["frames"]:
-        files = [
-            (frame["filename"], _atoms(frame["geometry"], frame["frame_id"]))
-            for frame in manifest["frames"]
-        ]
+        files = []
+        for frame in manifest["frames"]:
+            atoms = _atoms(frame["geometry"], frame["frame_id"])
+            files.append((frame["filename"], atoms))
+            if request.static_geometry_format is not None:
+                engine = request.static_geometry_format
+                if engine == "vasp" and not all(atoms.pbc):
+                    raise ValueError("VASP static geometry requires three periodic axes")
+                extension = "vasp" if engine == "vasp" else "xyz"
+                name = f"{frame['frame_id']}.{extension}"
+                frame["static_geometry"] = dict(
+                    engine=engine,
+                    filename=name,
+                    atom_index_base=0,
+                    atom_order="same_as_selection",
+                    cell_angstrom=frame["geometry"]["cell_angstrom"],
+                    pbc=frame["geometry"]["pbc"],
+                    required_run_type="IBRION=-1, NSW=0" if engine == "vasp" else "ENERGY_FORCE",
+                )
+                files.append((name, atoms))
         manifest["manifest_path"] = _write_new_bundle(
             Path(destination).resolve(),
             [*files, *clip_files],

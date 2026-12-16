@@ -176,6 +176,54 @@ class _Correlation:
         )
 
 
+class _BlockMeans:
+    def __init__(self, length):
+        self.length = length
+        self.pending = _Moments()
+        self.completed = _Moments()
+        self.discarded = 0
+
+    def add(self, value):
+        self.pending.add(value)
+        if self.pending.n == self.length:
+            self.completed.add(self.pending.mean)
+            self.pending = _Moments()
+
+    def end(self):
+        self.discarded += self.pending.n
+        self.pending = _Moments()
+
+    def report(self, interval, compatible):
+        self.end()
+        count = self.completed.n
+        report = dict(
+            method="nonoverlapping_equal_frame_block_means",
+            block_frames=self.length,
+            complete_blocks=count,
+            discarded_observations=self.discarded,
+            interval_fs=interval,
+            status="unequal_or_unverified_cadence_or_source",
+            mean=None,
+            standard_error=None,
+            interval_95=None,
+        )
+        if not compatible or interval is None:
+            return report
+        if count < 3:
+            return report | {"status": "insufficient_complete_blocks"}
+        from scipy.stats import t
+
+        mean = self.completed.mean
+        error = self.completed.report()["sample_sd"] / math.sqrt(count)
+        radius = float(t.ppf(0.975, count - 1)) * error
+        return report | dict(
+            status="conditional_on_independent_stationary_block_means",
+            mean=mean,
+            standard_error=error,
+            interval_95=[mean - radius, mean + radius],
+        )
+
+
 def analyze_aimd_trajectory(
     store_path: str | Path, options: dict | None = None, *, check_source=None
 ) -> dict:
@@ -242,6 +290,9 @@ def _analyze(metadata, request, rows, geometry):
     moments = {name: _Moments() for name in OBSERVABLE_UNITS}
     block = _Moments()
     correlation = _Correlation(request.maximum_lag_frames)
+    uncertainty = (
+        _BlockMeans(request.uncertainty_block_frames) if request.uncertainty_block_frames else None
+    )
     first, last, previous_time, previous_step = None, None, None, None
     uniform_interval, nonuniform, drift, drift_blocks = None, False, None, 0
     n, force_frames, gaps, variable_cell = 0, 0, 0, None
@@ -253,6 +304,12 @@ def _analyze(metadata, request, rows, geometry):
     velocity_origins = Counter()
     stress_origins = Counter()
     previous_velocity_origin = None
+    velocity_observable = request.observable in {"velocity_temperature_k", "velocity_total_ev"}
+
+    def end_sampling_block():
+        correlation.end_block()
+        if uncertainty is not None:
+            uncertainty.end()
 
     def finish_block(stats):
         nonlocal drift, drift_blocks
@@ -271,7 +328,7 @@ def _analyze(metadata, request, rows, geometry):
             excluded += 1
             finish_block(block)
             block = _Moments()
-            correlation.end_block()
+            end_sampling_block()
             reset_interface = True
             previous_step, previous_time = None, None
             continue
@@ -280,12 +337,16 @@ def _analyze(metadata, request, rows, geometry):
             gaps += 1
             finish_block(block)
             block = _Moments()
-            correlation.end_block()
+            end_sampling_block()
         elif previous_time is not None and time is not None:
             interval = time - previous_time
             if uniform_interval is None:
                 uniform_interval = interval
-            elif not math.isclose(interval, uniform_interval, rel_tol=1e-5, abs_tol=0.001):
+            elif abs(interval - uniform_interval) > max(
+                1e-5 * uniform_interval, 4 * math.ulp(time)
+            ):
+                nonuniform = True
+            if 8 * math.ulp(time) > interval:
                 nonuniform = True
         elif previous_step is not None:
             nonuniform = True
@@ -311,8 +372,8 @@ def _analyze(metadata, request, rows, geometry):
                 if drift_key == "velocity_total_ev":
                     finish_block(block)
                     block = _Moments()
-                if request.observable in {"velocity_temperature_k", "velocity_total_ev"}:
-                    correlation.end_block()
+                if velocity_observable:
+                    end_sampling_block()
             previous_velocity_origin = origin
             kinetic = float(np.dot(kinetic_masses, np.square(velocities).sum(axis=1)))
             values["velocity_kinetic_ev"] = kinetic
@@ -345,9 +406,11 @@ def _analyze(metadata, request, rows, geometry):
             block.add(drift_value, time)
         value = values.get(request.observable)
         if value is None or time is None:
-            correlation.end_block()
+            end_sampling_block()
         else:
             correlation.add(value)
+            if uncertainty is not None:
+                uncertainty.add(value)
         if first is None:
             first = step
         last, previous_step, previous_time = step, step, time
@@ -361,6 +424,11 @@ def _analyze(metadata, request, rows, geometry):
         raise ValueError("analysis window contains no frames")
     finish_block(block)
     sampling = correlation.result(None if nonuniform else uniform_interval)
+    if uncertainty is not None:
+        sampling["uncertainty"] = uncertainty.report(
+            None if nonuniform else uniform_interval,
+            not velocity_observable or len(velocity_origins) == 1,
+        )
     temperature = moments["temperature_k"]
     mean_offset = (
         temperature.mean - request.target_temperature_k
