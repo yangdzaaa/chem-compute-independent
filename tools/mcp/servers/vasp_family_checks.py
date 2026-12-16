@@ -605,6 +605,20 @@ def vasp_family_result(
     if (mode != "preflight" and family in SPECIAL_METHODS | {"soc_magnetism", "phonon", "hybrid", "defect"}
             and (workdir / "OUTCAR").is_file()):
         _compare_method_settings(workdir / "OUTCAR", incar, result)
+        if options and "interface_readback" in options:
+            from chem_compute_vasp.interface_readback import interface_readback
+
+            if family in {"explicit_water", "implicit_solvent", "electric_field", "constant_potential"}:
+                try:
+                    report = interface_readback(
+                        workdir / "OUTCAR", family, incar, result["details"]["effective_settings"],
+                        expected_sha256=result["details"]["source_sha256"],
+                        potential_tolerance_ev=options["interface_readback"].get("potential_tolerance_ev"),
+                    )
+                    result["details"]["interface_readback"] = report
+                    result["blockers"].extend(report["blockers"])
+                except (KeyError, OSError, ValueError) as exc:
+                    result["blockers"].append(str(exc) or "interface_readback_unavailable")
         if family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
             from chem_compute_vasp.magnetic_observation import final_spinor_moment
 
@@ -1377,8 +1391,10 @@ def method_evidence(
         blockers.append("method_outcar_missing")
         return result
     summary = stream_outcar_summary(out)
-    details.update(normal_termination=summary.get("completed"), energy_ev=summary.get("total_energy_ev"))
-    if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
+    details.update(normal_termination=summary.get("completed"), energy_ev=summary.get("total_energy_ev"),
+                   source_sha256=summary["source_sha256"])
+    if (not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached")
+            or summary["run_header_count"] > 1 or summary["truncated"] or not summary["source_unchanged"]):
         blockers.append("method_outcar_incomplete_or_failed")
         return result
     if family not in {"gw", "bse", "wannier90", "optics"}:

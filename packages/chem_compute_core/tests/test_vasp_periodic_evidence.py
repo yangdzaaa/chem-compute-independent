@@ -372,6 +372,11 @@ def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
     gap = details()
     assert gap["missing_image_dirs"] == ["02"] and gap["retry_internal_images"] == ["02"]
     assert gap["converged_internal_images"] == ["01"]
+    observation = route("vasp_neb_check", tmp_path)
+    assert "missing_neb_image:02" in observation["parser_blockers"]
+    assert {image["image_id"]: image["role"] for image in observation["images"]} == {
+        "00": "initial", "01": "internal", "03": "final",
+    }
 
 
 def test_saddle_path_stdio(tmp_path, route):
@@ -535,6 +540,45 @@ def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
     result = run()
     assert result["retry"] == ["z"]
     assert "complete_final_magnetization_tables_required" in result["rows"][1]["blockers"]
+
+
+@pytest.mark.parametrize("family, settings, echoes", [
+    ("implicit_solvent", "LSOL=T\nEB_K=78.4\n", "LSOL = T\nEB_K = 78.4\n"),
+    ("electric_field", "EFIELD=.1\nLDIPOL=T\nIDIPOL=3\n",
+     "EFIELD = .1\nLDIPOL = T\nIDIPOL = 3\n"),
+    ("constant_potential", "LSOL=T\nEFERMI_REF=-4.6\n",
+     "LSOL = T\nEFERMI_REF = -4.6\nVASPsol++\n"),
+])
+def test_interface_readback_requires_same_runtime_settings(tmp_path, route, family, settings, echoes):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\n" + settings)
+    prefix = "vasp.6.4\nENCUT=400\n" + echoes
+    cycle = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+    fermi = "E-fermi : -4.59\n"
+    end = "free energy TOTEN = -5 eV\nGeneral timing and accounting informations\n"
+    out = tmp_path / "OUTCAR"
+    out.write_text(prefix + cycle + fermi + end)
+
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family=family,
+                     interface_readback={"potential_tolerance_ev": 0.02})
+
+    result = run()
+    assert not result["blockers"], result["blockers"]
+    evidence = result["details"]["interface_readback"]
+    assert evidence["status"] == "observed"
+    assert evidence["final_reported_fermi_ev"] == pytest.approx(-4.59)
+    assert not evidence["constant_potential_verified"]
+    if family == "constant_potential":
+        assert evidence["raw_fermi_residual_ev"] == pytest.approx(.01)
+        out.write_text(prefix + cycle + fermi.replace("-4.59", "-4.3") + end)
+        assert "reported_fermi_outside_reference_tolerance" in run()["blockers"]
+        out.write_text(prefix + cycle + end)
+        assert "final_cycle_fermi_missing" in run()["blockers"]
+    out.write_text("vasp.6.4\n" + cycle + fermi + end)
+    assert any(reason.startswith("interface_setting_not_echoed:") for reason in run()["blockers"])
+    out.write_text(prefix + cycle + fermi + end + "vasp.6.4\n")
+    assert "method_outcar_incomplete_or_failed" in run()["blockers"]
 
 
 def test_water_final_stdio(tmp_path, route):
