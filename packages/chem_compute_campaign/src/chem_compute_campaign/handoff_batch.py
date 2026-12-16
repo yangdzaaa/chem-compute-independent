@@ -5,10 +5,15 @@ import json
 from collections import OrderedDict
 from graphlib import TopologicalSorter
 from threading import Lock
+from time import monotonic
 
 _cache = OrderedDict()
 _snapshots = OrderedDict()
 _lock = Lock()
+
+
+class BatchDeadline(Exception):
+    pass
 
 
 def _evaluate(item, invoke, refresh, snapshot):
@@ -25,6 +30,7 @@ def _evaluate(item, invoke, refresh, snapshot):
             '"periodic_state"',
             '"stream_request"',
             '"input_sha256"',
+            '"joint_blocks"',
         )
     )
     if snapshot is not None:
@@ -98,6 +104,10 @@ def replay(task, invoke):
     from .bridge_snapshot import Snapshot
 
     snapshot = None
+    timeout = task.get("timeout_s")
+    if timeout is not None and (type(timeout) not in (int, float) or not 0 < timeout <= 86400):
+        raise ValueError("batch_timeout_s_must_be_positive_and_bounded")
+    deadline = monotonic() + timeout if timeout is not None else None
     if "batch_ref" in task:
         if task.get("changes_only") is not True:
             raise ValueError("persistent_batch_requires_changes_only")
@@ -105,7 +115,12 @@ def replay(task, invoke):
     elif "changes" in task or "removed_ids" in task:
         raise ValueError("delta_inputs_require_batch_ref")
     items = snapshot.items(task) if snapshot else task["items"]
+    resume = task.get("resume_ids", [])
+    if not isinstance(resume, list) or len(set(resume)) != len(resume):
+        raise ValueError("unique_resume_ids_required")
     ids = [item["task_id"] for item in items]
+    if resume and (not snapshot or not snapshot.previous or set(resume) - set(ids)):
+        raise ValueError("resume_requires_known_persistent_batch_baseline")
     requested = set(task.get("detail_ids", []))
     if (
         (not ids and not snapshot)
@@ -123,8 +138,9 @@ def replay(task, invoke):
     current = {}
     details = {}
     rows = []
-    hits = failures = 0
+    hits = failures = pending = attempts = 0
     by_id = {item["task_id"]: item for item in items}
+    resumed = {key: snapshot.resume_input(by_id[key]) for key in resume}
     graph = {}
     for key, item in by_id.items():
         deps = item.get("depends_on", [])
@@ -137,13 +153,59 @@ def replay(task, invoke):
         graph[key] = deps
     fingerprints = {}
     upstream = {key for dependencies in graph.values() for key in dependencies}
+    results = {}
 
     def run(args):
+        nonlocal attempts
+        if deadline is not None and monotonic() >= deadline:
+            raise BatchDeadline
         child = args["task"]
+        if (
+            sum(key in child for key in ("md_from_task_id", "fit_from_task", "spatial_from_task"))
+            > 1
+        ):
+            raise ValueError("choose_one_input_binding")
+        if child["task_id"] in resumed:
+            child = dict(child, handoff=resumed[child["task_id"]])
+        if "spatial_from_task" in child:
+            from .bridge_spatial import bind_spatial, compare_spatial
+
+            source = child["spatial_from_task"]["task_id"]
+            if child.get("task_family") != "microkinetics" or source not in child.get(
+                "_parent_digests", {}
+            ):
+                raise ValueError("spatial_bridge_requires_a_passing_mean_field_dependency")
+            handoff, evidence = bind_spatial(child, results[source]["required_followups"][0])
+            attempts += 1
+            response = invoke({"task": dict(child, handoff=handoff)})
+            if response["status"] == "ok":
+                result = response["required_followups"][0]
+                result["mean_field_comparison"] = compare_spatial(result, evidence)
+            return response
         if "md_from_task_id" in child:
             child = _with_md_parent(
                 child, child["md_from_task_id"], by_id, child.get("_parent_digests", {})
             )
+        fit = child.get("fit_from_task")
+        if fit is not None:
+            from .bridge_fit import bind_fit
+
+            source = fit["task_id"]
+            if (
+                child.get("task_family") != "microkinetics"
+                or source not in child.get("_parent_digests", {})
+                or by_id[source]["handoff"].get("model") != "fit_kinetics"
+            ):
+                raise ValueError("fit_replay_requires_a_passing_fit_dependency")
+            document, evidence = bind_fit(
+                child, by_id[source], results[source]["required_followups"][0]
+            )
+            attempts += 1
+            response = invoke({"task": dict(child, handoff=document)})
+            if response["status"] == "ok":
+                response["required_followups"][0]["fit_evidence"] = evidence
+            return response
+        attempts += 1
         return invoke({"task": child})
 
     for identifier in TopologicalSorter(graph).static_order():
@@ -152,15 +214,37 @@ def replay(task, invoke):
         item = by_id[identifier]
         parents = {k: fingerprints.get(k) for k in graph[identifier]}
         try:
-            if None in parents.values():
-                raise ValueError(
-                    "dependency_failed_or_missing:"
-                    + str([k for k, v in parents.items() if v is None])
-                )
+            unavailable = [key for key, value in parents.items() if value is None]
+            if unavailable:
+                waiting = [
+                    key for key in unavailable if results.get(key, {}).get("status") == "partial"
+                ]
+                reason = "dependency_failed_or_missing:" + str(unavailable)
+                if waiting:
+                    reason += " pending:" + str(waiting)
+                raise ValueError(reason)
             bound = dict(item, _parent_digests=parents) if parents else item
 
-            result, hit = _evaluate(bound, run, task.get("refresh", False), snapshot)
+            old = (snapshot.previous or {}).get(identifier) if snapshot else None
+            if (
+                old
+                and identifier not in resumed
+                and not task.get("refresh")
+                and old["item"] == item
+                and old["parents"] == parents
+                and old["result"]["status"] == "partial"
+                and any("checkpoint" in row for row in old["result"]["required_followups"])
+            ):
+                result, hit = old["result"], True
+            else:
+                result, hit = _evaluate(bound, run, task.get("refresh", False), snapshot)
             hits += int(hit)
+        except BatchDeadline:
+            result = dict(
+                status="partial", caveats=["batch_deadline_before_item"], required_followups=[]
+            )
+        except TimeoutError:
+            result = dict(status="partial", caveats=["solver_timed_out"], required_followups=[])
         except (
             ValueError,
             KeyError,
@@ -171,11 +255,14 @@ def replay(task, invoke):
             OSError,
         ) as exc:
             result = dict(status="BLOCK", caveats=[str(exc)], required_followups=[])
+        results[identifier] = result
         row = dict(task_id=identifier, status=result["status"])
         if result["status"] == "ok":
             if identifier in upstream:
+                value = result["required_followups"][0]
+                evidence = _dependency_evidence(bound, result, value)
                 fingerprints[identifier] = hashlib.sha256(
-                    json.dumps([bound, result], allow_nan=False).encode()
+                    json.dumps(evidence, allow_nan=False, sort_keys=True).encode()
                 ).hexdigest()
             value = result["required_followups"][0]
             row.update(
@@ -198,6 +285,9 @@ def replay(task, invoke):
             )
             if "steady_review" in value:
                 row["steady_status"] = value["steady_review"]["status"]
+        elif result["status"] == "partial":
+            pending += 1
+            row["reason"] = str(result["caveats"][0])[:240]
         else:
             failures += 1
             row["reason"] = str(result["caveats"][0])[:240]
@@ -211,18 +301,52 @@ def replay(task, invoke):
             ).hexdigest()
         if identifier in requested:
             details[identifier] = result
+    delta = (
+        snapshot.finish(rows, since)
+        if snapshot
+        else _delta(rows, current, since)
+        if changes_only
+        else {"rows": rows}
+    )
     return dict(
-        status="ok" if not failures else "partial" if failures < len(rows) else "BLOCK",
+        status="partial" if pending or 0 < failures < len(rows) else "BLOCK" if failures else "ok",
+        **delta,
         **(
-            snapshot.finish(rows, since)
+            {
+                "snapshot_io": {
+                    "read_bytes": snapshot.bytes_read,
+                    "written_bytes": snapshot.bytes_written,
+                }
+            }
             if snapshot
-            else _delta(rows, current, since)
-            if changes_only
-            else {"rows": rows}
+            else {}
         ),
         failed=failures,
+        pending=pending,
+        solver_invocations=attempts,
         recomputed=len(rows) - hits,
         reused=hits,
         details=details,
         can_promote_to_success=False,
     )
+
+
+def _dependency_evidence(bound, result, value):
+    # Resume effort is operational metadata. The fitted output binds the scientific dependencies.
+    if value.get("mode") == "fit":
+        return [
+            bound.get("_parent_digests"),
+            {
+                key: value.get(key)
+                for key in (
+                    "problem_sha256",
+                    "parameter_values_ev",
+                    "status",
+                    "training",
+                    "independent_validation",
+                    "sensitivity",
+                    "nearby_objective_distinct_start_indices",
+                )
+            },
+        ]
+    return [bound, result]
