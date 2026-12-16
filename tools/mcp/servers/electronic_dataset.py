@@ -222,7 +222,7 @@ def integrate_bond(energy, channel, window, kind):
     )
 
 
-def bond(directory, source, spec, sites, kind="cohp"):
+def bond(directory, source, spec, sites, kind="cohp", *, population=None, quality=None):
     import re
 
     import numpy as np
@@ -230,7 +230,7 @@ def bond(directory, source, spec, sites, kind="cohp"):
 
     from servers.electronic_post import parse_lobster_cohp, parse_lobster_output
 
-    quality = parse_lobster_output(directory / "lobsterout")
+    quality = quality or parse_lobster_output(directory / "lobsterout")
     if not quality["finished"] or not quality["spilling_by_occurrence_percent"]:
         raise ValueError("lobster_quality_missing")
     spilling = quality["spilling_by_occurrence_percent"]
@@ -239,7 +239,7 @@ def bond(directory, source, spec, sites, kind="cohp"):
     if "max_spilling_percent" in spec and max(spilling) > spec["max_spilling_percent"]:
         raise ValueError("projection_insufficient")
     label = spec["bond_label"]
-    result = parse_lobster_cohp(directory, label, kind)
+    result = parse_lobster_cohp(directory, label, kind, population=population)
     if "fermi_ev" in source and abs(result["fermi_ev"] - source["fermi_ev"]) > 1e-3:
         raise ValueError("lobster_fermi_mismatch")
     if result["spin_polarized"] != (source["method"]["ISPIN"] == 2):
@@ -271,6 +271,7 @@ def bond(directory, source, spec, sites, kind="cohp"):
         raise ValueError("lobster_relative_grid_required")
     values = {}
     integrals = {}
+    feature_issues = {}
     for channel, data in result["channels"].items():
         spin = channel if result["spin_polarized"] else "unpolarized"
         listed = data["list_value_raw"]
@@ -278,18 +279,28 @@ def bond(directory, source, spec, sites, kind="cohp"):
         if not math.isfinite(listed) or (
             "integral_tolerance" in spec and abs(list_residual) > spec["integral_tolerance"]
         ):
-            raise ValueError("integral_mismatch:" + spin)
-        values["i" + kind + "." + spin] = listed
+            if population is None:
+                raise ValueError("integral_mismatch:" + spin)
+            feature_issues["i" + kind + "." + spin] = "integral_mismatch:" + spin
+        else:
+            values["i" + kind + "." + spin] = listed
         values[kind + "_at_ef." + spin] = float(np.interp(0, energies, data["raw"]))
         if "bond_window_ev" in spec:
+            lo, hi = spec["bond_window_ev"]
+            if population is not None and not energies[0] <= lo < hi <= energies[-1]:
+                feature_issues[kind + "_window." + spin] = "bond_window_outside_grid"
+                continue
             check = integrate_bond(energies, data, spec["bond_window_ev"], kind)
             integrals[spin] = check
             if (
                 "integral_tolerance" in spec
                 and abs(check["residual"]) > spec["integral_tolerance"]
             ):
-                raise ValueError("integral_mismatch:" + spin)
-            values[kind + "_window." + spin] = check["raw"]
+                if population is None:
+                    raise ValueError("integral_mismatch:" + spin)
+                feature_issues[kind + "_window." + spin] = "integral_mismatch:" + spin
+            else:
+                values[kind + "_window." + spin] = check["raw"]
     return values, {
         "label": label,
         "sites": matched,
@@ -305,7 +316,64 @@ def bond(directory, source, spec, sites, kind="cohp"):
         "window_ev": spec.get("bond_window_ev"),
         "bonding_convention": result["convention"],
         "sign": "raw",
+        **({"feature_issues": feature_issues} if feature_issues else {}),
     }
+
+
+def bond_key(indices, image):
+    forward = (*indices, *image)
+    reverse = (*indices[::-1], *(-coordinate for coordinate in image))
+    return min(forward, reverse)
+
+
+def bond_set(directory, source, spec, sites, kind):
+    from statistics import fmean, pstdev
+
+    from servers.electronic_post import parse_lobster_output, read_lobster_population
+
+    labels = spec["bond_labels"]
+    if "bond_label" in spec:
+        raise ValueError("choose_single_bond_or_bond_set")
+    population = read_lobster_population(directory, kind)
+    quality = parse_lobster_output(directory / "lobsterout")
+    records, rows, errors, seen = [], [], {}, set()
+    for label in labels:
+        try:
+            row, info = bond(
+                directory, source, dict(spec, bond_label=label), sites, kind,
+                population=population, quality=quality,
+            )
+            key = bond_key(info["indices"], info["translation"])
+            if key in seen:
+                raise ValueError("duplicate_periodic_bond")
+            seen.add(key)
+        except ValueError as exc:
+            errors[label] = str(exc)
+        else:
+            rows.append(row)
+            records.append(info)
+    suffixes = ("up", "down") if source["method"]["ISPIN"] == 2 else ("unpolarized",)
+    metrics = ["i" + kind, kind + "_at_ef"]
+    if "bond_window_ev" in spec:
+        metrics.append(kind + "_window")
+    values, missing = {}, {}
+    for metric in metrics:
+        for spin in suffixes:
+            key = f"{metric}.{spin}"
+            column = [row[key] for row in rows if key in row]
+            issues = errors | {
+                member["label"]: member["feature_issues"][key]
+                for member in records if key in member.get("feature_issues", {})
+            }
+            for stat, reduce in (("mean", fmean), ("std", pstdev)):
+                name = f"bond_set.{key}.{stat}"
+                if len(column) == len(labels):
+                    values[name] = reduce(column)
+                else:
+                    missing[name] = "bond_set_incomplete:" + ",".join(
+                        f"{label}={reason}" for label, reason in sorted(issues.items())
+                    )
+    return values, {"members": records, "errors": errors, "feature_issues": missing}
 
 
 def verify_grid_structure(structure, source):
@@ -426,9 +494,14 @@ def check_static_evidence(root, directory, source, evidence, components, increme
 
 
 CHARGE_DIPOLE = "charge_difference.dipole_normal"
+CHARGE_SIDE_UNITS = {
+    f"charge_difference.{quantity}.{side}": unit
+    for quantity, unit in (("charge", "e"), ("dipole_normal", "e*angstrom"))
+    for side in ("lower", "upper")
+}
 
 
-def charge_dipole(profile, structure, surface, limit, neutral):
+def charge_dipole(profile, structure, surface, options, neutral):
     """First moment of physical charge difference on a declared slab branch."""
     import numpy as np
 
@@ -449,8 +522,26 @@ def charge_dipole(profile, structure, surface, limit, neutral):
         reason = "dipole_requires_neutral_charge_difference"
     elif n < 3:
         reason = "dipole_grid_too_coarse"
-    elif clearance < surface["clearance_angstrom"] - 1e-8 or cut_density > limit:
+    elif (
+        clearance < surface["clearance_angstrom"] - 1e-8
+        or cut_density > options["cut_density_max_e_per_angstrom3"]
+    ):
         reason = "dipole_cut_not_in_vacuum"
+    split = options.get("side_split_fraction")
+    side_features = {}
+    if split is not None:
+        lower = position < split
+        for side, mask in (("lower", lower), ("upper", ~lower)):
+            has_planes = bool(mask.any())
+            side_features.update({
+                f"charge_difference.charge.{side}": (
+                    -float(profile[mask].sum()) / n if has_planes else None
+                ),
+                f"charge_difference.dipole_normal.{side}": (
+                    -float(profile[mask] @ position[mask]) * height / n
+                    if has_planes and not reason else None
+                ),
+            })
     return {
         "value": None if reason else -float(np.mean(profile * position)) * height,
         "unit": "e*angstrom",
@@ -460,6 +551,7 @@ def charge_dipole(profile, structure, surface, limit, neutral):
         "cut_density_e_per_angstrom3": cut_density,
         "ion_clearance_angstrom": clearance,
         "convention": "negative first moment of VASP electron population difference",
+        **({"side_split_fraction": split, "side_features": side_features} if split is not None else {}),
     }
 
 
@@ -519,9 +611,10 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None):
             meta["planar_average_e_per_angstrom3"] = (profile / structure.volume).tolist()
         if dipole is not None:
             meta["dipole"] = charge_dipole(
-                profile, structure, spec["surface"], dipole["cut_density_max_e_per_angstrom3"], neutral
+                profile, structure, spec["surface"], dipole, neutral
             )
             extra_values[CHARGE_DIPOLE] = meta["dipole"]["value"]
+            extra_values.update(meta["dipole"].get("side_features", {}))
         if neutral is False:
             return {**extra_values, **{site + ".chgdiff": None for site in sites}}, meta
         samples = samples / structure.volume
@@ -574,9 +667,10 @@ def resampled_site_grid(path, src, sites, component, tolerance, spec):
         if dipole := spec.get("charge_dipole"):
             meta["dipole"] = charge_dipole(
                 data.mean(axis=(0, 1)), obj.structure, spec["surface"],
-                dipole["cut_density_max_e_per_angstrom3"], meta["neutral"],
+                dipole, meta["neutral"],
             )
             extra_values[CHARGE_DIPOLE] = meta["dipole"]["value"]
+            extra_values.update(meta["dipole"].get("side_features", {}))
         if meta["neutral"] is False:
             return {**extra_values, **{site + ".chgdiff": None for site in sites}}, meta
         data = data / obj.structure.volume
@@ -601,7 +695,8 @@ def component_result(directory, component, digests, context, stamps):
     if component == "locpot":
         values, details["platforms"] = slab(path, src, spec, sites)
     elif component in ("cohp", "coop"):
-        values, details[component] = bond(directory, src, spec, sites, component)
+        assess = bond_set if "bond_labels" in spec else bond
+        values, details[component] = assess(directory, src, spec, sites, component)
     elif component in ("elf", "chgdiff"):
         values, details[component] = site_grid(
             path, src, sites, component, spec.get("neutrality_tolerance_e"), spec
@@ -691,6 +786,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         ):
             raise ValueError("charge_dipole_requires_grid_surface_and_neutrality_tolerance")
         register(CHARGE_DIPOLE, "chgdiff", "e*angstrom")
+        if "side_split_fraction" in config["charge_dipole"]:
+            for name, unit in CHARGE_SIDE_UNITS.items():
+                register(name, "chgdiff", unit)
     if "locpot" in components:
         for side in ("lower", "upper"):
             register("work_function." + side, "locpot", "eV")
@@ -736,6 +834,14 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     register(
                         kind + "_window." + spin, kind, "eV" if kind == "cohp" else "dimensionless"
                     )
+    if any("bond_labels" in item for item in config["files"].values()):
+        for name, unit in list(units.items()):
+            if feature_source[name] in {"cohp", "coop"}:
+                for stat in ("mean", "std"):
+                    register(f"bond_set.{name}.{stat}", feature_source[name], unit)
+                if all("bond_labels" in item for item in config["files"].values()):
+                    units.pop(name)
+                    feature_source.pop(name)
     audit = {}
     hits = 0
 
@@ -915,8 +1021,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     "locpot": ("windows", "max_range_ev", "surface", "local_potential"),
                     "chgdiff": ("neutrality_tolerance_e", "grid_policy", "grid_profiles", "charge_dipole"),
                     "bader": ("valence_e",),
-                    "cohp": ("bond_label",),
-                    "coop": ("bond_label",),
+                    "cohp": ("bond_label", "bond_labels"),
+                    "coop": ("bond_label", "bond_labels"),
                 }.get(component, ())
                 params = config if component in ("locpot", "chgdiff") else spec
                 subset = {k: params[k] for k in inputs if k in params}
@@ -974,7 +1080,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 values, extra = json.loads(
-                    cache.get(["companion.v10", component, before, context], compute)
+                    cache.get(["companion.v12", component, before, context], compute)
                     if cache
                     else compute()
                 )
@@ -1081,10 +1187,14 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
         for feature in units:
             if row.setdefault(feature, None) is None:
                 blockers.append("missing_features")
-                if feature == CHARGE_DIPOLE:
+                if feature.startswith("charge_difference.dipole_normal"):
                     dipole_reason = audit[key].get("chgdiff", {}).get("dipole", {}).get("reason")
                     if dipole_reason:
                         cells[feature] = dipole_reason
+                component = feature_source[feature]
+                feature_issue = audit[key].get(component, {}).get("feature_issues", {}).get(feature)
+                if feature_issue:
+                    cells[feature] = feature_issue
                 cells.setdefault(
                     feature,
                     audit[key].get("vacuum_issues", {}).get(
