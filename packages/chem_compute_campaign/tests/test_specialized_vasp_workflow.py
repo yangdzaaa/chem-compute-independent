@@ -774,15 +774,16 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
             assert review("preflight", **settings)["blockers"] == ["convergence_values_must_increase"]
 
         coupled_check = {**coupled_args, "axis_checks": {
-            "encut": {"values": [400, 500, 600], "tolerance": .001},
-            "vacuum": {"values": [12, 15, 18], "tolerance": .001, "max_additional_values": 0},
+            axis: {"values": values, "tolerance": .001} for axis, values in axes.items()
         }}
+        coupled_check["axis_checks"]["layers"]["vacuum_angstrom"] = 15
+        coupled_check["axis_checks"]["vacuum"]["max_additional_values"] = 0
         assert review("preflight", **coupled_check)["missing_steps"] == []
         corner.write_text(corner_fixture)
         (corner.parent / "INCAR").write_text("ENCUT=500\n")
-        for axis in ("encut", "vacuum"):
+        for axis in axes:
             shutil.copytree(tmp_path / axis, coupled_root / axis)
-        whole = review("acceptance", **coupled_check)
+        whole = review("acceptance", **coupled_check, reuse_observations=True)
         assert whole["status"] == "ok", whole["blockers"]
         assert whole["axis_checks"]["vacuum"]["details"]["recommended_value"] == 12
         assert whole["axis_checks"]["vacuum"]["details"]["refinement"]["max_additional_values"] == 0
@@ -791,11 +792,20 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         missing.unlink()
         partial = review("acceptance", **coupled_check, reuse_observations=True)
         assert partial["missing_steps"] == ["vacuum"]
+        assert all(partial["axis_checks"][axis]["replay"]["hits"] == 3 for axis in axes if axis != "vacuum")
         assert partial["axis_checks"]["vacuum"]["details"]["recovery"] == {
             "planned_values": [15], "required_artifact_sets": 1,
         }
         missing.write_bytes(lost)
         assert review("acceptance", **coupled_check, reuse_observations=True)["status"] == "ok"
+        vacuum_tail = coupled_root / "vacuum/point-002/vasprun.xml"
+        original_vacuum_tail = vacuum_tail.read_text()
+        vacuum_tail.write_text(original_vacuum_tail.replace(">-12<", ">-12.2<"))
+        extended = review("acceptance", **coupled_check, reuse_observations=True)
+        assert extended["missing_steps"] == ["vacuum"]
+        assert extended["axis_checks"]["vacuum"]["details"]["status"] == "extend_series"
+        assert not extended["axis_checks"]["vacuum"]["details"]["refinement"]["fits_budget"]
+        vacuum_tail.write_text(original_vacuum_tail)
         digest_files = ("POSCAR", "INCAR", "KPOINTS", "POTCAR")
 
         def bind_inputs(directory, points):
@@ -1002,6 +1012,25 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
         assert [row["selected_ev_per_angstrom2"] for row in grid["temperature_rows"]] == pytest.approx(
             np.asarray([-.5, 0, .5]) / (2 * 5.43**2))
         assert grid["temperature_rows"][1]["selected_ev_per_angstrom2"] == grid["selected_ev_per_angstrom2"]
+        verified = review("acceptance", template=surface_example, **surface, reuse_observations=True)["free_energy"]
+        assert all(not row["reused"] for row in verified.pop("frequency_replay").values())
+        assert verified == grid
+        thermal_grid = dict(surface_thermal, temperatures_k=[250, 300, 350])
+        replayed = review("acceptance", **surface, free_energy=thermal_grid, reuse_observations=True)["free_energy"]
+        assert all(row == {"reused": True, "outcar_bytes_read": 0} for row in replayed["frequency_replay"].values())
+        assert replayed["temperature_rows"][1] == verified["temperature_rows"][1]
+        path = Path(surface["workdir"]) / "point-000-reference/vib/OUTCAR"
+        original = path.read_text()
+        path.write_text(original + "\n")
+        changed = review("acceptance", **surface, free_energy=thermal_grid, reuse_observations=True)["free_energy"]
+        assert changed["frequency_replay"]["scan"]["outcar_bytes_read"] == 0
+        assert changed["frequency_replay"]["reference"]["outcar_bytes_read"] == path.stat().st_size
+        path.unlink()
+        retry = review("acceptance", **surface, free_energy=thermal_grid, reuse_observations=True)
+        assert "free_energy:missing_frequency:reference" in retry["blockers"]
+        path.write_text(original)
+        recovered = review("acceptance", **surface, free_energy=thermal_grid, reuse_observations=True)
+        assert recovered["status"] == "ok" and recovered["free_energy"]["frequency_replay"]["scan"]["reused"]
         missing_reservoir = {key: value for key, value in surface_thermal.items()
                              if key != "reservoir_chemical_potentials_ev"}
         assert "free_energy:one_reservoir_composition_per_surface_temperature_required" in review(
