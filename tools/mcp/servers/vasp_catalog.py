@@ -211,6 +211,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "type": "boolean",
                         "description": "Local monitoring only. Resume complete lines in this process, sample the prefix on growth, retain 12 recent steps. Omit for full electronic history.",
                     },
+                    "if_observation_version": {
+                        "type": "string", "pattern": "^[a-f0-9]{64}$",
+                        "description": "For incremental reads, return change metadata only when this version is current.",
+                    },
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
                     "remote_fixture_mode": {"type": "string"},
@@ -229,6 +233,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "incremental": {
                         "type": "boolean",
                         "description": "Local monitoring only. Resume complete lines in this process, sample the prefix on growth, retain 12 recent steps. Omit for a complete SHA-256 scan.",
+                    },
+                    "if_observation_version": {
+                        "type": "string", "pattern": "^[a-f0-9]{64}$",
+                        "description": "For incremental reads, return change metadata only when this version is current.",
                     },
                     "max_bytes": {"type": "integer"},
                     "backend": {"type": "string"},

@@ -424,6 +424,7 @@ def outcar_collector(
         if history_limit:
             summary["aimd_temperature_count"] = temperatures
             summary["force_table_pending"] = forces.rows is not None
+            summary["first_force_block"] = forces.first
         summary.update(forces.result())
         if health is not None:
             summary["trajectory_health"] = health.result(forces, structure.parent, structure)

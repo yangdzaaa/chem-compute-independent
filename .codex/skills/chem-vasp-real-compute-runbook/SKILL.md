@@ -23,6 +23,12 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary` or `vasp_parse_oszicar` with `incremental=true`. Check `read_strategy`, pending lines and the latest complete frame. Prefix checks are sampled on growth and history is bounded to 12 steps. Use full verified parsing for qualification. To collect a new snapshot via `remote_transfer_get`, set `incremental=true` and optionally pass `previous_local_path` under the allowed local root. Use a new destination with the same filename. Check `snapshot_current` and source changes before interpreting the result.
 
+```json mcp=vasp_parse_outcar_summary case=local_progress
+{"server":"vasp","tool":"vasp_parse_outcar_summary","arguments":{"path":"/path/to/OUTCAR","incremental":true}}
+```
+
+Keep `observation_version` per path. Supply it as `if_observation_version` on the next call and reuse the preceding metrics when `not_modified=true`. Local router batches accept up to 100 items per call, each with its own path and version. Use the same stdio session for cursor reuse across batches. A new process or eviction starts a fresh parse. Inspect `first_force_block`, `force_history`, `executed_optimization_settings`, and `electronic_cycles` within the reported segment. A partial final line or force block remains pending until it is complete. Recover replaced or truncated files through the bound task and recheck the new observation.
+
 For a single input check call `vasp_validate_input_set` with `compact=true` and the planned `expected_kpoints` including mesh, centering and shift. Read `input_settings` for INCAR, geometry constraints, observed mesh and POTCAR evidence. The remote check requests only four inputs and uses a POTCAR symbol proxy. Verify actual running parameters separately in OUTCAR.
 
 Use `chem_compute_project_*` or the applicable domain tool first for every VASP operation, including read-only probes. For an unfamiliar domain tool, inspect its live schema through `chem_compute_list_tools` and invoke it through `chem_compute_call_tool`. Refresh discovery on schema errors or profile changes. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
