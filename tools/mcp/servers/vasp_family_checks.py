@@ -236,27 +236,57 @@ def _charge_envelope(rows, scan, refs):
                 correction_verified=False)
 
 
-def _static_comparison(rows):
+def _static_comparison(rows, axes=None):
     import hashlib
 
     from servers.vasp_output_routes import truthy
 
     reference = None
     energies = {}
+    magnetic_rows = {}
+    axis_vectors = []
     for row in rows:
         root = Path(row["workdir"])
         tags = parse_incar(root / "INCAR")
         details = row["details"]
-        observed = details.get("effective_settings", {})
+        observed = dict(details.get("effective_settings", {}))
         if int(tags.get("NSW", "0")) != 0 or "EFERMI_REF" in tags:
             raise ValueError("fixed_charge_static_runs_required")
         if "EFIELD" in tags and not truthy(tags.get("LDIPOL")):
             raise ValueError("field_requires_dipole_correction_for_comparison")
         seed = tags.pop("MAGMOM", None)
         tags.pop("SYSTEM", None)
+        if axes:
+            import numpy as np
+
+            if not truthy(tags.get("LSORBIT")) or not seed:
+                raise ValueError("mae_requires_soc_and_explicit_spin_seed")
+            vector = np.asarray([float(v) for v in tags.pop("SAXIS", "").split()])
+            if vector.shape != (3,) or not np.isfinite(vector).all() or np.linalg.norm(vector) == 0:
+                raise ValueError("mae_requires_explicit_finite_spin_axis")
+            vector /= np.linalg.norm(vector)
+            if any(abs(np.dot(vector, prior)) > 1 - 1e-8 for prior in axis_vectors):
+                raise ValueError("duplicate_mae_spin_axis")
+            axis_vectors.append(vector)
+            if row["mode"] != "preflight":
+                if "SAXIS" not in observed:
+                    raise ValueError("mae_executed_spin_axis_unavailable:" + row["label"])
+                observed.pop("SAXIS")
+                moment = details["final_magnetization"]
+                values = moment["spinor_moment_mu_b"]
+                norm = math.hypot(*values)
+                if norm < axes["minimum_moment_mu_b"]:
+                    raise ValueError("mae_final_moment_too_small:" + row["label"])
+                angle = math.degrees(math.atan2(math.hypot(*values[:2]), abs(values[2])))
+                if angle > axes["maximum_axis_deviation_deg"]:
+                    raise ValueError("mae_final_moment_off_requested_axis:" + row["label"])
+                magnetic_rows[row["label"]] = {
+                    **moment, "requested_axis_cartesian": vector.tolist(),
+                    "moment_magnitude_mu_b": norm, "axis_deviation_deg": angle,
+                }
         hashes = [hashlib.sha256((root / name).read_bytes()).hexdigest()
                   for name in ("POSCAR", "KPOINTS", "POTCAR")]
-        signature = tags, hashes, observed
+        signature = tags, hashes, observed, seed if axes else None
         if reference is not None and signature != reference:
             raise ValueError("static_settings_or_geometry_mismatch:" + row["label"])
         reference = signature
@@ -271,9 +301,14 @@ def _static_comparison(rows):
         raise ValueError("two_static_runs_required")
     if not energies:
         return dict(status="preflight")
+    if axes:
+        norms = [value["moment_magnitude_mu_b"] for value in magnetic_rows.values()]
+        if (max(norms) - min(norms)) / max(norms) > axes["maximum_relative_moment_difference"]:
+            raise ValueError("mae_moment_magnitudes_incomparable")
     minimum = min(energies.values())
     return dict(status="review", energy_kind="TOTEN", final_spin_identity_verified=False,
-                relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()})
+                relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()},
+                **({"magnetic_axis_review": magnetic_rows, "scope": "net moment axis and magnitude only"} if axes else {}))
 
 
 def _family_cache(request):
@@ -281,7 +316,12 @@ def _family_cache(request):
     import os
     from importlib.metadata import version
 
-    from chem_compute_vasp import calculation_analysis, text_output
+    from chem_compute_vasp import (
+        aimd_trajectory,
+        calculation_analysis,
+        magnetic_observation,
+        text_output,
+    )
 
     if not request.get("reuse_observations") or not os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT"):
         return None
@@ -297,6 +337,7 @@ def _family_cache(request):
             return None
         digest = hashlib.sha256()
         for source in (Path(__file__), Path(calculation_analysis.__file__), Path(text_output.__file__),
+                       Path(magnetic_observation.__file__), Path(aimd_trajectory.__file__),
                        *(Path(__file__).with_name(name) for name in (
                            "vasp_output_routes.py", "vasp_convergence.py", "vasp_input_checks.py",
                            "vasp_incar_profiles.py", "vasp_input_contracts.py"))):
@@ -340,6 +381,9 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
         shared = dict(arguments)
         scan = shared.pop("charge_scan", None)
         compare = shared.pop("compare_static", False)
+        axes = shared.get("compare_magnetic_axes")
+        if axes and (normalize_task_family(shared["task_family"]) != "soc_magnetism" or compare):
+            raise ValueError("magnetic_axes_require_soc_series_without_compare_static")
         if scan and (shared["task_family"] != "defect" or "formation" not in shared
                      or set(scan["states"]) != set(shared["series_directories"])):
             raise ValueError("charge_scan_requires_matching_defect_formation_series")
@@ -388,9 +432,9 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                 batch["charge_envelope"] = _charge_envelope(rows, scan, shared["formation"])
             except (KeyError, ValueError, TypeError) as exc:
                 batch.update(status="needs_attention", blockers=[str(exc)])
-        if compare and not retry:
+        if (compare or axes) and not retry:
             try:
-                batch["comparison"] = _static_comparison(rows)
+                batch["comparison"] = _static_comparison(rows, axes)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 batch.update(status="needs_attention", blockers=[str(exc)])
         return batch
@@ -554,6 +598,14 @@ def vasp_family_result(
     if (mode != "preflight" and family in SPECIAL_METHODS | {"soc_magnetism", "phonon", "hybrid", "defect"}
             and (workdir / "OUTCAR").is_file()):
         _compare_method_settings(workdir / "OUTCAR", incar, result)
+        if family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
+            from chem_compute_vasp.magnetic_observation import final_spinor_moment
+
+            try:
+                result["details"]["final_magnetization"] = final_spinor_moment(
+                    out, ions=summary["nions"] or 0, expected_sha256=summary["source_sha256"])
+            except ValueError as exc:
+                result["blockers"].append(str(exc))
         if family == "defect":
             details["outcar_sha256"] = summary["source_sha256"]
             details["correction_verified"] = False

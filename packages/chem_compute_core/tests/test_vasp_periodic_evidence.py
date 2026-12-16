@@ -444,6 +444,51 @@ def test_method_compare_stdio(tmp_path, route, family, tags):
     assert run()["retry"] == ["1"]
 
 
+def test_soc_axis_comparison_requires_final_moment_orientation(tmp_path, route):
+    def tables(moments):
+        return "\n".join(
+            f"magnetization ({axis})\n# of ion s p d tot\n1 0 0 {moment} {moment}\n"
+            f"tot 0 0 {moment} {moment}\n"
+            for axis, moment in zip("xyz", moments, strict=True)
+        )
+
+    def write_axis(path, axis, energy, moments):
+        tags = f"ENCUT=400\nEDIFF=1E-5\nLSORBIT=T\nSAXIS={axis}\nMAGMOM=0 0 1\n"
+        (path / "INCAR").write_text(tags)
+        (path / "OUTCAR").write_text(
+            tags + "NIONS = 1\nNELECT = 1\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+            + f"free energy TOTEN = {energy} eV\n" + tables(moments)
+            + "General timing and accounting informations\n")
+
+    for label, axis, energy in (("x", "1 0 0", -5), ("z", "0 0 1", -5.01)):
+        path = tmp_path / label
+        write_minimal_vasp_input_set(path)
+        write_axis(path, axis, energy, (0.02, 0.00, 1.0))
+
+    def run():
+        return route("vasp_task_family_check", tmp_path, task_family="soc_magnetism",
+                     series_directories=["x", "z"], compare_magnetic_axes={
+                         "minimum_moment_mu_b": 0.5,
+                         "maximum_axis_deviation_deg": 5,
+                         "maximum_relative_moment_difference": 0.1,
+                     })
+
+    result = run()
+    assert result["status"] == "ok", result
+    comparison = result["comparison"]
+    assert comparison["relative_mev_per_cell"] == pytest.approx({"x": 10, "z": 0})
+    assert comparison["magnetic_axis_review"]["x"]["requested_axis_cartesian"] == [1, 0, 0]
+    assert comparison["magnetic_axis_review"]["x"]["axis_deviation_deg"] == pytest.approx(1.1457628)
+    write_axis(path, "0 0 1", -5.01, (0.3, 0.00, 1.0))
+    assert run()["blockers"] == ["mae_final_moment_off_requested_axis:z"]
+    write_axis(path, "0 0 1", -5.01, (0, 0, 1))
+    out = path / "OUTCAR"
+    out.write_text(out.read_text().replace("tot 0 0 1 1", "tot 0 0 0 0"))
+    result = run()
+    assert result["retry"] == ["z"]
+    assert "complete_final_magnetization_tables_required" in result["rows"][1]["blockers"]
+
+
 def test_water_final_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     pot = tmp_path / "POTCAR"

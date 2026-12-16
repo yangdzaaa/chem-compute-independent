@@ -344,6 +344,16 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "type": "boolean",
                         "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
                     },
+                    "compare_magnetic_axes": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "SOC series_directories. Compare same-method TOTEN by distinct SAXIS after verifying final spinor-frame net moments.",
+                        "properties": {
+                            "minimum_moment_mu_b": {"type": "number", "exclusiveMinimum": 0},
+                            "maximum_axis_deviation_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 45},
+                            "maximum_relative_moment_difference": {"type": "number", "minimum": 0, "maximum": 1},
+                        },
+                        "required": ["minimum_moment_mu_b", "maximum_axis_deviation_deg", "maximum_relative_moment_difference"],
+                    },
                     "charge_scan": {
                         "type": "object", "additionalProperties": False,
                         "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",
