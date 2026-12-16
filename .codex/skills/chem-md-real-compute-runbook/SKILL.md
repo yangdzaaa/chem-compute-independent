@@ -328,6 +328,21 @@ Velocity-derived temperature uses Cartesian lab-frame velocities and the declare
 
 Use `frozen_atoms` with zero-based indices when computing kinetic energy from the remaining atoms. The supplied DOF must fit the active atoms. Velocity-based NVE drift is fitted within contiguous blocks of the same velocity origin. Enable `pressure_tensor_statistics` for the six compression-positive components of minus the Cauchy stress, in GPa. Compare the observation count and `source_counts` with the analyzed frame count to identify missing tensor evidence and mixed sources.
 
+Use `uncertainty_block_frames` for a conditional standard error and 95% Student t interval for the selected observable. Use a stationary, uniform-cadence production window and compare several block lengths against the estimated correlation time. Each block has the same number of observations. Gaps, missing records and velocity origin changes end the current block. Partial blocks are counted and excluded. Check the number of complete blocks and the returned applicability status before relying on the interval. [Flyvbjerg and Petersen, 1989](https://doi.org/10.1063/1.457480)
+
+```json mcp=md_analysis_aimd case=pressure-block-uncertainty
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "analyze", "store_path": "pressure-blocks.db",
+    "options": {
+      "ensemble": "NPT", "observable": "reported_thermodynamic_pressure_gpa",
+      "uncertainty_block_frames": 4
+    }
+  }
+}
+```
+
 ```json mcp=md_analysis_aimd case=nve-pressure-tensor
 {
   "project_root": "/absolute/project",
@@ -416,6 +431,29 @@ This example previews a second batch after binding the first. Replace the projec
 
 Set the physical spacing, frame limit and export byte budget for the intended sampling window. Use `local_environment` and `minimum_environment_distance_angstrom` when novelty relative to accepted labels matters. Feedback excludes accepted and previously proposed steps in the pinned mother trajectory. Use `retry_steps` for unaccepted proposals and check `retry_evidence` for the pinned rejection reason, missing label or unknown prior outcome. Correct the specific label artifact or use the existing split for that mother trajectory before binding again. Review `unavailable_steps` when a requested retry or accepted anchor is missing.
 
+Use caller-supplied `force_disagreement` to rank retry steps by eV/Å scores computed on the same geometry and atom order. Provide the reference for the score calculation. Spacing from accepted anchors and the new batch still applies. The ranked score guides sampling and provides no DFT error estimate on its own.
+
+```json mcp=md_analysis_aimd case=feedback-disagreement
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "select", "store_path": "run.db", "destination": "selected-3",
+    "options": {"minimum_spacing_fs": 1, "per_stratum": 2, "max_frames": 2},
+    "feedback": {
+      "selection_manifest_path": "selected-2/manifest.json",
+      "selection_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "training_manifest_path": "training-2/manifest.json",
+      "training_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "split": "train", "retry_steps": [4],
+      "force_disagreement": {
+        "source_ref": "ensemble-force-compare-v1",
+        "scores": [{"step": 4, "score_ev_per_angstrom": 0.25}]
+      }
+    }
+  }
+}
+```
+
 Use `pair_event` with two zero-based atom indices, entry and exit distance thresholds, and a time window in fs. Crossings and context stay inside contiguous observed blocks. Review the bracket steps and the integer lattice image added to the second atom. This is a geometric event filter for rare-frame selection. Kinetic or mechanistic interpretation requires separate evidence.
 
 ```json mcp=md_analysis_aimd case=pair-neighborhood
@@ -436,7 +474,29 @@ Use `pair_event` with two zero-based atom indices, entry and exit distance thres
 
 Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bond or persistent proton reassignment. Coadsorption measures both listed adsorbates against the same site. The hydrogen-bond filter uses the donor–acceptor distance and D–H–A angle in one periodic image arrangement. Transfer detection uses the declared interface oxygen and hydrogen sets. Supply a minimum time between events and inspect the before, entry, confirmation and selected source references.
 
-Use `interface_event_witnesses` when a primary event requires earlier confirmations of other kinds. Each witness shares the requested number of primary atoms, lies inside `lookback_fs`, and comes from the same contiguous observation block. The event carries each matched witness and its periodic images. Set `include_event_background=true` to place frames outside confirmed event windows in separate strata and share the same physical spacing and frame budget. The result describes a geometric sequence. A causal interpretation requires separate evidence.
+Use `interface_event_witnesses` when a primary event requires earlier confirmations of other kinds. Each witness shares the requested number of primary atoms, lies inside `lookback_fs`, and comes from the same contiguous observation block. The event carries each matched witness and its periodic images. Set `include_event_background=true` to place frames outside confirmed event windows in separate strata and share the same physical spacing and frame budget. The selected strata represent the sampling design. Their counts cannot estimate equilibrium populations. A causal interpretation requires separate evidence.
+
+`dissociation` takes the departing atom followed by its original coordination centers. It requires a prior observation within the entry distance of any nominated center and persistent separation from all centers past the exit distance. Verify the site list and periodic images. An event-derived selection pins the trajectory source manifest that established its context. If that evidence changes, regenerate the selection before binding or feedback.
+
+For static relabelling, `static_geometry_format="vasp"` publishes POSCAR-format geometries with original atom order. `"cp2k"` publishes Cartesian XYZ in Å and includes the cell and boundary conditions in the manifest. Use the original geometry and an explicit method for the static calculation. Resolve the functional, basis or pseudopotentials, charge, spin and electronic convergence separately.
+
+```json mcp=md_analysis_aimd case=dissociation-static-geometry
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "select", "store_path": "dissociation.db", "destination": "dissociation-static",
+    "options": {
+      "minimum_spacing_fs": 1, "max_frames": 2, "include_event_background": true,
+      "static_geometry_format": "vasp",
+      "interface_event": {
+        "kind": "dissociation", "atoms": [0, 1, 2], "enter_angstrom": 0.8,
+        "leave_angstrom": 1.4, "persistence_frames": 2, "minimum_event_separation_fs": 3,
+        "before_fs": 1, "after_fs": 1
+      }
+    }
+  }
+}
+```
 
 ```json mcp=md_analysis_aimd case=compound-interface-event
 {
@@ -552,7 +612,7 @@ For subsequent repairs, pin the latest manifest. Its inherited `reused_labels` e
 }
 ```
 
-For a carry-forward operation, replace the previous manifest digest and list the accepted IDs in the pinned selection. An empty `labels` list opens zero DFT caches. Use `require_stress_tensor` when training requires all six stress components. A scalar pressure record leaves tensor stress missing. Read the EXTXYZ at each returned path using its binding and verify the file digest before merging the labels into a training set.
+For a carry-forward operation, replace the previous manifest digest and list the accepted IDs in the pinned selection. An empty `labels` list opens zero DFT caches. Use `require_stress_tensor` when training requires all six stress components. A scalar pressure record leaves tensor stress missing. When independently verified reference stress is available for a new label, supply `expected_stress` in tensile-positive eV/Å³ with the component order and absolute tolerance from the schema. Read the EXTXYZ at each returned path using its binding and verify the file digest before merging the labels into a training set.
 
 ```json mcp=md_analysis_aimd case=single-label-repair
 {
@@ -564,7 +624,11 @@ For a carry-forward operation, replace the previous manifest digest and list the
     "method_ref": "vasp-pbe-v1", "energy_kind": "electronic_free_energy_ev",
     "labels": [{
       "frame_id": "0000000000000000000000000000000000000000000000000000000000000000",
-      "label_store_path": "label.db", "label_step": 1, "source_to_label_atom_index": [0]
+      "label_store_path": "label.db", "label_step": 1, "source_to_label_atom_index": [0],
+      "expected_stress": {
+        "tensor_ev_per_angstrom3": [-0.00624, -0.01248, -0.01872, -0.001872, -0.001248, -0.000624],
+        "absolute_tolerance_ev_per_angstrom3": 0.00001
+      }
     }],
     "mlp_backfill": {
       "split": "train", "energy_reference": "vasp-electronic-free-energy",

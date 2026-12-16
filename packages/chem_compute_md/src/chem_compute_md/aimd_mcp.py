@@ -118,6 +118,26 @@ class EventPage(BaseModel):
     limit: int = Field(default=8, ge=1, le=32)
 
 
+class ForceDisagreementScore(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    step: Step
+    score_ev_per_angstrom: float = Field(ge=0)
+
+
+class ForceDisagreement(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source_ref: Annotated[str, Field(min_length=1, max_length=256)]
+    scores: list[ForceDisagreementScore] = Field(min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def unique_steps(self) -> ForceDisagreement:
+        if len({item.step for item in self.scores}) != len(self.scores):
+            raise ValueError("force disagreement requires one score per retry step")
+        return self
+
+
 class SelectionFeedback(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -127,6 +147,9 @@ class SelectionFeedback(BaseModel):
     training_manifest_sha256: Digest
     split: Literal["train", "validation", "test"]
     retry_steps: list[Step] = Field(default_factory=list, max_length=128)
+    force_disagreement: ForceDisagreement | None = Field(
+        default=None, description="Caller-supplied force disagreement ranking for retry steps."
+    )
 
 
 class Select(EvidenceRequest):
@@ -157,6 +180,15 @@ class Label(Request, LabelLocation):
     detail: WireDetail = "summary"
 
 
+class StressCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    tensor_ev_per_angstrom3: list[float] = Field(
+        min_length=6, max_length=6, description="Tensile-positive xx, yy, zz, yz, xz, xy."
+    )
+    absolute_tolerance_ev_per_angstrom3: float = Field(gt=0)
+
+
 class BoundLabel(LabelLocation):
     label_store_path: PathText
     expected_artifact_sha256: Digest | None = None
@@ -165,6 +197,9 @@ class BoundLabel(LabelLocation):
         min_length=1,
         max_length=10,
         description="Exact role-to-SHA-256 mapping, including force and convergence side files.",
+    )
+    expected_stress: StressCheck | None = Field(
+        default=None, description="Optional independent per-component label stress check."
     )
 
 
@@ -312,7 +347,11 @@ def _load_pinned_manifest(paths, filename, sha256, kind):
 
 
 def _bind(paths, store, request, destination):
-    from .aimd_sampling_export import bind_aimd_dft_labels, selection_frame_identity
+    from .aimd_sampling_export import (
+        bind_aimd_dft_labels,
+        selection_frame_identity,
+        verify_aimd_event_evidence,
+    )
     from .aimd_trajectory import read_aimd_frame, trajectory_metadata, trajectory_snapshot
 
     manifest = _load_pinned_manifest(
@@ -333,11 +372,12 @@ def _bind(paths, store, request, destination):
             if not isinstance(previous, dict):
                 raise ValueError("previous MLP manifest lacks lineage")
     with trajectory_snapshot(store, check_source=paths.file) as connection:
+        segments = trajectory_metadata(connection, extent=False)["segments"]
+        verify_aimd_event_evidence(manifest, segments)
         for item in manifest["frames"]:
             expected = selection_frame_identity(read_aimd_frame(connection, item["step"]))
             if any(item.get(key) != value for key, value in expected.items()):
                 raise ValueError("selection_manifest_frame_does_not_match_store")
-        segments = trajectory_metadata(connection, extent=False)["segments"]
         manifest["source_segments"] = segments
         if manifest.get("trajectory_id") != segments[0]["source"].get("trajectory_id"):
             raise ValueError("selection_manifest_mother_trajectory_does_not_match_store")
@@ -487,9 +527,20 @@ def _bound_label(frame, item, energy_kind):
         mode == "unknown" and source_kind == "native_output"
     ):
         raise ValueError("DFT label requires verified single-point output")
-    return aimd_dft_label_from_frame(
+    label = aimd_dft_label_from_frame(
         frame, item.frame_id, energy_kind, item.source_to_label_atom_index
     )
+    if expected := item.expected_stress:
+        observed = label["stress_ev_per_angstrom3"]
+        if observed is None:
+            raise ValueError("expected label stress tensor is missing")
+        maximum_error = max(
+            abs(actual - target)
+            for actual, target in zip(observed, expected.tensor_ev_per_angstrom3, strict=True)
+        )
+        if maximum_error > expected.absolute_tolerance_ev_per_angstrom3:
+            raise ValueError("label stress disagrees with expected tensile-positive tensor")
+    return label
 
 
 def _response_summary(request, result):
@@ -521,6 +572,8 @@ def _response_summary(request, result):
                     "pair_event",
                     "interface_event",
                     "event_cohort",
+                    "static_geometry",
+                    "force_disagreement_ev_per_angstrom",
                 )
                 if key in item
             }
@@ -780,6 +833,7 @@ def _execute(operation, paths, store):
         ):
             raise ValueError("event_page requires an event filter and read-only selection options")
         feedback = None
+        retry_disagreement = None
         if operation.feedback is not None:
             spec = operation.feedback
             selection = _load_pinned_manifest(
@@ -791,6 +845,11 @@ def _execute(operation, paths, store):
             if training.get("selection_manifest_sha256") != spec.selection_manifest_sha256:
                 raise ValueError("training feedback must come from the pinned selection")
             feedback = (selection, training, spec.split, spec.retry_steps)
+            if scores := spec.force_disagreement:
+                retry_disagreement = dict(
+                    source_ref=scores.source_ref,
+                    scores={item.step: item.score_ev_per_angstrom for item in scores.scores},
+                )
         return export_aimd_frames(
             store,
             operation.options.model_dump(),
@@ -798,6 +857,7 @@ def _execute(operation, paths, store):
             check_source=paths.file,
             max_selection_atoms=MAX_SELECTION_ATOMS,
             feedback=feedback,
+            retry_disagreement=retry_disagreement,
             event_page=(page.offset, page.limit) if page is not None else None,
         )
     if isinstance(operation, Label):

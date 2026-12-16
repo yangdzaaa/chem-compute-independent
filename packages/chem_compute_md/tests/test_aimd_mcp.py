@@ -541,25 +541,35 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 ),
             )
             assert "accepted MLP frame source changed" in copied_bind["result"]["message"]
-            third = _ok(
-                await _call(
-                    client,
-                    project,
-                    "select",
-                    store_path="run.db",
-                    options=request["options"],
-                    feedback=dict(
-                        selection_manifest_path="selected-2/manifest.json",
-                        selection_manifest_sha256=second["manifest_sha256"],
-                        training_manifest_path="training-2/manifest.json",
-                        training_manifest_sha256=second_training["manifest_sha256"],
-                        split="train",
-                        retry_steps=[failed["step"]],
-                    ),
-                    destination="selected-3",
-                    execute=True,
-                )
+            retry = skill_example(
+                "chem-md-real-compute-runbook", TOOL, case="feedback-disagreement"
             )
+            retry["project_root"] = str(project)
+            retry_input = retry["request"]["feedback"]
+            retry_input.update(
+                selection_manifest_sha256=second["manifest_sha256"],
+                training_manifest_sha256=second_training["manifest_sha256"],
+                retry_steps=[failed["step"]],
+            )
+            score = retry_input["force_disagreement"]["scores"][0]
+
+            async def submit_retry():
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=retry),
+                    )
+                ).structuredContent
+
+            score["step"] = successful["step"]
+            denied = await submit_retry()
+            assert "scores require explicit retry steps" in denied["result"]["message"]
+            assert not (project / "selected-3").exists()
+            score["step"] = failed["step"]
+            third = _ok(await submit_retry())
+            assert third["feedback"]["force_disagreement"]["unit"] == "eV/angstrom"
+            scored = next(row for row in third["frames"] if row["step"] == failed["step"])
+            assert scored["force_disagreement_ev_per_angstrom"] == 0.25
             assert third["feedback"]["selected_retry_steps"] == [failed["step"]]
             assert third["feedback"]["retry_evidence"] == [
                 dict(
@@ -661,6 +671,20 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             assert "reused binding artifact hash differs" in bad_reuse["result"]["message"]
             assert not (project / "single-label-repair").exists()
             original.write_text(contents)
+            stress_check = payload["labels"][0]["expected_stress"]
+            tensile = stress_check["tensor_ev_per_angstrom3"]
+            stress_check["tensor_ev_per_angstrom3"] = [-component for component in tensile]
+            repair_example["execute"] = False
+            payload["destination"] = None
+            bad_stress = await repair_one()
+            assert bad_stress["status"] == "partial"
+            assert bad_stress["result"]["accepted_count"] == 0
+            assert (
+                "expected tensile-positive tensor" in bad_stress["result"]["rejected"][0]["reason"]
+            )
+            stress_check["tensor_ev_per_angstrom3"] = tensile
+            repair_example["execute"] = True
+            payload["destination"] = "single-label-repair"
             repaired = _ok(await repair_one())
             assert repaired["label_stores_read"] == 1
             assert repaired["accepted_count"] == len(repaired["reused_labels"]) == 1
@@ -2315,6 +2339,212 @@ def test_aimd_compound_event_and_background_keep_periodic_source_identity(tmp_pa
                 options=three_signals, expected_evidence_sha256=transferred["evidence_sha256"]
             )
             assert "evidence changed" in stale["result"]["message"]
+
+    asyncio.run(run())
+
+
+def test_block_pressure_uncertainty_matches_independent_block_means(tmp_path):
+    from math import sqrt
+    from statistics import stdev
+
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    xyz = project / "pressure.xyz"
+    pressure = project / "pressure.csv"
+    _cp2k(xyz, range(26))
+    pressure.write_text(
+        "step,time_fs,pressure\n"
+        + "".join(f"{step},{step},{step // 4 + 1}\n" for step in range(26))
+    )
+    spec = _segment(
+        xyz,
+        last=25,
+        pressure_path=pressure.name,
+        pressure_kind="thermodynamic",
+        pressure_unit="GPa",
+    )
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="pressure-block-uncertainty")
+    example["project_root"] = str(project)
+
+    async def run():
+        async with _router(project) as client:
+            servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
+            schema = await client.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+            )
+            assert (
+                "uncertainty_block_frames"
+                in schema.structuredContent["tools"][0]["inputSchema"]["$defs"]["SamplingOptions"][
+                    "properties"
+                ]
+            )
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="pressure-blocks.db",
+                    execute=True,
+                    segments=[spec],
+                )
+            )
+
+            async def analyze(**options):
+                args = example | {
+                    "request": example["request"]
+                    | {"options": example["request"]["options"] | options}
+                }
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=args),
+                    )
+                ).structuredContent
+
+            small = _ok(await analyze(last_step=7))["sampling"]["uncertainty"]
+            assert small["status"] == "insufficient_complete_blocks"
+            assert small["standard_error"] is None
+            data = _ok(await analyze())["sampling"]["uncertainty"]
+            assert data["complete_blocks"] == 6
+            assert data["discarded_observations"] == 2
+            assert data["mean"] == pytest.approx(3.5)
+            expected = stdev(range(1, 7)) / sqrt(6)
+            assert data["standard_error"] == pytest.approx(expected)
+            assert data["interval_95"] == pytest.approx(
+                [3.5 - 2.5705818366 * expected, 3.5 + 2.5705818366 * expected]
+            )
+
+    asyncio.run(run())
+
+
+def test_dissociation_and_static_geometry_share_periodic_atom_mapping(tmp_path):
+    import numpy as np
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    source, tail = project / "contact.xyz", project / "separate.xyz"
+
+    def frame(native, x):
+        return f"3\ni={native}, time={native}, E=-2\nH {x} 0 0\nPt 0.4 0 0\nCu 5.5 0 0\n"
+
+    source.write_text("".join(frame(step, x) for step, x in enumerate([5.95, 5.8, 5.7, 5.6])))
+    tail.write_text("".join(frame(step, x) for step, x in enumerate([5.6, 3, 3.2, 3.1, 3.4])))
+    first = _segment(source, last=3, trajectory_id="static-example")
+    second = _segment(tail, last=4, trajectory_id="static-example", step_offset=3, time_offset_fs=3)
+    example = skill_example(
+        "chem-md-real-compute-runbook", TOOL, case="dissociation-static-geometry"
+    )
+    example["project_root"] = str(project)
+
+    async def run():
+        async with _router(project) as client:
+            assert (
+                "md-analysis"
+                in (
+                    await client.call_tool("chem_compute_list_servers", {"compact": True})
+                ).structuredContent["servers"]
+            )
+            catalog = await client.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+            )
+            assert (
+                "static_geometry_format"
+                in catalog.structuredContent["tools"][0]["inputSchema"]["$defs"][
+                    "SelectionOptions"
+                ]["properties"]
+            )
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="dissociation.db",
+                    execute=True,
+                    segments=[first, second],
+                )
+            )
+
+            async def select(destination, options):
+                args = example | {
+                    "request": example["request"] | {"destination": destination, "options": options}
+                }
+                return (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=args),
+                    )
+                ).structuredContent
+
+            options = example["request"]["options"]
+            bad = await select("bad", options | {"max_export_bytes": 100})
+            assert "export_byte_budget_exceeded" in bad["result"]["message"]
+            assert not (project / "bad").exists()
+            selected = _ok(await select("dissociation-static", options))
+            assert selected["interface_event_count"] == 1
+            ready = json.loads(Path(selected["manifest_path"]).read_text())
+            for item in ready["frames"]:
+                paths = project / "dissociation-static"
+                file = item["static_geometry"]["filename"]
+                atoms = read(paths / file, format="vasp")
+                reference = read(paths / item["filename"], format="extxyz")
+                assert atoms.get_chemical_symbols() == reference.get_chemical_symbols()
+                assert atoms.positions == pytest.approx(reference.positions)
+                assert atoms.cell.array == pytest.approx(reference.cell.array)
+            event = next(
+                item["interface_event"] for item in ready["frames"] if "interface_event" in item
+            )
+            assert event["before_source"]["step"] == 3
+            assert event["confirmation_source"]["segment"] == 1
+            assert event["step"] == 5
+            assert event["pair_atoms"] == [[0, 1], [0, 2]]
+            tail.write_text(tail.read_text().replace("H 3.2", "H 5.5"))
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="dissociation.db",
+                    execute=True,
+                    replace_changed_suffix=True,
+                    start_segment=1,
+                    segments=[second],
+                )
+            )
+            refused = await _call(
+                client,
+                project,
+                "bind",
+                store_path="dissociation.db",
+                selection_manifest_path="dissociation-static/manifest.json",
+                selection_manifest_sha256=selected["manifest_sha256"],
+                method_ref="pbe",
+                energy_kind="potential_ev",
+                labels=[
+                    dict(
+                        frame_id=ready["frames"][0]["frame_id"],
+                        label_step=0,
+                        source_to_label_atom_index=[0, 1, 2],
+                        label_store_path="absent.db",
+                    )
+                ],
+            )
+            assert "selection event evidence changed" in refused["result"]["message"]
+            new = _ok(await select("refreshed", options | {"static_geometry_format": "cp2k"}))
+            assert all(
+                item["static_geometry"]["required_run_type"] == "ENERGY_FORCE"
+                for item in new["frames"]
+            )
+            rebuilt = json.loads(Path(new["manifest_path"]).read_text())
+            for item in rebuilt["frames"]:
+                prepared = item["static_geometry"]
+                atoms = read(project / "refreshed" / prepared["filename"], format="xyz")
+                assert atoms.get_chemical_symbols() == item["geometry"]["symbols"]
+                assert atoms.positions == pytest.approx(
+                    np.asarray(item["geometry"]["positions_angstrom"])
+                )
+                assert prepared["cell_angstrom"] == item["geometry"]["cell_angstrom"]
 
     asyncio.run(run())
 

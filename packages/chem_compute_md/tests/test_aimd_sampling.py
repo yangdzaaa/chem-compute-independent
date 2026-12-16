@@ -235,6 +235,29 @@ def test_event_context_preserves_float_endpoints_and_rejects_other_blocks():
     assert event_at(events, times, 0.5, 4, 0.2, 0.2) is None
 
 
+def test_dense_event_context_matches_window_scan_with_duplicate_times():
+    events = [
+        dict(step=step, time_fs=step * 0.125, block=step // 50, atom=atom)
+        for step in range(300)
+        for atom in range(2)
+    ]
+    times = [event["time_fs"] for event in events]
+    for index in range(1, 1200, 7):
+        time = index / 32
+        for block in (int(time * 8) // 50, 1):
+            for before, after in ((2, 0.125), (0.03125, 12), (40, 40)):
+                expected = min(
+                    (
+                        event
+                        for event in events
+                        if event["block"] == block and -before <= time - event["time_fs"] <= after
+                    ),
+                    key=lambda event: (abs(time - event["time_fs"]), event["step"]),
+                    default=None,
+                )
+                assert event_at(events, times, time, block, before, after) == expected
+
+
 def test_clip_manifest_deduplicates_overlapping_events_and_omits_unbracketed_gap(tmp_path):
     steps = [0, 1, 2, 3, 4, 5, 6, 8, 9]
     separations = [2.4, 0.2, 0.2, 2.4, 2.4, 2.4, 0.2, 0.2, 2.4]
