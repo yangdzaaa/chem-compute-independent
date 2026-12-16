@@ -192,6 +192,8 @@ def _with_energy_parents(child, by_id, results):
             or not prediction.get("analysis_id")
         ):
             raise ValueError("molecular_dependency_requires_one_verified_report")
+        if by_id[source].get("system_ref") != child.get("system_ref"):
+            raise ValueError("molecular_dependency_system_mismatch")
         binding = dict(
             binding,
             report=original["molecular"],
@@ -462,6 +464,8 @@ def replay(task, invoke):
                 "_parent_digests", {}
             ):
                 raise ValueError("spatial_bridge_requires_a_passing_mean_field_dependency")
+            if child.get("system_ref") != by_id[source].get("system_ref"):
+                raise ValueError("spatial_bridge_system_mismatch")
             handoff, evidence = bind_spatial(child, results[source]["required_followups"][0])
             attempts += 1
             response = invoke({"task": dict(child, handoff=handoff)})

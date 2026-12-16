@@ -179,6 +179,147 @@ def test_competing_forward_and_reverse_incidence_for_two_site_counts():
             assert sum(report["outcomes"].values()) == 128
             assert report["channels"][1]["paths"][0]["direction"] == "reverse"
         assert results[1] > results[0]
+        args = deepcopy(initial)
+        specimen = args["task"]["handoff"]
+        model = specimen["document"]
+        model.update(seeds=list(range(128)), equilibration_s=0.2, end_time_s=1.2)
+        model["site_types"]["A"].append("trap")
+        model["rules"].append(
+            dict(
+                id="trap",
+                roles=[dict(site_type="A", before="*", after="trap")],
+                rate=dict(
+                    mode="supplied",
+                    forward_s_inv=1.0,
+                    reverse_s_inv=0.0,
+                    unit="s^-1",
+                    source="analytic",
+                    evidence_kind="synthetic",
+                ),
+            )
+        )
+        specimen["options"].update(stop_time_s=0.05, include_checkpoint=True)
+        interrupted = call_mcp_tool(process, tool, args, 6)
+        partial = interrupted["required_followups"][0]
+        unseen = partial["windows"]["production"]["competition"]
+        assert unseen["nonabsorbed_start"]["risk_set_at_start"] is None
+        assert not any(
+            "cumulative_incidence_given_nonabsorbed_start" in c for c in unseen["channels"]
+        )
+        specimen["options"].pop("stop_time_s")
+        specimen["checkpoint"] = partial["checkpoint"]
+        recovered = call_mcp_tool(process, tool, args, 7)["required_followups"][0]
+        comparison = recovered["windows"]["production"]["competition"]
+        conditional = comparison["nonabsorbed_start"]
+        assert 0 < conditional["excluded_prior_absorptions"] < 128
+        assert conditional["risk_set_at_start"] == (
+            comparison["risk_set_at_start"] - conditional["excluded_prior_absorptions"]
+        )
+        for j, channel in enumerate(comparison["channels"]):
+            cohort = channel["cumulative_incidence"][-1]
+            active = channel["cumulative_incidence_given_nonabsorbed_start"][-1]
+            assert cohort["hits"] == active["hits"]
+            assert active["probability"] == active["hits"] / conditional["risk_set_at_start"]
+            assert active["probability"] == pytest.approx((2 - j) * -expm1(-4) / 4, abs=0.14)
+        del specimen["checkpoint"]
+        direct = call_mcp_tool(process, tool, args, 8)["required_followups"][0]
+        assert direct["windows"] == recovered["windows"]
+        assert direct["checkpoint"] == recovered["checkpoint"]
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def test_two_site_types_local_spectator_matches_independent_ctmc():
+    from copy import deepcopy
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_adsorption")
+    handoff = args["task"]["handoff"]
+    doc = handoff["document"]
+    patterns = [
+        ("top", (2.0, 0.5), (1.0, 2.0)),
+        ("bridge", (0.2, 0.8), (2.0, 0.8)),
+    ]
+    detail = "replicas"
+    doc.update(
+        lattice=dict(
+            mode="periodic",
+            source="independent top and bridge sites",
+            shape=[8],
+            periodic=[True],
+            basis=[dict(id=site, site_type=site, initial="*") for site, *_ in patterns],
+            bonds=[dict(basis=["top", "bridge"], offset=[0], kind="nearest")],
+        ),
+        site_types={site: ["*", "p", "q"] for site, *_ in patterns},
+        rules=[
+            dict(
+                id=f"{site}_{state}",
+                roles=[dict(site_type=site, before="*", after=state)],
+                rate=dict(
+                    mode="supplied",
+                    forward_s_inv=k,
+                    reverse_s_inv=r,
+                    unit="s^-1",
+                    source="analytical",
+                    evidence_kind="synthetic",
+                ),
+            )
+            for site, forwards, reverses in patterns
+            for state, k, r in zip(("p", "q"), forwards, reverses, strict=True)
+        ],
+        seeds=list(range(101, 117)),
+        equilibration_s=15.0,
+        end_time_s=90.0,
+        production_blocks=5,
+        track_exposure=[],
+    )
+    handoff["options"] = dict(
+        event_budget=10000,
+        detail=detail,
+        diagnostics=dict(
+            local_flux=[
+                dict(
+                    channel=dict(rule_id="top_p", direction="forward"),
+                    neighbor=dict(site_type="bridge", state="q", edge_kind="nearest"),
+                )
+            ]
+        ),
+    )
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        listing = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=tool, detail="full"),
+            3,
+        )
+        assert listing["tools"][0]["inputSchema"]
+        for size in (8, 32):
+            case = deepcopy(args)
+            changed = case["task"]["handoff"]
+            changed["document"]["lattice"]["shape"] = [size]
+            response = call_mcp_tool(process, tool, case, 4 + size)
+            assert response["status"] == "ok", response
+            window = response["required_followups"][0]["windows"]["production"]
+            coverages = {
+                (row["site_type"], row["state"]): row["mean"] for row in window["coverage"]
+            }
+            for site, f, r in patterns:
+                p, q = f[0] / r[0], f[1] / r[1]
+                total = 1 + p + q
+                assert [coverages[site, s] for s in ("*", "p", "q")] == pytest.approx(
+                    [1 / total, p / total, q / total], abs=0.025
+                )
+            (spectator,) = window["local_flux"]
+            assert spectator["fraction_of_directional_events"] == pytest.approx(1 / 2.1, abs=0.03)
+            assert spectator["production_block_correlation"]["paired_block_count"] == 16 * 5
+            assert (
+                sum(sum(row["matched_events"]) for row in spectator["replica_blocks"])
+                == spectator["matched_events"]
+            )
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)

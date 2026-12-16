@@ -16,22 +16,16 @@ def _same(left, right):
 
 def bind_spatial(item, prediction):
     binding = item["spatial_from_task"]
-    if set(binding) != {"task_id", "frame_ref", "site_particle_ids", "mapping_ref"}:
-        raise ValueError("spatial_bridge_requires_explicit_frame_and_particle_mapping")
     source = prediction.get("md_source") or {}
     periodic = prediction.get("periodic_state") or {}
     frame = periodic.get("observation", {}).get("frame_ref")
+    mapping = binding.get("mapping_ref")
     if (
         prediction.get("type") != "open_mass_action"
-        or not source.get("input_identity_checked")
-        or not source.get("joint_blocks")
-        or not all(row["coordinates_verified"] for row in source["joint_blocks"])
-        or not frame
-        or binding["frame_ref"] != frame
-        or not isinstance(binding["mapping_ref"], str)
-        or not binding["mapping_ref"].strip()
+        or not isinstance(mapping, str)
+        or not mapping.strip()
     ):
-        raise ValueError("spatial_bridge_requires_bound_MD_coordinates_and_periodic_frame")
+        raise ValueError("spatial_bridge_requires_open_prediction_and_mapping_ref")
     handoff = item["handoff"]
     if handoff.get("model") != "lattice_kmc":
         raise ValueError("spatial_bridge_requires_lattice_kmc_child")
@@ -40,20 +34,53 @@ def bind_spatial(item, prediction):
     if set(context) != {"site_type_pools", "evidence_kind"}:
         raise ValueError("spatial_bridge_supplies_network_document_and_source")
     lattice = document["lattice"]
-    if lattice["mode"] != "explicit" or lattice["source"] != frame:
-        raise ValueError("spatial_bridge_requires_explicit_lattice_at_selected_frame")
+    if lattice["mode"] != "explicit":
+        raise ValueError("spatial_bridge_requires_explicit_lattice")
     sites = lattice["sites"]
-    particles = binding["site_particle_ids"]
-    md = (source.get("replicas") or [source])[0]
-    surface = {md["particle_ids"][i] for i in md["surface"]} & set(periodic["particle_ids"])
-    if (
-        len(sites) != len(particles)
-        or {site["id"] for site in sites} != particles.keys()
-        or any(type(i) is not int for i in particles.values())
-        or len(set(particles.values())) != len(particles)
-        or not set(particles.values()) <= surface
-    ):
-        raise ValueError("spatial_site_particle_mapping_mismatch")
+    if set(binding) == {"task_id", "mapping_ref", "products"}:
+        products = binding["products"]
+        if (
+            source
+            or periodic
+            or context["evidence_kind"] != "synthetic"
+            or lattice["source"] != mapping
+            or not isinstance(products, list)
+            or not products
+            or not all(
+                isinstance(name, str) and name in prediction["reservoir_activities"]
+                for name in products
+            )
+            or len(set(products)) != len(products)
+        ):
+            raise ValueError(
+                "synthetic_spatial_mapping_requires_explicit_lattice_and_reservoir_products"
+            )
+        particles = {}
+    else:
+        if set(binding) != {"task_id", "frame_ref", "site_particle_ids", "mapping_ref"}:
+            raise ValueError("spatial_bridge_requires_explicit_frame_and_particle_mapping")
+        if (
+            not source.get("input_identity_checked")
+            or not source.get("joint_blocks")
+            or not all(row["coordinates_verified"] for row in source["joint_blocks"])
+            or not frame
+            or binding["frame_ref"] != frame
+        ):
+            raise ValueError("spatial_bridge_requires_bound_MD_coordinates_and_periodic_frame")
+        if lattice["source"] != frame:
+            raise ValueError("spatial_bridge_requires_explicit_lattice_at_selected_frame")
+        particles = binding["site_particle_ids"]
+        md = (source.get("replicas") or [source])[0]
+        surface = {md["particle_ids"][i] for i in md["surface"]} & set(periodic["particle_ids"])
+        if (
+            len(sites) != len(particles)
+            or {site["id"] for site in sites} != particles.keys()
+            or any(type(i) is not int for i in particles.values())
+            or len(set(particles.values())) != len(particles)
+            or not set(particles.values()) <= surface
+        ):
+            raise ValueError("spatial_site_particle_mapping_mismatch")
+        products = prediction["local_activity"]["products"]
     pool_counts = Counter(context["site_type_pools"][site["site_type"]] for site in sites)
     initial_counts = Counter(site["initial"] for site in sites)
     size = len(sites)
@@ -83,7 +110,6 @@ def bind_spatial(item, prediction):
     if not 0 <= start < end or not _same(end, prediction["time_s"]):
         raise ValueError("spatial_bridge_requires_matching_time_window")
     window, resolution = window_production(prediction, start)
-    products = prediction["local_activity"]["products"]
     network = resolved_open_network(prediction)
     mapped = dict(document, network=dict(context, document=network, source=binding["mapping_ref"]))
     evidence = dict(
@@ -98,12 +124,12 @@ def bind_spatial(item, prediction):
         ),
         products=products,
         mean_field_window_selectivity=net_product_selectivity(window, products, resolution),
-        joint_exposure=prediction["joint_exposure_observation"],
+        joint_exposure=prediction.get("joint_exposure_observation"),
         md_profile_refs=[
             dict(seed=row.get("seed"), profile_sha256=row["profile_sha256"])
-            for row in (source.get("replicas") or [source])
+            for row in ((source.get("replicas") or [source]) if source else [])
         ],
-        periodic_outcar_sha256=periodic["observation"]["outcar_sha256"],
+        periodic_outcar_sha256=periodic["observation"]["outcar_sha256"] if periodic else None,
         neb_qualifications={
             row["ts"]: row["neb_evidence"]["qualification_id"]
             for row in prediction["rates"]
@@ -118,6 +144,12 @@ def bind_spatial(item, prediction):
             None,
         ),
     )
+    if not source:
+        evidence["geometry_basis"] = "caller_synthetic_sites"
+    if molecular := prediction.get("molecular_thermal"):
+        evidence["molecular_source"] = {
+            key: molecular[key] for key in ("analysis_id", "sha256", "conditions", "alignment_ref")
+        }
     if "fit_evidence" in prediction:
         evidence["mean_field_fit_evidence"] = prediction["fit_evidence"]
         uncertainty = prediction["fit_evidence"].get("forward_uncertainty", {})
@@ -248,7 +280,7 @@ def compare_bootstrap_conditions(parents, options=None):
         index = fit["bootstrap_index"]
         condition = fit["condition_id"]
         design = comparison["spatial_design_sha256"]
-        source = fit["problem_sha256"], fit["task_id"]
+        source = fit["problem_sha256"], fit["task_id"], fit.get("experiment_design")
         if condition_sources.setdefault(condition, source) != source:
             raise ValueError("paired_spatial_draw_condition_design_index_or_seed_mismatch")
         signature = (
@@ -286,6 +318,7 @@ def compare_bootstrap_conditions(parents, options=None):
                 observed["origin"],
                 observed["start_s"],
                 observed["end_s"],
+                "nonabsorbed_start" in observed,
                 sorted(
                     (name, [(path["rule_id"], path["direction"]) for path in row["paths"]])
                     for name, row in entries.items()
@@ -303,6 +336,8 @@ def compare_bootstrap_conditions(parents, options=None):
                 risk_set_at_start=observed["risk_set_at_start"],
                 channels={name: entries[name] for name in channels},
             )
+            if "nonabsorbed_start" in observed:
+                competition["nonabsorbed_start"] = observed["nonabsorbed_start"]
         draws[index] = (
             key,
             [comparison["mean_field_flux_per_site_s"][name] for name in products],
@@ -367,19 +402,31 @@ def compare_bootstrap_conditions(parents, options=None):
             if any(value is None for value in conditional_cov):
                 report["joint_variance"] = dict(status="requires_paired_replica_fluxes")
             else:
-                observed_covariance = np.atleast_2d(np.cov(delta.T, ddof=1))
                 noise_covariance = np.asarray(conditional_cov).mean(0)
-                remainder = observed_covariance - noise_covariance
-                scale = max(np.abs(observed_covariance).max(), np.abs(noise_covariance).max())
-                eigenvalues, vectors = np.linalg.eigh(remainder)
-                resolved = eigenvalues[0] >= -scale * 1e-10
-                if resolved and eigenvalues[0] < 0:
-                    remainder = (vectors * eigenvalues.clip(min=0.0)) @ vectors.T
+                observed, remainder = _noise_adjusted_covariance(delta, noise_covariance)
+                spatial_observed, spatial_remainder = _noise_adjusted_covariance(
+                    spatial, noise_covariance
+                )
                 report["joint_variance"] = dict(
-                    status="estimated" if resolved else "unresolved_below_simulation_noise",
-                    observed_difference_covariance_per_site_s2=observed_covariance.tolist(),
+                    status="estimated"
+                    if remainder is not None
+                    else "unresolved_below_simulation_noise",
+                    scope="between_parameter_draws",
+                    observed_difference_covariance_per_site_s2=observed.tolist(),
                     conditional_simulation_covariance_per_site_s2=noise_covariance.tolist(),
-                    estimated_parameter_covariance_per_site_s2=remainder.tolist() if resolved else None,
+                    estimated_parameter_covariance_per_site_s2=remainder.tolist()
+                    if remainder is not None
+                    else None,
+                    observed_spatial_flux_covariance_per_site_s2=spatial_observed.tolist(),
+                    spatial_flux_parameter_covariance_per_site_s2=spatial_remainder.tolist()
+                    if spatial_remainder is not None
+                    else None,
+                    selectivity=_selectivity_covariance(
+                        selection,
+                        report["paired_flux_uncertainty"],
+                        noise_covariance,
+                        spatial_remainder,
+                    ),
                 )
         if by_design:
             report["site_count"] = signature[-3]
@@ -401,6 +448,36 @@ def compare_bootstrap_conditions(parents, options=None):
         variance_scope="paired_draw_and_conditional_simulation_at_fixed_activity",
         **({"grouping": "condition_and_spatial_design"} if by_design else {}),
         **({"design_contrasts": _contrast_designs(comparables)} if contrast else {}),
+    )
+
+
+def _noise_adjusted_covariance(rows, noise):
+    observed = np.atleast_2d(np.cov(rows.T, ddof=1))
+    remainder = observed - noise
+    scale = max(np.abs(observed).max(), np.abs(noise).max())
+    eigenvalues, vectors = np.linalg.eigh(remainder)
+    if eigenvalues[0] < -scale * 1e-10:
+        return observed, None
+    if eigenvalues[0] < 0:
+        remainder = (vectors * eigenvalues.clip(min=0.0)) @ vectors.T
+    return observed, remainder
+
+
+def _selectivity_covariance(selection, ratios, noise, parameter):
+    if not ratios or any(row["status"] != "bounded" for row in ratios):
+        return dict(
+            status="unresolved_selectivity_denominator",
+            conditional_simulation_covariance=None,
+            parameter_covariance=None,
+        )
+    shares = np.array(list(selection["values"].values()))
+    gradient = (np.eye(len(shares)) - shares[:, None]) / selection["denominator_per_site_s"]
+    return dict(
+        status="first_order_at_mean_product_flux",
+        conditional_simulation_covariance=(gradient @ noise @ gradient.T).tolist(),
+        parameter_covariance=(gradient @ parameter @ gradient.T).tolist()
+        if parameter is not None
+        else None,
     )
 
 

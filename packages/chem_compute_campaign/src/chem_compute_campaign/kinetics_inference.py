@@ -1237,6 +1237,7 @@ def _assess_holdout(prepared, ids, parameters, values, budget, units, *, prefix=
     return dict(
         status="partial" if failed else "complete",
         conditions=rows,
+        condition_metrics={row["condition_id"]: row.get("metrics") for row in rows},
         metrics=_metrics(residuals),
         failed_or_unresolved_conditions=failed,
     )

@@ -26,6 +26,7 @@ class Competition(Input):
         Name, EventChannel | Annotated[list[EventChannel], Field(min_length=1, max_length=16)]
     ] = Field(min_length=2, max_length=16)
     origin: Literal["trajectory", "window"] = "trajectory"
+    condition_on_nonabsorbed_start: bool = False
 
 
 class NeighborState(Input):
@@ -64,14 +65,12 @@ class DiagnosticHistory(Input):
 
 def diagnostic_digest(model, options):
     normalized = model.model_dump(mode="json")
-    return digest(
-        normalized
-        if options is None
-        else {
-            "model": normalized,
-            "diagnostics": options.model_dump(mode="json"),
-        }
+    if options is None:
+        return digest(normalized)
+    diagnostics = options.model_dump(
+        mode="json", exclude={"competition": {"condition_on_nonabsorbed_start"}}
     )
+    return digest({"model": normalized, "diagnostics": diagnostics})
 
 
 def local_flux_report(
@@ -319,6 +318,15 @@ def _earliest(hits):
     return min((hit for hit in hits if hit is not None), key=lambda hit: hit.time_s, default=None)
 
 
+def _incidence(elapsed, hits, risk, enabled):
+    return dict(
+        elapsed_s=elapsed,
+        hits=hits,
+        probability=hits / risk,
+        ci95=list(_binomial_interval(hits, risk)) if risk > 1 and enabled else None,
+    )
+
+
 def competition_report(
     definition, records, metadata, sampling, index, compiled, prepared, *, details=False
 ):
@@ -364,6 +372,18 @@ def competition_report(
             for record, observation in zip(records, observations, strict=True)
         )
     risk = None if unknown_at_start else len(records) - counts["prior_hit"]
+    conditional_risk = None
+    if definition.condition_on_nonabsorbed_start:
+        already_absorbed = sum(
+            row["status"] == "absorbed_without_hit" and row["time_s"] <= start
+            for row in observations
+        )
+        unresolved_start = sum(
+            record.time_s < start and row["status"] == "incomplete"
+            for record, row in zip(records, observations, strict=True)
+        )
+        if not unresolved_start:
+            conditional_risk = len(records) - counts["prior_hit"] - already_absorbed
     result = {
         "origin": definition.origin,
         "start_s": start,
@@ -380,6 +400,12 @@ def competition_report(
             for name, group in sorted(definition.channels.items())
         ],
     }
+    if definition.condition_on_nonabsorbed_start:
+        result["nonabsorbed_start"] = dict(
+            excluded_prior_absorptions=already_absorbed,
+            unresolved_replicas=unresolved_start,
+            risk_set_at_start=conditional_risk,
+        )
     first_in_window = Counter(
         row.diagnostics.first[index].channel_index
         for row in records
@@ -415,19 +441,16 @@ def competition_report(
                 if row["status"] == "hit" and row["channel_index"] == column
             ]
             channel["cumulative_incidence"] = []
+            if conditional_risk:
+                channel["cumulative_incidence_given_nonabsorbed_start"] = []
             for fraction in (0.25, 0.5, 0.75, 1.0):
                 elapsed = (end - start) * fraction
                 hits = len(times) if fraction == 1 else sum(time < elapsed for time in times)
-                channel["cumulative_incidence"].append(
-                    {
-                        "elapsed_s": elapsed,
-                        "hits": hits,
-                        "probability": hits / risk,
-                        "ci95": list(_binomial_interval(hits, risk))
-                        if risk > 1 and enabled
-                        else None,
-                    }
-                )
+                channel["cumulative_incidence"].append(_incidence(elapsed, hits, risk, enabled))
+                if conditional_risk:
+                    channel["cumulative_incidence_given_nonabsorbed_start"].append(
+                        _incidence(elapsed, hits, conditional_risk, enabled)
+                    )
     if details:
         result["replicas"] = observations
     return result
