@@ -120,9 +120,14 @@ class OrcaProjectEngine(NativeProjectEngine):
         if base and base[1] != Path(name).stem:
             blockers.append("orca_base_must_match_input_stem")
         output_stem = Path(name).stem
-        for dependency in (output_stem + ".gbw", output_stem + ".hess"):
-            if dependency in contents:
-                blockers.append("orca_restart_dependency_conflicts_with_output:" + dependency)
+        staged_names = {dependency.casefold() for dependency in contents}
+        output_suffixes = [".out", ".gbw", ".hess"]
+        if audit["optimization_requested"] or audit["irc_requested"]:
+            output_suffixes.extend((".xyz", "_trj.xyz"))
+        for suffix in output_suffixes:
+            output = output_stem + suffix
+            if output.casefold() in staged_names:
+                blockers.append("orca_restart_dependency_conflicts_with_output:" + output)
         script = self.script({**arguments, "input_file": name}) if not configuration else None
         return {
             "blockers": list(dict.fromkeys(blockers)),

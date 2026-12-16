@@ -9,6 +9,27 @@ INPUT = b"! HF STO-3G Opt Freq\n%pal nprocs 2 end\n%maxcore 256\n* xyz 0 1\nH 0 
 RESOURCES = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test", "walltime": "00:05:00"}
 
 
+def test_geometry_dependency_cannot_double_as_an_orbital_restart():
+    inp = b'! HF STO-3G MOREAD Opt\n%moinp "START.coords"\n%maxcore 256\n* xyzfile 0 1 "start.coords"\n'
+    xyz = b"2\nhydrogen\nH 0 0 0\nH 0 0 .8\n"
+    args = {"resources": {**RESOURCES, "ntasks": 1}}
+    result = OrcaProjectEngine(None).check(
+        {"h2.inp": inp, "start.coords": xyz, "START.coords": b"gbw"}, args
+    )
+    assert "orca_geometry_dependency_has_conflicting_role" in result["blockers"]
+
+
+def test_geometry_dependency_cannot_be_collected_as_an_output():
+    inp = b'! HF STO-3G Opt\n%maxcore 256\n* xyzfile 0 1 "Start.XYZ"\n'
+    xyz = b"2\nhydrogen\nH 0 0 0\nH 0 0 0.8\n"
+    args = {"resources": {**RESOURCES, "ntasks": 1}}
+    engine = OrcaProjectEngine(None)
+    assert engine.check({"new.inp": inp, "Start.XYZ": xyz}, args)["can_submit"]
+    result = engine.check({"start.inp": inp, "Start.XYZ": xyz}, args)
+    assert "orca_restart_dependency_conflicts_with_output:start.xyz" in result["blockers"]
+    assert not result["can_submit"]
+
+
 def test_embedding_and_hessian_are_required_input_dependencies():
     inp = b'%pointcharges "env.pc"\n%geom InHess Read InHessName "old.hess" end\n' + INPUT.replace(
         b" Opt", b" CPCM(water) OptTS"

@@ -170,3 +170,155 @@ def test_batch_comparison_uses_explicit_line_pairs_and_matches_axis():
     assert not good["lines"][0]["within_limit"] and good["unpaired_right"] == [1]
     assert mismatch["reason"] == "spectral_kind_or_axis_mismatch"
     assert duplicate["reason"] == "spectral_line_pairs_must_be_one_to_one"
+
+
+def test_native_spectral_assignment_can_pin_both_source_revisions():
+    import hashlib
+    import json
+
+    from chem_compute_core.molecular_spectra import batch
+    from chem_compute_gaussian.scientific_reader import VERSION, read_scientific
+
+    wave = b"test wavefunction"
+    wave_sha = hashlib.sha256(wave).hexdigest()
+    native = json.dumps(dict(
+        schema_version="molecular.native.v1", status="analyzed", source_sha256=wave_sha,
+        analysis_id="test", family="reactivity",
+        result={"atoms": [{"sourceIndex": 1, "element": "H", "plus": 0.6}]},
+    )).encode()
+    native_sha = hashlib.sha256(native).hexdigest()
+    data = {"sample.log": GAUSS.encode(), "native.json": native, "sample.fchk": wave}
+
+    def read(path):
+        return data[path], hashlib.sha256(data[path]).hexdigest()
+
+    assignment = dict(result_path="native.json", result_sha256=native_sha, index=0, source_index=1)
+    source = dict(
+        engine="gaussian", path="sample.log", kind="uv_vis", method="B3LYP", basis="def2-SVP",
+        fwhm=0.1, wavefunction_path="sample.fchk", wavefunction_sha256=wave_sha,
+        assignment_evidence="explicit site assignment", native_assignments=[assignment],
+    )
+    sources = [source, dict(source, wavefunction_sha256="0" * 64),
+               dict(source, native_assignments=[dict(assignment, result_sha256="0" * 64)])]
+    a, b, c = batch({"sources": sources}, read, {"gaussian": (VERSION, read_scientific)})["rows"]
+    assert a["sticks"][0]["native_links"][0]["native_sha256"] == native_sha
+    assert b["reason"] == "native_assignment_wavefunction_revision_mismatch"
+    assert c["reason"] == "native_assignment_result_revision_mismatch"
+
+
+ORCA_UV = """Program Version 6.1.1
+ | 1> ! B3LYP def2-SVP TDDFT
+-----------------------------------------------------------------------------
+         ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS
+-----------------------------------------------------------------------------
+  Transition       Energy      Energy   Wavelength     fosc      T2
+                    (eV)        (cm-1)     (nm)                  (au**2)
+-----------------------------------------------------------------------------
+  0-1A -> 1-1A     3.0000      24196.6     413.28    0.123400    0.1000
+  0-1A -> 2-1A     4.0000      32262.2     309.96    0.000000    0.0000
+
+ SPIN ORBIT CORRECTED ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS
+ ****ORCA TERMINATED NORMALLY****
+"""
+
+
+def test_orca_dipole_table_keeps_its_columns_and_ignores_the_soc_title():
+    from chem_compute_core.molecular_spectra import transitions
+
+    rows = transitions(ORCA_UV.replace("\n", "\r\n"), False)
+    assert [row["f"] for row in rows] == [0.1234, 0.0]
+    assert [row["initial_state"] for row in rows] == ["0-1A", "0-1A"]
+    assert rows[0]["energy_ev"] == 3.0
+    with pytest.raises(ValueError, match="inconsistent_orca_transition_energy_columns"):
+        transitions(ORCA_UV.replace("32262.2", "32100.0"), False)
+    with pytest.raises(ValueError, match="ambiguous_roots"):
+        transitions(ORCA_UV.replace("0-1A -> 2-1A", "1-1A -> 2-1A"), False)
+    for reordered in (
+        ORCA_UV.replace("Wavelength     fosc", "fosc     Wavelength"),
+        ORCA_UV.replace("(eV)        (cm-1)", "(cm-1)        (eV)"),
+    ):
+        with pytest.raises(ValueError, match="unverified_absorption_columns"):
+            transitions(reordered, False)
+    legacy = """ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS
+    State Energy Wavelength fosc
+         (cm-1)   (nm)
+    1 24196.6 413.28 0.123400
+    2 32262.2 309.96 spin forbidden
+    """
+    assert transitions(legacy, False)[1]["strength_evidence"] == "printed_spin_forbidden"
+    with pytest.raises(ValueError, match="unverified_orca_transition_row"):
+        transitions(legacy.replace("spin forbidden", "missing"), False)
+
+
+def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from openpyxl import load_workbook
+
+    project = tmp_path / "project"
+    project.mkdir()
+    gaussian = (
+        "#p HF/STO-3G Freq\n SCF Done: E(RHF) = -1.0\n Frequencies -- 1250.0\n"
+        " IR Inten -- 2.5\n Normal termination of Gaussian\n"
+        "--Link1--\n SCF Done: E(RHF) = -1.2\n Frequencies -- 1500.0\n"
+    )
+    (project / "run.log").write_text(gaussian, encoding="utf-8")
+    (project / "run.out").write_text(ORCA_UV, encoding="utf-8")
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        },
+    )
+    tool = "visualization_molecular_analysis"
+    try:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "visualization" in servers["servers"]
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            {"server": "visualization", "tool": tool, "detail": "full"},
+            3,
+        )["tools"][0]["inputSchema"]
+        for number, skill in enumerate(("chem-orca", "chem-gaussian-real-compute-runbook"), 4):
+            request = skill_example(skill, tool)
+            assert (request["server"], request["tool"]) == ("visualization", tool)
+            arguments = request["arguments"]
+            assert arguments["operation"] == "spectra_batch"
+            arguments["project_root"] = str(project)
+            validate(arguments, schema)
+            response = call_mcp_tool(process, "chem_compute_call_tool", request, number)
+            assert response["handler_executed"]
+            document = response["result"]["result"]
+            row = document["rows"][0]
+            assert row["status"] == "available", row
+            if skill == "chem-orca":
+                assert row["sticks"][0]["initial_state"] == "0-1A"
+                assert row["sticks"][1]["weight"] == 0
+                receipt = document
+            else:
+                assert row["historical_segment"] and row["sticks"][0]["frequency_cm1"] == 1250
+                arguments["parameters"]["sources"][0].pop("segment_index")
+                response = call_mcp_tool(process, "chem_compute_call_tool", request, 6)
+                assert response["result"]["result"]["rows"][0]["status"] == "blocked"
+        exported = {
+            "project_root": str(project),
+            "operation": "export_data",
+            "document": receipt,
+            "format": "xlsx",
+            "output_path": "spectrum.xlsx",
+        }
+        validate(exported, schema)
+        call_mcp_tool(
+            process,
+            "chem_compute_call_tool",
+            dict(server="visualization", tool=tool, arguments=exported),
+            7,
+        )
+        rows = list(load_workbook(project / "spectrum.xlsx")["Sticks"].values)
+        assert rows[1][rows[0].index("initial_state")] == "0-1A"
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
