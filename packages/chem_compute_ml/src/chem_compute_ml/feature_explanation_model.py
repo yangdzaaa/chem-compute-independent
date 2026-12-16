@@ -237,7 +237,7 @@ def _match_predictions(records, rows, predictions, fold=None):
 
 
 def check_portable(
-    raw, batch, spec, reference, model, selected, bounds, expected, *, expected_pin=None
+    raw, batch, spec, reference, model, selected, bounds, expected, *, expected_pin=None, local=()
 ):
     """Replay the existing data-only format, cross-checking tree nodes and held predictions."""
     names = [column.name for column in batch.features]
@@ -301,11 +301,28 @@ def check_portable(
             query["datasets"] = [part["dataset"] for part in parts]
     replay = predict(query)
     _match_predictions(replay["predictions"], batch.rows, expected)
+    by_id = {row["sample_id"]: row["prediction"] for row in replay["predictions"]}
+    values_by_id = {row.sample_id: row.values for row in batch.rows}
+    for record in local:
+        sample_id = record["sample_id"]
+        path = portable_contributions(artifact["trees"], values_by_id[sample_id], by_id[sample_id])
+        original = [record["baseline"], *(record["contributions"][name] for name in names)]
+        reloaded = [path["baseline"], *path["contributions"]]
+        difference = max(abs(a - b) for a, b in zip(original, reloaded, strict=True))
+        if difference > record["additivity_tolerance"]:
+            raise ValueError(f"portable_local_contribution_drift: {sample_id}")
+        record["portable_replay"] = dict(
+            prediction=path["prediction"],
+            reconstructed=path["reconstructed"],
+            additivity_residual=path["additivity_residual"],
+            max_component_difference=difference,
+        )
     return dict(
         status="predictions_and_tree_structure_checked",
         artifact_sha256=pin,
         input="supplied_receipt" if supplied else "serialized_in_memory",
         rows=len(batch.rows),
+        local_paths_checked=len(local),
         format=native["format"],
         independently_pinned=expected_pin is not None,
         origin_authenticated=False,
@@ -332,6 +349,30 @@ def local_contributions(model, values, selected, prediction):
             current = child
     base /= len(model.estimators_)
     contributions /= len(model.estimators_)
+    return _check_additivity(base, contributions, prediction)
+
+
+def portable_contributions(trees, values, prediction):
+    """Attribute output using the validated portable nodes in original column coordinates."""
+    import numpy as np
+
+    row = np.asarray(values, dtype=np.float32)
+    contributions = np.zeros(len(row))
+    base = 0.0
+    for nodes in trees:
+        base += nodes[0][4]
+        current = 0
+        while nodes[current][0] != -1:
+            left, right, feature, threshold, parent = nodes[current]
+            child = left if float(row[feature]) <= threshold else right
+            contributions[feature] += nodes[child][4] - parent
+            current = child
+    return _check_additivity(base / len(trees), contributions / len(trees), prediction)
+
+
+def _check_additivity(base, contributions, prediction):
+    import numpy as np
+
     reconstructed = float(base + contributions.sum())
     residual = reconstructed - prediction
     tolerance = 1e-12 * max(1.0, abs(prediction), abs(base) + np.abs(contributions).sum())
