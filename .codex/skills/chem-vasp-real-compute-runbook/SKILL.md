@@ -130,6 +130,8 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
+For a convergence series, discover `chem_compute_research_orchestrate` and check `recipe_id="vasp.convergence-lifecycle.v1"` against the live schema. Preview the series before running. Hold other settings fixed and compare the chosen observable in its declared units against the study tolerance. If a member lacks verified outputs, recover that member before recommending a setting.
+
 For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
 
 ```json mcp=vasp_kpoints_plan

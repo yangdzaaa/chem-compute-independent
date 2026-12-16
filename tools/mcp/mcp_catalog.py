@@ -1457,7 +1457,7 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "The registered recipes are vasp.collect-analyze.v1, "
                 "vasp.structure-screening.v1, vasp.adsorbate-structure-screening.v1, "
                 "vasp.candidate-lifecycle.v1, vasp.adsorption-screening-lifecycle.v1, vasp.neb-lifecycle.v1, vasp.phonon-lifecycle.v1, "
-                "vasp.elastic-lifecycle.v1, vasp.defect-lifecycle.v1, gaussian.lifecycle.v1, "
+                "vasp.elastic-lifecycle.v1, vasp.defect-lifecycle.v1, vasp.convergence-lifecycle.v1, gaussian.lifecycle.v1, "
                 "md.gromacs-lifecycle.v1, and ml.random-forest-compute.v1. "
                 "Each recipe declares its own recipe_inputs, stage dependencies, and side-effect "
                 "levels; values bind through declarations and validated predecessor receipts. "

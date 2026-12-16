@@ -207,7 +207,11 @@ def test_concrete_materialization_binds_sources_runtime_and_complete_collection(
         "--nodes=1" in submit.input_bundle.command_preview
         and "--time=2" in submit.input_bundle.command_preview
     )
-    assert len(submit.input_bundle.file_manifest) == 8
+    assert sorted(f.relative_path for f in submit.input_bundle.file_manifest) == sorted(
+        ["POSCAR", "INCAR", "KPOINTS", "POTCAR", "POTCAR.manifest.json",
+         "candidate-state-inputs.json", "submit.sh"]
+    )
+    assert not (Path(c.publication["workdir"]) / "input-publication.json").exists()
     assert len(c.calls) == 1
     assert c.queue.get_task(c.spec.task_id).spec == c.spec
     assert before == {
@@ -254,14 +258,15 @@ def test_full_dispatch_drift_is_rejected_before_authority(materialization_case, 
         "KPOINTS",
         "POTCAR",
         "POTCAR.manifest.json",
-        "input-publication.json",
         "candidate-state-inputs.json",
         "submit.sh",
     ],
 )
 def test_every_published_and_script_byte_is_pinned(materialization_case, name):
     c = materialization_case
-    (Path(c.publication["workdir"]) / name).write_bytes(b"changed")
+    published_file = Path(c.publication["workdir"]) / name
+    assert published_file.is_file()
+    published_file.write_bytes(b"changed")
     with pytest.raises(RunnerSubmissionRejectedError):
         c.materializer.materialize_dispatch(c.request)
     assert not c.calls

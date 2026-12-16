@@ -141,6 +141,8 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 
 ## Recovery Rule
 
+For `remote_collect_gaussian_outputs`, check the returned artifacts and hashes. The default receipt is inline. Request `record_manifest=true` only when a separate file is needed. Missing `manifest_path` alone does not indicate a failed transfer.
+
 Before continuing a historical attempt, check its verified descendants and retain
 separate geometry and electronic-checkpoint parent identities. Reuse an accepted
 matching stage instead of repeating an old next-action entry. Normal termination

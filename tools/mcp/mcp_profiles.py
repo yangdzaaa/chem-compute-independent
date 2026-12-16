@@ -99,6 +99,7 @@ REGISTERED_RECIPE_IDS = (
     "vasp.phonon-lifecycle.v1",
     "vasp.elastic-lifecycle.v1",
     "vasp.defect-lifecycle.v1",
+    "vasp.convergence-lifecycle.v1",
     "vasp.adsorption-screening-lifecycle.v1",
 )
 
