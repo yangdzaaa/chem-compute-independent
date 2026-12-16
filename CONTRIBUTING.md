@@ -8,6 +8,18 @@
 2. 优先用现有测试复现，必要时补最小回归用例。核对现有实现和可复用库，保持跨包边界与科学默认值。
 3. 只改任务涉及的路径。科学功能应通过现有入口验证正常输入、异常或不完整证据及下游结果。操作方式变化时更新[相应指南](docs/README.md)。
 
+## MCP 与 Skill 同步验收
+
+新增或修改 MCP 功能时，以下五项一起验收。对已有入口的修复同样适用。
+
+1. 从用户要完成的科研操作复现问题，修改实现并覆盖正常和异常路径。优先打通现有入口。
+2. 从本次源码启动 MCP，通过 `chem_compute_list_servers` 和 `chem_compute_list_tools` 核对实际注册、工具发现、完整参数定义和返回行为。检查默认值、单位和限制是否与实现一致。接口未变时复验原定义，无需重复注册。
+3. 直接更新 `.codex/skills/` 下负责该操作的 Skill 或其已链接参考，写清适用目标、必要输入、最小调用、结果如何交给下一步。共用操作只写一处。参数细节由实时 schema 提供，示例不限定工具选择或执行顺序。
+4. 写清科学适用范围、证据与单位、可得和不可得的结论、缺证与失败的处理方式。让 Agent 在已有授权内按实际状态自主推进至结果交付。操作结果不明先对账，避免重复提交。只有确需新授权或关键判断时才询问。
+5. 在现有聚焦测试中用真实 MCP 协议执行新增或改动的示例。域工具经 `chem_compute_call_tool`，直接工具按发现结果调用。断言关键返回值、科学状态和下游使用，覆盖相关失败与恢复。使用隔离样本或授权预览，真实提交和科学资格须有各自证据。仅调用内部函数、查询 schema 或模拟成功不能替代示例实跑。
+
+可直接把示例参数写在 Skill 的 `json mcp=工具名` 围栏中，用现有 [skill_example](packages/chem_compute_core/tests/_mcp_test_helpers.py) 读入。测试显式选择允许的操作，避免从文档自动执行任意命令。参见 [VASP 域调用](packages/chem_compute_core/tests/test_mcp_lightweight_reads.py) 和 [kMC 直接调用与续算](packages/chem_compute_core/tests/test_kmc_router.py)。复用现有测试夹具提供项目路径和动态回执，不复制完整 schema 或另建任务规范。
+
 ## 本机验证
 
 使用仓库外的 Python 3.12 环境。以下以日常项目流程为例，按实际改动替换测试路径。
@@ -19,7 +31,7 @@ CHEM_COMPUTE_TEST_PYTHON="$PY" "$PY" tools/run_focused_tests.py packages/chem_co
 
 - PostgreSQL 集成回归使用 `~/.local/bin/chem-compute-test <测试路径>`，连接专用测试库。
 - 对改动的 Python 文件运行 `"$PY" -m ruff check <文件路径>`。涉及包边界或仓库契约时运行 `"$PY" tools/verify_repo_contracts.py`，同时遵循包级验证要求。
-- 仅改文档时核对本地链接、示例路径和 `git diff --check`。核对新文件时也检查暂存区差异。
+- 仅改文档时核对本地链接、示例路径和 `git diff --check`。改动 Skill 调用示例仍须通过 MCP 实跑。核对新文件时也检查暂存区差异。
 - 需要真实计算时，每项操作先用匹配的 Chem Compute MCP 工具。按[日常计算流程](docs/MCP_USAGE.md)和当前授权执行，证据写入仓库外的 `CHEM_COMPUTE_EVIDENCE_ROOT`。
 
 ## 交付

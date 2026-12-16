@@ -5,6 +5,39 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 # Reaction kinetics: MKM and kMC
 
+## Run and resume spatial kMC through MCP
+
+Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly with `{"task":{"task_family":"microkinetics","schema":"lattice_kmc"}}` for the current model and option definitions. The example below uses synthetic reversible adsorption on four independent sites. Its gate applies only to this fixture. Use the actual upstream gate and sourced rates for research.
+
+```json mcp=chem_compute_campaign_plan_followups
+{
+  "task": {
+    "task_id": "adsorption", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "lattice_kmc",
+      "document": {
+        "lattice": {"mode":"periodic","source":"synthetic chain","shape":[4],"periodic":[true],"bonds":[],
+                    "basis":[{"id":"a","site_type":"A","initial":"*"}]},
+        "site_types": {"A":["*","C"]},
+        "rules": [{"id":"adsorb","roles":[{"site_type":"A","before":"*","after":"C"}],
+                   "rate":{"mode":"supplied","forward_s_inv":2.0,"reverse_s_inv":1.0,"unit":"s^-1",
+                           "source":"test","evidence_kind":"synthetic","reservoir_change":{"C(g)":-1}}}],
+        "seeds": [1,3], "equilibration_s": 0.0, "end_time_s": 5.0
+      },
+      "options": {"event_budget":1}
+    }
+  }
+}
+```
+
+Expect `partial` after one event per replica. Withhold dependent predictions. Copy `required_followups[0].checkpoint` into `task.handoff.checkpoint`, keep the document and seeds unchanged and use `options.event_budget=1000` for the next call on this fixture. On `BLOCK`, inspect `caveats` and recover the matching document and checkpoint. Incompatible versions require a fresh run from the original inputs within the authorized budget. Never edit a digest or version to resume.
+
+After `ok`, check the prediction's `status`, production window, exposure and replica uncertainty. Here `complete` covers only the requested five seconds. Scientific qualification remains `not_evaluated`. A longer stationary window, independent sampling and physically justified rates are needed to infer catalytic performance.
+
+## Method references and other interfaces
+
+The names below refer to other software versions and workbench operations. Use live MCP discovery for callable names.
+
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill chem-reaction-kinetics`定位题号，按记录和版本复核。历史案例不代表当前计算。
 
 实际计算、读取任务和回收均遵循[项目 MCP 流程](../chem-real-compute-orchestration/SKILL.md)。下文及参考中的外部版本接口和 `repo:` 路径仅供方法对照，使用前核对当前工具和完整 schema。

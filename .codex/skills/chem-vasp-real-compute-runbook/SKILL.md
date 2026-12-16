@@ -130,6 +130,16 @@ Before handing an MLIP candidate to VASP, run `vasp_validate_input_set` on the e
 
 ## Local Modeling Tools
 
+For a slab with vacuum along the third lattice vector, check the live `vasp_kpoints_plan` schema and pass these arguments to `chem_compute_call_tool` to preview an explicit Gamma-centered grid.
+
+```json mcp=vasp_kpoints_plan
+{"server":"vasp","tool":"vasp_kpoints_plan","arguments":{"strategy":"gamma","mesh":[3,3,1],"shift":[0,0,0]}}
+```
+
+Require `result_status="ok"`, `result.mode="Gamma"`, the requested mesh and zero shift. This example uses dimensionless mesh counts and a fractional grid shift. Establish convergence for the actual cell and observable separately.
+
+For the prepared directory, call `vasp_validate_input_set` with `workdir` and `expected_kpoints`. Copy `mesh` and `shift` from the plan and set `centering` to its `mode`. Compare `input_settings.kpoints` with the plan. On `kpoints_expectation_mismatch`, check the generated KPOINTS and resolve the difference before staging. For an existing run compare OUTCAR before interpreting its results.
+
 The `vasp` domain catalog also exposes local modeling adapters before a
 VASP run is prepared. Discover their exact schemas through
 `chem_compute_list_tools` with `server="vasp"`.
