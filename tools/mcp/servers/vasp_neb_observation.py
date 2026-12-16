@@ -9,6 +9,7 @@ import os
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -672,6 +673,8 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
     if corrections := arguments.get("harmonic_correction"):
         try:
             result["harmonic_barriers"] = _neb_harmonic_barriers(result, corrections)
+            if "frequency_structures" in corrections:
+                _bind_frequency_structures(request, result, corrections["frequency_structures"])
             if "direction" in corrections:
                 try:
                     result["harmonic_barriers"]["direction"] = _direction(request, result, corrections)
@@ -686,6 +689,23 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
     return result
 
 
+def _bind_frequency_structures(request, result, locations):
+    peak = next(image for image in request.observation.images if image.image_id == result["transition_image_id"])
+    candidates = {"initial": request.observation.images[0], "transition": peak,
+                  "final": request.observation.images[-1]}
+    harmonic = result["harmonic_barriers"]
+    for state, image in candidates.items():
+        path = Path(locations[state])
+        if path.is_symlink() or not path.is_file() or image.structure is None:
+            raise ValueError("frequency_geometry_missing:" + state)
+        raw = path.read_bytes()
+        fingerprint = parse_neb_structure_fingerprint(raw.decode("utf-8"), source_file=image.structure.source_file)
+        if fingerprint != image.structure:
+            raise ValueError("frequency_geometry_mismatch:" + state)
+        harmonic["states"][state]["frequency_poscar_sha256"] = hashlib.sha256(raw).hexdigest()
+    harmonic["state_frequency_binding"] = "observed_frequency_poscar"
+
+
 def _direction(request, result, corrections):
     from io import StringIO
 
@@ -693,6 +713,7 @@ def _direction(request, result, corrections):
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.force_metrics import poscar_mask_text
+    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
 
     spec = corrections["direction"]
     geometries = []
@@ -711,6 +732,8 @@ def _direction(request, result, corrections):
                            or not np.allclose(geometries[0].cell, atoms.cell, rtol=0, atol=1e-6)):
             raise ValueError("direction_cell_or_species_mismatch")
         geometries.append(atoms)
+    for left, right in pairwise(geometries):
+        assert_periodic_atom_mapping(left.positions, right.positions, left.cell, left.numbers)
     peak = [im.image_id for im in request.observation.images].index(result["transition_image_id"])
     ts = geometries[peak]
     path = Path(corrections["transition_outcar"])
@@ -759,15 +782,12 @@ def _direction(request, result, corrections):
 
 def _parse_relaxation(out, digest, ts, check_frame):
     import numpy as np
-    from ase.geometry import get_distances
     from chem_compute_core.log_stream import scan_text_log
+    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
     from chem_compute_vasp.text_output import ElectronicCycleTracker, outcar_collector
-    from scipy.optimize import linear_sum_assignment
 
     collect_summary, snapshot = outcar_collector(out.parent / "POSCAR", history_limit=1)
     atom_count = len(ts)
-    groups = [ts.numbers == element for element in np.unique(ts.numbers)]
-    groups = [group for group in groups if group.sum() > 1]
     rows = []
     start = last = values = None
     initial = energy = None
@@ -787,13 +807,7 @@ def _parse_relaxation(out, digest, ts, check_frame):
         if last is None:
             start, initial = xyz.tolist(), energy
         else:
-            for group in groups:
-                _, distances = get_distances(last[group], xyz[group], cell=ts.cell, pbc=True)
-                indexed = distances.diagonal()
-                if np.any(indexed > distances.min(axis=1) + 1e-6):
-                    best = distances[linear_sum_assignment(distances)].sum()
-                    if best + 1e-6 < indexed.sum():
-                        raise ValueError("ambiguous_atom_mapping")
+            assert_periodic_atom_mapping(last, xyz, ts.cell, ts.numbers)
         last = xyz
         frames += 1
 
@@ -1021,6 +1035,9 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
                 blockers.append("endpoint_structure_mismatch:" + name)
             if endpoint["frequency_sha256"] != harmonic["states"][name]["outcar_sha256"]:
                 blockers.append("endpoint_frequency_mismatch:" + name)
+            if ("frequency_poscar_sha256" in endpoint
+                    and endpoint["frequency_poscar_sha256"] != harmonic["states"][name].get("frequency_poscar_sha256")):
+                blockers.append("endpoint_frequency_geometry_mismatch:" + name)
             if endpoint["conditions"]["temperature_k"] != harmonic["temperature_k"]:
                 blockers.append("endpoint_temperature_mismatch:" + name)
             if not math.isclose(endpoint["energy_ev"], result["absolute_energies_ev"][index], abs_tol=tolerance, rel_tol=0):

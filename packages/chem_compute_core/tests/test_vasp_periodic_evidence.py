@@ -191,6 +191,18 @@ def test_mesh_thermal_stdio(tmp_path, route):
     assert zero["helmholtz_ev"] == pytest.approx(3 * 0.0041356677, rel=1e-5)
     assert hot["helmholtz_ev"] < zero["helmholtz_ev"]
     assert hot["internal_energy_ev"] == pytest.approx(hot["helmholtz_ev"] + 300 * hot["entropy_ev_k"])
+    def pressured():
+        return route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0, 300],
+                     pressure_gpa=2)["mesh_review"]
+    assert pressured()["blockers"] == ["pressure_term_requires_mesh_primitive_lattice"]
+    path.write_text("lattice: [[4,0,0],[0,4,0],[0,0,4]]\n" + sample)
+    pressure = pressured()
+    assert pressure["primitive_volume_angstrom3"] == pytest.approx(64)
+    assert pressure["pv_ev"] == pytest.approx(128 / 160.2176634)
+    assert pressure["thermal_rows"][1]["helmholtz_plus_pv_ev"] == pytest.approx(
+        hot["helmholtz_ev"] + pressure["pv_ev"])
+    assert pressure["pressure_scope"] == "fixed_volume_no_volume_minimization"
+    path.write_text(sample)
     thermal = route("vasp_parse_phonon", tmp_path, mesh_temperatures_k=[0,300],
                     interpolate_k=[150,400])["mesh_review"]
     mid, outside = thermal["interpolation"]
@@ -266,6 +278,10 @@ def test_formation_pair_stdio(tmp_path, route):
     refs["thermal"] = dict(temperature_k=300, defect_modes=1, pristine_modes=1,
                            reservoir_adjustments_ev={"H": .03}, reference_ref="gas:300")
     assert run()["details"]["formation"]["free_energy_ev"] == pytest.approx(1.83)
+    refs["thermal"].update(pressure_gpa=2, reservoir_reference_pressure_gpa=1)
+    assert "defect_reservoir_reference_pressure_mismatch" in run()["blockers"]
+    refs["thermal"]["reservoir_reference_pressure_gpa"] = 2
+    assert run()["details"]["formation"]["pressure_terms"]["delta_pv_ev"] == 0
     refs["thermal"]["pristine_modes"] = 2
     assert "frequency_mode_count_mismatch" in run()["blockers"]
     del refs["thermal"]
@@ -338,6 +354,8 @@ def test_md_segments_stdio(tmp_path, route):
 
 
 def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
+    import os
+
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=2\nIBRION=3\nLCLIMB=T\n")
     for label in ("00", "01", "02", "03"):
@@ -358,9 +376,22 @@ def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
     cold = details()
     assert cold["converged_internal_images"] == ["01", "02"]
     assert not any(row["reused"] for row in cold["image_observations"].values())
-    assert all(row["reused"] for row in details()["image_observations"].values())
+    assert all(row["outcar_bytes_read"] > 0 for row in cold["image_observations"].values())
+    assert all(row["reused"] and row["outcar_bytes_read"] == 0
+               for row in details()["image_observations"].values())
     outcar = tmp_path / "01/OUTCAR"
     good = outcar.read_text()
+    before = outcar.stat()
+    outcar.write_text(good.replace("TOTEN = -4.9", "TOTEN = -4.7"))
+    os.utime(outcar, ns=(before.st_atime_ns, before.st_mtime_ns))
+    changed = details()["image_observations"]
+    assert changed["01"]["final_toten_ev"] == pytest.approx(-4.7)
+    assert changed["01"]["outcar_bytes_read"] == before.st_size
+    assert changed["02"]["outcar_bytes_read"] == 0
+    caches = sorted((tmp_path / "mcp-evidence" / "vasp-neb-image-observations").glob("*.json"))
+    for entry in caches:
+        entry.write_text("{")
+    assert not any(row["reused"] for row in details()["image_observations"].values())
     outcar.write_text(good + "Iteration 2( 1)\n")
     damaged = details()
     assert damaged["retry_internal_images"] == ["01"]
@@ -382,6 +413,27 @@ def test_neb_indexed_recovery_and_cache_stdio(tmp_path, route):
     assert {image["image_id"]: image["role"] for image in observation["images"]} == {
         "00": "initial", "01": "internal", "03": "final",
     }
+
+
+def test_saddle_path_rejects_same_species_permutation(tmp_path, route):
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES=1\nIBRION=3\nLCLIMB=T\n")
+    for name, coords in (("00", [0, 4]), ("01", [0.1, 4.1]), ("02", [0.2, 4.2])):
+        image = tmp_path / name
+        image.mkdir()
+        (image / "POSCAR").write_text(
+            "H2\n1\n10 0 0\n0 10 0\n0 0 10\nH\n2\nCartesian\n"
+            + "".join(f"{x} 0 0\n" for x in coords)
+        )
+
+    def review():
+        return route("vasp_task_family_check", tmp_path, task_family="ci_neb", mode="preflight",
+                     saddle_review={"min_overlap": .9, "force_limit_ev_ang": .03})["details"]["saddle"]
+
+    assert review()["status"] == "geometry_review"
+    middle = tmp_path / "01/POSCAR"
+    middle.write_text(middle.read_text().replace("0.1 0 0\n4.1 0 0", "4.1 0 0\n0.1 0 0"))
+    assert review()["blockers"] == ["ambiguous_atom_mapping"]
 
 
 def test_saddle_path_stdio(tmp_path, route):
@@ -716,7 +768,7 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route
     report = vasp_charge_post_check(args)
     assert report["target"]["estimated_charge_e"] == pytest.approx(0.25)
     assert report["target"]["constant_potential_verified"] is False
-    batch = dict(series, target_potentials_v=[-.25, .5, 1.2], electrode="SHE",
+    batch = dict(series, target_potentials_v=[-.25, .5, 1.2, .98, .04, .08], electrode="SHE",
                  reference_ref="test:absolute-SHE", reference_uncertainty_v=.05,
                  energy_convention="vacuum_minus_fermi", target_tolerance_v=.1)
     del batch["target_potential_v"]
@@ -724,6 +776,12 @@ def test_charge_interpolation_requires_completed_bracketing_runs(tmp_path, route
     assert curve["targets"][0]["estimated_charge_e"] == pytest.approx(-.25)
     assert curve["targets"][1]["charge_interval_e"] == pytest.approx([.45, .55])
     assert curve["targets"][2]["status"] == "outside_range"
+    assert curve["observed_potential_range_v"] == [-1, 1]
+    assert curve["targets"][3]["status"] == "uncertainty_outside_range"
+    assert curve["targets"][3]["nominal_within_tolerance"]
+    assert not curve["targets"][3]["within_tolerance"]
+    assert curve["targets"][4]["within_tolerance"]
+    assert not curve["targets"][5]["within_tolerance"] and curve["targets"][5]["nominal_within_tolerance"]
     for i in (-1, 0, 1):
         p = tmp_path / str(i)
         p.write_text(f"NELECT = {10-i}\nLDIPOL = T\nIDIPOL = 3\n" + p.read_text())

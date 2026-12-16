@@ -181,7 +181,10 @@ def _charge_envelope(rows, scan, refs):
     reference = None
     for row in rows:
         report = row["details"]["formation"]
-        key = report["sources"]["pristine"], report["atom_count_deltas"], report["method_sha256"]
+        key = (
+            report["sources"]["pristine"], report["atom_count_deltas"], report["method_sha256"],
+            report.get("thermal_reference"),
+        )
         if reference is not None and reference != key:
             raise ValueError("different_defect_reference_or_composition")
         reference = key
@@ -706,6 +709,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.force_metrics import parse_force_metrics
+    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
 
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
@@ -774,8 +778,10 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         valid_force = metrics["latest_force_block_complete"] and metrics["force_row_count"] == len(atoms)
         row.update(energy_ev=energies[-1], outcar_sha256=summary["source_sha256"],
                    max_force_ev_ang=metrics.get("max_force_ev_per_ang") if valid_force else None)
-    steps = [find_mic(b.positions - a.positions, a.cell)[0]
-             for a, b in pairwise(geometries)]
+    steps = []
+    for left, right in pairwise(geometries):
+        assert_periodic_atom_mapping(left.positions, right.positions, left.cell, left.numbers)
+        steps.append(find_mic(right.positions - left.positions, left.cell)[0])
     report.update(step_norms_ang=[float(np.linalg.norm(s)) for s in steps],
                   mapping="same_species_order_minimum_image", energy_reference="initial_TOTEN_eV")
     if not all(0 < n < math.inf for n in report["step_norms_ang"]):
@@ -1086,7 +1092,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         raise ValueError("distinct_pristine_child_required")
     if not args["chemical_potential_set_ref"].strip():
         raise ValueError("chemical_potential_reference_missing")
-    sources, counts = {}, []
+    sources, counts, volumes = {}, [], {}
     potential_signatures = {}
     settings = cell = None
     for role, path, charge in (("defect", root, args["charge_state"]), ("pristine", pristine, 0)):
@@ -1101,6 +1107,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         if cell is not None and not np.allclose(cell, atoms.cell, rtol=0, atol=1e-7):
             raise ValueError("defect_reference_cell_mismatch")
         cell = atoms.cell
+        volumes[role] = float(atoms.get_volume())
         composition = Counter(atoms.get_chemical_symbols())
         datasets = potcar_dataset_identities((path / "POTCAR").read_bytes())
         symbols = [dataset["symbol"] for dataset in datasets]
@@ -1111,7 +1118,8 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         expected = sum(dataset["zval"] * composition[dataset["symbol"]] for dataset in datasets) - charge
         out = path / "OUTCAR"
         summary = stream_outcar_summary(out)
-        if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+        if (not summary["completed"] or summary["truncated"] or not summary["source_unchanged"]
+                or summary["run_header_count"] > 1 or summary["error_markers"]
                 or not summary["electronic_cycles"]["all_cycles_converged"]
                 or summary["total_energy_ev"] is None):
             raise ValueError(role + "_static_energy_incomplete")
@@ -1145,6 +1153,13 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         if (set(shifts) != set(deltas) or not thermal["reference_ref"].strip()
                 or not all(map(math.isfinite, shifts.values()))):
             raise ValueError("incomplete_thermal_reservoir_reference")
+        pressure = thermal.get("pressure_gpa")
+        reservoir_pressure = thermal.get("reservoir_reference_pressure_gpa")
+        if (pressure is not None or reservoir_pressure is not None) and (
+            pressure is None or reservoir_pressure is None or not math.isfinite(pressure)
+            or not math.isclose(pressure, reservoir_pressure, abs_tol=1e-9, rel_tol=0)
+        ):
+            raise ValueError("defect_reservoir_reference_pressure_mismatch")
         states = {}
         for role, path in (("defect",root), ("pristine",pristine)):
             vib = path / "vib"
@@ -1164,6 +1179,15 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         reservoir = -sum(n*shifts[k] for k,n in deltas.items())
         report.update(thermal_states=states, thermal_reference=thermal, vibrational_difference_ev=delta,
                       reservoir_shift_ev=reservoir, free_energy_ev=report["formation_energy_ev"]+delta+reservoir)
+        if pressure is not None:
+            from scipy.constants import electron_volt
+
+            delta_pv = (volumes["defect"] - volumes["pristine"]) * pressure * 1e-21 / electron_volt
+            if not math.isfinite(delta_pv) or not math.isfinite(report["free_energy_ev"] + delta_pv):
+                raise ValueError("defect_pressure_term_outside_numeric_range")
+            report["pressure_terms"] = {"pressure_gpa": pressure, "delta_pv_ev": delta_pv,
+                                        "volumes_angstrom3": volumes, "scope": "matched_fixed_supercell_volumes"}
+            report["free_energy_ev"] += delta_pv
     identity = [(role, sorted((s, dataset["sha256"]) for s, dataset in entries.items()))
                 for role, entries in sorted(potential_signatures.items())]
     digest = hashlib.sha256(settings[1] + repr((sorted(settings[0].items()), identity)).encode())

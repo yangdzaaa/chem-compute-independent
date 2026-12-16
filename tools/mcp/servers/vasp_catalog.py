@@ -338,7 +338,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         },
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
-                    "reuse_observations": {"type":"boolean","description":"Reuse convergence points and successful flat local family directories under CHEM_COMPUTE_EVIDENCE_ROOT. Rehash files on replay. Nested and large electronic artifacts bypass family caching."},
+                    "reuse_observations": {"type":"boolean","description":"Reuse eligible local observations under CHEM_COMPUTE_EVIDENCE_ROOT. Complete NEB images use pathname and filesystem identity, with a content hash from the original scan. Other family and convergence caches rehash inputs."},
                     "interface_readback": {
                         "type": "object", "additionalProperties": False,
                         "description": "Read executed solvent, field and dipole settings from OUTCAR. For constant potential, compare raw final Fermi energy and echoed EFERMI_REF with the supplied eV tolerance.",
@@ -397,6 +397,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                                     "temperature_k": {"type":"number","exclusiveMinimum":0},
                                     "defect_modes": {"type":"integer","minimum":1},
                                     "pristine_modes": {"type":"integer","minimum":1},
+                                    "pressure_gpa": {"type": "number"},
+                                    "reservoir_reference_pressure_gpa": {"type": "number"},
                                     "reference_ref": {"type":"string","minLength":1},
                                     "reservoir_adjustments_ev": {"type":"object","additionalProperties":{"type":"number"}},
                                 },
@@ -428,7 +430,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "free_energy": {
                         "type": "object",
-                        "description": "Selected point replay. Each states role needs structure_sha256 and expected_mode_count for vib/OUTCAR. Supply temperature_k and reference_ref. For surfaces add reference_adjustment_ev_per_bulk_cell. For adsorption add reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
+                        "description": "Selected point replay. Each states role needs structure_sha256 and expected_mode_count plus its matching vib/POSCAR and vib/OUTCAR. Supply temperature_k and reference_ref. For surfaces add reference_adjustment_ev_per_bulk_cell. For adsorption add reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
                     },
                     "modeling_request": {
                         "type": "object",
@@ -645,6 +647,15 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                                 "description": "Ordered observed geometry files. Orient the Cartesian imaginary mode toward the final image.",
                             },
                             "final_outcar": {"type": "string"},
+                            "frequency_structures": {
+                                "type": "object",
+                                "description": "Match the initial, transition and final frequency POSCARs against the corresponding observed NEB structures.",
+                                "properties": {
+                                    "initial": {"type": "string"}, "transition": {"type": "string"}, "final": {"type": "string"},
+                                },
+                                "required": ["initial", "transition", "final"],
+                                "additionalProperties": False,
+                            },
                             "endpoint_comparison": {
                                 "type": "object",
                                 "description": "Compare initial and final free_energy.path_endpoint records at identical coverage and reservoir conditions. Supply tolerance_ev per cell.",
@@ -1069,6 +1080,7 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     "transition_state": {"type": "boolean"},
                     "phase_boundaries_k": {"type":"array", "items":{"type":"number","minimum":0}},
                     "soft_mode_threshold_thz": {"type":"number","minimum":0},
+                    "pressure_gpa": {"type": "number", "description": "Report F+pV using the primitive lattice in mesh.yaml at the declared pressure. This is a fixed-volume observation."},
                     "max_interpolation_error_ev": {"type":"number","minimum":0},
                     "interpolate_k": {
                         "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,

@@ -415,6 +415,7 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         images.append(image.model_copy(update={"structure": fingerprint}))
     req = _request(observation=obs.model_copy(update={"images": tuple(images)}))
     correction["direction"] = dict(image_structures=structures, min_overlap=.9, displacement_angstrom=.05)
+    correction["frequency_structures"] = dict(zip(("initial", "transition", "final"), structures, strict=True))
     for state, image in zip(("initial", "transition", "final"), req.observation.images, strict=True):
         path = tmp_path / state
         label = "f/i" if state == "transition" else "f"
@@ -439,6 +440,15 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
             return call_mcp_tool(process, "vasp_neb_qualify_barrier", args)
         report = run()
         assert report["endpoint_comparison"]["closure_error_ev"] == pytest.approx(0)
+        assert report["harmonic_barriers"]["state_frequency_binding"] == "observed_frequency_poscar"
+        binding["initial"]["frequency_poscar_sha256"] = hashlib.sha256(Path(structures[0]).read_bytes()).hexdigest()
+        assert run()["endpoint_comparison"]["status"] == "review"
+        correction["frequency_structures"]["initial"] = structures[-1]
+        assert run()["harmonic_barriers"]["reason"] == "frequency_geometry_mismatch:initial"
+        correction["frequency_structures"]["initial"] = structures[0]
+        binding["initial"]["frequency_poscar_sha256"] = "0" * 64
+        assert "endpoint_frequency_geometry_mismatch:initial" in run()["endpoint_comparison"]["blockers"]
+        del binding["initial"]["frequency_poscar_sha256"]
         assert report["endpoint_comparison"]["reaction_free_energy_ev"] == pytest.approx(.2)
         rates = report["endpoint_comparison"]["tst"]
         assert rates["mode_direction_verified"]

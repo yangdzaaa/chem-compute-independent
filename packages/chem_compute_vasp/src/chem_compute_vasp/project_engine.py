@@ -343,10 +343,51 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
     return result
 
 
+def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, bytes],
+                               summary: dict[str, Any]) -> dict[str, Any]:
+    from chem_compute_vasp.calculation_analysis import (
+        _check_relaxation_geometry,
+        compare_geometry_text,
+        compare_outcar_method,
+    )
+
+    parent = prepared["parent_geometry"]
+    blockers = []
+    step = dict(summary.get("final_ionic_step") or {})
+    if not contents.get("OUTCAR") or not contents.get("POSCAR") or not step.get("force_table_is_final"):
+        blockers.append("static_parent_final_force_geometry_unavailable")
+    else:
+        poscar = contents["POSCAR"]
+        if hashlib.sha256(poscar).hexdigest() != parent["sha256"]:
+            blockers.append("static_parent_input_hash_mismatch")
+        initial = poscar.decode("utf-8")
+        blockers.extend(_check_relaxation_geometry(step, initial, initial, allow_cell_change=False))
+        if final := contents.get("CONTCAR"):
+            blockers.extend(compare_geometry_text(initial, final.decode("utf-8"), {})["blockers"])
+            blockers.extend(_check_relaxation_geometry(
+                dict(summary["final_ionic_step"]), initial, final.decode("utf-8"), allow_cell_change=False))
+        readback: dict[str, Any] = {"details": {}, "blockers": [], "warnings": []}
+        tags = {key: " ".join(map(str, value)) if isinstance(value, list) else str(value)
+                for key, value in prepared["incar_tags"].items()}
+        with TextIOWrapper(BytesIO(contents["OUTCAR"]), errors="replace") as lines:
+            compare_outcar_method(lines, tags, readback)
+        blockers.extend(readback["blockers"])
+        effective = readback["details"]["effective_settings"]
+        if "NSW" in effective and effective["NSW"] != "0":
+            blockers.append("static_parent_executed_with_ionic_steps")
+    if (not summary["completed"] or not summary["source_unchanged"] or summary["truncated"]
+            or summary["error_markers"] or summary["run_header_count"] > 1
+            or not summary["electronic_cycles"]["all_cycles_converged"]):
+        blockers.append("static_parent_executed_evidence_incomplete")
+    return {"status": "partial" if blockers else "observed", "blockers": list(dict.fromkeys(blockers)),
+            "parent_geometry": parent, "outcar_sha256": summary["source_sha256"],
+            "max_position_delta_ang": step.get("max_position_delta_ang")}
+
+
 class VaspProjectEngine(NativeProjectEngine):
     engine_id = "vasp"
     adapter_version = "chem.compute.vasp.native-project.v1"
-    analysis_version = "vasp.output.real_directory.v2.native-method.v3"
+    analysis_version = "vasp.output.real_directory.v2.native-method.v4"
     analysis_reads_bytes = True
     analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {
@@ -599,9 +640,11 @@ class VaspProjectEngine(NativeProjectEngine):
             task_id=arguments["task_id"], run_label=workdir.name, output_directory=str(workdir)), contents=contents)
         payload = package.model_dump(mode="json")
         family = _project_family(arguments)
+        prepared = (arguments.get("_project_preparation_plan") or {}).get("check", {})
+        bound_static = family == "static" and bool(prepared.get("parent_geometry"))
         summary = stream_outcar_summary(
             workdir / "OUTCAR", poscar_path=workdir / "POSCAR", contents=contents.get("OUTCAR"),
-            capture_relaxation_step=family in _RELAXATION_FAMILIES and bool(contents.get("OUTCAR")),
+            capture_relaxation_step=(family in _RELAXATION_FAMILIES or bound_static) and bool(contents.get("OUTCAR")),
         )
         analysis = {"energy_ev": summary.get("total_energy_ev"),
             "max_force_ev_per_ang": summary.get("max_force_ev_per_ang"), "outcar_summary": summary,
@@ -609,9 +652,10 @@ class VaspProjectEngine(NativeProjectEngine):
             "scientific_warnings": list(payload.get("parser_quality_gate", {}).get("blockers") or []),
             "qualification_ceiling": "not_qualified"}
         if family not in {"static", "band", "dos", "charge_post", "bader", "elf", "locpot"}:
-            prepared = (arguments.get("_project_preparation_plan") or {}).get("check", {})
             analysis["specialized_observation"] = _native_method_observation(
                 workdir, family, prepared, summary, contents)
+        if bound_static:
+            analysis["parent_geometry_observation"] = _static_parent_observation(prepared, contents, summary)
         if step := summary.get("final_ionic_step"):
             step.pop("positions_ang", None)
             step.pop("input_positions_direct", None)

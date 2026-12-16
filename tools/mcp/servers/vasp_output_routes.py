@@ -640,6 +640,23 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
                   energy_unit="eV/primitive_cell", phase_stability_verified=False)
     if np.any(positive & (frequencies <= threshold)):
         return dict(result, status="blocked", blockers=["soft_modes_require_anharmonic_review"])
+    pressure_fields = {}
+    if "pressure_gpa" in options:
+        from scipy.constants import electron_volt
+
+        pressure = options["pressure_gpa"]
+        lattice = np.asarray(mesh.get("lattice"), dtype=float)
+        if (lattice.shape != (3, 3) or not np.isfinite(lattice).all()
+                or str(mesh.get("length_unit", "angstrom")).lower() != "angstrom"):
+            raise ValueError("pressure_term_requires_mesh_primitive_lattice")
+        volume = float(abs(np.linalg.det(lattice)))
+        if not math.isfinite(pressure) or not 0 < volume < math.inf:
+            raise ValueError("invalid_pressure_or_primitive_volume")
+        pv_ev = float(pressure * volume * 1e-21 / electron_volt)
+        if not math.isfinite(pv_ev):
+            raise ValueError("pressure_term_outside_numeric_range")
+        pressure_fields = {"pressure_gpa": pressure, "primitive_volume_angstrom3": volume,
+                           "pv_ev": pv_ev, "pressure_scope": "fixed_volume_no_volume_minimization"}
     energies = frequencies[positive] * get_physical_units().THzToEv
     if not energies.size:
         raise ValueError("no_positive_modes")
@@ -658,6 +675,11 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
             raise ValueError("thermal_terms_outside_numeric_range")
         rows.append(dict(temperature_k=t, helmholtz_ev=free, entropy_ev_k=entropy,
                          internal_energy_ev=internal, heat_capacity_ev_k=cv))
+        if pressure_fields:
+            enthalpic_free_energy = free + pressure_fields["pv_ev"]
+            if not math.isfinite(enthalpic_free_energy):
+                raise ValueError("free_energy_plus_pressure_term_outside_numeric_range")
+            rows[-1]["helmholtz_plus_pv_ev"] = enthalpic_free_energy
     series = sorted(rows, key=lambda r: r["temperature_k"])
     axis = [r["temperature_k"] for r in series]
     free_values = [r["helmholtz_ev"] for r in series]
@@ -686,7 +708,8 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
         else:
             blockers.append(item["status"])
         interpolation.append(item)
-    return dict(result, status="partial" if blockers else "review", blockers=blockers, zero_point_energy_ev=zpe, thermal_rows=rows,
+    return dict(result, **pressure_fields, status="partial" if blockers else "review",
+                blockers=blockers, zero_point_energy_ev=zpe, thermal_rows=rows,
                 interpolation=interpolation)
 
 

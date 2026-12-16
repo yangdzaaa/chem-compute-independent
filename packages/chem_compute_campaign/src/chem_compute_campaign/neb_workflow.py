@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -31,6 +34,38 @@ from chem_compute_campaign.workflow_recipe_registry import (
 
 _BACKEND = "project.neb-lifecycle.v1"
 _PATH_REF = "vasp-neb-path:"
+_COLLECT_TOKEN = "neb.collect."
+
+
+def _file_stamp(stat: os.stat_result) -> tuple[int, ...]:
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@lru_cache(maxsize=512)
+def _collected_digest(path: Path, stamp: tuple[int, ...]) -> str:
+    with path.open("rb") as stream:
+        if _file_stamp(os.fstat(stream.fileno())) != stamp:
+            raise ValueError("workflow_neb_collection_changed_during_read")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if _file_stamp(os.fstat(stream.fileno())) != stamp:
+            raise ValueError("workflow_neb_collection_changed_during_read")
+    return digest
+
+
+def _retained_outputs(token: str | None, attempt_id: str, names: list[str]) -> dict[str, str]:
+    if token is None:
+        return {}
+    if not token.startswith(_COLLECT_TOKEN):
+        raise ValueError("workflow_neb_collection_continuation_invalid")
+    resume = json.loads(token.removeprefix(_COLLECT_TOKEN))
+    if (not isinstance(resume, dict) or resume.get("attempt_id") != attempt_id
+            or not isinstance(expected := resume.get("retained"), dict)
+            or expected.keys() - set(names) or any(
+                not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+                for digest in expected.values()
+            )):
+        raise ValueError("workflow_neb_collection_continuation_invalid")
+    return expected
 
 
 def registered_neb_workflow() -> Any:
@@ -261,6 +296,8 @@ def _collect_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
         if OutputRef.model_validate(invocation.arguments["scheduler_observation"]) != predecessor:
             raise ValueError("workflow_neb_scheduler_observation_handoff_mismatch")
         arguments = _collection_arguments(invocation)
+        retained = _retained_outputs(invocation.stage_continuation_token, invocation.attempt_id,
+                                     arguments["artifact_names"])
     except (KeyError, TypeError, ValueError) as exc:
         return _blocked(invocation, exc, backend="remote")
     result = invoke_tool(invocation.stage.tool_name, arguments)
@@ -278,6 +315,8 @@ def _collect_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
             raise ValueError("workflow_neb_collection_incomplete")
         artifacts = collection.get("artifacts")
         present = [name for name in names if name not in missing]
+        if retained.keys() - set(present):
+            raise ValueError("workflow_neb_retained_artifact_missing")
         if not isinstance(artifacts, list) or len(artifacts) != len(present):
             raise ValueError("workflow_neb_collection_artifact_set_mismatch")
         by_name = {item["name"]: item for item in artifacts}
@@ -291,18 +330,16 @@ def _collect_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
             resolved = local.resolve(strict=True)
             if local.is_symlink() or resolved != root / name or not resolved.is_file():
                 raise ValueError("workflow_neb_collection_path_invalid")
-            with resolved.open("rb") as stream:
-                before = resolved.stat()
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                after = resolved.stat()
-            if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
-            ):
+            stamp = _file_stamp(resolved.lstat())
+            digest = _collected_digest(resolved, stamp)
+            if _file_stamp(resolved.lstat()) != stamp:
                 raise ValueError("workflow_neb_collection_changed_during_read")
             if artifact.get("local_sha256") != digest:
                 raise ValueError("workflow_neb_collection_hash_mismatch")
             if retryable and artifact.get("remote_sha256") != digest:
                 raise ValueError("workflow_neb_partial_collection_remote_hash_unverified")
+            if name in retained and retained[name] != digest:
+                raise ValueError("workflow_neb_retained_artifact_changed:" + name)
             if name in expected_inputs and expected_inputs[name] != digest:
                 raise ValueError("workflow_neb_collected_path_input_hash_mismatch")
             refs.append(OutputRef(
@@ -317,16 +354,19 @@ def _collect_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
                     backend="remote",
                 ),
                 output_refs=tuple(refs), retryable=True, next_tool=invocation.stage.tool_name,
-                continuation_token="neb.collect." + _payload_sha256({
-                    "attempt_id": invocation.attempt_id, "missing": missing, "present": present,
-                }),
+                continuation_token=_COLLECT_TOKEN + json.dumps({
+                    "attempt_id": invocation.attempt_id,
+                    "retained": {name: ref.sha256 for name, ref in zip(present, refs, strict=True)},
+                }, sort_keys=True, separators=(",", ":")),
                 result_summary={"verified_artifacts": present, "missing_artifacts": missing},
                 execution_requested=True, execution_performed=bool(result.get("collect_executed")),
                 files_written=bool(result.get("files_written", False)),
             )
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         return StageReceipt(
-            **_base_receipt_values(invocation, state="blocked", blockers=_result_blockers(result, str(exc)), backend="remote"),
+            **_base_receipt_values(invocation, state="blocked",
+                                  blockers=tuple(dict.fromkeys((str(exc), *_result_blockers(result, str(exc))))),
+                                  backend="remote"),
             execution_requested=True, execution_performed=bool(result.get("collect_executed")),
         )
     return StageReceipt(
