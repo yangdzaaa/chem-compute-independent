@@ -41,7 +41,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         if type(selected) is not int or not 0 <= selected < len(starts):
             raise ValueError("gaussian_segment_index_out_of_range")
         end = starts[selected + 1] if selected + 1 < len(starts) else len(lines)
-        segment = "".join(lines[starts[selected]:end])
+        segment = text if selected == 0 and len(starts) == 1 else "".join(lines[starts[selected]:end])
+        del lines
         parsed = parse_gaussian_text(segment)
         source = {**parsed["log_scope"], "segment_index": selected,
             "segment_count": len(starts), "start_line": starts[selected] + 1, "end_line": end}
