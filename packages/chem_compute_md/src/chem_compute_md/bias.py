@@ -171,6 +171,50 @@ def _contrast_interval(estimates, path):
     return result
 
 
+def _bootstrap_contrast(windows, edges, rt, period, overlap, blocks, path, draws, seed):
+    """Resample complete contiguous blocks independently in each harmonic window."""
+    rng = np.random.default_rng(seed)
+    window_histograms = []
+    for window in windows:
+        counts = window.get("_histogram_blocks")
+        if counts is None:
+            values = _samples(window, edges, period)
+            counts = [np.histogram(part, edges)[0] for part in np.split(values, blocks)]
+        window_histograms.append(np.asarray(counts))
+    values = {"difference": [], "barrier": []}
+    failures = 0
+    for _ in range(draws):
+        trial = [
+            dict(window, _histogram=counts[rng.integers(blocks, size=blocks)].sum(axis=0))
+            for window, counts in zip(windows, window_histograms, strict=True)
+        ]
+        try:
+            logp, _ = _wham(trial, edges, rt, period, overlap)
+        except ValueError:
+            failures += 1
+            continue
+        energy = -rt * (logp - np.log(np.diff(edges)))
+        for key, value in zip(values, _contrast(energy, path), strict=True):
+            if value is not None:
+                values[key].append(value)
+    return dict(
+        draws=draws,
+        seed=seed,
+        failed_draws=failures,
+        blocks=blocks,
+        method="95% percentile interval for within-window draws of complete contiguous blocks",
+        **{
+            key: dict(
+                contributing_draws=len(samples),
+                ci95_kj_mol=np.quantile(samples, [0.025, 0.975]).tolist()
+                if 10 * len(samples) >= 9 * draws
+                else None,
+            )
+            for key, samples in values.items()
+        },
+    )
+
+
 def _replica_wham(windows, edges, rt, period, reference, min_overlap, blocks, path):
     """Solve complete, equally weighted replica grids and also pool window counts."""
     first_center = windows[0]["center"]
@@ -290,6 +334,7 @@ def profile(
     colvar_windows=None,
     contrast_path_bins=None,
     colvar_segment_state=None,
+    contrast_bootstrap=None,
     _histogram_cache=None,
 ):
     if colvar_segment_state is not None and colvar_windows is None:
@@ -322,6 +367,7 @@ def profile(
             reference_bin=reference_bin,
             min_overlap=min_overlap,
             contrast_path_bins=contrast_path_bins,
+            contrast_bootstrap=contrast_bootstrap,
             _histogram_cache=(cache, sources) if cache is not None else None,
         )
         if cache is not None:
@@ -354,6 +400,7 @@ def profile(
                 reference_bin=reference_bin,
                 min_overlap=min_overlap,
                 contrast_path_bins=contrast_path_bins,
+                contrast_bootstrap=contrast_bootstrap,
             ),
         )
     if time_range_ps is not None and colvar is None:
@@ -361,6 +408,8 @@ def profile(
     if colvar is not None:
         from chem_compute_md.trajectory_sources import colvar_data
 
+        if contrast_bootstrap is not None:
+            raise ValueError("contrast_bootstrap requires harmonic WHAM windows")
         if windows is not None or metadynamics is not None:
             raise ValueError("supply exactly one data source")
         values, source = colvar_data(colvar, time_range_ps, period)
@@ -415,6 +464,19 @@ def profile(
     if not np.isfinite(rt) or rt <= 0 or (windows is None) == (metadynamics is None):
         raise ValueError("require positive K and exactly one bias method")
     replica_uncertainty = None
+    if contrast_bootstrap is not None and (
+        windows is None
+        or path is None
+        or type(blocks) is not int
+        or not 4 <= blocks <= 32
+        or len({row["center"] for row in windows}) != len(windows)
+        or not 32 <= contrast_bootstrap["draws"] <= 256
+        or not 0 <= contrast_bootstrap["seed"] < 2**32
+        or len(windows) * (len(e) - 1) * contrast_bootstrap["draws"] > 100_000
+    ):
+        raise ValueError(
+            "contrast_bootstrap requires one harmonic grid, a contrast path, 4-32 blocks, and a bounded draw budget"
+        )
     if windows is not None:
         _check_windows(windows, temperature_k, cv_unit)
         if _histogram_cache is not None:
@@ -505,6 +567,10 @@ def profile(
         )
         if path is not None:
             details["path_contrast"]["time_blocks"] = _contrast_interval(estimates, path)
+    if contrast_bootstrap is not None:
+        details["path_contrast"]["bootstrap"] = _bootstrap_contrast(
+            windows, e, rt, period, min_overlap, blocks, path, **contrast_bootstrap
+        )
     return dict(
         **details,
         sample_origin="Supplied samples; model versus measured provenance and equilibration not independently verified",

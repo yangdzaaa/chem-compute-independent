@@ -449,6 +449,18 @@ def test_router(tmp_path):
             ]
             assert expanded["path_contrast"] == full_windows["path_contrast"]
             assert expanded["probability_mass"] == full_windows["probability_mass"]
+            bootstrap = window_added | dict(blocks=4, contrast_bootstrap={"draws": 32, "seed": 17})
+            repicked = (await run_cached(bootstrap))["result"]
+            resampled = repicked["path_contrast"]["bootstrap"]
+            assert resampled["failed_draws"] == 0
+            assert resampled["difference"]["contributing_draws"] == 32
+            assert len(resampled["difference"]["ci95_kj_mol"]) == 2
+            repicked_warm = (
+                await run_cached(
+                    bootstrap | dict(colvar_segment_state=repicked["colvar_segment_state"])
+                )
+            )["result"]
+            assert resampled == repicked_warm["path_contrast"]["bootstrap"]
             damaged_histograms = expanded["colvar_segment_state"] | dict(
                 histograms_sha256="corrupt"
             )

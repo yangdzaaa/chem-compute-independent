@@ -170,6 +170,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 `contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
 
+单套谐和窗也可用 `contrast_bootstrap={"draws":64,"seed":17}` 对 PMF 差和势垒做分块重采样。提供 `contrast_path_bins`、`reference_bin` 和至少 4 个完整连续块。各窗独立重抽整块，留住块内时间相关。检查有效样本量和块长敏感性，块间及窗口间独立性需由采样设计支持。少于 90% 的重采样结果支持某项差值时，该项区间留空。
+
 在文件伞窗的首轮请求传 `colvar_segment_state={}` 开启分段复用。闭合文件的新增续段放入各窗的 `continuations`。添加窗口时提交更新后的完整有序中心列表，并沿用前次状态。多副本须为每个副本同时补齐相同窗格。查看每窗的 `reused_segments`、`duplicates_removed` 和 `effective_samples`。延长共同时间区间前核查每窗覆盖。更新后重新评估自相关、窗口重叠并求解 WHAM。状态损坏或超过样本预算时可从源文件重读。
 
 ```json mcp=md_analysis_bias case=periodic_colvar_cache

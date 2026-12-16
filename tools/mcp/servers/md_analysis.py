@@ -60,6 +60,13 @@ def tools() -> list[ToolSpec]:
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "contrast_path_bins": {**indices, "minItems": 2, "description": "Ordered contiguous zero-based bins for endpoint difference and path maximum above the first bin. May cross the seam on a periodic grid."},
+                "contrast_bootstrap": object_schema(
+                    {
+                        "draws": {"type": "integer", "minimum": 32, "maximum": 256},
+                        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                    },
+                    required=["draws", "seed"],
+                ) | {"description": "One harmonic grid and a contrast path. Resample complete contiguous blocks independently in each window; requires 4-32 blocks."},
                 "windows":{"type":"array","items":object_schema({"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
                 "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
             },required=["edges","temperature_k"]),
