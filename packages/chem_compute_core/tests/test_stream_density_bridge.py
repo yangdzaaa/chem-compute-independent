@@ -64,6 +64,8 @@ def test_online(online):
     out = plan(online, "microkinetics")["required_followups"][0]
     assert out["selectivity"]["COout"] == pytest.approx(1 / 3)
     assert out["uncertainty"]["status"] == "insufficient_evidence"
+    online["md_analysis"]["independent_replicas_ref"] = " "
+    assert plan(online, "microkinetics")["status"] == "BLOCK"
 
 
 @pytest.mark.parametrize("case", ["metadata", "replaced", "partial", "statistics", "topology"])

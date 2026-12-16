@@ -31,6 +31,16 @@ def stream_density(md, cfg):
     paths = args.pop("paths")
     seed = args.pop("seed", None)
     replicas = [dict(seed=seed, paths=paths), *args.pop("replicas", [])]
+    ref = md.get("independent_replicas_ref")
+    if ref is not None and (len(replicas) < 2 or not isinstance(ref, str) or not ref.strip()):
+        raise ValueError("invalid_replica_evidence")
+    if "replicas" in source and (
+        source.get("weighting")
+        != "equal per replica; independent seeds declared, independence not verified"
+        or source.get("failed_replicas")
+        or any(type(r["seed"]) is not int or r["seed"] <= 0 for r in replicas)
+    ):
+        raise ValueError("invalid_stream_replica_context")
     if (
         args.pop("detail") != "density"
         or source["status"] != "ok"
@@ -38,7 +48,8 @@ def stream_density(md, cfg):
         or source.get("readiness", {}).get("blockers")
         or cfg.exposure
         or cfg.independent_blocks_ref
-        or not md["sampling_ref"]
+        or not isinstance(md["sampling_ref"], str)
+        or not md["sampling_ref"].strip()
         or len({r["seed"] for r in replicas}) != len(replicas)
     ):
         raise ValueError("verified_density_only_no_frame_or_block_inference")
@@ -75,6 +86,9 @@ def stream_density(md, cfg):
         n = run["blocks"]
         if (
             digest != _digest(state)
+            or run.get("status", "ok") != "ok"
+            or run.get("blockers")
+            or not files
             or state["files"] != files
             or run.get("seed") != seed
             or state["config"] != _digest([topology, discard, stride, seed, args])
