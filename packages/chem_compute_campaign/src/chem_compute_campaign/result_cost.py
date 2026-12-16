@@ -369,6 +369,9 @@ def _repair_summary(records, closed):
 def _workflow_cost(spec, rows, reuse):
     stages = spec["stages"]
     currency = spec["currency"]
+    window_complete = spec.get("window_complete", True)
+    if type(window_complete) is not bool:
+        raise ValueError("workflow_window_complete_must_be_boolean")
     if not stages or len(stages) != len(set(stages)) or not currency:
         raise ValueError("unique_workflow_stages_and_currency_required")
     attempts = defaultdict(list)
@@ -419,17 +422,20 @@ def _workflow_cost(spec, rows, reuse):
         raise ValueError("workflow_observation_precedes_preparation")
     span = max(observed) - min(observed) if observed else 0
     elapsed = None
-    if not missing and None not in starts + ends:
+    if window_complete and not missing and None not in starts + ends:
         if not all(isfinite(v) for v in starts + ends) or max(ends) < max(starts):
             raise ValueError("invalid_workflow_times")
         elapsed = max(ends) - min(starts)
     if any(r.get("currency") != currency for r in billed if r.get("fee") is not None):
         raise ValueError("workflow_currency_mismatch")
     fees = _stats(billed, "fee")
-    total = None if missing or fees["unknown"] else fees["sum"]
+    total = None if not window_complete or missing or fees["unknown"] else fees["sum"]
     cpu_hours = _stats(billed, "dft_core_hours")
-    final_cpu_hours = None if missing or cpu_hours["unknown"] else cpu_hours["sum"]
-    return dict(id=spec["id"], incomplete=missing, reused=reused, retries=retries,
+    final_cpu_hours = (
+        None if not window_complete or missing or cpu_hours["unknown"] else cpu_hours["sum"]
+    )
+    return dict(id=spec["id"], incomplete=missing, window_complete=window_complete,
+                reused=reused, retries=retries,
                 elapsed_s=elapsed, currency=currency, observed_fees=fees,
                 elapsed_s_bounds=[span, elapsed], fee_bounds=[fees["sum"] or 0, total],
                 total_fee=total, observed_dft_core_hours=cpu_hours,
@@ -442,6 +448,14 @@ def evaluate_efficiency(tasks, options):
     rows = _unique(
         [observed_attempt(t) for t in tasks if not t.get("preview")], ("system_id", "attempt")
     )
+    allocations = set()
+    for row in rows:
+        if not all(row.get(k) for k in ("job_id", "remote_workdir", "scheduler_state")):
+            continue
+        identity = row.get("target"), str(row["job_id"]), row["remote_workdir"]
+        if identity in allocations:
+            raise ValueError("scheduler_allocation_reused_across_attempts")
+        allocations.add(identity)
     for row in rows:
         for resource, key in (
             ("allocated_cpus", "dft_core_hours"),
