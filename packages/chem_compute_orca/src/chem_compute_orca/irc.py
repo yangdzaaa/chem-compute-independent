@@ -5,7 +5,7 @@ import re
 
 from ase.data import atomic_numbers
 
-from .results import printed_vibrations, without_credits
+from .results import NUMBER, printed_vibrations, without_credits
 
 
 def endpoint_record(segment, role):
@@ -82,7 +82,10 @@ def endpoint_record(segment, role):
         opt = 0 if role == "frequency" else segment.rfind("THE OPTIMIZATION HAS CONVERGED")
         if opt < 0 or directions:
             raise ValueError(role + "_stationary_point_missing")
-        record["frequencies_cm1"] = printed_vibrations(segment[opt:])["vibfreqs"]
+        vibration_text = segment[opt:]
+        if len(re.findall(r"(?m)^\s*VIBRATIONAL FREQUENCIES\s*$", vibration_text)) != 1:
+            raise ValueError("orca_single_vibrational_block_required")
+        record["frequencies_cm1"] = printed_vibrations(vibration_text)["vibfreqs"]
     record["route"] = route
     if role in ("stationary", "frequency"):
 
@@ -101,6 +104,11 @@ def endpoint_record(segment, role):
         if not energies:
             raise ValueError("orca_final_energy_missing")
         record["electronic"] = float(energies[-1].replace("D", "E"))
+        corrections = re.findall(rf"(?im)^\s*G-E\(el\)\s*\.+\s*({NUMBER})\s+Eh\b", segment)
+        if corrections:
+            if len(corrections) != 1:
+                raise ValueError("orca_single_gibbs_correction_required")
+            record["printed_gibbs_correction_hartree"] = float(re.sub(r"[dD]", "E", corrections[0]))
         record["quasi_rrho_printed"] = bool(
             re.search(r"quasi[- ]?rrho\s*(?:\.+|:)\s*(?:true|yes|on)", segment, re.I)
         )

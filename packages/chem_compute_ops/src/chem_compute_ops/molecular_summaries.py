@@ -42,8 +42,6 @@ def summaries(service, request):
                 )
             ):
                 raise ValueError("candidate_title_missing_or_mismatched")
-            if p.get("detail") == "compact":
-                result.pop("printed_electronic", None)
             row.update(result)
         except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
             row.update(status="blocked", reason=str(exc))
@@ -65,16 +63,25 @@ def summaries(service, request):
         parsed = dict(zip(operations, pool.map(parse, operations.values()), strict=True))
     records = {key: projection(spec, parsed[operation_keys[key]]) for key, spec in unique.items()}
     rows = [records[identity(spec)] for spec in sources]
+    analysis_id = identity(
+        [
+            {k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")}
+            for row in rows
+        ]
+    )
+    if p.get("detail") == "compact":
+        rows = [
+            {
+                **{k: v for k, v in row.items() if k not in ("printed_electronic", "parts")},
+                **({"parts_count": len(row["parts"])} if "parts" in row else {}),
+            }
+            for row in rows
+        ]
     return {
         "schema_version": "molecular.summary.v1",
         "rows": rows,
         "unique_count": len(unique),
         "parsed_source_count": len(operations),
-        "analysis_id": identity(
-            [
-                {k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")}
-                for row in rows
-            ]
-        ),
+        "analysis_id": analysis_id,
         "scientifically_qualified": False,
     }

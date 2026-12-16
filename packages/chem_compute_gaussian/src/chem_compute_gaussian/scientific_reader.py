@@ -66,6 +66,17 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             energies={**energies,"SCF":parsed.get("last_scf_energy_hartree")}
         if energies.get(summary_level) is None:
             raise ValueError("requested_gaussian_total_unavailable")
+        if irc_role == "single_point":
+            from .irc import endpoint_record
+
+            return {
+                **endpoint_record(segment, irc_role),
+                "segment": source,
+                "energy_hartree": energies[summary_level],
+                "energy_selection": {"level": summary_level, "segment_index": selected},
+                "echoed_candidate_id": _candidate_title(segment),
+                "s2": (parsed.get("spin_diagnostics") or {}).get("s2_after"),
+            }
         return {"echoed_candidate_id": _candidate_title(segment),
                 "energy_hartree":energies[summary_level],"segment":selected,"printed_electronic":electronic,
                 "optimization_converged":parsed["optimization_completed"],"imaginary_count":parsed["imaginary_frequency_count"]}

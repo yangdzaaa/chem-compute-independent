@@ -358,6 +358,9 @@ class ProjectAnalysisService:
             raw, digest = self._source(request["source_path"])
         else:
             raw, digest = None, None
+        source_descriptor = {"kind": "wavefunction", **(request.get("source_descriptor") or {})}
+        if raw is not None and source_descriptor.get("sourceRevision", digest) != digest:
+            raise ValueError("native_wavefunction_revision_mismatch")
         work_root = self.files.evidence_root / "molecular-native" / self.files.project_identity
         work_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="operation-", dir=work_root) as name:
@@ -369,7 +372,6 @@ class ProjectAnalysisService:
                 result = multiwfn_backend.inspect_wavefunction(source)
                 result["sourcePath"] = request["source_path"]
                 return self._finish(request, result)
-            source_descriptor = {"kind": "wavefunction", **(request.get("source_descriptor") or {})}
             if source is not None:
                 source_descriptor["sourcePath"], source_descriptor["sourceRevision"] = str(source), digest
                 source_descriptor.setdefault("sourceName", source.name)

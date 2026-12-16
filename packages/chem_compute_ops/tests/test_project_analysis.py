@@ -205,3 +205,20 @@ def test_native_crosscheck_snapshots_source_once_and_keeps_compact_identity(appl
     assert compact["analysis_id"] == full["analysis_id"]
     assert "atoms" not in compact["rows"][0]["checks"][0]
     assert len(observed) == 6
+    source = request["parameters"]["sources"][0]
+    source["sha256"] = "f" * 64
+    revised = service.execute(request)["result"]["rows"][0]
+    assert revised["status"] == "blocked"
+    assert revised["reason"] == "native_wavefunction_revision_mismatch"
+    assert len(observed) == 6
+
+
+def test_native_wavefunction_rejects_an_outdated_source_digest(application):
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(ProjectFileStore(root, evidence, durable_store=app.durable_store))
+    (root / "source.fchk").write_bytes(b"replaced same-name source")
+    with pytest.raises(ValueError, match="native_wavefunction_revision_mismatch"):
+        service.execute({
+            "operation": "multiwfn", "family": "reactivity", "source_path": "source.fchk",
+            "source_descriptor": {"sourceRevision": "c" * 64},
+        })

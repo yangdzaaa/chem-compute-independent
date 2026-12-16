@@ -86,3 +86,32 @@ def test_batch_cache_failure_and_replacement(application):
     assert all(r["status"] == "available" for r in rows())
     req["parameters"]["sources"][0]["candidate_id"] = "b" * 64
     assert rows()[0]["status"] == "blocked"
+
+
+def test_compact_segments_keep_identity_and_manifest_digest(application):
+    import hashlib
+
+    from chem_compute_gaussian.scientific_reader import VERSION, read_scientific
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"gaussian": (VERSION, read_scientific)},
+    )
+    parts = []
+    for number, line in enumerate(LOG.splitlines(keepends=True)):
+        path = root / ("chunk.log" if number == 0 else f"chunk-{number}.part")
+        raw = line.encode()
+        path.write_bytes(raw)
+        parts.append({"path": path.name, "sha256": hashlib.sha256(raw).hexdigest()})
+    spec = dict(engine="gaussian", level="CCSD(T)", path="chunk.log", parts=parts)
+    request = {"operation": "output_summaries", "parameters": {"sources": [spec]}}
+    full = service.execute(request)["result"]
+    request["parameters"]["detail"] = "compact"
+    compact = service.execute(request)["result"]
+    assert full["analysis_id"] == compact["analysis_id"]
+    row = compact["rows"][0]
+    assert row["energy_hartree"] == -1.075
+    assert row["manifest_sha256"] == full["rows"][0]["manifest_sha256"]
+    assert row["parts_count"] == len(parts)
+    assert "parts" not in row and row["io"]["read_bytes"] == 0
