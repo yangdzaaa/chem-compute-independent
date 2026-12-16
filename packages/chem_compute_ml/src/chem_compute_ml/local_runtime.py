@@ -243,6 +243,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     import numpy as np
     from ase.constraints import FixAtoms, FixScaled
     from ase.io import read, write
+    from ase.io.jsonio import encode
 
     if arguments.get("atomic_archive") and not arguments.get("compact"):
         raise ValueError("atomic_archive_requires_compact")
@@ -375,25 +376,19 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         "multiplicity": multiplicity,
         "external_field": arguments.get("external_field", [0.0, 0.0, 0.0]),
         "optimizer_id": "FIRE" if relax else "none",
+        "content_identity": True,
         "max_steps": steps,
         "fmax_ev_per_angstrom": fmax,
         "candidates": [
             {
                 "candidate_id": f"frame-{index + frame_offset}",
-                "path": str(source),
-                "frame": index if arguments.get("all_frames") else -1,
+                "encoded_frame": encode(scan_origin if scan else frame),
                 **({"positions": positions[index]} if scan else {}),
             }
-            for index in range(len(frames))
+            for index, frame in enumerate(frames)
         ],
     }
     if frame_range is not None:
-        from ase.io.jsonio import encode
-
-        for candidate, frame in zip(payload["candidates"], frames, strict=True):
-            encoded = encode(frame)
-            candidate["encoded_frame"] = encoded
-            candidate["frame_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
         result["frame_range"] = {"offset": frame_offset, "count": len(frames)}
     if scan and scan.get("surface_steps"):
         from chem_compute_ml.adsorption import groups
@@ -403,20 +398,17 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             indices=ids, normal=normal.tolist(), masses=frames[0].get_masses()[ids].tolist()
         )
     if arguments.get("checkpoint"):
-        if arguments.get("all_frames"):
-            from ase.io.jsonio import encode
-
-            for candidate, frame in zip(payload["candidates"], frames, strict=True):
-                candidate["frame_sha256"] = hashlib.sha256(encode(frame).encode()).hexdigest()
         key = hashlib.sha256(
             json.dumps(
                 [
-                    "ase_frames_v1" if arguments.get("all_frames") or frame_range is not None else source_hash,
+                    "ordered_ase_inputs_v2",
                     {
                         k: v
                         for k, v in payload.items()
-                        if k not in ("candidates", "adaptive_scan", "rigid")
+                        if k not in ("candidates", "adaptive_scan", "rigid", "optimizer_id", "applicability",
+                                     "capture_trajectory", "max_steps", "fmax_ev_per_angstrom")
                     },
+                    identity,
                     hashlib.sha256(
                         Path(__file__).with_name("local_worker.py").read_bytes()
                     ).hexdigest(),
@@ -659,6 +651,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "model_loaded": computed.get("model_loaded"),
             "checkpoint_wait_seconds": computed.get("checkpoint_wait_seconds"),
             "rejected_checkpoint_ids": computed.get("rejected_checkpoint_ids", []),
+            "calculator_evaluations": sum(row.get("calculator_evaluations", 0) for row in rows),
+            "initial_scores_reused": sum(bool(row.get("initial_score_reused")) for row in rows),
             "reused_frames": sum(bool(row.get("reused")) for row in rows),
             "new_frames": sum(not bool(row.get("reused")) for row in rows),
             "execution_completed": True,
@@ -739,7 +733,12 @@ def _compact_records(result: dict[str, Any], evidence: Path, *, atomic_archive=F
     if atomic_archive:
         from chem_compute_ml.atomic_results import write_atomic_results
 
-        result["atomic_archive"] = write_atomic_results(rows, evidence)
+        result["atomic_archive"] = write_atomic_results(rows, evidence, scope={
+            k: result[k] for k in (
+                "model_identity", "requested_threads", "optimizer", "charge", "multiplicity", "external_field",
+            )
+            if k in result
+        })
     digest = hashlib.sha256()
     with tempfile.NamedTemporaryFile(
         dir=evidence, prefix="mlip-", suffix=".json", delete=False

@@ -350,6 +350,16 @@ def test_endpoint_keeps_intact_graph_after_contact_loss(call):
     assert evidence["original_label_retained"]
     assert evidence["contact_loss_observed"] and evidence["retain_as_alternative"]
     assert (evidence["denticity_initial"], evidence["denticity_final"]) == (2, 0)
+    row["trajectory"].update(final={"denticity": 2}, events=[], review={"changes": []},
+                             orientation_change_deg=25)
+    request["abc_plan"]["origins"][0]["endpoint_pose_limits"] = {"orientation_change_deg": 20}
+    rotated = call(request)["abc"]["structures"][-1]["endpoint_evidence"]
+    assert rotated["original_label_retained"] and rotated["retain_as_alternative"]
+    assert rotated["pose_changes"]["orientation_change_deg"]["exceeds_limit"] is True
+    del row["trajectory"]["orientation_change_deg"]
+    unknown = call(request)["abc"]["structures"][-1]["endpoint_evidence"]
+    assert unknown["retain_as_alternative"]
+    assert unknown["pose_changes"]["orientation_change_deg"]["exceeds_limit"] is None
 
 
 def test_attempt_history(call):
@@ -642,6 +652,14 @@ def test_skill_paired_branch_replay_through_stdio(tmp_path, monkeypatch):
         mismatch = compare()
         assert any(item.get("detail") == "paired_abc_structure_digest_mismatch"
                    for item in mismatch["issues"])
+        origin = args["abc_plan"]["origins"][-1]
+        origin["endpoint_pose_limits"] = {"orientation_change_deg": 20}
+        origin["relaxed"][0]["trajectory"]["orientation_change_deg"] = 25
+        posed = compare()["abc"]
+        endpoint = next(row for row in posed["structures"]
+                        if row["arm"] == "C" and row["pair_id"] == origin["pair_id"])
+        assert endpoint["endpoint_evidence"]["retain_as_alternative"]
+        assert endpoint["endpoint_evidence"]["pose_changes"]["orientation_change_deg"]["exceeds_limit"]
         from test_mlp_dynamics import analytic_segment, settings
 
         candidate = analytic_segment(settings(), 3)["relabel_candidates"][0]
@@ -896,6 +914,21 @@ def test_skill_atomic_page_through_stdio(tmp_path, monkeypatch):
         by_frame = call_mcp_tool(process, "chem_compute_call_tool", request, 11)["result"]
         assert by_frame["archive_offset"] == 1023 and by_frame["next_offset"] is None
         assert by_frame["positions_angstrom"] == numbers[511:].tolist()
+        delta = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="atomic_delta")
+        changed = write_atomic_results([
+            frame, dict(frame, candidate_id="changed", forces_ev_per_angstrom=numbers / 4),
+        ], tmp_path)
+        args = delta["arguments"]["atomic_delta_page"]
+        for side, receipt in [("previous", single), ("current", changed)]:
+            args[side] = {key: receipt[key] for key in ("sha256", "index_sha256")}
+        result = call_mcp_tool(process, "chem_compute_call_tool", delta, 12)["result"]
+        assert result["changed_count"] == 1 and result["changes"][0]["candidate_id"] == "changed"
+        args["limit"] = 0
+        counts = call_mcp_tool(process, "chem_compute_call_tool", delta, 13)["result"]
+        assert counts["changed_count"] == 1 and counts["changes"] == []
+        args["current"]["index_sha256"] = single["index_sha256"]
+        rejected = call_mcp_tool(process, "chem_compute_call_tool", delta, 14)["result"]
+        assert rejected["blockers"] == ["atomic_archive_index_binding_mismatch"]
     finally:
         process.terminate()
         process.communicate(timeout=10)
@@ -929,6 +962,8 @@ def test_skill_budget_comparison_through_stdio(tmp_path, monkeypatch):
         assert low["cost_used"] == 1 and high["cost_used"] == 3
         assert high["top_k_recall"] is None
         assert partial["paired_changes"][0]["false_elimination_reduction_bounds"] == [1 / 3, 1 / 2]
+        gain = partial["paired_changes"][0]["top_k_recall_gain_bounds"]
+        assert (gain["lower"], gain["upper"]) == (0, 1)
         assert partial["strata"]["uncovered"]["labelled"] == 0
         screen["expected_design_sha256"] = run()["screens"][0]["design_sha256"]
         screen["candidates"][2].update(valid=True, dft_ev=-0.02)

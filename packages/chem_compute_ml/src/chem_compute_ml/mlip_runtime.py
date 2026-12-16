@@ -320,6 +320,19 @@ def tools() -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "result_rows": {"type": "array", "items": {"type": "object"}},
+                    "atomic_delta_page": object_schema(
+                        {
+                            side: object_schema({
+                                key: {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+                                for key in ("sha256", "index_sha256")
+                            }, required=["sha256", "index_sha256"])
+                            for side in ("previous", "current")
+                        } | {
+                            "offset": {"type": "integer", "minimum": 0},
+                            "limit": {"type": "integer", "minimum": 0, "maximum": 128},
+                        },
+                        required=["previous", "current", "limit"],
+                    ),
                     "atomic_detail_page": object_schema(
                         {
                             "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
@@ -332,7 +345,7 @@ def tools() -> list[ToolSpec]:
                         },
                         required=["sha256", "limit"],
                     ),
-                    "abc_plan":{"type":"object","required":["origins","holdout_metals"],"description":"Plan A originals, B rigid scans and C relaxed endpoints. Each origin needs matching pair fields, initial geometry and active_mask, adsorption, height_scan and optional relaxed list. Provide rotation_group for known rotational families. Optional scored_scans accepts full per-weight mlip_score_structure receipts. Recover compact records from the verified details file. Attempts may carry hardware, observed dft_core_hours and endpoint_identity for completed attempts. The latest attempt yields observed_outcomes including right censoring. Pass abc and abc.tasks separately to paired screening. Missing labels remain pending."},
+                    "abc_plan":{"type":"object","required":["origins","holdout_metals"],"description":"Plan A originals, B rigid scans and C relaxed endpoints. Each origin needs matching pair fields, initial geometry and active_mask, adsorption, height_scan and optional relaxed list. Provide rotation_group for known rotational families. Optional scored_scans accepts full per-weight mlip_score_structure receipts. An origin can set endpoint_pose_limits for orientation_change_deg or site_migration_A. Recover compact records from the verified details file. Attempts may carry hardware, observed dft_core_hours and endpoint_identity for completed attempts. The latest attempt yields observed_outcomes including right censoring. Pass abc and abc.tasks separately to paired screening. Missing labels remain pending."},
                     "compact":{"type":"boolean","description":"Omit detailed atom maps and per-group force metrics from aligned_frames. Use adsorbate_indices=[] for clean systems, otherwise supply adsorbate_indices and surface_indices in DFT order. Partial masks require mask_basis=cartesian or direct."},
                     "aligned_frames":{"type":"array","minItems":1,"items":{"type":"object"},
                         "description":"Set result_rows=[] for mapped batches. Each row needs comparison_group, candidate_id, ml with weight_ref, dft with settings_hash and converged, atom_map (DFT to ML zero-based), geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom and optional groups. Both frames need charge, magnetic_state, geometry (species, cell_angstrom, positions_angstrom, pbc), active_mask, force_basis=raw, forces_ev_per_angstrom and energy_ev. For coadsorbates, rigid_groups partitions adsorbate_indices. Optional force_error_limit_ev_per_angstrom reports observed exceedances. A trajectory_reference can replace dft with candidate from MLP dynamics, a matching MLP label, state with active_mask/charge/magnetic_state and a pinned expected_sha256. Include score={model_sha256,record} from MLP scoring to derive the ml observation directly. For endpoint=true give stable_substrate indices."},
@@ -389,6 +402,11 @@ def tools() -> list[ToolSpec]:
                 "atomic_archive": {"type": "boolean", "description": "With compact=true, write local ordered Cartesian vectors for atomic_detail_page reads."},
                 "compact": {"type":"boolean","description":"Local compact receipts include details_path and details_sha256. With adsorption, read records[].adsorption_summary for geometry, raw and active forces, advice and relaxation identity changes."},
             })
+        if specification.name == "mlip_relax_short":
+            specification.input_schema["properties"]["expected_weight_sha256"] = {
+                "type": "string", "pattern": "^[0-9a-f]{64}$",
+                "description": "Pin the local weight digest for the relaxation and first-frame reuse.",
+            }
         if specification.name == "mlip_score_structure":
             frame_range = object_schema(
                 {
@@ -510,7 +528,7 @@ def mlip_relax_short(arguments: JsonDict) -> JsonDict:
         from chem_compute_ml.local_runtime import local_inference
 
         return local_inference(arguments, relax=True)
-    if {"adsorption","threads","checkpoint","compact","atomic_archive"} & arguments.keys():
+    if {"adsorption","threads","checkpoint","compact","atomic_archive","expected_weight_sha256"} & arguments.keys():
         return {"status":"blocked","blockers":["local_options_require_execution_site_local"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":

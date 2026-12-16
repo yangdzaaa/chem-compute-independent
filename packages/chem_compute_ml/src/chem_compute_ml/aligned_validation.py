@@ -234,6 +234,13 @@ def plan_branches(plan):
             structures.append(dict(base, arm="B", status="failed", reason=str(exc)))
         if not item.get("relaxed"):
             structures.append(dict(base, arm="C", status="pending"))
+        pose_limits = item.get("endpoint_pose_limits", {})
+        if not isinstance(pose_limits, dict) or any(
+            field not in ("site_migration_A", "orientation_change_deg")
+            or type(limit) not in (int, float) or not isfinite(limit) or limit < 0
+            for field, limit in pose_limits.items()
+        ):
+            raise ValueError("invalid_endpoint_pose_limits")
         for i, r in enumerate(item.get("relaxed", [])):
             out = dict(base, arm="C", index=i, weight_ref=r.get("weight_ref"))
             structures.append(out)
@@ -275,6 +282,14 @@ def plan_branches(plan):
                 and initial_denticity != final_denticity
             )
             first = _shared_initial_observation(r, evidence, start)
+            pose_changes = {}
+            for field, limit in pose_limits.items():
+                measured = health.get(field, trajectory_summary.get(field))
+                known = type(measured) in (int, float) and isfinite(measured) and measured >= 0
+                pose_changes[field] = dict(
+                    observed=measured if known else None, limit=limit,
+                    exceeds_limit=measured > limit if known else None,
+                )
             out.update(
                 frame,
                 status="proposal",
@@ -289,8 +304,11 @@ def plan_branches(plan):
                     original_label_retained=label_retained,
                     retain_as_alternative=bool(
                         r.get("dissociated") or label_retained is not True or contact_loss
-                        or denticity_changed or "anchor_switch" in changes or first["status"] == "conflict"
+                        or denticity_changed or "anchor_switch" in changes or "site_migration" in changes
+                        or first["status"] == "conflict"
+                        or any(check["exceeds_limit"] is not False for check in pose_changes.values())
                     ),
+                    **({"pose_changes": pose_changes} if pose_changes else {}),
                     initial_comparison=first,
                     contact_loss_observed=contact_loss if changes or health.get("events") is not None else None,
                     denticity_initial=initial_denticity,

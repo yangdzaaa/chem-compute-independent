@@ -787,11 +787,16 @@ def _compare_budgets(rows, plan, k, tolerance):
             [dict(row, kept=row["candidate_id"] in retained) for row in rows], k, tolerance
         ) if recall is None else None
         if strategies:
-            reduction, interval = _valid_fraction(rows, retained - previous)
+            added = retained - previous
+            reduction, interval = _valid_fraction(rows, added)
+            gain_bounds = _partial_recall_bounds(
+                [dict(row, kept=row["candidate_id"] in added) for row in rows], k, tolerance
+            ) if recall is None else None
             changes.append(dict(
                 from_budget=strategies[-1]["budget"], to_budget=budget,
                 false_elimination_reduction=reduction, false_elimination_reduction_bounds=interval,
                 top_k_recall_gain=recall - strategies[-1]["top_k_recall"] if recall is not None else None,
+                top_k_recall_gain_bounds=gain_bounds,
             ))
         strategies.append(dict(
             budget=budget, cost_used=float(cumulative[limit - 1]) if limit else 0,

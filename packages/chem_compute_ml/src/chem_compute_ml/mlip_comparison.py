@@ -41,6 +41,12 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         return {"status": "blocked", "blockers": [issue], "comparison_groups": []}
     audits = {}
     try:
+        if "atomic_delta_page" in arguments:
+            from chem_compute_ml.atomic_results import compare_atomic_indices
+
+            if arguments.get("result_rows") or set(arguments) - {"result_rows", "atomic_delta_page"}:
+                raise ValueError("atomic_delta_page_requires_standalone_read")
+            return compare_atomic_indices(arguments["atomic_delta_page"])
         if "atomic_detail_page" in arguments:
             from chem_compute_ml.atomic_results import read_atomic_results
 
@@ -733,9 +739,13 @@ def joint_score_agreement(models: list[JsonDict], arguments: JsonDict) -> JsonDi
     from collections import defaultdict
 
     by_geometry = defaultdict(dict)
+    indexed_frames = arguments.get("all_frames") or "frame_range" in arguments
     for model in scores:
         for row in model["records"]:
-            matches = by_geometry[geometry_key(row)]
+            identity = geometry_key(row)
+            if indexed_frames:
+                identity = (*identity, row["candidate_id"])
+            matches = by_geometry[identity]
             matches.setdefault(model["weight_ref"], []).append(
                 {
                     **row,
