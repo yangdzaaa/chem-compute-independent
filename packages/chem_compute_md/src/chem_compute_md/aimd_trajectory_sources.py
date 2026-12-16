@@ -239,7 +239,12 @@ def _companion_at(companions, segment, role, step, *, required=False):
             raise
     row = companion.frame_at(step, segment.allow_partial_tail)
     if row is None and required:
-        raise ValueError(f"missing {role} at saved step {step}")
+        raise TrajectorySourceError(
+            "companion_missing_step",
+            f"missing {role} at saved step {step}",
+            path=companion.path,
+            step=step,
+        )
     return row
 
 
@@ -251,7 +256,9 @@ def _attach_indexed_evidence(frame, segment, companions):
             _, symbols, vectors, metadata = force_row
             if symbols != frame.symbols or "time" not in metadata:
                 raise ValueError("VASP force companion requires ordered elements and physical time")
-            frame.time_fs = _check_time(frame.time_fs, _number(metadata["time"]))
+            frame.time_fs = _check_time(
+                frame.time_fs, _number(metadata["time"]), companions["force"].path, step
+            )
             if segment.vasp_force_unit == "hartree/bohr":
                 vectors = vectors * (units.Hartree / units.Bohr)
             if frame.forces is not None and not np.allclose(
@@ -267,7 +274,9 @@ def _attach_indexed_evidence(frame, segment, companions):
             raise ValueError("velocity atom order disagrees with the trajectory")
         if "time" not in metadata:
             raise ValueError("velocity companion requires an explicit physical time")
-        frame.time_fs = _check_time(frame.time_fs, _number(metadata["time"]))
+        frame.time_fs = _check_time(
+            frame.time_fs, _number(metadata["time"]), companions["velocity"].path, step
+        )
         factor = {
             "angstrom/fs": 1.0,
             "angstrom/ps": 0.001,
@@ -276,15 +285,13 @@ def _attach_indexed_evidence(frame, segment, companions):
         }[segment.velocity_unit]
         frame.velocities = vectors * factor
         frame.velocity_source = "indexed_xyz"
-    if "time" in companions:
-        row = companions["time"].frame_at(step, segment.allow_partial_tail)
-        if row is None:
-            raise ValueError(f"missing time at saved step {step}")
-        frame.time_fs = _check_time(frame.time_fs, row[0])
+    row = _companion_at(companions, segment, "time", step, required=True)
+    if row is not None:
+        frame.time_fs = _check_time(frame.time_fs, row[0], companions["time"].path, step)
     row = _companion_at(companions, segment, "stress", step, required=True)
     if row is not None:
         time, *stress = row
-        frame.time_fs = _check_time(frame.time_fs, time)
+        frame.time_fs = _check_time(frame.time_fs, time, companions["stress"].path, step)
         sign = -1 if segment.stress_sign == "pressure_positive" else 1
         converted = np.asarray(stress) * _PRESSURE_FACTORS[segment.stress_unit] * sign
         if frame.stress is not None and not np.allclose(frame.stress, converted, rtol=0, atol=1e-6):
@@ -298,7 +305,7 @@ def _attach_indexed_evidence(frame, segment, companions):
     row = _companion_at(companions, segment, "pressure", step, required=True)
     if row is not None:
         time, pressure = row
-        frame.time_fs = _check_time(frame.time_fs, time)
+        frame.time_fs = _check_time(frame.time_fs, time, companions["pressure"].path, step)
         scalar = pressure * _PRESSURE_FACTORS[segment.pressure_unit] / units.GPa
         if segment.pressure_kind == "hydrostatic_stress":
             if hydrostatic is not None and abs(hydrostatic - scalar) > 0.002:
@@ -535,9 +542,14 @@ class _Companion:
         return {"matched_rows": self.matched, "unmatched_rows": self.skipped}
 
 
-def _check_time(observed: float | None, reference: float | None) -> float | None:
+def _check_time(observed: float | None, reference: float | None, path, step) -> float | None:
     if observed is not None and reference is not None and abs(observed - reference) > 0.001:
-        raise ValueError("native companion time differs by more than 0.001 fs")
+        raise TrajectorySourceError(
+            "companion_time_conflict",
+            f"native companion time differs by more than 0.001 fs ({observed} versus {reference})",
+            path=path,
+            step=step,
+        )
     return observed if observed is not None else reference
 
 
@@ -548,19 +560,19 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
         segment.path, growing=segment.allow_partial_tail, cursor=cursor
     ):
         time = _number(metadata["time"]) if "time" in metadata else None
+        if segment.timestep_fs is not None:
+            time = _check_time(step * segment.timestep_fs, time, segment.path, step)
         thermo = {"potential_ev": _number(metadata["e"]) * units.Hartree} if "e" in metadata else {}
         if "cell" in companions:
-            cell_row = companions["cell"].frame_at(step, segment.allow_partial_tail)
-            if cell_row is None:
-                raise ValueError(f"missing CP2K cell at saved step {step}")
+            cell_row = _companion_at(companions, segment, "cell", step, required=True)
             cell_time, cell = cell_row
-            time = _check_time(time, cell_time)
+            time = _check_time(time, cell_time, companions["cell"].path, step)
         else:
             cell = np.asarray(segment.fixed_cell_angstrom, dtype=float)
         energy_row = _companion_at(companions, segment, "thermo", step)
         if energy_row is not None:
             energy_time, terms = energy_row
-            time = _check_time(time, energy_time)
+            time = _check_time(time, energy_time, companions["thermo"].path, step)
             _check_energy(thermo.get("potential_ev"), terms["potential_ev"], 3e-6)
             thermo.update(terms)
         force_row = _companion_at(companions, segment, "force", step)
@@ -570,7 +582,7 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
             if force_symbols != symbols:
                 raise ValueError(f"CP2K force atom order differs at step {step}")
             force_time = _number(force_metadata["time"]) if "time" in force_metadata else None
-            time = _check_time(time, force_time)
+            time = _check_time(time, force_time, companions["force"].path, step)
             if "e" in force_metadata:
                 _check_energy(
                     thermo.get("potential_ev"), _number(force_metadata["e"]) * units.Hartree, 3e-6
@@ -581,7 +593,7 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
         calculation_mode = "md" if energy_row is not None else "unknown"
         log_row = companions["log"].at(step) if "log" in companions else None
         if log_row:
-            time = _check_time(time, log_row["time_fs"])
+            time = _check_time(time, log_row["time_fs"], companions["log"].path, step)
             log_energy = log_row["potential_hartree"] * units.Hartree
             native_energy = thermo.get("potential_ev")
             _check_energy(native_energy, log_energy, 3e-6)
@@ -809,7 +821,12 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                 _, changes = find_mic(atoms.positions - frame.positions, frame.cell, segment.pbc)
                 if np.any(changes > 2e-6):
                     raise ValueError("VASP velocity snapshot coordinates disagree")
-                frame.time_fs = _check_time(frame.time_fs, segment.velocity_contcar_time_fs)
+                frame.time_fs = _check_time(
+                    frame.time_fs,
+                    segment.velocity_contcar_time_fs,
+                    segment.velocity_contcar_path,
+                    step,
+                )
                 frame.velocities = raw_velocities
                 frame.velocity_source = "vasp_contcar"
                 snapshot_matched = True

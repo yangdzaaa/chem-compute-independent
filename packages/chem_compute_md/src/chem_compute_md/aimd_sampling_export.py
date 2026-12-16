@@ -148,7 +148,7 @@ def _trajectory_tasks(segments):
     return {task for segment in segments if (task := segment["source"].get("task_ref"))}
 
 
-def _selection(connection, metadata, request, feedback):
+def _selection(connection, metadata, request, feedback, event_page=None):
     varying = (
         request.observable == "volume_angstrom3"
         or request.interface is not None
@@ -180,6 +180,20 @@ def _selection(connection, metadata, request, feedback):
         )
     else:
         events = []
+    if event_page is not None:
+        offset, limit = event_page
+        return dict(
+            status="ok",
+            event_page=dict(
+                offset=offset,
+                count=len(events),
+                next_offset=offset + limit if offset + limit < len(events) else None,
+                items=[
+                    _event_window_reference(connection, request, item, event)
+                    for item in events[offset : offset + limit]
+                ],
+            ),
+        )
     event_times = [item["time_fs"] for item in events]
     event_omission = (
         "outside_pair_event_window" if request.pair_event else "outside_interface_event_window"
@@ -482,7 +496,7 @@ def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> 
     return str(path)
 
 
-def _clip_side(connection, request, event_step, time, settings, *, backward):
+def _clip_side(connection, request, event_step, time, settings, maximum, *, backward):
     lower, upper = request.sql_args()
     predicate = "step < ? AND step >= ?" if backward else "step > ? AND step <= ?"
     order = "DESC" if backward else "ASC"
@@ -501,9 +515,38 @@ def _clip_side(connection, request, event_step, time, settings, *, backward):
         if row["gap_before"] and not backward:
             break
         steps.append(row["step"])
-        if row["gap_before"] or len(steps) >= request.event_clip_max_frames:
+        if row["gap_before"] or len(steps) >= maximum:
             break
     return steps
+
+
+def _event_window_reference(connection, request, event, settings):
+    step, time = event["step"], event["time_fs"]
+    anchor = connection.execute("SELECT gap_before FROM frames WHERE step=?", (step,)).fetchone()
+    maximum = 129
+    before = (
+        []
+        if anchor["gap_before"]
+        else _clip_side(connection, request, step, time, settings, maximum, backward=True)
+    )
+    after = _clip_side(connection, request, step, time, settings, maximum, backward=False)
+    refs = [
+        dict(
+            connection.execute(
+                "SELECT step,time_fs,segment,native_step,source_frame,scf FROM frames WHERE step=?",
+                (s,),
+            ).fetchone()
+        )
+        for s in (before[0] if before else step, step, after[0] if after else step)
+    ]
+    return event | dict(
+        nearest_before=refs[0] if before else None,
+        observation=refs[1],
+        nearest_after=refs[2] if after else None,
+        observed_before_at_least=len(before),
+        observed_after_at_least=len(after),
+        counts_capped=len(before) == maximum or len(after) == maximum,
+    )
 
 
 def _event_clips(connection, request, entries, natoms, atom_budget):
@@ -519,9 +562,25 @@ def _event_clips(connection, request, entries, natoms, atom_budget):
         before = (
             []
             if anchor["gap_before"]
-            else _clip_side(connection, request, event_step, time, settings, backward=True)
+            else _clip_side(
+                connection,
+                request,
+                event_step,
+                time,
+                settings,
+                request.event_clip_max_frames,
+                backward=True,
+            )
         )
-        after = _clip_side(connection, request, event_step, time, settings, backward=False)
+        after = _clip_side(
+            connection,
+            request,
+            event_step,
+            time,
+            settings,
+            request.event_clip_max_frames,
+            backward=False,
+        )
         if not before or not after:
             omitted.append(
                 dict(event_step=event_step, reason="event_not_bracketed_by_trusted_frames")
@@ -567,6 +626,7 @@ def export_aimd_frames(
     check_source=None,
     max_selection_atoms: int | None = None,
     feedback=None,
+    event_page=None,
 ) -> dict:
     """Select frames under one read snapshot and optionally export a re-label bundle."""
     request = SelectionOptions.model_validate(options)
@@ -576,7 +636,7 @@ def export_aimd_frames(
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
         metadata = trajectory_metadata(connection)
         previous = _feedback_state(connection, metadata, feedback)
-        result = _selection(connection, metadata, request, previous)
+        result = _selection(connection, metadata, request, previous, event_page=event_page)
         entries = result.pop("selected", [])
         if (
             max_selection_atoms is not None
@@ -774,6 +834,8 @@ def bind_aimd_dft_labels(
     mlp_energy_reference: str | None = None,
     previous_mlp_lineage: dict | None = None,
     selection_manifest_sha256: str | None = None,
+    reused_labels: list[dict] | None = None,
+    label_stores_read: int | None = None,
 ) -> dict:
     """Join already parsed eV / eV Å⁻¹ single-point results to the original frame order."""
     if manifest.get("schema_version") != EXPORT_SCHEMA or not method_ref or not energy_kind:
@@ -791,7 +853,10 @@ def bind_aimd_dft_labels(
             raise ValueError("selection manifest geometry or source digest disagrees")
     parsed = [DFTLabel.model_validate(raw) for raw in labels]
     rejected = list(source_rejections or [])
-    present = [label.frame_id for label in parsed] + [item["frame_id"] for item in rejected]
+    reused = reused_labels or []
+    present = [label.frame_id for label in parsed] + [
+        item["frame_id"] for item in (*rejected, *reused)
+    ]
     if len(set(present)) != len(present):
         raise ValueError("duplicate DFT labels for one frame")
     accepted = []
@@ -837,6 +902,8 @@ def bind_aimd_dft_labels(
         energy_kind=energy_kind,
         accepted=accepted,
         rejected=rejected,
+        reused_labels=reused,
+        label_stores_read=label_stores_read,
         file_sha256={},
         missing_frame_ids=sorted(set(frames) - set(present)),
         scientific_qualification="not_evaluated",
@@ -847,7 +914,9 @@ def bind_aimd_dft_labels(
         accepted_by_source_kind=dict(
             Counter(record["label"]["source_kind"] for record in accepted)
         ),
-        status="ok" if len(accepted) == len(frames) and accepted and not rejected else "partial",
+        status="ok"
+        if (accepted or reused) and len(accepted) + len(reused) == len(frames) and not rejected
+        else "partial",
         **mlp_data,
     )
     if destination is not None and (accepted or mlp_split is not None):

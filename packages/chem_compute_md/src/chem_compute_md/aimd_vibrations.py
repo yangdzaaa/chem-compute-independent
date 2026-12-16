@@ -117,6 +117,7 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
     previous_slope = None
     block = 0
     reported = options.velocity_source == "reported"
+    previous_origin = None
 
     check_cell = _cell_checks(pbc)
 
@@ -140,12 +141,17 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
                 excluded["missing_reported_velocity"] += 1
                 block += 1
                 continue
+            origin = frame.get("velocity_source")
+            if previous_origin is not None and origin != previous_origin:
+                excluded["reported_origin_boundaries"] += 1
+                block += 1
+            previous_origin = origin
             yield (
                 row_ref,
                 np.asarray(velocity)[indices],
                 block,
                 [row_ref],
-                frame.get("velocity_source"),
+                origin,
                 memberships(frame) if memberships else None,
             )
             continue
@@ -181,6 +187,13 @@ def _velocities(rows, options, indices, pbc, excluded, memberships):
         if previous_slope is not None:
             before = stencil[0]
             dt_left, dt_right = left[1] - before[1], right[1] - left[1]
+            segments = {point[4][2] for point in stencil}
+            tolerance = max(max(dt_left, dt_right) * 1e-5, 4 * math.ulp(right[1]))
+            if len(segments) > 1 and abs(dt_left - dt_right) > tolerance:
+                excluded["restart_cadence_boundary_derivatives"] += 1
+                block += 1
+                previous_slope = slope
+                continue
             velocity = (dt_right * previous_slope + dt_left * slope) / (dt_left + dt_right)
             yield (
                 left[4],
@@ -208,8 +221,10 @@ class _SpectralBlocks:
         self.previous_time = self.previous_block = None
         self.spectra = self.correlation = self.frequencies = None
         self.blocks = self.discarded = self.breaks = 0
+        self.block_sources = []
+        self.first_ref = None
 
-    def add(self, time, block, velocity, groups):
+    def add(self, time, block, velocity, groups, ref=None, origin=None):
         if self.dt is None:
             return
         if 8 * math.ulp(time) > self.dt:
@@ -225,6 +240,8 @@ class _SpectralBlocks:
             self.pending_groups.clear()
             self.breaks += 1
         self.previous_time, self.previous_block = time, block
+        if not self.pending:
+            self.first_ref = ref
         self.pending.append(velocity)
         if groups is not None:
             self.pending_groups.append(groups)
@@ -258,6 +275,22 @@ class _SpectralBlocks:
             self.correlation += vacf
         else:
             self.frequencies, self.spectra, self.correlation = freq, spectrum, vacf
+        offset = self.options.spectral_block_offset
+        if offset <= self.blocks < offset + self.options.spectral_block_limit:
+            first_step, first_time, first_segment, _ = self.first_ref
+            last_step, last_time, last_segment, _ = ref
+            self.block_sources.append(
+                dict(
+                    index=self.blocks,
+                    first_step=first_step,
+                    last_step=last_step,
+                    first_time_fs=first_time,
+                    last_time_fs=last_time,
+                    first_segment=first_segment,
+                    last_segment=last_segment,
+                    velocity_origin=origin,
+                )
+            )
         self.blocks += 1
 
     def result(self):
@@ -268,6 +301,16 @@ class _SpectralBlocks:
             complete_blocks=self.blocks,
             discarded_velocity_samples=self.discarded + len(self.pending),
             continuity_or_cadence_breaks=self.breaks,
+            block_page=dict(
+                count=self.blocks,
+                offset=self.options.spectral_block_offset,
+                items=self.block_sources,
+                next_offset=self.options.spectral_block_offset + self.options.spectral_block_limit
+                if self.options.spectral_block_limit
+                and self.options.spectral_block_offset + self.options.spectral_block_limit
+                < self.blocks
+                else None,
+            ),
         )
         if not self.blocks:
             return result
@@ -342,18 +385,20 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
             "WHERE step BETWEEN ? AND ? ORDER BY step",
             request.sql_args(),
         )
-        excluded, samples, segments_seen = Counter(), [], set()
+        excluded, samples, segments_seen, origins = Counter(), [], set(), Counter()
         blocks = _SpectralBlocks(request, len(indices), labels)
         count, energy_sum = 0, 0.0
-        for (step, time, _, _), velocity, block, refs, source, groups in _velocities(
+        for ref, velocity, block, refs, source, groups in _velocities(
             rows, request, indices, meta["pbc"], excluded, memberships
         ):
+            step, time, _, _ = ref
             count += 1
+            origins[source or "unspecified_reported"] += 1
             segments_seen.update(ref[2] for ref in refs)
             kinetic = float(np.dot(masses, np.square(velocity).sum(axis=1)) / (2 * units.fs**2))
             energy_sum += kinetic
-            blocks.add(time, block, velocity * weights, groups)
-            if len(samples) < request.sample_limit:
+            blocks.add(time, block, velocity * weights, groups, ref, source)
+            if request.sample_offset < count <= request.sample_offset + request.sample_limit:
                 samples.append(
                     dict(
                         step=step,
@@ -369,7 +414,7 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
                     )
                 )
         return dict(
-            schema_version="chem.compute.md.aimd-vibrations.v2",
+            schema_version="chem.compute.md.aimd-vibrations.v3",
             scientific_qualification="not_evaluated",
             velocity_source=request.velocity_source,
             coordinate_frame=request.coordinate_frame,
@@ -387,6 +432,15 @@ def analyze_aimd_vibrations(store_path: str | Path, options: dict, *, check_sour
             mass_weighted=request.mass_weighted,
             scipy_version=scipy.__version__,
             excluded=dict(excluded),
+            velocity_sample_origins=dict(origins),
+            sample_page=dict(
+                offset=request.sample_offset,
+                count=count,
+                limit=request.sample_limit,
+                next_offset=request.sample_offset + request.sample_limit
+                if request.sample_limit and request.sample_offset + request.sample_limit < count
+                else None,
+            ),
             samples=samples,
             source_segments=[meta["segments"][index] for index in sorted(segments_seen)],
             spectrum=blocks.result(),
