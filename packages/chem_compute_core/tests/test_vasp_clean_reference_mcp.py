@@ -76,6 +76,8 @@ def test_excess_surface(tmp_path):
 
 
 def test_cached_replay(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
     cache = tmp_path / "evidence"
     cache.mkdir()
     args = dict(workdir=str(tmp_path), task_family="convergence",
@@ -99,14 +101,21 @@ def test_cached_replay(tmp_path):
         assert result.pop("replay")["hits"] == hits
         assert result == baseline
     next(cache.rglob("*.json")).write_text("broken")
-    assert once(reuse_observations=True)["replay"]["hits"] == 2
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(once, reuse_observations=True, workers=2) for _ in range(2)]
+        for future in futures:
+            result = future.result()
+            assert result.pop("replay")["hits"] in {2, 3}
+            assert result == baseline
     next((cache / "vasp-convergence-v1").glob("*.json")).unlink()
     recovered = once(reuse_observations=True, workers=2)
     assert recovered.pop("replay")["hits"] == 2
     assert recovered == baseline
     assert once(reuse_observations=True)["replay"]["hits"] == 3
     args["analysis_parameters"]["tolerance_ev_per_atom"] = .01
-    assert once(reuse_observations=True)["replay"]["hits"] == 0
+    tightened = once(reuse_observations=True)
+    assert tightened["replay"]["hits"] == 3
+    assert tightened["details"]["tolerance_ev_per_atom"] == .01
     args["analysis_parameters"]["tolerance_ev_per_atom"] = .1
     path = tmp_path / "point-001/vasprun.xml"
     path.write_text(path.read_text().replace("-1.0", "-2.0") + "\n")

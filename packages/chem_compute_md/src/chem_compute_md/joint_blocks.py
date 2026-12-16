@@ -13,16 +13,24 @@ from chem_compute_md.time_statistics import (
 )
 
 
-def _joint_residence(times, occupied, width):
+def _joint_residence(times, occupied, width, boundaries):
     changes = np.diff(occupied.astype(np.int8), axis=0, prepend=0, append=0)
     rows = []
+    entry_blocks = np.searchsorted(boundaries[1:-1], times, side="right")
+    count = len(boundaries) - 1
+    evidence = np.zeros((count, 3, occupied.shape[1]))
     for layer, transitions in enumerate(changes.T):
         entries = np.flatnonzero(transitions == 1)
         exits = np.flatnonzero(transitions == -1)
         survival = residence_survival(times, entries, exits)
         complete = (entries > 0) & (exits < len(times))
+        completed_blocks = entry_blocks[entries[complete]]
+        censored_blocks = entry_blocks[entries[(entries > 0) & (exits == len(times))]]
         entries, exits = entries[complete], exits[complete]
         durations = times[exits] - times[entries]
+        evidence[:, 0, layer] = np.bincount(completed_blocks, minlength=count)
+        evidence[:, 1, layer] = np.bincount(censored_blocks, minlength=count)
+        evidence[:, 2, layer] = np.bincount(completed_blocks, weights=durations, minlength=count)
         rows.append(
             dict(
                 complete_events=len(entries),
@@ -34,7 +42,7 @@ def _joint_residence(times, occupied, width):
                 **residence_error(times, entries, durations, width, elapsed=True),
             )
         )
-    return rows
+    return rows, evidence
 
 
 def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False):
@@ -92,6 +100,7 @@ def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False
             elapsed_blocks(t, values, size) for values in (carbon_counts, nitrogen_counts, volumes)
         )
         boundaries = np.linspace(t[0], t[-1], size + 1)
+        residence, residence_blocks = _joint_residence(t, occupied, width, boundaries)
         result["elapsed"] = dict(
             weighting="left-held samples in equal-duration blocks over the observed time span",
             first_time_ps=float(t[0]),
@@ -116,11 +125,14 @@ def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False
                     mean_volume_nm3=time_volume[i].tolist(),
                     joint_occupied_time_fraction=fractions[i].tolist(),
                     CN_covariance_mol_L2=(moments[i] - c_blocks[i] * n_blocks[i]).tolist(),
+                    joint_residence_completed_entries=residence_blocks[i, 0].astype(int).tolist(),
+                    joint_residence_censored_entries=residence_blocks[i, 1].astype(int).tolist(),
+                    joint_residence_completed_duration_ps=residence_blocks[i, 2].tolist(),
                 )
                 for i in range(size)
             ],
-            joint_residence=_joint_residence(t, occupied, width),
-            joint_residence_definition="Consecutive observed co-occupancy in a layer by any selected C and N. Bounds assume single transitions between saved frames. Boundary-censored events are excluded from means.",
+            joint_residence=residence,
+            joint_residence_definition="Consecutive observed co-occupancy in a layer by any selected C and N. Blocks attribute an event to its observed entry time and follow it to its exit or trajectory end. Bounds assume single transitions between saved frames. Boundary-censored events are excluded from means.",
         )
     return result
 

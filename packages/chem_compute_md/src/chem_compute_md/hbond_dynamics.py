@@ -5,6 +5,18 @@ import numpy as np
 from chem_compute_md.time_statistics import residence_bounds, residence_error, residence_survival
 
 
+def bond_present(x, box, triple, spec, vectors):
+    donor, hydrogen, acceptor = triple
+    dh = vectors(x[:, donor] - x[:, hydrogen], box)
+    ah = vectors(x[:, acceptor] - x[:, hydrogen], box)
+    scale = np.linalg.norm(dh, axis=1) * np.linalg.norm(ah, axis=1)
+    if np.any(scale == 0):
+        raise ValueError("zero bond length")
+    cosine = (dh * ah).sum(axis=1) / scale
+    distance = np.linalg.norm(vectors(x[:, donor] - x[:, acceptor], box), axis=1)
+    return (cosine <= np.cos(np.deg2rad(spec["min_angle_deg"]))) & (distance <= spec["max_da_nm"])
+
+
 def observed_pairs(mask, times, tick, limit):
     """Only exact lag endpoints. All saved observations in between must survive."""
     ticks = np.rint((times - times[0]) / tick).astype(np.int64)

@@ -67,6 +67,40 @@ def test_enthalpy_components_and_closed_cycle():
     assert result["rates"][0]["reaction_enthalpy_kj_mol"] == pytest.approx(
         audit["reaction_enthalpies_kj_mol"]["f"]
     )
+    from scipy.constants import physical_constants
+
+    factor = physical_constants["Hartree energy in eV"][0] * 96.485332123
+    data["gibbs_entropy_evidence"] = {}
+    for row in run["conformers"]:
+        sha = row["sha256"]
+        base = dict(temperature_k=300.0, reference_state="1atm", source_sha256=sha)
+        data["gibbs_entropy_evidence"][sha] = {
+            "0": dict(
+                gibbs=dict(
+                    base,
+                    kind="standard_gibbs",
+                    unit="kJ/mol",
+                    value=row["g_hartree"] * factor,
+                    evidence_ref="independent-G",
+                ),
+                entropy=dict(
+                    base,
+                    kind="standard_entropy",
+                    unit="J/mol/K",
+                    value=0.004 * factor / 0.3,
+                    evidence_ref="independent-S",
+                ),
+            )
+        }
+    checked = plan(data, "microkinetics")
+    assert checked["status"] == "ok", checked
+    assert checked["required_followups"][0]["standard_entropies_j_mol_k"]["A"] == pytest.approx(
+        0.004 * factor / 0.3
+    )
+    bad = data["gibbs_entropy_evidence"]["0" * 64]["0"]["entropy"]
+    bad["value"] += 1
+    assert plan(data, "microkinetics")["caveats"] == ["enthalpy_gibbs_entropy_closure_failed"]
+    bad["value"] -= 1
     source = data["enthalpy_evidence"]["0" * 64]["0"]
     source["components"]["electronic"] += 0.1
     assert plan(data, "microkinetics")["caveats"] == ["enthalpy_electronic_reference_mismatch"]
@@ -121,7 +155,7 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     obs = _observation()
-    correction = dict(temperature_k=300, expected_mode_count=2)
+    correction = dict(temperature_k=300, expected_mode_count=2, temperatures_k=[250, 300, 400])
     images, structures, endpoints = [], [], {}
     for state, image, x in zip(
         ("initial", "transition", "final"), obs.images, (9.8, 0, 0.2), strict=True
@@ -208,6 +242,11 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         reply = call_mcp_tool(process, campaign, call, 5)
         assert reply["status"] == "ok", reply
         step = reply["required_followups"][0]["rates"][-1]
+        grid = step["neb_evidence"]["thermal_grid"]
+        assert [row["temperature_k"] for row in grid["rows"]] == [250, 300, 400]
+        assert grid["rows"][1]["forward"]["harmonic_free_energy_barrier_ev"] == pytest.approx(
+            step["forward_barrier_ev"]
+        )
         assert step["neb_evidence"]["qualification_id"] == report["qualification_id"]
         enthalpy = step["neb_evidence"]["enthalpy"]
         assert enthalpy["reaction_enthalpy_kj_mol"] == pytest.approx(0.3 * 96.48533212)
@@ -232,6 +271,12 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         binding["enthalpy_evidence"]["final"]["reference_state"] = "other"
         assert call_mcp_tool(process, campaign, call, 7)["caveats"] == [
             "enthalpy_source_temperature_or_standard_state_mismatch"
+        ]
+        binding["enthalpy_evidence"]["final"]["reference_state"] = binding["reference_state"]
+        grid_row = report["harmonic_barriers"]["temperature_rows"][0]
+        grid_row["forward"]["delta_entropy_ev_per_k"] += 1e-4
+        assert call_mcp_tool(process, campaign, call, 8)["caveats"] == [
+            "neb_temperature_grid_thermal_closure_failed"
         ]
     finally:
         process.terminate()

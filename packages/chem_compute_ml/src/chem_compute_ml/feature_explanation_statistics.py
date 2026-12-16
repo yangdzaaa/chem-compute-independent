@@ -27,6 +27,31 @@ class BlockExchange:
     eligible: object
     coverage: dict
 
+    def within_support(self, supported):
+        import numpy as np
+
+        buckets = []
+        eligible = np.zeros_like(self.eligible)
+        outside, stranded = 0, 0
+        for bucket in self.buckets:
+            kept = bucket[supported[bucket].all(axis=1)]
+            outside += len(bucket) - len(kept)
+            if len(kept) > 1:
+                buckets.append(kept)
+                eligible[kept] = True
+            else:
+                stranded += len(kept)
+        return BlockExchange(
+            buckets,
+            eligible,
+            dict(
+                eligible_groups=sum(map(len, buckets)),
+                eligible_rows=int(eligible.sum()),
+                outside_training_support_groups=outside,
+                lost_compatible_donor_groups=stranded,
+            ),
+        )
+
     def orders(self, repeats, seed):
         import numpy as np
 

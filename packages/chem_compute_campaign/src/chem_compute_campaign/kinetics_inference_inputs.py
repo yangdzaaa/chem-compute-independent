@@ -28,9 +28,15 @@ class Parameter(Input):
     lower_ev: float
     upper_ev: float
     initial_ev: float
+    entropy_reference_temperature_k: Positive | None = None
 
     @model_validator(mode="after")
     def validate_parameter(self):
+        if (
+            self.entropy_reference_temperature_k is not None
+            and self.kind != "transition_state_shift"
+        ):
+            raise ValueError("entropy_term_requires_transition_state_shift")
         if len(set(self.targets)) != len(self.targets):
             raise ValueError("parameter_targets_must_be_distinct")
         if not self.lower_ev < self.upper_ev or not (
@@ -38,6 +44,10 @@ class Parameter(Input):
         ):
             raise ValueError("parameter_initial_must_be_within_ordered_bounds")
         return self
+
+    def temperature_factor(self, temperature_k):
+        reference = self.entropy_reference_temperature_k
+        return 1.0 if reference is None else temperature_k / reference
 
 
 class ObservationTime(Input):
@@ -194,6 +204,12 @@ class Profile(Input):
     refinement_steps: int = Field(default=0, ge=0, le=12)
 
 
+class JointProfile(Input):
+    parameters: list[Name] = Field(min_length=2, max_length=4)
+    points_ev: list[list[float]] = Field(min_length=2, max_length=64)
+    level: float = Field(default=0.95, gt=0, lt=1)
+
+
 class ReplayLattice(Input):
     condition_id: Name
     document: LatticeModel
@@ -250,6 +266,16 @@ class DesignCandidate(Input):
     observation_times_s: dict[Name, Positive] = Field(default_factory=dict)
     measurement_sigmas: dict[Name, Positive] = Field(default_factory=dict)
     correlation: list[list[float]] | None = None
+    cost: Positive = 1.0
+
+
+class DesignPortfolio(Input):
+    cost_budget: Positive
+    max_conditions: int = Field(ge=1, le=16)
+    max_combinations: int = Field(default=1000, ge=1, le=20000)
+    cross_candidate_correlation: list[list[float]] | None = Field(
+        default=None, min_length=2, max_length=256
+    )
 
 
 class ExperimentDesign(Input):
@@ -259,6 +285,7 @@ class ExperimentDesign(Input):
     ph: DesignRange | None = None
     observation_time_s: DesignRange | None = None
     max_forward_solves_per_candidate: int = Field(default=100, ge=1, le=4000)
+    portfolio: DesignPortfolio | None = None
 
 
 class Settings(Input):
@@ -273,12 +300,14 @@ class Settings(Input):
     bootstrap_starts: int = Field(default=1, ge=1, le=8)
     interval_level: float = Field(default=0.95, gt=0, lt=1)
     profiles: list[Profile] = Field(default_factory=list, max_length=32)
+    joint_profiles: list[JointProfile] = Field(default_factory=list, max_length=8)
     holdout_intervals: bool = Field(
         default=False,
         description="Estimate pointwise parameter and future observation intervals from the training Jacobian.",
     )
     sample_replay: SampleReplay | None = None
     experiment_design: ExperimentDesign | None = None
+    compare_constant_barrier: bool = False
 
 
 class Output(Input):
@@ -286,9 +315,12 @@ class Output(Input):
     include_checkpoint: bool = False
     forward_cache_entries: int = Field(default=0, ge=0, le=64)
     reuse_forward_cache_only: bool = False
+    reuse_unchanged_fit_units: bool = False
 
     @model_validator(mode="after")
     def validate_cache_request(self):
+        if self.reuse_forward_cache_only and self.reuse_unchanged_fit_units:
+            raise ValueError("choose_one_checkpoint_update_mode")
         if self.reuse_forward_cache_only and not self.forward_cache_entries:
             raise ValueError("forward_cache_entries_required_for_cache_only_refit")
         return self

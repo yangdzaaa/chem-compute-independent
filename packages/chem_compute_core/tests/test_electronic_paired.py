@@ -361,6 +361,14 @@ def test_spin_moment_volume_and_periodic_bond_pair(tmp_path):
     assert changes["cohp_window.up"]["orbital_pairs"] == ["4s-3dz2"]
     assert changes["pdos_window.1.metal.s.down.states"]["delta"] == pytest.approx(1)
     assert changes["pdos_window.1.metal.s.up.states"]["delta"] == pytest.approx(-1)
+    spec["pair"]["projection_frames"] = {
+        "clean": {"spin_axis": [0, 0, 1]},
+        "adsorbed": {"spin_axis": [1, 0, 0]},
+    }
+    spin_rotated = render(args)["paired_changes"]["records"]["1"]["changes"]
+    assert spin_rotated["pdos_window.1.metal.s.up.states"]["reason"] == "spin_axis_incompatible"
+    assert spin_rotated["pdos_window.1.metal.s.sum.states"] == changes["pdos_window.1.metal.s.sum.states"]
+    spec["pair"].pop("projection_frames")
     charge = tmp_path / "1" / "CHGDIFF"
     charge.write_text(charge.read_text().rsplit(" 1\n", 1)[0] + "\n")
     bad = render(args)["paired_changes"]["records"]["1"]["changes"]
@@ -524,13 +532,51 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         altered = copy.deepcopy(request)
         altered["features"][0]["unit"] = "eV"
         assert "receipt" not in ml(dict(explain, regression=altered))
+        candidate_root = tmp_path / "candidate"
+        candidate_root.mkdir()
+        candidate_args = paired_inputs(candidate_root)
+        candidate_batch = candidate_args["dos_batch"]
+        candidate_spec = candidate_args["dataset"]["files"]["1"]
+        candidate_sample = candidate_batch["samples"][0]
+        candidate_sample.update(id="unlabelled-candidate", task_id="unlabelled-candidate")
+        candidate_spec["energy"]["material_id"] = "Pd"
+        candidate_spec["adsorption"].update(parent_id="Pd", substrate_id="Pd")
+        for ref in (candidate_sample, candidate_spec["energy"]["clean"]):
+            path = candidate_root / ref["path"]
+            updated = path.read_text().replace("Fe", "Pd").replace(
+                "</parameters>", '<i name="LVHAR" type="logical">T</i></parameters>'
+            )
+            path.write_text(updated)
+            ref["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        for rel in ("1.pos", "1/LOCPOT", "Fe/LOCPOT"):
+            path = candidate_root / rel
+            path.write_text(path.read_text().replace("Fe", "Pd"))
+        candidate_batch["samples"] = [candidate_sample]
+        candidate_batch.update({k: args["dos_batch"][k] for k in ("selections", "window_ev", "near_fermi_ev")})
+        candidate_settings = candidate_args["dataset"]
+        candidate_settings.pop("study")
+        candidate_settings.update(
+            components=["bader", "locpot"],
+            files={"unlabelled-candidate": candidate_spec},
+        )
+        candidate_report = invoke("electronic-post", "sumo_band_dos_render", candidate_args)["paired_changes"]
+        candidate_changes = candidate_report["records"]["unlabelled-candidate"]["changes"]
+        feature_names = handoff["recipe"]["request_order"]
+        assert all(
+            candidate_changes[name]["reason"] is None
+            and candidate_changes[name]["unit"] == handoff["recipe"]["features"][name]["unit"]
+            for name in feature_names
+        )
         candidate = dict(
             explain,
             scope="training",
             replay_model=True,
             expected_artifact_sha256=receipt["artifact_sha256"],
             candidate_explanation={"candidates": [
-                {"sample_id": "unlabelled-candidate", "values": [0.7, -1]},
+                {
+                    "sample_id": "unlabelled-candidate",
+                    "values": [candidate_changes[name]["delta"] for name in feature_names],
+                },
             ]},
         )
         evaluated = ml(candidate)
@@ -817,6 +863,15 @@ def test_reconstructed_site_and_projected_shells_through_mcp(tmp_path):
         reassigned, _ = read(6)
         assert reassigned["mapping_analysis"]["site_membership_invariant"]
         assert reassigned["changes"] == changes
+        selections.append({"site": "metal", "orbital": "px", "atoms": [1, 2]})
+        spec["pair"]["projection_frames"] = {
+            "clean": {"orbital_axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]},
+            "adsorbed": {"orbital_axes": [[0, 1, 0], [-1, 0, 0], [0, 0, 1]]},
+        }
+        rotated, _ = read(7)
+        assert rotated["projection_frame_status"]["orbital_axes"] == "mismatch"
+        assert rotated["changes"]["pdos_window.1.metal.px.unpolarized.states"]["reason"] == "orbital_frame_rotated"
+        assert rotated["changes"]["pdos_window.1.metal.p.unpolarized.states"] == changes["pdos_window.1.metal.p.unpolarized.states"]
     finally:
         server.kill()
         server.wait()
@@ -1007,6 +1062,10 @@ def test_pair_group_skill_example_stdio(tmp_path):
         assert q["accumulation_e"] == pytest.approx(0.5)
         assert q["depletion_e"] == pytest.approx(-0.5)
         assert q["dipole"]["normal"] == [0, 0, 1]
+        charges = charge["paired_changes"]["records"]["1"]["changes"]
+        assert charges["charge_difference.charge.lower"]["delta"] == pytest.approx(0.25)
+        assert charges["charge_difference.charge.upper"]["delta"] == pytest.approx(-0.25)
+        assert sum(charges[f"{dipole_name}.{side}"]["delta"] for side in ("lower", "upper")) == pytest.approx(delta["delta"])
         broken, payload = raw_outputs[1]
         broken.write_bytes(payload[:-3])
         unavailable = run(12)["paired_changes"]["records"]["1"]["changes"][dipole_name]
@@ -1016,6 +1075,49 @@ def test_pair_group_skill_example_stdio(tmp_path):
         config["surface"]["axis_sign"] = -1
         reversed_normal = run(14)["paired_changes"]["records"]["1"]["changes"][dipole_name]
         assert reversed_normal["delta"] == pytest.approx(0.25)
+        config["files"]["1"]["pair"]["clean_surface"] = dict(config["surface"], axis_sign=1)
+        reversed_one = run(15)["paired_changes"]["records"]["1"]["changes"]
+        assert reversed_one[dipole_name]["reason"] == "pair_surface_normal_mismatch"
+        assert reversed_one["pdos_window.1.metal.s.unpolarized.states"]["delta"] is not None
+        config["files"]["1"]["pair"].pop("clean_surface")
+        broken.write_bytes(compress((tmp_path / "1.pos").read_bytes() + b"\n1 1 8\n0 0 0 4 0 0 0 0\n"))
+        charged = run(16)["paired_changes"]["records"]["1"]["changes"]
+        assert charged[dipole_name]["reason"] == "dipole_requires_neutral_charge_difference"
+        broken.write_bytes(payload)
+        assert run(17)["paired_changes"]["records"]["1"]["changes"] == run(14)["paired_changes"]["records"]["1"]["changes"]
+        config["components"] = ["cohp"]
+        config.pop("charge_dipole")
+        for folder, amplitudes, translations in (
+            ("Fe", (-1, -3), ("1 0 0", "0 1 0")),
+            ("1", (-4, -2), ("0 -1 0", "-1 0 0")),
+        ):
+            directory = tmp_path / folder
+            a, b = amplitudes
+            (directory / "lobsterout").write_text("LOBSTER finished\nTotal spilling: 1 %\n")
+            (directory / "COHPCAR.lobster").write_text(
+                "title\n3 1 2 -1 0 0\naverage\nNo.1:Fe1->Fe1(4.0)\nNo.2:Fe1->Fe1(4.0)\n"
+                f"-1 0 0 {a} 0 {b} 0\n0 0 0 {a} {a} {b} {b}\n"
+            )
+            (directory / "ICOHPLIST.lobster").write_text(
+                "label atom1 atom2 distance translation value\n"
+                f"1 Fe1 Fe1 4 {translations[0]} {a}\n2 Fe1 Fe1 4 {translations[1]} {b}\n"
+            )
+        for spec in (config["files"]["1"], config["files"]["1"]["pair"]):
+            spec.pop("bond_label", None)
+            spec["bond_labels"] = ["2", "1"]
+        result = run(18)["paired_changes"]
+        name = "bond_set.icohp.unpolarized.mean"
+        bond_change = result["records"]["1"]["changes"][name]
+        assert (bond_change["clean"], bond_change["adsorbed"], bond_change["delta"]) == (-2, -3, -1)
+        assert bond_change["member_count"] == 2
+        listed = tmp_path / "1" / "ICOHPLIST.lobster"
+        expected = listed.read_text()
+        listed.write_text(expected.replace(" -4\n", " 4\n"))
+        wrong_sign = run(19)["paired_changes"]
+        assert wrong_sign["columns"][name]["unavailable"]["1"] == "bond_set_incomplete:1=integral_mismatch:unpolarized"
+        assert wrong_sign["records"]["1"]["changes"]["bond_set.cohp_window.unpolarized.mean"]["delta"] == pytest.approx(-1)
+        listed.write_text(expected)
+        assert run(20)["paired_changes"] == result
     finally:
         server.kill()
         server.wait()

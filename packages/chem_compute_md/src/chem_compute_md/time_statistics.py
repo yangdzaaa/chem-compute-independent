@@ -29,37 +29,45 @@ def residence_bounds(times, entries, exits):
 
 def residence_survival(times, starts, stops):
     """Kaplan-Meier estimate for observed entries, with administrative right censoring."""
-    from scipy.stats import CensoredData, ecdf
-
     observed = starts > 0
     start, stop = starts[observed], stops[observed]
     exited = stop < len(times)
     follow_up = times[np.minimum(stop, len(times) - 1)] - times[start]
+    return survival_from_follow_up(follow_up[exited], follow_up[~exited])
+
+
+def survival_from_follow_up(exits, censored, counts=None):
+    """Kaplan-Meier integral with optional multiplicities for completed durations."""
+    exits, censored = np.asarray(exits, float), np.asarray(censored, float)
+    counts = np.ones(len(exits), dtype=int) if counts is None else np.asarray(counts, int)
+    failures = int(counts.sum())
     result = dict(
-        entry_events=len(start),
-        exits_observed=int(exited.sum()),
-        known_entry_right_censored=int((~exited).sum()),
+        entry_events=failures + len(censored),
+        exits_observed=failures,
+        known_entry_right_censored=len(censored),
         horizon_ps=None,
         restricted_mean_ps=None,
         survival_at_horizon=None,
         status="no_positive_follow_up",
     )
-    if not len(follow_up) or follow_up.max() <= 0:
+    horizon = float(max(exits.max(initial=0), censored.max(initial=0)))
+    if not horizon:
         return result
-    horizon = float(follow_up.max())
-    # The empirical survival curve stays at one if every known entry is censored.
     result.update(
         horizon_ps=horizon,
         restricted_mean_ps=horizon,
         survival_at_horizon=1.0,
         status="no_observed_exits",
     )
-    if exited.any():
-        survival = ecdf(CensoredData.right_censored(follow_up, ~exited)).sf
-        intervals = np.diff(survival.quantiles, prepend=0)
+    if failures:
+        durations, index = np.unique(np.r_[exits, censored], return_inverse=True)
+        events = np.bincount(index[: len(exits)], weights=counts, minlength=len(durations))
+        population = events + np.bincount(index[len(exits) :], minlength=len(durations))
+        at_risk = np.cumsum(population[::-1])[::-1]
+        survival = np.cumprod(1 - events / at_risk)
         result.update(
-            restricted_mean_ps=float(intervals @ np.r_[1.0, survival.probabilities[:-1]]),
-            survival_at_horizon=float(survival.probabilities[-1]),
+            restricted_mean_ps=float(np.diff(durations, prepend=0) @ np.r_[1.0, survival[:-1]]),
+            survival_at_horizon=float(survival[-1]),
             status="estimated",
         )
     return result

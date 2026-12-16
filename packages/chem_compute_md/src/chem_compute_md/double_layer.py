@@ -21,6 +21,43 @@ def _bins(z, edges):
     return ids
 
 
+def water_cosines(x, box, normal, sites, tips, indices, vectors):
+    if len(tips) != len(sites) or any(len(pair) != 2 for pair in tips):
+        raise ValueError("one pair of water hydrogen indices per site required")
+    indices(sites + [i for pair in tips for i in pair])
+    a, b = zip(*tips, strict=True)
+    direction = vectors(x[:, a] - x[:, sites], box) + vectors(x[:, b] - x[:, sites], box)
+    norm = np.linalg.norm(direction, axis=2)
+    if np.any(norm < 1e-10):
+        raise ValueError("undefined water midpoint direction")
+    return np.einsum("faj,fj->fa", direction, normal) / norm
+
+
+def condition_values(spec, x, box, sites, contacts, indices, vectors):
+    if not all(any(site in edge for edge in contacts or {}) for site in sites):
+        raise ValueError(
+            "conditional solvent analysis requires hydrogen-bond candidates for every site"
+        )
+    neighbors = indices(spec["neighbors"])
+    cutoff = spec["cutoff_nm"]
+    if (
+        set(neighbors).intersection(sites)
+        or not np.isfinite(cutoff)
+        or cutoff <= 0
+        or cutoff > 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max()
+        or len(x) * len(neighbors) * len(sites) > 2_000_000
+    ):
+        raise ValueError("invalid conditional coordination selection, cutoff, or pair budget")
+    diff = x[:, sites, None] - x[:, None, neighbors]
+    coordination = (np.linalg.norm(vectors(diff, box), axis=-1) <= cutoff).sum(axis=2)
+    bonded = np.zeros(coordination.shape, dtype=bool)
+    for j, site in enumerate(sites):
+        for edge, mask in contacts.items():
+            if site in edge:
+                bonded[:, j] |= mask
+    return coordination, bonded
+
+
 def _conditional_layers(cosine, layers, coordination, bonded, times, count):
     """Time-weighted orientation and continuous spells in each observed joint state."""
     edges = np.linspace(-1, 1, 5)
@@ -90,10 +127,7 @@ def observables(
         if not name or name in used:
             raise ValueError("require unique species names")
         used.add(name)
-        if "condition" in spec and (
-            "tips" not in spec
-            or not all(any(site in edge for edge in contacts or {}) for site in sites)
-        ):
+        if "condition" in spec and "tips" not in spec:
             raise ValueError(
                 "conditional solvent analysis requires tips and hydrogen-bond candidates for every site"
             )
@@ -112,43 +146,21 @@ def observables(
             layers=[],
         )
         if "tips" in spec:
-            tips = spec["tips"]
-            if len(tips) != len(sites) or any(len(pair) != 2 for pair in tips):
-                raise ValueError("one pair of water hydrogen indices per site required")
-            indices(sites + [i for pair in tips for i in pair])
-            a, b = zip(*tips, strict=True)
-            d = vectors(x[:, a] - x[:, sites], box) + vectors(x[:, b] - x[:, sites], box)
-            norms = np.linalg.norm(d, axis=2)
-            if np.any(norms < 1e-10):
-                raise ValueError("undefined water midpoint direction")
-            cos = np.einsum("faj,fj->fa", d, normal) / norms
+            cos = water_cosines(x, box, normal, sites, spec["tips"], indices, vectors)
             row["cos_normal"] = []
             if elapsed:
                 row.update(time_cos_normal=[], time_cos_block_sem=[])
             if "condition" in spec:
-                neighbors = indices(spec["condition"]["neighbors"])
-                cutoff = spec["condition"]["cutoff_nm"]
-                if (
-                    set(neighbors).intersection(sites)
-                    or not np.isfinite(cutoff)
-                    or cutoff <= 0
-                    or cutoff > 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max()
-                    or len(t) * len(neighbors) * len(sites) > 2_000_000
-                ):
-                    raise ValueError(
-                        "invalid conditional coordination selection, cutoff, or pair budget"
-                    )
-                diff = x[:, sites, None] - x[:, None, neighbors]
-                coordination = (np.linalg.norm(vectors(diff, box), axis=-1) <= cutoff).sum(axis=2)
-                bonded = np.zeros(coordination.shape, dtype=bool)
-                for j, site in enumerate(sites):
-                    for edge, mask in contacts.items():
-                        if site in edge:
-                            bonded[:, j] |= mask
+                condition = spec["condition"]
+                coordination, bonded = condition_values(
+                    condition, x, box, sites, contacts, indices, vectors
+                )
                 row["conditioned"] = _conditional_layers(
                     np.clip(cos, -1, 1), bins, coordination, bonded, t, len(edges) - 1
                 )
-                row["conditioned"].update(neighbor_indices=neighbors, cutoff_nm=cutoff)
+                row["conditioned"].update(
+                    neighbor_indices=condition["neighbors"], cutoff_nm=condition["cutoff_nm"]
+                )
         for k in range(len(edges) - 1):
             mask = bins == k
             trans = np.diff(mask.astype(np.int8), axis=0, prepend=0, append=0)

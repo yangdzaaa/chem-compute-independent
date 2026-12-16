@@ -162,6 +162,36 @@ def test_tilted_scan_keeps_disjoint_minima_and_unknown_plateau():
     assert lateral["retain_for_review"]
 
 
+def test_coupled_pose_preserves_internal_geometry_and_uses_tilt_torque():
+    from chem_compute_ml.adsorption_scan import evaluate_scan, scan_positions
+
+    atoms = sample()
+    scan = dict(
+        offsets_A=[-0.1, 0, 0.1], budget=4,
+        perturbations=[dict(z_A=0, rotation_vector_deg=[0, 30, 0], lateral_A=[0.03, 0, 0])],
+    )
+    positions = scan_positions(atoms, policy, scan)
+    original, tilted = np.asarray(positions[1]), np.asarray(positions[3])
+    assert tilted[:2] == pytest.approx(original[:2])
+    assert np.linalg.norm(tilted[3] - tilted[2]) == pytest.approx(
+        np.linalg.norm(original[3] - original[2])
+    )
+    assert abs(tilted[3, 2] - tilted[2, 2]) == pytest.approx(0.6)
+    rows = [
+        dict(candidate_id=str(i), energy_ev=0.0, adsorption=describe(atoms, policy),
+             force_metrics=dict(normal=[0, 0, 1], raw=dict(
+                 normal=0, parallel=[2, 0, 0], torque_eV=[0, 3, 17],
+             )))
+        for i in range(4)
+    ]
+    point = evaluate_scan(rows, scan)["perturbations"][0]
+    assert point["route"] == "coupled"
+    assert point["delta_plus_trapezoid_work_eV"] == pytest.approx(0.06 + np.pi / 2)
+    scan["perturbations"][0]["angle_deg"] = 10
+    with pytest.raises(ValueError, match="invalid_scan_coordinate_or_unit"):
+        scan_positions(atoms, policy, scan)
+
+
 def test_scan_plateau_and_alternatives():
     from chem_compute_ml.adsorption_scan import evaluate_scan
 

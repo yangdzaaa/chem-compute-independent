@@ -101,6 +101,33 @@ def _source_inventory(service, path, snapshot):
     }
 
 
+def _geometry_dependency(snapshot, inventory, spec):
+    from io import StringIO
+
+    from ase.io import read
+
+    raw, digest = snapshot
+    if spec["sha256"] != digest:
+        raise ValueError("native_geometry_revision_mismatch")
+    atoms = read(StringIO(raw.decode()), format="xyz", index=":")
+    source = inventory["atoms"]
+    order = spec.get("atom_map", list(range(len(source))))
+    limit = spec["max_rmsd_angstrom"]
+    if not finite(limit) or limit <= 0:
+        raise ValueError("positive_native_geometry_limit_required")
+    if len(atoms) != 1 or any(type(i) is not int for i in order) or sorted(order) != list(range(len(source))):
+        raise ValueError("one_ordered_native_geometry_required")
+    geometry = atoms[0]
+    numbers = [atom["atomicNumber"] for atom in source]
+    if len(geometry) != len(source) or geometry.numbers[order].tolist() != numbers:
+        raise ValueError("native_geometry_atom_order_mismatch")
+    coords = np.asarray([atom["positionBohr"] for atom in source]) * Bohr
+    distance = _rmsd(numbers, coords, geometry.positions[order])
+    if not finite(distance) or distance > limit:
+        raise ValueError("native_geometry_mismatch")
+    return dict(path=spec["path"], sha256=digest, atom_map=order, rmsd_angstrom=distance)
+
+
 def batch(service, request):
     detail = request["parameters"].get("detail", "full")
     if detail not in ("full", "compact"):
@@ -114,6 +141,8 @@ def batch(service, request):
     }
     metadata = {}
     revisions = {}
+    reused_checks = 0
+    geometry_snapshots = {}
     for index, spec in enumerate(sources):
         row = dict(case=index, status="blocked")
         rows.append(row)
@@ -134,10 +163,16 @@ def batch(service, request):
                 raise ValueError("native_wavefunction_revision_mismatch")
             if revisions.setdefault(path, expected) != expected:
                 raise ValueError("native_wavefunction_changed_during_batch")
-            if index in geometry_cases or {"represented_electron_count", "alpha_minus_beta"} & spec.keys():
+            if index in geometry_cases or {"represented_electron_count", "alpha_minus_beta", "geometry"} & spec.keys():
                 if path not in metadata:
                     metadata[path] = _source_inventory(service, path, snapshot)
                 inventory = metadata[path]
+                if "geometry" in spec:
+                    geometry = spec["geometry"]
+                    geometry_path = geometry["path"]
+                    if geometry_path not in geometry_snapshots:
+                        geometry_snapshots[geometry_path] = service._source(geometry_path)
+                    row["geometry"] = _geometry_dependency(geometry_snapshots[geometry_path], inventory, geometry)
                 printed_charge = inventory["charge"]
                 if printed_charge is not None and printed_charge != charge:
                     raise ValueError("wavefunction_printed_charge_mismatch")
@@ -190,6 +225,7 @@ def batch(service, request):
                     doc = response["result"]
                     if doc["source_sha256"] != expected:
                         raise ValueError("source_changed")
+                    reused_checks += int(response.get("analysis_reused") is True)
                     check.update(analysis_id=doc["analysis_id"], artifacts=doc.get("artifacts", []))
                     data = doc["result"]
                     if family == "wavefunction":
@@ -278,5 +314,6 @@ def batch(service, request):
         parameters=parameters,
         analysis_id=analysis_id,
         detail=detail,
+        reused_checks=reused_checks,
         scientifically_qualified=False,
     )

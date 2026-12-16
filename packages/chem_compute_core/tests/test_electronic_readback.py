@@ -278,6 +278,12 @@ def test_nonuniform_cross_fermi():
         assert moments(x, y, bounds) == pytest.approx(
             (a, b / a, (c / a - (b / a) ** 2) ** 0.5), abs=1e-10
         )
+    # A single analytic linear spectrum crosses multiple quadrature blocks.
+    axis = 4 * (np.linspace(0, 1, 8201) ** 1.3) - 2
+    density = 2 + 0.5 * axis
+    assert moments(axis, density, [-1, 1]) == pytest.approx(
+        (4, 1 / 12, np.sqrt(1 / 3 - (1 / 12) ** 2)), abs=1e-11
+    )
 
 
 def test_partial_collinear_projection_and_soc_through_mcp(tmp_path):

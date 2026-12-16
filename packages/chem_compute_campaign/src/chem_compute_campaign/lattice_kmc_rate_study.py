@@ -3,7 +3,7 @@
 import math
 from itertools import combinations
 from statistics import mean, stdev, variance
-from typing import Literal
+from typing import Annotated, Literal
 
 import numpy as np
 from pydantic import Field
@@ -11,15 +11,19 @@ from pydantic import Field
 from .kinetic_handoff import Input, Name
 from .lattice_kmc_diagnostics import diagnostic_digest
 from .lattice_kmc_model import Seed, digest
+from .lattice_kmc_size import _size_models
 from .open_kinetics import OpenNetwork
 
-VERSION = "chem.compute.lattice-kmc-rate-study-checkpoint.v1"
+VERSION = "chem.compute.lattice-kmc-rate-study-checkpoint.v2"
 
 
 class RateSample(Input):
     network: OpenNetwork
     source: Name
     seeds: list[Seed] | None = Field(default=None, min_length=2, max_length=128)
+    larger_seeds: list[Annotated[list[Seed], Field(min_length=2, max_length=128)]] = Field(
+        default_factory=list, max_length=7
+    )
 
 
 class RateStudy(Input):
@@ -27,6 +31,8 @@ class RateStudy(Input):
     seed_design: Literal["common", "independent"]
     site_type: Name
     state: Name
+    exposure_rule: Name | None = None
+    advance_samples: list[Name] | None = Field(default=None, min_length=1, max_length=8)
 
 
 class RateStudyCheckpoint(Input):
@@ -49,26 +55,25 @@ def _network_signature(network):
     return values
 
 
-def _cases(model, study):
+def _cases(model, study, sizes):
     if model.network is None:
         raise ValueError("lattice_rate_study_requires_mapped_open_network")
     if study.state not in model.site_types.get(study.site_type, ()):
         raise ValueError("lattice_rate_study_unknown_coverage_state")
+    if study.exposure_rule is not None and study.exposure_rule not in model.track_exposure:
+        raise ValueError("lattice_rate_study_exposure_rule_must_be_tracked")
     reference = _network_signature(model.network.document)
     used = set()
     for key, sample in sorted(study.samples.items()):
         if _network_signature(sample.network) != reference:
             raise ValueError(f"lattice_rate_sample_condition_or_network_mismatch:{key}")
-        seeds = model.seeds if sample.seeds is None else sample.seeds
-        if len(seeds) < 2 or len(set(seeds)) != len(seeds):
-            raise ValueError(f"lattice_rate_study_requires_distinct_replicas:{key}")
-        if study.seed_design == "common" and seeds != model.seeds:
-            raise ValueError(f"lattice_rate_study_requires_same_seed_order:{key}")
-        if study.seed_design == "independent" and (
-            sample.seeds is None or used.intersection(seeds)
-        ):
-            raise ValueError(f"lattice_rate_study_requires_disjoint_seed_sets:{key}")
-        used.update(seeds)
+        if study.seed_design == "common" and not sample.larger_seeds:
+            seeds_by_size = [model.seeds if sample.seeds is None else sample.seeds]
+            seeds_by_size.extend(case.seeds for case in sizes[1:])
+        else:
+            seeds_by_size = [sample.seeds, *sample.larger_seeds]
+        if len(seeds_by_size) != len(sizes):
+            raise ValueError(f"lattice_rate_study_requires_seed_set_per_size:{key}")
         binding = model.network.model_copy(
             update={
                 "document": sample.network,
@@ -76,7 +81,26 @@ def _cases(model, study):
                 "evidence_kind": "replay",
             }
         )
-        yield key, model.model_copy(update={"network": binding, "seeds": seeds})
+        children = []
+        for index, (case, seeds) in enumerate(zip(sizes, seeds_by_size, strict=True)):
+            if seeds is None:
+                raise ValueError(f"lattice_rate_study_requires_disjoint_seed_sets:{key}")
+            if len(seeds) < 2 or len(set(seeds)) != len(seeds):
+                raise ValueError(
+                    f"lattice_rate_study_requires_distinct_replicas:{key}:size={index}"
+                )
+            if study.seed_design == "common":
+                if seeds != case.seeds:
+                    raise ValueError(
+                        f"lattice_rate_study_requires_same_seed_order:{key}:size={index}"
+                    )
+            elif used.intersection(seeds):
+                raise ValueError(
+                    f"lattice_rate_study_requires_disjoint_seed_sets:{key}:size={index}"
+                )
+            used.update(seeds)
+            children.append(case.model_copy(update={"network": binding, "seeds": seeds}))
+        yield key, children
 
 
 def _variation(rows, common):
@@ -110,6 +134,8 @@ def _variation(rows, common):
         "estimated_parameter_variance": max(0.0, between - trajectory_noise),
         "parameter_variance_status": "estimated"
         if between > trajectory_noise
+        else "no_observed_variation"
+        if between == trajectory_noise == 0
         else "unresolved_below_trajectory_noise",
         "sample_comparisons": comparisons,
     }
@@ -117,11 +143,19 @@ def _variation(rows, common):
 
 def run_rate_study(model, options, checkpoint, run_single):
     study = options.rate_study
-    cases = dict(_cases(model, study))
+    sizes = list(_size_models(model, options.size_study)) if options.size_study else [model]
+    cases = dict(_cases(model, study, sizes))
+    advancing = set(study.advance_samples) if study.advance_samples is not None else cases.keys()
+    if advancing - cases.keys() or (
+        study.advance_samples is not None and len(advancing) != len(study.advance_samples)
+    ):
+        raise ValueError("lattice_rate_study_advance_requires_distinct_sample_ids")
     identity = digest(
         {
             "base": diagnostic_digest(model, options.diagnostics),
-            "study": study.model_dump(mode="json"),
+            "study": study.model_dump(mode="json", exclude={"advance_samples"}),
+            "sizes": [case.lattice.shape for case in sizes] if len(sizes) > 1 else None,
+            "seeds": [[case.seeds for case in children] for children in cases.values()],
         }
     )
     checkpoints = {}
@@ -133,30 +167,79 @@ def run_rate_study(model, options, checkpoint, run_single):
             raise ValueError("lattice_rate_study_checkpoint_identity_mismatch")
         checkpoints = saved.cases
     controls = options.model_copy(
-        update={"detail": "compact", "row_limit": 1, "include_checkpoint": True}
+        update={"detail": "compact", "row_limit": 1, "row_offset": 0, "include_checkpoint": True}
     )
-    reports = []
-    coverage = {}
-    for key, case in cases.items():
-        result = run_single(
-            case, controls, checkpoints.get(key), coverage_probe=(study.site_type, study.state)
-        )
-        checkpoints[key] = result["checkpoint"]
-        reports.append(
-            {
+    reports = {}
+    coverage = [{} for _ in sizes]
+    for key, children in cases.items():
+        saved = checkpoints.get(key, {"children": [None] * len(sizes)})
+        if (
+            set(saved) != {"children"}
+            or not isinstance(saved["children"], list)
+            or len(saved["children"]) != len(sizes)
+        ):
+            raise ValueError(f"lattice_rate_study_checkpoint_child_shape_mismatch:{key}")
+        reports[key] = []
+        updated = []
+        for index, (case, child) in enumerate(zip(children, saved["children"], strict=True)):
+            report = {
                 "sample_id": key,
                 "source": case.network.source,
-                "network_sha256": result["open_network"]["input_sha256"],
-                "status": result["status"],
+                "network_sha256": digest(case.network.document.model_dump(mode="json")),
+                "status": "pending",
                 "seeds": case.seeds,
-                "completed_replicas": result["windows"]["production"]["completed_replica_count"],
+                "completed_replicas": 0,
+            }
+            reports[key].append(report)
+            if key not in advancing and child is None:
+                updated.append(None)
+                continue
+            try:
+                result = run_single(
+                    case,
+                    controls,
+                    child,
+                    coverage_probe=(study.site_type, study.state),
+                    exposure_probe=study.exposure_rule,
+                    advance=key in advancing,
+                )
+            except (ValueError, ArithmeticError) as exc:
+                raise ValueError(
+                    f"lattice_rate_study_case_failed:sample={key}:size={index}:{exc}"
+                ) from exc
+            updated.append(result["checkpoint"])
+            report.update(
+                status=result["status"],
+                completed_replicas=result["completed_replicas"],
+                events_this_call=result["events_this_call"],
+            )
+            if result["status"] == "complete":
+                coverage[index][key] = result["coverage_probe_samples"]
+                report["exposure_status"] = result.get("coverage_probe_exposure_status")
+                if options.detail == "replicas":
+                    report["replica_coverages"] = coverage[index][key]
+        checkpoints[key] = {"children": updated}
+    size_reports = []
+    for index, rows in enumerate(coverage):
+        samples = [children[index] for children in reports.values()]
+        ready = len(rows) == len(cases)
+        evidence = None
+        study_status = "incomplete"
+        if ready:
+            if all(row["exposure_status"] == "zero_exposure" for row in samples):
+                study_status = "zero_exposure"
+            else:
+                evidence = _variation(rows, study.seed_design == "common")
+                study_status = evidence["parameter_variance_status"]
+        size_reports.append(
+            {
+                "shape": getattr(sizes[index].lattice, "shape", None),
+                "samples": samples,
+                "variation": evidence,
+                "uncertainty_status": study_status,
             }
         )
-        if result["status"] == "complete":
-            coverage[key] = result["coverage_probe_samples"]
-            if options.detail == "replicas":
-                reports[-1]["replica_coverages"] = coverage[key]
-    complete = len(coverage) == len(cases)
+    complete = all(len(rows) == len(cases) for rows in coverage)
     result = {
         "status": "complete" if complete else "partial",
         "scientific_qualification": "not_evaluated",
@@ -165,9 +248,12 @@ def run_rate_study(model, options, checkpoint, run_single):
             "site_type": study.site_type,
             "state": study.state,
             "window_s": [model.equilibration_s, model.end_time_s],
-            "samples": reports,
+            "exposure_rule": study.exposure_rule,
+            "samples": size_reports[0]["samples"],
             "model": "equal-weight supplied rate samples and Monte Carlo variance of trajectory means",
-            "variation": _variation(coverage, study.seed_design == "common") if complete else None,
+            "variation": size_reports[0]["variation"],
+            "uncertainty_status": size_reports[0]["uncertainty_status"],
+            **({"sizes": size_reports} if len(sizes) > 1 else {}),
         },
     }
     if not complete or options.include_checkpoint:

@@ -438,11 +438,20 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "axis_checks": {
                         "type": "object",
-                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
+                        "description": "Other independent scans under workdir/<axis>/point-*. Each requires values and tolerance in the primary observable unit. Optionally override expected_settings and max_additional_values per axis. Supply vacuum_angstrom for layers and matching relaxed_clean_references for paired scans.",
                     },
                     "free_energy": {
                         "type": "object",
-                        "description": "Selected point replay. Each states role needs structure_sha256 and expected_mode_count plus its matching vib/POSCAR and vib/OUTCAR. Supply temperature_k and reference_ref. For surfaces add reference_adjustment_ev_per_bulk_cell. For adsorption add reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, ph, ph_reference, electrons_consumed and protons_consumed per molecule).",
+                        "description": (
+                            "Replay matching vib/POSCAR and vib/OUTCAR for the selected point. Each states role needs "
+                            "structure_sha256 and expected_mode_count. Supply temperature_k and reference_ref. Optional "
+                            "require_active_mode_count and minimum_frequency_cm1 check the vibrational subspace. "
+                            "Surfaces use reference_adjustment_ev_per_bulk_cell. Optional temperatures_k evaluates a fixed geometry grid. "
+                            "An excess-species surface also needs reservoir_chemical_potentials_ev, one species-to-eV map per temperature. "
+                            "Adsorption uses reference_adjustment_ev_per_molecule and che (convention, potential_v, potential_reference_v, "
+                            "ph, ph_reference, electrons_consumed and protons_consumed per molecule). Choose at most one solution "
+                            "activity correction or gas_reference (pressure_bar, reference_pressure_bar, temperature_k, reference_ref)."
+                        ),
                     },
                     "modeling_request": {
                         "type": "object",
@@ -468,6 +477,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "mesh, scheme or shift; omit the scanned setting. For plateau scans, max_additional_values "
                             "bounds the budget in distinct values. Read details.refinement for the conditional minimum. "
                             "For encut_kpoints add interaction_tolerance_ev_per_atom and use both tolerances. "
+                            "Read executed_scan_settings on each successful point and differing_settings when methods split. "
                             "Optional surface_terminations identifies the two faces; give surface_reference_in_plane_matrix "
                             "for labeled stoichiometric faces. For extra adsorption species supply "
                             "adsorption_reservoirs with molecules_in_source, reference_ref, chemical_potentials_ev and bounds_ev."
@@ -641,6 +651,15 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                             "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 64,
                                                "items": {"type": "number", "exclusiveMinimum": 0}},
+                            "fixed_cell_enthalpy": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Opt-in E + U_vib + pV at a common fixed cell, with each bound POSCAR beside its frequency OUTCAR.",
+                                "properties": {
+                                    "pressure_gpa": {"type": "number", "minimum": 0},
+                                    "reference_state": {"type": "string", "minLength": 1},
+                                },
+                                "required": ["pressure_gpa", "reference_state"],
+                            },
                             "minimum_frequency_cm1": {"type": "number", "exclusiveMinimum": 0},
                             "expected_mode_count": {"type": "integer", "minimum": 2},
                             "initial_outcar": {"type": "string"},

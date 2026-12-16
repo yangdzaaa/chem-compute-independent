@@ -224,6 +224,36 @@ def test_interface_event_persistence_debounce_and_source_brackets(tmp_path, kind
     assert all(frame["step"] < 11 for frame in result["frames"])
 
 
+def test_clip_manifest_deduplicates_overlapping_events_and_omits_unbracketed_gap(tmp_path):
+    steps = [0, 1, 2, 3, 4, 5, 6, 8, 9]
+    separations = [2.4, 0.2, 0.2, 2.4, 2.4, 2.4, 0.2, 0.2, 2.4]
+    geometry = [[("O", [0, 0, 0]), ("H", [x, 0, 0])] for x in separations]
+    source = _store(tmp_path, geometry, steps=steps)
+    target = tmp_path / "clips"
+    manifest = export_aimd_frames(
+        source,
+        dict(
+            minimum_spacing_fs=1,
+            per_stratum=16,
+            event_clip_max_frames=16,
+            pair_event=dict(
+                atoms=[0, 1], enter_angstrom=0.5, leave_angstrom=1, before_fs=2, after_fs=2
+            ),
+        ),
+        target,
+    )
+    assert [clip["event_step"] for clip in manifest["event_clips"]] == [1]
+    assert manifest["omitted_event_clips"] == [
+        dict(event_step=3, reason="overlap_with_exported_clip"),
+        dict(event_step=6, reason="event_not_bracketed_by_trusted_frames"),
+        dict(event_step=9, reason="event_not_bracketed_by_trusted_frames"),
+    ]
+    assert sorted(
+        frame.info["aimd_step"] for frame in read(target / "event-1.extxyz", index=":")
+    ) == [0, 1, 2, 3]
+    assert "event-1.extxyz" not in {frame["filename"] for frame in manifest["frames"]}
+
+
 def test_physical_drift_uses_velocity_kinetic_energy_and_scf_breaks_blocks(tmp_path):
     xyz, trajectory, velocities = (tmp_path / name for name in ("vasprun.xml", "outcar", "vel.xyz"))
     chunks = []

@@ -144,17 +144,31 @@ Use `expected_settings` in `analysis_parameters` to check fixed settings against
 
 When a retry row identifies `review_artifacts`, inspect those files for the bound point and use the project's scoped collection request if copies are missing or incomplete. The list can include both sources of a disagreement. Reuse scans validate file identity across processes. A tolerance or budget change can be reviewed using the same observations. Request selected result fields when only the fit, retry list or replay counters are needed.
 
+Check each successful point's `executed_scan_settings` for the cutoff and k mesh read from XML. A collected INCAR conflicting with a checked XML method tag requires recovery of the corresponding point. For static scans without paired surface references, `comparable_point_groups` and `differing_settings` identify groups and method differences when a joint fit or plateau is blocked. When planned points are incomplete, `details.recovery` identifies their values and the number of artifact sets to recover. The refinement budget applies to additional values.
+
 For a cutoff–mesh interaction check at fixed geometry, supply the structure snapshot and use the following local acceptance example with the same tool. Preflight orders the four corners by cutoff, then mesh. Compare cutoff shifts at both meshes, mesh shifts at both cutoffs, and their mixed difference in eV/atom. A failed corner identifies one required observation. A complete rectangle outside tolerance leaves the number of further refinements unknown. Use separate scans for vacuum, thickness and supercell changes. Compare `reciprocal_mesh_spacing_inv_angstrom` across cells before interpreting the same integer mesh as the same sampling density.
 
 ```json mcp=vasp_task_family_check case=cutoff_mesh
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/cutoff-mesh","task_family":"convergence","mode":"acceptance","reuse_observations":true,"modeling_request":{"request_id":"cutoff-mesh","axis":"encut_kpoints","values":{"encut":[400,500],"kpoints":[[2,2,1],[4,4,1]]}},"analysis_parameters":{"policy":"static-specialized-series.v1","tolerance_ev_per_atom":0.002,"interaction_tolerance_ev_per_atom":0.001,"max_additional_values":1}}}
 ```
 
-Archived local convergence points can use `vasprun.xml.gz` in place of the plain XML. Check the returned artifact name when collecting a damaged archive. Keep OUTCAR plain for live monitoring and final review.
+Archived local convergence points can use `vasprun.xml.gz` in place of the plain XML. The reported SHA-256 covers the compressed bytes. The XML framing check hashes those bytes in the same pass. A cold point separately reads XML for Pymatgen interpretation. `replay.artifact_hash_bytes_read` measures bytes from provenance hashing, including the framing pass. Check the returned artifact name when collecting a damaged archive. Keep OUTCAR plain for live monitoring and final review.
+
+An `encut_kpoints` scan can be the primary review alongside independent `axis_checks` such as cutoff and vacuum. Supply each check's own `values` and `tolerance` and optionally its `max_additional_values`. Use the returned `missing_steps` to find the unresolved axis, then recover the listed points under its subdirectory.
 
 Use the area of the two exposed faces for surface energy and the number of reference molecules for adsorption energy. For paired clean references, carry the ordered atom map and the independently relaxed structure into the review. Use the frozen and relaxed results with their deformation term. Check comparable spin constraints, solvent and field settings before applying thermal or reservoir shifts. The surface and adsorption formulas here use fixed-charge energies. For adsorption CHE, supply the actual temperature, voltage scale, standard-state reference and stoichiometry. The path handoff carries the static sigma-to-zero energy and a separately named TOTEN reference for NEB comparison.
 
 For a labeled two-face slab, give both `surface_terminations` and the integer `surface_reference_in_plane_matrix` that maps the bulk in-plane cell to the source slab. A nonstoichiometric surface uses the matrix in its reservoir specification. A slab with different faces yields their mean surface energy. Adsorption with extra exchanged species can use `adsorption_reservoirs` with the number of molecular references in the source cell and finite chemical potential bounds for each exchanged species. The frozen and relaxed clean references still describe the same substrate composition. For thermal use, bind the reservoir reference and temperature to the calculation.
+
+For a fixed-geometry surface free-energy grid, use the following options in `free_energy` along with the surface convergence arguments and a `states` map bound to the selected point. This example uses the same bulk adjustment at all temperatures. The reservoir maps are illustrative oxygen chemical potentials in eV per atom, aligned with `temperatures_k`. The primary temperature uses the same chemical potentials as the static scan. The bounds in the static scan define the allowed comparison range at each temperature.
+
+```json mcp=vasp_task_family_check case=surface_temperature
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/surface-series","task_family":"convergence","mode":"acceptance","free_energy":{"temperature_k":300,"temperatures_k":[200,300,400],"reference_ref":"fixture:surface-standard","reference_adjustment_ev_per_bulk_cell":0,"reservoir_ref":"fixture:Si-and-O","reservoir_temperature_k":300,"reservoir_chemical_potentials_ev":[{"O":-1.5},{"O":-2},{"O":-2.5}],"states":{}}}}
+```
+
+Read `free_energy.temperature_rows` for the selected and per-reference surface means in eV/Å². `face_resolution="mean_only"` identifies an asymmetric slab whose two face energies remain unresolved. Recover any missing frequency pair in the blocked role and use a temperature-matched chemical potential map. For a complete frozen-layer spectrum, `require_active_mode_count=true` checks the number of free lattice directions in its POSCAR. Choose `minimum_frequency_cm1` to flag soft modes for review.
+
+For adsorption referenced to an ideal gas, supply `gas_reference` with `pressure_bar`, `reference_pressure_bar`, `temperature_k` and the same `reference_ref` as the thermal request. Use this pressure shift or the solution activity shift. The pressure shift adds `k_B T ln(p / p_ref)` to the molecular chemical potential. The supplied standard-state adjustment should contain any independently established gas translation, rotation and phase-transfer terms at the reference pressure, excluding the harmonic correction and pressure shift already evaluated by the tool.
 
 To evaluate a fixed-cell frequency spectrum on a temperature grid, supply the collected directory with the actual expected mode count and review the soft-mode threshold. The example uses one active mode. With an explicit pressure, the review reports vibrational internal energy plus the supplied pressure times the POSCAR cell volume. This fixed-volume term excludes thermal expansion, electronic energy and other contributions to the total enthalpy.
 
@@ -290,6 +304,14 @@ Use minimum-image displacements for paths that cross the cell. For a bent path, 
 
 Use `review_artifacts_by_image` to locate the specific files to inspect or collect for a failed image. Direction review binds the ordered image identities and rejects reuse of a downhill OUTCAR across segments. With `harmonic_correction.temperatures_k`, each NEB temperature row reports the forward and reverse vibrational internal-energy and entropy changes and the corrected activation free energies.
 
+For fixed-cell activation enthalpies, populate this request with the qualified NEB request, three bound frequency POSCARs beside their corresponding OUTCARs, and the mode count for the common vibrational subspace.
+
+```json mcp=vasp_neb_qualify_barrier case=neb_enthalpy
+{"server":"vasp","tool":"vasp_neb_qualify_barrier","arguments":{"request":{},"harmonic_correction":{"temperature_k":300,"temperatures_k":[200,300,400],"expected_mode_count":2,"initial_outcar":"/path/to/initial/OUTCAR","transition_outcar":"/path/to/transition/OUTCAR","final_outcar":"/path/to/final/OUTCAR","frequency_structures":{"initial":"/path/to/initial/POSCAR","transition":"/path/to/transition/POSCAR","final":"/path/to/final/POSCAR"},"fixed_cell_enthalpy":{"pressure_gpa":1,"reference_state":"fixture:fixed-cell"}}}}
+```
+
+The enthalpy uses absolute NEB TOTEN, harmonic vibrational internal energy and the declared common `pV`. At fixed cell the pressure term cancels from activation and reaction differences. This scope covers the supplied fixed geometry and vibrational subspace. For the periodic kinetics handoff, use the `enthalpy_evidence` map at the matching temperature and reference state. It already includes ZPE. A TST estimate with `downhill_evidence_status="unavailable"` carries endpoint closure and any independently reported mode-direction evidence. Review both downhill trajectories for connected-path evidence and inspect the executed cell status.
+
 ## Monitoring Rule
 
 Report scheduler state directly for an ordinary status request. Use bounded file evidence when diagnosing scientific progress, checkpoint freshness or convergence. For live Slurm step usage, `remote_scheduler` accepts `scheduler_command="sstat"` with one job or step ID and returns per-step AllocCPUS, MaxRSS, AveRSS and AveCPU. Check `usage_status` and `missing_metrics`; unavailable values are not zero and step metrics are not node capacity. Scientific progress diagnosis can use:
@@ -331,6 +353,8 @@ For matched clean and adsorbed surfaces discover the full schema for `electronic
 }
 ```
 
+For side-specific comparisons, `pair.clean_surface` can declare the clean slab cut separately. Use the same oriented normal on both sides of the pair. Set `pair.projection_frames` only when the actual Cartesian axes are known for both runs. Directional orbital and spin differences with incompatible frames remain missing. Scalar complete-shell DOS and spin sums remain available when their source channels are complete. Diagonal orbital populations cannot recover off-diagonal coherences.
+
 Read `paired_changes.records` for clean and adsorbed values, their difference, the unit, and the reason a feature is missing. DOS windows are in eV. `cell_dos_normalization=per_area` applies the a–b cell area to total DOS state counts only. A vacuum-referenced window requires a flat plateau on the chosen side. Conflicting potential definitions invalidate the vacuum-based difference, and an unreported definition remains unknown. A failed plateau on the opposite side can leave the chosen side usable. A magnetic sign change on mapped sites leaves spin-resolved differences unverified. Bond comparisons require the same mapped periodic bond and orbital basis. Directional orbital comparisons also require a common orbital frame.
 
 For collinear PDOS, inspect `projection_error` on the affected spin. One valid spin remains available, and the sum requires both. DOS integration uses the piecewise-linear curve on its original energy knots and interpolates at the requested boundaries. SOC and noncollinear inputs are outside this collinear descriptor model. Explicit atom indices or mapped sites let the reader skip unrelated projections while preserving the original atom order.
@@ -348,13 +372,22 @@ With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, cha
   "parse_only": true,
   "dataset": {
     "components": ["chgdiff"],
-    "charge_dipole": {"cut_density_max_e_per_angstrom3": 0.00001},
+    "charge_dipole": {
+      "cut_density_max_e_per_angstrom3": 0.00001,
+      "side_split_fraction": 0.5
+    },
     "neutrality_tolerance_e": 0.00001,
     "surface": {"origin_c": 0.75, "axis_sign": 1, "clearance_angstrom": 0.1},
     "detail": true
   }
 }
 ```
+
+The split divides the unwrapped fractional coordinate into lower and upper regions. Both side dipoles use the same cut as origin so they sum to the total. Individual side charges can be nonzero, making individual side moments origin-dependent. Compare only equivalent cuts and splits.
+
+For an unlabelled candidate, export a separate pair using the training method and descriptor definitions. Read its nonmissing deltas in `training_handoff.recipe.request_order`. Use that vector with the existing `feature_explanation_v1` candidate input and pin the trained artifact digest. Keep the candidate XML and companion digests with the paired CSV.
+
+Use `bond_labels` in the sample and its clean pair to compare sets of periodic bonds. The reported mean and population standard deviation require each member to pass that column's checks. Match endpoints, periodic images and orbital bases through the atom map. A sign or integral conflict in one spin marks the corresponding statistic unavailable. Restore the matching LOBSTER output and retry.
 
 Each entry of `paired_changes.groups` contains one method, reference and set of available features. Use its `recipe_sha256`, `samples`, `materials` and CSV SHA-256 to track the export. The CSV header carries both XML digests and the feature columns, with units and reference windows in the recipe. Groups are descriptive, including single-material groups and records with incomplete companion evidence. Use `paired_changes.training_handoff` only after its blockers clear and the selected features have independent material groups. Work functions, local potentials and vacuum-referenced DOS require matching reported potential definitions across all training samples. Total DOS may remain usable when PDOS or volumetric files are absent. Keep missing values empty. Recover the matching source for a missing projection, damaged gzip, incompatible reference or stale digest, then rerun and recheck the affected features and group digest.
 

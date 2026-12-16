@@ -161,6 +161,8 @@ def lattice_sample(mapping, forward, sample_id):
         )
     receipt = dict(
         status=sampled["status"],
+        event_budget_per_replica=mapping.event_budget,
+        events_by_replica={str(row["seed"]): row["events_total"] for row in sampled["replicas"]},
         production_window_s=[document["equilibration_s"], document["end_time_s"]],
         selectivity=sel,
         chemistry=sampled["chemical_balance"],

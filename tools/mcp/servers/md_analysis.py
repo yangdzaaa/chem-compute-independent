@@ -51,6 +51,10 @@ def tools() -> list[ToolSpec]:
                     "cv":{"type":"string"},"time_unit":{"enum":["fs","ps","ns"]},
                     "center":{"type":"number"},"k":{"type":"number","exclusiveMinimum":0},
                 },required=["path","cv","time_unit","center","k"])},
+                "colvar_segment_state": {
+                    "type": "object",
+                    "description": "Opt-in closed COLVAR window segment reuse. Pass {} initially, then the returned state when extending windows or the time interval.",
+                },
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "contrast_path_bins": {**indices, "minItems": 2, "description": "Ordered contiguous zero-based bins for endpoint difference and path maximum above the first bin. May cross the seam on a periodic grid."},
@@ -87,13 +91,17 @@ def tools() -> list[ToolSpec]:
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
                     "joint_blocks": {"type": "boolean", "description": "Full with stride 1 returns C/N block moments and source identities. Density with a declared tick grid returns resumable elapsed joint moments."},
+                    "stream_joint_residence": {
+                        "type": "boolean",
+                        "description": "Density only. With joint_blocks and a tick grid, retain continuous jointly occupied spells across segments.",
+                    },
                     "charge_profile": object_schema(
                         {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1}},
                         required=["charges_e", "source_ref"],
                     ),
                     "surface": indices,
                     "carbon": indices,
-                    "species":{"type":"array","minItems":1,"description":"Full, stride 1. Optional tips define water orientation. Add condition with neighbor indices and cutoff to resolve orientation and residence by coordination and incident supplied hydrogen bonds.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},"condition":object_schema({"neighbors":indices,"cutoff_nm":{"type":"number","exclusiveMinimum":0}},required=["neighbors","cutoff_nm"])},required=["name","sites"])},
+                    "species":{"type":"array","minItems":1,"description":"Stride 1. Optional tips define water orientation. Condition resolves orientation and residence by coordination and supplied hydrogen bonds. In density mode supply condition, tips and a time grid.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},"condition":object_schema({"neighbors":indices,"cutoff_nm":{"type":"number","exclusiveMinimum":0}},required=["neighbors","cutoff_nm"])},required=["name","sites"])},
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": indices,
@@ -251,12 +259,13 @@ def _aimd_tool() -> ToolSpec:
             "Use execute=true to ingest segments or publish a new bundle. "
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Sealed suffix replacement replays from the first changed segment in one transaction. "
+            "Open ingest reports a complete-frame watermark and permits declared sparse companions. "
             "Reads verify source SHA-256. Timing uses fs, geometry Å, energies eV and forces eV/Å. "
             "Stress is tensile-positive eV/Å³ in xx, yy, zz, yz, xz, xy order. "
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "Step-indexed velocity companions use declared units and frames return Å/fs. "
-            "Vibrations uses reported or coordinate-derived velocities for block VACF and VDOS. "
-            "Select image-resolved pair or persistent interface event neighborhoods. "
+            "Vibrations provides block VACF and grouped VDOS from reported or coordinate-derived velocities. "
+            "Select image-resolved events and export their contiguous geometry clips. "
             "MLP handoff uses a declared mother trajectory and may pin the previous iteration manifest. "
             "Selection feedback pins the previous selection and its training manifest to propose the next batch. "
             "Steps are global after restart offsets, and atom maps are zero based."

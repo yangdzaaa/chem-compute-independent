@@ -13,6 +13,36 @@ _UNIT_TO_KJ_MOL = {
 }
 
 
+def checked_gibbs_entropy(evidence, enthalpy, *, temperature, reference, source, gibbs):
+    """Validate separately sourced G and S for the same standard state as H."""
+    values = {}
+    for key, kind, unit in (
+        ("gibbs", "standard_gibbs", "kJ/mol"),
+        ("entropy", "standard_entropy", "J/mol/K"),
+    ):
+        row = evidence[key]
+        if (
+            row.get("kind") != kind
+            or row.get("unit") != unit
+            or row.get("temperature_k") != temperature
+            or row.get("reference_state") != reference
+            or row.get("source_sha256") != source
+            or not isinstance(row.get("evidence_ref"), str)
+            or not row["evidence_ref"].strip()
+            or type(row.get("value")) not in (int, float)
+            or not math.isfinite(row["value"])
+        ):
+            raise ValueError("gibbs_entropy_source_temperature_or_standard_state_mismatch")
+        values[key] = row["value"]
+    if not math.isclose(values["gibbs"], gibbs, abs_tol=1e-4, rel_tol=0):
+        raise ValueError("independent_gibbs_disagrees_with_stationary_state")
+    if not math.isclose(
+        enthalpy - temperature * values["entropy"] / 1000, gibbs, abs_tol=1e-4, rel_tol=0
+    ):
+        raise ValueError("enthalpy_gibbs_entropy_closure_failed")
+    return values["entropy"]
+
+
 def checked_enthalpy(evidence, *, temperature, reference, source, electronic_kj_mol=None):
     """Read H or an explicit E + ZPE + thermal enthalpy ledger at one temperature."""
     fields = {"kind", "temperature_k", "reference_state", "source_sha256", "evidence_ref", "unit"}

@@ -86,17 +86,17 @@ def _combine_block_errors(series):
     }
 
 
-def block_errors(window, observations, compiled, definition=None):
+def block_errors(window, observations, compiled, definition=None, *, row_offset=0):
     """Per-replica batch means combined over independent trajectories."""
-    for index, row in enumerate(window.get("coverage", [])):
+    for index, row in enumerate(window.get("coverage", []), row_offset):
         row["blocks"] = _combine_block_errors(
             [[block[0][index] for block in replica] for replica in observations]
         )
-    for index, row in enumerate(window.get("pairs", [])):
+    for index, row in enumerate(window.get("pairs", []), row_offset):
         row["probability"]["blocks"] = _combine_block_errors(
             [[block[1][index][0] for block in replica] for replica in observations]
         )
-    for index, row in enumerate(window.get("event_fluxes", [])):
+    for index, row in enumerate(window.get("event_fluxes", []), row_offset):
         for column, key in enumerate(
             ("forward_events_per_s", "reverse_events_per_s", "net_events_per_s"), 2
         ):
@@ -139,10 +139,11 @@ class ReviewTolerance(Input):
     selectivity: Positive | None = None
 
 
-def exposure_report(model, tracked, trajectories, start, end, limit=None):
+def exposure_report(model, tracked, trajectories, start, end, limit=None, *, row_offset=0):
     """Observed event counts and integrated propensities in the realized states."""
     rows = []
-    for column, (rule, _, _) in islice(enumerate(tracked), limit):
+    stop = row_offset + limit if limit is not None else None
+    for column, (rule, _, _) in islice(enumerate(tracked), row_offset, stop):
         expected = math.fsum(exposure[column] / len(trajectories) for exposure, *_ in trajectories)
         observed = sum(counts[2 * rule] + counts[2 * rule + 1] for _, counts, *_ in trajectories)
         replicas = len(trajectories)

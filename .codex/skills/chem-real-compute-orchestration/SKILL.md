@@ -272,8 +272,43 @@ The snapshot index supports summary pages even when some detail records are unav
     "source_ref": "synthetic",
     "changes_only": true,
     "since_token": "replace-with-recovered-token",
-    "snapshot_page": {"limit": 1},
+    "snapshot_page": {"limit": 1, "compare_to_token": "replace-with-original-token"},
     "detail_ids": ["dependent"]
+  }
+}
+```
+
+Set `compare_to_token` to the original baseline to page changes only. Keep both tokens fixed across pages. Deleted IDs appear in `removed_ids`. Dependency invalidations can appear even when a summary still has the same numerical value. Omit the comparison token to browse the entire recorded result.
+
+For conformer thermochemistry, supply `gibbs_entropy_evidence` alongside `enthalpy_evidence` using the same digest and segment keys. Each pair contains `gibbs` in kJ/mol and `entropy` in J/mol/K at the enthalpy temperature and reference state. The bridge checks both the individual and ensemble H−TS closures and applies conformer degeneracy to the mixing entropy once. For periodic frequencies, pass the producer's harmonic `temperature_rows` unchanged in the NEB receipt. The grid is an audit of the fixed-geometry vibrational contribution. Kinetic inputs remain tied to the independently checked endpoint temperature.
+
+For elapsed profiles, `conditional_concentration_mol_L` is the time-weighted concentration given joint occupancy. Zero occupancy leaves it undefined. The paired delete-one covariance also includes signed net elementary-step fluxes. The conditional concentrations are diagnostics alongside the marginal concentrations used by the declared activity model.
+
+Use `local_activity.activity_scenarios` for named activity-coefficient scenarios at the same solution 1 M standard state. Each scenario supplies a `gamma`, concentration range and evidence for both markers. The bridge applies the same omitted trajectory group across scenarios to estimate covariance of activities, elementary-step fluxes, product fluxes and resolved selectivities. Covariance is conditional on the specified coefficients. When independence among the sampling units is unverified, the scenario points remain available and covariance is withheld.
+
+Add the following `local_activity` fields to a complete open-network task with the verified MD profile and an independently justified group partition. These coefficient values serve only the synthetic test.
+
+```json mcp=chem_compute_campaign_plan_followups case=paired-activity-scenarios
+{
+  "task": {
+    "task_id": "paired-activity-scenarios",
+    "task_family": "microkinetics",
+    "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "local_activity": {
+        "activity_scenarios": {
+          "carbon": {
+            "C": {"gamma": 2.0, "range_mol_L": [0, 1], "evidence": "synthetic coefficient"},
+            "N": {"gamma": 1.0, "range_mol_L": [0, 1], "evidence": "synthetic coefficient"}
+          },
+          "nitrogen": {
+            "C": {"gamma": 1.0, "range_mol_L": [0, 1], "evidence": "synthetic coefficient"},
+            "N": {"gamma": 2.0, "range_mol_L": [0, 1], "evidence": "synthetic coefficient"}
+          }
+        }
+      }
+    }
   }
 }
 ```

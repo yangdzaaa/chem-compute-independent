@@ -236,8 +236,16 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 可将保存的自由能报告用于 `spectra_batch` 的构象加权。成员需覆盖同一完整物种集合，逐项核对计算输出 SHA-256 与段号，使用同一显式网格。下例的报告摘要由 `reaction_free_energies` 保存回执填入。`detail="compact"` 保留加权曲线和成员谱线，单条展宽曲线可另用 `full` 回查。重跑时，未变更的展宽结果可以复用。
 
+多温度时用 `reaction_free_energies` 的 `cases` 保存一份报告，每案使用该温度的完整频率输出。在 `weighted` 的每项填写 `case_id` 选布居，`spectral_case_id` 选谱线来源。复用要求同一引擎和电子模型，以及逐构象一致的打印坐标、频率、电子态、简并度和已有同位素证据。未打印质量时保留同位素未知。`temperature_k` 表示布居温度。Raman 强度的 `options.temperature_k` 须与目标布居温度一致。温度或构象证据变化时核对目标案，再按新报告摘要重试。
+
+绝对储库需要给 `reference.experimental_source`。缺失时保留 `cycle_delta_g_ev`，pKa 或电位留空。`cycles` 可指定 `scope="absolute_reservoir"`，检查分子计量和有效电子、质子化学势是否同时抵消。结果只核对给定循环的一致性。需要把 H 与 G 交给动力学时，给 `include_enthalpy_evidence=true`，将完整的 `enthalpy_evidence` 和同一份分子报告一起交接。缺任一构象焓时证据映射留空。
+
 ```json mcp=visualization_molecular_analysis case=ensemble_ir
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"reactant.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}},{"engine":"gaussian","path":"second.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}}],"weighted":[{"reaction_path":"thermal.json","reaction_sha256":"<SHA-256>","species":"reactant","members":[{"case":0,"conformer":0},{"case":1,"conformer":1}]}]}}}
+```
+
+```json mcp=visualization_molecular_analysis case=temperature_ir
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"reactant.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}},{"engine":"gaussian","path":"second.out","method":"HF","basis":"def2-SVP","kind":"ir","fwhm":15,"options":{"bounds":[50,450],"samples":101}}],"weighted":[{"reaction_path":"temperatures.json","reaction_sha256":"<SHA-256>","species":"reactant","case_id":"warm","spectral_case_id":"ambient","members":[{"case":0,"conformer":0},{"case":1,"conformer":1}]}]}}}
 ```
 
 NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原子索引、元素和参考物名称。核对 Sticks 中主值均值和各向同性屏蔽值。`residual` 为计算值减参照值。QST2/3 的 `coordinates` 给反应物，`sections` 给产物及可选猜测，`atom_maps` 每段按目标顺序列出零基源行。xTB 的 `export_molden=true` 绑定 CREST 前的 `xtbopt.xyz`。

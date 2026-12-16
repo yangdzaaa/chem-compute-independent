@@ -22,6 +22,12 @@ from chem_compute_vasp.modeling.phonon import PhononDisplacementRequest, build_p
 from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 
 SPECIALIZED_POLICY = "static-specialized-series.v1"
+_METHOD_TAGS = (
+    "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
+    "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
+    "LASPH", "LREAL", "AEXX", "LDIPOL", "IDIPOL", "EFIELD", "LSORBIT",
+    "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF", "NUPDOWN",
+)
 
 
 def _positive(value: Any) -> bool:
@@ -462,6 +468,10 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
                       for s,n in meta["excess_atoms"].items()]
             component.update(excess_atoms=meta["excess_atoms"],
                              reservoir_range=[numbers[-1]+sum(map(fn,shifts)) for fn in (min,max)])
+            if not surface:
+                component["excess_atoms_per_projected_angstrom2"] = {
+                    s: n / meta["area_angstrom2"] for s, n in meta["excess_atoms"].items()
+                }
         values.append(meta["value"])
         components.append({**component, "energies_ev": {item["key"]: item["energy_ev"] for item in group},
                            "reference_coefficient": coefficient, "area_angstrom2": meta["area_angstrom2"]})
@@ -522,10 +532,8 @@ def _refinement(spans: list[float], tolerance: float, parameters: dict[str, Any]
 
 
 def _cutoff_mesh_report(rows: list[dict[str, Any]], parameters: dict[str, Any]) -> dict[str, Any]:
-    if not rows[0]["fixed_settings"].get("potcar") or any(
-        row["fixed_settings"] != rows[0]["fixed_settings"] for row in rows
-    ):
-        return {"status": "incomparable_settings", "axis": "encut_kpoints"}
+    if not rows[0]["fixed_settings"].get("potcar"):
+        return {"status": "incomparable_settings", "axis": "encut_kpoints", "reason": "missing_potential_readback"}
     e00, e01, e10, e11 = [row["energy_ev"] / len(row["forces"]) for row in rows]
     cutoff_shifts = [e10 - e00, e11 - e01]
     mesh_shifts = [e01 - e00, e11 - e10]
@@ -544,6 +552,25 @@ def _cutoff_mesh_report(rows: list[dict[str, Any]], parameters: dict[str, Any]) 
     }
 
 
+def _comparable_point_groups(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    settings_sets = []
+    point_groups = []
+    for row in rows:
+        settings = row.get("fixed_settings") or {}
+        if settings not in settings_sets:
+            settings_sets.append(settings)
+            point_groups.append([])
+        point_groups[settings_sets.index(settings)].append(row["key"])
+    if len(settings_sets) < 2:
+        return {}
+    first = settings_sets[0]
+    differing = {
+        key for other in settings_sets[1:] for key in first.keys() | other.keys()
+        if key not in first or key not in other or first[key] != other[key]
+    }
+    return {"comparable_point_groups": point_groups, "differing_settings": sorted(differing)}
+
+
 def convergence_report(observations: list[dict[str, Any]], tolerance: float | dict[str, Any],
                        series: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Require two refinements and bound the entire remaining energy range."""
@@ -559,6 +586,10 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
                 mismatches[row["key"]] = keys
         if mismatches:
             return {"status": "incomparable_settings", "recommended_value": None, "settings_mismatches": mismatches}
+    if not parameters.get("observable") and (groups := _comparable_point_groups(observations)):
+        return {"status": "incomparable_settings", "recommended_value": None,
+                "axis": observations[0]["metadata"]["axis"], **groups,
+                "fixed_settings": [row.get("fixed_settings") for row in observations]}
     if isinstance(tolerance, dict):
         if observations[0]["metadata"]["axis"] == "volume":
             return _volume_report(observations, tolerance)
@@ -570,9 +601,6 @@ def convergence_report(observations: list[dict[str, Any]], tolerance: float | di
                 result["refinement"] = _refinement(result["remaining_range"], result["tolerance"], parameters)
             return result
         tolerance = float(tolerance["tolerance_ev_per_atom"])
-    if any(row.get("fixed_settings") != observations[0].get("fixed_settings") for row in observations):
-        return {"status": "incomparable_settings", "recommended_value": None,
-                "fixed_settings": [row.get("fixed_settings") for row in observations]}
     energies = [item["energy_ev"] / len(item["forces"]) for item in observations]
     spans = [max(energies[i:]) - min(energies[i:]) for i in range(len(energies))]
     values = [item["metadata"]["value"] for item in observations]
@@ -702,7 +730,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                 nonlocal hashed_bytes
                 digests = {}
                 for name, stamp in stamps.items():
-                    if name == "OUTCAR":
+                    if name in ("OUTCAR", xml_name):
                         continue
                     with (directory / name).open("rb") as stream:
                         opened = os.fstat(stream.fileno())
@@ -712,8 +740,13 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                         digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
                         hashed_bytes += stamp[1]
                 hashed_bytes += stamps["OUTCAR"][1]
-                observation = read_specialized_observation(str(directory), entry)
+                def count_xml_bytes(count):
+                    nonlocal hashed_bytes
+                    hashed_bytes += count
+
+                observation = read_specialized_observation(str(directory), entry, observe_xml_read=count_xml_bytes)
                 digests["OUTCAR"] = observation["outcar_sha256"]
+                digests[xml_name] = observation["xml_sha256"]
                 return {"artifact_sha256": digests, "observation": observation}
 
             record, hit = replay_observation(
@@ -723,6 +756,7 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
             point.update(artifact_sha256=record["artifact_sha256"], energy_ev=observed["energy_ev"],
                          electronic_free_energy_ev=observed["electronic_free_energy_ev"],
                          reciprocal_mesh_spacing_inv_angstrom=observed["reciprocal_mesh_spacing_inv_angstrom"],
+                         executed_scan_settings=observed["executed_scan_settings"],
                          fixed_settings=observed["fixed_settings"])
             return point, observed, hit, None, hashed_bytes
         except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
@@ -763,6 +797,14 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         report = convergence_report(observations, parameters, series)
         if report["status"] not in {"plateau", "review"}:
             blockers.append(report["status"])
+    elif blockers and not parameters.get("observable"):
+        report.update(_comparable_point_groups(observations))
+    if retry_points and request["axis"] != "encut_kpoints":
+        values_to_recover = []
+        for point in points:
+            if "blocker" in point and point["value"] not in values_to_recover:
+                values_to_recover.append(point["value"])
+        report["recovery"] = {"planned_values": values_to_recover, "required_artifact_sets": len(retry_points)}
     if request["axis"] == "encut_kpoints" and not preflight:
         budget = parameters.get("max_additional_values")
         # A mixed finite difference needs every corner. A complete rectangle
@@ -801,6 +843,7 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
             if axis == "layers":
                 model["vacuum_angstrom"] = spec["vacuum_angstrom"]
             params = dict(parameters)
+            params.pop("interaction_tolerance_ev_per_atom", None)
             expected = dict(params.get("expected_settings", {}))
             expected.pop({"encut": "ENCUT", "kpoints": "mesh"}.get(axis), None)
             expected.update(spec.get("expected_settings", {}))
@@ -810,6 +853,8 @@ def inspect_periodic_workflow(root: Path, request: dict[str, Any], parameters: d
                 params.pop("expected_settings", None)
             key = next(k for k in params if k.startswith("tolerance_ev_per_"))
             params[key] = spec["tolerance"]
+            if "max_additional_values" in spec:
+                params["max_additional_values"] = spec["max_additional_values"]
             if "relaxed_clean_references" in params:
                 params["relaxed_clean_references"] = spec["relaxed_clean_references"]
             scan = inspect_convergence(directory, model, params, preflight, workers=workers, reuse=reuse)
@@ -848,6 +893,15 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
     report = result["details"]
     if report.get("observable") not in {"surface_energy", "adsorption_energy"}:
         raise ValueError("requires_surface_or_adsorption_energy_scan")
+    is_surface = report["observable"] == "surface_energy"
+    allowed = {"temperature_k", "reference_ref", "states", "require_active_mode_count",
+               "minimum_frequency_cm1", "reservoir_ref", "reservoir_temperature_k"}
+    allowed |= ({"reference_adjustment_ev_per_bulk_cell", "temperatures_k", "reservoir_chemical_potentials_ev"}
+                if is_surface else {"reference_adjustment_ev_per_molecule", "che", "solution", "gas_reference"})
+    if extra := spec.keys() - allowed:
+        raise ValueError("unsupported_surface_thermal_fields:" + ",".join(sorted(extra)))
+    if "solution" in spec and "gas_reference" in spec:
+        raise ValueError("choose_one_molecular_standard_state_shift")
     i = report["values"].index(report["recommended_value"])
     component = report["components"][i]
     temperature = spec["temperature_k"]
@@ -861,6 +915,8 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
             continue
         role = point["role"]
         binding = spec["states"][role]
+        if binding.keys() != {"structure_sha256", "expected_mode_count"}:
+            raise ValueError("frequency_binding_requires_only_structure_and_mode_count:" + role)
         if binding["structure_sha256"] != point["structure_sha256"]:
             raise ValueError("frequency_structure_mismatch:" + role)
         directory = root / point["key"]
@@ -880,47 +936,30 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
             raise ValueError("frequency_parent_geometry_changed:" + role)
         frequency_bytes = observed.read_bytes()
         static, frequency = (read_vasp(StringIO(raw.decode("utf-8"))) for raw in (measured, frequency_bytes))
+        mask = poscar_mask_text(frequency_bytes.decode("utf-8"), project_lattice=True)
         if (not np.array_equal(static.numbers, frequency.numbers)
                 or not np.allclose(static.cell, frequency.cell, rtol=0, atol=2e-6)
                 or np.max(find_mic(frequency.positions - static.positions, static.cell)[1]) > 2e-5
                 or poscar_mask_text(measured.decode("utf-8"), project_lattice=True)
-                != poscar_mask_text(frequency_bytes.decode("utf-8"), project_lattice=True)):
+                != mask):
             raise ValueError("frequency_geometry_conflict:" + role)
+        active = sum(sum(row) for row in mask)
+        if spec.get("require_active_mode_count") and binding["expected_mode_count"] != active:
+            raise ValueError("frequency_expected_modes_do_not_match_active_dof:" + role)
         states[role] = outcar_harmonic_thermochemistry(
-            path, temperature=temperature, expected_mode_count=binding["expected_mode_count"]
+            path, temperature=temperature, expected_mode_count=binding["expected_mode_count"],
+            temperatures=spec.get("temperatures_k"), minimum_frequency_cm1=spec.get("minimum_frequency_cm1"),
         )
         states[role]["frequency_poscar_sha256"] = hashlib.sha256(frequency_bytes).hexdigest()
+        states[role]["active_dof"] = active
         corrections[role] = states[role]["frequency_correction_ev"]
-    if report["observable"] == "surface_energy":
-        if "che" in spec or "solution" in spec or "reference_adjustment_ev_per_molecule" in spec:
-            raise ValueError("bulk_reference_requires_cell_normalization")
-        adjustment = spec["reference_adjustment_ev_per_bulk_cell"]
-        if not np.isfinite(adjustment):
-            raise ValueError("nonfinite_bulk_reference")
-        bulk = component["reference_coefficient"] * (corrections["reference"] + adjustment)
-        area = component["denominator"]
-        surface = {"states": states, "temperature_k": temperature, "reference_ref": spec["reference_ref"],
-                   "reference_adjustment_ev_per_bulk_cell": adjustment, "exposed_area_angstrom2": area,
-                   "surface_faces": report["surface_faces"], "scope": "fixed_geometry_harmonic_surface_mean",
-                   "frozen_ev_per_angstrom2": component["frozen_value"] + (corrections["scan"] - bulk) / area}
-        if "relaxed_clean" in corrections:
-            surface["relaxed_ev_per_angstrom2"] = component["relaxed_value"] + (
-                corrections["relaxed_clean"] - bulk) / area
-            surface["deformation_free_energy_ev"] = (
-                component["deformation_ev"] + corrections["scan"] - corrections["relaxed_clean"])
-        surface["selected_ev_per_angstrom2"] = surface[report["clean_reference"] + "_ev_per_angstrom2"]
-        if "reservoirs" in report:
-            if spec.get("reservoir_temperature_k") != temperature or spec.get("reservoir_ref") != report["reservoirs"]["reference_ref"]:
-                raise ValueError("reservoir_free_energy_temperature_or_reference_mismatch")
-            shift = surface["selected_ev_per_angstrom2"] - component[report["clean_reference"]+"_value"]
-            surface.update(reservoirs=report["reservoirs"], reservoir_range_ev_per_angstrom2=[
-                x+shift for x in component["reservoir_range"]])
-        return surface
-    n = component["molecules_per_cell"]
     if "reservoirs" in report and (
         spec.get("reservoir_temperature_k") != temperature or spec.get("reservoir_ref") != report["reservoirs"]["reference_ref"]
     ):
         raise ValueError("reservoir_free_energy_temperature_or_reference_mismatch")
+    if is_surface:
+        return _surface_thermal_result(states, corrections, report, component, spec)
+    n = component["molecules_per_cell"]
     adjustment = spec["reference_adjustment_ev_per_molecule"]
     if not np.isfinite(adjustment):
         raise ValueError("nonfinite_molecular_reference")
@@ -941,6 +980,19 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         solution_shift = float(Boltzmann/electron_volt * temperature * (
             np.log(solution["activity"]) - np.log(solution["reference_activity"])))
         molecular += solution_shift
+    gas_shift = 0.0
+    if "gas_reference" in spec:
+        from scipy.constants import Boltzmann, electron_volt
+
+        gas = spec["gas_reference"]
+        if (not isinstance(gas, dict)
+                or gas.keys() != {"temperature_k", "reference_ref", "pressure_bar", "reference_pressure_bar"}
+                or gas["temperature_k"] != temperature or gas["reference_ref"] != spec["reference_ref"]
+                or not _positive(gas["pressure_bar"]) or not _positive(gas["reference_pressure_bar"])):
+            raise ValueError("invalid_ideal_gas_pressure_or_standard_state")
+        gas_shift = float(Boltzmann / electron_volt * temperature * (
+            np.log(gas["pressure_bar"]) - np.log(gas["reference_pressure_bar"])))
+        molecular += gas_shift
     common = -molecular + electron + proton
     frozen = component["frozen_value"] + (corrections["scan"] - corrections["clean"]) / n + common
     output = {"temperature_k": temperature, "che": spec["che"], "reference_ref": spec["reference_ref"],
@@ -957,6 +1009,11 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
                       closure_error_ev=(relaxed - frozen) * n - cost)
     output["selected_ev_per_molecule"] = output[report["clean_reference"] + "_ev_per_molecule"]
     output["solution_shift_ev_per_molecule"] = -solution_shift
+    if "gas_reference" in spec:
+        output["gas_pressure_shift_ev_per_molecule"] = -gas_shift
+    if "reservoirs" in report:
+        thermal_shift = output["selected_ev_per_molecule"] - component[report["clean_reference"] + "_value"]
+        output["reservoir_range_ev_per_molecule"] = [value + thermal_shift for value in component["reservoir_range"]]
     output["reaction_per_cell"] = {
         "molecules": n, "electrons_consumed": n * che["electrons_consumed"],
         "protons_consumed": n * che["protons_consumed"],
@@ -995,9 +1052,67 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
     }
     if "solution" in spec:
         output["path_endpoint"]["conditions"]["solution"] = spec["solution"]
+    if "gas_reference" in spec:
+        output["path_endpoint"]["conditions"]["gas_reference"] = spec["gas_reference"]
     if "reservoirs" in report:
         output["path_endpoint"]["conditions"]["extra_species_reservoirs"] = report["reservoirs"]
     return output
+
+
+def _surface_thermal_result(states, corrections, report, component, spec):
+    adjustment = spec["reference_adjustment_ev_per_bulk_cell"]
+    if not np.isfinite(adjustment):
+        raise ValueError("nonfinite_bulk_reference")
+    temperature = spec["temperature_k"]
+    area = component["denominator"]
+    selected = report["clean_reference"]
+    reservoirs = report.get("reservoirs")
+
+    def evaluate(t, terms, potentials):
+        bulk = component["reference_coefficient"] * (terms["reference"] + adjustment)
+        reservoir_shift = 0.0
+        if reservoirs:
+            baseline = reservoirs["chemical_potentials_ev"]
+            bounds = reservoirs["bounds_ev"]
+            if (not isinstance(potentials, dict) or potentials.keys() != baseline.keys()
+                    or any(not bounds[s][0] <= potentials[s] <= bounds[s][1] for s in baseline)):
+                raise ValueError("surface_temperature_chemical_potential_outside_declared_bounds")
+            if t == temperature and potentials != baseline:
+                raise ValueError("surface_primary_temperature_chemical_potential_mismatch")
+            reservoir_shift = sum(n * (potentials[s] - baseline[s]) for s, n in component["excess_atoms"].items())
+        row = {"temperature_k": t, "frozen_ev_per_angstrom2": component["frozen_value"]
+               + (terms["scan"] - bulk - reservoir_shift) / area}
+        if "relaxed_clean" in terms:
+            row["relaxed_ev_per_angstrom2"] = component["relaxed_value"] + (
+                terms["relaxed_clean"] - bulk - reservoir_shift) / area
+            row["deformation_free_energy_ev"] = component["deformation_ev"] + terms["scan"] - terms["relaxed_clean"]
+        row["selected_ev_per_angstrom2"] = row[selected + "_ev_per_angstrom2"]
+        if reservoirs:
+            thermal_shift = row["selected_ev_per_angstrom2"] - component[selected + "_value"] + reservoir_shift / area
+            row["reservoir_range_ev_per_angstrom2"] = [value + thermal_shift for value in component["reservoir_range"]]
+            row["chemical_potentials_ev"] = potentials
+        return row
+
+    primary = reservoirs["chemical_potentials_ev"] if reservoirs else None
+    result = {**evaluate(temperature, corrections, primary), "states": states, "reference_ref": spec["reference_ref"],
+              "reference_adjustment_ev_per_bulk_cell": adjustment, "exposed_area_angstrom2": area,
+              "surface_faces": report["surface_faces"], "scope": "fixed_geometry_harmonic_surface_mean",
+              "face_resolution": "mean_only" if report["surface_faces"] == "asymmetric_average" else "equivalent_face"}
+    if reservoirs:
+        result["reservoirs"] = reservoirs
+    grid = spec.get("temperatures_k")
+    potentials = spec.get("reservoir_chemical_potentials_ev")
+    if (reservoirs and grid is not None and (not isinstance(potentials, list) or len(potentials) != len(grid))) or (
+        potentials is not None and (reservoirs is None or grid is None)
+    ):
+        raise ValueError("one_reservoir_composition_per_surface_temperature_required")
+    if grid is not None:
+        result["temperature_rows"] = [
+            evaluate(t, {role: state["temperature_rows"][i]["frequency_correction_ev"] for role, state in states.items()},
+                     potentials[i] if reservoirs else None)
+            for i, t in enumerate(grid)
+        ]
+    return result
 
 
 def build_specialized_series(kind: str, request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1117,12 +1232,28 @@ def _static_xml_name(root: Path) -> str:
     return archive.name if archive.exists() else plain.name
 
 
-def _check_final_calculation_xml(path: Path) -> None:
+def _check_final_calculation_xml(path: Path, observe_read=None) -> str:
     import gzip
+    import hashlib
 
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rb") as stream:
-        _check_final_xml_records(stream)
+    digest = hashlib.sha256()
+
+    class HashingReader:
+        def read(self, size=-1):
+            data = stream.read(size)
+            digest.update(data)
+            if observe_read is not None:
+                observe_read(len(data))
+            return data
+
+    with path.open("rb") as stream:
+        reader = HashingReader()
+        if path.suffix == ".gz":
+            with gzip.GzipFile(fileobj=reader) as archive:
+                _check_final_xml_records(archive)
+        else:
+            _check_final_xml_records(reader)
+    return digest.hexdigest()
 
 
 def _check_final_xml_records(stream) -> None:
@@ -1162,7 +1293,7 @@ def _check_final_xml_records(stream) -> None:
         raise ValueError("specialized_final_energy_value_or_unit_invalid")
 
 
-def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[str, Any]:
+def read_specialized_observation(directory: str, entry: dict[str, Any], *, observe_xml_read=None) -> dict[str, Any]:
     """Read complete final-step data, never borrow a prior step's missing array.
 
     VASP XML forces are eV/Angstrom; XML stress is compressive kbar. The existing
@@ -1186,7 +1317,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
                                 and not outcar["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError("specialized_outcar_electronic_unconverged")
     xml_path = root / _static_xml_name(root)
-    _check_final_calculation_xml(xml_path)
+    xml_sha256 = _check_final_calculation_xml(xml_path, observe_xml_read)
     poscar = Poscar.from_file(root / "POSCAR", check_for_potcar=False)
     run = Vasprun(xml_path, parse_dos=False, parse_eigen=False,
                   parse_projected_eigen=False, parse_potcar_file=False,
@@ -1211,8 +1342,8 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
         raise ValueError("convergence_actual_mesh_mismatch")
     if "axis" in metadata:
         written = Incar.from_file(root / "INCAR")
-        for tag in ("NSW", "IBRION", "ENCUT"):
-            if tag in written and written[tag] != run.parameters.get(tag):
+        for tag in ("NSW", "IBRION", *_METHOD_TAGS):
+            if tag in written and written[tag] != run.parameters.get(tag, run.incar.get(tag)):
                 raise ValueError("convergence_collected_incar_mismatch:" + tag)
         planned_mesh = Kpoints.from_file(root / "KPOINTS")
         if (planned_mesh.style.name not in {"Gamma", "Monkhorst"}
@@ -1267,12 +1398,8 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             raise ValueError("relaxed_clean_residual_force_too_large")
         evidence["active_max_force_ev_per_ang"] = maximum
     if "axis" in metadata:
-        fixed = {key: run.parameters.get(key, run.incar.get(key)) for key in (
-            "ENCUT", "PREC", "ISMEAR", "SIGMA", "EDIFF", "ISPIN", "GGA", "METAGGA",
-            "LHFCALC", "HFSCREEN", "LSOL", "LDAU", "LDAUL", "LDAUU", "LDAUJ", "IVDW",
-            "LASPH", "LREAL", "AEXX", "LDIPOL", "IDIPOL", "EFIELD", "LSORBIT",
-            "LNONCOLLINEAR", "EB_K", "TAU", "LAMBDA_D_K", "DIPOL", "ISOL", "EFERMI_REF", "NUPDOWN",
-        )}
+        fixed = {key: run.parameters.get(key, run.incar.get(key)) for key in _METHOD_TAGS}
+        evidence["executed_scan_settings"] = {"ENCUT": fixed["ENCUT"], "mesh": list(run.kpoints.kpts[0])}
         fixed["potcar"] = list(run.potcar_symbols or [])
         if axis in {"encut", "encut_kpoints"} and "reference_coefficient" not in metadata:
             fixed.pop("ENCUT")
@@ -1297,7 +1424,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any]) -> dict[
             "stress": (-0.1 * stress).tolist(), "stress_unit": "GPa",
             "stress_conversion": "vasp_compressive_kbar_to_tensile_GPa:-0.1.v1",
             "energy_ev": energy, "energy_kind": "e_0_energy", "energy_unit": "eV",
-            "outcar_sha256": outcar["source_sha256"],
+            "outcar_sha256": outcar["source_sha256"], "xml_sha256": xml_sha256,
             "electronic_free_energy_ev": electronic_free_energy}
 
 

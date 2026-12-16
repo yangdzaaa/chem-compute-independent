@@ -6,7 +6,8 @@ import re
 from functools import partial
 from itertools import pairwise
 
-from scipy.constants import h, physical_constants
+from scipy.constants import Boltzmann, h, physical_constants
+from scipy.special import logsumexp
 
 from .molecular_analysis import (
     EV_NM,
@@ -408,11 +409,44 @@ def weighted_spectrum(request, rows, read):
         if digest != request["reaction_sha256"]:
             raise ValueError("spectral_ensemble_revision_mismatch")
         report = json.loads(raw)
+        anchor = report
+        if report.get("schema_version") == "molecular.cycles.v1":
+            cases = {case["id"]: case for case in report["runs"]}
+            report = cases[request["case_id"]]
+            anchor = cases[request["spectral_case_id"]]
+        elif "case_id" in request or "spectral_case_id" in request:
+            raise ValueError("spectral_temperature_cases_require_cycle_report")
         name = request["species"]
         ensemble = report["ensembles"][name]
         if report["schema_version"] != "molecular.reaction.v1" or ensemble["status"] != "complete":
             raise ValueError("complete_thermochemical_ensemble_required")
         conformers = {row["index"]: row for row in report["conformers"] if row["species"] == name}
+        anchor_rows = {row["index"]: row for row in anchor["conformers"] if row["species"] == name}
+        if anchor is not report:
+            model_fields = ("method", "basis", "environment", "solvation_model", "energy_scope", "layer_model")
+            if (
+                anchor["engine"] != report["engine"]
+                or anchor["ensembles"][name]["status"] != "complete"
+                or any(anchor["conditions"].get(k) != report["conditions"].get(k) for k in model_fields)
+                or anchor_rows.keys() != conformers.keys()
+                or any(
+                    not conf.get("stationary_identity")
+                    or any(conf.get(k) != anchor_rows[i].get(k) for k in ("stationary_identity", "degeneracy"))
+                    for i, conf in conformers.items()
+                )
+            ):
+                raise ValueError("spectral_temperature_conformer_inventory_mismatch")
+            t = report["conditions"].get("temperature_k")
+            if not finite(t) or t <= 0 or len(conformers) != ensemble["requested"]:
+                raise ValueError("complete_temperature_population_required")
+            minimum = min(conf["g_hartree"] for conf in conformers.values())
+            beta = physical_constants["Hartree energy"][0] / (Boltzmann * t)
+            exponents = [math.log(conf["degeneracy"]) - beta * (conf["g_hartree"] - minimum)
+                         for conf in conformers.values()]
+            partition = logsumexp(exponents)
+            if any(not math.isclose(conf["weight"], math.exp(log_weight - partition), rel_tol=0, abs_tol=1e-10)
+                   for conf, log_weight in zip(conformers.values(), exponents, strict=True)):
+                raise ValueError("spectral_temperature_population_mismatch")
         bindings = request["members"]
         if (
             not bindings
@@ -429,14 +463,19 @@ def weighted_spectrum(request, rows, read):
         first = rows[bindings[0]["case"]]
         if first["status"] != "available" or first["parameters"]["normalize"]:
             raise ValueError("available_unnormalized_spectrum_required")
+        if first["kind"] == "raman" and anchor is not report and (
+            first["parameters"]["temperature_k"] != report["conditions"]["temperature_k"]
+        ):
+            raise ValueError("raman_intensity_requires_target_population_temperature")
         contributions = []
         for member in bindings:
             row, conf = rows[member["case"]], conformers[member["conformer"]]
+            donor = anchor_rows[member["conformer"]]
             if (
                 row["status"] != "available"
                 or conf["status"] != "used"
                 or (row["engine"], row["sha256"], row["segment"]) != (
-                    report["engine"], conf["sha256"], conf["segment_index"]
+                    report["engine"], donor["sha256"], donor["segment_index"]
                 )
             ):
                 raise ValueError("spectral_case_does_not_match_conformer_output")
@@ -453,7 +492,8 @@ def weighted_spectrum(request, rows, read):
             contributions.append(dict(
                 case=member["case"], conformer=member["conformer"], weight=weight,
                 processing_id=row["processing_id"], source_sha256=row["sha256"],
-                segment_index=row["segment"],
+                segment_index=row["segment"], thermal_sha256=conf["sha256"],
+                thermal_segment_index=conf["segment_index"],
             ))
         if not math.isclose(math.fsum(m["weight"] for m in contributions), 1, abs_tol=1e-9):
             raise ValueError("conformer_populations_must_sum_to_one")
@@ -465,6 +505,8 @@ def weighted_spectrum(request, rows, read):
         ]
         result.update(status="available", species=name, reaction_sha256=digest,
                       ensemble_analysis_id=report["analysis_id"], kind=first["kind"],
+                      spectral_ensemble_analysis_id=anchor["analysis_id"],
+                      temperature_k=report.get("conditions", {}).get("temperature_k"),
                       x_unit=first["x_unit"], y_unit=first["y_unit"],
                       members=contributions, points=points)
     except (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError) as exc:

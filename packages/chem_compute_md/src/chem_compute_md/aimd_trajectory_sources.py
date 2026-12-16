@@ -208,25 +208,45 @@ def _stress_voigt(tensor, factor):
     return full_3x3_to_voigt_6_stress(matrix) * factor
 
 
-def _indexed_csv(path, header, *, growing):
+def _indexed_csv(path, header, *, growing, cursor=None):
     with path.open(newline="") as handle:
-        if next(csv.reader([_required_line(handle, growing=growing)])) != header:
+        if cursor and "offset" in cursor:
+            handle.seek(cursor["offset"])
+        elif next(csv.reader([_required_line(handle, growing=growing)])) != header:
             raise ValueError(f"unexpected indexed CSV columns in {path.name}")
-        for line in handle:
+        for line in iter(handle.readline, ""):
             if growing and not line.endswith(("\n", "\r")):
                 raise EOFError("indexed CSV ends in a partial row")
             values = next(csv.reader([line]))
             if len(values) != len(header):
                 raise ValueError(f"invalid indexed CSV row in {path.name}")
+            if cursor is not None:
+                cursor["offset"] = handle.tell()
             yield int(values[0]), tuple(_number(value) for value in values[1:])
+
+
+def _companion_at(companions, segment, role, step, *, required=False):
+    companion = companions.get(role)
+    if companion is None:
+        return None
+    sparse = role in segment.sparse_companions
+    if sparse:
+        try:
+            return companion.at(step)
+        except TrajectorySourceError as exc:
+            if segment.allow_partial_tail and exc.code == "incomplete_companion_tail":
+                return None
+            raise
+    row = companion.frame_at(step, segment.allow_partial_tail)
+    if row is None and required:
+        raise ValueError(f"missing {role} at saved step {step}")
+    return row
 
 
 def _attach_indexed_evidence(frame, segment, companions):
     step = frame.native_step
-    if "velocity" in companions:
-        row = companions["velocity"].frame_at(step, segment.allow_partial_tail)
-        if row is None:
-            raise ValueError(f"missing velocity at saved step {step}")
+    row = _companion_at(companions, segment, "velocity", step, required=True)
+    if row is not None:
         _, symbols, vectors, metadata = row
         if symbols != frame.symbols:
             raise ValueError("velocity atom order disagrees with the trajectory")
@@ -246,10 +266,8 @@ def _attach_indexed_evidence(frame, segment, companions):
         if row is None:
             raise ValueError(f"missing time at saved step {step}")
         frame.time_fs = _check_time(frame.time_fs, row[0])
-    if "stress" in companions:
-        row = companions["stress"].frame_at(step, segment.allow_partial_tail)
-        if row is None:
-            raise ValueError(f"missing stress at saved step {step}")
+    row = _companion_at(companions, segment, "stress", step, required=True)
+    if row is not None:
         time, *stress = row
         frame.time_fs = _check_time(frame.time_fs, time)
         sign = -1 if segment.stress_sign == "pressure_positive" else 1
@@ -262,10 +280,8 @@ def _attach_indexed_evidence(frame, segment, companions):
     if frame.stress is not None:
         hydrostatic = -float(frame.stress[:3].mean()) / units.GPa
         frame.thermo["hydrostatic_pressure_from_stress_gpa"] = hydrostatic
-    if "pressure" in companions:
-        row = companions["pressure"].frame_at(step, segment.allow_partial_tail)
-        if row is None:
-            raise ValueError(f"missing pressure at saved step {step}")
+    row = _companion_at(companions, segment, "pressure", step, required=True)
+    if row is not None:
         time, pressure = row
         frame.time_fs = _check_time(frame.time_fs, time)
         scalar = pressure * _PRESSURE_FACTORS[segment.pressure_unit] / units.GPa
@@ -300,7 +316,7 @@ def _required_line(handle, *, growing: bool = False) -> str:
     return line
 
 
-def _xdatcar(segment: Segment) -> Iterator[SourceFrame]:
+def _xdatcar(segment: Segment, cursor=None) -> Iterator[SourceFrame]:
     with segment.path.open() as handle:
 
         def line_required():
@@ -309,6 +325,13 @@ def _xdatcar(segment: Segment) -> Iterator[SourceFrame]:
         symbols = ()
         cell = None
         index = 0
+        if cursor and "offset" in cursor:
+            handle.seek(cursor["offset"])
+            symbols, cell, index = (
+                tuple(cursor["symbols"]),
+                np.asarray(cursor["cell"]),
+                cursor["index"],
+            )
         while line := handle.readline():
             if not line.strip():
                 continue
@@ -330,6 +353,10 @@ def _xdatcar(segment: Segment) -> Iterator[SourceFrame]:
                 positions = np.asarray(scaled) @ cell
             step = int(step_match[1]) * segment.xdatcar_step_scale + segment.xdatcar_step_offset
             time_fs = step * segment.timestep_fs if segment.timestep_fs is not None else None
+            if cursor is not None:
+                cursor.update(
+                    offset=handle.tell(), index=index + 1, symbols=list(symbols), cell=cell.tolist()
+                )
             yield SourceFrame(step, index, symbols, positions, cell, time_fs)
             index += 1
 
@@ -359,9 +386,12 @@ def _vasp_thermo(path: Path, *, growing: bool = False):
 _CP2K_TITLE = re.compile(r"(?:^|,)\s*(i|time|E)\s*=\s*([^,\s]+)", flags=re.I)
 
 
-def _cp2k_xyz(path: Path, *, growing: bool = False):
+def _cp2k_xyz(path: Path, *, growing: bool = False, cursor=None):
     with path.open() as handle:
         index = 0
+        if cursor and "offset" in cursor:
+            handle.seek(cursor["offset"])
+            index = cursor["index"]
         while line := handle.readline():
             if not line.strip():
                 continue
@@ -380,6 +410,8 @@ def _cp2k_xyz(path: Path, *, growing: bool = False):
             if any(len(row) != 4 for row in rows):
                 raise ValueError("expected element and three Cartesian components")
             data = np.array([[_number(v) for v in row[1:]] for row in rows])
+            if cursor is not None:
+                cursor.update(offset=handle.tell(), index=index + 1)
             yield int(metadata["i"]), (index, tuple(row[0] for row in rows), data, metadata)
             index += 1
 
@@ -427,13 +459,13 @@ class _Companion:
         self.current = None
         self.skipped = 0
         self.matched = 0
-        self.consumed = False
-        self.advance()
+        self.consumed = True
 
     def advance(self):
         try:
             self.current = next(self.rows, None)
         except EOFError as exc:
+            self.current = None
             raise TrajectorySourceError(
                 "incomplete_companion_tail", str(exc), path=self.path
             ) from exc
@@ -463,7 +495,12 @@ class _Companion:
         return None
 
     def frame_at(self, step, growing):
-        row = self.at(step)
+        try:
+            row = self.at(step)
+        except TrajectorySourceError as exc:
+            if exc.code != "incomplete_companion_tail":
+                raise
+            raise TrajectorySourceError(exc.code, str(exc), path=self.path, step=step) from exc
         if row is None and growing and self.current is None:
             raise TrajectorySourceError(
                 "incomplete_companion_tail",
@@ -489,11 +526,11 @@ def _check_time(observed: float | None, reference: float | None) -> float | None
     return observed if observed is not None else reference
 
 
-def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
+def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFrame]:
     scale = units.Bohr if segment.cp2k_position_unit == "bohr" else 1.0
     force_scale = units.Hartree / units.Bohr if segment.cp2k_force_unit == "hartree/bohr" else 1.0
     for step, (index, symbols, positions, metadata) in _cp2k_xyz(
-        segment.path, growing=segment.allow_partial_tail
+        segment.path, growing=segment.allow_partial_tail, cursor=cursor
     ):
         time = _number(metadata["time"]) if "time" in metadata else None
         thermo = {"potential_ev": _number(metadata["e"]) * units.Hartree} if "e" in metadata else {}
@@ -505,21 +542,13 @@ def _cp2k_frames(segment: Segment, companions) -> Iterator[SourceFrame]:
             time = _check_time(time, cell_time)
         else:
             cell = np.asarray(segment.fixed_cell_angstrom, dtype=float)
-        energy_row = (
-            companions["thermo"].frame_at(step, segment.allow_partial_tail)
-            if "thermo" in companions
-            else None
-        )
+        energy_row = _companion_at(companions, segment, "thermo", step)
         if energy_row is not None:
             energy_time, terms = energy_row
             time = _check_time(time, energy_time)
             _check_energy(thermo.get("potential_ev"), terms["potential_ev"], 3e-6)
             thermo.update(terms)
-        force_row = (
-            companions["force"].frame_at(step, segment.allow_partial_tail)
-            if "force" in companions
-            else None
-        )
+        force_row = _companion_at(companions, segment, "force", step)
         forces = None
         if force_row is not None:
             _, force_symbols, components, force_metadata = force_row
@@ -639,11 +668,21 @@ def _contcar_velocities(path):
         return atoms, velocities * units.fs
 
 
-def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
+def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[SourceFrame]:
     """Yield complete ordered frames and update companion counts after exhaustion."""
-    previous = None
+    track = (
+        (segment.allow_partial_tail or resume is not None)
+        and segment.format in {"cp2k_xyz", "vasp_xdatcar"}
+        and not segment.sparse_companions
+        and segment.paths().keys()
+        <= {"path", "time_path", "stress_path", "pressure_path", "velocity_path"}
+    )
+    previous = resume["last_native_step"] if resume else None
+    cursors = {role.removesuffix("_path"): {} for role in segment.paths()} if track else {}
+    if resume:
+        cursors = {name: state.copy() for name, state in resume["streams"].items()}
+    companions = {}
     try:
-        companions = {}
         growing = segment.allow_partial_tail
         snapshot = (
             _contcar_velocities(segment.velocity_contcar_path)
@@ -653,14 +692,24 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
         snapshot_matched = False
         if segment.velocity_path is not None:
             path = segment.velocity_path
-            companions["velocity"] = _Companion(_cp2k_xyz(path, growing=growing), path)
+            companions["velocity"] = _Companion(
+                _cp2k_xyz(path, growing=growing, cursor=cursors.get("velocity")), path
+            )
         for role, columns in (
             ("time", ["step", "time_fs"]),
             ("stress", ["step", "time_fs", "xx", "yy", "zz", "yz", "xz", "xy"]),
             ("pressure", ["step", "time_fs", "pressure"]),
         ):
             if path := getattr(segment, f"{role}_path"):
-                companions[role] = _Companion(_indexed_csv(path, columns, growing=growing), path)
+                companions[role] = _Companion(
+                    _indexed_csv(path, columns, growing=growing, cursor=cursors.get(role)), path
+                )
+        if resume:
+            for name, companion in companions.items():
+                state = resume["streams"][name]
+                companion.previous = previous
+                companion.matched = state["matched"]
+                companion.skipped = state["skipped"]
         if segment.format == "cp2k_xyz":
             for name, path in segment.paths().items():
                 if name == "cell_path":
@@ -677,7 +726,7 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
                     companions["log"] = _Companion(
                         cp2k_log(path, segment.first_native_step or 0), path
                     )
-            frames = _cp2k_frames(segment, companions)
+            frames = _cp2k_frames(segment, companions, cursors.get("path"))
         else:
             if segment.thermo_path is not None:
                 companions["thermo"] = _Companion(
@@ -685,7 +734,11 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
                 )
             if segment.log_path is not None:
                 companions["log"] = _Companion(vasp_log(segment.log_path), segment.log_path)
-            frames = _vasp_xml(segment) if segment.format == "vasprun_xml" else _xdatcar(segment)
+            frames = (
+                _vasp_xml(segment)
+                if segment.format == "vasprun_xml"
+                else _xdatcar(segment, cursors.get("path"))
+            )
         for frame in frames:
             step = frame.native_step
             if step < 0 or (previous is not None and step <= previous):
@@ -696,7 +749,7 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
                     step=step,
                 )
             if segment.format != "cp2k_xyz" and "thermo" in companions:
-                row = companions["thermo"].frame_at(step, segment.allow_partial_tail)
+                row = _companion_at(companions, segment, "thermo", step)
                 if row:
                     if segment.format == "vasprun_xml":
                         # OSZICAR F is rounded, and its pressure convention need not match XML.
@@ -755,10 +808,28 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
             if np.linalg.det(atoms.cell.array) <= 1e-8:
                 raise ValueError("expected right-handed, nonsingular cell in Å")
             previous = step
+            if track:
+                streams = {"path": cursors["path"].copy()}
+                streams.update(
+                    {
+                        name: cursors[name] | {"matched": item.matched, "skipped": item.skipped}
+                        for name, item in companions.items()
+                    }
+                )
+                audit["_resume_cursor"] = dict(last_native_step=step, streams=streams)
             yield frame
         if snapshot is not None and not snapshot_matched:
             raise ValueError("VASP velocity snapshot step is absent from the trajectory")
-        audit.update({name: companion.finish() for name, companion in companions.items()})
+        for name, companion in companions.items():
+            try:
+                audit[name] = companion.finish()
+            except TrajectorySourceError as exc:
+                if (
+                    not growing
+                    or name not in segment.sparse_companions
+                    or exc.code != "incomplete_companion_tail"
+                ):
+                    raise
         if snapshot is not None:
             audit["velocity_contcar"] = {"matched_rows": 1, "unmatched_rows": 0}
     except (EOFError, OSError, ValueError, TypeError, ArithmeticError, LookupError) as exc:
@@ -770,3 +841,12 @@ def read_frames(segment: Segment, audit: dict) -> Iterator[SourceFrame]:
             path=segment.path,
             step=previous,
         ) from exc
+    finally:
+        audit["stream_watermarks"] = {
+            name: dict(
+                last_parsed_native_step=companion.previous if companion.previous >= 0 else None,
+                matched_rows=companion.matched,
+                sparse=name in segment.sparse_companions,
+            )
+            for name, companion in companions.items()
+        }

@@ -102,11 +102,26 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
   "max_interval_ps": 1,
   "detail": "density",
   "charge_profile": {"charges_e": [0, 1, -1], "source_ref": "signed three-site fixture"},
-  "joint_blocks": true
+  "joint_blocks": true,
+  "stream_joint_residence": true,
+  "shell": {"center": 0, "radius_nm": 0.3},
+  "molecules": [
+    {"atom_index": 1, "masses_da": [12]},
+    {"atom_index": 2, "masses_da": [14]}
+  ],
+  "species": [
+    {"name": "orientation probe", "sites": [1], "tips": [[0, 2]],
+     "condition": {"neighbors": [2], "cutoff_nm": 0.3}}
+  ],
+  "hbonds": {"triples": [[1, 2, 0]], "max_da_nm": 0.3, "min_angle_deg": 0}
 }
 ```
 
 核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的中间段变更时先核对来源，再用 `rebuild_changed=true` 重算受影响副本。桥接核验使用完整坐标和来源哈希。
+
+密度模式在 `conditioned_species` 返回条件取向、驻留和删失，在 `hydrogen_residence` 返回逐供氢体–氢–受体三元组的占据和驻留。`shell_residence` 使用和整读一样的全分子壳层定义，需提供完整的分子划分。`stream_joint_residence` 将 C/N 同时占据的驻留写入 `joint_elapsed.joint_residence`。续读保存未结束事件的进入时间，末帧右删失随新增观测更新。跨源区间以前一观测加权，短暂离开仍受保存间隔限制。不同长度副本各自报告随访截断时间。若需滞后相关、等时长桥接块或校验坐标，使用完整分析。增长轨迹须保留原始前缀，前缀或闭段修改后核对来源再重建相应状态。
+
+完整分析同时指定 `charge_profile`、`joint_blocks` 和时间格时，`joint_blocks.elapsed.blocks` 带同一时间窗的电荷密度与累计面电荷。每块还记录从该块进入的完整与右删失联合驻留事件数，以及完整事件时长之和。事件可跨块并随访至离开或轨迹终点。桥接读取同窗 C/N 及全轨联合驻留，新增逐块电荷和驻留字段可随结果保留供独立复核。
 
 `charge_profile.charges_e` 按拓扑原子顺序给出整盒力场部分电荷，`source_ref` 记录参数来源。核对 `net_cell_charge_e`、`cell_neutral` 和积分范围外电荷。以 `a×b` 为法向，每帧按瞬时分箱体积计算 `density_e_nm3`，`cumulative_e_nm2` 从第一个箱边界置零。计算电势还需要独立的电静力模型和边界条件。密度模式的电荷均值纳入所有已选帧，标准误采用已完成的帧块。启用时间格时还返回观测时长加权的电荷均值。
 
@@ -120,7 +135,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 多副本 WHAM 使用现有 `windows`、`trajectory_windows` 或 `colvar_windows`。按副本连续输入完全相同的有序窗中心和力常数，每副本内中心递增。声明共同的 `reference_bin`。可选的 `blocks` 在每副本分别分块，块内覆盖也须连通。以下合成占据数用两个副本说明参考箱和区间。
 
-```json mcp=md_analysis_bias
+```json mcp=md_analysis_bias case=replica_counts
 {
   "edges": [0, 1, 2],
   "cv_unit": "nm",
@@ -141,6 +156,23 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 `contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
 
+在文件伞窗的首轮请求传 `colvar_segment_state={}` 开启分段复用。闭合文件的新增续段放入各窗的 `continuations`。将前次输出的 `colvar_segment_state` 连同完整的窗列表传回，查看每窗的 `reused_segments`、`duplicates_removed` 和 `effective_samples`。延长共同时间区间前核查每窗覆盖。更新后重新评估自相关并求解 WHAM。状态损坏或超过样本预算时可从源文件重读。
+
+```json mcp=md_analysis_bias case=periodic_colvar_cache
+{
+  "edges": [-180, 0, 180],
+  "cv_unit": "deg",
+  "period": 360,
+  "temperature_k": 300,
+  "time_range_ps": [0, 31],
+  "colvar_segment_state": {},
+  "colvar_windows": [
+    {"path": "left.colvar", "center": -90, "k": 0.0001, "cv": "phi", "time_unit": "ps"},
+    {"path": "right.colvar", "center": 90, "k": 0.0001, "cv": "phi", "time_unit": "ps"}
+  ]
+}
+```
+
 ### 界面复验和恢复
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
@@ -154,6 +186,25 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 ## Recover trajectories and hand off labels
 
 Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
+
+For different output cadences, put only intentionally sparse streams in `sparse_companions`. Their absent rows remain unknown. A truncated mandatory stream pauses an open segment at `complete_frame_watermark`, which records the pending native step and the file to recover. Inspect per-stream parsed and matched counts under the segment's `companions.stream_watermarks`. Repeat the request when the matching file advances, then seal with the expected final step. `source_bytes_hashed` counts artifact bytes hashed for that ingest. The local writer can reuse digests for files with unchanged filesystem fingerprints. Analysis reads still check SHA-256. Append-only CP2K XYZ and VASP XDATCAR with mandatory indexed velocity or CSV companions resume parsing at the last committed frame after verifying each changed file's old byte prefix. Other inputs, including sparse streams that can backfill old frames, replay the open segment and check previously committed frame data.
+
+```json mcp=md_analysis_aimd case=asynchronous-watermark
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "ingest", "store_path": "async.db",
+    "segments": [{
+      "format": "cp2k_xyz", "path": "async-pos.xyz",
+      "fixed_cell_angstrom": [[8, 0, 0], [0, 8, 0], [0, 0, 8]],
+      "pressure_path": "async-pressure.csv", "pressure_kind": "thermodynamic",
+      "pressure_unit": "bar", "velocity_path": "async-vel.xyz",
+      "velocity_unit": "angstrom/fs", "sparse_companions": ["velocity"],
+      "first_native_step": 0, "expected_last_step": 3, "allow_partial_tail": true
+    }]
+  }
+}
+```
 
 Use `velocity_path` for either engine when an ordered XYZ series provides the native step via `i=` and the physical time via `time=` in fs. Declare the source velocity units and use aligned positions, species and timestamps from the same run. Here the input is a three-frame CP2K segment with a thermodynamic pressure side table.
 
@@ -220,13 +271,16 @@ Use `vibrations` to compare reported and coordinate-derived velocity series in s
     "operation": "vibrations", "store_path": "oscillator.db",
     "options": {
       "velocity_source": "coordinate_difference", "displacement_bound_angstrom": 0.1,
-      "sampling_interval_fs": 1, "block_frames": 64, "window": "hann", "sample_limit": 2
+      "sampling_interval_fs": 1, "block_frames": 64, "window": "hann", "sample_limit": 2,
+      "grouping": "element"
     }
   }
 }
 ```
 
 VACF uses rectangular contiguous blocks and normalizes by the zero lag. The spectrum uses the declared taper and a one-sided periodogram, normalized by the discrete integral over THz. Check the number of completed blocks, discarded samples, Nyquist and frequency-bin width. A different observed cadence starts a fresh block and shorter blocks remain unused. Use the velocity preview to inspect irregular time grids, then choose a verified sampling interval or a contiguous window. Declare frozen atoms, isotope masses and kinetic degrees of freedom where applicable. General constraints and center-of-mass removal require the corresponding source coordinates or velocities and a justified DOF. Spectral assignment and convergence require separate evidence.
+
+Group densities sum bin-by-bin to the total spectrum when all group pages are read. Molecule groups partition the active atoms by explicit zero-based membership and sum atomic power within each molecule. For `interface_layer`, exclude the surface indices from active atoms, and provide `interface_surface_atoms` and the nearest-image distance cutoff. An atom that changes membership within a completed spectral block contributes that block to `crossing`. Compare group power fractions and atom-block counts before assigning modes. Group and frequency pages share the global normalization.
 
 This example previews a second batch after binding the first. Replace the project path and both hashes with the verified artifacts returned by the preceding `select` and `bind` calls.
 
@@ -248,7 +302,7 @@ This example previews a second batch after binding the first. Replace the projec
 }
 ```
 
-Set the physical spacing, frame limit and export byte budget for the intended sampling window. Use `local_environment` and `minimum_environment_distance_angstrom` when novelty relative to accepted labels matters. Feedback excludes accepted and previously proposed steps in the pinned mother trajectory. An explicit `retry_steps` entry allows a prior proposal without an accepted label to be considered again under the current filters. Review `unavailable_steps` when a requested retry or accepted anchor is missing. Repair the source gap or choose a different window before relying on its coverage. A change in mother ID, partition or anchored geometry requires the correct store or manifests.
+Set the physical spacing, frame limit and export byte budget for the intended sampling window. Use `local_environment` and `minimum_environment_distance_angstrom` when novelty relative to accepted labels matters. Feedback excludes accepted and previously proposed steps in the pinned mother trajectory. Use `retry_steps` for unaccepted proposals and check `retry_evidence` for the pinned rejection reason, missing label or unknown prior outcome. Correct the specific label artifact or use the existing split for that mother trajectory before binding again. Review `unavailable_steps` when a requested retry or accepted anchor is missing.
 
 Use `pair_event` with two zero-based atom indices, entry and exit distance thresholds, and a time window in fs. Crossings and context stay inside contiguous observed blocks. Review the bracket steps and the integer lattice image added to the second atom. This is a geometric event filter for rare-frame selection. Kinetic or mechanistic interpretation requires separate evidence.
 
@@ -273,10 +327,11 @@ Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bo
 ```json mcp=md_analysis_aimd case=hydrogen-bond-neighborhood
 {
   "project_root": "/absolute/project",
+  "execute": true,
   "request": {
-    "operation": "select", "store_path": "hbond.db",
+    "operation": "select", "store_path": "hbond.db", "destination": "hbond-clips",
     "options": {
-      "minimum_spacing_fs": 1, "per_stratum": 5, "max_frames": 5,
+      "minimum_spacing_fs": 1, "per_stratum": 5, "max_frames": 5, "event_clip_max_frames": 16,
       "interface_event": {
         "kind": "hydrogen_bond", "atoms": [0, 1, 2],
         "enter_angstrom": 2.31, "leave_angstrom": 2.5,
@@ -287,6 +342,8 @@ Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bo
   }
 }
 ```
+
+An event clip contains complete EXTXYZ frames on both sides of the event, with atom order, cell, PBC and source receipts in the manifest. Clips can cross verified restart boundaries. Their windows stop at gaps and SCF exclusions. Use `converged_only=true` when known SCF convergence is required. Review rejected or overlapping clips in `omitted_event_clips`. Clip files serve geometry review. Bind uses the separately listed representative frames and verified single points.
 
 Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Shared coordinate artifact hashes also prevent identical trajectory files from entering different splits under aliases. Use stable mother IDs for separately exported or re-encoded windows. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
 

@@ -246,6 +246,17 @@ def dataset_schema():
         },
         ["receipts", "electron_tolerance_e"],
     )
+    vector = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+    bond_labels = {"type": "array", "items": identity, "minItems": 2, "maxItems": 16, "uniqueItems": True}
+    axes = object_schema({
+        "orbital_axes": {"type": "array", "items": vector, "minItems": 3, "maxItems": 3},
+        "spin_axis": vector,
+    }, [])
+    surface = object_schema({
+        "origin_c": {"type": "number", "minimum": 0, "maximum": 1},
+        "axis_sign": {"type": "integer", "enum": [-1, 1]},
+        "clearance_angstrom": {"type": "number", "exclusiveMinimum": 0},
+    }, ["origin_c", "axis_sign", "clearance_angstrom"])
     files = object_schema(
         {
             "directory": {"type": "string"},
@@ -256,6 +267,7 @@ def dataset_schema():
                 "additionalProperties": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
             },
             "bond_label": {"type": "string"},
+            "bond_labels": bond_labels,
             "density_parts":{"type":"array","minItems":2,"maxItems":16,"items":object_schema({
                 "file":{"type":"string","pattern":"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$"},
                 "atoms":{"type":"array","uniqueItems":True,"minItems":1,"items":{"type":"integer","minimum":1}}},["file","atoms"]),"description":"Subtract mapped frozen CHGCAR fragments from CHGCAR in this directory. Atoms are one-based in the combined structure."},
@@ -275,6 +287,10 @@ def dataset_schema():
                         "minItems": 1,
                     },
                     "max_shift_angstrom": {"type": "number", "minimum": 0},
+                    "clean_surface": {**surface, "description": "Explicit clean-side slab cut and direction, in the clean cell."},
+                    "projection_frames": object_schema(
+                        {"clean": axes, "adsorbed": axes}, ["clean", "adsorbed"]
+                    ),
                     "mapping_analysis": object_schema(
                         {
                             "ambiguity_angstrom": {"type": "number", "minimum": 0},
@@ -289,6 +305,7 @@ def dataset_schema():
                     "charge_tolerance_e": {"type": "number", "minimum": 0},
                     "valence_e": {"type": "array", "items": {"type": "number"}},
                     "bond_label": identity,
+                    "bond_labels": bond_labels,
                     "static_evidence": static_evidence,
                     "clean_task_id": identity,
                     "clean": source_schema(),
@@ -393,14 +410,7 @@ def dataset_schema():
                 "type": "boolean",
                 "description": "Include occupied and near-Fermi portions of each DOS window, with decimation sensitivity for the primary moments.",
             },
-            "surface": object_schema(
-                {
-                    "origin_c": {"type": "number", "minimum": 0, "maximum": 1},
-                    "axis_sign": {"type": "integer", "enum": [-1, 1]},
-                    "clearance_angstrom": {"type": "number", "exclusiveMinimum": 0},
-                },
-                ["origin_c", "axis_sign", "clearance_angstrom"],
-            ),
+            "surface": surface,
             "neutrality_tolerance_e": {
                 "type": "number",
                 "minimum": 0,
@@ -443,6 +453,7 @@ def dataset_schema():
             "charge_dipole": object_schema(
                 {
                     "cut_density_max_e_per_angstrom3": {"type": "number", "minimum": 0},
+                    "side_split_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
                 },
                 ["cut_density_max_e_per_angstrom3"],
             ),
@@ -1697,7 +1708,9 @@ def parse_lobster_output(path: Path) -> JsonDict:
     }
 
 
-def parse_lobster_cohp(workdir: Path, label: str, kind="cohp") -> JsonDict:
+def read_lobster_population(workdir: Path, kind):
+    from collections import defaultdict
+
     from pymatgen.io.lobster import Cohpcar, Icohplist
 
     path = (workdir / (kind.upper() + "CAR.lobster")).resolve()
@@ -1717,25 +1730,40 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp") -> JsonDict:
     energies = source.energies.tolist()
     if not 0 < len(energies) <= 10_000 or not all(map(math.isfinite, energies)):
         raise ValueError("cohp_energy_grid_invalid")
+    companion = (workdir / ("I" + kind.upper() + "LIST.lobster")).resolve()
+    listed = None
+    entries = defaultdict(list)
+    list_digest = None
+    if companion.is_relative_to(workdir) and companion.is_file() and companion.stat().st_size <= 32_000_000:
+        listed = Icohplist(filename=str(companion), are_coops=kind == "coop").icohplist
+        digest = hashlib.sha256()
+        with companion.open("rb") as stream:
+            for line in stream:
+                digest.update(line)
+                fields = line.decode().split()
+                if len(fields) > 1 and "_" not in fields[1]:
+                    entries[fields[0]].append(fields)
+        list_digest = digest.hexdigest()
+    with path.open("rb") as stream:
+        curve_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return path, source, energies, listed, entries, list_digest, curve_digest
+
+
+def parse_lobster_cohp(workdir: Path, label: str, kind="cohp", *, population=None) -> JsonDict:
+    path, source, energies, listed, by_label, list_digest, curve_digest = (
+        population if population is not None else read_lobster_population(workdir, kind)
+    )
     if label not in source.cohp_data or source.cohp_data[label].get("COHP") is None:
         raise ValueError("bond_not_projected")
     bond = source.cohp_data[label]
     data = bond["COHP"]
     sites = [int(i) + 1 for i in bond.get("sites", [])]
     record = None
-    companion = (workdir / ("I" + kind.upper() + "LIST.lobster")).resolve()
-    if (
-        sites
-        and companion.is_relative_to(workdir)
-        and companion.is_file()
-        and companion.stat().st_size <= 32_000_000
-    ):
-        entry = Icohplist(filename=str(companion), are_coops=kind == "coop").icohplist[label]
-        entries = [
-            line.split()
-            for line in companion.read_text().splitlines()
-            if line.split() and line.split()[0] == label and "_" not in line.split()[1]
-        ]
+    if sites and listed is not None:
+        if label not in listed:
+            raise ValueError("bond_list_missing")
+        entry = listed[label]
+        entries = by_label[label]
         if not entries or len(entries) != (
             2 if source.is_spin_polarized and len(entries[0]) != 9 else 1
         ):
@@ -1752,7 +1780,7 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp") -> JsonDict:
         record = {
             "endpoints": fields[1:3],
             "translation": list(entry["translation"]) if len(fields) >= 8 else None,
-            "source_sha256": hashlib.sha256(companion.read_bytes()).hexdigest(),
+            "source_sha256": list_digest,
             "same_run_verified": False,
         }
     channels = {}
@@ -1784,7 +1812,7 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp") -> JsonDict:
         "length_angstrom": bond.get("length"),
         "list_record": record,
         "spin_polarized": source.is_spin_polarized,
-        "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "source_sha256": curve_digest,
     }
 
 

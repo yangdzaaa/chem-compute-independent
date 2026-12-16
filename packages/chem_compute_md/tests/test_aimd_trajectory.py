@@ -259,8 +259,8 @@ def test_mid_ingest_source_mutation_does_not_commit_frames_or_identity(tmp_path,
     _positions(source, [(0, 0, -2, [("H", [1, 0, 0])])])
     original = aimd_trajectory.read_frames
 
-    def mutate_after_parse(segment, audit):
-        yield from original(segment, audit)
+    def mutate_after_parse(segment, audit, *, resume=None):
+        yield from original(segment, audit, resume=resume)
         with source.open("a") as handle:
             handle.write("\n")
 
@@ -271,6 +271,44 @@ def test_mid_ingest_source_mutation_does_not_commit_frames_or_identity(tmp_path,
     assert result["error"]["code"] == "source_changed"
     assert (result["frame_count"], result["symbols"], result["segments"]) == (0, [], [])
     assert ingest_aimd_trajectory(database, [_cp2k(source)])["frame_count"] == 1
+
+
+def test_xdatcar_resumes_from_variable_cell_checkpoint_and_verifies_byte_prefix(tmp_path):
+    source, pressure, store = (tmp_path / name for name in ("XDATCAR", "pressure.csv", "run.db"))
+    header = "VASP\n1\n8 0 0\n1 8 0\n0 0 8\nH\n1\n"
+    initial = header + "Direct configuration= 0\n0.5 0 0\nDirect configuration= 1\n0.5 0 0\n"
+    source.write_text(initial)
+    pressure.write_text("step,time_fs,pressure\n0,0,1000\n1,1,1000\n")
+    spec = dict(
+        format="vasp_xdatcar",
+        path=source,
+        timestep_fs=1,
+        allow_partial_tail=True,
+        first_native_step=0,
+        expected_last_step=3,
+        pressure_path=pressure,
+        pressure_unit="bar",
+        pressure_kind="thermodynamic",
+    )
+    initial_result = ingest_aimd_trajectory(store, [spec])
+    assert initial_result["frame_count"] == 2 and initial_result["status"] == "partial"
+    with pressure.open("a") as out:
+        out.write("2,2,1000\n3,3,2000\n")
+    extra = (
+        header.replace("8 0 0", "9 0 0")
+        + "Direct configuration= 2\n0.5 0 0\nDirect configuration= 3\n0.5 0 0\n"
+    )
+    source.write_text(initial.replace("0.5 0 0", "0.4 0 0") + extra)
+    blocked = ingest_aimd_trajectory(store, [spec])
+    assert blocked["error"]["code"] == "tail_prefix_changed"
+    source.write_text(initial + extra)
+    final_spec = dict(spec, allow_partial_tail=False)
+    ready = ingest_aimd_trajectory(store, [final_spec])
+    assert ready["recomputed_source_frames"] == 2 and ready["frame_count"] == 4
+    rebuilt = tmp_path / "full.db"
+    assert ingest_aimd_trajectory(rebuilt, [final_spec])["frame_count"] == 4
+    assert get_aimd_frame(store, 3) == get_aimd_frame(rebuilt, 3)
+    assert get_aimd_frame(store, 3)["positions_angstrom"] == [[4.5, 0, 0]]
 
 
 def test_cp2k_open_tail_waits_for_complete_companion_and_resumes(tmp_path):
