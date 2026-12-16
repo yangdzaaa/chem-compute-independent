@@ -723,13 +723,14 @@ def _direction(request, result, corrections):
     return report
 
 
-def _parse_relaxation(out, raw, digest, ts, check_frame):
+def _parse_relaxation(out, digest, ts, check_frame):
     import numpy as np
     from ase.geometry import get_distances
     from chem_compute_vasp.text_output import stream_outcar_summary
     from scipy.optimize import linear_sum_assignment
 
-    summary = stream_outcar_summary(out)
+    raw = out.read_bytes()
+    summary = stream_outcar_summary(out, contents=raw)
     if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
             or not summary["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError("incomplete_relaxation")
@@ -755,9 +756,11 @@ def _parse_relaxation(out, raw, digest, ts, check_frame):
                 if group.sum() < 2:
                     continue
                 _, distances = get_distances(last[group], xyz[group], cell=ts.cell, pbc=True)
-                best = distances[linear_sum_assignment(distances)].sum()
-                if best + 1e-6 < distances.trace():
-                    raise ValueError("ambiguous_atom_mapping")
+                indexed = distances.diagonal()
+                if np.any(indexed > distances.min(axis=1) + 1e-6):
+                    best = distances[linear_sum_assignment(distances)].sum()
+                    if best + 1e-6 < indexed.sum():
+                        raise ValueError("ambiguous_atom_mapping")
         last = xyz
         check_frame(xyz, xyz)
         records = re.findall(r"free\s+energy\s+TOTEN\s*=\s*(\S+)",frame)
@@ -768,7 +771,8 @@ def _parse_relaxation(out, raw, digest, ts, check_frame):
             initial = energy
     return dict(start=start, end=xyz.tolist(), initial=initial, final=energy,
                 forces=values[:,3:].tolist(), frames=len(frames),
-                converged="reached required accuracy" in frame.lower())
+                converged="reached required accuracy" in frame.lower(),
+                effective_settings=dict(re.findall(r"\b(ISIF|IBRION|ICHARG|ENCUT|NELECT)\s*=\s*(\S+)", text)))
 
 
 def _mobile_force(forces, mask, cell):
@@ -800,7 +804,7 @@ def _downhill(report, spec, images, peak, mask, energies):
     if spec.get("reuse_observations") and root:
         folder = Path(root)/"neb-relaxations"
         folder.mkdir(parents=True, exist_ok=True)
-        cache = folder, "downhill-v2"
+        cache = folder, "downhill-v3"
 
     ts = images[peak]
     tol = spec["distance_tolerance_angstrom"]
@@ -839,6 +843,10 @@ def _downhill(report, spec, images, peak, mask, energies):
                 tags = incar_values((directory/"INCAR").read_text())
                 if tags.get("IBRION") not in ("1","2","3") or int(tags.get("NSW","0")) <= 0:
                     raise ValueError("ionic_relaxation_required")
+                if tags.get("ISIF", "2") not in {"0", "1", "2"}:
+                    raise ValueError("downhill_requires_fixed_cell")
+                if tags.get("ICHARG", "2") not in {"0", "1", "2"}:
+                    raise ValueError("downhill_requires_self_consistent_charge")
                 threshold = -float(tags.get("EDIFFG","0"))
                 if not 0 < threshold < math.inf:
                     raise ValueError("negative_force_threshold_required")
@@ -859,12 +867,18 @@ def _downhill(report, spec, images, peak, mask, energies):
                 out = directory/"OUTCAR"
                 stat = out.stat()
                 stamps = {"OUTCAR": (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)}
-                raw = out.read_bytes()
-                digest = hashlib.sha256(raw).hexdigest()
+                with out.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 key = [digest, ts.numbers.tolist(), ts.positions.tolist(), ts.cell.array.tolist(), mask]
                 data, reused = replay_observation(
                     directory, key, cache, stamps,
-                    partial(_parse_relaxation, out, raw, digest, ts, check_frame))
+                    partial(_parse_relaxation, out, digest, ts, check_frame))
+                for tag, actual in data["effective_settings"].items():
+                    expected = tags.get(tag, "2" if tag == "ISIF" else None)
+                    if tag == "ICHARG" and int(actual) not in {0, 1, 2}:
+                        raise ValueError("downhill_requires_self_consistent_charge")
+                    if expected is not None and not math.isclose(float(actual), float(expected), abs_tol=1e-6):
+                        raise ValueError("downhill_executed_setting_mismatch:" + tag)
                 check_frame(np.asarray(data["start"]), previous)
                 check_frame(np.asarray(data["end"]), atoms.positions)
                 if index and abs(data["initial"]-previous_energy) > etol:
@@ -875,7 +889,9 @@ def _downhill(report, spec, images, peak, mask, energies):
                 previous, previous_energy = atoms.positions, energy
                 force = _mobile_force(data["forces"], mask, ts.cell)
                 rows.append(dict(outcar_sha256=digest, frames=data["frames"], reused=reused,
-                                 final_toten_ev=energy, max_force_ev_ang=force, threshold_ev_ang=threshold))
+                                 initial_toten_ev=data["initial"], final_toten_ev=energy,
+                                 effective_settings=data["effective_settings"], max_force_ev_ang=force,
+                                 threshold_ev_ang=threshold))
             if force >= threshold or not data["converged"]:
                 raise ValueError("final_force_unconverged")
             check_frame(previous, images[endpoint].positions)
