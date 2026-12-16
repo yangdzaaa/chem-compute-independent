@@ -17,7 +17,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 from chem_compute_core.execution_mode import (
     active_execution_mode,
@@ -112,6 +114,44 @@ def _manifest_identity(path, stream):
     return [str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
+def _binding_root(target, root):
+    root = root or remote_project_root_for_target(target)[0]
+    if not root or not root.strip("/") or ".." in root.split("/") or not root.startswith("/"):
+        raise ValueError("remote_root_required_for_status_overview")
+    return root
+
+
+def _normalize_bindings(paths, root):
+    normalized = {}
+    for job, path in paths.items():
+        if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) or not path or not path.strip():
+            raise ValueError("invalid_job_binding")
+        path = posixpath.join(root, path)
+        blocker = remote_read_path_blocker(path, remote_root=root)
+        if blocker or path != path.strip() or any(c in path for c in "\r\n"):
+            raise ValueError(blocker or "invalid_job_directory")
+        normalized[job] = posixpath.normpath(path)
+    if len(set(normalized.values())) != len(normalized):
+        raise ValueError("duplicate_workdir_select_current_attempt")
+    return normalized
+
+
+@lru_cache(maxsize=2)
+def _manifest_bindings(file, identity, root):
+    paths = {}
+    with file.open(encoding="utf-8-sig", newline="") as stream:
+        if tuple(_manifest_identity(file, stream)) != identity:
+            raise ValueError("manifest_changed_retry_overview")
+        for row in csv.DictReader(stream, delimiter="\t"):
+            job = row["job_id"]
+            if job in paths:
+                raise ValueError("duplicate_manifest_job_id")
+            paths[job] = row["workdir"]
+        if tuple(_manifest_identity(file, stream)) != identity:
+            raise ValueError("manifest_changed_retry_overview")
+    return _normalize_bindings(paths, root)
+
+
 def _bindings(args, records=None):
     target = args.get("target")
     root = args.get("remote_root")
@@ -125,16 +165,14 @@ def _bindings(args, records=None):
         paths = dict(args["expected_jobs"])
     elif "manifest_path" in args:
         file = _manifest_file(args)
-        with file.open(encoding="utf-8-sig", newline="") as stream:
+        target = normalize_remote_target(target)
+        root = _binding_root(target, root)
+        with file.open("rb") as stream:
             identity = _manifest_identity(file, stream)
-            for row in csv.DictReader(stream, delimiter="\t"):
-                job = row["job_id"]
-                if job in paths:
-                    raise ValueError("duplicate_manifest_job_id")
-                paths[job] = row["workdir"]
+            paths = _manifest_bindings(file, tuple(identity), root)
             if _manifest_identity(file, stream) != identity:
                 raise ValueError("manifest_changed_retry_overview")
-            args["_manifest_identity"] = identity
+        args["_manifest_identity"] = identity
     else:
         for record in _project_records(args) if records is None else records:
             context = record.get("context") or {}
@@ -173,19 +211,9 @@ def _bindings(args, records=None):
     if not paths and not (args.get("since_token") and args.get("status_scope") == "project"):
         raise ValueError("no_job_bindings_use_expected_jobs_or_manifest_path")
     target = normalize_remote_target(target)
-    root = root or remote_project_root_for_target(target)[0]
-    if not root or not root.strip("/") or ".." in root.split("/") or not root.startswith("/"):
-        raise ValueError("remote_root_required_for_status_overview")
-    for job, path in paths.items():
-        if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) or not path or not path.strip():
-            raise ValueError("invalid_job_binding")
-        path = posixpath.join(root, path)
-        blocker = remote_read_path_blocker(path, remote_root=root)
-        if blocker or path != path.strip() or any(c in path for c in "\r\n"):
-            raise ValueError(blocker or "invalid_job_directory")
-        paths[job] = posixpath.normpath(path)
-    if len(set(paths.values())) != len(paths):
-        raise ValueError("duplicate_workdir_select_current_attempt")
+    if "manifest_path" not in args:
+        root = _binding_root(target, root)
+        paths = _normalize_bindings(paths, root)
     return target, root, paths, names, revisions, monitors, skipped, recorded
 
 
@@ -270,11 +298,20 @@ def _deferred_site(paths, issue, resume):
     )
 
 
-def _multi_site_live(args, sites, *, resume=None):
+_SITE_READ_LOCK = Lock()
+_SITE_READS = set()
+
+
+def _multi_site_live(args, sites, *, resume=None, previous_jobs=None):
     stamp = resume["observed_at"] if resume else datetime.now(UTC).isoformat()
     deadline = time.monotonic() + args.get("timeout_seconds", 60)
     prior = {}
     pending = {}
+    previous_by_site = {}
+    for row in (previous_jobs or {}).values():
+        if "site" in row:
+            key = (row["site"], row["site_root"], row["engine"])
+            previous_by_site.setdefault(key, {})[row["job_id"]] = row
     if resume:
         for row in resume["jobs"]:
             prior.setdefault((row["site"], row["site_root"], row["engine"]), []).append(row)
@@ -291,7 +328,7 @@ def _multi_site_live(args, sites, *, resume=None):
         }
         return dict(observed_at=stamp, jobs=previous_rows, pending_batches=batches)
 
-    def read_site(site, site_resume, *, deferred=False):
+    def read_site(site, site_resume, *, defer_reason=None):
         engine, (target, root, paths, _, _, _, _, _) = site
         remaining = math.ceil(deadline - time.monotonic())
         if site_resume and not any(site_resume["pending_batches"].values()):
@@ -305,8 +342,10 @@ def _multi_site_live(args, sites, *, resume=None):
                 engine=engine,
                 remote_root=root,
             )
-        if deferred or remaining < 1:
-            result = _deferred_site(paths, "overview_deadline_exceeded", site_resume)
+        if defer_reason or remaining < 1:
+            result = _deferred_site(
+                paths, defer_reason or "overview_deadline_exceeded", site_resume
+            )
         else:
             site_args = dict(
                 args,
@@ -317,7 +356,13 @@ def _multi_site_live(args, sites, *, resume=None):
             try:
                 with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
                     result = _live(
-                        site_args, target, root, paths, resume=site_resume, deadline=deadline
+                        site_args,
+                        target,
+                        root,
+                        paths,
+                        resume=site_resume,
+                        deadline=deadline,
+                        previous_jobs=previous_by_site.get((target, root, engine)),
                     )
             except (KeyError, TypeError, ValueError, OSError):
                 result = _deferred_site(paths, "site_status_invalid", site_resume)
@@ -339,16 +384,50 @@ def _multi_site_live(args, sites, *, resume=None):
         result.update(site=target, engine=engine, remote_root=root)
         return result
 
+    scope = _cursor_scope(args)
+    directory = _overview_directory()
+
+    def read_unique_site(site, site_resume):
+        key = (scope, site[0], *site[1][:2])
+        with _SITE_READ_LOCK:
+            already_reading = key in _SITE_READS
+            if not already_reading:
+                _SITE_READS.add(key)
+        if already_reading:
+            return read_site(site, site_resume, defer_reason="site_refresh_in_progress")
+        try:
+            with ExitStack() as locks:
+                if directory:
+                    try:
+                        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        locks.enter_context(
+                            project_file_lock(
+                                directory / ("site-" + _hash(key)),
+                                blocking=False,
+                            )
+                        )
+                    except BlockingIOError:
+                        return read_site(site, site_resume, defer_reason="site_refresh_in_progress")
+                    except (ValueError, OSError):
+                        # The in-process guard also supports read-only evidence roots.
+                        pass
+                return read_site(site, site_resume)
+        finally:
+            with _SITE_READ_LOCK:
+                _SITE_READS.remove(key)
+
     if not sites:
         results = []
     else:
         pool = ThreadPoolExecutor(max_workers=min(3, len(sites)))
         try:
             work = [(site, site_resume_for(site)) for site in sites]
-            futures = [pool.submit(read_site, *item) for item in work]
+            futures = [pool.submit(read_unique_site, *item) for item in work]
             finished, _ = wait(futures, timeout=max(0, deadline - time.monotonic()))
             results = [
-                future.result() if future in finished else read_site(*item, deferred=True)
+                future.result()
+                if future in finished
+                else read_site(*item, defer_reason="overview_deadline_exceeded")
                 for future, item in zip(futures, work, strict=True)
             ]
         finally:
@@ -376,12 +455,20 @@ def _multi_site_live(args, sites, *, resume=None):
                 remote_root=result["remote_root"],
                 reads=result["reads"],
                 counts=dict(Counter(row["status"] for row in result["jobs"])),
+                pending_batches={
+                    kind: len(keys) for kind, keys in result["pending_batches"].items() if keys
+                },
                 issues=result["issues"],
             )
             for result in results
         ],
         query_seconds=dict(timings),
         **({"native_evidence_reads": dict(native)} if native else {}),
+        **(
+            {"engine_log_bytes_read": sum(r.get("engine_log_bytes_read", 0) for r in results)}
+            if any("engine_log_bytes_read" in r for r in results)
+            else {}
+        ),
         pending_batches={
             kind: [
                 key for result in results for key in result.get("pending_batches", {}).get(kind, [])
@@ -523,18 +610,16 @@ def _monitor(args):
         issues.append("monitor_snapshot_time_unverified")
     if snapshot.get("status") in {"partial", "failed", "blocked"}:
         issues.append("monitor_snapshot_incomplete")
-    health_status = (
-        "overdue"
-        if any(issue.startswith("monitor_") and issue.endswith(("overdue", "unverified"))
-               for issue in issues)
-        else heartbeat.get("status", "unknown")
-    )
-    worker_status = "failed" if monitor_status == "failed" else (
-        "interrupted" if monitor_status == "interrupted" else monitor_status
-    )
+    health_status = heartbeat.get("status", "unknown")
+    if "monitor_snapshot_overdue" in issues:
+        health_status = "overdue"
+    elif "monitor_snapshot_time_unverified" in issues:
+        health_status = "unknown"
     for row in rows:
         row["monitor_health"] = dict(
-            heartbeat, status=health_status, worker_status=worker_status,
+            heartbeat,
+            status=health_status,
+            worker_status=monitor_status,
             issues=list(issues),
         )
     return dict(
@@ -638,6 +723,9 @@ def _load_recent_monitor(state, target, project, monitor_id, window):
 
 
 def _recent_monitor_evidence(row, snapshot, digest):
+    current_missing = (row.get("numerical_evidence") or {}).get("missing") or {}
+    if current_missing.get("active_force") == "latest_outcar_segment_complete_force_unavailable":
+        return
     saved = snapshot.summary(_summary, row["job_id"], row["workdir"])
     evidence = saved.get("numerical_evidence") or {}
     if (
@@ -653,7 +741,7 @@ def _recent_monitor_evidence(row, snapshot, digest):
         )
 
 
-def _live(args, target, root, paths, *, resume=None, deadline=None):
+def _live(args, target, root, paths, *, resume=None, deadline=None, previous_jobs=None):
     stamp = resume["observed_at"] if resume else datetime.now(UTC).isoformat()
     if deadline is None:
         deadline = time.monotonic() + args.get("timeout_seconds", 60)
@@ -918,7 +1006,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None):
     evidence_reads = {}
     pending_native = []
     if args.get("include_intermediate") and progress and not any(map(_permission_gap, issues)):
-        if resume:
+        if resume and not resume["pending_batches"].get("queue"):
             exact = set(resume["pending_batches"].get("native", [])) | rechecked
             native_rows = {job: rows[job] for job in exact if job in rows}
         else:
@@ -927,6 +1015,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None):
             native_rows, target, root, fetch, deadline=deadline
         )
     pending_logs = []
+    log_bytes = 0
     if want_logs and not any(map(_permission_gap, issues)):
         candidates = rows.values()
         if resume and not resume["pending_batches"].get("queue"):
@@ -938,7 +1027,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None):
             and (row["status"] == "running" or row.get("scheduler_terminal_confirmed"))
         ]
         started = time.monotonic()
-        log_reads, pending_logs = read_engine_logs(
+        log_reads, pending_logs, log_bytes = read_engine_logs(
             eligible,
             engine,
             {
@@ -948,6 +1037,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None):
             target,
             root,
             deadline=deadline,
+            previous_jobs=previous_jobs,
         )
         reads += log_reads
         if eligible:
@@ -973,6 +1063,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None):
             queue=pending_queue,
         ),
         **({"native_evidence_reads": evidence_reads} if evidence_reads else {}),
+        **({"engine_log_bytes_read": log_bytes} if want_logs else {}),
         jobs=[rows.get(j) or _unknown(j, p, "unresolved_job") for j, p in paths.items()],
     )
 
@@ -1274,6 +1365,8 @@ def _page(args, slot):
         raise ValueError("overview_changed_restart_pagination")
     if args.get("since_token") and args["since_token"] != found.get("previous_token"):
         raise ValueError("overview_baseline_changed")
+    if "engine_log_bytes_read" in found:
+        found["engine_log_bytes_read"] = 0
     return dict(
         found,
         source="cached",
@@ -1299,6 +1392,8 @@ def _cached_result(previous, *, age, since):
         reads=0,
         query_seconds={},
     )
+    if "engine_log_bytes_read" in result:
+        result["engine_log_bytes_read"] = 0
     if since:
         result.update(
             changes={},
@@ -1317,7 +1412,7 @@ def _cached_manifest(args, slot):
     path = _manifest_file(args)
     with path.open("rb") as stream:
         signature = _manifest_identity(path, stream)
-    previous = _read_saved(slot, token=since)
+    previous = _read_saved(slot)
     if not previous or previous.get("manifest_identity") != signature:
         return None
     target = normalize_remote_target(args.get("target"))
@@ -1330,6 +1425,10 @@ def _cached_manifest(args, slot):
         and not previous["issues"]
         and all(row["status"] != "unknown" for row in previous["jobs"])
     ):
+        if since and since != previous["page_token"]:
+            if since == previous.get("previous_token"):
+                return _cached_result(previous, age=age, since=None)
+            return None
         return _cached_result(previous, age=age, since=since)
     return None
 
@@ -1392,8 +1491,6 @@ def _observe(
     age = _age(previous["observed_at"]) if previous else None
     since = args.get("since_token")
     current_token = previous.get("page_token") if previous else None
-    if since and since != current_token:
-        raise ValueError("overview_baseline_changed")
     complete = (
         previous
         and age is not None
@@ -1401,6 +1498,17 @@ def _observe(
         and not previous["issues"]
         and all(r["status"] != "unknown" for r in previous["jobs"])
     )
+    if since and since != current_token:
+        if (
+            complete
+            and same_bindings
+            and age <= args.get("max_age_seconds", 0)
+            and args.get("max_age_seconds", 0) > 0
+            and previous.get("previous_token") == since
+        ):
+            # Independent clients can consume the same retained delta after one refresh.
+            return _cached_result(previous, age=age, since=None)
+        raise ValueError("overview_baseline_changed")
     if (
         complete
         and same_bindings
@@ -1409,6 +1517,7 @@ def _observe(
         and (since or not args.get("changes_only"))
     ):
         return _cached_result(previous, age=age, since=since)
+    resume = None
     if busy:
         result = dict(
             source="refresh_in_progress",
@@ -1435,8 +1544,15 @@ def _observe(
             )
             else None
         )
+        previous_jobs = (
+            {_allocation_key(row): row for row in previous["jobs"]}
+            if previous
+            and args.get("include_intermediate")
+            and args["engine"] in (LOG_ENGINES | {"all"})
+            else None
+        )
         if live:
-            result = live(resume=resume)
+            result = live(resume=resume, previous_jobs=previous_jobs)
         else:
             with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
                 result = _live(
@@ -1445,7 +1561,15 @@ def _observe(
                     root,
                     paths,
                     resume=resume,
+                    previous_jobs=previous_jobs,
                 )
+    if resume and not result["reads"] and result["issues"] == ["site_refresh_in_progress"]:
+        return dict(
+            _cached_result(resume, age=age, since=since),
+            source="resumed",
+            issues=result["issues"],
+            site_observations=result["site_observations"],
+        )
     denied = any(map(_permission_gap, result["issues"]))
     stale_limit = args.get("stale_if_error_seconds", 0)
     transport_gap = any(map(_transport_gap, result["issues"]))
@@ -1460,6 +1584,11 @@ def _observe(
                 issues=result["issues"],
                 reads=result["reads"],
                 query_seconds=result["query_seconds"],
+                **(
+                    {"engine_log_bytes_read": result.get("engine_log_bytes_read", 0)}
+                    if "engine_log_bytes_read" in previous
+                    else {}
+                ),
                 refresh_attempted_at=result["observed_at"],
                 changes={},
                 changes_unavailable=True,
@@ -1556,6 +1685,7 @@ def _observe(
         changes["removed"] = len(removed)
     result.update(
         bindings=bindings,
+        completed_at=datetime.now(UTC).isoformat(),
         remote_root=root,
         skipped_tasks=skipped,
         removed_bindings=removed,
@@ -1626,6 +1756,7 @@ def _row_for_page(row, by_anomalous_job, changed, *, args, result):
     engine = row.get("engine", args["engine"])
     full = args.get("receipt_detail") == "full"
     include_progress = args.get("include_progress", True)
+    observation_time = result.get("completed_at") or result.get("observed_at")
     result = dict(row)
     if row.get("scheduler_source") == "slurm_queue" and row.get("identity") == "matched":
         for field in ("reason", "dependency_status", "dependency", "partition", "elapsed"):
@@ -1641,6 +1772,17 @@ def _row_for_page(row, by_anomalous_job, changed, *, args, result):
         target=target,
         root=root if engine == "vasp" and include_progress else None,
     )
+    overview_time = _parse_utc_timestamp(observation_time)
+    for key in ("numerical_evidence", "engine_evidence"):
+        if evidence := result.get(key):
+            evidence_time = _parse_utc_timestamp(evidence.get("observed_at"))
+            if overview_time and evidence_time:
+                result[key] = dict(
+                    evidence,
+                    age_at_observation_seconds=max(
+                        0.0, (overview_time - evidence_time).total_seconds()
+                    ),
+                )
     if (
         full
         and include_progress
@@ -1801,7 +1943,11 @@ def project_status_overview(args):
         result["pending_recheck_count"] = pending
         if pending and result.get("page_token") and result["source"] in {"live", "resumed"}:
             result["resume_token"] = result["page_token"]
-        if result["source"] == "refresh_in_progress" or any(map(_transport_gap, result["issues"])):
+        if (
+            result["source"] == "refresh_in_progress"
+            or "site_refresh_in_progress" in result["issues"]
+            or any(map(_transport_gap, result["issues"]))
+        ):
             result["retry_after_seconds"] = 1
         if (
             not args.get("include_intermediate")
@@ -1888,6 +2034,7 @@ def project_status_overview(args):
         if (
             next_offset is not None
             and slot
+            and result["source"] != "stale"
             and result.get("page_token")
             and context
             and (cursor_page or context == _page_context(args))
