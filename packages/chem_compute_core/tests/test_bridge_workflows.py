@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 from test_bridge_snapshots import item as observation
 from test_campaign_periodic_handoff import assessment, linked, request
 from test_kinetics_inference import problem as problem
@@ -464,7 +464,12 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
             replica_groups=[[1, 2], [3], [4]],
             independent_groups_ref="independent synthetic groups",
         )
-        task_request = dict(task=task("groups", network))
+        task_request = skill_example(
+            "chem-real-compute-orchestration", call, case="paired-activity-scenarios"
+        )
+        example = task_request["task"]["handoff"]
+        cfg.update(example["local_activity"])
+        task_request["task"]["handoff"] = network | {"model": example["model"]}
         reply = call_mcp_tool(process, call, task_request, 6)
         assert reply["status"] == "ok", reply
         prediction = reply["required_followups"][0]
@@ -476,6 +481,12 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         expected_joint = ((5 / 8 + 3 / 9) / 2 + 3 / 7 + 1 / 7) / 3
         assert prediction["joint_exposure_observation"]["occupied_fraction"] == pytest.approx(
             expected_joint
+        )
+        paired_occupation = np.array([(5 / 8 + 3 / 9) / 2, 3 / 7, 1 / 7])
+        conditional_density = np.dot(paired_occupation, 1 / np.array([6.25, 6.25, 9]))
+        conditional_density /= paired_occupation.sum() * 0.602214076
+        assert prediction["joint_exposure_observation"]["conditional_concentration_mol_L"] == (
+            pytest.approx(dict(C=conditional_density, N=conditional_density))
         )
         assert prediction["selectivity"]["COout"] == pytest.approx(
             mean_concentrations[0] / mean_concentrations.sum(), rel=1e-8
@@ -491,6 +502,31 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         assert error["production_covariance_per_site_s_squared"][0][0] == pytest.approx(
             error["production_sem"]["COout"] ** 2
         )
+        fields = error["paired_observations"]["covariance_fields"]
+        c = fields.index("activity:" + cfg["markers"]["C"])
+        n = fields.index("activity:" + cfg["markers"]["N"])
+        flux = fields.index("step_net_flux_per_site_s:tsC")
+        assert error["paired_observations"]["covariance"][c][n] == pytest.approx(
+            np.cov(concentrations.T)[0, 1] / (3 * 0.602214076**2)
+        )
+        assert error["paired_observations"]["covariance"][flux][flux] > 0
+        scenarios = prediction["activity_scenarios"]
+        carbon = scenarios["predictions"]["carbon"]
+        offset = scenarios["covariance_fields"]
+        product = carbon["selectivity"]["COout"]
+        cmean, nmean = mean_concentrations
+        assert product == pytest.approx(2 * cmean / (2 * cmean + nmean), rel=1e-8)
+        left = offset.index(["carbon", "selectivity", "COout"])
+        right = offset.index(["nitrogen", "selectivity", "COout"])
+        paired_selectivity = np.column_stack(
+            (
+                2 * removed[:, 0] / (2 * removed[:, 0] + removed[:, 1]),
+                removed[:, 0] / (removed[:, 0] + 2 * removed[:, 1]),
+            )
+        )
+        assert scenarios["covariance"][left][right] == pytest.approx(
+            2 * np.cov(paired_selectivity.T, ddof=0)[0, 1]
+        )
         paired = error["paired_observations"]
         np.testing.assert_allclose(paired["means"][:2], group_mean)
         assert paired["means"][2:] == pytest.approx(
@@ -503,6 +539,14 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         cfg.pop("independent_groups_ref")
         no_evidence = call_mcp_tool(process, call, task_request, 7)["required_followups"][0]
         assert no_evidence["uncertainty"]["status"] == "insufficient_evidence"
+        assert no_evidence["activity_scenarios"]["covariance"] is None
+        scenario = cfg["activity_scenarios"]["carbon"]["C"]
+        original = scenario["range_mol_L"]
+        scenario["range_mol_L"] = [0, 0.001]
+        rejection = call_mcp_tool(process, call, task_request, 18)
+        assert rejection["caveats"] == ["outside_activity_coefficient_range:C"]
+        scenario["range_mol_L"] = original
+        assert call_mcp_tool(process, call, task_request, 19)["status"] == "ok"
         assert no_evidence["uncertainty"]["paired_observations"]["covariance"] is None
         assert "selectivity_covariance" not in no_evidence["uncertainty"]
         cfg["replica_groups"] = [[1, 2], [2], [4]]
@@ -716,6 +760,9 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         assert selection["values"]["Cout"] == pytest.approx(rates[0] / sum(rates))
         if double:
             _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, tmp_path)
+            assert compared["joint_exposure"]["conditional_concentration_mol_L"] == (
+                pytest.approx(dict.fromkeys(("C", "N"), 1 / (6.25 * 0.602214076)))
+            )
             assert solved["uncertainty"]["paired_observations"]["covariance"] is None
             assert solved["md_source"]["joint_blocks"][0]["residence"][0]["right_censored"]
         missing = deepcopy(options)

@@ -240,8 +240,20 @@ class LocalActivity(Input):
     independent_groups_ref: Name | None = None
     weighting: Literal["sampled_frames", "elapsed_time"] = "sampled_frames"
     products: list[Name] = Field(min_length=2)
+    activity_scenarios: dict[Name, dict[Literal["C", "N"], ActivityCoefficient]] = Field(
+        default_factory=dict, max_length=8
+    )
 
     def checked(self):
+        if self.activity_scenarios and (
+            self.exposure or self.reference_state != "solution-1M" or self.standard_mol_L != 1.0
+        ):
+            raise ValueError("activity_scenarios_require_static_solution_1M_profile")
+        for scenario in self.activity_scenarios.values():
+            if scenario.keys() != self.markers.keys() or any(
+                low >= high for low, high in (term.range_mol_L for term in scenario.values())
+            ):
+                raise ValueError("activity_scenario_requires_both_markers_and_ranges")
         if self.independent_groups_ref and self.replica_groups is None:
             raise ValueError("independent_groups_ref_requires_replica_groups")
         if self.replica_groups is not None and (self.exposure or self.independent_blocks_ref):
@@ -355,6 +367,19 @@ def _joint_exposure_uncertainty(source, cfg, layer, elapsed=None, groups=None):
     )
 
 
+def _scenario_output(result, config):
+    return dict(
+        activities={name: result["reservoir_activities"][name] for name in config.markers.values()},
+        step_net_flux_per_site_s={
+            step["ts"]: step["net_flux_per_site_s"] for step in result["rates"]
+        },
+        product_flux_per_site_s={
+            name: result["reservoir_production_per_site_s"][name] for name in config.products
+        },
+        selectivity=result["selectivity"],
+    )
+
+
 def _profile_transient(data):
     from .md_profile import checked_runs
 
@@ -394,6 +419,15 @@ def _profile_transient(data):
         if any(run.elapsed_blocks is None for run in runs):
             raise ValueError("elapsed_profile_requires_verified_joint_windows")
         elapsed = [run.elapsed_blocks[:, :, bins[0]] for run in runs]
+    scenarios = {
+        name: cfg.model_copy(
+            update={
+                "model": "constant_activity_coefficient",
+                "activity_coefficients": coefficients,
+            }
+        )
+        for name, coefficients in cfg.activity_scenarios.items()
+    }
     columns = []
     for label, key in cfg.markers.items():
         s = net.species[key]
@@ -408,6 +442,8 @@ def _profile_transient(data):
         if streamed:
             for run in source["replicas"]:
                 cfg.check_range(label, *run["block_bounds_mol_L"][label])
+                for scenario in scenarios.values():
+                    scenario.check_range(label, *run["block_bounds_mol_L"][label])
             columns.append(values[:, ("C", "N").index(label)])
             continue
         if elapsed is not None:
@@ -419,6 +455,8 @@ def _profile_transient(data):
         if not cfg.exposure:
             for row in samples:
                 cfg.check_range(label, row.min(), row.max())
+                for scenario in scenarios.values():
+                    scenario.check_range(label, row.min(), row.max())
         columns.append([row.mean() for row in samples] if multi else samples[0])
     blocks = np.column_stack(columns)
     if groups is not None:
@@ -433,7 +471,7 @@ def _profile_transient(data):
             raise ValueError("use_exposure_windows_without_static_sensitivity")
         return propagate(runs, source, cfg, net, open_transient)
 
-    def evaluate(mean, ts=None, shift=0.0):
+    def evaluate(mean, ts=None, shift=0.0, *, activity=cfg):
         request = net.model_dump()
         if ts is not None:
             step = next((s for s in request["steps"] if s["ts"] == ts), None)
@@ -441,7 +479,7 @@ def _profile_transient(data):
                 raise ValueError("unknown_sensitivity_transition_state")
             step["forward_barrier_ev"] += shift
         for (label, key), concentration in zip(cfg.markers.items(), mean, strict=True):
-            request["species"][key]["activity"] = cfg.activity(label, float(concentration))
+            request["species"][key]["activity"] = activity.activity(label, float(concentration))
         out = open_transient(request)
         selection = net_product_selectivity(
             out["reservoir_production_per_site_s"], cfg.products, out["flux_resolution_per_site_s"]
@@ -452,6 +490,14 @@ def _profile_transient(data):
 
     mean = blocks.mean(axis=0)
     result = evaluate(mean)
+    if scenarios:
+        result["activity_scenarios"] = dict(
+            predictions={
+                name: _scenario_output(evaluate(mean, activity=scenario), cfg)
+                for name, scenario in scenarios.items()
+            },
+            covariance=None,
+        )
     if "sensitivity_ev" in data:
         shifts = data["sensitivity_ev"]
         if not isinstance(shifts, dict) or not shifts:
@@ -547,6 +593,21 @@ def _profile_transient(data):
         geometry = np.asarray([rows.mean(0) for rows in geometric]) if multi else geometric[0]
         if groups is not None:
             geometry = _group_means(geometry, groups)
+        conditional = [
+            np.column_stack((run.elapsed_conditional(bins[0]), moments[:, 3]))
+            for run, moments in zip(runs, elapsed, strict=True)
+        ]
+        conditional = (
+            np.asarray([rows.mean(0) for rows in conditional]) if multi else conditional[0]
+        )
+        if groups is not None:
+            conditional = _group_means(conditional, groups)
+        exposure_c, exposure_n, fraction = conditional.mean(0)
+        result["joint_exposure_observation"]["conditional_concentration_mol_L"] = (
+            {"C": float(exposure_c / fraction), "N": float(exposure_n / fraction)}
+            if fraction > 0
+            else None
+        )
         info["paired_observations"] = dict(
             fields=fields,
             means=geometry.mean(0).tolist(),
@@ -559,7 +620,25 @@ def _profile_transient(data):
     if not independent or n < 3 or np.any((blocks > 0).sum(axis=0) < 2):
         info["reason"] = f"need_independence_reference_three_{unit}s_two_occupied_per_marker"
         return result
-    estimates = [evaluate((blocks.sum(0) - row) / (n - 1)) for row in blocks]
+    omitted_means = (blocks.sum(0) - blocks) / (n - 1)
+    estimates = [evaluate(row) for row in omitted_means]
+    if scenarios:
+        outputs = [
+            [_scenario_output(evaluate(row, activity=scenario), cfg) for row in omitted_means]
+            for scenario in scenarios.values()
+        ]
+        fields, columns = [], []
+        for name, rows in zip(scenarios, outputs, strict=True):
+            for metric, values in rows[0].items():
+                if values is None or any(row[metric] is None for row in rows):
+                    continue
+                for key in values:
+                    fields.append([name, metric, key])
+                    columns.append([row[metric][key] for row in rows])
+        result["activity_scenarios"].update(
+            covariance_fields=fields,
+            covariance=(np.cov(columns, ddof=0) * (n - 1)).tolist(),
+        )
 
     def samples(field):
         return np.asarray([[x[field][k] for k in cfg.products] for x in estimates])
@@ -579,7 +658,17 @@ def _profile_transient(data):
             *(f"activity:{name}" for name in markers),
             *(f"net_production_per_site_s:{name}" for name in cfg.products),
         ]
-        paired = np.column_stack((omitted, activities, production))
+        flux = np.asarray(
+            [[step["net_flux_per_site_s"] for step in value["rates"]] for value in estimates]
+        )
+        fields.extend(f"step_net_flux_per_site_s:{step['ts']}" for step in result["rates"])
+        paired = np.column_stack((omitted, activities, production, flux))
+        omitted_conditional = conditional.sum(0) - conditional
+        if np.all(omitted_conditional[:, 2] > 0):
+            fields.extend(("conditional_C_mol_L", "conditional_N_mol_L"))
+            paired = np.column_stack(
+                (paired, omitted_conditional[:, :2] / omitted_conditional[:, 2, None])
+            )
         if result["selectivity"] and all(value["selectivity"] for value in estimates):
             fields.extend(f"selectivity:{name}" for name in cfg.products)
             paired = np.column_stack((paired, samples("selectivity")))
