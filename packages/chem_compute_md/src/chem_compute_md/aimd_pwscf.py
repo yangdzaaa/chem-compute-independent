@@ -1,10 +1,12 @@
 """Bounded ASE-based replay of one Quantum ESPRESSO PWscf output."""
 
+import math
 import re
 from io import StringIO
 from itertools import pairwise
 
 import numpy as np
+from ase.calculators.singlepoint import SinglePointCalculator
 from ase.geometry import find_mic
 from ase.io.espresso import (
     get_atomic_species,
@@ -14,13 +16,20 @@ from ase.io.espresso import (
 )
 
 from .aimd_models import TrajectorySourceError
+from .aimd_qe_checkpoint import (
+    _DYNAMICS,
+    POSITION_TOLERANCE,
+    RY_TIME_FS,
+    dynamics_clock,
+    evaluated_frame,
+    md_xml,
+)
 
 MAX_PW_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_PW_IMAGES = 4096
 _START = re.compile(r"^\s*Program PWSCF\b")
 _POSITIONS = re.compile(r"^\s*ATOMIC_POSITIONS\b")
 _CELL = re.compile(r"^\s*CELL_PARAMETERS\b")
-_DYNAMICS = re.compile(r"^\s*Entering Dynamics:\s+iteration\s*=\s*(\d+)")
 _VERSION = re.compile(r"Program PWSCF\s+v[.\s]*([^\s]+)")
 _ENERGY = re.compile(r"^\s*!\s+total energy\s*=\s*\S+\s+Ry\b")
 _FORCE = re.compile(r"^\s*atom\s+(\d+)\s+type\s+(\d+)\s+force\s*=")
@@ -41,6 +50,7 @@ def input_evidence(path):
     sections, cards = read_fortran_namelist(StringIO(text))
     control = sections.get("control", {})
     system = sections.get("system", {})
+    ions = sections.get("ions", {})
     mode = str(control.get("calculation", "scf")).strip().lower()
     if mode not in {"scf", "md", "vc-md", "relax", "vc-relax"}:
         raise ValueError("PWscf input calculation is outside the supported replay modes")
@@ -51,15 +61,33 @@ def input_evidence(path):
             raise ValueError("PWscf input requires distinct atomic species labels")
         atoms = read_espresso_in(StringIO(text))
     except (KeyError, StopIteration, TypeError, IndexError, AssertionError) as exc:
-        raise ValueError("PWscf input has incomplete or unsupported geometry or species cards") from exc
+        raise ValueError(
+            "PWscf input has incomplete or unsupported geometry or species cards"
+        ) from exc
     return dict(
         calculation=mode,
         occupations=occupations,
         pseudo_dir=control.get("pseudo_dir"),
         pseudopotentials={label: filename for label, _, filename in species},
         restart_mode=control.get("restart_mode", "from_scratch"),
+        timestep_ry_au=control.get("dt"),
         prefix=control.get("prefix"),
         outdir=control.get("outdir"),
+        sampling_declarations=dict(
+            ion_dynamics=ions.get("ion_dynamics"),
+            ion_temperature=ions.get("ion_temperature"),
+            constraints_card=any(
+                line.split(None, 1)[0].upper() == "CONSTRAINTS" for line in cards if line.strip()
+            ),
+            fixed_coordinate_atoms=sorted(
+                {
+                    int(index)
+                    for constraint in atoms.constraints
+                    for index in constraint.get_indices()
+                }
+            ),
+            external_bias="unverified",
+        ),
     ), atoms
 
 
@@ -98,7 +126,41 @@ def normalized_images(segment, evidence):
         )
         declared = input_metadata.get("calculation")
         occupations = input_metadata.get("occupations")
+        restarting = input_metadata.get("restart_mode") == "restart"
         bounds = list(zip(marks, [*marks[1:], len(lines)], strict=True))
+        xml_steps = None
+        native_status = None
+        if segment.qe_xml_path is not None:
+            root, native_status = md_xml(segment.qe_xml_path)
+            dt = input_metadata["timestep_ry_au"]
+            if dt is None or not math.isclose(
+                float(dt) * RY_TIME_FS, segment.timestep_fs, rel_tol=2e-6
+            ):
+                raise ValueError("PWscf MD timestep disagrees with the declared input dt")
+            runs = dynamics_clock(lines, segment.timestep_fs)
+            xml_steps = root.findall("step")
+            if (
+                declared != "md"
+                or not runs
+                or len(xml_steps) != len(runs)
+                or len(bounds) != len(runs) + 1
+                or runs[0] != (segment.first_native_step or 0) + 1
+                or native_status not in {0, 255}
+                or (
+                    native_status == 255
+                    and not any("Program stopped by user request" in line for line in lines)
+                )
+            ):
+                raise ValueError("PWscf MD XML, trajectory extent or stop evidence disagrees")
+            # The last printed position card belongs to the next geometry. A stopped
+            # electronic loop may have printed partial SCF output there.
+            bounds = bounds[: len(xml_steps)]
+        elif restarting and declared in {"md", "vc-md"}:
+            raise ValueError("PWscf MD restart requires XML to bind its first evaluated geometry")
+        elif declared in {"md", "vc-md"} and any(
+            "Program stopped by user request" in line for line in lines
+        ):
+            raise ValueError("stopped PWscf MD requires XML to identify the evaluated prefix")
         statuses = [_status(lines[begin:end]) for begin, end in bounds]
         has_values = [_single_evaluation(lines[begin:end]) for begin, end in bounds]
         last_observed = max(
@@ -111,6 +173,8 @@ def normalized_images(segment, evidence):
         )
         if last_observed < 0:
             raise ValueError("PWscf output contains no result-bearing or failed configuration")
+        if xml_steps is not None and last_observed != len(xml_steps) - 1:
+            raise ValueError("PWscf MD stdout lacks an XML-matched electronic evaluation")
         if any(not has_values[i] and statuses[i] == "unknown" for i in range(last_observed)):
             raise ValueError(
                 "PWscf has an unresolved interior configuration; recover its electronic evidence"
@@ -142,7 +206,12 @@ def normalized_images(segment, evidence):
             input_occupations=occupations,
             input_metadata=input_metadata or None,
             observed_dynamics_iterations=len(runs),
-            step_basis="printed_configuration_ordinal_with_declared_origin_and_stride",
+            step_basis=(
+                "evaluated_configuration_before_native_verlet_advance"
+                if xml_steps is not None
+                else "printed_configuration_ordinal_with_declared_origin_and_stride"
+            ),
+            native_exit_status=native_status,
             native_dynamics_thermo="not_bound_to_geometry_in_stdout_replay",
             job_done=complete,
         )
@@ -154,6 +223,13 @@ def normalized_images(segment, evidence):
                 _match_input(input_atoms, atoms, segment.pbc)
             _check_force_indices(lines[begin:end], atoms)
             basis = _energy_basis(lines[begin:end], occupations)
+            if xml_steps is not None:
+                precise = evaluated_frame(xml_steps[ordinal], atoms, statuses[ordinal])
+                _match_input(
+                    atoms, precise, segment.pbc, allow_displaced=(restarting and ordinal == 0)
+                )
+                precise.calc = SinglePointCalculator(precise, **atoms.calc.results)
+                atoms = precise
             yield ordinal, atoms, statuses[ordinal], mode, basis
     except (
         OSError,
@@ -206,14 +282,15 @@ def _energy_basis(lines, occupations):
     return "fixed_total_energy" if occupations == "fixed" else "unresolved"
 
 
-def _match_input(reference, actual, pbc):
+def _match_input(reference, actual, pbc, *, allow_displaced=False):
     if reference.get_chemical_symbols() != actual.get_chemical_symbols():
         raise ValueError("PWscf input atom order disagrees with output")
     if not np.allclose(reference.cell.array, actual.cell.array, atol=3e-5, rtol=0):
         raise ValueError("PWscf input cell disagrees with output")
-    _, distances = find_mic(actual.positions - reference.positions, actual.cell, pbc)
-    if np.any(distances > 3e-5):
-        raise ValueError("PWscf input positions disagree with output")
+    if not allow_displaced:
+        _, distances = find_mic(actual.positions - reference.positions, actual.cell, pbc)
+        if np.any(distances > POSITION_TOLERANCE):
+            raise ValueError("PWscf positions disagree between the paired sources")
 
 
 def _check_force_indices(lines, atoms):

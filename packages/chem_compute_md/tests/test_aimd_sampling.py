@@ -279,6 +279,69 @@ def test_interface_event_persistence_debounce_and_source_brackets(tmp_path, kind
     assert all(frame["step"] < 11 for frame in result["frames"])
 
 
+def test_proton_transfer_across_verified_restart_and_absent_frame(tmp_path):
+    log = tmp_path / "scf.out"
+    log.write_text(
+        "".join(
+            " *** SCF run converged ***\n ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -2\n"
+            f" MD| Step number {step}\n MD| Time [fs] {step}\n MD| Potential energy [hartree] -2\n"
+            for step in (0, 1, 2, 3)
+        )
+    )
+    segments = {}
+    for label, steps in (("parent", (0, 1)), ("child", (2, 3)), ("gapped", (3,))):
+        source = tmp_path / f"{label}.xyz"
+        source.write_text(
+            "".join(
+                f"4\ni={step}, time={step}, E=-2\nPt 0 1 0\nO 0 0 0\nO 2.6 0 0\n"
+                f"H {0.95 if step < 2 else 1.65} 0 0\n"
+                for step in steps
+            )
+        )
+        segments[label] = dict(
+            format="cp2k_xyz",
+            path=source,
+            log_path=log,
+            fixed_cell_angstrom=CELL,
+            expected_last_step=steps[-1],
+            timestep_fs=1,
+            trajectory_id="proton-restart",
+            source_kind="synthetic",
+        )
+    options = dict(
+        minimum_spacing_fs=1,
+        per_stratum=4,
+        converged_only=True,
+        interface=dict(
+            surface_atoms=[0],
+            oxygen_atoms=[1, 2],
+            hydrogen_atoms=[3],
+            coordination_cutoff_angstrom=2.0,
+        ),
+        interface_event=dict(
+            kind="proton_transfer",
+            before_fs=2,
+            after_fs=0,
+            persistence_frames=2,
+            minimum_event_separation_fs=1,
+        ),
+    )
+    for right in ("child", "gapped"):
+        store = tmp_path / f"{right}.db"
+        receipt = ingest_aimd_trajectory(store, [segments["parent"], segments[right]])
+        assert receipt["status"] == "ok", receipt
+        chosen = export_aimd_frames(store, options)
+        assert chosen["interface_event_count"] == (1 if right == "child" else 0)
+        if right == "child":
+            event = next(row["interface_event"] for row in chosen["frames"])
+            assert event["before_source"]["segment"] != event["entry_source"]["segment"]
+            assert event["atom_indices"] == [1, 3, 2]
+            assert [
+                event[key]["step"]
+                for key in ("before_source", "entry_source", "confirmation_source")
+            ] == [1, 2, 3]
+
+
 def test_event_context_preserves_float_endpoints_and_rejects_other_blocks():
     events = [dict(step=2, time_fs=0.3, block=2), dict(step=4, time_fs=0.5, block=3)]
     times = [event["time_fs"] for event in events]

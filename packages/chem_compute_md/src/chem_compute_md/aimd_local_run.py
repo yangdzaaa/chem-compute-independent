@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import numpy as np
-from ase import units
+from ase import Atoms, units
 from ase.geometry import find_mic
 from chem_compute_core.execution_mode import (
     ExecutionMode,
@@ -35,6 +35,15 @@ from .aimd_local_input import (
     validate_artifact,
 )
 from .aimd_models import Segment, TrajectorySourceError
+from .aimd_qe_checkpoint import (
+    NATIVE_XML,
+    SAVE,
+    STOP_FILE,
+    VERLET,
+    md_xml,
+    structure,
+    verlet_geometry,
+)
 from .aimd_trajectory import _fingerprint, _receipt
 from .aimd_trajectory_logs import cp2k_log
 from .aimd_trajectory_sources import read_frames
@@ -46,6 +55,16 @@ _LIMIT = 16 * 1024**2  # Keep stdout within the existing QE replay limit.
 _SCHEMA = "chem.compute.md.local-aimd.v1"
 _CHECKPOINT = "aimd-1.restart"
 _CHECKPOINT_POSITION_TOLERANCE = 3e-5
+_QE_CHECKPOINT_BUDGET = 64 * 1024**2
+_QE_SAVE_FILES = frozenset(
+    f"{SAVE}/{stem}.{extension}"
+    for extension in ("hdf5", "dat")
+    for stem in ("charge-density", "wfc1")
+)
+_QE_WORK_FILES = frozenset(
+    f"scratch/aimd.{suffix}" for suffix in ("wfc1", "restart_scf", "mix1", "update")
+)
+_QE_RESTART_FILES = _QE_SAVE_FILES | _QE_WORK_FILES | {NATIVE_XML, VERLET}
 _RESTART_INPUT = (
     "&EXT_RESTART\n  RESTART_FILE_NAME parent.restart\n  RESTART_DEFAULT .FALSE.\n"
     "  RESTART_POS .TRUE.\n  RESTART_VEL .TRUE.\n  RESTART_COUNTERS .TRUE.\n&END EXT_RESTART\n"
@@ -68,9 +87,11 @@ for number, suffix in [(1, ".log"), (2, ".err")]:
 env = { "PATH": os.defpath, "HOME": os.getcwd(), "TMPDIR": os.getcwd(), "LC_ALL": "C",
         "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
         "VECLIB_MAXIMUM_THREADS": "1", "BLIS_NUM_THREADS": "1" }
-if sys.platform == "darwin" and os.path.basename(executable) == "pw.x":
-    # A single rank needs no native affinity discovery. hwloc's Darwin backend can hang in MPI_Init.
-    env["HWLOC_COMPONENTS"] = "-darwin"
+if os.path.basename(executable) == "pw.x":
+    env["GFORTRAN_UNBUFFERED_ALL"] = "1"
+    if sys.platform == "darwin":
+        # A single rank needs no native affinity discovery.
+        env["HWLOC_COMPONENTS"] = "-darwin"
 os.execve(executable, [executable, *args], env)
 """
 
@@ -80,6 +101,12 @@ class Status(Parameters):
     project_root: PathText
     run_id: RunId
     attempt: int = Field(default=1, ge=1, le=3)
+
+
+class Stop(Status):
+    operation: Literal["stop"]
+    expected_input_sha256: Digest
+    execute: Literal[True]
 
 
 class Continuation(Parameters):
@@ -92,7 +119,8 @@ class PreparedInput(Parameters):
     project_root: PathText
     protocol: Protocol
     continuation: Continuation | None = Field(
-        default=None, description="Resume a verified local CP2K NVE MD checkpoint in a new run ID."
+        default=None,
+        description="Resume a verified local CP2K or QE fixed-cell NVE checkpoint in a new run ID.",
     )
 
 
@@ -109,7 +137,7 @@ class Run(PreparedInput):
     execute: Literal[True]
 
 
-REQUEST = TypeAdapter(Annotated[Prepare | Run | Status, Field(discriminator="operation")])
+REQUEST = TypeAdapter(Annotated[Prepare | Run | Status | Stop, Field(discriminator="operation")])
 
 
 def _digest(data):
@@ -135,9 +163,13 @@ def _read(path, limit):
         meta = os.fstat(handle.fileno())
         if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > limit:
             raise ValueError(f"{path.name} is not a supported bounded file")
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError(f"{path.name} exceeds {limit} bytes")
+        # Size the allocation from the opened descriptor rather than the upper budget.
+        data = handle.read(meta.st_size + 1)
+        current = os.fstat(handle.fileno())
+        if len(data) != meta.st_size or (current.st_mtime_ns, current.st_ctime_ns) != (
+            meta.st_mtime_ns, meta.st_ctime_ns
+        ):
+            raise ValueError(f"{path.name} changed while reading")
     return data
 
 
@@ -158,8 +190,10 @@ def _write_json(path, result):
 
 def _plan(project, request, check_path):
     protocol = request.protocol
-    deck, sources = render(protocol)
-    artifacts = {}
+    deck, sources = render(
+        protocol, qe_restart=protocol.method.engine == "qe" and request.continuation is not None
+    )
+    artifacts, digests = {}, {}
     total_bytes = 0
     for name, source in sources.items():
         path = project_source({"project_root": project}, source.path)
@@ -170,15 +204,21 @@ def _plan(project, request, check_path):
             raise ValueError(f"input SHA-256 disagrees for {name}")
         validate_artifact(protocol.method, name, data)
         artifacts[name] = data
+        digests[name] = source.sha256
     parent = None
     if request.continuation is not None:
-        parent, artifacts["parent.restart"] = _continuation(project, request)
-        deck += _RESTART_INPUT
+        parent, restart_artifacts = _continuation(project, request)
+        artifacts.update(restart_artifacts)
+        if protocol.method.engine == "cp2k":
+            deck += _RESTART_INPUT
+            digests["parent.restart"] = parent["sha256"]
+        else:
+            digests.update({name: receipt["sha256"] for name, receipt in parent["files"].items()})
     identity = dict(
         schema_version=_SCHEMA,
         protocol=protocol.model_dump(mode="json"),
         deck_sha256=_digest(deck.encode()),
-        artifacts={name: _digest(data) for name, data in artifacts.items()},
+        artifacts=digests,
         continuation=parent,
     )
     return deck, artifacts, _digest(_json(identity)), parent
@@ -230,7 +270,7 @@ def _attempt(project, request, *, create=False):
     return _child(run, f"attempt-{request.attempt}")
 
 
-def _state(path, expected=None, request_hash=None):
+def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
     if not path.exists():
         return {"status": "blocked", "blockers": ["aimd_attempt_not_found"]}
     if not (path / "started.json").exists():
@@ -250,8 +290,16 @@ def _state(path, expected=None, request_hash=None):
             recorded.pop("ingest_segment", None)
             recorded.pop("inspect_request", None)
             recorded.update(
-                status="partial", state="evidence_changed", blockers=["aimd_artifact_changed"]
+                status="partial",
+                state="evidence_changed",
+                checkpoint=None,
+                blockers=["aimd_artifact_changed"],
             )
+        if verify_checkpoint and recorded["engine"] == "qe" and recorded.get("checkpoint"):
+            try:
+                _read_qe_restart(path, recorded["checkpoint"], stage=False)
+            except (OSError, ValueError) as exc:
+                recorded.update(checkpoint=None, checkpoint_diagnostic=str(exc))
         return recorded
     engine, log = started["engine"], path / _LOG
     progress = None
@@ -270,11 +318,31 @@ def _state(path, expected=None, request_hash=None):
     }
 
 
+def _stop(path, request):
+    observed = _state(path, request.expected_input_sha256)
+    if "receipt_sha256" in observed:
+        return observed | {"stop_requested": False}
+    if observed.get("state") != "exit_unconfirmed" or not (path / _LOG).is_file():
+        raise ValueError("PWscf stop requires an attempt with native stdout")
+    started = json.loads(_read(path / "started.json", 65536))
+    if started["engine"] != "qe" or started["task"] != "md":
+        raise ValueError("controlled stop is supported for local PWscf MD")
+    signal = _child(path, "scratch") / STOP_FILE
+    try:
+        _write(signal, b"")
+    except FileExistsError:
+        _regular(signal)
+    return observed | {"stop_requested": True}
+
+
 def _physics_identity(protocol):
     method = protocol.method.model_dump(mode="json")
     for key in ("basis", "potential"):
         if key in method:
             method[key] = method[key]["sha256"]
+    if method["engine"] == "qe":
+        for kind in method["kinds"].values():
+            kind["potential"] = kind["potential"]["sha256"]
     return _digest(
         _json(
             dict(
@@ -283,6 +351,11 @@ def _physics_identity(protocol):
                 version=protocol.expected_version,
                 method_ref=protocol.method_ref,
                 timestep_fs=protocol.timestep_fs,
+                **(
+                    {"initial_velocities_angstrom_fs": protocol.initial_velocities_angstrom_fs}
+                    if protocol.initial_velocities_angstrom_fs is not None
+                    else {}
+                ),
             )
         )
     )
@@ -290,25 +363,31 @@ def _physics_identity(protocol):
 
 def _continuation(project, request):
     protocol, reference = request.protocol, request.continuation
-    if protocol.method.engine != "cp2k" or protocol.task != "md":
-        raise ValueError("only CP2K NVE MD continuation is supported")
+    engine = protocol.method.engine
+    if protocol.task != "md":
+        raise ValueError("only fixed-cell NVE MD continuation is supported")
     if isinstance(request, Run) and reference.run_id == request.run_id:
-        raise ValueError("CP2K continuation requires a new run ID")
+        raise ValueError("AIMD continuation requires a new run ID")
     path = _attempt(project, reference)
-    prior = _state(path)
+    prior = _state(path, verify_checkpoint=False)
     checkpoint = prior.get("checkpoint")
     if (
-        prior.get("state") != "finished"
+        prior.get("engine") != engine
+        or prior.get("state") not in {"finished", "stopped"}
         or prior.get("receipt_sha256") != reference.receipt_sha256
         or checkpoint is None
         or prior.get("physics_sha256") != _physics_identity(protocol)
     ):
         raise ValueError(
-            "CP2K continuation requires a pinned checkpoint and the same physical protocol"
+            "AIMD continuation requires a pinned checkpoint and the same physical protocol"
         )
-    data = _read(path / _CHECKPOINT, _LIMIT)
-    if _digest(data) != checkpoint["sha256"]:
-        raise ValueError("CP2K checkpoint changed")
+    if engine == "qe":
+        artifacts = _read_qe_restart(path, checkpoint, stage=isinstance(request, Run))
+    else:
+        data = _read(path / _CHECKPOINT, _LIMIT)
+        if _digest(data) != checkpoint["sha256"]:
+            raise ValueError("CP2K checkpoint changed")
+        artifacts = {"parent.restart": data}
     return (
         reference.model_dump(mode="json")
         | checkpoint
@@ -316,15 +395,49 @@ def _continuation(project, request):
             "trajectory_id": prior["ingest_segment"]["trajectory_id"],
             "executable_sha256": prior["executable"]["sha256"],
         }
-    ), data
+    ), artifacts
+
+
+def _qe_path(path, name):
+    if name not in _QE_RESTART_FILES:
+        raise ValueError("unrecognized PWscf checkpoint path")
+    parts = Path(name).parts
+    for part in parts[:-1]:
+        path = _child(path, part)
+    return path / parts[-1]
+
+
+def _read_qe_restart(path, checkpoint, *, stage=True):
+    artifacts = {}
+    remaining = _QE_CHECKPOINT_BUDGET
+    for name, receipt in checkpoint["files"].items():
+        try:
+            artifact = _qe_path(path, name)
+            budget = min(remaining, _LIMIT)
+            if stage:
+                data = _read(artifact, budget)
+                size, digest = len(data), _digest(data)
+                artifacts[name] = data
+            else:
+                _regular(artifact)
+                if artifact.stat().st_size > budget:
+                    raise ValueError(f"PWscf checkpoint file over budget: {name}")
+                current, _, _ = _receipt(artifact)
+                size, digest = current["bytes"], current["sha256"]
+        except FileNotFoundError as exc:
+            raise ValueError(f"PWscf checkpoint file missing: {name}") from exc
+        if size != receipt["bytes"] or digest != receipt["sha256"]:
+            raise ValueError(f"PWscf checkpoint file changed: {name}")
+        remaining -= size
+    return artifacts
 
 
 def _artifacts_unchanged(path, result):
     try:
         for name, receipt in result.get("output_artifacts", {}).items():
-            if name != Path(name).name:
+            if name != Path(name).name and name != NATIVE_XML:
                 return False
-            artifact = path / name
+            artifact = _qe_path(path, name) if name == NATIVE_XML else path / name
             _regular(artifact)
             if artifact.stat().st_size != receipt["bytes"] or _receipt(artifact)[0] != receipt:
                 return False
@@ -358,7 +471,7 @@ def _process(executable, path, args, timeout, basename, limit):
     return result
 
 
-def _handoff(path, protocol, input_artifacts, parent):
+def _handoff(path, protocol, input_artifacts, parent, *, qe_status):
     engine = protocol.method.engine
     inspection = inspect_engine_run(
         engine,
@@ -383,6 +496,15 @@ def _handoff(path, protocol, input_artifacts, parent):
         segment = dict(format="qe_pw_output", path=_LOG, input_path=_DECK)
         if protocol.timestep_fs is not None:
             segment["timestep_fs"] = protocol.timestep_fs
+        if qe_status is not None:
+            first = parent["native_step"] if parent is not None else 0
+            segment.update(qe_xml_path=NATIVE_XML, first_native_step=first)
+            if qe_status == 0:
+                segment["expected_last_step"] = first + protocol.steps - 1
+        elif protocol.task == "md" and (
+            parent is not None or inspection["log"]["last_reported_tail_step"] != protocol.steps
+        ):
+            return inspection, inspect_request, None
         if protocol.task == "single_point":
             _write(path / "time-origin.csv", b"step,time_fs\n0,0\n")
             segment["time_path"] = "time-origin.csv"
@@ -440,12 +562,13 @@ def _readback(path, segment, protocol, parent):
             for key, value in segment.items()
         }
     )
-    artifacts = {}
+    artifacts, stamps = {}, {}
     for artifact in source.paths().values():
         _regular(artifact)
         if artifact.stat().st_size > _LIMIT:
             raise ValueError("engine output exceeds the replay budget")
-        artifacts[artifact.name] = _receipt(artifact)[0]
+        name = artifact.relative_to(path).as_posix()
+        artifacts[name], stamps[artifact], _ = _receipt(artifact)
     counts = Counter()
     first = last = None
     for frame in read_frames(source, {}):
@@ -460,9 +583,23 @@ def _readback(path, segment, protocol, parent):
             counts["stress_frames"] += 1
     if last is None:
         raise ValueError("no complete frames parsed")
+    if any(_fingerprint(artifact) != stamp for artifact, stamp in stamps.items()):
+        raise ValueError("engine output changed during trajectory readback")
     if source.expected_last_step is not None and last.native_step != source.expected_last_step:
         raise ValueError("native trajectory ended before reaching the requested step")
-    if parent is not None:
+    if parent is not None and protocol.method.engine == "qe":
+        if first.native_step != parent["native_step"] or np.any(
+            np.linalg.norm(first.positions - np.asarray(parent["positions_angstrom"]), axis=1)
+            > _CHECKPOINT_POSITION_TOLERANCE
+        ):
+            raise ValueError("first PWscf evaluation disagrees with the verified checkpoint")
+        log = _read(path / _LOG, _LIMIT)
+        if (
+            b"The initial density is read from file" not in log
+            or b"Starting wfcs from file" not in log
+        ):
+            raise ValueError("PWscf did not confirm restoring charge density and wavefunctions")
+    elif parent is not None:
         if first.native_step == parent["native_step"]:
             distance = find_mic(
                 first.positions - np.asarray(parent["positions_angstrom"]), first.cell
@@ -571,15 +708,89 @@ def _checkpoint_rows(section):
     return labels, array
 
 
+def _qe_checkpoint(path, protocol, last, status, parent):
+    root, confirmed = md_xml(_qe_path(path, NATIVE_XML))
+    if confirmed != status or status not in {0, 255}:
+        raise ValueError("PWscf checkpoint lacks a supported native termination status")
+    output = root.find("output")
+    if output is None:
+        raise ValueError("PWscf checkpoint lacks the output geometry")
+    geometry, alat = structure(output)
+    if tuple(geometry.symbols) != last.symbols or not np.allclose(
+        geometry.cell, last.cell, atol=_CHECKPOINT_POSITION_TOLERANCE, rtol=0
+    ):
+        raise ValueError("PWscf checkpoint atom order or cell changed")
+    start = parent["native_step"] if parent is not None else 0
+    step = last.native_step + 1
+    if step <= start or step > start + protocol.steps:
+        raise ValueError("PWscf checkpoint exceeded its bounded integration segment")
+    masses = np.array([protocol.method.kinds[symbol].mass_amu for symbol in last.symbols])
+    data = _read(_qe_path(path, VERLET), _LIMIT)
+    next_positions = verlet_geometry(
+        data,
+        step=step,
+        dt=protocol.timestep_fs,
+        last=Atoms(last.symbols, positions=last.positions, cell=last.cell),
+        output=geometry,
+        alat=alat,
+        masses=masses,
+    )
+    files = _qe_checkpoint_files(path, status)
+    if files[VERLET]["sha256"] != _digest(data):
+        raise ValueError("PWscf Verlet history changed during verification")
+    return dict(
+        kind="qe_position_verlet",
+        native_status=status,
+        evaluated_last_native_step=last.native_step,
+        native_step=step,
+        time_fs=step * protocol.timestep_fs,
+        positions_angstrom=next_positions.tolist(),
+        velocity_state="two_native_position_verlet_levels",
+        files=files,
+    )
+
+
+def _qe_checkpoint_files(path, status):
+    def pick(*names):
+        for name in names:
+            artifact = _qe_path(path, name)
+            if artifact.exists() or artifact.is_symlink():
+                return name
+        raise ValueError(f"PWscf checkpoint file missing: {names[0]}")
+
+    charge = pick(f"{SAVE}/charge-density.hdf5", f"{SAVE}/charge-density.dat")
+    wave = (
+        pick("scratch/aimd.wfc1")
+        if status == 255
+        else pick(f"{SAVE}/wfc1.hdf5", f"{SAVE}/wfc1.dat")
+    )
+    names = {NATIVE_XML, VERLET, charge, wave}
+    names.update(name for name in _QE_WORK_FILES if _qe_path(path, name).exists())
+    if status == 255 and b"Calculation stopped in scf loop" in _read(path / _LOG, _LIMIT):
+        names.add(pick("scratch/aimd.restart_scf"))
+    files = {}
+    remaining = _QE_CHECKPOINT_BUDGET
+    for name in sorted(names):
+        artifact = _qe_path(path, name)
+        _regular(artifact)
+        receipt, _, _ = _receipt(artifact)
+        size = receipt["bytes"]
+        if size > min(remaining, _LIMIT) or (size == 0 and not name.endswith(".mix1")):
+            raise ValueError(f"PWscf checkpoint file is empty or over budget: {name}")
+        files[name] = {key: receipt[key] for key in ("bytes", "sha256")}
+        remaining -= size
+    return files
+
+
 def _publish(path, result):
-    log_artifacts = {}
+    entries = result.get("output_artifacts", {})
     for name in ("version.log", "version.err", _LOG, "stdout.err"):
         artifact = path / name
-        if artifact.exists():
+        if name not in entries and artifact.exists():
             _regular(artifact)
             if artifact.stat().st_size <= _LIMIT:
-                log_artifacts[name] = _receipt(artifact)[0]
-    result["output_artifacts"] = result.get("output_artifacts", {}) | log_artifacts
+                entries[name] = _receipt(artifact)[0]
+    result["output_artifacts"] = entries
     digest = _write_json(path / "receipt.json", result)
     return result | {"receipt_sha256": digest, "reused": False}
 
@@ -617,12 +828,17 @@ def _execute(path, request, executable, deck, artifacts, input_hash, parent, req
             ),
         )
     _write(path / _DECK, deck.encode())
+    if engine == "qe":
+        _child(path, "scratch", create=True)
     mapped = {}
     for name, data in artifacts.items():
-        mapped[name] = path / name
-        _write(mapped[name], data)
-    if engine == "qe":
-        (path / "scratch").mkdir(mode=0o700)
+        if name in _QE_RESTART_FILES:
+            if name.startswith(SAVE + "/"):
+                _child(path / "scratch", "aimd.save", create=True)
+            _write(_qe_path(path, name), data)
+        else:
+            mapped[name] = path / name
+            _write(mapped[name], data)
     probe_args = ["--version"] if engine == "cp2k" else ["-help"]
     probe = _process(executable, path, probe_args, 8, "version", _LIMIT)
     probe_log = path / "version.log"
@@ -667,20 +883,47 @@ def _execute(path, request, executable, deck, artifacts, input_hash, parent, req
         reported_version=version,
         execution_performed=process.get("failure_class") != "launch_error",
     )
-    if process["exit_code"] != 0:
+    qe_status = None
+    checkpoint_diagnostic = None
+    if engine == "qe" and protocol.task == "md" and process["exit_code"] in {0, 255}:
+        try:
+            xml = _qe_path(path, NATIVE_XML)
+            _regular(xml)
+            _, qe_status = md_xml(xml)
+        except FileNotFoundError as exc:
+            checkpoint_diagnostic = f"PWscf MD XML unavailable: {exc}"
+        except (OSError, ValueError) as exc:
+            return _publish(
+                path,
+                outcome
+                | dict(
+                    status="partial",
+                    state="output_unverified",
+                    diagnostic=f"PWscf MD XML could not be verified: {exc}",
+                ),
+            )
+    if process["exit_code"] != 0 and not (process["exit_code"] == 255 and qe_status == 255):
         return _publish(
             path,
             outcome | dict(status="failed", state="failed", failure=process.get("failure_class")),
         )
     try:
-        inspection, inspect_request, segment = _handoff(path, protocol, mapped, parent)
+        inspection, inspect_request, segment = _handoff(
+            path, protocol, mapped, parent, qe_status=qe_status
+        )
     except (OSError, ValueError, KeyError) as exc:
         return _publish(
             path, outcome | dict(status="partial", state="output_unverified", diagnostic=str(exc))
         )
     result = outcome | dict(inspection=inspection, inspect_request=inspect_request)
+    if qe_status is not None:
+        result["native_exit_status"] = qe_status
     if segment is None:
-        return _publish(path, result | dict(status="partial", state="output_unverified"))
+        return _publish(
+            path,
+            result
+            | dict(status="partial", state="output_unverified", diagnostic=checkpoint_diagnostic),
+        )
     try:
         summary, output_artifacts, last_frame = _readback(path, segment, protocol, parent)
     except (OSError, ValueError, TrajectorySourceError) as exc:
@@ -689,12 +932,14 @@ def _execute(path, request, executable, deck, artifacts, input_hash, parent, req
         )
     output_artifacts |= {name: _receipt(artifact)[0] for name, artifact in mapped.items()}
     checkpoint = None
-    checkpoint_diagnostic = None
     try:
-        checkpoint = _checkpoint(path / _CHECKPOINT, protocol, last_frame)
+        if qe_status is not None:
+            checkpoint = _qe_checkpoint(path, protocol, last_frame, qe_status, parent)
+        elif engine == "cp2k":
+            checkpoint = _checkpoint(path / _CHECKPOINT, protocol, last_frame)
     except (OSError, ValueError) as exc:
         checkpoint_diagnostic = str(exc)
-    if checkpoint is not None:
+    if checkpoint is not None and engine == "cp2k":
         output_artifacts[_CHECKPOINT] = _receipt(path / _CHECKPOINT)[0]
         if output_artifacts[_CHECKPOINT]["sha256"] != checkpoint["sha256"]:
             raise ValueError("CP2K checkpoint changed during verification")
@@ -709,8 +954,8 @@ def _execute(path, request, executable, deck, artifacts, input_hash, parent, req
         path,
         result
         | dict(
-            status="ok",
-            state="finished",
+            status="partial" if qe_status == 255 else "ok",
+            state="stopped" if qe_status == 255 else "finished",
             ingest_segment=segment,
             output_artifacts=output_artifacts,
             parsed_trajectory=summary,
@@ -727,19 +972,22 @@ def local_aimd_run(arguments, *, check_path):
         project = Path(request.project_root).resolve(strict=True)
         if not Path(request.project_root).is_absolute() or not project.is_dir():
             raise ValueError("project_root must name an existing directory")
+        if isinstance(request, (Run, Stop)):
+            if arguments.get("execute") is not True:
+                raise ValueError("local AIMD write operations require execute=true")
+            if (
+                active_execution_mode() == ExecutionMode.CONTROLLED
+                or configured_execution_mode() == ExecutionMode.CONTROLLED
+            ):
+                raise ValueError("local AIMD execution is unavailable in controlled mode")
+        if isinstance(request, Stop):
+            return _stop(_attempt(project, request), request)
         if isinstance(request, Status):
             return _state(_attempt(project, request))
         request_hash = _digest(
             _json(request.model_dump(mode="json", include={"protocol", "continuation"}))
         )
         if isinstance(request, Run):
-            if arguments.get("execute") is not True:
-                raise ValueError("local AIMD run requires execute=true")
-            if (
-                active_execution_mode() == ExecutionMode.CONTROLLED
-                or configured_execution_mode() == ExecutionMode.CONTROLLED
-            ):
-                raise ValueError("local AIMD execution is unavailable in controlled mode")
             path = _attempt(project, request)
             if path.exists():
                 return _state(path, request.expected_input_sha256, request_hash) | {"reused": True}

@@ -20,9 +20,10 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="md_engine_aimd_run",
             description=(
-                "Prepare, start once or observe bounded local CP2K Quickstep or Quantum ESPRESSO "
+                "Prepare, start once, observe or resume bounded local CP2K Quickstep or Quantum ESPRESSO "
                 "PWscf single-point, NVE MD or fixed-cell optimization. Execute with a prepared "
-                "input hash and immutable attempt ID. Results hand off to md_analysis_aimd."
+                "input hash and immutable attempt ID. Supports controlled PWscf MD stop. "
+                "Results hand off to md_analysis_aimd."
             ),
             input_schema={"type": "object", **REQUEST.json_schema()},
             handler=md_engine_aimd_run,
