@@ -185,6 +185,12 @@ def bind_template(skill, tool, case, arguments):
             bound["dos_batch"].setdefault("near_fermi_ev", 0.25)
     if tool == "ml_train_evaluate_predictions" and isinstance(bound.get("request"), dict):
         request = bound["request"]
+        if case == "sissopp-grouped-fit" and request["rows"] == []:
+            request["rows"] = [
+                dict(sample_id=f"r{i}", values=[force, distance], label=2.75 * force * distance,
+                     material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"rot{i}")
+                for i, (force, distance) in enumerate(((1, 3), (2, 1.5), (3, 5), (4, 2)))
+            ]
         if case == "optuna-grouped-tuning" and request["rows"] == []:
             request["rows"] = [
                 dict(
