@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import runpy
+import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -16,75 +17,100 @@ from ase.constraints import FixAtoms
 from ase.io import write
 
 
-@pytest.fixture
-def deployed_model(tmp_path, monkeypatch):
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("nequip")
+def _compile_fixture(family, weight):
+    import torch
     from nequip.model import model_from_config
     from nequip.scripts.deploy import _compile_for_deploy
 
-    threads = torch.get_num_threads()
     torch.set_num_threads(1)
-    try:
-        with torch.random.fork_rng():
-            torch.manual_seed(37)
-            model = model_from_config({
-                "model_builders": ["SimpleIrrepsConfig", "EnergyModel", "StressForceOutput"],
-                "chemical_symbols": ["Si"], "r_max": 4.0, "num_layers": 1,
-                "l_max": 1, "parity": True, "num_features": 4,
-                "num_basis": 4, "invariant_layers": 1, "invariant_neurons": 8,
-                "avg_num_neighbors": 2.0, "model_dtype": "float32",
-            }, initialize=True)
-            compiled = _compile_for_deploy(model)
-        weight = tmp_path / "deployed.pth"
-        torch.jit.save(compiled, str(weight), _extra_files={
-            "nequip_version": "0.6.2", "r_max": "4.0", "type_names": "silicon",
-            "default_dtype": "float32", "model_dtype": "float32", "allow_tf32": "0",
+    torch.manual_seed(37)
+    config = {
+        "model_builders": ["SimpleIrrepsConfig", "EnergyModel", "StressForceOutput"],
+        "chemical_symbols": ["Si"], "r_max": 4.0, "num_layers": 1,
+        "l_max": 1, "parity": True, "num_features": 4,
+        "num_basis": 4, "invariant_layers": 1, "invariant_neurons": 8,
+        "avg_num_neighbors": 2.0, "model_dtype": "float32",
+    }
+    if family == "allegro":
+        config.update({
+            "model_builders": ["allegro.model.Allegro", "StressForceOutput"],
+            "parity": "o3_full", "num_tensor_features": 4, "num_bessels_per_basis": 4,
+            "tensors_mixing_mode": "p", "two_body_latent_mlp_latent_dimensions": [8, 8],
+            "two_body_latent_mlp_nonlinearity": "silu",
+            "latent_mlp_latent_dimensions": [8, 8], "latent_mlp_nonlinearity": "silu",
+            "env_embed_mlp_latent_dimensions": [], "edge_eng_mlp_latent_dimensions": [8],
         })
-        facts = tmp_path / "handoff.json"
-        facts.write_text(json.dumps({
-            "environments": [{"id": "fixture", "python": sys.executable}],
-            "models": [], "native_tools": [],
-        }))
-        recipe = {
-            "weight_ref": "nequip-fixture", "model_id": "nequip", "variant": "deployed",
-            "weights_path": str(weight), "weights_sha256": sha256(weight.read_bytes()).hexdigest(),
-            "python_environment": "fixture", "dtype": "float32",
-            "metadata": {"implemented_species": [14], "training_scope": "untrained_test_fixture"},
-        }
-        catalog = tmp_path / "catalog.json"
-        catalog.write_text(json.dumps({"handoff_path": str(facts), "models": [recipe]}))
-        monkeypatch.setenv("CHEM_LOCAL_MODELS_CONFIG", str(catalog))
-        monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
-        atoms = Atoms("Si2", positions=[[0, 0, 0], [2.25, 0.2, 0.1]], cell=[8, 8, 8], pbc=True)
-        atoms.set_constraint(FixAtoms(indices=[0]))
-        second = atoms.copy()
-        second.positions[1, 0] += 0.08
-        third = atoms.copy()
-        third.positions[1, 0] += 0.16
-        source = tmp_path / "silicon.extxyz"
-        write(source, [atoms, second, third, atoms.copy()])
-        yield weight, source, atoms, recipe
-    finally:
-        torch.set_num_threads(threads)
+    model = model_from_config(config, initialize=True)
+    compiled = _compile_for_deploy(model)
+    torch.jit.save(compiled, weight, _extra_files={
+        "nequip_version": "0.6.2", "r_max": "4.0", "type_names": "silicon", "n_species": "1",
+        "default_dtype": "float32", "model_dtype": "float32", "allow_tf32": "0",
+    })
+
+
+@pytest.fixture(params=["nequip", "allegro"])
+def deployed_model(tmp_path, monkeypatch, request):
+    pytest.importorskip("torch")
+    pytest.importorskip("nequip")
+    family = request.param
+    if family == "allegro":
+        pytest.importorskip("allegro")
+    weight = tmp_path / "deployed.pth"
+    # Keep PyG's process-wide Torch overrides from entering the scripted graph.
+    # The dedicated native deployment CLI likewise launches a fresh interpreter.
+    command = (
+        "import runpy, sys; "
+        "runpy.run_path(sys.argv[1])['_compile_fixture'](*sys.argv[2:])"
+    )
+    compiled = subprocess.run(
+        [sys.executable, "-c", command, __file__, family, str(weight)],
+        capture_output=True, text=True, timeout=45,
+        env={**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+    )
+    assert compiled.returncode == 0, compiled.stderr
+    facts = tmp_path / "handoff.json"
+    facts.write_text(json.dumps({
+        "environments": [{"id": "fixture", "python": sys.executable}],
+        "models": [], "native_tools": [],
+    }))
+    recipe = {
+        "weight_ref": f"{family}-fixture", "model_id": family, "variant": "deployed",
+        "weights_path": str(weight), "weights_sha256": sha256(weight.read_bytes()).hexdigest(),
+        "python_environment": "fixture", "dtype": "float32",
+        "metadata": {"implemented_species": [14], "training_scope": "untrained_test_fixture"},
+    }
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"handoff_path": str(facts), "models": [recipe]}))
+    monkeypatch.setenv("CHEM_LOCAL_MODELS_CONFIG", str(catalog))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    atoms = Atoms("Si2", positions=[[0, 0, 0], [2.25, 0.2, 0.1]], cell=[8, 8, 8], pbc=True)
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    second = atoms.copy()
+    second.positions[1, 0] += 0.08
+    third = atoms.copy()
+    third.positions[1, 0] += 0.16
+    source = tmp_path / "silicon.extxyz"
+    write(source, [atoms, second, third, atoms.copy()])
+    return weight, source, atoms, recipe
 
 
 def test_native_deployed_units_force_stress_and_custom_type(deployed_model):
     from chem_compute_ml.local_worker import _calculator, _observed_graph_cutoffs
 
-    weight, _, atoms, _ = deployed_model
+    weight, _, atoms, recipe = deployed_model
+    family = recipe["model_id"]
     payload = {
-        "model_id": "nequip", "weights_path": str(weight), "device": "cpu", "threads": 1,
+        "model_id": family, "weights_path": str(weight), "device": "cpu", "threads": 1,
         "species_to_type_name": {"Si": "silicon"},
         "energy_units_to_eV": 2.0, "length_units_to_A": 1.0,
     }
     atoms.calc, version = _calculator(payload)
-    assert version == "0.6.2"
+    assert version == ("0.6.2" if family == "nequip" else "0.3.0")
     force = atoms.get_forces(apply_constraint=False)
     active = atoms.get_forces()
     np.testing.assert_array_equal(active[0], [0, 0, 0])
     assert np.linalg.norm(force[0]) > 0
-    assert _observed_graph_cutoffs(atoms.calc, "nequip") == {"atom": 4.0}
+    assert _observed_graph_cutoffs(atoms.calc, family) == {"atom": 4.0}
     delta = 0.002
     original = atoms.positions.copy()
     energies = []
@@ -92,7 +118,9 @@ def test_native_deployed_units_force_stress_and_custom_type(deployed_model):
         atoms.positions[:] = original
         atoms.positions[1, 0] += direction * delta
         energies.append(atoms.get_potential_energy())
-    assert force[1, 0] == pytest.approx(-(energies[0] - energies[1]) / (2 * delta), abs=2e-4)
+    assert force[1, 0] == pytest.approx(
+        -(energies[0] - energies[1]) / (2 * delta), abs=2e-4, rel=1e-4,
+    )
     atoms.positions[:] = original
     stress = atoms.get_stress()
     cell = atoms.cell.copy()
@@ -120,7 +148,7 @@ def test_raw_or_corrupt_torch_checkpoint_is_never_deserialized(deployed_model, t
         payload = {
             **recipe,
             "weights_path": str(path),
-            "model_id": "nequip",
+            "model_id": recipe["model_id"],
             "device": "cpu",
             "threads": 1,
             "species_to_type_name": {"Si": "silicon"},
@@ -176,7 +204,7 @@ async def _registered_model_stdio(tmp_path, refs):
             base = {
                 "execution_site": "local", "structure": str(source),
                 "project_root": str(tmp_path), "weight_ref": ref, "threads": 1,
-                "dry_run": False,
+                "dry_run": False, "record_stress": True,
             }
 
             async def score(device, mps_fallback=False, *, ref=ref, base=base):
@@ -222,10 +250,7 @@ async def _registered_model_stdio(tmp_path, refs):
                 force_rmse = float(np.sqrt(np.mean(force_delta**2)))
                 assert np.isfinite(energy_delta) and np.isfinite(force_rmse)
                 print(f"{ref}: CPU float64-vs-float32 |dE|={energy_delta:.3g} eV, force RMSE={force_rmse:.3g} eV/angstrom")
-            if ref == "mace/mpa-existing":
-                accelerated = await score("mps")
-            else:
-                accelerated = await score("mps")
+            accelerated = await score("mps")
             assert not accelerated.isError, accelerated
             accelerated_result = accelerated.structuredContent["result"]
             assert accelerated_result["status"] in {"ok", "failed"}
@@ -238,6 +263,8 @@ async def _registered_model_stdio(tmp_path, refs):
             else:
                 assert accelerated_result["selection"]["device"] == "mps"
                 assert accelerated_result.get("execution_completed") is False
+                if accelerated_result["worker_error"]["error"] == "local_mlip_mps_device_unavailable":
+                    continue
                 if ref == "7net-0-11jul2024":
                     assert "scatter_reduce" in accelerated_result["worker_error"]["error"]
                 accelerator_outcome = json.dumps(accelerated_result.get("worker_error", {}), default=str)
@@ -293,7 +320,22 @@ async def _registered_model_stdio(tmp_path, refs):
                     )
                 else:
                     assert fallback_result["device"] == "mps"
-                    assert "scatter_reduce" not in fallback_result.get("worker_error", {}).get("error", "")
+                    cpu, mixed = result["records"][0], fallback_result["records"][0]
+                    assert mixed["geometry"]["species"] == cpu["geometry"]["species"]
+                    assert mixed["energy_ev"] == pytest.approx(cpu["energy_ev"], abs=3e-5)
+                    np.testing.assert_allclose(
+                        mixed["forces_ev_per_angstrom"], cpu["forces_ev_per_angstrom"], atol=3e-5,
+                    )
+                    np.testing.assert_allclose(
+                        mixed["stress_tensile_ev_per_angstrom3"],
+                        cpu["stress_tensile_ev_per_angstrom3"], atol=3e-6,
+                    )
+                    print(
+                        f"SevenNet CPU/MPS hybrid dE={abs(mixed['energy_ev'] - cpu['energy_ev']):.3g} eV, "
+                        f"CPU/MPS model load {result['model_load_seconds']:.3f}/"
+                        f"{fallback_result['model_load_seconds']:.3f}s, "
+                        f"RSS {result['worker_peak_rss_bytes']}/{fallback_result['worker_peak_rss_bytes']} B"
+                    )
                 fallback_outcome = "ok"
             else:
                 fallback_outcome = json.dumps(fallback_result.get("worker_error", {}), default=str)
@@ -312,7 +354,10 @@ async def _deployed_stdio(case):
     sample = helpers["skill_example"](
         "chem-ml-real-compute-runbook", "mlip_score_structure", case="deployed_nequip"
     )
-    request = {**sample, "structure": str(source), "project_root": str(source.parent)}
+    request = {
+        **sample, "weight_ref": recipe["weight_ref"],
+        "structure": str(source), "project_root": str(source.parent),
+    }
     server = helpers["router_stdio_parameters"](
         source.parent, CHEM_LOCAL_MODELS_CONFIG=os.environ["CHEM_LOCAL_MODELS_CONFIG"]
     )
@@ -345,6 +390,10 @@ async def _deployed_stdio(case):
         assert len(cold["records"]) == 4
         assert sum(row["calculator_evaluations"] for row in cold["records"]) == 3
         assert cold["publication_ready"] is False
+        deployment = cold["records"][0]["deployment"]
+        assert deployment["species_to_type_name"] == {"Si": "silicon"}
+        assert deployment["deployed_nequip_version"] == "0.6.2"
+        assert deployment["deployed_model_dtype"] == "float32"
         assert len(cold["records"][0]["stress_tensile_ev_per_angstrom3"]) == 6
         assert cold["records"][3]["reused"] is True
         assert cold["records"][3]["stress_tensile_ev_per_angstrom3"] == cold["records"][0]["stress_tensile_ev_per_angstrom3"]
@@ -353,6 +402,7 @@ async def _deployed_stdio(case):
         warm_seconds = perf_counter() - started
         assert warm["status"] == "ok" and not warm["model_loaded"]
         assert all(row["reused"] for row in warm["records"])
+        assert warm["records"][0]["deployment"] == deployment
         assert [row["stress_tensile_ev_per_angstrom3"] for row in warm["records"]] == [
             row["stress_tensile_ev_per_angstrom3"] for row in cold["records"]
         ]

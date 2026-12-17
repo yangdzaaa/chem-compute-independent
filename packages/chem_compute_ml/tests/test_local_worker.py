@@ -128,7 +128,7 @@ def test_deployed_nequip_family_uses_explicit_species_and_units(
     monkeypatch, worker_runtime, model_id, distribution
 ):
     parent = _module(monkeypatch, "nequip", __path__=[])
-    calculator = object()
+    calculator = type("FakeCalculator", (), {})()
     calls = []
 
     class Loader:
@@ -155,6 +155,7 @@ def test_deployed_nequip_family_uses_explicit_species_and_units(
 
     assert result is calculator
     assert package_version == "fixture-version"
+    assert result._chem_compute_deployment["type_names"] == ["Si", "O"]
     assert calls == [{
         "model": "model",
         "device": "cpu",

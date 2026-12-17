@@ -233,6 +233,9 @@ def _calculator(payload: Any) -> Any:
             type_names = deployed[deployment.TYPE_NAMES_KEY].split()
             if len(set(type_names)) != len(type_names) or not type_names:
                 raise ValueError("invalid_deployed_type_names")
+            count = deployed.get("n_species")
+            if count and int(count) != len(type_names):
+                raise ValueError("deployed_species_count_mismatch")
             if (
                 not set(species_to_type_name) <= atomic_numbers.keys()
                 or set(species_to_type_name.values()) != set(type_names)
@@ -258,6 +261,17 @@ def _calculator(payload: Any) -> Any:
                 model=model, r_max=cutoff, device=device, transform=transform,
                 energy_units_to_eV=energy_scale, length_units_to_A=length_scale,
             )
+            calculator._chem_compute_deployment = {
+                "format": "nequip_torchscript",
+                "type_names": type_names,
+                "species_to_type_name": species_to_type_name,
+                "energy_units_to_eV": energy_scale,
+                "length_units_to_A": length_scale,
+                "deployed_nequip_version": deployed.get("nequip_version") or None,
+                "deployed_torch_version": deployed.get("torch_version") or None,
+                "deployed_e3nn_version": deployed.get("e3nn_version") or None,
+                "deployed_model_dtype": deployed.get("model_dtype") or None,
+            }
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             raise ValueError("local_mlip_deployed_model_required") from exc
     else:
@@ -706,6 +720,9 @@ def _evaluate(payload: Any) -> Any:
             record["free_energy_ev"] = float(calculator.results["free_energy"])
         if graph_cutoffs:
             record["graph_cutoffs_angstrom"] = graph_cutoffs
+        deployment = getattr(calculator, "_chem_compute_deployment", None)
+        if deployment is not None:
+            record["deployment"] = deployment
         if optimizer_id != "none":
             record.update(
                 {
