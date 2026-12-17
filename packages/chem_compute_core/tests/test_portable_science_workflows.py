@@ -241,6 +241,11 @@ def test_installed_scientific_workflows(portable, tmp_path, monkeypatch, module_
                 "assert Path(chem_compute_ml.__file__).resolve().is_relative_to(root)\n"
             )
             fields["args"] = ["-I", "-B", "-c", bootstrap + source[1], launch]
+        elif source == ["-I", launch]:
+            # The shared router helper already selected this portable release.
+            # Preserve its isolated interpreter arguments instead of treating
+            # the launch script as a source-tree entrypoint.
+            fields["args"] = source
         else:
             assert len(source) == 1 and Path(source[0]).resolve() == SOURCE_ENTRY
             fields["args"] = ["-I", launch]
