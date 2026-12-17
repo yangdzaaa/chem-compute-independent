@@ -156,6 +156,11 @@ def transport_page(tables, coordinates, inactive, options):
             ):
                 with np.errstate(over="ignore", invalid="ignore"):
                     value = float(direction @ tensor @ direction) if tensor is not None else None
+                if name == "conductivity_s_m" and status != "positive_definite":
+                    row["raw_directional_conductivity_s_m"] = (
+                        value if value is not None and np.isfinite(value) else None
+                    )
+                    value = None
                 row[name] = value if value is not None and np.isfinite(value) else None
         rows.append(row)
     result = {

@@ -674,6 +674,7 @@ def test_boltzwann_skill_example_stdio(tmp_path):
     args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="boltzwann_tables")
     args["workdir"] = str(tmp_path)
     sample = args["analysis_batch"]["samples"][0]
+    sample.pop("transport_analysis", None)
 
     def bind(reference, content):
         data = content.encode()
@@ -801,7 +802,8 @@ Transport properties calculated.
         assert negative["status"] == "partial"
         assert negative["disk_hits"] == 1
         negative_row = negative["records"][0]["transport_analysis"]["rows"][0]
-        assert negative_row["conductivity_s_m"] == pytest.approx(-0.2)
+        assert negative_row["conductivity_s_m"] is None
+        assert negative_row["raw_directional_conductivity_s_m"] == pytest.approx(-0.2)
         assert negative_row["conductivity_dissipation"] == "indefinite"
         assert negative_row["open_circuit_kappa_w_m_k"] is None
         analysis["direction"] = [0, 0, 1]
@@ -1004,6 +1006,7 @@ def test_boltzwann_long_grid_shift_is_rejected_through_mcp(tmp_path):
     args["workdir"] = str(tmp_path)
     args["analysis_batch"].pop("persistent_cache", None)
     sample = args["analysis_batch"]["samples"][0]
+    sample.pop("transport_analysis", None)
     controls = """| Relaxation Time (fs) : 10 |
 | Minimum Value of Chemical Potential (eV) : 0 |
 | Maximum Value of Chemical Potential (eV) : 1001 |
