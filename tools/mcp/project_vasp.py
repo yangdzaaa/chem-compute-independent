@@ -37,6 +37,7 @@ from servers.structure_poscar import strip_poscar_velocity_block
 
 INPUTS = ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
 CHECKPOINTS = ("WAVECAR", "CHGCAR")
+PROJECT_BATCH_ENGINES = ("vasp", "gaussian", "orca", "md", "ml")
 _UNREAD = object()
 
 
@@ -660,7 +661,10 @@ def verify_project_scheduler_job(
     identity_metadata = scheduler_accounting_metadata(columns, row[1:])
     if "_" in job:
         array_job, array_task = job.split("_", 1)
-        if source == "squeue" and len(row) == 7 and row[5:] != [array_job, array_task]:
+        if (source == "squeue" and len(row) == 7 and row[5:] != [array_job, array_task]) or (
+            identity_metadata.get("array_job_id", array_job) != array_job
+            or identity_metadata.get("array_task_id", array_task) != array_task
+        ):
             return {"status": "blocked", "blockers": ["array_job_identity_mismatch"]}
         identity_metadata.update(array_job_id=array_job, array_task_id=array_task)
     if "+" in job:
@@ -727,6 +731,7 @@ def _launch_profile(values):
             "module", "executable", "launcher", "mpi_type", "mpi_library",
             "jobsub", "reviewed_slurm_script_sha256",
         )},
+        "engine": values.get("engine") or "vasp",
         "target": values.get("target"),
         "partition": resources.get("partition"),
     }, sort_keys=True)
@@ -739,7 +744,7 @@ class _ProjectVaspActions:
 
     def adopt(self, arguments, *, existing=_UNREAD):
         engine = arguments.get("engine") or "vasp"
-        if engine not in {"vasp", "gaussian", "orca", "md", "ml"}:
+        if engine not in PROJECT_BATCH_ENGINES:
             raise ValueError("unsupported_engine")
         if existing is _UNREAD:
             existing = latest_task(arguments)
@@ -759,13 +764,20 @@ class _ProjectVaspActions:
             binding_job = not existing.get("job_ids") and input_hashes and all(
                 recorded.get(name, {}).get("sha256") for name in ("INCAR", "KPOINTS", "POSCAR")
             )
+            same_context = (
+                all(context.get(key) == arguments.get(key) for key in ("target", "remote_workdir", "remote_root"))
+                and context.get("engine") == engine
+                and (context.get("scheduler_workdir") or context.get("remote_workdir"))
+                == (arguments.get("scheduler_workdir") or arguments.get("remote_workdir"))
+                and context.get("backend") == "remote"
+            )
+            if same_context and engine != "vasp" and existing.get("submission_uncertain") and not existing.get("job_ids"):
+                return {"status": "blocked", "task_id": arguments["task_id"],
+                        "blockers": ["submission_uncertain_reconcile_required"],
+                        "next_action": "reconcile", "side_effects_executed": False}
             if (
                 (not binding_job and existing.get("job_ids") != [str(arguments.get("job_id"))])
-                or any(context.get(key) != arguments.get(key) for key in ("target", "remote_workdir", "remote_root"))
-                or context.get("engine") != engine
-                or (context.get("scheduler_workdir") or context.get("remote_workdir"))
-                != (arguments.get("scheduler_workdir") or arguments.get("remote_workdir"))
-                or context.get("backend") != "remote"
+                or not same_context
             ):
                 raise ValueError("task_record_already_exists")
             if input_hashes and recorded:
@@ -822,7 +834,8 @@ class _ProjectVaspActions:
                 **({"expected_event_id": existing["event_id"]} if existing else {}),
             )
         except (ValueError, OSError) as exc:
-            if str(exc) in {"task_record_already_exists", "task_context_changed_during_operation"}:
+            if str(exc) in {"task_record_already_exists", "task_context_changed_during_operation",
+                            "task_authority_revision_conflict"}:
                 current = latest_task(arguments) or {}
                 if (
                     current.get("job_ids") == [result["job_id"]]
@@ -1215,7 +1228,9 @@ class _ProjectVaspActions:
         tasks = arguments.get("tasks") or []
         if mode != "adopt" and any(key in row for row in [arguments, *tasks] for key in ("job_id", "job_ids")):
             raise ValueError("existing_jobs_require_adopt_mode")
-        if arguments.get("submission_mode") == "array":
+        if mode == "array":
+            if any(row.get("engine") not in {None, "vasp"} for row in [arguments, *tasks]):
+                raise ValueError("native_batch_array_requires_vasp")
             from project_array import submit_project_array
 
             return submit_project_array(arguments, self.executor, self.facade)
@@ -1262,14 +1277,14 @@ class _ProjectVaspActions:
                 # A malformed record must not hide the other tasks in this page.
                 pass
         environment_failures = {}
-        reconcile, incomplete, reused = [], [], []
+        reconcile, incomplete, reused, retry_adoption = [], [], [], []
         failures = {"blocked", "block", "failed", "error", "uncertain", "unknown", ""}
         for task in page:
             values = {
                 **arguments,
                 **task,
                 "execute": arguments.get("execute") is True,
-                "engine": task.get("engine", arguments.get("engine") or "vasp") if mode == "adopt" else "vasp",
+                "engine": task.get("engine", arguments.get("engine") or "vasp"),
             }
             values.pop("tasks", None)
             for key in ("offset", "limit", "submission_mode", "failure_policy"):
@@ -1278,9 +1293,17 @@ class _ProjectVaspActions:
             outcomes.append(outcome)
             record = None
             try:
+                if values["engine"] not in PROJECT_BATCH_ENGINES:
+                    raise ValueError("unsupported_engine")
                 if mode == "adopt":
                     receipt = self.adopt(values, existing=existing_tasks.get(task["task_id"], _UNREAD))
                     outcome.update(status=receipt["status"], adoption=receipt)
+                    if next_action := receipt.get("next_action"):
+                        outcome["next_action"] = next_action
+                        if next_action == "reconcile":
+                            reconcile.append(task["task_id"])
+                        elif next_action == "adopt":
+                            retry_adoption.append(task["task_id"])
                     if receipt.get("reused"):
                         reused.append(task["task_id"])
                     if receipt["status"].lower() in failures:
@@ -1340,6 +1363,7 @@ class _ProjectVaspActions:
             "status": "blocked" if stopped else "partial" if not ok or end < len(tasks) else "completed",
             "progress": {"offset": offset, "processed": len(outcomes), "total": len(tasks),
                          "scope": "current_page", "reconcile_task_ids": reconcile,
+                         **({"retry_adoption_task_ids": retry_adoption} if retry_adoption else {}),
                          "incomplete_task_ids": incomplete, "reused_task_ids": reused,
                          "next_offset": end - 1 if stopped else end if end < len(tasks) else None},
             "tasks": outcomes,
@@ -1520,10 +1544,11 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_batch",
-            "Process tasks in supplied order. No implicit dependencies. Use submission_mode=adopt with job_id per task and input_hashes for VASP to verify and bind existing jobs without submitting. Repeat the same list with progress.next_offset for the next page. failure_policy=stop halts on failure. An observed launcher failure pauses unsubmitted rows with the same environment on this page.",
+            "Process tasks in supplied order. Independent tasks support per-row engines and targets and have no implicit dependencies. Native arrays use VASP. In adopt mode use job_id per task and input_hashes for VASP. Inspect reconcile_task_ids and retry_adoption_task_ids in progress. Repeat the same list with progress.next_offset.",
             object_schema(
                 {
                     **common,
+                    "engine": {"enum": list(PROJECT_BATCH_ENGINES), "description": "Default engine for the batch. Individual rows may choose their own engine in independent and adopt modes."},
                     "submission_mode": {"type": "string", "enum": ["independent", "array", "adopt"]},
                     "offset": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -1534,7 +1559,10 @@ def _project_vasp_action_tools(actions):
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 10000,
-                        "items": {"type": "object"},
+                        "items": {"type": "object", "properties": {
+                            "engine": {"enum": list(PROJECT_BATCH_ENGINES)},
+                            "target": {"type": "string"},
+                        }},
                     },
                 },
                 required=["tasks"],

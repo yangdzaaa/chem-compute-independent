@@ -261,14 +261,17 @@ def _submission_values(record: Any, previous: Any, arguments: dict[str, Any], re
     record["calculation_id"] = tasks._calculation_id(record)
 
 
-def _observation_values(record: Any, previous: Any, result: dict[str, Any], *, action: Any, same_calculation: Any) -> None:
+def _observation_values(record: Any, previous: Any, result: dict[str, Any], *, action: Any,
+                        same_calculation: Any, same_attempt: bool) -> None:
     if (
-        same_calculation
+        same_attempt
         and previous.get("scheduler_terminal_confirmed") is True
         and action
         in {
             "status",
             "reconcile",
+            "cancel",
+            "adjust_queue",
             "record_ssh_fallback",
             "collect",
             "analyze",
@@ -479,12 +482,32 @@ def _append_catalog_warning(returned_result: Any, authority_receipt: Any) -> Non
         warnings.append(authority_receipt["catalog_warning"])
 
 
-def _save_task_event_locked(arguments: JsonDict, *, action: str, result: JsonDict) -> str:
+def _save_task_event_locked(
+    arguments: JsonDict, *, action: str, result: JsonDict,
+    expected_record: JsonDict | None = None, expected_event_id: str | None = None,
+) -> str:
     directory, project = tasks.task_directory(arguments)
     directory.mkdir(parents=True, exist_ok=True)
     authority = tasks.read_task_authority(arguments)
     previous_payload = authority["payload"] if authority is not None else None
     previous = tasks._latest_from_payload(arguments, directory, project, previous_payload) or {}
+    if action == "adopt" and previous:
+        raise ValueError("task_record_already_exists")
+    if expected_event_id is not None and previous.get("event_id") != expected_event_id:
+        raise ValueError("task_context_changed_during_operation")
+    if expected_record is not None and (
+        tasks._calculation_id(previous) != tasks._calculation_id(expected_record) or (
+            action in {"prepare", "submit_intent", "assess"}
+            and previous.get("event_id") != expected_record.get("event_id")
+        ) or (
+            action in {"cancel", "adjust_queue", "reconcile", "status", "collect", "analyze", "assess", "recover_inputs"}
+            and any(
+                previous.get(field) != expected_record.get(field)
+                for field in ("scheduler_identity", "historical_job")
+            )
+        )
+    ):
+        raise ValueError("task_context_changed_during_operation")
     returned_result = result
     result = _event_result(result, previous)
     prepared_inputs = _has_prepared_inputs(action, arguments, result)
@@ -500,15 +523,28 @@ def _save_task_event_locked(arguments: JsonDict, *, action: str, result: JsonDic
     _submission_values(record, previous, arguments, result, action=action, prepared_inputs=prepared_inputs)
     from chem_compute_ops.retained_collection import retain_vasp_collection
 
-    retained = retain_vasp_collection(
-        record, previous, action, result, project, execution_mode=arguments.get("execution_mode")
+    same_calculation = record["calculation_id"] == tasks._calculation_id(previous)
+    verified_requeue = action == "reconcile" and bool(result.get("scheduler_identity")) and bool(
+        result.get("verified_requeue_submit_times")
+    )
+    if verified_requeue:
+        # Historical revisions still carry these results. Downstream readers
+        # of the current revision must recollect for the new run.
+        operations = record.get("operation_results") or {}
+        for name in ("collect", "analyze", "assess", "status_analysis"):
+            operations.pop(name, None)
+        record.pop("scheduler_resources", None)
+    same_attempt = same_calculation and not verified_requeue
+    retained = None if verified_requeue else retain_vasp_collection(
+        record, previous, action, result, project,
+        authority=authority, execution_mode=arguments.get("execution_mode"),
     )
     if retained is not None:
         record["retained_vasp_collection"] = retained
-    same_calculation = record["calculation_id"] == tasks._calculation_id(previous)
-    _observation_values(record, previous, result, action=action, same_calculation=same_calculation)
-    _analysis_values(record, previous, result, action=action, same_calculation=same_calculation)
-    _qualification_values(record, previous, result, same_calculation=same_calculation)
+    _observation_values(record, previous, result, action=action, same_calculation=same_calculation,
+                        same_attempt=same_attempt)
+    _analysis_values(record, previous, result, action=action, same_calculation=same_attempt)
+    _qualification_values(record, previous, result, same_calculation=same_attempt)
     if (
         same_calculation
         and job_ids

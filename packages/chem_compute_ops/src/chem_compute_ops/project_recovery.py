@@ -110,6 +110,7 @@ def _reuse_recovery(
     if (
         any(previous.get(key) != lineage[key] for key in fields)
         or context.get("workdir") != str(child) or context.get("remote_workdir") != remote
+        or report.get("selective_dynamics_policy") != expected_report.get("selective_dynamics_policy")
         or report.get("incar_changes") != expected_report.get("incar_changes")
         or (expected_report and report.get("readback_verified") is not True)
     ):
@@ -167,6 +168,13 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
         raise ValueError("collected_final_geometry_identity_required:" + output_name)
     if not original_identity:
         raise ValueError("recovery_original_inputs_missing")
+    policy = arguments.get("selective_dynamics_policy")
+    if "selective_dynamics_policy" in arguments:
+        if not isinstance(policy, dict):
+            raise ValueError("selective_dynamics_policy_invalid")
+        if not (callable(runtime.recovery_constraints) and callable(runtime.recovery_constraint_geometry)):
+            raise ValueError("vaspkit_recovery_local_adapter_unavailable")
+    execute = arguments.get("execute") is True
     evidence = Path(configured_authorization_context(source)["evidence_root"])
     scratch_root = evidence / "recovery-staging"
     scratch_root.mkdir(exist_ok=True)
@@ -180,9 +188,10 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
         if sum(map(len, originals.values())) > 256_000_000:
             raise ValueError("recovery_input_copy_budget_exceeded")
         output = _verified(parent / output_name, output_identity, stamps, code="recovery_output_identity_changed")
+        geometry = runtime.recovery_constraint_geometry(output) if policy is not None else output
         with tempfile.TemporaryDirectory(prefix="geometry-", dir=scratch_root) as temporary:
             selected = Path(temporary) / output_name
-            write_new_bytes(selected, output)
+            write_new_bytes(selected, geometry)
             contents = engine.final_geometry_inputs(originals, selected, source)
         if not contents:
             raise ValueError("recovery_original_inputs_missing")
@@ -195,10 +204,41 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
         if "incar_overrides" in arguments:
             contents, changes = engine.adjust_recovery_inputs(contents, arguments)
             next_args["task_family"] = "relax"
+        existing = latest_task(next_args)
+        prior_report = ((existing or {}).get("lineage") or {}).get("recovery_report") or {}
+        constraints = None
+        if policy is not None:
+            if existing and prior_report.get("selective_dynamics_policy") != policy:
+                raise ValueError("recovery_child_task_already_exists")
+            if existing:
+                constraints = prior_report.get("selective_dynamics")
+                prior_identity = ((existing.get("lineage") or {}).get("child_input_identity") or {}).get("POSCAR")
+                runs = (constraints or {}).get("vaspkit_runs") or []
+                if not prior_identity or not constraints or (
+                    constraints.get("generation_source") != "all_atoms_mobile"
+                    and (constraints.get("generation_source") != "vaspkit_402_verified"
+                         or len(runs) != 1 or runs[0].get("status") != "verified"
+                         or runs[0].get("poscar_sha256") != prior_identity.get("sha256"))
+                ):
+                    raise ValueError("recovery_child_task_already_exists")
+            else:
+                with tempfile.TemporaryDirectory(prefix="constraints-", dir=scratch_root) as temporary:
+                    contents["POSCAR"], constraints = runtime.recovery_constraints(
+                        contents["POSCAR"], policy, scratch=Path(temporary), execute=execute,
+                    )
+                constraints["ionic_velocity_block_removed"] = geometry != output
         checks = engine.check(contents, next_args)
         if checks.get("blockers"):
             return {**checks, "status": "blocked", "can_submit": False, "task_id": new_id}
         identity = _identity(contents)
+        if policy is not None and existing:
+            # The prior receipt binds the tested mask to the same parent and
+            # policy. Verify the sealed child bytes below without rerunning 402.
+            identity["POSCAR"] = prior_identity
+        if constraints and constraints.get("generation_source") == "preview_requires_vaspkit_402":
+            # The preview hashes the inherited inputs. The derived structure is
+            # unknown until the interactive tool has actually returned it.
+            identity.pop("POSCAR")
         lineage = {"parent_task_id": record["task_id"], "parent_calculation_id": _calculation_id(record),
             "parent_task_record_ref": task_record_ref(record), "parent_input_revision": record.get("input_revision"),
             "recovery_mode": "final_geometry", "reason": arguments.get("input_revision_reason") or "observed_final_geometry",
@@ -214,12 +254,14 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
             report["verified_parent_inputs"] = sorted(original_identity)
             report["task_family_check"] = checks.get("task_family_check")
             report["configuration_blockers"] = checks.get("configuration_blockers", [])
+            if policy is not None:
+                report["selective_dynamics_policy"] = policy
+                report["selective_dynamics"] = constraints
             lineage["recovery_report"] = report
         _unchanged_parent(source, record, original_identity, output_name, output_identity, stamps)
-        existing = latest_task(next_args)
         if existing:
             return _reuse_recovery(existing, child, remote, lineage)
-        if arguments.get("execute") is not True:
+        if not execute:
             return {"status": "planned", "task_id": new_id, "new_workdir": str(child),
                     "new_remote_workdir": remote, "input_identity": identity, "lineage": lineage,
                     **({"recovery_report": report} if report else {}),

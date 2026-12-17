@@ -57,7 +57,7 @@ def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
 ):
     import project_vasp
     from chem_compute_ops.postgresql_durable_state_store import PostgresqlDurableStateStore
-    from chem_compute_ops.project_task_store import save_task_event
+    from chem_compute_ops.project_task_store import TASK_AUTHORITY_SCOPE, save_task_event
 
     _, args, _ = project
     inputs = ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
@@ -110,6 +110,7 @@ def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
     assert calls == [row["job_id"] for row in tasks[:208]] + [row["job_id"] for row in tasks[207:]]
 
     reads = []
+    task_reads = []
     writes = []
     fetch = PostgresqlDurableStateStore._fetchall
     commit = PostgresqlDurableStateStore.compare_and_set
@@ -117,11 +118,13 @@ def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
     def count_read(store, statement, *a, **kw):
         if "durable_state_records" in statement:
             reads.append(statement)
+            if a and a[0][0] == TASK_AUTHORITY_SCOPE:
+                task_reads.append(statement)
         return fetch(store, statement, *a, **kw)
 
-    def count_write(store, *a, **kw):
-        writes.append(1)
-        return commit(store, *a, **kw)
+    def count_write(store, request, **kw):
+        writes.append(request.key.scope)
+        return commit(store, request, **kw)
 
     monkeypatch.setattr(PostgresqlDurableStateStore, "_fetchall", count_read)
     monkeypatch.setattr(PostgresqlDurableStateStore, "compare_and_set", count_write)
@@ -159,6 +162,8 @@ def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
         "remote_workdir": args["remote_root"] + "/late-metal/01_NO3",
     }
     per_job[created["job_id"]] = created
+    before_mixed = len(reads)
+    before_mixed_task_reads = len(task_reads)
     save_task_event({**args, **update}, action="status", result={
         "status": "running", "input_identity": {
             name: {"sha256": digest} for name, digest in update["input_hashes"].items()
@@ -172,7 +177,8 @@ def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
         "blocked", "adopted", "already_adopted", "adopted",
     ]
     assert calls[-2:] == [update["job_id"], created["job_id"]]
-    assert len(writes) >= 3
+    assert len(task_reads) - before_mixed_task_reads == 4 and writes.count(TASK_AUTHORITY_SCOPE) == 3
+    print("mixed replay total authority reads and CAS calls", len(reads) - before_mixed, len(writes))
 
 
 def test_postgres_write_checks_same_revision_used_to_reduce_task(
@@ -197,7 +203,8 @@ def test_postgres_write_checks_same_revision_used_to_reduce_task(
     assert tasks.latest_task(args)["status"] == "cancelled"
 
 
-def test_postgres_concurrent_submit_reuses_committed_task_after_lost_reply(project, task_postgres, tmp_path):
+@pytest.mark.parametrize("disconnect", [False, True], ids=["lost-reply", "lost-write"])
+def test_postgres_concurrent_submit_recovers_after_lost_reply_or_write(project, task_postgres, tmp_path, disconnect):
     from chem_compute_ops import project_task_store as tasks
 
     _, args, _ = project
@@ -208,18 +215,38 @@ def test_postgres_concurrent_submit_reuses_committed_task_after_lost_reply(proje
            ])}
     command = [sys.executable, "-c", """
 import json, os, sys
+from unittest.mock import patch
+from chem_compute_ops.postgresql_durable_state_store import PostgresqlDurableStateStore
 from chem_compute_ops import project_task_store as tasks
 
 save = tasks.save_task_event
 first_process = sys.argv[1] == "first"
 
-def exit_after_commit(*args, **kwargs):
+connect = PostgresqlDurableStateStore._connect
+compare = PostgresqlDurableStateStore.compare_and_set
+
+def close_before_write(store):
+    connection = connect(store)
+    connection.close()
+    return connection
+
+def compare_and_set(store, request, **kwargs):
+    if request.payload.get("record", {}).get("action") == "submit":
+        with patch.object(PostgresqlDurableStateStore, "_connect", close_before_write):
+            return compare(store, request, **kwargs)
+    return compare(store, request, **kwargs)
+
+lost_reply = sys.argv[2] == "lost-reply"
+
+def inject_lost_result(*args, **kwargs):
     result = save(*args, **kwargs)
-    if first_process and kwargs["action"] == "submit":
+    if first_process and lost_reply and kwargs["action"] == "submit":
         os._exit(73)
     return result
 
-tasks.save_task_event = exit_after_commit
+tasks.save_task_event = inject_lost_result
+if first_process and not lost_reply:
+    PostgresqlDurableStateStore.compare_and_set = compare_and_set
 
 @tasks.project_task_call
 def synthetic_submit(request):
@@ -231,14 +258,15 @@ def synthetic_submit(request):
 
 print(json.dumps(synthetic_submit(json.loads(os.environ["CHEM_COMPUTE_OPS_TEST_REQUEST"]))))
 """]
+    fault = "lost-write" if disconnect else "lost-reply"
     first = subprocess.Popen(
-        [*command, "first"], cwd=tmp_path, env=env, text=True,
+        [*command, "first", fault], cwd=tmp_path, env=env, text=True,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
 
     def attempt():
         return subprocess.run(
-            [*command, "retry"], cwd=tmp_path, env=env, text=True,
+            [*command, "retry", fault], cwd=tmp_path, env=env, text=True,
             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20,
         ).stdout
 
@@ -250,12 +278,24 @@ print(json.dumps(synthetic_submit(json.loads(os.environ["CHEM_COMPUTE_OPS_TEST_R
         pending = json.loads(attempt())
         wait = time.perf_counter() - started
         assert pending["next_action"] == "reconcile" and pending["retry_permitted"] is False
-        _, error = first.communicate("g", timeout=15)
-        assert first.returncode == 73, error
+        response, error = first.communicate("g", timeout=15)
+        assert first.returncode == (0 if disconnect else 73), error
     finally:
         if first.poll() is None:
             first.kill()
             first.wait(timeout=10)
+    if disconnect:
+        accepted = json.loads(response)
+        assert accepted["scheduler_accepted"] and accepted["job_id"] == "123"
+        assert accepted["persistence_status"] == "failed" and accepted["next_action"] == "reconcile"
+        assert accepted["recording_error"] == "durable state write integrity failure"
+        still_pending = json.loads(attempt())
+        assert still_pending["submission_uncertain"] and not still_pending["retry_permitted"]
+        path = args["remote_workdir"]
+        recovered = tool("reconcile", lambda **_: {"status": "completed", "stdout": (
+            f"WORKDIR={path}\nACCOUNT_USER=fixture\nACCOUNT|123|COMPLETED|0:0|fixture|{path}\n"
+        )})({**args, "execute": True})
+        assert recovered["persistence_status"] == "saved" and recovered["scheduler_terminal_confirmed"]
     reused = json.loads(attempt())
     assert reused["submission_reused"] and reused["job_id"] == "123"
     assert tasks.latest_task(args)["job_ids"] == ["123"]
@@ -437,6 +477,268 @@ raise SystemExit(chem_mcp_server.main([]))
         process.wait(timeout=10)
 
 
+def test_batch_adoption_skill_isolates_cross_site_reconciliation_and_lost_write(project, tmp_path):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, args, _ = project
+    name = "chem_compute_project_batch"
+    example = skill_example("chem-real-compute-orchestration", name, case="adopt_scheduler_receipts")
+    gaussian, orca = example["tasks"]
+    save_task_event({**args, **gaussian}, action="submit_intent", result={
+        "status": "started", "submission_uncertain": True,
+    })
+    repo = Path(__file__).resolve().parents[3]
+    fail = tmp_path / "fail"
+    calls = tmp_path / "calls"
+    fail.touch()
+    process = subprocess.Popen(
+        [sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import chem_mcp_server, mcp_router_catalog, project_vasp
+
+def scheduler(**request):
+    assert request["tool_id"] == "squeue" and request["side_effect_level"] == "P3_remote_probe"
+    assert request["target"] == "site-b"
+    with Path(sys.argv[3]).open("a") as path:
+        path.write("site-b:123\\n")
+    path = "/scratch/project/orca-b"
+    return {"status": "completed", "stdout": (
+        f"OWNER=fixture\\nWORKDIR={path}\\nSCHEDULER_WORKDIR={path}\\nSOURCE=squeue\\n"
+        f"123|fixture|{path}|PENDING|2026-12-16T10:00:00\\n"
+    )}
+
+save = project_vasp.save_task_event
+
+def save_event(arguments, **receipt):
+    if arguments["task_id"] == "orca-parent" and Path(sys.argv[2]).exists():
+        raise OSError("test_task_authority_write_failure")
+    return save(arguments, **receipt)
+
+project_vasp.save_task_event = save_event
+mcp_router_catalog.run_remote_process = scheduler
+raise SystemExit(chem_mcp_server.main([]))
+""", str(repo / "tools/mcp"), str(fail), str(calls)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "CHEM_COMPUTE_PROJECT_ROOT": args["project_root"]},
+    )
+    try:
+        initialize_mcp(process)
+        assert "gaussian" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        discovery = call_mcp_tool(
+            process, "chem_compute_list_tools", {"server": "chem-compute", "tool": name, "detail": "full"}, 3,
+        )
+        validate(example, discovery["tools"][0]["inputSchema"])
+        interrupted = call_mcp_tool(process, name, example, 4)
+        assert interrupted["status"] == "partial", interrupted
+        assert interrupted["progress"]["reconcile_task_ids"] == [gaussian["task_id"]]
+        assert interrupted["progress"]["retry_adoption_task_ids"] == [orca["task_id"]]
+        assert [row["next_action"] for row in interrupted["tasks"]] == ["reconcile", "adopt"]
+        assert interrupted["tasks"][1]["adoption"]["job_identity_verified"]
+        fail.unlink()
+        resumed = call_mcp_tool(process, name, {**example, "offset": 1}, 5)
+        assert resumed["status"] == "completed" and resumed["tasks"][0]["status"] == "adopted"
+        reused = call_mcp_tool(process, name, {**example, "offset": 1}, 6)
+        assert reused["tasks"][0]["status"] == "already_adopted"
+        assert calls.read_text().splitlines() == ["site-b:123"] * 2
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_independent_batch_preserves_engine_target_and_explicit_dependencies_through_stdio(project):
+    from _mcp_test_helpers import start_mcp_server
+
+    _, args, _ = project
+    name = "chem_compute_project_batch"
+    example = skill_example("chem-real-compute-orchestration", name, case="independent_mixed_preview")
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": args["project_root"]})
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        discovery = call_mcp_tool(
+            process, "chem_compute_list_tools", {"server": "chem-compute", "tool": name, "detail": "full"}, 3,
+        )
+        validate(example, discovery["tools"][0]["inputSchema"])
+        preview = call_mcp_tool(process, name, example, 4)
+        assert [row["task_id"] for row in preview["tasks"]] == ["vasp-relax", "orca-relax"]
+        for row, task in zip(preview["tasks"], example["tasks"], strict=True):
+            assert row["preparation"]["engine"] == task["engine"]
+            assert row["preparation"].get("execution_performed") is not True
+        rejected = call_mcp_tool(process, name, {**example, "submission_mode": "array"}, 5)
+        assert rejected["blockers"] == ["native_batch_array_requires_vasp"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+    submits = []
+    batch = tool("batch", None, facade={
+        "prepare": lambda _: {"status": "prepared"},
+        "submit": lambda task: submits.append(task) or {"status": "submitted"},
+    })
+    result = batch({**args, **example, "execute": True})
+    assert result["status"] == "completed"
+    assert [(row["engine"], row["target"], row.get("scheduler_dependency")) for row in submits] == [
+        ("vasp", "site-a", None), ("orca", "site-b", "afterok:123"),
+    ]
+
+
+@pytest.mark.parametrize("real_vaspkit", [
+    False, pytest.param(True, marks=pytest.mark.skipif(
+        os.getenv("CHEM_COMPUTE_TEST_VASPKIT_402") != "1", reason="requires local VASPKIT 1.5.0",
+    )),
+])
+def test_vasp_recovery_with_vaspkit_skill_through_stdio(project, tmp_path, real_vaspkit):
+    from chem_compute_ops.project_execution import file_identity
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+    from servers.structure import parse_poscar
+
+    _, args, _ = project
+    repo = Path(__file__).resolve().parents[3]
+    root = Path(args["project_root"])
+    inputs = root / "initial"
+    inputs.mkdir()
+    existing_mask = repo / "packages/chem_compute_vasp/tests/fixtures/contcar_minimal_converged.txt"
+    coordinates = existing_mask.read_bytes()
+    (inputs / "POSCAR").write_bytes(coordinates)
+    (inputs / "INCAR").write_text("ENCUT=400\nNSW=40\nIBRION=2\nEDIFF=1E-6\n")
+    (inputs / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+    (inputs / "POTCAR").write_text("\n".join(
+        f"TITEL = PAW_PBE {symbol}\nVRHFIN ={symbol}:\nEnd of Dataset" for symbol in ("Pt", "C", "O")
+    ))
+    name = "chem_compute_project_recover"
+    example = skill_example("chem-real-compute-orchestration", name, case="vasp_relaxation_vaspkit")
+    args = {**args, "task_id": example["task_id"], "task_family": "relax"}
+    counter = tmp_path / "runs"
+    env = {**os.environ, "CHEM_COMPUTE_PROJECT_ROOT": str(root), "CHEM_TEST_VASPKIT_COUNT": str(counter)}
+    real_flag = "real" if real_vaspkit else "fixture"
+
+    def server():
+        return subprocess.Popen(
+            [sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import chem_mcp_server, mcp_router_catalog
+from chem_compute_ops import project_recovery
+from servers import vasp_input_compiler as compiler
+
+def no_remote(**request):
+    raise AssertionError("this workflow should run entirely locally")
+
+real_runner = compiler.run_local_vaspkit
+save = project_recovery.save_task_event
+counter = Path(os.environ["CHEM_TEST_VASPKIT_COUNT"])
+
+def save_child(arguments, **event):
+    if counter.with_suffix(".write-failure").exists():
+        raise OSError("test_recovery_write_failure")
+    return save(arguments, **event)
+
+def local_runner(**request):
+    with counter.open("a") as stream:
+        stream.write("402\\n")
+    if sys.argv[2] == "real":
+        return real_runner(**request)
+    directory = Path(request["workdir"])
+    assert request["stdin_text"].splitlines()[:4] == ["04", "402", "1", "1"]
+    expected = (directory / "POSCAR").read_text()
+    if counter.with_suffix(".bad").exists():
+        expected = expected.replace("0.520000 0.500000 0.500000", "0.600000 0.500000 0.500000")
+    (directory / "POSCAR_FIX.vasp").write_text(expected.replace("T T F", "F F F"))
+    return {"status": "completed", "version": "1.5.0", "interactive_transport": "fixture"}
+
+compiler.run_local_vaspkit = local_runner
+project_recovery.save_task_event = save_child
+mcp_router_catalog.run_remote_process = no_remote
+raise SystemExit(chem_mcp_server.main([]))
+""", str(repo / "tools/mcp"), real_flag],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+
+    def discover(process):
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        tools = call_mcp_tool(
+            process, "chem_compute_list_tools", {"server": "chem-compute", "tool": name, "detail": "full"}, 3,
+        )["tools"]
+        validate(example, tools[0]["inputSchema"])
+
+    process = server()
+    try:
+        discover(process)
+        prepared = call_mcp_tool(process, "chem_compute_project_prepare", {
+            **{key: args[key] for key in ("task_id", "engine", "target", "remote_root", "resources", "task_family")},
+            "source_directory": str(inputs), "display_name": "Relaxation", "remote_name": "fixture_relax",
+            "execute": True,
+        }, 4)
+        assert prepared["status"] == "prepared", prepared
+        bundle = Path(prepared["workdir"])
+        contcar = bundle / "CONTCAR"
+        observed = coordinates.replace(b"0.500000 0.500000 0.500000", b"0.520000 0.500000 0.500000")
+        observed += b"\nCartesian\n0 0 0\n0 0 0\n0 0 0\n"
+        contcar.write_bytes(observed)
+        save_task_event(args, action="collect", result={
+            "status": "collected", "scheduler_terminal_confirmed": True,
+            "output_origin": "collected", "output_identity": {"CONTCAR": file_identity(contcar)},
+        })
+        before = {item.name: file_identity(item) for item in bundle.iterdir() if item.is_file()}
+        preview = call_mcp_tool(process, name, {**example, "execute": False}, 5)
+        assert preview["status"] == "planned", preview
+        assert not Path(preview["new_workdir"]).exists() and not counter.exists()
+        assert "POSCAR" not in preview["input_identity"]
+        invalid = call_mcp_tool(process, name, {**example, "selective_dynamics_policy": {
+            "groups": [{"name": "support", "role": "support", "indices": [300], "constraint": "fixed"}],
+        }}, 6)
+        assert "selective_dynamics_policy_group_invalid" in invalid["blockers"]
+        assert not counter.exists() and not Path(preview["new_workdir"]).exists()
+        if not real_vaspkit:
+            counter.with_suffix(".bad").touch()
+            invalid = call_mcp_tool(process, name, example, 7)
+            assert "vaspkit_constraint_geometry_changed" in invalid["blockers"]
+            assert not Path(preview["new_workdir"]).exists()
+            counter.with_suffix(".bad").unlink()
+            counter.with_suffix(".write-failure").touch()
+            uncommitted = call_mcp_tool(process, name, example, 8)
+            assert "test_recovery_write_failure" in uncommitted["blockers"]
+            assert latest_task({**args, "task_id": example["new_task_id"]}) is None
+            assert Path(preview["new_workdir"]).is_dir()
+            counter.with_suffix(".write-failure").unlink()
+        recovered = call_mcp_tool(process, name, example, 9)
+        assert recovered["status"] == "prepared", recovered
+        report = recovered["recovery_report"]
+        child = Path(recovered["workdir"])
+        assert report["selective_dynamics"]["generation_source"] == "vaspkit_402_verified"
+        assert report["selective_dynamics"]["ionic_velocity_block_removed"]
+        assert report["incar_changes"]["IBRION"]["after"] == 1
+        assert report["incar_changes"]["NSW"]["after"] == 60
+        assert report["source_contcar_sha256"] == before["CONTCAR"]["sha256"]
+        assert report["child_sha256"] == {p.name: file_identity(p)["sha256"] for p in child.iterdir() if p.is_file()}
+        assert parse_poscar(child / "POSCAR")["selective_flags"] == [
+            [False, False, False], [True, True, True], [False, False, False],
+        ]
+        assert report["readback_verified"] and not recovered["submission_performed"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+    process = server()
+    try:
+        discover(process)
+        contcar.write_bytes(observed[:-12])
+        blocked = call_mcp_tool(process, name, example, 4)
+        assert "recovery_output_identity_changed" in blocked["blockers"]
+        contcar.write_bytes(observed)
+        replay = call_mcp_tool(process, name, example, 5)
+        assert replay["recovery_reused"] and replay["event_id"] == recovered["event_id"]
+        assert replay["recovery_report"] == report
+        assert counter.read_text().splitlines() == ["402"] * (1 if real_vaspkit else 3)
+        assert {item.name: file_identity(item) for item in bundle.iterdir() if item.is_file()} == before
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_reconciliation_executes_generated_slurm_probe_against_loopback(project, tmp_path):
     from chem_compute_ops.project_task_store import save_task_event
 
@@ -493,7 +795,7 @@ def test_reconciliation_executes_generated_slurm_probe_against_loopback(project,
 
 
 def test_reconciliation_binds_array_cluster_and_sluid_metadata(project):
-    from chem_compute_ops.project_task_store import save_task_event
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
 
     _, args, _ = project
     identity = {
@@ -537,6 +839,181 @@ def test_reconciliation_binds_array_cluster_and_sluid_metadata(project):
     descendant = tool("reconcile", requeued)({**args, "execute": True})
     assert descendant["scheduler_terminal_confirmed"]
     assert descendant["verified_requeue_submit_times"] == {"123_4": "2026-12-16T11:05:01"}
+    assert latest_task(args)["scheduler_identity"] == {
+        **changed, "sluid": "s-4", "restarts": "2", "submit_time": "2026-12-16T11:05:01", "requeue_verified": True,
+    }
+
+
+def test_active_requeue_retires_output_and_terminal_evidence_from_prior_run(project):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    _, args, _ = project
+    job = "123"
+    previous_submit = "2026-12-16T10:05:01"
+    new_submit = "2026-12-16T11:05:01"
+    path = args["remote_workdir"]
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": job, "scheduler_identity": {
+            "owner": "fixture", "job_id": job, "cluster": "fixture", "sluid": "s-1",
+            "original_sluid": "s-1", "restarts": "0", "submit_time": previous_submit,
+        },
+    })
+    save_task_event(args, action="collect", result={
+        "status": "collected", "scheduler_terminal_confirmed": True,
+        "output_origin": "collected", "output_identity": {"CONTCAR": {"sha256": "a" * 64}},
+    })
+    stale = latest_task(args)
+    output = (
+        f"WORKDIR={path}\nACCOUNT_USER=fixture\n{job}|{path}|{new_submit}|{job}|N/A\n"
+        "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,Cluster,SLUID,OriginalSLUID,Restarts\n"
+        f"ACCOUNT|{job}|COMPLETED|0:0|fixture|{path}|{previous_submit}|fixture|s-1|s-1|0\n"
+        f"ACCOUNT|{job}|RUNNING|0:0|fixture|{path}|{new_submit}|fixture|s-2|s-1|1\n"
+    )
+    run = tool("reconcile", lambda **_: {"status": "completed", "stdout": output})
+    for _ in range(2):
+        reconciled = run({**args, "execute": True})
+        assert reconciled["matching_active_job_ids"] == [job]
+        assert not reconciled["scheduler_terminal_confirmed"]
+        record = latest_task(args)
+        assert record["scheduler_identity"]["sluid"] == "s-2"
+        assert not record["scheduler_terminal_confirmed"]
+        assert not record["output_origin"] and not record["output_identity"]
+        assert "collect" not in record["operation_results"]
+        assert record["lifecycle_stage"] in {"submitted", "running"}
+    with pytest.raises(ValueError, match="task_context_changed_during_operation"):
+        save_task_event(args, action="collect", expected_record=stale, result={
+            "status": "collected", "scheduler_terminal_confirmed": True,
+            "output_origin": "collected", "output_identity": stale["output_identity"],
+        })
+
+
+def test_queue_update_reuse_is_limited_to_the_same_scheduler_attempt(project, monkeypatch):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    from chem_compute_ops import project_task_actions as actions
+
+    _, args, _ = project
+    job = "123"
+    initial = "2026-12-16T10:05:01"
+    path = args["remote_workdir"]
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": job, "scheduler_identity": {
+            "owner": "fixture", "job_id": job, "cluster": "fixture", "sluid": "s-1",
+            "original_sluid": "s-1", "restarts": "0", "submit_time": initial,
+        },
+    })
+    monkeypatch.setattr(actions, "record_project_execution", lambda event: {
+        "status": "ok", "authorization": {"lease_path": "fixture"}, "lease_id": "fixture",
+    })
+    mutations = []
+
+    def accept(**receipt):
+        mutations.append(receipt["remote_command"])
+        return {"status": "completed"}
+
+    adjust = tool("adjust_queue", accept)
+    request = {**args, "nice": 10, "execute": True}
+    assert adjust(request)["allocation"]["sluid"] == "s-1"
+    assert adjust(request)["reused"]
+    output = (
+        f"WORKDIR={path}\nACCOUNT_USER=fixture\n{job}|{path}|{initial}|{job}|N/A\n"
+        "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,Cluster,SLUID,OriginalSLUID,Restarts\n"
+        f"ACCOUNT|{job}|PENDING|0:0|fixture|{path}|{initial}|fixture|s-2|s-1|1\n"
+    )
+    observed = tool("reconcile", lambda **_: {"status": "completed", "stdout": output})(request)
+    assert observed["verified_requeue_submit_times"] == {job: initial}
+    assert observed["persistence_status"] == "saved"
+    assert adjust(request)["allocation"]["sluid"] == "s-2"
+    assert adjust(request)["reused"]
+    assert len(mutations) == 2 and "s-1" in mutations[0] and "s-2" in mutations[1]
+
+
+@pytest.mark.parametrize("action,job", [
+    ("cancel", "123_4"), ("cancel", "123+1"), ("cancel", "67108987"), ("adjust_queue", "123+1"),
+])
+def test_scheduler_mutation_requires_the_live_cluster_and_sluid(project, tmp_path, action, job):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, args, _ = project
+    site = (tmp_path / "site").resolve()
+    path = site / "run"
+    path.mkdir(parents=True)
+    args = {**args, "remote_root": str(site), "remote_workdir": str(path), "job_id": job}
+    owner = subprocess.check_output(["id", "-un"], text=True).strip()
+    stamp = "2026-12-16T10:05:01"
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": job, "scheduler_identity": {
+            "job_id": job, "owner": owner, "submit_time": stamp, "cluster": "site-a", "sluid": "s-123",
+        },
+    })
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    for name, script in {
+        "squeue": (
+            'for arg in "$@"; do case "$arg" in '
+            '--format=%T) printf "%s\\n" "$OBSERVED_STATE"; exit;; '
+            '--format=*%T*) state="|PENDING";; '
+            '--Format=Origin:*) printf "%s\\n" "$OBSERVED_ORIGIN"; exit;; '
+            '--Format=SLUID:*) printf "%s\\n" "$OBSERVED_SLUID"; exit;; '
+            'esac; done\n'
+            f'printf "%s%s|%s\\n" {shlex.quote(f"{job}|{owner}|{path}")} "${{state:-}}" {stamp}'
+        ),
+        "scontrol": (
+            'if test "$1 $2" = "show config"; then printf "ClusterName = %s\\n" "$OBSERVED_CLUSTER"; '
+            'else echo dispatched >> "$ACTION_COUNT"; fi'
+        ),
+        "scancel": 'echo dispatched >> "$ACTION_COUNT"',
+    }.items():
+        executable = mock_bin / name
+        executable.write_text("#!/bin/sh\n" + script + "\n")
+        executable.chmod(0o700)
+
+    def run_command(plan, cluster, sluid, state="RUNNING", origin="NA"):
+        return subprocess.run(
+            ["bash", "-c", plan],
+            env={**os.environ, "PATH": str(mock_bin) + os.pathsep + os.environ["PATH"],
+                 "OBSERVED_CLUSTER": cluster, "OBSERVED_SLUID": sluid, "OBSERVED_STATE": state,
+                 "OBSERVED_ORIGIN": origin,
+                 "ACTION_COUNT": str(tmp_path / "actions")},
+            text=True, capture_output=True, timeout=10,
+        )
+
+    request = {**args, **({"nice": 10} if action == "adjust_queue" else {})}
+    if action == "adjust_queue":
+        from chem_compute_ops.project_task_actions import _ProjectTaskActions
+
+        # Exercise the generated shell without writing to scheduler or project authority.
+        commands = []
+        from unittest.mock import patch
+
+        def capture(**kw):
+            commands.append(shlex.split(kw["remote_command"])[-1])
+            return {"status": "failed", "stderr": "JOB_NOT_PENDING_OR_IDENTITY_MISMATCH"}
+
+        with patch("chem_compute_ops.project_task_actions.record_project_execution", return_value={"status": "ok"}):
+            _ProjectTaskActions(capture).adjust_queue({**request, "execute": True})
+        command = commands[0]
+    else:
+        cancel = tool(action, lambda **_: pytest.fail("preview must not dispatch"))
+        command = cancel(request)["remote_command"]
+        if "+" in job:
+            assert "HETEROGENEOUS_COMPONENT_NOT_STARTED" in run_command(
+                command, "site-a", "s-123", "PENDING",
+            ).stderr
+            assert cancel({**request, "only_pending": True})["scheduler_request_sent"] is False
+        if job == "67108987":
+            assert "FEDERATED_CANCEL_SCOPE_UNVERIFIED" in run_command(
+                command, "site-a", "s-123", origin="site-b",
+            ).stderr
+            assert "SCHEDULER_ALLOCATION_UNCONFIRMED" in run_command(
+                command, "site-a", "s-123", origin="",
+            ).stderr
+    assert run_command(command, "site-b", "s-123").returncode != 0
+    assert run_command(command, "site-a", "s-other").returncode != 0
+    assert run_command(command, "site-a", "").returncode != 0
+    assert not (tmp_path / "actions").exists()
+    assert run_command(command, "site-a", "s-123").returncode == 0
+    assert (tmp_path / "actions").read_text() == "dispatched\n"
 
 
 @pytest.mark.parametrize("source,job", [
@@ -598,6 +1075,24 @@ def test_unbound_lock_job_without_matching_observation_remains_unknown(project):
     assert result["submission_uncertain"] and result["retry_permitted"] is False
     assert result["job_id"] == "123"
     assert tasks.latest_task(args)["job_ids"] == []
+
+
+def test_single_active_job_in_directory_without_receipt_cannot_bind_uncertain_submit(project):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    _, args, _ = project
+    save_task_event(args, action="submit_intent", result={"status": "started", "submission_uncertain": True})
+    path = args["remote_workdir"]
+    seen = f"WORKDIR={path}\nACCOUNT_USER=fixture\n123|{path}|2026-12-16T10:05:01\n"
+    reconcile = tool("reconcile", lambda **_: {"status": "completed", "stdout": seen})
+    request = {**args, "execute": True}
+    blocked = reconcile(request)
+    assert blocked["blockers"] == ["scheduler_reconciliation_exact_job_evidence_required"]
+    assert blocked["matching_active_job_ids"] == ["123"] and blocked["retry_permitted"] is False
+    assert latest_task(args)["job_ids"] == []
+    seen += "LOCK_JOB=123\n"
+    assert reconcile(request)["persistence_status"] == "saved"
+    assert latest_task(args)["job_ids"] == ["123"]
 
 
 @pytest.mark.parametrize("after_intent", [False, True])
@@ -859,6 +1354,9 @@ def test_cancel_after_send_cannot_replay_on_write_failure(project, monkeypatch, 
     record = latest_task(request)
     assert record["operation_results"]["cancel:123"]["run_id"] == result["run_id"]
     assert record["lifecycle_stage"] == "cancelled"
+    from chem_compute_ops.project_task_store import task_directory
+
+    assert not (task_directory(request)[0] / "cancel-123.reservation").exists()
     assert tool("reconcile", reconcile)(request)["persistence_status"] == "saved"
     assert latest_task(request)["event_id"] == record["event_id"]
     assert tool("cancel", executor)(request)["scheduler_request_sent"] is False
@@ -955,7 +1453,10 @@ def test_process_exit_during_nested_batch_reconciles_then_resumes(project, tmp_p
         rows.append({"task_id": key, "remote_workdir": args["remote_root"] + "/" + key + "/01_NO3",
                      "local_bundle_dir": str(local)})
     if dependency:
-        rows[-1]["scheduler_dependency"] = dependency
+        rows[-1].update(scheduler_dependency=dependency, target=args["target"])
+    rows[1].update(engine="orca", target="site-b")
+    rows[2].setdefault("target", "site-c")
+    rows[2]["engine"] = "gaussian"
     request = {**args, "execute": True, "tasks": rows, "failure_policy": "stop", "background_monitor": False}
     repo = Path(__file__).resolve().parents[3]
     env = dict(os.environ)
@@ -971,7 +1472,7 @@ from project_vasp import _ProjectVaspActions
 @project_task_call
 def mock_submit(values):
     key = values["task_id"]
-    print("dispatched", key, flush=True)
+    print("dispatched", key, values["engine"], values["target"], flush=True)
     if key == "Ag":
         os._exit(73)
     return {"status": "submitted", "job_id": "101"}
@@ -980,7 +1481,7 @@ handler = _ProjectVaspActions(None, facade={"prepare": lambda _: {"status": "pre
 print(handler.batch(json.load(sys.stdin)))
 """], input=json.dumps(request), cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
     assert child.returncode == 73, (child.stdout, child.stderr)
-    assert child.stdout.splitlines() == ["dispatched Cu", "dispatched Ag"]
+    assert child.stdout.splitlines() == ["dispatched Cu vasp test-cluster", "dispatched Ag orca site-b"]
     assert latest_task({**args, "task_id": "Cu"})["job_ids"] == ["101"]
     assert latest_task({**args, "task_id": "Ag"})["submission_uncertain"]
     assert latest_task({**args, "task_id": "Sn"}) is None
@@ -990,6 +1491,7 @@ print(handler.batch(json.load(sys.stdin)))
     def mock_submit(values):
         calls.append(values["task_id"])
         assert values.get("scheduler_dependency") == dependency
+        assert values["engine"] == "gaussian" and values["target"] == rows[2]["target"]
         return {"status": "submitted", "job_id": "103"}
 
     batch = tool("batch", None, facade={"prepare": lambda _: {"status": "prepared"}, "submit": mock_submit})
@@ -998,9 +1500,11 @@ print(handler.batch(json.load(sys.stdin)))
     assert blocked["progress"]["reused_task_ids"] == ["Cu"]
     assert calls == []
     path = rows[1]["remote_workdir"]
-    receipt = tool("reconcile", lambda **kw: {
-        "status": "completed", "stdout": f"WORKDIR={path}\nLOCK_JOB=102\n102|{path}\n"
-    })({"project_root": args["project_root"], "task_id": "Ag", "execute": True})
+    def reconcile(**request):
+        assert request["target"] == "site-b"
+        return {"status": "completed", "stdout": f"WORKDIR={path}\nLOCK_JOB=102\n102|{path}\n"}
+
+    receipt = tool("reconcile", reconcile)({"project_root": args["project_root"], "task_id": "Ag", "execute": True})
     assert receipt["job_ids"] == ["102"]
     resumed = batch(request)
     assert resumed["status"] == "completed", resumed

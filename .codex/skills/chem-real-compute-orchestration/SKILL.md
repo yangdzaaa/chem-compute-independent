@@ -119,14 +119,51 @@ task's recorded site. A truncated response leaves reconciliation pending. If the
 result is `submission_not_dispatched`, the local reservation proves dispatch had
 not begun. A fresh submission can then use the same task. Cancel and queue
 adjustment share the same task/job reservation while either outcome is pending.
+An active job in the same directory is only a candidate while the submit
+receipt and exact submit lock are both missing. Locate the original receipt.
+For a separately verified existing VASP job, use adoption with all four
+input hashes. Keep other uncertain submissions pending until the receipt
+or exact submit lock is available.
 For arrays, match `ArrayJobID`, `ArrayTaskID`, cluster, `SLUID`,
 `OriginalSLUID` and `Restarts` when the scheduler returns them. A changed submit
 time can be reconciled after accounting confirms the same cluster and original
 SLUID, a different run SLUID and a higher restart count. Other conflicting
 allocations remain unresolved. Inspect `allocation_conflict_job_ids` for
 the exact jobs to recheck. Heterogeneous component IDs such as `123+1` can
-be adopted and reconciled individually. [Slurm heterogeneous jobs](https://slurm.schedmd.com/heterogeneous_jobs.html)
+be adopted and reconciled individually. A verified requeue supersedes the
+prior attempt's terminal and output evidence. Recollect results for the
+current attempt. Queue adjustments accept a concrete component ID. Project
+cancellation accepts a nonzero component after it starts. Slurm cancellation
+of component zero affects the whole heterogeneous job. A recorded cluster
+or run SLUID must match the current local scheduler before cancellation or
+adjustment. If the scheduler cannot affirm the allocation, reconcile before
+trying again. A local queue match confirms only the local allocation. The
+cancel tool returns `federated_cancel_scope_unverified` when Slurm reports
+a federated origin, because cancellation can reach other siblings.
+[Slurm heterogeneous jobs](https://slurm.schedmd.com/heterogeneous_jobs.html)
+[Slurm squeue](https://slurm.schedmd.com/squeue.html)
+[Slurm scancel](https://slurm.schedmd.com/scancel.html)
+[Slurm federation](https://slurm.schedmd.com/federation.html)
 Continue only the independent items permitted by the batch failure policy.
+For `submission_mode="independent"`, set the engine and site on each task
+when a batch spans several engines or targets. Each row follows its own
+engine preparation and submission contract. Input order controls dispatch.
+Supply a scheduler dependency only where the scientific workflow explicitly
+requires one. Native project arrays use VASP.
+
+```json mcp=chem_compute_project_batch case=independent_mixed_preview
+{
+  "submission_mode": "independent",
+  "execute": false,
+  "tasks": [
+    {"task_id": "vasp-relax", "engine": "vasp", "target": "site-a",
+     "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/vasp-relax"},
+    {"task_id": "orca-relax", "engine": "orca", "target": "site-b",
+     "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/orca-relax",
+     "scheduler_dependency": "afterok:123"}
+  ]
+}
+```
 
 ```json mcp=chem_compute_project_reconcile case=scheduler_receipt
 {
@@ -139,9 +176,28 @@ For `submission_mode="adopt"`, use the same ordered task list and the returned
 `progress.next_offset`. Existing bindings can be reused from task authority.
 An unbound task requires scheduler evidence. VASP batch adoption also requires
 the four input hashes. ORCA, Gaussian and MD jobs use their own engine identity
-and do not require VASP files. A scheduler receipt alone establishes no numerical
-convergence or scientific qualification. [Slurm sbatch 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sbatch.html)
+and do not require VASP files. A row may override the batch target and remote
+root. Consult `progress.reconcile_task_ids` for conflicting or uncertain
+bindings. Use `progress.retry_adoption_task_ids` to repeat the read-only
+scheduler verification and local binding for a failed persistence attempt.
+In both cases the adoption tool issues no submission. A scheduler receipt
+alone establishes no numerical convergence or scientific qualification.
+[Slurm sbatch 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sbatch.html)
 [Slurm sacct 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sacct.html)
+
+```json mcp=chem_compute_project_batch case=adopt_scheduler_receipts
+{
+  "submission_mode": "adopt",
+  "execute": true,
+  "failure_policy": "isolate",
+  "tasks": [
+    {"task_id": "gaussian-parent", "engine": "gaussian", "target": "site-a",
+     "job_id": "123", "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/gaussian-a"},
+    {"task_id": "orca-parent", "engine": "orca", "target": "site-b",
+     "job_id": "123", "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/orca-b"}
+  ]
+}
+```
 
 For native final-geometry recovery, an identical request reuses the recorded child
 after verifying the parent artifact, lineage, and child input hashes. Inspect the
@@ -165,9 +221,38 @@ not establish convergence of the parent or child.
 }
 ```
 
-For VASPKIT 402 on a relaxation geometry with a recognized CONTCAR ionic velocity
-block, use a geometry-only POSCAR in a separate preparation directory. Verify the
-derived constraint mask against that copy and retain the complete parent CONTCAR.
+To set selective dynamics in the same call, add `selective_dynamics_policy`
+for a native VASP task with a collected, hash-bound CONTCAR. The MCP prepares
+a geometry-only draft in a staging directory and runs local VASPKIT 402 when
+the policy fixes atoms. Specify groups with zero-based indices in the collected
+atom order, with every atom assigned to one group. The tool preserves existing fixed directions and verifies the full
+flag mask and geometry. Inspect `recovery_report.selective_dynamics` and the
+child POSCAR digest before submission. A preview has no final POSCAR digest
+when 402 is needed. If constraints or geometry verification fails, correct
+the policy or recover the original CONTCAR before retrying. An identical
+request reuses the saved child after verifying its inputs. This is a geometry
+relaxation with a fresh electronic start. For AIMD, use the continuation entry
+that preserves ionic state. [VASPKIT 1.5 selective dynamics](https://vaspkit.com/tutorials.html#fix-atoms-by-layers)
+
+```json mcp=chem_compute_project_recover case=vasp_relaxation_vaspkit
+{
+  "task_id": "vasp-relax",
+  "new_task_id": "vasp-relax-constrained",
+  "recovery_mode": "final_geometry",
+  "incar_overrides": {"IBRION": 1, "NSW": 60},
+  "parameter_reasons": {
+    "IBRION": "Use the requested ionic algorithm for the continuation.",
+    "NSW": "Use the requested maximum of sixty ionic steps."
+  },
+  "selective_dynamics_policy": {
+    "groups": [
+      {"name": "support", "role": "support", "indices": [0], "constraint": "fixed"},
+      {"name": "remaining", "role": "other", "indices": [1, 2], "constraint": "mobile"}
+    ]
+  },
+  "execute": true
+}
+```
 
 `00_项目概览.md` is a rebuildable projection. Read any new human instructions there and save
 a sourced user revision before refreshing it; preserve all human prose outside the machine block.
