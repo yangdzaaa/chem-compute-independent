@@ -1933,7 +1933,7 @@ def test_stdio_read_batch_revalidates_current_file_and_excludes_persistent_curso
         arguments={"path": str(path)},
         batch=[dict(id="ionic", arguments={})],
         result_versions=True,
-        reuse_execution=True,
+        reuse_execution=False,
     )
 
     def run(root, requests):
@@ -1987,7 +1987,7 @@ def test_stdio_read_batch_revalidates_current_file_and_excludes_persistent_curso
             proc.wait(timeout=10)
 
     (original,) = run(evidence, [request])
-    assert original["result"]["execution_cache_available"] is False
+    assert "execution_cache_available" not in original["result"]
     item = original["result"]["items"][0]
     pin = dict(request, known_result_versions={"ionic": item["result_version"]})
     (isolated,) = run(tmp_path / "other-evidence", [pin])
@@ -2300,6 +2300,55 @@ runpy.run_path("tools/mcp/chem_mcp_server.py", run_name="__main__")
         denied = controlled["result"]["items"][0]
         assert "result_reused" not in denied
         assert denied["result"]["readiness"]["blockers"] == ["md_analysis_readiness_refs_missing"]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_stdio_rejects_reuse_for_non_deterministic_local_batch(tmp_path):
+    path = tmp_path / "OSZICAR"
+    path.write_text(" 1 F= -1.0 E0= -1.0 d E = 0.0\n")
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        "CHEM_COMPUTE_AUTHORITY_DB": "",
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    }
+    proc = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialized = initialize_mcp(proc)
+        assert initialized["result"]["protocolVersion"]
+        discovery = call_mcp_tool(
+            proc,
+            "chem_compute_list_tools",
+            {"selections": {"vasp": ["vasp_parse_oszicar"]}, "detail": "full"},
+            2,
+        )
+        tool = discovery["tools"][0]
+        assert tool["local_batch"] is True
+        assert "execution_reuse_available" not in tool
+        request = {
+            "server": "vasp",
+            "tool": "vasp_parse_oszicar",
+            "arguments": {"path": str(path)},
+            "batch": [{"id": "ionic", "arguments": {}}],
+            "reuse_execution": True,
+        }
+        reply = call_mcp_tool(proc, "chem_compute_call_tool", request, 3)
+        assert reply["status"] == "error"
+        assert reply["call_status"] == "error"
+        assert reply["result_status"] == "failed"
+        assert reply["handler_executed"] is False
+        assert reply["error"]["code"] == "execution_reuse_unavailable"
+        assert reply["error"]["details"]["retry_with"] == {"reuse_execution": False}
+        retry = call_mcp_tool(
+            proc,
+            "chem_compute_call_tool",
+            {**request, "reuse_execution": False},
+            4,
+        )
+        assert retry["status"] == "ok"
+        assert retry["result"]["items"][0]["handler_executed"] is True
     finally:
         proc.terminate()
         proc.wait(timeout=10)
