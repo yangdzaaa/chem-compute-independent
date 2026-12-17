@@ -28,13 +28,35 @@ def condition_coordinates(entry):
     }
     values.update(
         {
-            f"activity/{name}": row["activity"]
-            if "activity" in row
-            else row["pressure_bar"] / row["standard_pressure_bar"]
-            for name, row in network["species"].items()
-            if not row["sites"]
+            f"activity/{name}": row.reservoir()
+            for name, row in entry.specification.network.species.items()
+            if not row.sites
         }
     )
+    for name, row in (network.get("film_boundary") or {}).items():
+        for field in ("initial_activity", "exchange_s_inv", "amount_per_site_per_activity"):
+            values[f"film/{name}/{field}"] = row[field]
+    for label in ("initial", "pools"):
+        values.update({f"{label}/{name}": amount for name, amount in network[label].items()})
+    lateral = network.get("lateral_interactions")
+    if lateral:
+        values.update(
+            {
+                f"lateral/{name}/{other}": coefficient
+                for name, row in lateral["interactions_ev_per_amount"].items()
+                for other, coefficient in row.items()
+            }
+        )
+    for step in network["steps"]:
+        coverage = step.get("coverage_barrier")
+        if coverage:
+            for field in ("reference_amount_per_site", "slope_ev_per_amount"):
+                values.update(
+                    {
+                        f"coverage_barrier/{step['ts']}/{field}/{name}": amount
+                        for name, amount in coverage[field].items()
+                    }
+                )
     che = entry.che_evidence
     if che is not None:
         nernst = Boltzmann * che["temperature_k"] / elementary_charge * math.log(10)
@@ -53,10 +75,11 @@ def extrapolation(entry, training, *, observation_end_s=None):
     if observation_end_s is not None:
         coordinates["observation_end_s"] = observation_end_s
     reference = [condition_coordinates(row) for row in training]
-    outside, unavailable = {}, []
+    outside = {}
+    unavailable = set().union(*(row.keys() for row in reference)) - coordinates.keys()
     for key, value in coordinates.items():
         if any(key not in row for row in reference):
-            unavailable.append(key)
+            unavailable.add(key)
             continue
         if key == "observation_end_s" and observation_end_s is not None:
             axis = [
@@ -74,7 +97,7 @@ def extrapolation(entry, training, *, observation_end_s=None):
         if outside
         else ("partially_unassessed" if unavailable else "within_marginal_training_ranges"),
         outside=outside,
-        unassessed=unavailable,
+        unassessed=sorted(unavailable),
         joint_support_assessed=False,
     )
 

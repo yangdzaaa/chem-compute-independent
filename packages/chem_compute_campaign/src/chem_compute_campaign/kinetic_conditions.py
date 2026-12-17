@@ -13,6 +13,7 @@ from pydantic import Field, model_validator
 from scipy.constants import Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
+from .open_kinetics import OpenNetworkContext
 
 
 class Conditions(Input):
@@ -238,11 +239,110 @@ def condition(data):
     )
 
 
+class PotentialStage(Input):
+    duration_s: float = Field(gt=0)
+    potential_v: float
+    ph: float | None = None
+    sample_times_s: list[Annotated[float, Field(ge=0)]] = Field(
+        default_factory=list, max_length=100
+    )
+
+    @model_validator(mode="after")
+    def validate_times(self):
+        times = self.sample_times_s
+        if times and (times != sorted(set(times)) or times[-1] > self.duration_s):
+            raise ValueError("potential_stage_requires_ordered_sample_times_within_duration")
+        return self
+
+
+class PotentialProtocol(Input):
+    stages: list[PotentialStage] = Field(min_length=2, max_length=64)
+    evidence: Name
+
+
+class ProtocolNetwork(OpenNetworkContext):
+    potential_protocol: PotentialProtocol
+    che: Conditions | None = None
+    potential_response: PotentialResponse | None = None
+
+    @model_validator(mode="after")
+    def check_convention(self):
+        if (self.che is None) == (self.potential_response is None):
+            raise ValueError("potential_protocol_requires_one_electrochemical_convention")
+        return self
+
+
+def potential_protocol(data, solve):
+    """Apply piecewise constant CHE or tabulated potentials with a continuous state."""
+    cfg = ProtocolNetwork.model_validate(data)
+    protocol = cfg.potential_protocol
+    request = cfg.model_dump(
+        exclude={"che", "potential_response", "potential_protocol"}, exclude_none=True
+    )
+    convention = "che" if cfg.che else "potential_response"
+    conditions = (cfg.che or cfg.potential_response).model_dump(exclude_none=True)
+    stages = []
+    elapsed = 0.0
+    for i, stage in enumerate(protocol.stages):
+        end = elapsed + stage.duration_s
+        if not math.isfinite(end) or end <= elapsed:
+            raise ValueError(f"potential_protocol_duration_out_of_range:{i}")
+        local = dict(conditions, potential_v=stage.potential_v)
+        if stage.ph is not None:
+            if convention != "che":
+                raise ValueError("potential_protocol_ph_requires_CHE")
+            local["ph"] = stage.ph
+        binding = condition if convention == "che" else potential_response
+        try:
+            document, evidence = binding(dict(request, **{convention: local}))
+        except (ValueError, ArithmeticError, KeyError) as exc:
+            raise ValueError(f"potential_protocol_condition_failed:{i}:{exc}") from exc
+        stages.append((document, evidence, elapsed, end))
+        elapsed = end
+
+    receipts = []
+    initial = request["initial"]
+    film = request.get("film_boundary")
+    for i, (stage, prepared) in enumerate(zip(protocol.stages, stages, strict=True)):
+        document, evidence, start, end = prepared
+        document.update(
+            initial=initial,
+            time_s=stage.duration_s,
+            sample_times_s=stage.sample_times_s,
+        )
+        if film:
+            document["film_boundary"] = film
+        try:
+            result = solve(document)
+        except (ValueError, ArithmeticError) as exc:
+            raise ValueError(f"potential_protocol_integration_failed:{i}:{exc}") from exc
+        initial = result["coverage"]
+        if film:
+            film = {
+                name: dict(row, initial_activity=result["film_boundary"][name]["activity"])
+                for name, row in film.items()
+            }
+        receipts.append(dict(start_s=start, end_s=end, **{convention: evidence}, prediction=result))
+    return dict(
+        type="open_potential_protocol",
+        kind="prediction",
+        time_s=elapsed,
+        segments=receipts,
+        protocol_evidence=protocol.evidence,
+        normalization="per_reference_site",
+        yield_per_site={
+            name: math.fsum(segment["prediction"]["yield_per_site"][name] for segment in receipts)
+            for name in receipts[0]["prediction"]["yield_per_site"]
+        },
+    )
+
+
 class Review(Input):
     products: list[Name] = Field(default_factory=list)
     barrier_covariance_ev2: list[list[float]] | None = None
     initials: list[dict[Name, float]] = Field(min_length=1)
     coverage_tolerance: float = Field(gt=0)
+    film_activity_tolerance: float | None = Field(default=None, gt=0)
     product: Name | None = None
     step_ev: float | None = Field(default=None, gt=0)
 
@@ -250,6 +350,8 @@ class Review(Input):
 def steady_review(data, solve):
     request = dict(data)
     cfg = Review.model_validate(request.pop("steady_review"))
+    if bool(request.get("film_boundary")) != (cfg.film_activity_tolerance is not None):
+        raise ValueError("film_activity_tolerance_required_only_for_film_review")
     if cfg.products and (len(set(cfg.products)) != len(cfg.products) or len(cfg.products) < 2):
         raise ValueError("distinct_products_required")
     covariance = None
@@ -271,23 +373,36 @@ def steady_review(data, solve):
     horizon = request["time_s"]
     times = sorted(set([*request.get("sample_times_s", []), horizon / 2, horizon]))
 
+    def state_tolerance(key):
+        return cfg.coverage_tolerance if key[0] == "surface" else cfg.film_activity_tolerance
+
     def assess(steps, *, linearize=False):
         results = [
             solve(dict(request, initial=s, sample_times_s=times, steps=steps), linearize=linearize)
             for s in starts
         ]
+
+        def state(row):
+            film = row.get("film_activities")
+            if film is None:
+                film = {k: v["activity"] for k, v in row.get("film_boundary", {}).items()}
+            return {("surface", k): v for k, v in row["coverage"].items()} | {
+                ("film", k): v for k, v in film.items()
+            }
+
         for r in results:
+            endpoint = state(r)
             if any(
                 not h["residual_within_tolerance"]
-                or max(abs(v - r["coverage"][k]) for k, v in h["coverage"].items())
-                > cfg.coverage_tolerance
+                or any(abs(v - endpoint[k]) > state_tolerance(k) for k, v in state(h).items())
                 for h in r["history"]
                 if h["time_s"] >= horizon / 2
             ):
                 return results, "unresolved"
-        for k in starts[0]:
-            values = [r["coverage"][k] for r in results]
-            if max(values) - min(values) > cfg.coverage_tolerance:
+        endpoints = list(map(state, results))
+        for k in endpoints[0]:
+            values = [row[k] for row in endpoints]
+            if max(values) - min(values) > state_tolerance(k):
                 return results, "distinct_stationary_candidates"
         return results, "consistent_sampled_endpoints"
 
@@ -331,6 +446,11 @@ def steady_review(data, solve):
     if status == "consistent_sampled_endpoints" and not all(map(resolved, results)):
         review["control_unavailable"] = "net_flux_below_resolution"
         return dict(results[0], steady_review=review)
+    if status == "consistent_sampled_endpoints" and any(
+        row["status"] == "locally_unstable" for row in linearizations
+    ):
+        review["control_unavailable"] = "locally_unstable_stationary_candidate"
+        return dict(results[0], steady_review=review)
 
     if cfg.products and status == "consistent_sampled_endpoints":
         base = production(results[0])
@@ -340,6 +460,7 @@ def steady_review(data, solve):
         review["selectivity"] = dict(zip(cfg.products, (base / base.sum()).tolist(), strict=True))
     if cfg.product and status == "consistent_sampled_endpoints":
         control = {}
+        selectivity_control = {name: {} for name in cfg.products}
         gradients = []
         for i, step in enumerate(request["steps"]):
             values = []
@@ -350,7 +471,7 @@ def steady_review(data, solve):
                     step, forward_barrier_ev=step["forward_barrier_ev"] + sign * cfg.step_ev
                 )
                 try:
-                    perturbed, check = assess(steps)
+                    perturbed, check = assess(steps, linearize=True)
                 except (ValueError, ArithmeticError) as exc:
                     review["control_unavailable"] = "invalid_barrier_perturbation"
                     review["perturbation_failure"] = dict(
@@ -365,28 +486,51 @@ def steady_review(data, solve):
                         "nonpositive_product_rate_or_unresolved_perturbation"
                     )
                     return dict(results[0], steady_review=review)
+                if any(
+                    row["_steady_linearization"]["status"] == "locally_unstable"
+                    for row in perturbed
+                ):
+                    review["control_unavailable"] = "locally_unstable_barrier_perturbation"
+                    review["perturbation_failure"] = dict(
+                        ts=step["ts"], shift_ev=sign * cfg.step_ev
+                    )
+                    return dict(results[0], steady_review=review)
                 values.append(math.log(rate))
-                if covariance is not None:
+                if cfg.products:
                     flow = production(perturbed[0])
                     if min(flow) < 0 or flow.sum() <= 0:
                         review["control_unavailable"] = "invalid_perturbed_products"
                         return dict(results[0], steady_review=review)
                     samples.append(np.concatenate((flow, flow / flow.sum())))
-            if samples:
+            if samples and covariance is not None:
                 gradients.append((samples[1] - samples[0]) / (2 * cfg.step_ev))
-            control[step["ts"]] = (
-                Boltzmann
-                * step["temperature_k"]
-                / elementary_charge
-                * (values[0] - values[1])
-                / (2 * cfg.step_ev)
-            )
+            scale = Boltzmann * step["temperature_k"] / elementary_charge / (2 * cfg.step_ev)
+            control[step["ts"]] = scale * (values[0] - values[1])
+            if samples:
+                for j, name in enumerate(cfg.products, len(cfg.products)):
+                    selectivity_control[name][step["ts"]] = scale * (
+                        math.log(samples[0][j]) - math.log(samples[1][j])
+                    )
         review.update(product=cfg.product, step_ev=cfg.step_ev, degree_of_rate_control=control)
+        if selectivity_control:
+            review["degree_of_selectivity_control"] = selectivity_control
         if gradients:
             jac = np.asarray(gradients).T
-            sigma = np.sqrt(np.maximum(0, np.diag(jac @ covariance @ jac.T)))
+            propagated = jac @ covariance @ jac.T
+            sigma = np.sqrt(np.maximum(0, np.diag(propagated)))
             review["barrier_order"] = list(control)
             review["uncertainty_method"] = "first_order_fixed_state_energies"
+            review["production_selectivity_covariance"] = {
+                "order": [
+                    {"observable": observable, "product": name, "unit": unit}
+                    for observable, unit in (
+                        ("production", "per_reference_site_s"),
+                        ("selectivity", "fraction"),
+                    )
+                    for name in cfg.products
+                ],
+                "matrix": ((propagated + propagated.T) / 2).tolist(),
+            }
             for key, x in zip(
                 ("production_sigma_per_site_s", "selectivity_sigma"),
                 np.split(sigma, 2),

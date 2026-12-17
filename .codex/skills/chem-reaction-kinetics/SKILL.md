@@ -186,9 +186,70 @@ For size sensitivity, set `options.size_study.larger` to successively larger per
 
 For a stiff fixed-reservoir network, use `steady_review` with distinct nonnegative starts, matched site capacities and a horizon long enough to verify the last half of each trajectory. `same_conservation_class` checks additional conserved amounts implied by surface stoichiometry. Each candidate reports the dominant real eigenvalue in the stoichiometrically reachable subspace, in s⁻¹. The stability label applies at interior candidates with a resolved residual. It describes the local linearization, with global uniqueness and attraction basins unassessed. Extend the horizon for unresolved drift and correct the initial amounts when site balance fails. For `potential_response`, both bracketing energy samples need nonnegative forward and reverse barriers. Read `interpolation_bracket_v` to check the interval. A contradictory saddle energy requires corrected evidence before interpolating that interval. The grid alone leaves constant-potential qualification unverified.
 
-When requesting a degree of rate control, inspect `perturbation_failure` if the symmetric barrier probe cannot be evaluated. The unperturbed stationary review remains available. Choose a smaller physically valid step and check finite-difference convergence before reporting sensitivities.
+When requesting a degree of rate control, inspect `perturbation_failure` if the symmetric barrier probe cannot be evaluated. The unperturbed stationary review remains available. Choose a smaller physically valid step and check finite-difference convergence before reporting sensitivities. If the same review declares competing `products`, `degree_of_selectivity_control` gives each product's derivative of log molar net selectivity with respect to lowering the same shared transition-state energy by (k_BT). Positive resolved net fluxes are required at the baseline and both perturbations. A declared barrier covariance propagates locally to the production and selectivity uncertainties.
 
 `residual_resolution_s_inv` reports the floating-point resolution scale implied by gross surface flux. Even exactly cancelling computed fluxes leave a requested tolerance below this scale unresolved. Inspect the original tolerance and the gross forward and reverse rates before interpreting an unresolved steady window or a fit score that uses steady data.
+
+In an open network, use `lateral_interactions` for a quadratic mean-field excess free energy per reference site, `0.5 nᵀ W n`. Enter both directions of each off-diagonal term in the symmetric `interactions_ev_per_amount` matrix. Each coefficient is in eV per change in amount per reference site. The same species energy shift `W n` enters both sides' barriers, and a separate `coverage_barrier` can describe the common saddle shift. Inspect the instantaneous forward and reverse barriers and reaction free energy. A negative instantaneous barrier requires a valid energy model or a narrower condition range. Report any observed multiple stationary states with their starting coverages, conservation classes and local stability.
+
+`film_boundary` optionally couples neutral reservoirs to a well-mixed finite layer. The declared reservoir activity, pressure ratio or ideal-solution concentration ratio gives the bulk activity. To use `ideal_solution`, specify `concentration_mol_L`, `standard_concentration_mol_L` and the evidence, and omit activity and pressure. Supply an independently sourced dimensionless activity for a non-ideal solution. Specify the initial dimensionless layer activity, the first-order exchange constant in s⁻¹ and the number of molecules per reference site per unit activity. The reported `yield_per_site` counts reaction exchange with the surface. `integrated_bulk_influx_per_site` counts bulk influx into the layer, with a separate inventory balance error. Use `film_activity_tolerance` for a film steady review and `film_activity_drift_tolerance` for a steady fit observation. This boundary assumes fixed bulk activity and constant conversion between inventory and activity. A spatial kMC replay requires an independently supplied spatial rate model when either dynamic boundary is active. [CatMAP interaction conventions](https://catmap.readthedocs.io/en/latest/topics/including_adsorbate_adsorbate_interactions.html)
+
+Supply a complete reversible open network for this finite-layer fragment. The example uses the neutral reservoir `CO` and one adsorbed `CO*` species. For an electrochemical condition, also supply its CHE convention or tabulated potential response.
+
+```json mcp=chem_compute_campaign_plan_followups case=film-lateral
+{
+  "task": {
+    "task_id": "finite-film-fixture", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "lateral_interactions": {
+        "model": "quadratic_mean_field",
+        "interactions_ev_per_amount": {"CO*": {"CO*": 0.04}},
+        "evidence": "synthetic coverage energy"
+      },
+      "film_boundary": {
+        "CO": {"initial_activity": 0.2, "exchange_s_inv": 0.5,
+               "amount_per_site_per_activity": 2.0, "evidence": "synthetic film"}
+      }
+    }
+  }
+}
+```
+
+For piecewise constant potential, discover `schema=potential_protocol` with `task_family=microkinetics`. Supply a CHE or tabulated-energy convention and a complete open network. Put durations and optional sample times in each stage in seconds. The protocol carries surface amounts and layer activities through the jump. Each segment's time and yield start at zero, and the top-level yield sums reaction exchange over the protocol. CHE treats potential and optional pH changes as instantaneous input steps. Capacitive current, migration and transient double-layer physics require separate models. On failure inspect the segment index, correct the conditions and rerun.
+
+```json mcp=chem_compute_campaign_plan_followups case=electrochemical-step
+{
+  "task": {
+    "task_id": "che-step-fixture", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "potential_protocol": {
+        "evidence": "synthetic CHE voltage step",
+        "stages": [
+          {"potential_v": 0.08, "duration_s": 0.002, "sample_times_s": [0.0, 0.001]},
+          {"potential_v": -0.06, "duration_s": 0.005, "sample_times_s": [0.0, 0.002]}
+        ]
+      }
+    }
+  }
+}
+```
+
+Discover `schema=condition_sweep` for independent conditions over temperature, potential and pH. Supply complete, referenced species and barrier free energies for each requested temperature. A tabulated potential response remains isothermal. The grid order is temperature, potential, then pH. Every condition starts from the original initial state. A page attempts at most `limit` conditions and reports evaluated and failed counts, with failed rows identified by index and reason. Film summaries retain the final layer activities. Keep the source inputs and reuse `next_cursor` after each page, or request a specific `offset` with `limit=1` and `detail="full"` for evidence. A changed grid invalidates the cursor. Store completed pages externally and resume with the last cursor after interruption. The sweep is a forward prediction, with separate fit and experimental validation requirements.
+
+```json mcp=chem_compute_campaign_plan_followups case=electrochemical-grid
+{
+  "task": {
+    "task_id": "che-grid-fixture", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "condition_sweep": {"potentials_v": [-0.06, 0.0, 0.08], "ph_values": [0.0, 2.0]},
+      "page": {"limit": 2}
+    }
+  }
+}
+```
 
 Supply the species, reservoirs and reaction steps for the energy table when using this potential-response fragment. The stated potential scale and standard state must match the energy data.
 
@@ -300,11 +361,11 @@ Discover the fit document by calling `chem_compute_campaign_plan_followups` dire
 }
 ```
 
-On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.checkpoint` and a sufficient forward-solve budget for the next call. Keep the document and runtime identity matched. A completed checkpoint can be reopened with a different `output.detail`. On `BLOCK`, inspect `caveats` for invalid or missing input. A changed model, observation or incompatible checkpoint calls for a fresh fit and validation.
+On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.checkpoint` and a sufficient forward-solve budget for the next call. Keep the document and runtime identity matched. A completed checkpoint can be reopened with a different `output.detail`. On `BLOCK`, inspect `caveats` for invalid or missing input. A changed model, observation or incompatible checkpoint calls for a fresh fit and validation. Each fit condition can use the finite-layer and quadratic interaction models. The fit optimizes the declared species and saddle energy shifts. Layer and interaction coefficients are condition inputs with their own evidence.
 
 To retain a bounded collection of integrations, set `output.forward_cache_entries` and request a checkpoint. For a revised fit, `output.reuse_forward_cache_only=true` reuses matching solver inputs and starts a new optimizer run. The cache requires a matching runtime and checksum. Clear the cache-only flag when resuming the revised fit's checkpoint. Compare `forward_solves` and `reused_forward_solves` to audit reuse.
 
-For an updated measurement document, pass the previous v4 checkpoint and set `output.reuse_unchanged_fit_units=true`. Changes confined to holdout data preserve training work and refresh affected validation rows. Changes to `settings.sample_replay` also preserve training work. A changed lattice mapping or production window reruns the affected spatial predictions. Changes to training data require a refit and can reuse matching forward integrations. Previous holdout IDs and groups remain reserved for holdout across a chain of revisions. Compare `reused_revision_units` and `forward_solves`. If a revision pauses, pass the newly returned checkpoint with the revised document to resume pending work. If restoration reports a corrupt or incompatible checkpoint, retrieve a verified checkpoint or restart from the document.
+For an updated measurement document, pass the previous v4 checkpoint and set `output.reuse_unchanged_fit_units=true`. Changes confined to holdout data preserve training work and refresh affected validation rows. Changes to `settings.sample_replay` also preserve training work. A changed lattice mapping or production window reruns the affected spatial predictions. Changes to training data require a refit and can reuse matching forward integrations. Previous holdout IDs and groups remain reserved for holdout across a chain of revisions. Compare `reused_revision_units` and `forward_solves`. If a revision pauses, pass the newly returned checkpoint with the revised document to resume pending work. If restoration reports a corrupt or incompatible checkpoint, retrieve a verified checkpoint or restart from the document. Replay applicability compares marginal ranges of the initial amounts, pool capacities, lateral and saddle-interaction coefficients and layer parameters alongside temperature, activity, potential, pH and observation time. A missing coordinate leaves its support unassessed. Check joint support and model validity separately.
 
 For research provide independently sourced holdout groups, a consistent network and energy standard state, each condition's temperature and reservoir activity or pressure standard, and both potential references and pH for CHE. Keep the exact observation order in a symmetric positive definite `observation_correlation` with a unit diagonal. The matrix describes standardized errors in the declared linear or natural-log spaces within a condition. State the TOF denominator and sampling window. Check provenance, `independent_validation`, `sensitivity`, parameter bounds, and `profiles`. A lower objective found in a profile requires reconsidering the main fit before replay. Read pointwise coverage and complete-condition joint checks under `holdout_interval_check` as diagnostics under the declared error model. A training-only example leaves independent validation absent and scientific qualification `not_assessed`.
 

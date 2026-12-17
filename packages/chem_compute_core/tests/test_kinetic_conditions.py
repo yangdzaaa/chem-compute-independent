@@ -1,6 +1,15 @@
+import json
 import math
+import time
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from tracemalloc import get_traced_memory
+from tracemalloc import start as start_tracing
+from tracemalloc import stop as stop_tracing
 
 import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from scipy.constants import Boltzmann, Planck, elementary_charge
 from test_campaign_handoffs import plan
 from test_open_kinetics import competition
 
@@ -87,6 +96,305 @@ def test_multistart():
     assert check(data)["steady_review"]["status"] == "unresolved"
 
 
+CAMPAIGN = "chem_compute_campaign_plan_followups"
+
+
+def _discover_mkm(process, schema):
+    initialize_mcp(process)
+    assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+    listing = call_mcp_tool(
+        process,
+        "chem_compute_list_tools",
+        dict(server="chem-compute", tool=CAMPAIGN, detail="full"),
+        3,
+    )
+    assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
+    return call_mcp_tool(
+        process,
+        CAMPAIGN,
+        {"task": {"task_family": "microkinetics", "schema": schema}},
+        4,
+    )["schema"]
+
+
+def _adsorption_exact(initial, voltage, ph, temperature, duration):
+    kt = Boltzmann * temperature / elementary_charge
+    delta = voltage + kt * math.log(10) * ph
+    prefactor = Boltzmann * temperature / Planck
+    forward = prefactor * math.exp(-(0.65 + 0.5 * delta) / kt)
+    reverse = prefactor * math.exp(-(0.65 - 0.5 * delta) / kt)
+    equilibrium = forward / (forward + reverse)
+    return equilibrium + (initial - equilibrium) * math.exp(-(forward + reverse) * duration)
+
+
+def test_stdio_potential_step_continuity_and_recovery():
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-step")
+    data = redox()
+    del data["time_s"]
+    data["che"]["potential_range_v"] = [-0.2, 0.2]
+    data.update(args["task"]["handoff"])
+    args["task"]["handoff"] = data
+    process = start_mcp_server("compute")
+    try:
+        schema = _discover_mkm(process, "potential_protocol")
+        assert "potential_protocol" in schema["required"]
+        reply = call_mcp_tool(process, CAMPAIGN, args, 5)
+        out = reply["required_followups"][0]
+        first, second = out["segments"]
+        a = first["prediction"]["coverage"]["H*"]
+        assert a == pytest.approx(_adsorption_exact(0.0, 0.08, 0.0, 300.0, 0.002))
+        assert second["start_s"] == first["end_s"] == 0.002
+        assert second["prediction"]["history"][0]["coverage"]["H*"] == pytest.approx(a)
+        b = second["prediction"]["coverage"]["H*"]
+        assert b == pytest.approx(_adsorption_exact(a, -0.06, 0.0, 300.0, 0.005))
+        assert out["yield_per_site"] == pytest.approx({"H+": -b, "e": -b})
+        data["potential_protocol"]["stages"][1]["potential_v"] = 1.0
+        failed = call_mcp_tool(process, CAMPAIGN, args, 6)
+        assert failed["status"] == "BLOCK"
+        assert "potential_range_requires" in repr(failed["caveats"])
+        data["potential_protocol"]["stages"][1]["potential_v"] = -0.06
+        assert call_mcp_tool(process, CAMPAIGN, args, 7)["required_followups"][0] == out
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_stdio_electrochemical_sweep_temperature_failure_and_restart():
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-grid")
+    data = redox()
+    data.update(args["task"]["handoff"])
+    args["task"]["handoff"] = data
+    data["time_s"] = 0.01
+    data["che"]["potential_range_v"] = [-0.065, 0.05]
+    data["che"]["potential_v"] = 0.0
+    data["condition_sweep"]["temperatures"] = [
+        dict(
+            temperature_k=t,
+            species_g_ev={name: 0.0 for name in data["species"]},
+            forward_barriers_ev={"tsC": 0.65},
+            evidence=f"analytic {t:g} K",
+        )
+        for t in (290.0, 320.0)
+    ]
+    process = start_mcp_server("compute")
+    try:
+        assert "condition_sweep" in _discover_mkm(process, "condition_sweep")["required"]
+        first = call_mcp_tool(process, CAMPAIGN, args, 5)["required_followups"][0]
+        assert first["total_conditions"] == 12 and first["attempted_conditions"] == 2
+        assert first["evaluated_conditions"] == 2 and first["failed_conditions"] == 0
+        assert [row["index"] for row in first["conditions"]] == [0, 1]
+        for row in first["conditions"]:
+            expected = _adsorption_exact(0.0, row["potential_v"], row["ph"], 290.0, 0.01)
+            assert row["prediction"]["coverage"]["H*"] == pytest.approx(expected)
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        data["page"] = dict(limit=6, cursor=first["next_cursor"])
+        continued = call_mcp_tool(process, CAMPAIGN, args, 5)["required_followups"][0]
+        assert [row["index"] for row in continued["conditions"]] == list(range(2, 8))
+        assert continued["evaluated_conditions"] == 4 and continued["failed_conditions"] == 2
+        assert [row["index"] for row in continued["conditions"] if row["status"] == "failed"] == [
+            4,
+            5,
+        ]
+        assert continued["conditions"][-1]["temperature_k"] == 320.0
+        data["che"]["potential_range_v"][1] = 0.09
+        stale = call_mcp_tool(process, CAMPAIGN, args, 6)
+        assert stale["status"] == "BLOCK"
+        assert "cursor_does_not_match_input_grid" in repr(stale["caveats"])
+        data["page"] = dict(offset=4, limit=1, detail="full")
+        recovered = call_mcp_tool(process, CAMPAIGN, args, 7)["required_followups"][0]
+        row = recovered["conditions"][0]
+        assert row["status"] == "evaluated"
+        assert row["prediction"]["che"]["potential_v"] == 0.08
+
+        data["condition_sweep"] = dict(
+            potentials_v=[0.0005 * i for i in range(101)],
+            ph_values=[0.01 * i for i in range(100)],
+        )
+        data["page"] = dict(offset=10_097, limit=2)
+        late = call_mcp_tool(process, CAMPAIGN, args, 8)["required_followups"][0]
+        assert late["total_conditions"] == 10_100
+        assert [row["status"] for row in late["conditions"]] == ["evaluated", "evaluated"]
+        for sample in late["conditions"]:
+            value = _adsorption_exact(0.0, sample["potential_v"], sample["ph"], 300.0, 0.01)
+            assert sample["prediction"]["coverage"]["H*"] == pytest.approx(value)
+        data["page"] = dict(limit=2, cursor=dict(late["next_cursor"], offset=10_098))
+        damaged = call_mcp_tool(process, CAMPAIGN, args, 9)
+        assert "cursor_position_corrupted" in repr(damaged["caveats"])
+        data["page"]["cursor"] = late["next_cursor"]
+        last = call_mcp_tool(process, CAMPAIGN, args, 10)["required_followups"][0]
+        assert last["attempted_conditions"] == 1 and last["next_cursor"] is None
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_sweep_materializes_only_requested_slice_with_over_ten_thousand_conditions():
+    from chem_compute_campaign.kinetic_sweep import condition_sweep
+
+    data = redox()
+    data["condition_sweep"] = dict(
+        potentials_v=[0.001 * x for x in range(101)],
+        ph_values=[0.1 * x for x in range(100)],
+    )
+    data["page"] = dict(offset=10_097, limit=2, detail="summary")
+    calls = []
+
+    def count(document):
+        calls.append((document["che"]["potential_v"], document["che"]["ph"]))
+        return dict(
+            coverage={},
+            reservoir_production_per_site_s={},
+            residual_s_inv=0.0,
+            residual_resolution_s_inv=1e-14,
+            residual_within_tolerance=True,
+            steady_window="not_evaluated",
+        )
+
+    result = condition_sweep(data, count)
+    assert result["total_conditions"] == 10_100
+    assert result["attempted_conditions"] == 2
+    assert calls == [(0.1, 0.1 * 97), (0.1, 0.1 * 98)]
+    assert result["next_cursor"]["offset"] == 10_099
+    data["page"] = dict(cursor=result["next_cursor"], limit=8)
+    result = condition_sweep(data, count)
+    assert result["attempted_conditions"] == 1 and result["next_cursor"] is None
+    assert len(calls) == 3
+
+
+def test_stdio_large_sweep_two_readers_and_summary_detail_equivalence(tmp_path):
+    arguments = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-grid")
+    data = redox(voltage=0.0)
+    data.update(arguments["task"]["handoff"])
+    arguments["task"]["handoff"] = data
+    data["time_s"] = 0.004
+    data["condition_sweep"] = dict(
+        potentials_v=[i * 0.0005 for i in range(101)],
+        ph_values=[i * 0.01 for i in range(100)],
+    )
+    data["page"] = dict(offset=10_000, limit=2)
+    original = deepcopy(arguments)
+
+    def reader(index):
+        root = tmp_path / str(index)
+        root.mkdir()
+        project, evidence = root / "project", root / "evidence"
+        project.mkdir()
+        evidence.mkdir()
+        process = start_mcp_server(
+            "compute",
+            env_overrides={
+                "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+            },
+        )
+        own = deepcopy(arguments)
+        durations = {}
+        try:
+            _discover_mkm(process, "condition_sweep")
+            for number, label in enumerate(("cold", "repeat"), 5):
+                started = time.perf_counter()
+                result = call_mcp_tool(process, CAMPAIGN, own, number)["required_followups"][0]
+                durations[label] = time.perf_counter() - started
+                if label == "cold":
+                    cold = result
+                else:
+                    assert result == cold
+            assert result["total_conditions"] == 10_100
+            own["task"]["handoff"]["page"] = dict(offset=10_000, limit=1, detail="full")
+            full = call_mcp_tool(process, CAMPAIGN, own, 7)["required_followups"][0]
+            for name, value in cold["conditions"][0]["prediction"].items():
+                assert full["conditions"][0]["prediction"][name] == value
+            assert len(json.dumps(full)) > len(json.dumps(cold))
+            own["task"]["handoff"]["page"] = dict(cursor=cold["next_cursor"], limit=2)
+            resumed = call_mcp_tool(process, CAMPAIGN, own, 8)["required_followups"][0]
+            assert [row["index"] for row in resumed["conditions"]] == [10_002, 10_003]
+            own["task"]["handoff"]["che"]["potential_reference_v"] = 0.01
+            rejected = call_mcp_tool(process, CAMPAIGN, own, 9)
+            assert rejected["status"] == "BLOCK"
+            assert "cursor_does_not_match_input_grid" in repr(rejected["caveats"])
+            return cold, {
+                "reader": index,
+                "seconds": durations,
+                "argument_bytes": len(json.dumps(arguments).encode()),
+                "summary_bytes": len(json.dumps(cold).encode()),
+                "full_one_condition_bytes": len(json.dumps(full).encode()),
+            }
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(reader, range(2)))
+    assert arguments == original
+    assert results[0][0] == results[1][0]
+    print(json.dumps({"synthetic_grid_conditions": 10_100, "readers": [row[1] for row in results]}))
+
+
+def test_sweep_memory_is_independent_of_cartesian_product_size():
+    from chem_compute_campaign.kinetic_sweep import condition_sweep
+
+    data = redox(voltage=0.0)
+    data["condition_sweep"] = dict(
+        potentials_v=[i * 0.0005 for i in range(101)], ph_values=[i * 0.01 for i in range(100)]
+    )
+    data["page"] = dict(offset=10_000, limit=1)
+    seen = []
+
+    def evaluate(document):
+        seen.append(document["che"]["potential_v"])
+        return dict(
+            coverage={},
+            reservoir_production_per_site_s={},
+            residual_s_inv=0.0,
+            residual_resolution_s_inv=1e-14,
+            residual_within_tolerance=True,
+            steady_window="not_evaluated",
+        )
+
+    condition_sweep(data, evaluate)
+    seen.clear()
+    start_tracing()
+    try:
+        started = time.perf_counter()
+        result = condition_sweep(data, evaluate)
+        elapsed = time.perf_counter() - started
+        _, peak = get_traced_memory()
+    finally:
+        stop_tracing()
+    assert result["total_conditions"] == 10_100 and seen == [0.05]
+    assert peak < 2_000_000
+    print(
+        json.dumps(
+            {
+                "grid_conditions": 10_100,
+                "page_limit": 1,
+                "peak_python_bytes": peak,
+                "page_preparation_seconds": elapsed,
+            }
+        )
+    )
+
+
+def test_potential_protocol_rejects_late_invalid_times_before_integration():
+    from chem_compute_campaign.kinetic_conditions import potential_protocol
+
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-step")
+    data = redox()
+    del data["time_s"]
+    data.update(args["task"]["handoff"])
+    data["potential_protocol"]["stages"][-1]["sample_times_s"] = [0.0, 0.1]
+    calls = []
+    with pytest.raises(ValueError, match="ordered_sample_times_within_duration"):
+        potential_protocol(data, lambda request: calls.append(request))
+    assert calls == []
+
+
 def test_control(competition):
     data = competition
     data["species"]["out"] = dict(data["species"]["CO"], pressure_bar=0.0)
@@ -117,6 +425,43 @@ def test_double_count():
     data = redox()
     data["species"]["H+"]["activity"] = 0.1
     assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+def test_competing_products_selectivity_control_and_covariance(competition):
+    data = competition
+    data["steps"] = data["steps"][:1]
+    for name, barrier in (("B", 0.76), ("C", 0.79)):
+        data["species"][name] = dict(data["species"]["CO"], pressure_bar=0.0)
+        data["steps"].append(
+            dict(
+                data["steps"][0],
+                reactants={"CO*": 1},
+                products={name: 1, "*": 1},
+                ts=name,
+                forward_barrier_ev=barrier,
+            )
+        )
+    data["steady_review"] = dict(
+        initials=[{"*": 0.0, "CO*": 1.0, "N2*": 0.0}],
+        coverage_tolerance=1e-7,
+        product="B",
+        products=["B", "C"],
+        step_ev=1e-5,
+        barrier_covariance_ev2=[[1e-6, 0, 0], [0, 2e-6, 1e-6], [0, 1e-6, 2e-6]],
+    )
+    data["time_s"] = 150.0
+    result = check(data)["steady_review"]
+    kt = Boltzmann * 300 / elementary_charge
+    b_fraction = 1 / (1 + math.exp(-0.03 / kt))
+    assert result["selectivity"]["B"] == pytest.approx(b_fraction)
+    control = result["degree_of_selectivity_control"]
+    assert control["B"] == pytest.approx(
+        {"tsC": 0, "B": 1 - b_fraction, "C": b_fraction - 1}, abs=1e-8
+    )
+    assert control["C"]["B"] == pytest.approx(-b_fraction, abs=1e-8)
+    joint = result["production_selectivity_covariance"]
+    assert [row["product"] for row in joint["order"]] == ["B", "C", "B", "C"]
+    assert joint["matrix"][2][3] == pytest.approx(-(result["selectivity_sigma"]["B"] ** 2))
 
 
 def test_distinct(competition):

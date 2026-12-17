@@ -1,6 +1,9 @@
 import math
 
 import pytest
+from scipy.constants import Boltzmann, Planck, elementary_charge
+from scipy.integrate import solve_ivp
+from scipy.optimize import brentq
 from test_campaign_handoffs import plan
 
 
@@ -77,6 +80,28 @@ def test_first_order_limit(competition):
     assert not result["residual_within_tolerance"]
 
 
+def test_ideal_solution_uses_declared_standard_state_and_replays(competition):
+    from chem_compute_campaign.open_kinetics import open_transient, resolved_open_network
+
+    reference = run(competition)
+    feed = competition["species"]["CO"]
+    del feed["pressure_bar"], feed["standard_pressure_bar"]
+    feed["ideal_solution"] = dict(
+        concentration_mol_L=0.4,
+        standard_concentration_mol_L=0.2,
+        evidence="synthetic matching activity",
+    )
+    solved = run(competition)
+    assert solved["reservoir_activities"]["CO"] == 2.0
+    assert solved["species"]["CO"]["ideal_solution"] == feed["ideal_solution"]
+    assert solved["coverage"] == reference["coverage"]
+    resolved = resolved_open_network(solved)
+    assert resolved["species"]["CO"]["ideal_solution"] == feed["ideal_solution"]
+    assert open_transient(resolved)["coverage"] == solved["coverage"]
+    feed["activity"] = 2.0
+    assert "exclusive_concentration" in repr(plan(competition, "microkinetics")["caveats"])
+
+
 def test_coverage_barrier_preserves_detailed_balance(competition):
     competition["species"]["CO*"]["g_ev"] = 0.02
     competition["time_s"] = 100.0
@@ -99,6 +124,206 @@ def test_coverage_barrier_preserves_detailed_balance(competition):
     ] == pytest.approx(math.exp(-0.02 / (8.617333262e-5 * 300)))
     model["reference_amount_per_site"]["CO*"] = 1.1
     assert plan(competition, "microkinetics")["status"] == "BLOCK"
+
+
+def test_symmetric_lateral_interaction_changes_equilibrium_but_preserves_reversibility(competition):
+    competition["species"]["CO*"]["g_ev"] = 0.02
+    competition["species"]["N2*"]["g_ev"] = 0.01
+    competition["time_s"] = 150.0
+    base = run(competition)
+    competition["lateral_interactions"] = {
+        "model": "quadratic_mean_field",
+        "interactions_ev_per_amount": {
+            "CO*": {"CO*": 0.04, "N2*": 0.02},
+            "N2*": {"CO*": 0.02, "N2*": 0.03},
+        },
+        "evidence": "synthetic symmetric pair interaction",
+    }
+    interacting = run(competition)
+    assert interacting["coverage"] != pytest.approx(base["coverage"])
+    assert interacting["pool_totals"]["M"] == pytest.approx(1.0)
+    for row in interacting["rates"]:
+        assert row["instantaneous_forward_s_inv"] / row[
+            "instantaneous_reverse_s_inv"
+        ] == pytest.approx(math.exp(-(row["instantaneous_reaction_ev"]) / (8.617333262e-5 * 300)))
+
+
+def test_film_boundary_tracks_near_surface_activity_and_inventory(competition):
+    competition["species"]["CO"]["activity"] = 3.0
+    competition["species"]["CO"].pop("pressure_bar")
+    competition["species"]["CO"].pop("standard_pressure_bar")
+    competition["film_boundary"] = {
+        "CO": {
+            "initial_activity": 0.2,
+            "exchange_s_inv": 0.5,
+            "amount_per_site_per_activity": 2.0,
+            "evidence": "synthetic finite film",
+        }
+    }
+    result = run(competition)
+    assert "film_boundary" in result
+    film = result["film_boundary"]["CO"]
+    assert 0.2 < film["activity"] < 3.0
+    assert abs(film["inventory_balance_error_per_site"]) < 1e-8
+    assert result["pool_totals"]["M"] == pytest.approx(1.0)
+
+
+def test_stdio_interacting_film_against_independent_radau(competition):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_campaign_plan_followups"
+    arguments = skill_example("chem-reaction-kinetics", tool, case="film-lateral")
+    competition.update(arguments["task"]["handoff"])
+    competition["steps"] = competition["steps"][:1]
+    competition["time_s"] = 1.25
+    competition["sample_times_s"] = [0.0, 0.4, 1.25]
+    arguments["task"]["handoff"] = competition
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        listing = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=tool, detail="full"),
+            3,
+        )
+        assert listing["tools"][0]["inputSchema"]
+        result = call_mcp_tool(process, tool, arguments, 4)["required_followups"][0]
+        matrix = competition["lateral_interactions"]["interactions_ev_per_amount"]
+        matrix["CO*"]["N2*"] = 0.01
+        assert "symmetric_free_energy_matrix" in repr(
+            call_mcp_tool(process, tool, arguments, 5)["caveats"]
+        )
+        del matrix["CO*"]["N2*"]
+        assert call_mcp_tool(process, tool, arguments, 6)["required_followups"][0] == result
+        competition.update(condition_sweep={}, page=dict(limit=1))
+        summary = call_mcp_tool(process, tool, arguments, 7)["required_followups"][0]
+        assert summary["evaluated_conditions"] == 1 and summary["failed_conditions"] == 0
+        assert summary["scientific_qualification"] == "not_evaluated"
+        compact = summary["conditions"][0]["prediction"]
+        assert compact["film_activities"] == {"CO": result["film_boundary"]["CO"]["activity"]}
+        competition["page"]["detail"] = "full"
+        detail = call_mcp_tool(process, tool, arguments, 8)["required_followups"][0]
+        assert detail["conditions"][0]["prediction"] == result
+        del competition["condition_sweep"], competition["page"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+    kt = Boltzmann * 300 / elementary_charge
+    rate = Boltzmann * 300 / Planck * math.exp(-0.76 / kt)
+
+    def equation(_time, state):
+        adsorbed, layer, _bulk_in = state
+        exchange = rate * (layer / 2 * (1 - adsorbed) - math.exp(0.04 * adsorbed / kt) * adsorbed)
+        replenish = 0.5 * (4 - layer)
+        return exchange, replenish - exchange, replenish
+
+    reference = solve_ivp(
+        equation,
+        (0, 1.25),
+        [0, 0.4, 0],
+        t_eval=[0.0, 0.4, 1.25],
+        method="Radau",
+        rtol=1e-12,
+        atol=1e-14,
+    )
+    assert reference.success
+    for row, (coverage, inventory, influx) in zip(result["history"], reference.y.T, strict=True):
+        assert row["coverage"]["CO*"] == pytest.approx(coverage, abs=5e-10)
+        assert row["film_activities"]["CO"] == pytest.approx(inventory / 2, abs=5e-10)
+        assert row["yield_per_site"]["CO"] == pytest.approx(-coverage, abs=5e-10)
+        assert inventory + coverage == pytest.approx(0.4 + influx, abs=5e-10)
+    film = result["film_boundary"]["CO"]
+    assert film["integrated_bulk_influx_per_site"] == pytest.approx(reference.y[2, -1], abs=5e-10)
+
+
+def test_attractive_interaction_finds_two_stationary_branches_in_same_class(competition):
+    gas = competition["species"]["CO"]
+    gas["pressure_bar"] = 1.0
+    competition["steps"] = competition["steps"][:1]
+    competition["species"]["CO*"]["g_ev"] = 0.09
+    competition["lateral_interactions"] = {
+        "model": "quadratic_mean_field",
+        "interactions_ev_per_amount": {"CO*": {"CO*": -0.18}},
+        "evidence": "synthetic bistable case",
+    }
+    competition["time_s"] = 1200.0
+    competition["steady_review"] = dict(
+        initials=[{"*": 0.0, "CO*": 1.0, "N2*": 0.0}], coverage_tolerance=1e-6
+    )
+    review = run(competition)["steady_review"]
+    assert review["status"] == "distinct_stationary_candidates"
+    assert review["same_conservation_class"]
+    assert not review["uniqueness_proven"]
+    kt = Boltzmann * 300 / elementary_charge
+
+    def affinity(coverage):
+        return math.log(coverage / (1 - coverage)) + (0.09 - 0.18 * coverage) / kt
+
+    low = brentq(affinity, 1e-6, 0.3)
+    expected = [low, 1 - low]
+    for row, root in zip(review["starts"], expected, strict=True):
+        assert row["coverage"]["CO*"] == pytest.approx(root, abs=1e-8)
+        assert row["stability"]["status"] == "locally_attracting"
+
+
+def test_bridge_adsorbate_closes_two_site_pools_with_finite_liquid(competition):
+    data = competition
+    data["pools"] = {"M": 0.8, "Q": 0.35}
+    data["initial"] = {"*": 0.8, "Q*": 0.35, "CO*": 0.0}
+    del data["species"]["N2*"], data["species"]["N2"]
+    data["species"]["Q*"] = dict(data["species"]["*"], sites={"Q": 1})
+    data["species"]["CO*"]["sites"]["Q"] = 1
+    data["steps"] = data["steps"][:1]
+    data["steps"][0]["reactants"]["Q*"] = 1
+    data["time_s"] = 1.0
+    data["film_boundary"] = {
+        "CO": dict(
+            initial_activity=0.1,
+            exchange_s_inv=0.4,
+            amount_per_site_per_activity=0.6,
+            evidence="synthetic layer",
+        ),
+    }
+    data["lateral_interactions"] = {
+        "model": "quadratic_mean_field",
+        "interactions_ev_per_amount": {"CO*": {"CO*": 0.06}},
+        "evidence": "synthetic cross-pool adsorbate",
+    }
+    out = run(data)
+    kt = Boltzmann * 300 / elementary_charge
+    rate = Boltzmann * 300 / Planck * math.exp(-0.76 / kt)
+
+    def rhs(_time, state):
+        x, liquid = state
+        flux = rate * (liquid / 0.6 * (0.8 - x) * (0.35 - x) - math.exp(0.06 * x / kt) * x)
+        return flux, 0.4 * (1.2 - liquid) - flux
+
+    reference = solve_ivp(rhs, (0.0, 1.0), [0.0, 0.06], method="Radau", rtol=1e-12, atol=1e-14)
+    assert reference.success
+    assert out["pool_totals"] == pytest.approx(data["pools"])
+    assert out["coverage"]["CO*"] == pytest.approx(reference.y[0, -1], abs=3e-10)
+    assert out["film_boundary"]["CO"]["inventory_per_site"] == pytest.approx(
+        reference.y[1, -1], abs=3e-10
+    )
+    assert out["integrated_balance_error"]["elements_per_site"] == pytest.approx(
+        {"C": 0.0, "O": 0.0}, abs=1e-11
+    )
+
+
+def test_dynamic_network_is_not_silently_replayed_to_spatial_bridge(competition):
+    competition["lateral_interactions"] = {
+        "model": "quadratic_mean_field",
+        "interactions_ev_per_amount": {"CO*": {"CO*": 0.01}, "N2*": {"N2*": 0.01}},
+        "evidence": "synthetic",
+    }
+    result = run(competition)
+    with pytest.raises(ValueError, match="dynamic_interactions_or_film"):
+        from chem_compute_campaign.open_kinetics import resolved_open_network
+
+        resolved_open_network(result)
 
 
 def test_exactly_cancelled_fast_flux_withholds_unresolved_steady_claim(competition):
