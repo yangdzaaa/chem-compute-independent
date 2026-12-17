@@ -482,7 +482,9 @@ def _append_catalog_warning(returned_result: Any, authority_receipt: Any) -> Non
 def _save_task_event_locked(arguments: JsonDict, *, action: str, result: JsonDict) -> str:
     directory, project = tasks.task_directory(arguments)
     directory.mkdir(parents=True, exist_ok=True)
-    previous = tasks.latest_task(arguments) or {}
+    authority = tasks.read_task_authority(arguments)
+    previous_payload = authority["payload"] if authority is not None else None
+    previous = tasks._latest_from_payload(arguments, directory, project, previous_payload) or {}
     returned_result = result
     result = _event_result(result, previous)
     prepared_inputs = _has_prepared_inputs(action, arguments, result)
@@ -520,10 +522,11 @@ def _save_task_event_locked(arguments: JsonDict, *, action: str, result: JsonDic
         )
     meaningful = _history_values(record, previous, arguments, result, action=action, thread_id=thread_id)
     # A first database event is self-contained, including an imported legacy task.
-    old = previous if (tasks.read_task_authority(arguments) or {}).get("payload", {}).get("record") else {}
+    old = previous if (previous_payload or {}).get("record") else {}
     receipt = tasks._persist_task_authority(
         arguments, record, retain_history=meaningful,
         history_payload=task_event(record, old) if meaningful else None,
+        authority_snapshot=authority,
     )
     _append_catalog_warning(returned_result, receipt)
     if record.get("objective_ref") and receipt.get("status") != "superseded":

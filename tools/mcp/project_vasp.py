@@ -10,6 +10,11 @@ import re
 from functools import wraps
 from pathlib import Path, PurePosixPath
 
+from chem_compute_ops.project_task_actions import (
+    SLURM_ALLOCATION_ID,
+    scheduler_accounting_format,
+    scheduler_accounting_metadata,
+)
 from chem_compute_vasp.incar_annotations import (
     missing_task_parameter_reasons,
     render_annotated_incar,
@@ -553,7 +558,7 @@ def verify_project_scheduler_job(
     arguments, executor, *, project, input_hashes=None, scheduler_workdir=None
 ):
     job = str(arguments.get("job_id") or "")
-    if not re.fullmatch(r"\d+(?:_\d+)?", job):
+    if not SLURM_ALLOCATION_ID.fullmatch(job):
         raise ValueError("concrete_job_id_required")
     workdir = str(arguments.get("remote_workdir") or "")
     scheduler_workdir = str(scheduler_workdir or workdir)
@@ -562,6 +567,8 @@ def verify_project_scheduler_job(
     command = "\n".join(
         [
             "set -euo pipefail",
+            "export LC_ALL=C",
+            "unset SLURM_CLUSTERS",
             f"root=$(readlink -f -- {quote_linux(root)})",
             f"path=$(readlink -f -- {quote_linux(workdir)})",
             f"scheduler_path=$(readlink -f -- {quote_linux(scheduler_workdir)})",
@@ -569,10 +576,17 @@ def verify_project_scheduler_job(
             'case "$path" in "$root"/*) ;; *) exit 64;; esac',
             'test -d "$scheduler_path"',
             'case "$scheduler_path" in "$root"/*) ;; *) exit 64;; esac',
-            f"if ! rows=$(squeue --local --noheader --array --jobs={job} --format='%i|%u|%Z|%T|%V'); then rows=''; fi",
+            f"if ! rows=$(squeue --local --noheader --array --jobs={job} --format='%i|%u|%Z|%T|%V|%F|%K' 2>&1); then",
+            '  if [[ "$rows" == *"Invalid job id specified"* ]]; then rows="";',
+            '  else printf "%s\\n" "$rows" >&2; exit 65; fi',
+            "fi",
             "source=squeue",
-            f'if test -z "$rows"; then source=sacct; rows=$(sacct -n -P -j {job} --local --duplicates '
-            '--format=JobID%64,User%128,WorkDir%4096,State%32,ExitCode,Submit%32); fi',
+            'if test -z "$rows"; then',
+            'source=sacct',
+            scheduler_accounting_format("JobID%64,User%128,WorkDir%4096,State%32,ExitCode,Submit%32"),
+            'printf "ACCOUNT_FIELDS=%s\n" "$account_fields"',
+            f'rows=$(sacct -n -P -j {job} --local --duplicates --format="$account_fields")',
+            "fi",
             'printf "OWNER=%s\\nWORKDIR=%s\\nSCHEDULER_WORKDIR=%s\\nSOURCE=%s\\n%s\\n" "$(id -un)" "$path" "$scheduler_path" "$source" "$rows"',
             *(
                 f'file="$path"/{quote_linux(name)}; '
@@ -599,7 +613,16 @@ def verify_project_scheduler_job(
         (line[18:] for line in lines if line.startswith("SCHEDULER_WORKDIR=")), None
     )
     source = next((line[7:] for line in lines if line.startswith("SOURCE=")), None)
-    matches = [line.rstrip("|").split("|") for line in lines if line.split("|")[0] == job]
+    matches = [line.split("|") for line in lines if line.split("|")[0] == job]
+    columns = next((line.removeprefix("ACCOUNT_FIELDS=") for line in lines
+                    if line.startswith("ACCOUNT_FIELDS=")), "")
+    if source == "sacct" and columns:
+        counts = {len(columns.split(","))}
+    elif source == "sacct":
+        matches = [row[:-1] if row[-1] == "" else row for row in matches]
+        counts = {4, 5, 6}
+    else:
+        counts = {4, 5, 7}
     if (
         observed.get("status") != "completed"
         or observed.get("stdout_truncated")
@@ -609,7 +632,7 @@ def verify_project_scheduler_job(
         or not observed_scheduler_workdir
         or observed_scheduler_workdir != scheduler_workdir
         or len(matches) != 1
-        or len(matches[0]) not in ({4, 5, 6} if source == "sacct" else {4, 5})
+        or len(matches[0]) not in counts
         or matches[0][1:3] != [owner, observed_scheduler_workdir]
     ):
         return {
@@ -634,6 +657,18 @@ def verify_project_scheduler_job(
     row = matches[0]
     submit_time_index = 5 if source == "sacct" else 4
     submit_time = row[submit_time_index] if len(row) > submit_time_index else None
+    identity_metadata = scheduler_accounting_metadata(columns, row[1:])
+    if "_" in job:
+        array_job, array_task = job.split("_", 1)
+        if source == "squeue" and len(row) == 7 and row[5:] != [array_job, array_task]:
+            return {"status": "blocked", "blockers": ["array_job_identity_mismatch"]}
+        identity_metadata.update(array_job_id=array_job, array_task_id=array_task)
+    if "+" in job:
+        het_job, offset = job.split("+", 1)
+        if (identity_metadata.get("het_job_id", het_job) != het_job
+                or identity_metadata.get("het_job_offset", offset) != offset):
+            return {"status": "blocked", "blockers": ["heterogeneous_job_identity_mismatch"]}
+        identity_metadata.update(het_job_id=het_job, het_job_offset=offset)
     return {
         "status": "verified",
         "job_id": job,
@@ -650,6 +685,7 @@ def verify_project_scheduler_job(
                 r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", submit_time
             ) else {}),
             "history_is_authorization": False,
+            **identity_metadata,
         },
         "scheduler_state": matches[0][3],
         **({"scheduler_exit_code": row[4]} if source == "sacct" and len(row) >= 5 else {}),
@@ -753,6 +789,18 @@ class _ProjectVaspActions:
         )
         if result["status"] != "verified":
             return result
+        if existing and existing.get("job_ids"):
+            previous_identity = existing.get("scheduler_identity") or existing.get("historical_job") or {}
+            observed_identity = result["job_identity"]
+            conflicts = [
+                field for field in ("owner", "submit_time", "cluster", "sluid", "original_sluid")
+                if previous_identity.get(field) and observed_identity.get(field)
+                and previous_identity[field] != observed_identity[field]
+            ]
+            if conflicts:
+                return {"status": "blocked", "blockers": ["adoption_scheduler_identity_conflict"],
+                        "job_id": result["job_id"], "identity_conflicts": conflicts,
+                        "next_action": "reconcile", "side_effects_executed": False}
         result["status"] = "adopted"
         if existing:
             result["submission_uncertain"] = False

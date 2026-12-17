@@ -128,8 +128,12 @@ class PostgresqlDurableStateStore:
         self, scope: str, *, entity_prefix: str, payload_equals: dict[str, str] | None = None,
         before: tuple[str, str] | None = None, limit: int = 100,
         entity_ids: list[str] | None = None,
+        include_total: bool = True,
     ) -> tuple[list[DurableStateRecord], int]:
-        """Filter current state before reading a recent, bounded keyset page."""
+        """Filter current state before reading a recent, bounded keyset page.
+
+        With include_total=False, the count describes returned rows only.
+        """
         _validate_recent_page(scope, entity_prefix, payload_equals, before, limit)
         conditions = ["scope = %s", "left(entity_id, length(%s)) = %s"]
         parameters: list[object] = [scope, entity_prefix, entity_prefix]
@@ -142,11 +146,12 @@ class PostgresqlDurableStateStore:
             conditions.append("payload_json::jsonb ->> %s = %s")
             parameters.extend([field, value])
         filters = " and ".join(conditions)
-        total_row = self._fetchone(
-            f"select count(*) from {self.schema}.durable_state_records where " + filters,
-            tuple(parameters),
-        )
-        total = total_row[0] if total_row else 0
+        if include_total:
+            total_row = self._fetchone(
+                f"select count(*) from {self.schema}.durable_state_records where " + filters,
+                tuple(parameters),
+            )
+            total = int(total_row[0]) if total_row else 0
         if before:
             filters += " and (recorded_at < %s or (recorded_at = %s and entity_id < %s))"
             parameters.extend([before[0], before[0], before[1]])
@@ -156,10 +161,11 @@ class PostgresqlDurableStateStore:
             + " order by recorded_at desc, entity_id desc limit %s",
             (*parameters, limit),
         )
-        return ([
+        records = [
             _record_from_row(row, expected_key=DurableStateKey(scope=row[0], entity_id=row[1]))
             for row in rows
-        ], int(total))
+        ]
+        return records, total if include_total else len(records)
 
     def read_revision(self, key: DurableStateKey, revision: int) -> DurableStateRecord | None:
         checked = DurableStateKey.model_validate(key.model_dump(mode="python"))
