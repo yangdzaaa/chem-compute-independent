@@ -70,11 +70,19 @@
 {"task":{"task_family":"bridge_batch","project_id":"fixture","source_ref":"finite-film","batch_ref":"finite-film","changes_only":true,"since_token":"replace-with-MKM-snapshot","snapshot_page":{"inspect":{"task_id":"mean","finite_film":{"reservoir":"CO","adsorption_step":"tsC","product_steps":["left","right"],"site_count":2,"seeds":[4,8,15,16,23,42],"trace_seeds":[4],"max_omitted_exchange_probability":0.001,"site_equivalence_ref":"controlled equivalent sites"}}}}}
 ```
 
-MKM 的初始活度乘以每位点容量和模拟位点数得到粒子数，必须为整数。事件前用当时粒子数除以晶胞容量计算活度，吸附耗尽时速率为零，脱附归还一个粒子。可选产物出口把吸附物转为产物并释放位点。每个种子返回库存对账；指定的 `trace_seeds` 附原有 `inventory_audit` 可重读的事件证据。方法沿用直接法。 [Gillespie 1977](https://doi.org/10.1021/j100540a008)
+MKM 的初始活度乘以每位点容量和模拟位点数得到粒子数。初始粒子数和已占位点数必须为整数。理想膜体积可通过 `volume_nm3` 与 `volume_source_ref` 显式核对。每 nm³ 在 1 mol/L 下对应 0.602214076 个粒子。对于局域 MD 观测，先用声明的标准态和活动度模型将浓度映射到体相边界活度。用于有限膜库存的体积必须对应同一膜层和模拟位点。
 
-对照省略体相交换。对首次遗漏交换的概率采用上界 `1-exp(-k_ex*(capacity*bulk_activity+initial_free+initial_bound)*time)`。用户给定可接受概率，超限返回阻断。若上游保留同一储库的配对活度，逐组复算该界并以最严格的已观察结果约束使用；该范围是删组对照，未提供总体置信区间。需要该证据时设 `require_paired_bulk_activity=true`。该概率界约束耦合路径相同的概率，有量纲通量偏差仍需要另外的界或开放耦合求解。
+默认 `exchange_model="closed"` 省略体相交换。对首次遗漏交换的概率采用上界 `1-exp(-k_ex*(capacity*bulk_activity+initial_free+initial_bound)*time)`。若上游保留同一储库的配对活度，逐组复算该界并取最大值。该范围是删组对照，未提供总体置信区间。需要该证据时设 `require_paired_bulk_activity=true`。超出 `max_omitted_exchange_probability` 会阻断，概率界的适用量是路径分歧事件。无产物出口时，封闭对照另给出可逆出生–死亡过程的矩阵指数解。
 
-无产物出口时，额外返回可逆出生–死亡过程的矩阵指数解。随机产物统计返回成对样本的通量协方差和可分辨的选择性。两个出口给定按 `product_steps` 排序的 `product_barrier_covariance`（eV²、明确来源）时，同一前体竞争份额另报一阶热化学协方差；它未传播到总通量，也未与种子误差合并。此域入口用于校验真实空间求解器和热化学输入，小格点的一致性不代表实际界面已取得科学资格。旧快照以原始输入建立一次新基线。
+将下例字段合入同一 `finite_film` 请求以启用开放交换。补给以强度 `k_ex * capacity * bulk_activity` 发生，流出以强度 `k_ex * N` 发生。两者均以单粒子跳变进入现有直接法 kMC 调度，库存浓度在事件之间恒定。膜内吸附的每指派速率为 `k_ads * N / capacity`，脱附归还一个粒子。库存耗尽时仍可等待体相补给。辅助交换状态不计入催化位点归一化。零体相活度时只保留流出，零交换系数时得到封闭动力学。[Gillespie 1977](https://doi.org/10.1021/j100540a008)
+
+```json mcp=chem_compute_campaign_plan_followups case=finite-film-open-exchange
+{"task":{"snapshot_page":{"inspect":{"finite_film":{"exchange_model":"immigration_death","volume_nm3":3.321078134347693,"volume_source_ref":"controlled independent-site cell","event_budget":1}}}}}
+```
+
+每个种子回报库存、补给、流出和反应守恒。指定的 `trace_seeds` 返回可由 `inventory_audit` 复核的事件证据。事件时钟与前后库存来自求解回执，倾向率由已绑定参数和事件前库存重算。回执截断时保留已完成窗口的通量，事件审计标为 `unknown`。遇到 `partial` 时按原快照和模型回填 `checkpoint`，在求解器的累计 4,096 事件记录限制内选取追加预算。对 MKM 条件扫描，先保存 `detail="full"` 的单条件页，然后按 `sweep_condition.grid_sha256` 和 `index` 选取。本页缺失该条件时先继续上游分页。
+
+开放可逆且无产物出口时，可与平衡的泊松库存和二项覆盖度核对。窗口结果按成对种子样本报告通量协方差和可分辨的选择性。两个出口给定按 `product_steps` 排序的 `product_barrier_covariance`（eV²、明确来源）时，同一前体竞争份额另报一阶热化学协方差。热化学总通量误差和开放模型的配对输入误差仍待传播。该子模型适用于固定条件、无位点相互作用、理想线性膜活度的等价独立位点。
 
 ## review:R05 · 覆盖度对表观动力学的影响
 

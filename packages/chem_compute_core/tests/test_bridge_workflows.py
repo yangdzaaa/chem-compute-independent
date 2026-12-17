@@ -1027,7 +1027,7 @@ def test_closed_finite_film_from_recorded_mkm_across_processes(tmp_path, monkeyp
             "source_ref": "constructed same saddle reference",
         }
         result = call_mcp_tool(second, call, {"task": args}, 42)
-        assert result["status"] == "ok", result
+        assert result["status"] == "ok", result.get("caveats")
         reference = result["finite_film"]
         assert reference["coupled_to_spatial_events"]
         assert reference["initial_count"] == 2
@@ -1073,8 +1073,10 @@ def test_closed_finite_film_from_recorded_mkm_across_processes(tmp_path, monkeyp
         print(f"finite film reference compact={compact_bytes} bytes traced={traced_bytes} bytes")
         assert compact_bytes < traced_bytes
         inspect["max_omitted_exchange_probability"] = 0.0
-        denied = call_mcp_tool(second, call, {"task": args}, 45)
-        assert denied["caveats"] == ["finite_film_bulk_exchange_probability_exceeds_tolerance"]
+        zero_exchange = call_mcp_tool(second, call, {"task": args}, 45)
+        assert zero_exchange["caveats"] == [
+            "finite_film_bulk_exchange_probability_exceeds_tolerance"
+        ]
         inspect["max_omitted_exchange_probability"] = 0.001
         inspect["require_paired_bulk_activity"] = True
         missing = call_mcp_tool(second, call, {"task": args}, 50)
@@ -1125,6 +1127,121 @@ def test_closed_finite_film_from_recorded_mkm_across_processes(tmp_path, monkeyp
         ]
         args["since_token"] = one["snapshot_token"]
         assert call_mcp_tool(second, call, {"task": args}, 53)["finite_film"] == model
+
+        open_net = deepcopy(net)
+        open_net["film_boundary"]["CO"].update(initial_activity=0.0, exchange_s_inv=2.0)
+        opened = call_mcp_tool(
+            second, call, {"task": scope | dict(items=[task("mean", open_net)])}, 54
+        )
+        assert opened["status"] == "ok", opened
+        args["since_token"] = opened["snapshot_token"]
+        open_example = kinetics_case("finite-film-open-exchange")["snapshot_page"]["inspect"]
+        inspect.update(
+            open_example["finite_film"],
+            product_steps=["left", "right"],
+            site_count=2,
+            seeds=[4, 8, 15, 16, 23, 42],
+        )
+        partial = call_mcp_tool(second, call, {"task": args}, 55)
+        assert partial["status"] == "ok", partial.get("caveats")
+        partial_model = partial["finite_film"]
+        assert partial_model["status"] == "partial" and partial_model["product_selectivity"] is None
+        trace = partial_model["replicas"][0]["inventory_trace"]
+        assert trace["events"][0]["direction"] == "feed"
+        assert trace["events"][0]["before_count"] == 0 and trace["events"][0]["after_count"] == 1
+    with _bridge_process() as third:
+        inspect.update(checkpoint=partial_model["checkpoint"], event_budget=256)
+        resumed = call_mcp_tool(third, call, {"task": args}, 56)
+        assert resumed["status"] == "ok", resumed.get("caveats")
+        open_model = resumed["finite_film"]
+        assert open_model["status"] == "ok"
+        del inspect["checkpoint"]
+        uninterrupted = call_mcp_tool(third, call, {"task": args}, 57)
+        assert uninterrupted["finite_film"] == open_model
+        assert open_model["omitted_exchange_evidence"] is None
+        assert open_model["product_selectivity"]["denominator_per_site_s"] > 0
+        for replica in open_model["replicas"]:
+            audit = replica["inventory_audit"]
+            assert audit["status"] == "verified"
+            assert (
+                replica["final_count"]
+                + replica["final_occupied_sites"]
+                + sum(replica["product_counts"].values())
+            ) == audit["feed_count"] - audit["efflux_count"]
+        inspect["volume_nm3"] *= 10
+        assert call_mcp_tool(third, call, {"task": args}, 58)["caveats"] == [
+            "finite_film_volume_disagrees_with_ideal_1M_capacity"
+        ]
+        inspect["volume_nm3"] /= 10
+
+        steady = deepcopy(reversible)
+        steady["film_boundary"]["CO"].update(initial_activity=0.0, exchange_s_inv=2.0)
+        steady["species"]["CO"]["activity"] = 1.0
+        steady["time_s"] = 100.0
+        published = call_mcp_tool(
+            third, call, {"task": scope | dict(items=[task("mean", steady)])}, 59
+        )
+        args["since_token"] = published["snapshot_token"]
+        inspect.update(
+            product_steps=[],
+            site_count=1,
+            seeds=list(range(64)),
+            trace_seeds=[],
+            volume_nm3=1 / 0.602214076,
+            event_budget=1024,
+        )
+        endpoint = call_mcp_tool(third, call, {"task": args}, 60)
+        assert endpoint["status"] == "ok", endpoint.get("caveats")
+        reference = endpoint["finite_film"]
+        assert reference["status"] == "ok"
+        assert reference["open_reversible_equilibrium"]["expected_coverage"] == pytest.approx(0.5)
+        assert any(row["inventory_audit"]["status"] == "unknown" for row in reference["replicas"])
+        assert np.mean(
+            [row["final_occupied_sites"] for row in reference["replicas"]]
+        ) == pytest.approx(0.5, abs=0.15)
+        assert np.mean([row["final_count"] for row in reference["replicas"]]) == pytest.approx(
+            1.0, abs=0.35
+        )
+
+        sweep = deepcopy(steady)
+        sweep["time_s"] = 4.0
+        sweep["condition_sweep"] = {
+            "reservoir_cases": [
+                {"id": "no-feed", "activities": {"CO": 0.0}, "evidence": "closed feed valve"},
+                {"id": "feed", "activities": {"CO": 1.0}, "evidence": "controlled 1 M condition"},
+            ]
+        }
+        sweep["page"] = {"limit": 1, "detail": "full"}
+        sweep_reply = call_mcp_tool(
+            third,
+            call,
+            {"task": scope | dict(items=[task("mean", sweep)], detail_ids=["mean"])},
+            61,
+        )
+        assert sweep_reply["status"] == "ok", sweep_reply
+        grid = sweep_reply["details"]["mean"]["required_followups"][0]
+        args["since_token"] = sweep_reply["snapshot_token"]
+        inspect.update(
+            seeds=[4, 8, 15, 16], sweep_condition={"grid_sha256": grid["grid_sha256"], "index": 0}
+        )
+        no_feed = call_mcp_tool(third, call, {"task": args}, 62)["finite_film"]
+        assert no_feed["sweep_condition"]["reservoir"]["id"] == "no-feed"
+        assert all(
+            row["final_count"] == row["final_occupied_sites"] == 0 for row in no_feed["replicas"]
+        )
+        assert all(row["inventory_audit"]["event_count"] == 0 for row in no_feed["replicas"])
+        inspect["sweep_condition"]["index"] = 1
+        assert call_mcp_tool(third, call, {"task": args}, 63)["caveats"] == [
+            "finite_film_requires_evaluated_full_sweep_condition"
+        ]
+        sweep["page"]["cursor"] = grid["next_cursor"]
+        new_page = call_mcp_tool(
+            third, call, {"task": scope | dict(items=[task("mean", sweep)])}, 64
+        )
+        args["since_token"] = new_page["snapshot_token"]
+        fed = call_mcp_tool(third, call, {"task": args}, 65)["finite_film"]
+        assert fed["sweep_condition"]["reservoir"]["id"] == "feed"
+        assert any(row["inventory_audit"]["feed_count"] > 0 for row in fed["replicas"])
 
 
 def _spatial_task(predictor, frame):
