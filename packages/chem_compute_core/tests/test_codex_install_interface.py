@@ -205,6 +205,21 @@ def test_install_and_migrate_classify_full_storage(monkeypatch, tmp_path):
     assert not root.exists()
 
 
+def test_recover_classifies_invalid_backup(monkeypatch, tmp_path):
+    interface = _load_interface()
+
+    def recover(_root, _backup):
+        raise ValueError("install_recovery_backup_integrity_failed")
+
+    monkeypatch.setattr(interface, "_load_installer", lambda _root: SimpleNamespace(
+        recover_interrupted_install=recover,
+    ))
+    result = interface.recover_install(tmp_path / "install", tmp_path / "backup")
+    assert result["status"] == "failed"
+    assert result["error_code"] == "install_recovery_backup_integrity_failed"
+    assert result["repair_hint"]
+
+
 @pytest.mark.parametrize(
     "failure", [OSError("cannot start"), subprocess.TimeoutExpired("launcher", 120)]
 )

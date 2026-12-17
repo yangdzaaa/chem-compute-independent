@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import chem_mcp_server as mcp_server
@@ -25,6 +26,8 @@ def main() -> int:
                 "router_tools": sorted(mcp_server.build_tools("compute")),
                 "router_module": router.relative_to(PROJECT_ROOT).as_posix(),
                 "core_module": core.relative_to(PROJECT_ROOT).as_posix(),
+                **({"runtime_root": str(RUNTIME_ROOT)}
+                   if os.environ.get("CHEM_COMPUTE_RUNTIME_PROBE_ORIGIN") == "1" else {}),
             },
             ensure_ascii=True,
         )

@@ -344,7 +344,28 @@ def recover_install(install_root: Path, backup: Path) -> dict[str, Any]:
     try:
         restored = _load_installer(ROOT).recover_interrupted_install(install_root, backup)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        return {"operation": "recover", "status": "failed", "error": str(exc)}
+        result = {"operation": "recover", "status": "failed", "error": str(exc)}
+        cause = exc.__cause__ or exc
+        if isinstance(cause, OSError) and cause.errno in _STORAGE_ERRNOS:
+            result.update(
+                error_code="insufficient_storage",
+                repair_hint="释放目标卷的可用空间后重试恢复。保留选定备份和原路径状态。",
+            )
+        else:
+            hints = {
+                "install_recovery_backup_not_a_candidate": "从 install 返回的同级候选中选定已知备份。",
+                "install_recovery_root_occupied": "保留原路径内容并运行 verify 核对当前副本。",
+                "install_recovery_backup_unsafe": "选用启动器和清单均为普通文件的可信备份。",
+                "install_recovery_backup_integrity_failed": "保留此备份。核对受影响的文件或改选已验证的备份。",
+                "install_in_progress": "等同一路径的安装或恢复结束后重试。",
+                "install_runtime_in_use": "等该路径上的会话正常退出后重试。",
+            }
+            code, _, detail = str(exc).partition(":")
+            if code in hints:
+                result.update(error_code=code, repair_hint=hints[code])
+                if code == "install_recovery_backup_integrity_failed" and detail:
+                    result["integrity_detail"] = detail
+        return result
     return {
         "operation": "recover",
         "status": "recovered",

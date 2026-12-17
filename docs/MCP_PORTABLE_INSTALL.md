@@ -102,6 +102,8 @@ python tools/codex_install.py recover --install-root "/absolute/path/to/chem-mcp
 ```
 
 恢复会核验选定副本，仅在原路径空缺时还原，不会删除其他候选。
+若清单解析或完整性检查失败，回执会给出 `install_recovery_backup_integrity_failed`
+及 `integrity_detail`。保留该备份供核查，修复或改选已验证候选后再恢复。
 如果新路径已经发布，先验证当前副本。成功回执的 `retained_backup_paths` 会列出遗留备份，
 可保留供核查。新启动器也会核对
 清单和启动器的发行标识，二者不一致时返回 `manifest_launcher_release_mismatch`。
@@ -231,6 +233,8 @@ python /absolute/path/release/manage.py activate --manager-root /absolute/path/m
 诊断核对启动器及其发行标识，并由启动器在新进程校验完整文件清单及运行依赖。使用发行目录的实际路径。
 `--python` 可填解释器路径或 PATH 中的名字。启用时记录诊断实际使用的绝对路径，保留虚拟环境的解释器入口。
 如果 `dependency` 指出核心依赖缺失或导入失败，用该解释器核对锁定依赖，再执行诊断。可选科学库由实际域工具报告。
+恢复命令遇到 `install_recovery_backup_integrity_failed`、`install_recovery_backup_not_a_candidate`
+或 `install_recovery_root_occupied` 时，先按错误字段核对备份和原路径，不要改名或覆盖未知目录。
 启用时记录当前与上一发行的路径、解释器和清单 SHA-256，并以独占锁保护原子指针切换。
 较早绑定位可能缺少清单摘要。用新版 manager 重新启用并核验该发行后，后续启动会核对清单和启动器字节。
 重复启用同一发行保留回滚目标。若启动报 `manager_release_manifest_mismatch`，或回滚报

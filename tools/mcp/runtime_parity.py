@@ -97,7 +97,9 @@ def compare_runtime_files(source_root: Path, installed_root: Path) -> dict[str, 
     }
 
 
-def probe_new_process(installed_root: Path, python_executable: str | None = None) -> dict[str, Any]:
+def probe_new_process(
+    installed_root: Path, python_executable: str | None = None, *, include_origin: bool = False,
+) -> dict[str, Any]:
     """Import the installed router in a fresh process and return its metadata."""
     installed_root = installed_root.resolve()
     runtime = (
@@ -109,6 +111,8 @@ def probe_new_process(installed_root: Path, python_executable: str | None = None
         name: value for name, value in os.environ.items()
         if name != "PYTHONPATH" and not name.startswith("CHEM_")
     }
+    if include_origin:
+        environment["CHEM_COMPUTE_RUNTIME_PROBE_ORIGIN"] = "1"
     bootstrap = (
         "import runpy, sys; from pathlib import Path; runtime, root = map(Path, sys.argv[1:]); "
         "sys.path[:0] = [str(runtime), str(root), "
@@ -161,6 +165,8 @@ def probe_new_process(installed_root: Path, python_executable: str | None = None
     if not isinstance(payload, dict):
         return {"status": "error", "error_code": "runtime_probe_invalid_response"}
     payload["status"] = "ok"
+    if include_origin and "runtime_root" not in payload and launch_probe[0] == "-c":
+        payload["runtime_root"] = str(runtime)
     return payload
 
 
@@ -169,14 +175,19 @@ def main(argv: list[str] | None = None) -> int:
         description="Compare source and installed Chem MCP runtime bytes."
     )
     parser.add_argument("source_root", type=Path, help="repository tools/mcp directory")
-    parser.add_argument("installed_root", type=Path, help="installed tools/mcp directory")
+    parser.add_argument("installed_root", type=Path, help="release, manager, registered root, or installed tools/mcp")
     parser.add_argument("--python", dest="python_executable", default=None)
     args = parser.parse_args(argv)
-    report = compare_runtime_files(args.source_root, args.installed_root)
-    report["source_process"] = probe_new_process(args.source_root, args.python_executable)
-    report["fresh_process"] = probe_new_process(args.installed_root, args.python_executable)
-    source_process = report["source_process"]
-    installed_process = report["fresh_process"]
+    source_process = probe_new_process(args.source_root, args.python_executable, include_origin=True)
+    installed_process = probe_new_process(args.installed_root, args.python_executable, include_origin=True)
+    source_path = source_process.get("runtime_root")
+    installed_path = installed_process.get("runtime_root")
+    if source_path and installed_path:
+        report = compare_runtime_files(Path(source_path), Path(installed_path))
+    else:
+        report = {"status": "unverified", "error_code": "runtime_probe_origin_unavailable"}
+    report["source_process"] = source_process
+    report["fresh_process"] = installed_process
     if source_process.get("status") == "ok" and installed_process.get("status") == "ok":
         report["process_version_match"] = source_process.get(
             "server_version"

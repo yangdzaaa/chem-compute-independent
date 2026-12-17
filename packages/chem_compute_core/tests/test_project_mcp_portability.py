@@ -343,8 +343,19 @@ def test_recover_cli_targets_only_selected_backup(tmp_path):
     notice = json.loads(blocked.stdout)
     assert blocked.returncode == 2 and notice["error_code"] == "install_recovery_required"
     assert set(map(Path, notice["recovery_candidates"])) == {backup, unrelated}
+    manifest = backup / "install-manifest.json"
+    manifest_bytes = manifest.read_bytes()
+    manifest.write_bytes(manifest_bytes[:-8])
+    recover_command = [*command, "recover", "--install-root", str(root), "--backup", str(backup), "--json"]
+    rejected = subprocess.run(recover_command, capture_output=True, text=True, timeout=15, check=False)
+    assert rejected.returncode == 2
+    failure = json.loads(rejected.stdout)
+    assert failure["error_code"] == "install_recovery_backup_integrity_failed"
+    assert failure["integrity_detail"] == "install-manifest.json"
+    assert not root.exists() and (backup / "launch.py").is_file()
+    manifest.write_bytes(manifest_bytes)
     restored = subprocess.run(
-        [*command, "recover", "--install-root", str(root), "--backup", str(backup), "--json"],
+        recover_command,
         capture_output=True, text=True, timeout=15, check=True,
     )
     assert json.loads(restored.stdout)["status"] == "recovered"

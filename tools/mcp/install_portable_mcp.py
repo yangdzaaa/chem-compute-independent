@@ -778,7 +778,10 @@ def recover_interrupted_install(install_root: Path, backup: Path) -> Path:
             or manifest_path.is_symlink() or manifest_path.is_junction() or not manifest_path.is_file()
         ):
             raise ValueError("install_recovery_backup_unsafe")
-        manifest = json.loads(manifest_path.read_bytes())
+        try:
+            manifest = json.loads(manifest_path.read_bytes())
+        except ValueError as exc:
+            raise ValueError("install_recovery_backup_integrity_failed:install-manifest.json") from exc
         if (
             not isinstance(manifest, dict)
             or manifest.get("schema_version") != "chem.compute.portable-install.v1"
@@ -787,14 +790,21 @@ def recover_interrupted_install(install_root: Path, backup: Path) -> Path:
         ):
             raise ValueError("install_recovery_backup_integrity_failed")
         if manifest.get("runtime_guard") == "sqlite-shared-v1":
-            _verify_candidate(backup)
+            try:
+                _verify_candidate(backup)
+            except ValueError as exc:
+                detail = str(exc).partition(":")[2]
+                raise ValueError(f"install_recovery_backup_integrity_failed:{detail}") from exc
         else:
             result = subprocess.run(
                 [sys.executable, "-I", str(launcher), "--verify-install"], cwd=backup,
                 capture_output=True, text=True, timeout=120, check=False,
             )
-            reply = json.loads(result.stdout)
-            if not reply.get("installed_integrity_verified"):
+            try:
+                reply = json.loads(result.stdout)
+            except ValueError:
+                reply = None
+            if not isinstance(reply, dict) or reply.get("installed_integrity_verified") is not True:
                 raise ValueError("install_recovery_backup_integrity_failed")
         with _session_guard(root):
             os.rename(backup, root)
