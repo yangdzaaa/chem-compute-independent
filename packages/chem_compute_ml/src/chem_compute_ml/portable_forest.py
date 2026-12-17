@@ -189,6 +189,7 @@ def export(model, result, batch, spec):
             }
         ),
         request_sha256=result["request_sha256"],
+        **({"tuning": result["tuning"]} if result.get("tuning") else {}),
     )
     if batch.export_bayesian_reference:
         from chem_compute_ml.regression_acquisition import bayesian_reference
