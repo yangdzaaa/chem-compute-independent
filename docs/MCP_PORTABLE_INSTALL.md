@@ -286,6 +286,7 @@ python /absolute/path/release/manage.py rollback --manager-root /absolute/path/m
    ```
 
 3. 检查 `fresh_process.probed_release` 与 `fresh_process.active_binding`。`confirmed` 表示探测到的发行目录、解释器、发行标识和已登记的清单摘要与读取的活动绑定相符。若返回 `retry_probe`，等切换完成后重查。若返回 `fresh_launch_unverified`，用 `verify` 定位生效入口或发行故障。`legacy_probe` 表示旧发行仅提供来源路径等早期探测字段。命令退出码仍按源码与新进程的一致性判定。
+报告中的 `runtime_content_sha256` 覆盖 `tools/mcp` 和各包的 Python 源码，`runtime_content_match` 用于确认源码与安装版实际导入的实现一致。启动器在依赖缺失时会把 JSON 错误一并保留在 `fresh_process`，检查 `error_code=runtime_dependency_missing`、`missing_dependency` 和 `python` 后再修复对应解释器。若只看到退出码，使用 `verify --install-root` 读取同一诊断。
 4. `session_version_differs` 时，通过现有注册打开一条新的 MCP 连接。对于把 stdio 子进程共享给多个聊天的宿主，使用客户端提供的重新连接或 MCP 重载功能。也可打开独立客户端进程，原连接可等在途请求完成后退出。新连接先查 `chem_compute_list_servers`，确认与 `fresh_process.server_version` 一致，再对需要的域调用 `chem_compute_list_tools`，指定 `detail="full"`，按返回的游标继续。已有请求若结果不明，先用原任务标识查询状态再决定是否重试。
 
 stdio 连接的读写流绑定到其子进程。已经连接的会话继续使用自己的代码和 schema。`same_runtime_version` 比对的是运行内容版本。路径、解释器和清单身份见 `probed_release`。安装探测与实际 MCP 握手分别报告。 [MCP stdio 传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP 连接生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
