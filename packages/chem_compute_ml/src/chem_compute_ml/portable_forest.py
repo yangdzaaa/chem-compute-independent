@@ -40,6 +40,12 @@ _VIEW_FIELDS = {
 _CACHE = RegressionCache()
 
 
+class _PredictionPoolMismatch(ValueError):
+    def __init__(self, actual):
+        super().__init__("prediction_pool_digest_mismatch")
+        self.actual = actual
+
+
 class _PredictionView(_Record):
     compact: bool = False
     page_offset: int = Field(default=0, ge=0)
@@ -396,7 +402,15 @@ def predict(raw, *, cache=None):
             field: value for field, value in raw.items()
             if field not in _VIEW_FIELDS and field != "artifact"
         })
-        analysis, checksum, status = cache.resolve(key, compute, view.cache_policy)
+        try:
+            analysis, checksum, status = cache.resolve(key, compute, view.cache_policy)
+        except _PredictionPoolMismatch as exc:
+            if view.expected_pool_sha256 is not None and view.expected_pool_sha256 != exc.actual:
+                raise
+            # A simultaneous caller may have supplied a stale cursor for this
+            # pool. Its failure must not block a request that can score the pool.
+            analysis = compute()
+            checksum, status = digest(analysis), "bypassed"
     return _page_prediction(analysis, view, status, checksum)
 
 
@@ -555,6 +569,8 @@ def _predict(request, *, bind_pool):
         digest([request.expected_sha256, ids, values, provenance, candidate_context, request.grid_rows])
         if bind_pool else None
     )
+    if request.expected_pool_sha256 is not None and request.expected_pool_sha256 != pool_sha:
+        raise _PredictionPoolMismatch(pool_sha)
     if request.grid_rows:
         if not provenance:
             raise ValueError("grid_requires_matrix")

@@ -1016,9 +1016,64 @@ def test_prediction_cache_corruption_and_pool_binding(call, monkeypatch):
     cache._reports[key] = payload[:-1], digest, checksum
     repaired = call(query)["receipt"]
     assert repaired == first
-    changed = call(dict(query, feature_matrix=matrix(10, 4, offset=9)))["receipt"]
+    new_input = dict(query, feature_matrix=matrix(10, 4, offset=9))
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            pytest.fail("stale pool reached the model")
+
+        patch.setattr(portable_forest, "_score_forest", unexpected)
+        failure = call(dict(new_input, expected_pool_sha256=first["page"]["pool_sha256"]))
+        assert "prediction_pool_digest_mismatch" in failure["message"]
+    changed = call(new_input)["receipt"]
     assert changed["cache_status"] == "miss"
     assert changed["page"]["pool_sha256"] != first["page"]["pool_sha256"]
+
+
+def test_stale_pool_owner_does_not_block_a_concurrent_valid_prediction(call, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from chem_compute_ml.regression_cache import RegressionCache
+
+    from chem_compute_ml import portable_forest
+
+    fit = call(training())["receipt"]
+    query = dict(
+        operation="predict_grouped_v1", artifact=fit["artifact"],
+        expected_sha256=fit["artifact_sha256"], feature_matrix=matrix(10, 4, offset=10), page_size=2,
+    )
+    expected = portable_forest.predict(query)
+    owner_ready, peer_waiting = Event(), Event()
+    score = portable_forest._predict
+
+    class ObservedCache(RegressionCache):
+        def _lookup(self, key, policy):
+            entry = super()._lookup(key, policy)
+            if entry[0] is None and not entry[2]:
+                peer_waiting.set()
+            return entry
+
+    def wait_on_owner(request, **kwargs):
+        if request.expected_pool_sha256 == "0" * 64:
+            owner_ready.set()
+            assert peer_waiting.wait(5)
+        return score(request, **kwargs)
+
+    monkeypatch.setattr(portable_forest, "_predict", wait_on_owner)
+    cache = ObservedCache()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        rejected = workers.submit(portable_forest.predict, dict(
+            query, cache_policy="use", expected_pool_sha256="0" * 64,
+        ), cache=cache)
+        assert owner_ready.wait(5)
+        valid = workers.submit(portable_forest.predict, dict(
+            query, cache_policy="use", expected_pool_sha256=expected["page"]["pool_sha256"],
+        ), cache=cache)
+        with pytest.raises(ValueError, match="prediction_pool_digest_mismatch"):
+            rejected.result(timeout=5)
+        result = valid.result(timeout=5)
+    assert result["predictions"] == expected["predictions"]
+    assert result["page"] == expected["page"]
 
 
 def test_supported_interval_skill_and_changed_result_pin(tmp_path, monkeypatch):
