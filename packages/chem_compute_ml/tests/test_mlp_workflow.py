@@ -2055,7 +2055,7 @@ async def _sevennet_workflow(project, evidence, import_request):
     server = StdioServerParameters(
         command=sys.executable, args=[str(ROOT / "tools/mcp/chem_mcp_server.py")], cwd=ROOT,
         env={**_environment(), "CHEM_COMPUTE_PROJECT_ROOT": str(project),
-             "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence)},
+             "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence.parent)},
     )
     reference = ROOT / ".codex/skills/chem-ml-real-compute-runbook/references/methods.md"
     example = json.loads(reference.read_text().split(
@@ -2116,11 +2116,24 @@ async def _sevennet_workflow(project, evidence, import_request):
         assert (await call(
             {**fit, "frames": {"imports": [foreign_labels["receipt"]]}}, optimizer_resume=pin,
         ))["code"] == "mlp_step_checkpoint_binding_mismatch"
-        checkpoint.write_bytes(checkpoint_bytes[:-9])
+        later = checkpoint.with_name(checkpoint.name.replace("-0001.json", "-0002.json"))
+        damaged = checkpoint_bytes[:31]
+        later.write_bytes(damaged)
         try:
             assert (await call(fit))["code"] == "invalid_mlp_json"
+            recovery = evidence.parent / "rollback"
+            recovery.mkdir()
+            rolled_back = await call(fit, output_dir=str(recovery), optimizer_resume=pin)
+            assert rolled_back["status"] == "ok", rolled_back
+            assert rolled_back["training_recovery"]["resumed_optimizer_steps"] == 1
+            assert rolled_back["optimizer_checkpoint_io"]["checkpoints_written"] == 8
+            assert rolled_back["optimizer_checkpoint_io"]["read_bytes"] == len(checkpoint_bytes)
+            recovered_pin = rolled_back["optimizer_checkpoint"]
+            replayed = await call(fit, output_dir=str(recovery), optimizer_resume=recovered_pin)
+            assert replayed["reused"] and replayed["receipt"] == rolled_back["receipt"]
+            assert later.read_bytes() == damaged
         finally:
-            checkpoint.write_bytes(checkpoint_bytes)
+            later.unlink()
         started = perf_counter()
         resumed = await call(fit, optimizer_resume=pin)
         resume_seconds = perf_counter() - started
@@ -2134,6 +2147,8 @@ async def _sevennet_workflow(project, evidence, import_request):
         continuous = await call({k: v for k, v in fit.items() if k != "checkpoint_every_steps"})
         fresh_seconds = perf_counter() - started
         assert continuous["model_sha256"] == resumed["model_sha256"]
+        assert rolled_back["model_sha256"] == resumed["model_sha256"]
+        assert rolled_back["epoch_weighted_mse"] == resumed["epoch_weighted_mse"]
         assert continuous["epoch_weighted_mse"] == resumed["epoch_weighted_mse"]
         assert with_ase["epoch_weighted_mse"] == resumed["epoch_weighted_mse"]
         started = perf_counter()
