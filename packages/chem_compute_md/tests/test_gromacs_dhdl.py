@@ -184,3 +184,33 @@ def test_native_replicas_unsampled_target_and_restart_failure(tmp_path):
     assert metadata["result_state_indices"] == [0, 2, 1]
     assert [window["replica_id"] for window in metadata["windows"]] == ["a", "b", "a"]
     assert all(window["sampling"]["retained_sample_count"] >= 2 for window in metadata["windows"])
+
+
+def test_native_gromacs_scalar_compatibility_headers_and_escaped_foreign_labels(tmp_path):
+    from chem_compute_md.gromacs_dhdl import read_dhdl_window
+
+    path = tmp_path / "native.dhdl.xvg"
+    path.write_text(
+        "\n".join(
+            [
+                '@ xaxis label "Time (ps)"',
+                '@ yaxis label "dH/d\\\\lambda and \\\\DeltaH (kJ/mol)"',
+                '@ subtitle "T = 300 (K) lambda = 0.0000"',
+                r'@ s0 legend "dH/d\lambda \lambda = 0.0000"',
+                r'@ s1 legend "\DeltaH \lambda to 0.0000"',
+                r'@ s2 legend "\DeltaH \lambda to 1.0000"',
+                "0 2 0 3",
+                "1 4 0 5",
+            ]
+        )
+        + "\n"
+    )
+    window = read_dhdl_window(
+        {"path": str(path), "state_index": 0},
+        [(0.0,), (1.0,)],
+        300,
+    )
+    assert window.components == ("fep-lambda",)
+    assert window.derivative_kj_mol.tolist() == [2.0, 4.0]
+    assert window.differences_kj_mol[0].tolist() == [0.0, 0.0]
+    assert window.differences_kj_mol[1].tolist() == [3.0, 5.0]

@@ -70,6 +70,53 @@ def test_fixed_state_dhdl_is_bound_to_each_seed_and_restart():
         )
 
 
+@pytest.mark.parametrize("comm_mode", ["none", "no"])
+def test_grompp_warning_trigger_is_rejected_before_submission(comm_mode):
+    from chem_compute_md.stage_chain import stage_plan
+
+    dynamics = (
+        "integrator=md\nnsteps=100\ndt=.002\ntcoupl=v-rescale\n"
+        f"comm-mode={comm_mode}"
+    )
+    with pytest.raises(ValueError, match="comm-mode"):
+        stage_plan(
+            {
+                "mdp": {
+                    "em": "integrator=steep\nemtol=100\nnsteps=10",
+                    "nvt": dynamics + "\ngen-vel=yes\npcoupl=no",
+                    "npt": dynamics + "\npcoupl=C-rescale\ncontinuation=yes\ngen-vel=no",
+                    "production": dynamics
+                    + "\npcoupl=C-rescale\ncontinuation=yes\ngen-vel=no\nnstxout-compressed=10",
+                },
+                "seeds": [7],
+            },
+            "input.gro",
+            "system.top",
+        )
+
+
+def test_grompp_berendsen_warning_is_rejected_before_submission():
+    from chem_compute_md.stage_chain import stage_plan
+
+    dynamics = "integrator=md\nnsteps=100\ndt=.002\ntcoupl=v-rescale\n"
+    with pytest.raises(ValueError, match="Berendsen"):
+        stage_plan(
+            {
+                "mdp": {
+                    "em": "integrator=steep\nemtol=100\nnsteps=10",
+                    "nvt": dynamics + "gen-vel=yes\npcoupl=no",
+                    "npt": dynamics
+                    + "pcoupl=Berendsen\ncontinuation=yes\ngen-vel=no",
+                    "production": dynamics
+                    + "pcoupl=C-rescale\ncontinuation=yes\ngen-vel=no\nnstxout-compressed=10",
+                },
+                "seeds": [7],
+            },
+            "input.gro",
+            "system.top",
+        )
+
+
 def test_pipeline(tmp_path):
     checks = {"npt": {"Density": [990, 1010, 5, 4]}}
     result = plan(equilibration=checks)["pipeline"]
