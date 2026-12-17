@@ -25,6 +25,24 @@ license: LicenseRef-Chem-Compute-Source-Available-1.0
 
 当唯一事件始终可用且发生率保持恒定时，观测窗口的事件计数服从 Poisson 分布，均值和方差均为事件速率乘以窗口时长。两状态可逆扩散的平衡占据可由正逆速率比直接计算。可用这两种模型分别检查物理时钟和停留时间统计。
 
+## 耦合有限储库
+
+在 `chem_compute_campaign_plan_followups` 发现完整工具定义后，用 `task={"task_family":"microkinetics","schema":"lattice_kmc"}` 查看领域 schema。以主 Skill 的 `spatial_inventory` 示例为起点，在 `task.handoff` 做以下修改并按原工具调用。
+
+- 在 `document.inventory` 添加 `"feed":{"initial_amount":0,"source":"synthetic staged feed","refill_stages":[{"end_time_s":0.5,"refill_rate_per_s":0},{"end_time_s":4,"refill_rate_per_s":2}]}`。
+- 给 `adsorb` 的 `rate.reservoir_change` 添加 `"feed":-1`，保留 `"C(g)":-1`。这是合成门控样例。实际使用时需提供与表面、气相交换一致的元素和电荷计量。
+- 设 `options.stop_time_s=0.5`、`options.detail="compact"`、`options.inventory_event_page={"seed":1,"limit":2}`。首段返回零事件。删除停止时间、提高 `event_budget` 并传回检查点以继续。两个储库各自满足计量后才允许吸附。
+
+每个库存以模拟晶胞总量计，补给速率以晶胞量/s 计。消耗方向的每匹配位点组合速率乘以各有限反应物的 `(amount / amount_per_activity)^stoichiometry`，并检查各反应物数量和产物流入后的容量。未声明为有限库存的组分沿用输入速率或 MKM 的外生活度。映射开放 MKM 时，有限组分以单位活度编译基准速率，再由 kMC 施加动态活度。电位阶段可改变势垒和外生活度，有限组分的补料由 `refill_stages` 指定。同一时刻的电位和补料切换共同更新下一段。
+
+库存无反应时按线性补料推进，达到容量后保持饱和。等待时间用总倾向的时间积分与指数随机量比较。事件发生时按该时刻的各通道倾向选择方向和位点。使用 `track_exposure` 时，报告窗口内指定规则的累积倾向。暂未达到消耗阈值的通道可在后续补料时打开。生产窗口有补料时，采样量按受驱动过程解读，稳态首末块容差比较会阻断。[时间依赖倾向的积分时钟](https://doi.org/10.1063/1.2799998)
+
+核对 `replicas[].inventory_balance` 的初末值、累计有效补给、有符号反应交换和残差。事件页给出绝对秒数、规则方向、位点、库存前后值、所选匹配的 s⁻¹ 速率，以及各可用方向在所有匹配位点组合上的总倾向。每副本的前 256 条用于分页，`trace_truncated` 标记后续仍有未保留事件。完整轨迹的计数和余额继续累计。用原模型、种子和 v5 检查点恢复有限库存运行。收到旧版或损坏检查点的阻断时，恢复可信原件或从相同初态重跑。
+
+联合尺寸比较默认各晶胞共用同一份绝对库存和补给设定。检查 `finite_size.cases[].initial_inventory_amount_per_site` 后再解释尺寸差异。晶格几何与每格点装载量可能同时变化。要对比固定装载量，按目标晶格大小明确各自的库存、补料和活度换算，提交独立输入。
+
+单规则、固定速率、无补料的可逆单位粒子交换可用 `options.inventory_audit="C(g)"` 生成下游审计输入。在原例移除分开的 `desorb`，令 `adsorb` 的 `reverse_s_inv=2`，把补料置零。使用 `replicas[].inventory_audit.trace` 替换桥接调用的 `task.snapshot_page.inventory_audit`。开放补料或耦合速率超出当前桥接审计，事件和余额仍可在 kMC 回执中核对。kmos 和 kmcos 的本机有限晶胞接口可用于固定外生活度和分段外生电位对照。提交有限库存输入会返回 `lattice_native_inventory_feedback_requires_internal_backend`。[桥接样例](cases.md#逐事件库存对账)
+
 ## kmos 和 kmcos 的分阶段对照
 
 在 `chem_compute_campaign_plan_followups` 中复用 [Skill 的 `spatial_potential_protocol` 输入](../SKILL.md#run-and-resume-spatial-kmc-through-mcp)，设置 `handoff.options.backend` 为 `kmos` 或 `kmcos`。此例的前向吸附在首段为零，0.5 s 后重新启用。用首段返回的检查点续算至 1.5 s，可比较两个切换点的占据摘要。原生引擎构建固定的有限晶格过程目录，在每个切换时刻重设 Fortran 方向速率并核对占据、物理时间和事件计数。跨越切换的旧条件试探事件会回退占据并重新抽样。

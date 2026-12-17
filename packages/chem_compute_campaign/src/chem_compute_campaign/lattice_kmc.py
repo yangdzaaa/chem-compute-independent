@@ -1,6 +1,7 @@
 """Rejection-free spatial continuous-time Monte Carlo with resumable replicas."""
 
 import math
+from bisect import bisect_right
 from collections import Counter
 from copy import deepcopy
 from functools import lru_cache
@@ -24,6 +25,13 @@ from .lattice_kmc_diagnostics import (
     validate_history,
 )
 from .lattice_kmc_interactions import compile_interactions, corrected_rate
+from .lattice_kmc_inventory import (
+    HAZARD_METHOD,
+    TRACE_LIMIT,
+    Reservoirs,
+    closed_inventory_trace,
+    inventory_schedule,
+)
 from .lattice_kmc_model import (
     Model,
     PeriodicLattice,
@@ -59,10 +67,17 @@ from .lattice_kmc_sampling import (
 from .lattice_kmc_size import SizeCheckpoint, SizeStudy, run_size_study
 
 CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v4"
+INVENTORY_CHECKPOINT_VERSION = "chem.compute.lattice-kmc-checkpoint.v5"
 RESULT_VERSION = "chem.compute.lattice-kmc-result.v1"
 SOLVER = "direct-ssa.binary-sum-tree.v1"
 WINDOWS = ("equilibration", "production")
 Count = Annotated[int, Field(ge=0)]
+
+
+class InventoryEventPage(Input):
+    seed: Seed
+    offset: Count = 0
+    limit: Annotated[int, Field(ge=1, le=TRACE_LIMIT)] = 32
 
 
 class Options(Input):
@@ -84,6 +99,8 @@ class Options(Input):
         description="Native kmos/kmcos cross-checks are limited to small finite cells.",
     )
     native_event_page: NativeEventPage | None = None
+    inventory_event_page: InventoryEventPage | None = None
+    inventory_audit: str | None = None
 
 
 class ReplicaCheckpoint(Input):
@@ -102,14 +119,12 @@ class ReplicaCheckpoint(Input):
     diagnostics: DiagnosticHistory | None = None
     inventory: dict[str, float] = Field(default_factory=dict)
     inventory_time_s: Seconds = 0.0
-    inventory_events: list[dict] = Field(default_factory=list, max_length=4096)
-    inventory: dict[str, float] = Field(default_factory=dict)
-    inventory_time_s: Seconds = 0.0
-    inventory_events: list[dict] = Field(default_factory=list, max_length=4096)
+    inventory_feed: dict[str, Seconds] = Field(default_factory=dict)
+    inventory_events: list[dict] = Field(default_factory=list, max_length=TRACE_LIMIT)
 
 
 class Checkpoint(Input):
-    contract_version: Literal[CHECKPOINT_VERSION]
+    contract_version: Literal[CHECKPOINT_VERSION, INVENTORY_CHECKPOINT_VERSION]
     solver: Literal[SOLVER]
     input_sha256: str
     replicas: list[ReplicaCheckpoint]
@@ -134,17 +149,13 @@ def lattice_kmc_schema() -> dict:
 class _PropensityTree:
     """Fixed reduction order, so a local update yields the full rebuild's sums."""
 
-    def __init__(
-        self, compiled, state, update, interactions=None, rates=None,
-        inventory=None, inventory_specs=None,
-    ):
+    def __init__(self, compiled, state, update, interactions=None, rates=None, *, direction=None):
         self.compiled = compiled
         self.state = state
         self.update = update
         self.interactions = interactions
         self.rates = compiled.rates if rates is None else rates
-        self.inventory = inventory or {}
-        self.inventory_specs = inventory_specs or {}
+        self.direction = direction
         self.base = 1 << (len(compiled.instances) - 1).bit_length()
         self.sums = [0.0] * (2 * self.base)
         self.evaluations = 0
@@ -161,6 +172,8 @@ class _PropensityTree:
         instance = self.compiled.instances[index]
         rate = self.rates[instance.rule_index]
         forward = self.forward(instance)
+        if self.direction is not None and forward != self.direction:
+            return 0.0
         if not forward and not all(
             self.state[site] == state
             for site, state in zip(instance.sites, instance.after, strict=True)
@@ -172,16 +185,6 @@ class _PropensityTree:
             if correction is not None:
                 factor = correction.forward_factor if forward else correction.reverse_factor
                 base = corrected_rate(base, factor, correction.delta(self.state))
-        if base and self.inventory_specs:
-            changes = rate.reservoir_change if forward else {
-                name: -count for name, count in rate.reservoir_change.items()
-            }
-            for name, delta in changes.items():
-                if delta < 0:
-                    amount = self.inventory.get(name, 0.0)
-                    if amount < -delta:
-                        return 0.0
-                    base *= amount ** (-delta)
         return base
 
     @property
@@ -224,25 +227,38 @@ class _PropensityTree:
                         parents.add(node // 2)
             nodes = parents
 
-    def range_total(self, start, stop):
-        """Propensity of all embeddings for one contiguous event rule."""
+    def _range_nodes(self, start, stop):
         start += self.base
         stop += self.base
-        terms = []
+        head, tail = [], []
         while start < stop:
             if start & 1:
-                terms.append(self.sums[start])
+                head.append(start)
                 start += 1
             if stop & 1:
                 stop -= 1
-                terms.append(self.sums[stop])
+                tail.append(stop)
             start //= 2
             stop //= 2
-        return math.fsum(terms)
+        return (*head, *reversed(tail))
+
+    def range_total(self, start, stop):
+        """Propensity of all embeddings for one contiguous event rule."""
+        return math.fsum(self.sums[node] for node in self._range_nodes(start, stop))
+
+    def choose_range(self, start, stop, uniform):
+        nodes = [node for node in self._range_nodes(start, stop) if self.sums[node]]
+        threshold = uniform * math.fsum(self.sums[node] for node in nodes)
+        for node in nodes[:-1]:
+            if threshold < self.sums[node]:
+                return self._choose_leaf(node, threshold)
+            threshold -= self.sums[node]
+        return self._choose_leaf(nodes[-1], threshold)
 
     def choose(self, uniform):
-        node = 1
-        threshold = uniform * self.total
+        return self.compiled.instances[self._choose_leaf(1, uniform * self.total) - self.base]
+
+    def _choose_leaf(self, node, threshold):
         while node < self.base:
             threshold = min(threshold, math.nextafter(self.sums[node], 0))
             node *= 2
@@ -250,7 +266,7 @@ class _PropensityTree:
             if threshold >= left:
                 node += 1
                 threshold -= left
-        return self.compiled.instances[node - self.base]
+        return node
 
 
 def _bit_generator(seed, record):
@@ -292,9 +308,10 @@ def _initial_record(seed, initial, compiled, layout, sampling, tracked):
 
 
 def _load_checkpoint(
-    value, fingerprint, model, initial, compiled, layout, sampling, tracked, protocol
+    value, fingerprint, model, initial, compiled, layout, sampling, tracked, boundaries
 ):
-    if isinstance(value, dict) and value.get("contract_version") != CHECKPOINT_VERSION:
+    version = INVENTORY_CHECKPOINT_VERSION if model.inventory else CHECKPOINT_VERSION
+    if isinstance(value, dict) and value.get("contract_version") != version:
         raise ValueError(
             "lattice_checkpoint_version_mismatch_rerun_original_document_without_checkpoint"
         )
@@ -340,16 +357,8 @@ def _load_checkpoint(
             )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
-        if (
-            record.inventory.keys() != model.inventory.keys()
-            or record.inventory_time_s > record.time_s
-            or any(amount < 0 for amount in record.inventory.values())
-        ):
-            raise ValueError("invalid_lattice_checkpoint_inventory")
-        anchor = (
-            protocol.anchor(record.time_s, record.last_event_time_s)
-            if protocol else record.last_event_time_s
-        )
+        anchor = _anchor(boundaries, record.time_s, record.last_event_time_s)
+        _check_inventory_checkpoint(record, model, compiled, anchor)
         _check_checkpoint_history(record, model, initial, compiled, sampling, groups, anchor)
         for index, (start_s, end_s) in enumerate(sampling.windows()):
             for column, (rule, _, _) in enumerate(tracked):
@@ -373,13 +382,16 @@ def _checkpoint_payload(checkpoint):
     for record in payload["replicas"]:
         if record["diagnostics"] is None:
             record.pop("diagnostics")
+        if checkpoint.contract_version == CHECKPOINT_VERSION and not record["inventory_feed"]:
+            record.pop("inventory_feed")
     return payload
 
 
 def _save_checkpoint(records, fingerprint):
+    version = INVENTORY_CHECKPOINT_VERSION if records[0].inventory else CHECKPOINT_VERSION
     payload = _checkpoint_payload(
         Checkpoint(
-            contract_version=CHECKPOINT_VERSION,
+            contract_version=version,
             solver=SOLVER,
             input_sha256=fingerprint,
             replicas=records,
@@ -438,105 +450,217 @@ def _accumulate_exposure(row, rates, duration):
             raise ValueError("lattice_compensator_out_of_range")
 
 
+def _anchor(boundaries, time, last_event):
+    stage = bisect_right(boundaries, time)
+    return max(last_event, boundaries[stage - 1]) if stage else last_event
+
+
+def _check_inventory_checkpoint(record, model, compiled, anchor):
+    if not model.inventory:
+        if record.inventory or record.inventory_feed or record.inventory_events or record.inventory_time_s:
+            raise ValueError("invalid_lattice_checkpoint_inventory")
+        return
+    if (
+        record.inventory.keys() != model.inventory.keys()
+        or record.inventory_feed.keys() != model.inventory.keys()
+        or record.inventory_time_s != anchor
+        or len(record.inventory_events) != min(record.event_count, TRACE_LIMIT)
+        or any(not 0 <= amount <= (model.inventory[name].capacity or math.inf)
+               for name, amount in record.inventory.items())
+    ):
+        raise ValueError("invalid_lattice_checkpoint_inventory")
+    last = 0.
+    for index, event in enumerate(record.inventory_events):
+        time = event.get("time_s")
+        if event.get("index") != index or not isinstance(time, (int, float)) or not (
+            last < time <= record.last_event_time_s
+        ):
+            raise ValueError("invalid_lattice_checkpoint_inventory_event")
+        last = time
+    _inventory_balance(record, model, compiled, record.inventory, record.inventory_feed)
+
+
+def _inventory_balance(record, model, compiled, amounts, supplied):
+    changes = Counter()
+    for index, rate in enumerate(compiled.rates):
+        net = sum(row[2 * index] - row[2 * index + 1] for row in record.counts[:2])
+        for name, delta in rate.reservoir_change.items():
+            changes[name] += net * delta
+    rows = {}
+    for name, spec in model.inventory.items():
+        delta = changes[name]
+        residual = math.fsum((amounts[name], -spec.initial_amount, -supplied[name], -delta))
+        scale = max(amounts[name], spec.initial_amount, supplied[name], abs(delta))
+        if not math.isfinite(residual) or abs(residual) > 1e-9 * scale:
+            raise ValueError(f"lattice_inventory_balance_mismatch:{name}")
+        rows[name] = {
+            "initial_amount": spec.initial_amount, "final_amount": amounts[name],
+            "source": spec.source, "amount_per_activity": spec.amount_per_activity,
+            "integrated_feed_amount": supplied[name], "net_event_change": delta,
+            "balance_residual": residual,
+        }
+    return rows
+
+
+def _inventory_event(
+    record, model, compiled, phase, index, time, elapsed, instance, direction, coefficient,
+    account_feed,
+):
+    before = phase.amounts(elapsed)
+    after = before.copy()
+    channel = phase.reservoirs.channels[direction]
+    for name, delta in channel.changes.items():
+        cap = model.inventory[name].capacity
+        amount = before[name] + delta
+        if amount < -math.ulp(before[name]) or (
+            cap is not None and amount > cap + math.ulp(cap)
+        ):
+            raise ValueError(f"lattice_inventory_event_outside_bounds:{name}")
+        after[name] = max(0., amount) if cap is None else min(cap, max(0., amount))
+    if index < TRACE_LIMIT:
+        available = [
+            {
+                "rule_id": model.rules[column // 2].id,
+                "direction": "reverse" if column % 2 else "forward",
+                "total_propensity_s_inv": rate,
+            }
+            for column, rate in phase.rates(elapsed) if rate
+        ]
+        record.inventory_events.append({
+            "index": index,
+            "time_s": time,
+            "rule_id": model.rules[instance.rule_index].id,
+            "direction": "reverse" if direction % 2 else "forward",
+            "sites": [compiled.sites[site].id for site in instance.sites],
+            "before": before,
+            "after": after,
+            "net_exchange": channel.changes.copy(),
+            "rate_per_assignment_s_inv": (
+                coefficient * phase.factor(direction, elapsed)
+            ),
+            "available_events": available,
+        })
+    account_feed(before, time)
+    record.inventory.update(after)
+
+
 def _advance(
     model, compiled, layout, sampling, interactions, tracked, options, record, horizon,
-    diagnostics, protocol,
+    diagnostics, protocol, boundaries,
 ):
     generator = np.random.Generator(_bit_generator(record.seed, record))
     residence = Residence(layout, compiled, record.state)
-    inventory = (
-        {name: spec.initial_amount for name, spec in model.inventory.items()}
-        if not record.inventory else record.inventory.copy()
+    anchor = _anchor(boundaries, record.time_s, record.last_event_time_s)
+    stage = bisect_right(boundaries, record.time_s)
+    rates = protocol.rates[protocol.stage_at(anchor)] if protocol else compiled.rates
+    trees = tuple(
+        _PropensityTree(
+            compiled, record.state, options.rate_update, interactions, rates, direction=direction,
+        )
+        for direction in ((True, False) if model.inventory else (None,))
     )
-    record.inventory = inventory
-    record.inventory_time_s = max(record.inventory_time_s, record.last_event_time_s)
-
-    def refill_inventory(target):
-        elapsed = max(0.0, target - record.inventory_time_s)
-        if elapsed:
-            for name, spec in model.inventory.items():
-                amount = inventory[name] + spec.refill_rate_per_s * elapsed
-                inventory[name] = min(spec.capacity, amount) if spec.capacity is not None else amount
-            record.inventory_time_s = target
-
-    stage = protocol.stage_at(record.time_s) if protocol else 0
-    anchor = protocol.anchor(record.time_s, record.last_event_time_s) if protocol else record.last_event_time_s
-    propensities = _PropensityTree(
-        compiled, record.state, options.rate_update, interactions,
-        protocol.rates[stage] if protocol else None,
-        inventory=inventory, inventory_specs=model.inventory,
-    )
-    start_total = propensities.total
+    propensities = trees[0]
+    reservoirs = None
+    if model.inventory:
+        if not record.inventory:
+            record.inventory = {name: spec.initial_amount for name, spec in model.inventory.items()}
+            record.inventory_feed = dict.fromkeys(model.inventory, 0.)
+        reservoirs = Reservoirs(model.inventory, record.inventory, compiled)
+    phase = reservoirs.phase(anchor, trees) if reservoirs else None
+    start_total = phase.total(record.time_s - anchor) if phase else propensities.total
+    phase_can_evolve = bool(phase.channels) if phase else bool(start_total)
     if horizon < record.time_s:
         raise ValueError("stop_time_precedes_lattice_checkpoint")
-    if not start_total and record.pending_hazard is not None:
+    if not phase_can_evolve and record.pending_hazard is not None:
         raise ValueError("lattice_checkpoint_hazard_in_absorbing_state")
-    if start_total and record.time_s > anchor and record.pending_hazard is None:
+    if phase_can_evolve and record.time_s > anchor and record.pending_hazard is None:
         raise ValueError("lattice_checkpoint_missing_pending_hazard")
     used = 0
     tracked_columns = {rule: column for column, (rule, _, _) in enumerate(tracked)}
 
-    def close_residence(end):
-        tracked_rates = [propensities.range_total(start, stop) for _, start, stop in tracked]
-        for index, duration in sampling.spans(anchor, end):
-            residence.accumulate(record.residence[index], duration)
-            _accumulate_exposure(record.exposure[index], tracked_rates, duration)
+    def tracked_rates():
+        return [propensities.range_total(start, stop) for _, start, stop in tracked] if not phase else None
 
+    def observe_row(end, index, duration, residence_row, exposure_row, rates):
+        residence.accumulate(residence_row, duration)
+        if rates is not None:
+            _accumulate_exposure(exposure_row, rates, duration)
+        elif duration and tracked:
+            lower, upper = sample_windows[index]
+            integrals = (
+                phase.integral(max(anchor, lower) - anchor, min(end, upper) - anchor, rule)
+                for rule, _, _ in tracked
+            )
+            _accumulate_exposure(exposure_row, integrals, 1.)
+
+    def close_residence(end):
+        rates = tracked_rates()
+        for index, duration in sampling.spans(anchor, end):
+            observe_row(end, index, duration, record.residence[index], record.exposure[index], rates)
+
+    def account_feed(before, end):
+        for name, amount in before.items():
+            record.inventory_feed[name] += amount - record.inventory[name]
+        record.inventory.update(before)
+        record.inventory_time_s = end
+
+    sample_windows = sampling.windows()
     while record.time_s < horizon:
-        refill_inventory(record.time_s)
-        propensities.inventory = inventory
-        total = propensities.total
-        boundary = (
-            protocol.boundaries[stage]
-            if protocol and stage < len(protocol.boundaries) else math.inf
-        )
-        if total and record.pending_hazard is None:
+        boundary = boundaries[stage] if stage < len(boundaries) else math.inf
+        phase_end = min(boundary, model.end_time_s)
+        active = phase.channels if phase else propensities.total
+        if active and record.pending_hazard is None:
             hazard = 0.0
             while not hazard:
                 hazard = -math.log1p(-generator.random())
             record.pending_hazard = hazard
-        event_time = anchor + record.pending_hazard / total if total else math.inf
+        if not active:
+            elapsed = math.inf
+        elif phase:
+            elapsed = phase.event_elapsed(record.pending_hazard, phase_end - anchor)
+        else:
+            elapsed = record.pending_hazard / active
+        event_time = anchor + elapsed
         if event_time <= anchor:
             raise ValueError("lattice_clock_precision_exhausted")
         if event_time < record.time_s:
             raise ValueError("lattice_checkpoint_skipped_pending_event")
         if boundary <= horizon and event_time >= boundary:
             close_residence(boundary)
+            if phase:
+                account_feed(phase.amounts(boundary - anchor), boundary)
             record.time_s = anchor = boundary
             # Survival to a deterministic switch leaves a unit exponential
             # residual hazard. Redraw only at a physical switch, never a stop.
             record.pending_hazard = None
             stage += 1
-            propensities.rates = protocol.rates[stage]
-            propensities.rebuild()
+            new_rates = protocol.rates[protocol.stage_at(anchor)] if protocol else rates
+            if new_rates is not rates:
+                for tree in trees:
+                    tree.rates = new_rates
+                    tree.rebuild()
+                rates = new_rates
+            if reservoirs:
+                phase = reservoirs.phase(anchor, trees)
             continue
         if event_time >= horizon:
-            refill_inventory(horizon)
             record.time_s = horizon
             break
         if used == options.event_budget:
             break
-        instance = propensities.choose(generator.random())
-        forward = propensities.forward(instance)
-        if model.inventory:
-            before_inventory = inventory.copy()
-            changes = compiled.rates[instance.rule_index].reservoir_change
-            signed = {name: count if forward else -count for name, count in changes.items()}
-            if any(
-                delta < 0 and inventory.get(name, 0.0) < -delta
-                for name, delta in signed.items()
-            ):
-                raise ValueError("lattice_inventory_underflow")
-            for name, delta in signed.items():
-                inventory[name] = inventory.get(name, 0.0) + delta
-            record.inventory_events.append({
-                "time_s": event_time,
-                "rule_id": model.rules[instance.rule_index].id,
-                "direction": "forward" if forward else "reverse",
-                "before": before_inventory,
-                "after": inventory.copy(),
-            })
+        uniform = generator.random()
         close_residence(event_time)
+        if phase:
+            instance, direction, coefficient = phase.choose(elapsed, uniform, trees)
+            forward = direction % 2 == 0
+            event_index = record.event_count + used
+            _inventory_event(
+                record, model, compiled, phase, event_index, event_time, elapsed,
+                instance, direction, coefficient, account_feed,
+            )
+        else:
+            instance = propensities.choose(uniform)
+            forward = propensities.forward(instance)
         tracked_column = tracked_columns.get(instance.rule_index)
         rows = sampling.count_rows(event_time)
         if record.diagnostics is not None:
@@ -555,31 +679,53 @@ def _advance(
             if tracked_column is not None and record.first_hits[index][tracked_column] is None:
                 record.first_hits[index][tracked_column] = event_time
         residence.update(instance.sites, instance.after if forward else instance.before)
-        propensities.refresh(instance.changed_sites)
+        for tree in trees:
+            tree.refresh(instance.changed_sites)
         record.time_s = record.last_event_time_s = anchor = event_time
         record.pending_hazard = None
         used += 1
+        if reservoirs:
+            phase = reservoirs.phase(anchor, trees)
     record.event_count += used
     bits = generator.bit_generator.state["state"]
     record.rng_state = format(bits["state"], "032x")
     record.rng_increment = format(bits["inc"], "032x")
-    total = propensities.total
+    elapsed = record.time_s - anchor
+    total = phase.total(elapsed) if phase else propensities.total
     absorbed_at = None
-    if not total:
+    if phase and stage == len(boundaries):
+        terminal_zero = phase.terminal_zero_elapsed(elapsed)
+        if terminal_zero is not None:
+            absorbed_at = anchor + terminal_zero
+    elif not phase and not total:
         absorbed_at = (
             protocol.terminal_zero_start(compiled, record.state, record.time_s, record.last_event_time_s)
             if protocol else record.last_event_time_s
         )
-    open_spans = dict(sampling.spans(anchor, record.time_s))
     values = [None] * sampling.row_count
     exposure = [row.copy() for row in record.exposure]
-    tracked_rates = [propensities.range_total(start, stop) for _, start, stop in tracked]
+    open_spans = dict(sampling.spans(anchor, record.time_s))
+    observation_rates = tracked_rates()
     for index, duration in sampling.spans(0.0, record.time_s):
         integrated = record.residence[index].copy()
-        tail = open_spans.get(index, 0.0)
-        residence.accumulate(integrated, tail)
-        _accumulate_exposure(exposure[index], tracked_rates, tail)
+        observe_row(record.time_s, index, open_spans.get(index, 0.), integrated,
+                    exposure[index], observation_rates)
         values[index] = window_values(layout, compiled, duration, integrated, record.counts[index])
+    inventory_metadata = {}
+    if phase:
+        amounts = phase.amounts(elapsed)
+        feed = {
+            name: record.inventory_feed[name] + (amounts[name] - amount)
+            for name, amount in record.inventory.items()
+        }
+        inventory_metadata = {
+            "inventory": amounts,
+            "inventory_balance": _inventory_balance(record, model, compiled, amounts, feed),
+            "inventory_event_count": record.event_count,
+            "inventory_trace_count": len(record.inventory_events),
+            "inventory_trace_truncated": record.event_count > len(record.inventory_events),
+            **({"inventory_events": record.inventory_events} if options.detail == "replicas" else {}),
+        }
     return (
         values,
         exposure,
@@ -588,13 +734,11 @@ def _advance(
             "trajectory_time_s": record.time_s,
             "events_total": record.event_count,
             "events_this_call": used,
-            "propensity_evaluations_this_call": propensities.evaluations,
+            "propensity_evaluations_this_call": sum(tree.evaluations for tree in trees),
             "starting_total_propensity_s_inv": start_total,
             "final_total_propensity_s_inv": total,
             "absorbed_at_s": absorbed_at,
-            "inventory": inventory.copy(),
-            "inventory_event_count": len(record.inventory_events),
-            "inventory_events": record.inventory_events[-256:],
+            **inventory_metadata,
             "stop_reason": (
                 "event_budget"
                 if record.time_s < horizon
@@ -638,6 +782,15 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
     controls = Options.model_validate(options)
     if controls.row_offset and controls.detail != "compact":
         raise ValueError("lattice_row_offset_requires_compact_detail")
+    if controls.inventory_event_page or controls.inventory_audit:
+        if not model.inventory:
+            raise ValueError("lattice_inventory_detail_requires_finite_inventory")
+        if controls.size_study or controls.rate_study:
+            raise ValueError("lattice_inventory_detail_requires_single_model_run")
+        if controls.inventory_event_page and controls.inventory_event_page.seed not in model.seeds:
+            raise ValueError("lattice_inventory_event_page_unknown_seed")
+        if controls.inventory_audit and controls.inventory_audit not in model.inventory:
+            raise ValueError("lattice_inventory_audit_unknown_reservoir")
     if controls.backend != "internal":
         return run_native_lattice(model, controls, checkpoint)
     if controls.native_event_page is not None:
@@ -677,6 +830,8 @@ def _run_single(
     compiled, layout, sampling, interactions, tracked, instances_by_rule, protocol = _prepare(
         canonical_json(normalized)
     )
+    refill_boundaries = inventory_schedule(model, compiled) if model.inventory else ()
+    boundaries = tuple(sorted(set(refill_boundaries).union(protocol.boundaries if protocol else ())))
     if (
         len(model.seeds)
         * sampling.row_count
@@ -712,6 +867,15 @@ def _run_single(
     )
     if driven_production and controls.sampling_tolerance is not None:
         raise ValueError("lattice_steady_sampling_tolerance_requires_constant_production_potential")
+    driven_inventory = any(
+        spec.refill_rate_per_s or any(
+            stage.end_time_s > model.equilibration_s and stage.refill_rate_per_s
+            for stage in spec.refill_stages
+        )
+        for spec in model.inventory.values()
+    )
+    if driven_inventory and controls.sampling_tolerance is not None:
+        raise ValueError("lattice_steady_sampling_tolerance_requires_no_production_refill")
     row_limit = controls.row_limit if controls.detail == "compact" else None
     row_offset = controls.row_offset
     page = slice(row_offset, row_offset + row_limit) if row_limit is not None else slice(None)
@@ -722,7 +886,7 @@ def _run_single(
         ]
         if checkpoint is None
         else _load_checkpoint(
-            checkpoint, fingerprint, model, initial, compiled, layout, sampling, tracked, protocol
+            checkpoint, fingerprint, model, initial, compiled, layout, sampling, tracked, boundaries
         )
     )
     if diagnostic_options is not None:
@@ -753,6 +917,7 @@ def _run_single(
             horizon if advance else record.time_s,
             prepared_diagnostics,
             protocol,
+            boundaries,
         )
         for record in records
     ]
@@ -974,14 +1139,51 @@ def _run_single(
     }
     if backend_capabilities is not None:
         summary["backend_capabilities"] = backend_capabilities
+    if model.inventory:
+        summary["inventory_model"] = {
+            "hazard_method": HAZARD_METHOD,
+            "amount_basis": "amount per simulated cell",
+            "refill_rate_basis": "amount per simulated cell per s",
+            "refill_boundaries_s": refill_boundaries,
+            "production_refill": bool(driven_inventory),
+            "trace_limit_per_replica": TRACE_LIMIT,
+            "reservoirs": {name: spec.model_dump(mode="json") for name, spec in model.inventory.items()},
+        }
+    if controls.inventory_event_page:
+        request = controls.inventory_event_page
+        record = next(record for record in records if record.seed == request.seed)
+        stop = min(request.offset + request.limit, len(record.inventory_events))
+        summary["inventory_event_page"] = {
+            "seed": record.seed,
+            "offset": request.offset,
+            "events": record.inventory_events[request.offset:stop],
+            "next_offset": stop if stop < len(record.inventory_events) else None,
+            "total_events": record.event_count,
+            "retained_events": len(record.inventory_events),
+            "trace_truncated": record.event_count > len(record.inventory_events),
+        }
+    if controls.inventory_audit:
+        from .bridge_inventory import audit_inventory_trace
+
+        for record, metadata in zip(records, metadata_rows, strict=True):
+            audit = closed_inventory_trace(
+                model, compiled, record, metadata, controls.inventory_audit,
+                f"lattice-kmc:{fingerprint}:seed:{record.seed}",
+            )
+            if "trace" in audit:
+                audit["result"] = audit_inventory_trace(audit["trace"])
+            metadata["inventory_audit"] = audit
     if protocol:
         summary["potential_protocol"] = protocol.report(
-            model, range(len(model.rules))[page], "piecewise_constant_exponential_at_deterministic_switches"
+            model, range(len(model.rules))[page],
+            HAZARD_METHOD if model.inventory else "piecewise_constant_exponential_at_deterministic_switches",
         )
     if interactions is not None:
         summary["local_detailed_balance"] = deepcopy(interactions.report)
         if protocol:
             summary["local_detailed_balance"]["scope"] = "initial_stage"
+        if model.inventory:
+            summary["local_detailed_balance"]["finite_reservoir_reference"] = "unit_activity"
     if model.network is not None:
         summary["open_network"] = {
             "input_sha256": digest(model.network.document.model_dump(mode="json")),
