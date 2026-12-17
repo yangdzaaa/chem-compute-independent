@@ -338,11 +338,13 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
             raise ValueError("lattice_native_stage_switch_mismatch")
     elif raw.switches is not None:
         raise ValueError("lattice_native_unexpected_stage_switch")
+    next_event = events[previous_count] if previous_count < len(events) else crossing
     if prefix and (
         len(events) < previous_count
         or digest(events[:previous_count]) != prefix.trace_sha256
         or (previous_count and events[previous_count - 1][0] > prefix.time_s)
-        or (len(events) > previous_count and events[previous_count][0] < prefix.time_s)
+        or (next_event is not None and next_event[0] < prefix.time_s)
+        or observed < prefix.time_s
     ):
         raise ValueError("lattice_native_checkpoint_replay_mismatch")
     lookup = {name: state for state, name in names.items()}
@@ -386,6 +388,8 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
         if not clock < event_time < horizon:
             raise ValueError("lattice_native_invalid_event_time")
         verify_switches(event_time, count)
+        if switch_index and switches[switch_index - 1][0] == event_time:
+            raise ValueError("lattice_native_invalid_event_time")
         process = matched_process(index, switch_index)
         for row, duration in sampling.spans(clock, event_time):
             residence.accumulate(integrals[row], duration)
@@ -409,6 +413,11 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
         anchor = max(clock, switches[-1][0]) if switches else clock
         if not anchor < event_time < math.inf:
             raise ValueError("lattice_native_invalid_event_time")
+        if (
+            protocol and reason == "event_budget" and switch_index < len(protocol.boundaries)
+            and protocol.boundaries[switch_index] <= event_time
+        ):
+            raise ValueError("lattice_native_stage_switch_mismatch")
         for site, name in matched_process(index, switch_index)["actions"]:
             final_state[site] = name
     elif any(enabled(row, switch_index) for row in catalog):

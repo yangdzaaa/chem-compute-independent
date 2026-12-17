@@ -1,9 +1,14 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Event
 
 import pytest
+from chem_compute_campaign.lattice_kmc_model import Model, compile_model, digest
+from chem_compute_campaign.lattice_kmc_observables import Layout
+from chem_compute_campaign.lattice_kmc_protocol import StagedRates
+from chem_compute_campaign.lattice_kmc_sampling import Sampling
 
 from chem_compute_campaign import lattice_kmc_backends as backends
 from chem_compute_campaign import lattice_kmc_native as native
@@ -56,6 +61,77 @@ def test_native_trace_rejects_malformed_worker_readback(tmp_path, event):
     ]))
     with pytest.raises(ValueError, match="lattice_native_trajectory_invalid"):
         native._read_traces(result)
+
+
+@pytest.fixture
+def read_staged_trace():
+    model = Model.model_validate({
+        "lattice": {
+            "mode": "explicit", "source": "synthetic",
+            "sites": [{"id": "a", "site_type": "A", "initial": "*"}],
+        },
+        "site_types": {"A": ["*", "C"]},
+        "rules": [{
+            "id": "toggle", "roles": [{"site_type": "A", "before": "*", "after": "C"}],
+            "rate": {
+                "mode": "supplied", "forward_s_inv": 1.0, "reverse_s_inv": 1.0,
+                "unit": "s^-1", "source": "synthetic", "evidence_kind": "synthetic",
+            },
+        }],
+        "seeds": [1], "equilibration_s": 0.0, "end_time_s": 2.0,
+    })
+    compiled = compile_model(model)
+    [rate] = compiled.rates
+    protocol = StagedRates((1.0,), ([rate], [replace(rate, forward=1.5, reverse=0.5)]))
+    names, catalog, _ = native._catalog(model, compiled, None, protocol)
+
+    def read(trace, *, prefix=None, horizon=2.0, budget=2):
+        trace = native.NativeTrace.model_validate(trace)
+        return native._read_trace(
+            trace, prefix, horizon, budget, names, catalog, compiled,
+            Sampling.build(model), Layout.build(model, compiled), 1, ({},), protocol,
+        )
+
+    return read
+
+
+@pytest.mark.parametrize(("trace", "error"), [
+    (
+        {"events": [(1.0, 0)], "crossing": (2.5, 1), "reason": "horizon",
+         "state": ["s0000"], "switches": [(1.0, ["s0000"])]},
+        "lattice_native_invalid_event_time",
+    ),
+    (
+        {"events": [(0.5, 0)], "crossing": (1.5, 1), "reason": "event_budget",
+         "state": ["s0000"], "switches": []},
+        "lattice_native_stage_switch_mismatch",
+    ),
+    (
+        {"events": [(0.5, 0)], "crossing": (2.5, 1), "reason": "horizon",
+         "state": ["s0000"], "switches": [(1.0, ["s0000"])]},
+        "lattice_native_stage_state_readback_mismatch",
+    ),
+])
+def test_staged_readback_rejects_invalid_boundary(read_staged_trace, trace, error):
+    with pytest.raises(ValueError, match=error):
+        read_staged_trace(trace, budget=1)
+    valid = {
+        "events": [(0.5, 0)], "crossing": (1.5, 1), "reason": "event_budget",
+        "state": ["s0000"], "switches": [(1.0, ["s0001"])],
+    }
+    _, metadata, prefix, _ = read_staged_trace(valid, budget=1)
+    assert prefix["time_s"] == metadata["trajectory_time_s"] == 1.0
+    assert metadata["stage_switches"][0]["events_total"] == 1
+
+
+def test_native_prefix_cannot_advance_past_lookahead(read_staged_trace):
+    prefix = native.NativePrefix(events=1, time_s=0.8, trace_sha256=digest([(0.5, 0)]))
+    trace = {
+        "events": [(0.5, 0)], "crossing": (0.7, 1), "reason": "event_budget",
+        "state": ["s0000"], "switches": [],
+    }
+    with pytest.raises(ValueError, match="lattice_native_checkpoint_replay_mismatch"):
+        read_staged_trace(trace, prefix=prefix, budget=1)
 
 
 def test_zacros_probe_never_starts_detected_binary_or_infers_entitlement(monkeypatch):

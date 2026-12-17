@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 from copy import deepcopy
 
@@ -363,8 +365,18 @@ def test_spatial_potential_pair_interaction_and_local_balance(tmp_path, backend)
         assert report["local_detailed_balance"]["scope"] == "initial_stage"
         stages = report["potential_protocol"]["stages"]
         distribution = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        for stage, activity, shift in zip(stages, (reference, 0.35, 0.12), (0, -0.03, -0.06), strict=True):
+        generators = []
+        prefactor = 1.380649e-23 * 300 / 6.62607015e-34
+        for stage, activity, shift, barrier in zip(
+            stages, (reference, 0.35, 0.12), (0, -0.03, -0.06), (0.76, 0.74, 0.72),
+            strict=True,
+        ):
             row, diffusion = stage["rates"]
+            forward = activity * prefactor * math.exp(-barrier / kbt)
+            reverse = prefactor * math.exp(-(barrier - shift) / kbt)
+            assert row["forward_s_inv"] == pytest.approx(forward, rel=1e-10)
+            assert row["reverse_s_inv"] == pytest.approx(reverse, rel=1e-10)
+            assert diffusion["forward_s_inv"] == diffusion["reverse_s_inv"] == 1.3
             if shift:
                 balance = row["potential_response"]["local_balance_at_stage"]
                 assert balance["base_log_residual"] == pytest.approx(0, abs=1e-10)
@@ -375,15 +387,20 @@ def test_spatial_potential_pair_interaction_and_local_balance(tmp_path, backend)
                     occupied = idx & bit
                     neighbor = int(bool(idx & (3 ^ bit)))
                     rate = (
-                        row["reverse_s_inv"] * math.exp(0.5 * neighbor) if occupied
-                        else row["forward_s_inv"] * math.exp(-0.5 * neighbor)
+                        reverse * math.exp(0.5 * neighbor) if occupied
+                        else forward * math.exp(-0.5 * neighbor)
                     )
                     generator[idx, idx ^ bit] = rate
                     generator[idx, idx] -= rate
-            generator[1, 2] = diffusion["forward_s_inv"]
-            generator[2, 1] = diffusion["reverse_s_inv"]
+            generator[1, 2] = generator[2, 1] = 1.3
             generator[1, 1] -= generator[1, 2]
             generator[2, 2] -= generator[2, 1]
+            equilibrium = np.array([1, forward / reverse, forward / reverse,
+                                    math.exp(-1) * (forward / reverse) ** 2])
+            equilibrium /= equilibrium.sum()
+            edge_flux = equilibrium[:, None] * generator[:4, :4]
+            assert np.allclose(edge_flux, edge_flux.T, rtol=1e-13, atol=1e-14)
+            generators.append(generator.copy())
             generator[:4, 4] = [0, 0.5, 0.5, 1]
             generator[3, 5] = 1
             distribution = distribution @ expm((stage["end_s"] - stage["start_s"]) * generator)
@@ -397,6 +414,70 @@ def test_spatial_potential_pair_interaction_and_local_balance(tmp_path, backend)
         assert hop["forward_events"]["mean"] > 0
         assert hop["reverse_events"]["mean"] > 0
         assert hop["net_events_per_s"]["mean"] == pytest.approx(0, abs=0.13)
+        assert 0 < covered["standard_error"] < 0.05
+
+        # Resolve competing first hops over short stages. Remove the two hop
+        # transitions from the live chain and redirect their flux into sinks.
+        short_ends = (0.3, 0.8, 1.8)
+        for stage, end in zip(protocol_stages, short_ends, strict=True):
+            stage["end_time_s"] = end
+        document["end_time_s"] = short_ends[-1]
+        handoff["options"]["diagnostics"]["competition"]["channels"] = {
+            "along": {"rule_id": "hop", "direction": "forward"},
+            "against": {"rule_id": "hop", "direction": "reverse"},
+        }
+        initial = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        for start, end, generator in zip((0.0, *short_ends[:-1]), short_ends, generators, strict=True):
+            generator[1, 4], generator[1, 2] = generator[1, 2], 0.0
+            generator[2, 5], generator[2, 1] = generator[2, 1], 0.0
+            initial = initial @ expm((end - start) * generator)
+        assert all(0.12 < probability < 0.45 for probability in initial[4:])
+        hits = {"along": 0, "against": 0}
+        for index in range(5):
+            document["seeds"] = list(range(200 + index * 8, 208 + index * 8))
+            if backend != "internal" and index == 0:
+                handoff["options"]["native_event_page"] = {"seed": 200, "limit": 256}
+            else:
+                handoff["options"].pop("native_event_page", None)
+            short = call_mcp_tool(process, tool, args, 20 + index)["required_followups"][0]
+            if backend != "internal":
+                assert short["native_receipt"]["build_reused"]
+                assert short["native_receipt"]["model_xml_sha256"] == report["native_receipt"]["model_xml_sha256"]
+            competition = short["windows"]["production"]["competition"]
+            assert competition["outcomes"].get("absorbed_without_hit", 0) == 0
+            assert competition["risk_set_at_start"] == 8
+            for channel in competition["channels"]:
+                hit = channel["cumulative_incidence"][-1]
+                hits[channel["id"]] += hit["hits"]
+            if "native_event_page" in short:
+                page = short["native_event_page"]
+                assert page["next_offset"] is None
+                assert len(page["events"]) == short["replicas"][0]["events_total"]
+                occupied = dict.fromkeys(["a", "b", "s"], False)
+                gas_change = 0
+                states = [list(occupied.values())]
+                for event in page["events"]:
+                    along = event["direction"] == "forward"
+                    if event["rule_id"] == "adsorb":
+                        [site] = event["role_sites"]
+                        assert occupied[site] != along
+                        occupied[site] = along
+                        gas_change += -1 if along else 1
+                    else:
+                        left, right, spectator = event["role_sites"]
+                        assert [left, right, spectator] == ["a", "b", "s"]
+                        assert [occupied[left], occupied[right], occupied[spectator]] == [
+                            along, not along, False,
+                        ]
+                        occupied[left], occupied[right] = not along, along
+                    assert sum(occupied.values()) + gas_change == 0
+                    states.append(list(occupied.values()))
+                for switch in short["replicas"][0]["stage_switches"]:
+                    labels = ["s0001" if value else "s0000" for value in states[switch["events_total"]]]
+                    payload = json.dumps(labels, separators=(",", ":")).encode()
+                    assert switch["occupancy_sha256"] == hashlib.sha256(payload).hexdigest()
+        assert hits["along"] / 40 == pytest.approx(initial[4], abs=0.19)
+        assert hits["against"] / 40 == pytest.approx(initial[5], abs=0.19)
         document["network"]["potential_protocol"]["stages"][1]["reservoir_activities"]["C(g)"] = 0
         broken = call_mcp_tool(process, tool, args, 2)
         assert broken["status"] == "BLOCK"
@@ -493,6 +574,33 @@ def test_native_potential_protocol_through_stdio(tmp_path, backend):
         handoff["options"]["native_event_page"]["seed"] = 999
         invalid = call_mcp_tool(process, tool, args, 9)
         assert "lattice_native_event_page_seed_not_found" in invalid["caveats"]
+        handoff["options"]["native_event_page"] = {"seed": seed, "offset": page["matched_event_count"]}
+        end_page = call_mcp_tool(process, tool, args, 10)["required_followups"][0]["native_event_page"]
+        assert end_page["events"] == [] and end_page["next_offset"] is None
+        handoff["checkpoint"] = partial["checkpoint"]
+        handoff["options"]["stop_time_s"] = 1.4
+        backwards = call_mcp_tool(process, tool, args, 11)
+        assert "stop_time_precedes_lattice_checkpoint" in backwards["caveats"]
+        del handoff["options"]["stop_time_s"], handoff["options"]["native_event_page"]
+        handoff["options"]["event_budget"] = 1
+        del handoff["checkpoint"]
+        truncated = call_mcp_tool(process, tool, args, 12)
+        assert truncated["status"] == "partial"
+        prefix = truncated["required_followups"][0]["checkpoint"]
+        handoff["checkpoint"] = prefix
+        handoff["options"]["event_budget"] = 1000
+        completed = call_mcp_tool(process, tool, args, 13)["required_followups"][0]
+        assert completed["checkpoint"] == result["checkpoint"]
+        assert completed["windows"] == result["windows"]
+        del handoff["checkpoint"]
+        stages = document["network"]["potential_protocol"]["stages"]
+        stages[1]["end_time_s"] = stages[0]["end_time_s"]
+        invalid_protocol = call_mcp_tool(process, tool, args, 14)
+        assert "lattice_potential_protocol_end_times_must_cover_trajectory" in invalid_protocol["caveats"]
+        stages[1]["end_time_s"] = 1.5
+        stages[1]["potential_v"] = 0.3
+        outside = call_mcp_tool(process, tool, args, 15)
+        assert "lattice_potential_stage_failed:1:potential_outside" in outside["caveats"][0]
         expected = result["potential_protocol"]["stages"]
         assert expected[0]["rates"][0]["forward_s_inv"] == 0
         assert expected[1]["rates"][0]["forward_s_inv"] == pytest.approx(0.81014675193693)

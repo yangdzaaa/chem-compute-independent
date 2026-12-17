@@ -4,7 +4,7 @@ import json
 import sys
 from importlib import import_module
 from importlib.metadata import version
-from math import isfinite
+from math import fsum, isclose, isfinite
 from pathlib import Path
 
 
@@ -72,22 +72,33 @@ def trajectory(model, request, budget):
     switches = []
     horizon = request["horizon"]
 
-    def apply_condition(stage):
+    def apply_condition(stage, state):
+        active_rates = []
         for number, process in zip(processes, request["processes"], strict=True):
             rate = process["stage_rates"][stage]
             base.set_rate_const(number, rate)
             if float(base.get_rate(number)) != rate:
                 raise ValueError("native_stage_rate_readback_mismatch")
+            if rate:
+                enabled = all(state[site] == name for site, name in process["conditions"])
+                if int(base.get_nrofsites(number)) != int(enabled):
+                    raise ValueError("native_stage_process_availability_mismatch")
+                if enabled:
+                    active_rates.append(rate)
+        base.update_accum_rate()
+        if not isclose(float(base.get_accum_rate(len(processes))), fsum(active_rates), rel_tol=1e-12):
+            raise ValueError("native_stage_total_rate_readback_mismatch")
 
     def change_condition(boundary):
         base.set_kmc_time(boundary)
         if base.get_kmc_time() != boundary:
             raise ValueError("native_stage_clock_readback_mismatch")
-        switches.append([boundary, configuration()])
-        apply_condition(len(switches))
+        state = configuration()
+        switches.append([boundary, state])
+        apply_condition(len(switches), state)
 
     if switch_times:
-        apply_condition(0)
+        apply_condition(0, request["initial"])
     while True:
         boundary = switch_times[len(switches)] if len(switches) < len(switch_times) else None
         next_switch = boundary if boundary is not None and boundary <= horizon else None
