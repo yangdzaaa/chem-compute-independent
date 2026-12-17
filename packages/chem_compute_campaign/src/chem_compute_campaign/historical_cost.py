@@ -751,6 +751,13 @@ def _historical_report(spec):
         **_observation_age(spec, spec),
         scientific_acceptance=science,
         causal_savings=None,
+        report_boundary=dict(
+            scope="supplied historical archive",
+            summary_includes="cohort totals and selected groups",
+            details_requested=sorted(requested),
+            details_returned=len(details),
+            scientific_claim_release=False,
+        ),
         unit="CPU h",
         comparison_coverage="no_matched_arms_in_submission_receipts",
         details=details,
