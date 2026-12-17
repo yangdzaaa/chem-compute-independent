@@ -294,7 +294,7 @@ def test_native_qe_small_molecule_through_stdio(tmp_path):
     template["project_root"] = str(project)
     template["protocol"].update(
         expected_version=os.environ.get("CHEM_COMPUTE_TEST_QE_VERSION", "7.6"),
-        method_ref="qe-pbe-public-pslibrary-h2",
+        method_ref="qe-public-h2-" + hashlib.sha256(target.read_bytes()).hexdigest(),
         geometry=dict(
             symbols=["H", "H"],
             positions_angstrom=[[2.5, 3, 3], [3.45, 3, 3]],

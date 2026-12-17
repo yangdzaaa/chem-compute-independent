@@ -672,6 +672,8 @@ Variable-cell relaxation is available only when the fitted artifact was trained 
 
 - Add `tuning` to run a bounded Optuna search. Each outer fold constructs its own inner `GroupKFold` from the outer training rows after material, parent and rotation components have been formed. The outer labels and all calibration/test rows are unavailable to the objective. Supported model families are the random forest and the installed XGBoost, LightGBM and CatBoost adapters. Supply a small `search_space` of categorical values, `n_trials`, `inner_folds`, `seed` and optional `timeout_seconds`. `completed_trials` is a trusted replay log from an interrupted run and carries no new labels. Inspect `tuning[].best_params`, inner MAE, failed/pruned trials and `outer_labels_used=false`. The final outer-fold model is refit with the chosen parameters. This receipt reports model selection evidence and does not establish independent accuracy.
 
+Replace the empty `rows` below with labelled samples before calling. Each row needs a sample ID, ordered feature values, label, element, species, material and parent IDs, rotation group, task ID and source SHA-256. Each outer training split must include enough independent groups for the requested inner folds.
+
 ```json mcp=ml_train_evaluate_predictions case=optuna-grouped-tuning
 {
   "project_root": "<project_root>",

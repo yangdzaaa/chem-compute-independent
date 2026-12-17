@@ -185,6 +185,16 @@ def bind_template(skill, tool, case, arguments):
             bound["dos_batch"].setdefault("near_fermi_ev", 0.25)
     if tool == "ml_train_evaluate_predictions" and isinstance(bound.get("request"), dict):
         request = bound["request"]
+        if case == "optuna-grouped-tuning" and request["rows"] == []:
+            request["rows"] = [
+                dict(
+                    sample_id=f"r{i}", values=[float(i)], label=float(2 * i + i % 2),
+                    material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"p{i}",
+                    source_sha256=hashlib.sha256(f"r{i}".encode()).hexdigest(),
+                    task_id=f"task-{i}", element="Fe" if i < 6 else "Ni", species="O",
+                )
+                for i in range(12)
+            ]
         matrices = (request["candidate_explanation"].setdefault("feature_matrices", [])
                     if case == "candidate-explanation" else [])
         if request.get("feature_matrix") == {} or (case == "candidate-explanation" and not matrices):
