@@ -15,6 +15,10 @@ def render_continuation(record, role, settings, segment):
     seed = continuation_seed(record, role, settings)
     model = settings["electronic_model"]
     method_basis = f"{model['method']} {model['basis']}"
+    if model["environment"] != "gas":
+        if model["solvation_model"].upper() != "CPCM":
+            raise ValueError("orca_irc_seed_solvation_model_unsupported")
+        method_basis += f" CPCM({model['environment']})"
     task_words = {"opt", "optts", "freq", "anfreq", "numfreq", "irc", "noautostart"}
     model_words = [word for word in record["route"].casefold().split() if word not in task_words]
     if sorted(model_words) != sorted(method_basis.casefold().split()):
@@ -49,6 +53,7 @@ _DIRECTION = re.compile(
 )
 _CONVERGED = re.compile(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b")
 _ITERATION = re.compile(r"(?im)^[ \t]*(?:Iteration|Step)[ \t]+(\d+)\b")
+_ITERATION_TABLE = re.compile(r"(?im)^[ \t]*Iteration[ \t]+E\(Eh\)[ \t]+dE\(kcal/mol\)")
 
 
 def _path_section(segment, directions, role, termination):
@@ -64,6 +69,8 @@ def _path_section(segment, directions, role, termination):
     steps = list(IRC_POINT.finditer(segment, start, end))
     if not steps:
         steps = list(_ITERATION.finditer(segment, start, end))
+        if not steps and _ITERATION_TABLE.search(segment, directions[index].end(), end):
+            raise ValueError(role + "_orca_trajectory_evidence_required")
     completions = list(_CONVERGED.finditer(segment, start, end))
     points = [int(step[1]) for step in steps]
     if (
@@ -111,9 +118,11 @@ def _printed_masses(segment, numbers):
 
 def endpoint_record(segment, role):
     segment = without_credits(segment)
+    if re.search(r"\bQM/?MM\b", segment, re.I):
+        raise ValueError(role + "_orca_molecular_energy_scope_required")
     termination = re.search(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+", segment)
     if termination is None or re.search(
-        r"error termination|NOT CONVERGED|QMMM|QM/MM", segment, re.I
+        r"error termination|NOT CONVERGED", segment, re.I
     ):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     directions = list(_DIRECTION.finditer(segment, 0, termination.start()))

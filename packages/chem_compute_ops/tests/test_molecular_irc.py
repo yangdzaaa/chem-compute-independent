@@ -254,6 +254,71 @@ def test_orca_same_job_direction_boundaries(application):
     combined.write_text(state + reverse_header + reverse + forward.removeprefix(state) + normal)
     assert service.execute(args)["result"]["assignment"] == accepted["assignment"]
 
+    model = {"method": "HF", "basis": "def2-SVP", "environment": "gas"}
+    header = "! HF def2-SVP\n"
+    combined.write_text(header + joined + normal)
+    for role in ("reactant", "product"):
+        (root / sources[role]["path"]).write_text(header + witness("orca", role))
+    (root / "ts.out").write_text(header + witness("orca", "reactant").replace("1.08", "1.4").replace("100.00", "-100.00"))
+    irc = {**args["parameters"], "expected_assignment": accepted["assignment"]}
+    prior_sources = irc.pop("sources")
+    settings = {
+        "phase": "next", "irc": irc, "electronic_model": model, "min_imaginary_cm1": 50,
+        "max_steps": 30, "nprocs": 1, "maxcore_mb": 250,
+        "paths": {role: prior_sources[role] for role in ("forward", "reverse")},
+        "minima": {role: prior_sources[role] for role in ("reactant", "product")},
+    }
+    request_next = {"engine": "orca", "operation": "irc_endpoints", "source_path": "ts.out",
+                    "output_stem": "next", "parameters": {"prepare": settings}}
+    complete = service.execute(request_next)["result"]
+    assert complete["status"] == "endpoints_matched" and not complete["jobs"]
+    assert complete["source_reads"] == 4  # The shared two-direction file is opened once.
+    assert complete["irc"]["sources"]["reverse"]["atom_map"] == [1, 0, 2]
+
+    product = witness("orca", "product")
+    minimum_opt = root / "minimum-opt.out"
+    minimum_opt.write_text("! HF def2-SVP Opt\n" + product.split("VIBRATIONAL FREQUENCIES", 1)[0] + normal)
+    minimum_freq = root / "minimum-freq.out"
+    thermal = "Temperature ... 298.15 K\nPressure ... 1.00 atm\nFinal Gibbs free energy ... -112.47 Eh\n"
+    minimum_freq.write_text("! HF def2-SVP Freq\n" + product.replace(
+        "THE OPTIMIZATION HAS CONVERGED\n", ""
+    ).replace("****ORCA", thermal + "****ORCA"))
+    settings["minima"]["product"].update(path=minimum_freq.name, optimization={
+        "path": minimum_opt.name, "segment_index": 0, "max_rmsd_angstrom": 0.001,
+    })
+    separate = service.execute(request_next)["result"]
+    assert separate["status"] == "endpoints_matched"
+    assert separate["irc"]["sources"]["product"]["optimization"]["path"] == minimum_opt.name
+    assert separate["source_reads"] == 5
+    minimum_opt.write_text(minimum_opt.read_text().replace("1.85", "1.90"))
+    unbound = service.execute(request_next)["result"]
+    assert unbound["directions"]["forward"]["reason"] == "optimization_frequency_geometry_mismatch"
+    settings["retry_minima"] = ["product"]
+    assert service.execute(request_next)["result"]["jobs"] == []
+    minimum_freq.write_text(minimum_freq.read_text().split("****ORCA", 1)[0])
+    rebuilt = service.execute(request_next)["result"]
+    assert [(job["direction"], job["task_family"]) for job in rebuilt["jobs"]] == [("forward", "opt_freq")]
+    assert service.execute(request_next)["result"]["jobs"][0]["input"]["reused"]
+
+    # ORCA's default numeric iteration table does not carry Cartesian frames.
+    energy_table = (
+        "Iteration    E(Eh)      dE(kcal/mol)  max(|G|)   RMS(G)\n"
+        "Convergence thresholds                0.002000  0.000500\n"
+        "    0     -112.401   -0.809101    0.020193  0.004018\n"
+        "    1     -112.410   -1.108245    0.014077  0.003383\n"
+    )
+    combined.write_text(
+        header + state + "* FORWARD IRC *\n" + energy_table
+        + "* BACKWARD IRC *\n" + energy_table + "IRC PATH SUMMARY\n" + normal
+    )
+    settings["retry_directions"] = ["forward", "reverse"]
+    limited = service.execute(request_next)["result"]
+    assert limited["status"] == "blocked" and not limited["jobs"]
+    for direction in ("forward", "reverse"):
+        row = limited["directions"][direction]
+        assert row["reason"] == direction + "_orca_trajectory_evidence_required"
+        assert row["next_action"] == "collect_or_review_orca_direction_trajectory"
+
 
 def test_orca_native_iteration_labels_are_segmented(application):
     app, _, root, evidence = application

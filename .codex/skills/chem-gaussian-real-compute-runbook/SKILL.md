@@ -254,6 +254,22 @@ QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}
 ```
 
+已有一向输出时，用 `phase="next"` 一次判断两向。TS 频率输出由顶层 `source_path` 指定。若 OptTS 与 Freq 分开运行，再填 `prepare.optimization` 的 `path`、`segment_index` 和 `max_rmsd_angstrom`，可附源摘要与任务 ID。两段原子顺序不同时，`optimization.atom_map` 按频率段原子顺序给出优化段零基索引。准备时核对两个段，返回的 `source.optimization` 可用于 TS 构象的热化学引用。
+
+将各向回收输出填入 `paths`，附原子映射、可选的 `task_id`、段号及摘要。只有任务 ID 时先查项目状态和回收，避免重复提交。确认中止的方向可列入 `retry_directions`，使用新 `output_stem` 从原 TS 重跑该向。已完成方向从末帧生成自己的 Opt/Freq。带回 `minima.reactant`、`minima.product` 后，只有 `endpoints_matched` 才把返回的 `irc` 交给 TS 构象的自由能参数。某个端点若分开做 Opt 与 Freq，在该端点的来源项内填 `optimization`，将返回的同一引用也用于对应的极小值构象。正逆速率用同一温度的完整反应报告交给项目动力学入口。生成器支持气相及直接写在 route 上的简式 PCM/CPCM/SMD 溶剂设置。
+
+若端点 Opt/Freq 已确认中止，用 `retry_minima=["reactant"]` 或 `["product"]` 与新 `output_stem`，从那一向已核验的 IRC 末帧重新准备。几何、电子态、模型或来源摘要冲突时，先校对相应证据。
+
+```json mcp=visualization_molecular_analysis case=irc_next
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]}},"nprocshared":1,"memory":"1GB"}},"engine":"gaussian"}}
+```
+
+每个同位素和温度各建一个 `reaction_free_energies` case。各 case 的 TS、两向 IRC、端点和其他构象都要有按原子映射核对的打印质量。同温、同方法、同溶剂和同标准态的两个 case 可计算正逆经典 Eyring 速率比。在下例中用完整批量返回替换 `molecular`。比较要求两案的映射反应和构象简并度一致。材料不足时检查对应比较项的 `reason`。该比值采用所给系综和经典过渡态理论，隧穿和回穿需另有证据。
+
+```json mcp=reaction_profile_isotope_rates case=irc_isotopes
+{"server":"reaction-profile","tool":"reaction_profile_isotope_rates","arguments":{"molecular":{},"pairs":[{"numerator":"light","denominator":"heavy"}]}}
+```
+
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 
 ### 末段失败与逐步复核

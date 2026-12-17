@@ -87,17 +87,25 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 沿用[双向 IRC 身份示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)，将 `engine` 设为 `orca`，用 `expected_assignment` 锁定端点顺序。约束方向、段不完整或来源摘要变化时查 `failed_source`，准备新路径时保留原输出。
 
-若同一段打印 `FORWARD IRC` 和 `BACKWARD IRC` 标题、各向起点与逐点坐标及收敛标志，两向可引用同一个段号。分别按各向实际原子顺序填写映射，结果中的 `path_direction` 回指所用分支。仅有 `IRC PATH SUMMARY` 能量表时需回收方向轨迹和坐标证据。 [ORCA 6.0 IRC 示例](https://www.faccts.de/docs/orca/6.0/tutorials/react/irc.html)
+若同一段打印 `FORWARD IRC` 和 `BACKWARD IRC` 标题、各向起点与逐点坐标及收敛标志，两向可引用同一个段号。分别按各向实际原子顺序填写映射，结果中的 `path_direction` 回指所用分支。若返回 `orca_trajectory_evidence_required`，先回收同任务的 `_IRC_F_trj.xyz` 或 `_IRC_B_trj.xyz` 供核验。当前自动匹配及 Opt/Freq 准备要求选定原始输出段同时包含方向、逐点坐标和收敛证据。 [ORCA 6.0 IRC 示例](https://www.faccts.de/docs/orca/6.0/tutorials/react/irc.html)
 
 ```json mcp=visualization_molecular_analysis case=irc_same_job
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"orca","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"both.out","segment_index":0,"atom_map":[0,1,2]},"reverse":{"path":"both.out","segment_index":0,"atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}
 ```
 
-从同段已收敛的 OptTS/Freq 几何生成两份独立 IRC 输入时，用 `irc_endpoints` 的 `parameters.prepare`。填写方法、命名基组、负频阈值（cm⁻¹）、最大迭代数和每核内存（MB）。当前自动生成适用于气相且电子结构设置仅有方法和基组的输入。ORCA 在两向各自计算数值 Hessian。给出 `task_id` 时，将输出路径和 SHA-256 与已收集的父任务核对。返回 `jobs` 后用已有项目 `prepare` 和 `submit` 按任务 ID 操作。单向失败时给 `directions` 只选该向并换新输入前缀。收敛后用 `phase="endpoint"`、`direction="forward"` 或 `"reverse"`，以该方向输出作 `source_path`，生成独立 Opt/Freq。完成极小值频率验证后再做端点匹配及自由能计算。 [ORCA 6.1 IRC 手册](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/irc.html)
+从已收敛的 OptTS/Freq 几何生成两份独立 IRC 输入时，用 `irc_endpoints` 的 `parameters.prepare`。填写方法、命名基组、负频阈值（cm⁻¹）、最大迭代数和每核内存（MB）。ORCA 在两向各自计算数值 Hessian。给出 `task_id` 时，将输出路径和 SHA-256 与已收集的父任务核对。返回 `jobs` 后用已有项目 `prepare` 和 `submit` 按任务 ID 操作。单向失败时给 `directions` 只选该向并换新输入前缀。收敛后用 `phase="endpoint"`、`direction="forward"` 或 `"reverse"`，以该方向输出作 `source_path`，生成独立 Opt/Freq。完成极小值频率验证后再做端点匹配及自由能计算。 [ORCA 6.1 IRC 手册](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/irc.html)
 
 ```json mcp=visualization_molecular_analysis case=irc_prepare
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"orca","source_path":"ts.out","segment_index":0,"output_stem":"path","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocs":1,"maxcore_mb":250}}}}
 ```
+
+沿用[方向续算流程](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)。ORCA 返回的 `forward` 和 `reverse` 分别生成 `Direction forward` 与 `Direction backward`。已有一向完整时生成该向末点的 Opt/Freq，另外一向独立准备或等待回收。初始 Hessian 在各向重新计算。气相与单行 `CPCM(溶剂)` 输入可自动衔接，额外溶剂或自定义质量块需明确保留原输入设置。独立 OptTS 和 Freq 输出用 `prepare.optimization` 绑定两段几何及原子顺序。
+
+```json mcp=visualization_molecular_analysis case=irc_next
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","source_path":"ts.out","segment_index":0,"output_stem":"next","parameters":{"prepare":{"phase":"next","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"irc":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}},"paths":{"forward":{"path":"forward.out","atom_map":[0,1,2]}},"nprocs":1,"maxcore_mb":250}},"engine":"orca"}}
+```
+
+同一温度的 ORCA 同位素案例可复用 [IRC 同位素速率示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)。检查每个方向与端点输出的同位素质量。已打印 QRRHO 时保留原修正，避免重复应用熵频率下限。
 
 Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `configured=false`，核对本机 MCP 进程的 `CHEM_COMPUTE_MULTIWFN_EXECUTABLE`。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。程序从私有工作目录按短文件名读取已核验的波函数副本，项目路径或证据根可以较深。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 

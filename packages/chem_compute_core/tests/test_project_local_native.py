@@ -162,6 +162,308 @@ def _discover(process, names):
     return schemas
 
 
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_irc_next_skill_runs_directional_recovery_and_kinetics(native_case, engine, monkeypatch):
+    import math
+    from copy import deepcopy
+
+    from chem_compute_ops.project_task_store import task_directory
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Boltzmann, Planck, R, atm, c, physical_constants
+
+    directory, root, env = native_case
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", env["CHEM_COMPUTE_EVIDENCE_ROOT"])
+    skill = "chem-orca" if engine == "orca" else "chem-gaussian-real-compute-runbook"
+    tool = "visualization_molecular_analysis"
+    kinetics_tool = "chem_compute_campaign_plan_followups"
+    isotope_tool = "reaction_profile_isotope_rates"
+    request = skill_example(skill, tool, case="irc_next")
+    args = request["arguments"]
+    settings = args["parameters"]["prepare"]
+    settings["paths"] = {}
+    reaction = batch(root, engine)
+    solvent = " CPCM(Water)" if engine == "orca" else " SCRF=(CPCM,Solvent=Water)"
+    model = dict(environment="Water", solvation_model="CPCM")
+    settings["electronic_model"].update(model)
+    reaction["parameters"].update(**model, qh_cutoff_cm1=250, rrho_confirmed=True)
+    logs = {}
+    for name in ("ts", "forward", "reverse", "reactant", "product", "second"):
+        path = root / f"{name}.out"
+        logs[name] = path.read_text().replace("def2-SVP\n", f"def2-SVP{solvent}\n")
+        if name in ("forward", "reverse"):
+            # The first corrected point must belong to the declared direction.
+            initial = "1.42" if name == "forward" else "1.38"
+            logs[name] = logs[name].replace("1.5 0 0", initial + " 0 0")
+        path.write_text(logs[name])
+    # Reverse direction is recorded as an incomplete output on its first process attempt.
+    termination = "****ORCA TERMINATED NORMALLY" if engine == "orca" else "Normal termination of Gaussian"
+    failed_reverse = logs["reverse"].partition(termination)[0]
+    payloads = {
+        "ts": logs["ts"], "next-forward": logs["forward"], "next-reverse": failed_reverse,
+        "next-forward-minimum": logs["product"], "crash-reverse": failed_reverse,
+        "retry-reverse": logs["reverse"],
+        "retry-reverse-minimum": logs["reactant"],
+    }
+    executable = directory / ("irc-fixture-" + engine)
+    executable.write_text(
+        f"#!{sys.executable}\nimport re, sys\nfrom pathlib import Path\n"
+        f"payloads = {payloads!r}\n"
+        "if len(sys.argv) > 1:\n"
+        "    stem = Path(sys.argv[1]).stem\n"
+        "    deck = Path(sys.argv[1]).read_text()\n"
+        "else:\n"
+        "    deck = sys.stdin.read()\n"
+        "    stem = re.search(r'^%chk=(.*)\\.chk$', deck, re.M)[1]\n"
+        "assert 'CPCM' in deck\n"
+        "if stem.endswith('-minimum'):\n"
+        "    assert 'Opt Freq' in deck\n"
+        "elif stem != 'ts':\n"
+        "    assert 'IRC' in deck\n"
+        "Path('controlled-invocation').touch(exist_ok=False)\n"
+        "sys.stdout.write(payloads[stem])\n"
+        "if stem == 'crash-reverse':\n"
+        "    raise SystemExit(42)\n"
+    )
+    executable.chmod(0o700)
+    env[f"CHEM_COMPUTE_LOCAL_{engine.upper()}_EXECUTABLE"] = str(executable)
+    suffix = ".inp" if engine == "orca" else ".gjf"
+    output_suffix = ".out" if engine == "orca" else ".log"
+    ts_input = "ts" + suffix
+    coordinates = "C 0.0 0.0 0.0\nO 2.8 0.0 0.0\nH 1.4 0.0 0.0\n"
+    (root / ts_input).write_text(
+        f"! HF def2-SVP{solvent} OptTS Freq\n%maxcore 250\n* xyz 0 2\n{coordinates}*\n"
+        if engine == "orca" else
+        f"%chk=ts.chk\n%mem=1GB\n%nprocshared=1\n#p HF/def2-SVP{solvent} Opt=(TS,CalcFC) Freq\n\nTS\n\n0 2\n{coordinates}\n"
+    )
+    resources = {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "local", "walltime": "00:00:10"}
+    args["project_root"] = str(root)
+    with _server(env) as process:
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {
+            "selections": {"visualization": [tool],
+                           "chem-compute": [PREPARE, SUBMIT, STATUS, COLLECT, kinetics_tool],
+                           "reaction-profile": [isotope_tool]},
+            "detail": "full",
+        }, 30)
+        assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 31)["servers"]
+        schemas = {row["name"]: row["inputSchema"] for row in catalog["tools"]}
+        counter = 32
+
+        def call(name, payload):
+            nonlocal counter
+            counter += 1
+            return call_mcp_tool(process, name, payload, counter)
+
+        def run_job(job, *, submit=True, expect_failure=False):
+            name = job["task_id"]
+            context = {"project_root": str(root), "task_id": name, "engine": engine,
+                       "backend": "local", "receipt_detail": "full", "execute": True}
+            prep = {**context, "input_path": job["input"]["path"], "task_family": job["task_family"],
+                    "resources": resources}
+            validate(prep, schemas[PREPARE])
+            prepared = call(PREPARE, prep)
+            assert prepared["status"] == "prepared", prepared.get("blockers", prepared)
+            if not submit:
+                return
+            launched = call(SUBMIT, context)
+            assert launched["status"] == "submitted", launched
+            assert launched["local_run_id"]
+            task_files, _ = task_directory(context)
+            _wait_for((task_files / "local-run-exit.json").exists)
+            observed = call(STATUS, context)
+            output = Path(job["input"]["path"]).stem + output_suffix
+            collected = call(COLLECT, {**context, "artifact_names": [output]})
+            if expect_failure:
+                assert observed["status"] == "failed" and observed["exit_code"] == 42
+                assert collected["blockers"] == ["completed_local_run_required"]
+                return {"task_id": name}
+            assert observed["status"] == "completed", observed
+            assert collected["status"] == "collected", collected
+            workdir = Path(prepared["workdir"])
+            assert (workdir / "controlled-invocation").is_file()
+            return {
+                "path": str((workdir / output).relative_to(root)), "task_id": name,
+                "atom_map": [0, 1, 2], "expected_sha256": hashlib.sha256((workdir / output).read_bytes()).hexdigest(),
+            }
+
+        def advance():
+            validate(args, schemas[tool])
+            result = call("chem_compute_call_tool", request)["result"]
+            assert result["status"] == "ok", result
+            return result["result"]
+
+        ts = run_job({"task_id": "saddle", "task_family": "transition_state", "input": {"path": ts_input}})
+        args.update(source_path=ts["path"], task_id=ts["task_id"])
+        settings["expected_sha256"] = ts["expected_sha256"]
+        first = advance()
+        assert first["status"] == "inputs_ready" and first["source"]["task_id"] == "saddle"
+        assert first["source_reads"] == 1 and len(first["jobs"]) == 2
+        forward, reverse = first["jobs"]
+        run_job(forward, submit=False)
+        settings["paths"]["forward"] = {"task_id": forward["task_id"]}
+        pending = advance()
+        assert [j["task_id"] for j in pending["jobs"]] == [reverse["task_id"]]
+        assert pending["directions"]["forward"]["status"] == "awaiting_output"
+        forward_output = run_job(forward)
+        del settings["paths"]["forward"]
+        omitted = advance()
+        assert [j["task_id"] for j in omitted["jobs"]] == [reverse["task_id"]]
+        assert omitted["directions"]["forward"]["status"] == "awaiting_output"
+        settings["paths"]["forward"] = forward_output
+        settings["paths"]["reverse"] = run_job(reverse)
+        partial = advance()
+        assert partial["status"] == "partial"
+        assert partial["directions"]["reverse"]["reason"].endswith(("termination_invalid", "termination_or_layer_invalid"))
+        assert [j["task_id"] for j in partial["jobs"]] == ["next-forward-minimum"]
+        repeated = advance()
+        assert repeated["jobs"][0]["input"]["reused"]
+        settings["minima"] = {"product": run_job(partial["jobs"][0])}
+        settings["retry_directions"] = ["reverse"]
+        assert advance()["jobs"] == []  # The first reverse task is sealed.
+        args["output_stem"] = "crash"
+        crash = advance()["jobs"]
+        assert [j["task_id"] for j in crash] == ["crash-reverse"]
+        settings["paths"]["reverse"] = run_job(crash[0], expect_failure=True)
+        checked = advance()
+        assert checked["directions"]["reverse"]["reason"] == "irc_local_task_confirmed_failed"
+        assert checked["jobs"] == []
+        args["output_stem"] = "retry"
+        recovered = advance()
+        assert [j["task_id"] for j in recovered["jobs"]] == ["retry-reverse"]
+        settings["paths"]["reverse"] = run_job(recovered["jobs"][0])
+        minimum = advance()["jobs"]
+        assert [j["task_id"] for j in minimum] == ["retry-reverse-minimum"]
+        settings["minima"]["reactant"] = run_job(minimum[0])
+        complete = advance()
+        assert complete["status"] == "endpoints_matched" and complete["jobs"] == []
+        assert complete["endpoint_check"]["assignment"] == settings["irc"]["expected_assignment"]
+        assert complete["source_reads"] == 5 and not complete["scientifically_qualified"]
+        product_spec = settings["minima"]["product"]
+        (root / "truncated-minimum.out").write_text(logs["product"].partition(termination)[0])
+        settings["minima"]["product"] = {"path": "truncated-minimum.out", "atom_map": [0, 1, 2]}
+        settings["retry_minima"] = ["product"]
+        args["output_stem"] = "endpoint-retry"
+        endpoint_retry = advance()
+        assert [(job["direction"], job["task_family"]) for job in endpoint_retry["jobs"]] == [
+            ("forward", "opt_freq")
+        ]
+        settings["minima"]["product"] = product_spec
+        del settings["retry_minima"]
+        product_spec["atom_map"] = [1, 0, 2]
+        wrong_atom_order = advance()
+        assert wrong_atom_order["directions"]["forward"]["reason"] == "product_atom_map_mismatch"
+        assert "product" not in wrong_atom_order["irc"]["sources"] and wrong_atom_order["jobs"] == []
+        product_spec["atom_map"] = [0, 1, 2]
+
+        p = reaction["parameters"]
+        for role, reference in (("reactant", settings["minima"]["reactant"]),
+                                ("product", settings["minima"]["product"]), ("ts", ts)):
+            p["species"][role]["conformers"][0]["path"] = reference["path"]
+        p["species"]["ts"]["conformers"][0]["irc"] = complete["irc"]
+        output = call("chem_compute_call_tool", {"server": "visualization", "tool": tool,
+                    "arguments": {**reaction, "project_root": str(root)}})["result"]["result"]
+        assert output["status"] == "complete", output
+        assert output["ensembles"]["reactant"]["used"] == 2
+        t = p["temperature_k"]
+        hartree = physical_constants["Hartree energy"][0]
+        rt_hartree = Boltzmann * t / hartree
+        standard = rt_hartree * math.log(R * t * 1000 / atm)
+        assert all(row["standard_shift_hartree"] == pytest.approx(standard) for row in output["conformers"])
+
+        def oscillator_entropy_over_kb(wavenumber):
+            energy_over_kt = Planck * c * 100 * wavenumber / (Boltzmann * t)
+            n = 1 / math.expm1(energy_over_kt)
+            return (1 + n) * math.log(1 + n) - n * math.log(n)
+
+        floor = oscillator_entropy_over_kb(p["qh_cutoff_cm1"])
+        predicted_shift = rt_hartree * sum(oscillator_entropy_over_kb(value) - floor for value in (100, 200))
+        assert output["conformers"][0]["qh_shift_hartree"] == pytest.approx(predicted_shift)
+        assert output["ensembles"]["reactant"]["g_hartree"] == pytest.approx(
+            output["conformers"][0]["g_hartree"] - rt_hartree * math.log(4), abs=1e-10
+        )
+        handoff = {"task": {"task_id": "reaction", "task_family": "microkinetics", "gate_status": "PASS",
+                   "handoff": {"initial": {"reactant": 1, "product": 0}, "time_s": 0.1, "molecular": output}}}
+        validate(handoff, schemas[kinetics_tool])
+        result = call(kinetics_tool, handoff)
+        assert result["status"] == "ok", result
+        rate, = result["required_followups"][0]["rates"]
+        barriers = output["reactions"][0]
+        for role in ("forward", "reverse"):
+            expected = Boltzmann * t / Planck * math.exp(-1000 * barriers[f"{role}_barrier_kj_mol"] / (R * t))
+            assert rate[f"{role}_s_inv"] == pytest.approx(expected)
+        assert rate["forward_s_inv"] / rate["reverse_s_inv"] == pytest.approx(
+            math.exp(-1000 * barriers["delta_g_kj_mol"] / (R * t))
+        )
+
+        def conditioned_case(name, temperature, mass, ts_g):
+            def masses(value):
+                if engine == "gaussian":
+                    return f" AtmWgt= 12.000 15.995 {value}\n"
+                return (" NO LB ZA FRAG MASS X Y Z\n"
+                        " 0 C 6.0000 0 12.000 0 0 0\n"
+                        " 1 O 8.0000 0 15.995 0 0 0\n"
+                        f" 2 H 1.0000 0 {value} 0 0 0\n\n")
+
+            conditioned = deepcopy(p)
+            conditioned["temperature_k"] = temperature
+            paths = conditioned["species"]["ts"]["conformers"][0]["irc"]
+            paths["isotope_masses_amu"] = [12.0, 15.995, mass]
+            for key, original in logs.items():
+                text = masses(mass) + original.replace("298.15", str(temperature))
+                if key == "ts":
+                    text = text.replace("-112.44", str(ts_g))
+                path = f"{name}-{key}.out"
+                (root / path).write_text(text)
+                if key in paths["sources"]:
+                    spec = paths["sources"][key]
+                    spec.update(path=path, segment_index=0,
+                                expected_sha256=hashlib.sha256(text.encode()).hexdigest())
+                if key in conditioned["species"]:
+                    conditioned["species"][key]["conformers"][0]["path"] = path
+                if key == "second":
+                    conditioned["species"]["reactant"]["conformers"][1]["path"] = path
+            for spec in conditioned["species"].values():
+                spec["isotope_masses_amu"] = paths["isotope_masses_amu"]
+            return {"id": name, "engine": engine, "parameters": conditioned}
+
+        cases = [
+            conditioned_case("light", t, 1.008, -112.44),
+            conditioned_case("heavy", t, 2.014, -112.438),
+            conditioned_case("hot", 330.0, 1.008, -112.44),
+        ]
+        batch_args = {"operation": "reaction_free_energies", "project_root": str(root),
+                      "parameters": {"cases": cases, "workers": 2}}
+        batch_call = {"server": "visualization", "tool": tool, "arguments": batch_args}
+        panel = call("chem_compute_call_tool", batch_call)["result"]["result"]
+        assert [item["status"] for item in panel["runs"]] == ["complete"] * 3
+        assert panel["runs"][2]["conditions"]["temperature_k"] == 330.0
+        isotope = skill_example("chem-gaussian-real-compute-runbook", isotope_tool, case="irc_isotopes")
+        isotope["arguments"]["molecular"] = panel
+        isotope["arguments"]["pairs"] += [
+            {"numerator": "heavy", "denominator": "light"},
+            {"numerator": "hot", "denominator": "heavy"},
+        ]
+        validate(isotope["arguments"], schemas[isotope_tool])
+        comparison = call("chem_compute_call_tool", isotope)["result"]
+        assert comparison["status"] == "partial", comparison
+        assert comparison["estimated_cases"] == 2
+        light, heavy, incompatible = comparison["comparisons"]
+        ref_ratio = math.exp(0.002 * hartree / (Boltzmann * t))
+        for direction in ("forward", "reverse"):
+            assert light["rates"][0][direction]["rate_ratio"] == pytest.approx(ref_ratio)
+            assert heavy["rates"][0][direction]["rate_ratio"] == pytest.approx(1 / ref_ratio)
+        assert incompatible["reason"] == "isotope_cases_require_same_engine_and_conditions"
+
+        tampered = root / "heavy-reverse.out"
+        tampered.write_text(tampered.read_text().replace("2.014", "1.008"))
+        new_hash = hashlib.sha256(tampered.read_bytes()).hexdigest()
+        cases[1]["parameters"]["species"]["ts"]["conformers"][0]["irc"]["sources"]["reverse"][
+            "expected_sha256"
+        ] = new_hash
+        revised = call("chem_compute_call_tool", batch_call)["result"]["result"]
+        assert revised["runs"][1]["status"] == "blocked"
+        assert revised["runs"][1]["conformers"][-1]["reason"] == "mapped_isotope_masses_mismatch"
+
+
 @pytest.mark.parametrize("fault", ["normal", "disconnect", "crash", "solver_failed", "timeout", "truncated"])
 def test_native_local_run_reconciles_without_redispatch(native_case, fault, monkeypatch):
     directory, _root, env = native_case

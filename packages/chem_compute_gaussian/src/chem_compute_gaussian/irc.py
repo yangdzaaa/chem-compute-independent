@@ -305,7 +305,14 @@ def render_continuation(record, role, settings):
         r"(?i)(?<!\S)(?:opt|freq|irc)(?:\s*=\s*(?:\([^()]*\)|[\w-]+))?(?!\S)",
         "", source_route,
     )
-    if source_route.strip().casefold() != method_basis.casefold():
+    chemistry = method_basis
+    if model["environment"] != "gas":
+        solvent_model = model["solvation_model"].upper()
+        if solvent_model not in {"PCM", "CPCM", "SMD"}:
+            raise ValueError("gaussian_irc_seed_solvation_model_unsupported")
+        chemistry += f" SCRF=({solvent_model},Solvent={model['environment']})"
+    # Route keywords can be reordered, but additional options may affect the surface.
+    if sorted(source_route.casefold().split()) != sorted(chemistry.casefold().split()):
         raise ValueError("gaussian_irc_seed_route_contains_additional_options")
     cores, memory = settings["nprocshared"], settings["memory"]
     if type(cores) is not int or not 1 <= cores <= 256 or not re.fullmatch(r"[1-9]\d*[KMGT]B", memory, re.I):
@@ -317,7 +324,7 @@ def render_continuation(record, role, settings):
         else:
             job = "Opt Freq"
         input_text = render_gaussian_input("irc" if role == "transition_state" else "opt_freq", {
-            **seed, "route": f"#p {method_basis} {job}", "title": settings["title"],
+            **seed, "route": f"#p {chemistry} {job}", "title": settings["title"],
             "checkpoint": f"{stem}.chk", "memory": memory, "nprocshared": cores,
         }).text
         jobs[direction] = input_text

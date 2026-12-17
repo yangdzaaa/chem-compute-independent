@@ -28,7 +28,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v24"
+VERSION = "orca.scientific-reader.v25"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
 THERMAL_FIELDS = {
@@ -285,9 +285,11 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             from .irc import render_continuation
 
             record["custom_isotopes"] = bool(re.search(
-                r"(?i)\bIsotopes\b|\bmass\s*(?:=|\d)", segment,
+                r"(?i)\bIsotopes\b|\bM\s*=|\bmass\s*(?:=|\d)", segment,
             ))
-            record["inputs"] = render_continuation(record, irc_role, irc_prepare, segment)
+            record["inputs"] = render_continuation(
+                record, "transition_state" if irc_role == "frequency" else irc_role, irc_prepare, segment,
+            )
         return record
     read = _cclib(segment)
     if read["status"] != "ok":
