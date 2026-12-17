@@ -30,9 +30,18 @@ from .lattice_kmc_diagnostics import (
     record_event,
 )
 from .lattice_kmc_interactions import compile_interactions, corrected_rate
-from .lattice_kmc_model import Model, PeriodicLattice, Positive, Seconds, compile_model, digest
+from .lattice_kmc_model import (
+    Model,
+    PeriodicLattice,
+    Positive,
+    Seconds,
+    Seed,
+    compile_model,
+    digest,
+)
 from .lattice_kmc_observables import Layout, Residence, aggregate_window, window_values
 from .lattice_kmc_products import selectivity_report
+from .lattice_kmc_protocol import compile_staged_rates
 from .lattice_kmc_sampling import Sampling, block_errors
 
 NATIVE_CONTRACT = "chem.compute.lattice-kmc-native-result.v1"
@@ -67,6 +76,12 @@ class NativeCheckpoint(Input):
     payload_sha256: str
 
 
+class NativeEventPage(Input):
+    seed: Seed
+    offset: Annotated[int, Field(ge=0, le=MAX_EVENTS_PER_REPLICA)] = 0
+    limit: Annotated[int, Field(ge=1, le=256)] = 32
+
+
 NativeEvent = tuple[Positive, Annotated[int, Field(ge=0, lt=MAX_PROCESSES)]]
 
 
@@ -75,6 +90,7 @@ class NativeTrace(Input):
     crossing: NativeEvent | None
     reason: Literal["absorbed", "event_budget", "horizon"]
     state: list[str] = Field(min_length=1, max_length=MAX_SITES)
+    switches: list[tuple[Positive, list[str]]] | None = Field(default=None, max_length=31)
 
 
 _TRACES = TypeAdapter(Annotated[list[NativeTrace], Field(min_length=1, max_length=MAX_REPLICAS)])
@@ -99,7 +115,7 @@ class NativeObservations:
     diagnostics: DiagnosticHistory | None
 
 
-def _catalog(model, compiled, interactions):
+def _catalog(model, compiled, interactions, protocol=None):
     states = sorted({state for labels in model.site_types.values() for state in labels})
     if len(states) > MAX_STATES:
         raise ValueError("lattice_native_state_limit")
@@ -109,13 +125,15 @@ def _catalog(model, compiled, interactions):
     for embedding, instance in enumerate(compiled.instances):
         correction = interactions.corrections[embedding] if interactions else None
         neighbors = correction.neighbors if correction else ()
-        rate = compiled.rates[instance.rule_index]
-        directions = [(False, rate.forward), (True, rate.reverse)]
+        rates = [stage[instance.rule_index] for stage in protocol.rates] if protocol else [
+            compiled.rates[instance.rule_index]
+        ]
+        directions = [(False, [r.forward for r in rates]), (True, [r.reverse for r in rates])]
         size = math.prod(len(values) for _, values in neighbors)
-        if len(rows) + size * sum(value > 0 for _, value in directions) > MAX_PROCESSES:
+        if len(rows) + size * sum(any(bases) for _, bases in directions) > MAX_PROCESSES:
             raise ValueError("lattice_native_process_limit")
-        for reverse, base in directions:
-            if base == 0:
+        for reverse, bases in directions:
+            if not any(bases):
                 continue
             before, after = (instance.after, instance.before) if reverse else (
                 instance.before, instance.after
@@ -124,7 +142,7 @@ def _catalog(model, compiled, interactions):
                 context = tuple(
                     (site, names[state]) for (site, _), state in zip(neighbors, environment, strict=True)
                 )
-                value = base
+                values = bases
                 if correction is not None:
                     delta = math.fsum(
                         (correction.constant, *(
@@ -134,16 +152,19 @@ def _catalog(model, compiled, interactions):
                         ))
                     )
                     factor = correction.reverse_factor if reverse else correction.forward_factor
-                    value = corrected_rate(base, factor, delta)
-                if not 1e-100 <= value <= 1e100:
+                    values = [corrected_rate(base, factor, delta) for base in bases]
+                if any(value and not 1e-100 <= value <= 1e100 for value in values):
                     raise ValueError("lattice_native_rate_out_of_range")
                 rows.append({
                     "name": f"p{len(rows):04d}",
                     "conditions": (*zip(instance.sites, map(names.get, before), strict=True), *context),
                     "actions": (*zip(instance.sites, map(names.get, after), strict=True), *context),
-                    "rate": value, "rule_index": instance.rule_index, "reverse": reverse,
+                    "rate": 1.0 if protocol else values[0],
+                    "rule_index": instance.rule_index, "reverse": reverse,
                     "embedding": embedding,
                 })
+                if protocol:
+                    rows[-1]["stage_rates"] = values
     if not rows:
         raise ValueError("lattice_native_catalog_has_no_positive_rates")
     return names, rows, [names[state] for state in initial]
@@ -296,7 +317,7 @@ def _read_traces(path):
 
 
 def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling, layout,
-                seed, diagnostics):
+                seed, diagnostics, protocol=None):
     events, crossing, reason = raw.events, raw.crossing, raw.reason
     if (
         len(events) > budget
@@ -306,11 +327,24 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
     ):
         raise ValueError("lattice_native_invalid_termination")
     previous_count = prefix.events if prefix else 0
+    switches = raw.switches or []
+    observed = (
+        max(events[-1][0] if events else 0.0, switches[-1][0] if switches else 0.0)
+        if reason == "event_budget" else horizon
+    )
+    if protocol:
+        expected = [time for time in protocol.boundaries if time <= observed]
+        if raw.switches is None or [time for time, _ in switches] != expected:
+            raise ValueError("lattice_native_stage_switch_mismatch")
+    elif raw.switches is not None:
+        raise ValueError("lattice_native_unexpected_stage_switch")
+    next_event = events[previous_count] if previous_count < len(events) else crossing
     if prefix and (
         len(events) < previous_count
         or digest(events[:previous_count]) != prefix.trace_sha256
         or (previous_count and events[previous_count - 1][0] > prefix.time_s)
-        or (len(events) > previous_count and events[previous_count][0] < prefix.time_s)
+        or (next_event is not None and next_event[0] < prefix.time_s)
+        or observed < prefix.time_s
     ):
         raise ValueError("lattice_native_checkpoint_replay_mismatch")
     lookup = {name: state for state, name in names.items()}
@@ -323,21 +357,40 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
     ) if diagnostics[0] else None
     clock = 0.0
 
-    def enabled(process):
-        return all(names[state[site]] == name for site, name in process["conditions"])
+    def enabled(process, stage):
+        rate = process["stage_rates"][stage] if protocol else process["rate"]
+        return rate > 0 and all(names[state[site]] == name for site, name in process["conditions"])
 
-    def matched_process(index):
+    def matched_process(index, stage):
         if index >= len(catalog):
             raise ValueError("lattice_native_invalid_process_index")
         process = catalog[index]
-        if not enabled(process):
+        if not enabled(process, stage):
             raise ValueError("lattice_native_process_condition_mismatch")
         return process
 
-    for event_time, index in events:
+    switch_index = 0
+    switches_readback = []
+
+    def verify_switches(through, events_so_far):
+        nonlocal switch_index
+        while switch_index < len(switches) and switches[switch_index][0] <= through:
+            if switches[switch_index][1] != [names[value] for value in state]:
+                raise ValueError("lattice_native_stage_state_readback_mismatch")
+            switches_readback.append({
+                "time_s": switches[switch_index][0],
+                "events_total": events_so_far,
+                "occupancy_sha256": digest(switches[switch_index][1]),
+            })
+            switch_index += 1
+
+    for count, (event_time, index) in enumerate(events):
         if not clock < event_time < horizon:
             raise ValueError("lattice_native_invalid_event_time")
-        process = matched_process(index)
+        verify_switches(event_time, count)
+        if switch_index and switches[switch_index - 1][0] == event_time:
+            raise ValueError("lattice_native_invalid_event_time")
+        process = matched_process(index, switch_index)
         for row, duration in sampling.spans(clock, event_time):
             residence.accumulate(integrals[row], duration)
         windows = sampling.count_rows(event_time)
@@ -351,17 +404,23 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
         sites, updated = zip(*process["actions"], strict=True)
         residence.update(sites, tuple(lookup[value] for value in updated))
         clock = event_time
-    observed = clock if reason == "event_budget" else horizon
+    verify_switches(observed, len(events))
     for row, duration in sampling.spans(clock, observed):
         residence.accumulate(integrals[row], duration)
     final_state = [names[value] for value in state]
     if crossing is not None:
         event_time, index = crossing
-        if not clock < event_time < math.inf:
+        anchor = max(clock, switches[-1][0]) if switches else clock
+        if not anchor < event_time < math.inf:
             raise ValueError("lattice_native_invalid_event_time")
-        for site, name in matched_process(index)["actions"]:
+        if (
+            protocol and reason == "event_budget" and switch_index < len(protocol.boundaries)
+            and protocol.boundaries[switch_index] <= event_time
+        ):
+            raise ValueError("lattice_native_stage_switch_mismatch")
+        for site, name in matched_process(index, switch_index)["actions"]:
             final_state[site] = name
-    elif any(map(enabled, catalog)):
+    elif any(enabled(row, switch_index) for row in catalog):
         raise ValueError("lattice_native_absorption_readback_mismatch")
     if final_state != raw.state:
         raise ValueError("lattice_native_final_state_readback_mismatch")
@@ -370,16 +429,23 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
         window_values(layout, compiled, observed_seconds.get(i, 0), integral, counts[i])
         for i, integral in enumerate(integrals)
     ]
+    absorbed_at = None
+    if reason == "absorbed":
+        absorbed_at = protocol.terminal_zero_start(compiled, state, observed, clock) if protocol else clock
+        if absorbed_at is None:
+            reason = "horizon"
     metadata = {
         "seed": seed, "trajectory_time_s": observed, "stop_reason": reason, "events_total": len(events),
         "events_this_call": len(events) - previous_count,
-        "absorbed_at_s": clock if reason == "absorbed" else None,
+        "absorbed_at_s": absorbed_at,
     }
+    if protocol:
+        metadata["stage_switches"] = switches_readback
     record = {"time_s": observed, "events": len(events), "trace_sha256": digest(events)}
     return values, metadata, record, NativeObservations(seed, observed, counts, history)
 
 
-def _windows(model, controls, compiled, layout, sampling, observations, diagnostics):
+def _windows(model, controls, compiled, layout, sampling, observations, diagnostics, protocol=None):
     windows = {}
     row_limit = controls.row_limit if controls.detail == "compact" else None
     definition = controls.selectivity
@@ -407,7 +473,7 @@ def _windows(model, controls, compiled, layout, sampling, observations, diagnost
         if duration and competition is not None:
             result["competition"] = competition_report(
                 competition, [row[3] for row in observations], [row[1] for row in observations],
-                sampling, index, compiled, diagnostics,
+                sampling, index, compiled, diagnostics, protocol=protocol,
             )
         if name == "production" and sampling.boundaries:
             result["block_sampling"] = {
@@ -423,9 +489,30 @@ def _windows(model, controls, compiled, layout, sampling, observations, diagnost
     return windows
 
 
+def _event_page(page, model, compiled, catalog, traces, protocol):
+    trace = traces[model.seeds.index(page.seed)]
+    events = []
+    for offset, (time_s, process) in enumerate(
+        trace.events[page.offset : page.offset + page.limit], start=page.offset
+    ):
+        row = catalog[process]
+        instance = compiled.instances[row["embedding"]]
+        events.append({
+            "index": offset,
+            "time_s": time_s,
+            "stage_index": protocol.stage_at(time_s) if protocol else 0,
+            "rule_id": model.rules[row["rule_index"]].id,
+            "direction": "reverse" if row["reverse"] else "forward",
+            "role_sites": [compiled.sites[site].id for site in instance.sites],
+        })
+    following = page.offset + len(events)
+    return {
+        "seed": page.seed, "offset": page.offset, "matched_event_count": len(trace.events),
+        "next_offset": following if following < len(trace.events) else None, "events": events,
+    }
+
+
 def run_native_lattice(model: Model, controls, raw_checkpoint):
-    if model.network is not None and model.network.potential_protocol is not None:
-        raise ValueError("lattice_native_potential_protocol_requires_internal_backend")
     diagnostics = controls.diagnostics
     if (
         controls.rate_study is not None or controls.size_study is not None
@@ -445,6 +532,9 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
         raise ValueError("replica_seeds_must_be_unique")
     if any(seed > 2**31 - 1 for seed in model.seeds):
         raise ValueError("lattice_native_requires_31_bit_seeds")
+    event_page = controls.native_event_page
+    if event_page is not None and event_page.seed not in model.seeds:
+        raise ValueError("lattice_native_event_page_seed_not_found")
     backend = controls.backend
     horizon = controls.stop_time_s if controls.stop_time_s is not None else model.end_time_s
     if horizon > model.end_time_s:
@@ -468,8 +558,9 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
         raise ValueError("lattice_native_evidence_root_must_be_outside_repository")
     compiled = compile_model(model)
     interactions = compile_interactions(model, compiled)
+    protocol = compile_staged_rates(model, compiled.rates, interactions)
     prepared_diagnostics = prepare_diagnostics(model, compiled, diagnostics)
-    names, catalog, initial = _catalog(model, compiled, interactions)
+    names, catalog, initial = _catalog(model, compiled, interactions, protocol)
     sampling, layout = Sampling.build(model), Layout.build(model, compiled)
     if controls.selectivity is not None:
         reservoirs = {name for rate in compiled.rates for name in rate.reservoir_change}
@@ -482,6 +573,8 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
         "species": list(names.values()), "initial": initial, "processes": catalog,
         "seeds": model.seeds, "horizon": horizon, "budgets": budgets,
     }
+    if protocol:
+        request["switch_times_s"] = protocol.boundaries
     deadline = time.monotonic() + TIMEOUT_S
     with tempfile.TemporaryDirectory(prefix=f"lattice-{backend}-", dir=root) as scratch:
         work = Path(scratch)
@@ -512,7 +605,7 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
     observations = [
         _read_trace(
             raw, prefix, horizon, budget, names, catalog, compiled, sampling, layout, seed,
-            prepared_diagnostics,
+            prepared_diagnostics, protocol,
         )
         for raw, prefix, budget, seed in zip(rows, prefixes, budgets, model.seeds, strict=True)
     ]
@@ -532,7 +625,7 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
         ),
         "native_receipt": {
             "model_xml_sha256": xml_sha, "event_catalog_sha256": digest(catalog),
-            "readback_sha256": digest([row.model_dump(mode="json") for row in rows]),
+            "readback_sha256": digest([row.model_dump(mode="json", exclude_unset=True) for row in rows]),
             "native_process_count": len(catalog),
             "build_reused": build_reused,
             "build_artifact_sha256": artifact.sha256 if artifact else None,
@@ -563,8 +656,18 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
             "tof_site_count": compiled.tof_site_count, "window_endpoint_convention": "[start, end)",
         },
         "replicas": [row[1] for row in observations],
-        "windows": _windows(model, controls, compiled, layout, sampling, observations, prepared_diagnostics),
+        "windows": _windows(
+            model, controls, compiled, layout, sampling, observations, prepared_diagnostics, protocol
+        ),
     }
+    if protocol:
+        result["potential_protocol"] = protocol.report(
+            model, indices, "native_redraw_at_deterministic_switches"
+        )
+        if interactions is not None:
+            result["local_detailed_balance"]["scope"] = "initial_stage"
+    if event_page is not None:
+        result["native_event_page"] = _event_page(event_page, model, compiled, catalog, rows, protocol)
     if controls.detail == "compact":
         result.update(
             rate_row_count=len(model.rules), row_offset=controls.row_offset, row_limit=controls.row_limit

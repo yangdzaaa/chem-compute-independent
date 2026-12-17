@@ -2,6 +2,7 @@
 
 import math
 from bisect import bisect_right
+from copy import deepcopy
 from dataclasses import dataclass
 
 from scipy.constants import Boltzmann, elementary_charge
@@ -17,6 +18,38 @@ class StagedRates:
 
     def stage_at(self, time_s):
         return bisect_right(self.boundaries, time_s)
+
+    def report(self, model, indices, hazard_method):
+        protocol = model.network.potential_protocol
+        return {
+            "evidence": protocol.evidence,
+            "hazard_method": hazard_method,
+            "production_conditions": (
+                "driven" if any(time > model.equilibration_s for time in self.boundaries)
+                else "constant"
+            ),
+            "rate_row_count": len(model.rules),
+            "stages": [
+                {
+                    "start_s": start,
+                    "end_s": stage.end_time_s,
+                    "potential_v": stage.potential_v,
+                    "reservoir_activity_overrides": stage.reservoir_activities.copy(),
+                    "rates": [
+                        {
+                            "rule_id": model.rules[index].id,
+                            "forward_s_inv": rates[index].forward,
+                            "reverse_s_inv": rates[index].reverse,
+                            "potential_response": deepcopy(rates[index].provenance.get("potential_response")),
+                        }
+                        for index in indices
+                    ],
+                }
+                for start, stage, rates in zip(
+                    (0.0, *self.boundaries), protocol.stages, self.rates, strict=True,
+                )
+            ],
+        }
 
     def anchor(self, time_s, last_event_s):
         stage = self.stage_at(time_s)

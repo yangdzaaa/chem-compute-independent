@@ -24,3 +24,17 @@ license: LicenseRef-Chem-Compute-Source-Available-1.0
 - 比较不同初态、预平衡时长、观测窗口及晶格尺寸。对稳态产率的判断同时需要时段稳定性、有限尺寸检查和速率模型证据。可用 `lattice_kmc_export` 的 `replicas` 表复算每种状态及产物的均值和标准误。
 
 当唯一事件始终可用且发生率保持恒定时，观测窗口的事件计数服从 Poisson 分布，均值和方差均为事件速率乘以窗口时长。两状态可逆扩散的平衡占据可由正逆速率比直接计算。可用这两种模型分别检查物理时钟和停留时间统计。
+
+## kmos 和 kmcos 的分阶段对照
+
+在 `chem_compute_campaign_plan_followups` 中复用 [Skill 的 `spatial_potential_protocol` 输入](../SKILL.md#run-and-resume-spatial-kmc-through-mcp)，设置 `handoff.options.backend` 为 `kmos` 或 `kmcos`。此例的前向吸附在首段为零，0.5 s 后重新启用。用首段返回的检查点续算至 1.5 s，可比较两个切换点的占据摘要。原生引擎构建固定的有限晶格过程目录，在每个切换时刻重设 Fortran 方向速率并核对占据、物理时间和事件计数。跨越切换的旧条件试探事件会回退占据并重新抽样。
+
+读 `replicas[].stage_switches` 核对切换时刻、累计接受事件数和占据摘要。删除 `stop_time_s`，提交返回的 `handoff.checkpoint` 和原始模型，跨进程也会重放并核验前缀。修改条件应从新轨迹开始。对单个副本可设置 `options.native_event_page`，例如 `{"seed":1,"offset":0,"limit":16}`。响应页给出物理时间、阶段索引、方向、规则和参与格点，使用 `next_offset` 继续查看同一轨迹。只统计落在所请求的半开窗口内的已接受事件。分段、竞争首达和覆盖度用于合成小晶格数值对照，生产期跨越条件切换时应按受驱动过程解读。
+
+在每个切换处用格点占据逐一核对原生可用过程，并核对总倾向，单位为 s⁻¹。若回读报告事件恰在切换点、漏过切换或下一事件早于检查点时钟，调用会返回阻断和对应原因。保留原始检查点和输入，使用同一后端恢复，或在同一条件下从已知初态重跑。预算截断后的 `next_offset=null` 表示已到本次可见事件末尾。要取得后续事件，先续算，再从已有事件数取页。固定条件下可用精确稳态分布比较正逆配对流。分阶段首达对照则按顺序传播每段生成矩阵，并将被追踪的首个方向转移到相应的吸收态。
+
+## Zacros 公开案例
+
+公开的 Pt(111) 水煤气变换教程把形成能和侧向作用放在 `energetics_input.dat`，把反应物种、格点匹配、方向和势垒参数放在 `mechanism_input.dat`。教程中的对称 CO–CO 邻居团簇在图匹配中出现两次，因此每次匹配用 `graph_multiplicity 2` 归一。Chem Compute 的显式边把每条物理配对计一次，映射时沿用每条物理配对的能量。还应核对晶格邻接、初态、温度、气相压力单位以及前因子与逆向约定。 [Zacros 从 DFT 到输入教程](https://zacros.org/resources/tutorials/10-tutorial-4-dft-energies-to-zacros-input?showall=1)
+
+公开的 ZGB 输出演示用 `specnum_output.txt` 读取按时间记录的物种数，用 `procstat_output.txt` 核对累计过程计数。时间增量和计数增量必须来自同一段，快照间隔内的逐事件时间仍未知。Zacros 的本机适配状态以实时探测和实际许可为准。 [ZacrosResults 公开输出演示](https://www.scm.com/doc/pyzacros/components/zacrosresults.html)

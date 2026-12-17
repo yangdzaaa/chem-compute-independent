@@ -34,7 +34,12 @@ from .lattice_kmc_model import (
     compile_model,
     digest,
 )
-from .lattice_kmc_native import NATIVE_CONTRACT, NativeCheckpoint, run_native_lattice
+from .lattice_kmc_native import (
+    NATIVE_CONTRACT,
+    NativeCheckpoint,
+    NativeEventPage,
+    run_native_lattice,
+)
 from .lattice_kmc_observables import (
     Layout,
     Residence,
@@ -78,6 +83,7 @@ class Options(Input):
         default="internal",
         description="Native kmos/kmcos cross-checks are limited to small finite cells.",
     )
+    native_event_page: NativeEventPage | None = None
 
 
 class ReplicaCheckpoint(Input):
@@ -566,6 +572,8 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
         raise ValueError("lattice_row_offset_requires_compact_detail")
     if controls.backend != "internal":
         return run_native_lattice(model, controls, checkpoint)
+    if controls.native_event_page is not None:
+        raise ValueError("lattice_native_event_page_requires_native_backend")
     if controls.rate_study is not None:
         return run_rate_study(model, controls, checkpoint, _run_single)
     if controls.size_study is not None:
@@ -899,33 +907,9 @@ def _run_single(
     if backend_capabilities is not None:
         summary["backend_capabilities"] = backend_capabilities
     if protocol:
-        summary["potential_protocol"] = {
-            "evidence": model.network.potential_protocol.evidence,
-            "hazard_method": "piecewise_constant_exponential_at_deterministic_switches",
-            "production_conditions": "driven" if driven_production else "constant",
-            "rate_row_count": len(model.rules),
-            "stages": [
-                {
-                    "start_s": start,
-                    "end_s": stage.end_time_s,
-                    "potential_v": stage.potential_v,
-                    "reservoir_activity_overrides": stage.reservoir_activities,
-                    "rates": [
-                        {
-                            "rule_id": rule.id,
-                            "forward_s_inv": rate.forward,
-                            "reverse_s_inv": rate.reverse,
-                            "potential_response": deepcopy(rate.provenance.get("potential_response")),
-                        }
-                        for rule, rate in zip(model.rules[page], rates[page], strict=True)
-                    ],
-                }
-                for start, stage, rates in zip(
-                    (0.0, *protocol.boundaries), model.network.potential_protocol.stages,
-                    protocol.rates, strict=True,
-                )
-            ],
-        }
+        summary["potential_protocol"] = protocol.report(
+            model, range(len(model.rules))[page], "piecewise_constant_exponential_at_deterministic_switches"
+        )
     if interactions is not None:
         summary["local_detailed_balance"] = deepcopy(interactions.report)
         if protocol:
