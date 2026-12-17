@@ -28,6 +28,7 @@ from chem_compute_ml.grouped_regression import (
     _cv_splits,
     _dataset_version,
     _Record,
+    fit_numeric_regressor,
     label_provenance,
 )
 from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest
@@ -100,6 +101,11 @@ def read_batch(raw, reference):
     batch = GroupedRegression.model_validate(raw)
     if batch.model_family != "random_forest" and batch.model_family not in FORMATS:
         raise ValueError(f"feature_explanation_requires_tree_regressor:{batch.model_family}")
+    if batch.tuning is not None:
+        raise ValueError(
+            "feature_explanation_refit_does_not_replay_nested_tuning: "
+            "for a final boosted model use predict_grouped_v1.local_sample_ids with the pinned artifact"
+        )
     if reference is not None and reference.get("matrix") is not None:
         supplied_matrix = reference["matrix"]
         keys = (
@@ -287,7 +293,7 @@ def fit_tree_regressor(batch, values, targets, columns, *, negative_control=Fals
         ranked = np.argsort(-scores, kind="stable")[: batch.select_k]
         selected = [selected[i] for i in ranked]
     model = _build_regressor(batch)
-    model.fit(values[:, selected], targets)
+    fit_numeric_regressor(model, batch.model_family, values[:, selected], targets)
     return model, selected
 
 

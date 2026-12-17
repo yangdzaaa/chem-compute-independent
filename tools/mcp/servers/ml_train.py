@@ -20,7 +20,11 @@ from chem_compute_ml.candidate_predictions import (
     import_ml_candidate_predictions,
 )
 from chem_compute_ml.feature_explanation import FeatureExplanation, explain_grouped_regression
-from chem_compute_ml.grouped_regression import GroupedRegression, grouped_regression
+from chem_compute_ml.grouped_regression import (
+    GroupedRegression,
+    TuningInterrupted,
+    grouped_regression,
+)
 from chem_compute_ml.input_objects import (
     MlInputObjectPreviewRequest,
     prepare_ml_input_object_preview,
@@ -220,8 +224,8 @@ def tools() -> list[ToolSpec]:
                 " Element handoff defaults to element holdout. predict_grouped_v1 accepts optional grid_rows from electronic grid_check to replay coarser DOS moments."
                 " Both regressions support leave_out_by=parent_id, material_id, element or material_class, optional select_k by training-fold absolute Pearson correlation and permutation_repeats (0-100) on equal-size held-out groups. Reload reports feature-range and nearest-neighbor support."
                 " Optional model_family=xgboost, lightgbm or catboost fits installed CPU backends with the same split and grouped calibration. Their version-pinned native model data support reload and explicit local_sample_ids for native Tree SHAP."
-                " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires an existing offline pinned Julia runtime and external evidence root. SISSO/SISSO++ are blocked when no separately registered executable and version-pinned adapter are available, with no PySR substitution."
-                " Optional tuning runs bounded Optuna trials inside each outer training fold. It never reads outer held-out labels. completed_trials resumes a prior trial log. The tuning receipt reports inner-group MAE, pruning, timeout and seed."
+                " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires offline pinned Julia and an external evidence root. For model_family=sissopp supply the sissopp options for a one-descriptor fit using a server-configured, SHA-256-pinned SISSO++ 1.2.6 executable. The Fortran SISSO remains an external workflow. Both formula artifacts replay without their training runtime."
+                " Optional tuning runs Optuna within each outer training fold. Inner-fold feature selection never sees its validation labels. Each trial averages connected-group MAEs within folds. A request time budget can return a partial tuning_checkpoint and digest; pass them as tuning.resume and tuning.expected_resume_sha256 with the same training inputs. n_trials is the total per study. Calibration/test labels cannot determine selected parameters."
                 " feature_explanation_v1 can use local_attribution=tree_shap for explicit local_sample_ids when SHAP is installed."
                 " Use include_group_errors and group_error_offset to inspect primary-scope model and baseline error by connected group in target units."
                 " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
@@ -597,6 +601,15 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     )
                 else:
                     receipt = grouped_regression(raw)
+            except TuningInterrupted as exc:
+                return _preview_result(
+                    operation, mode, status="partial",
+                    blockers=[str(exc).split(":", 1)[0]], message=str(exc),
+                    receipt=dict(
+                        tuning_checkpoint=exc.checkpoint, tuning_checkpoint_sha256=exc.sha256,
+                        tuning_work=exc.work,
+                    ),
+                )
             except ImportError as exc:
                 return _preview_result(
                     operation,

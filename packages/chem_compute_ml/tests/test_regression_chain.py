@@ -386,7 +386,7 @@ def test_optuna_tuning_is_inner_grouped_and_blind_to_outer_labels(call):
         assert report["trial_count"] <= 4
         assert report["best_params"]["max_depth"] in (3, 6)
         assert report["best_params"]["min_samples_leaf"] in (1, 2)
-        assert report["objective"] == "mean inner-group MAE"
+        assert report["objective"] == "mean inner-fold group-macro MAE"
     changed = deepcopy(request)
     for row in changed["labels"]:
         if row["split"] == "test":
@@ -398,12 +398,18 @@ def test_optuna_tuning_is_inner_grouped_and_blind_to_outer_labels(call):
     assert [item["best_value"] for item in changed_receipt["tuning"]] == [
         item["best_value"] for item in tuned["tuning"]
     ]
-    resumed = deepcopy(request)
-    resumed["tuning"]["n_trials"] = 1
-    resumed["tuning"]["timeout_seconds"] = 0.0001
-    resumed["tuning"]["completed_trials"] = tuned["tuning"][0]["completed_trials"]
+    assert changed_receipt["tuning_checkpoint_sha256"] == tuned["tuning_checkpoint_sha256"]
+    resumed = deepcopy(changed)
+    resumed["tuning"].update(
+        resume=tuned["tuning_checkpoint"], expected_resume_sha256=tuned["tuning_checkpoint_sha256"],
+    )
     resumed_receipt = call(resumed)["receipt"]
-    assert resumed_receipt["tuning"][0]["best_value"] == tuned["tuning"][0]["best_value"]
+    assert resumed_receipt["tuning"] == tuned["tuning"]
+    resumed["tuning"]["expected_resume_sha256"] = "0" * 64
+    assert "tuning_checkpoint_mismatch" in call(resumed)["message"]
+    resumed["tuning"]["expected_resume_sha256"] = tuned["tuning_checkpoint_sha256"]
+    resumed["labels"][0]["label"] += 0.1
+    assert "tuning_study_mismatch" in call(resumed)["message"]
     invalid = deepcopy(request)
     invalid["tuning"]["search_space"] = {"n_estimators": [2, 4]}
     assert "tuning_unknown_search_parameter" in call(invalid)["message"]
@@ -411,6 +417,181 @@ def test_optuna_tuning_is_inner_grouped_and_blind_to_outer_labels(call):
     symbolic["model_family"] = "pysr"
     symbolic["symbolic"] = {"operators": ["+"], "iterations": 1, "max_complexity": 4}
     assert "tuning_requires_numeric_model_family" in call(symbolic)["message"]
+
+
+def test_optuna_inner_selection_and_unequal_groups_match_independent_reference(call):
+    import numpy as np
+    from sklearn.ensemble import RandomForestRegressor
+    from sklearn.model_selection import GroupKFold
+
+    pytest.importorskip("optuna", exc_type=ImportError)
+    rng = np.random.default_rng(535)
+    group = np.repeat(np.arange(8), [1, 2, 4, 8, 1, 2, 4, 8])
+    x = rng.normal(size=(len(group), 2))
+    y = (1 + group % 2) * x[np.arange(len(x)), group % 2] + rng.normal(size=len(x))
+    cols = ("x", "z")
+    request = dict(
+        operation="grouped_regression_v1",
+        features=[dict(name=name, unit="1", source="fixture") for name in cols],
+        target=dict(name="response", unit="eV", source="fixture"),
+        rows=[
+            dict(sample_id=f"r{i}", values=row.tolist(), label=float(label),
+                 material_id=f"g{g}", parent_id=f"p{g}", rotation_group=f"p{g}")
+            for i, (row, label, g) in enumerate(zip(x, y, group, strict=True))
+        ],
+        seed=3, trees=6, folds=2, select_k=1,
+        tuning=dict(n_trials=1, inner_folds=2, search_space={"max_depth": [3]}),
+    )
+    receipt = call(request)["receipt"]
+    selected_differed = False
+
+    def select(index):
+        return int(np.argmax(np.abs(np.corrcoef(x[index].T, y[index])[:2, 2])))
+
+    for report, fold in zip(receipt["tuning"], range(2), strict=True):
+        outer_held = [int(row["sample_id"][1:]) for row in receipt["predictions"] if row["fold"] == fold]
+        outer = np.array(sorted(set(range(len(x))) - set(outer_held)))
+        errors, median_errors = [], []
+        for fit, valid in GroupKFold(2).split(outer, groups=group[outer]):
+            fit, valid = outer[fit], outer[valid]
+            j = select(fit)
+            selected_differed |= j != select(outer)
+            reg = RandomForestRegressor(n_estimators=6, max_depth=3, random_state=3, n_jobs=1)
+            reg.fit(x[fit, j:j + 1], y[fit])
+            predicted = reg.predict(x[valid, j:j + 1])
+            bins = [group[valid] == g for g in np.unique(group[valid])]
+            errors.append(np.mean([np.mean(np.abs(predicted[b] - y[valid][b])) for b in bins]))
+            median_errors.append(np.mean([np.mean(np.abs(np.median(y[fit]) - y[valid][b])) for b in bins]))
+        assert report["best_value"] == pytest.approx(np.mean(errors))
+        assert report["inner_baseline_mae"] == pytest.approx(np.mean(median_errors))
+    assert selected_differed
+
+
+def test_optuna_partial_checkpoint_replays_sampler_without_refitting_trials(call, monkeypatch):
+    from chem_compute_ml import grouped_regression as grouped
+
+    pytest.importorskip("optuna", exc_type=ImportError)
+    req = training()
+    req["tuning"] = dict(n_trials=3, seed=7, search_space={"max_depth": [3, 5]})
+    baseline = call(req)["receipt"]
+    initial = deepcopy(req)
+    initial["tuning"]["timeout_seconds"] = 1
+    clock = iter((0, 0, 0, 0, 2))
+    with monkeypatch.context() as patch:
+        patch.setattr(grouped, "monotonic", lambda: next(clock))
+        partial = call(initial)
+    assert partial["status"] == "partial"
+    assert not partial["training_executed"]
+    checkpoint = partial["receipt"]
+    assert len(checkpoint["tuning_checkpoint"]["fold:0"]["trials"]) == 1
+    resumed = deepcopy(req)
+    resumed["tuning"].update(
+        resume=checkpoint["tuning_checkpoint"], expected_resume_sha256=checkpoint["tuning_checkpoint_sha256"],
+    )
+    after = call(resumed)["receipt"]
+    assert after["tuning_checkpoint"] == baseline["tuning_checkpoint"]
+    assert after["predictions"] == baseline["predictions"]
+    assert after["calibration"] == baseline["calibration"]
+    assert after["artifact_sha256"] == baseline["artifact_sha256"]
+    assert after["tuning_work"]["replayed_trials"] == 1
+    assert after["tuning_work"]["inner_fits"] == baseline["tuning_work"]["inner_fits"] - 2
+    assert baseline["tuning_work"]["inner_fits"] < 3 * 3 * 2
+
+
+def test_tuned_matrix_budget_feedback_keeps_holdouts_and_discards_stale_tuning(call):
+    pytest.importorskip("optuna", exc_type=ImportError)
+    req = training()
+    req.update(select_k=1, tuning=dict(n_trials=3, seed=3, search_space={"max_depth": [3]}))
+    extra = matrix(20, 4, offset=14)
+    extra_labels = [
+        dict(
+            sample_id=src["id"], source_sha256=src["source_sha256"], task_id=src["task_id"],
+            material_id=src["id"], parent_id=src["id"], rotation_group=src["id"],
+            element="Fe" if index < 2 else "Ni", species="O", split="train",
+            label=0.1 * (index + 2), reference="clean+O", settings_hash="pbe-450",
+        )
+        for index, src in enumerate(extra["provenance"])
+    ]
+    req["additional_batches"] = [dict(feature_matrix=extra, labels=extra_labels)]
+    trained = call(req)
+    assert "receipt" in trained, trained.get("message", trained)
+    fit = trained["receipt"]
+    assert fit["tuning_work"] == {"inner_fits": 6, "cached_fold_metrics": 12, "replayed_trials": 0}
+    assert fit["calibration"]["status"] == "empirical"
+    pool = matrix(10, 5, offset=10)
+    rows = [
+        dict(sample_id=key, parent_id=key, rotation_group=key, material_id=key,
+             cost=cost, element=element, species="O")
+        for key, cost, element in zip(
+            pool["samples"], [2, 2, 1, 5, 1], ["Fe", "Fe", "Cu", "Ni", "Fe"], strict=True,
+        )
+    ]
+    rows[1]["parent_id"] = "s8"
+    rows[-1]["rotation_group"] = rows[2]["rotation_group"]
+    query = dict(
+        operation="predict_grouped_v1", artifact=fit["artifact"],
+        expected_sha256=fit["artifact_sha256"], feature_matrix=pool,
+        compact=True, interval_policy="supported_only",
+        acquisition=dict(
+            rows=rows, count=3, budget=2, cost_unit="job", diversity_weight=0,
+            outside="explore", selection_mode="pareto", objectives=dict(prediction="minimize", cost="minimize"),
+        ),
+    )
+    scoped = call(query)["receipt"]
+    plan = scoped["acquisition"]
+    (selected,) = plan["selected"]
+    assert selected["sample_id"] == "s10"
+    assert plan["cost"] == query["acquisition"]["budget"]
+    assert plan["excluded"] == {
+        "holdout_category_or_missing": 1, "linked_to_seen_or_holdout_family": 1,
+        "over_initial_budget": 1, "seen_identity": 1,
+    }
+    label = {
+        k: selected[k] for k in ("sample_id", "source_sha256", "task_id", "material_id",
+                                  "parent_id", "rotation_group", "element", "species")
+    } | dict(label=2.5, split="train", reference="clean+O", settings_hash="pbe-450")
+    updated_request = dict(
+        req, additional_batches=[*req["additional_batches"], dict(feature_matrix=pool, labels=[label])],
+        feedback=dict(plan=plan, expected_plan_sha256=plan["plan_sha256"]),
+    )
+    stale = dict(updated_request, tuning=dict(
+        req["tuning"], resume=fit["tuning_checkpoint"],
+        expected_resume_sha256=fit["tuning_checkpoint_sha256"],
+    ))
+    assert "tuning_study_mismatch" in call(stale)["message"]
+    updated = call(updated_request)["receipt"]
+    assert updated["matrix"]["feedback"]["appended"] == ["s10"]
+    for role in ("calibration", "test"):
+        assert fit["dataset_version"]["partitions"][role] == updated["dataset_version"]["partitions"][role]
+    assert fit["artifact_sha256"] != updated["artifact_sha256"]
+
+
+def test_optuna_retain_failed_trial_and_resume_with_larger_budget(call, monkeypatch):
+    from chem_compute_ml import grouped_regression as grouped
+
+    pytest.importorskip("optuna", exc_type=ImportError)
+    request = training()
+    request["tuning"] = dict(n_trials=1, seed=7, search_space={"max_depth": [4]})
+
+    def build_failure(*_, **__):
+        raise ValueError("fixture backend failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(grouped, "_build_regressor", build_failure)
+        partial = call(request)
+    assert partial["message"] == "tuning_no_completed_trials:fold:0"
+    assert partial["status"] == "partial"
+    checkpoint = partial["receipt"]
+    failed, = checkpoint["tuning_checkpoint"]["fold:0"]["trials"]
+    assert failed["state"] == "FAIL" and "fixture backend failure" in failed["error"]
+    assert checkpoint["tuning_work"]["inner_fits"] == 0
+    request["tuning"].update(
+        n_trials=2, resume=checkpoint["tuning_checkpoint"],
+        expected_resume_sha256=checkpoint["tuning_checkpoint_sha256"],
+    )
+    recovered = call(request)["receipt"]
+    assert recovered["tuning"][0]["trial_states"] == {"COMPLETE": 1, "PRUNED": 0, "FAIL": 1}
+    assert recovered["tuning_work"]["replayed_trials"] == 1
 
 
 @pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
@@ -553,6 +734,108 @@ def test_optuna_skill_example_through_source_stdio(tmp_path, monkeypatch):
         receipt = response["receipt"]
         assert receipt["tuning"][0]["outer_labels_used"] is False
         assert receipt["artifact"]["tuning"] == receipt["tuning"]
+        exhausted = dict(request, tuning=dict(request["tuning"], timeout_seconds=1e-10))
+        interrupted = call_mcp_tool(source, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": tool,
+            "arguments": {"project_root": str(tmp_path), "request": exhausted},
+        }, next(sequence))["result"]
+        assert interrupted["status"] == "partial", interrupted
+        checkpoint = interrupted["receipt"]
+        resumed = dict(request, tuning=dict(
+            request["tuning"], resume=checkpoint["tuning_checkpoint"],
+            expected_resume_sha256=checkpoint["tuning_checkpoint_sha256"],
+        ))
+        replay = call_mcp_tool(source, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": tool,
+            "arguments": {"project_root": str(tmp_path), "request": resumed},
+        }, next(sequence))["result"]
+        assert replay["receipt"]["artifact_sha256"] == receipt["artifact_sha256"]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+
+
+def test_sissopp_dimensional_skill_pinned_native_and_formula_reload(tmp_path, monkeypatch):
+    import os
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    exe = Path(os.environ.get("CHEM_COMPUTE_SISSOPP_EXECUTABLE", Path.home() / "Python/bin/sisso++"))
+    if not exe.is_file():
+        pytest.skip("SISSO++ v1.2.6 is not installed")
+    tool = "ml_train_evaluate_predictions"
+    request = skill_example("chem-ml-real-compute-runbook", tool, case="sissopp-grouped-fit")["request"]
+    values = [(1, 3), (2, 1.5), (3, 5), (4, 2), (5, 6), (6, 3), (7, 1), (8, 8)]
+    request["rows"] = [
+        dict(sample_id=f"r{i}", values=list(pair), label=2.75 * pair[0] * pair[1],
+             material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"rot{i}")
+        for i, pair in enumerate(values)
+    ]
+    options = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+
+    def invoke(source, payload, number):
+        return call_mcp_tool(source, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": tool,
+            "arguments": {"project_root": str(tmp_path), "request": payload},
+        }, number)["result"]
+
+    sequence = count(2)
+    source = start_mcp_server("compute", env_overrides=dict(
+        options, CHEM_COMPUTE_SISSOPP_EXECUTABLE=str(exe), CHEM_COMPUTE_SISSOPP_SHA256="0" * 64,
+    ))
+    try:
+        initialize_mcp(source)
+        assert "ml-train" in call_mcp_tool(
+            source, "chem_compute_list_servers", {"compact": True}, next(sequence),
+        )["servers"]
+        schema = call_mcp_tool(source, "chem_compute_list_tools", {
+            "server": "ml-train", "tool": tool, "detail": "full",
+        }, next(sequence))
+        assert "SissoppOptions" in schema["tools"][0]["inputSchema"]["$defs"]
+        failure = invoke(source, request, next(sequence))
+        assert "sissopp_executable_digest_mismatch" in failure["message"]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+    sequence = count(2)
+    source = start_mcp_server("compute", env_overrides=dict(
+        options, CHEM_COMPUTE_SISSOPP_EXECUTABLE=str(exe),
+        CHEM_COMPUTE_SISSOPP_SHA256=hashlib.sha256(exe.read_bytes()).hexdigest(),
+    ))
+    try:
+        initialize_mcp(source)
+        fit = invoke(source, request, next(sequence))
+        assert fit["status"] == "ok", fit.get("message", fit)
+        fitted = fit["receipt"]
+        assert fitted["model_family_version"] == "1.2.6"
+        assert fitted["metrics"]["mae"] < 1e-10
+        assert fitted["symbolic"]["native_settings"]["fix_intercept"]
+        assert fitted["reload"]["identical_predictions"]
+        blocked = dict(request, sissopp=dict(request["sissopp"], fit_intercept=True))
+        assert "sissopp_fitted_intercept_requires_dimensionless_target" in invoke(
+            source, blocked, next(sequence),
+        )["message"]
+        blocked = dict(request, target=dict(request["target"], unit="K"))
+        assert "no_dimensionally_valid_sissopp_descriptor" in invoke(source, blocked, next(sequence))["message"]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+    source = start_mcp_server("compute", env_overrides=dict(
+        options, CHEM_COMPUTE_SISSOPP_EXECUTABLE="", CHEM_COMPUTE_SISSOPP_SHA256="",
+    ))
+    try:
+        initialize_mcp(source)
+        report = invoke(source, dict(
+            operation="predict_grouped_v1", features=request["features"], artifact=fitted["artifact"],
+            expected_sha256=fitted["artifact_sha256"],
+            candidates=[dict(sample_id="fresh", values=[3.5, 2.5]), dict(sample_id="outside", values=[32, 12])],
+        ), 2)["receipt"]
+        row, outside = report["predictions"]
+        assert row["prediction"] == pytest.approx(2.75 * 3.5 * 2.5)
+        assert report["domain"][1]["status"] == "outside"
+        assert "lower" not in outside
     finally:
         source.terminate()
         source.wait(timeout=10)
@@ -579,6 +862,20 @@ def test_booster_skill_cross_process(tmp_path, monkeypatch, family):
     request.update(
         feature_matrix=fixture["feature_matrix"], labels=fixture["labels"], model_family=family
     )
+    request["tuning"] = dict(
+        n_trials=2, seed=23, search_space={"learning_rate": [0.03, 0.1]},
+    )
+    singleton = deepcopy(request)
+    extra = matrix(20, 4, offset=17)
+    extra_labels = [
+        dict(
+            fixture["labels"][0], sample_id=src["id"], source_sha256=src["source_sha256"],
+            task_id=src["task_id"], material_id=src["id"], parent_id=src["id"],
+            rotation_group=src["id"], element="Fe" if i < 2 else "Ni", label=0.5 * i + 6.5,
+        )
+        for i, src in enumerate(extra["provenance"])
+    ]
+    request["additional_batches"] = [dict(feature_matrix=extra, labels=extra_labels)]
     source = start_mcp_server("compute", env_overrides=options)
     sequence = count(2)
     try:
@@ -592,7 +889,19 @@ def test_booster_skill_cross_process(tmp_path, monkeypatch, family):
         assert "expected_pool_sha256" in str(
             schema["tools"][0]["inputSchema"]["properties"]["request"]
         )
-        fit = invoke(source, request, next(sequence))["receipt"]
+        if family in ("catboost", "lightgbm"):
+            blocked = invoke(source, singleton, next(sequence))
+            assert blocked["status"] == "partial", blocked
+            trial = blocked["receipt"]["tuning_checkpoint"]["fold:0"]["trials"][0]
+            assert f"insufficient_{family}_training_rows" in trial["error"]
+        fit_result = invoke(source, request, next(sequence))
+        assert fit_result["status"] == "ok", fit_result.get("message", fit_result)
+        fit = fit_result["receipt"]
+        assert fit["tuning"][-1]["scope"] == "final"
+        unsupported = invoke(source, dict(
+            operation="feature_explanation_v1", scope="out_of_fold", regression=request,
+        ), next(sequence))
+        assert "feature_explanation_refit_does_not_replay_nested_tuning" in unsupported["message"]
     finally:
         source.terminate()
         source.wait(timeout=10)
@@ -630,6 +939,8 @@ def test_booster_skill_cross_process(tmp_path, monkeypatch, family):
             r["prediction"] for r in fit["export_check"][:8]
         ]
         (local,) = second["local_attribution"]
+        assert local["sample_id"] == "s8"
+        assert local["prediction"] == fit["export_check"][8]["prediction"]
         assert abs(local["additivity_residual"]) <= local["additivity_tolerance"]
         assert local["domain"]["status"] == "outside"
     finally:

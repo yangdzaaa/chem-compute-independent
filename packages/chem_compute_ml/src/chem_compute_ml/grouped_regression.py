@@ -5,13 +5,16 @@ import json
 import platform
 from datetime import datetime
 from itertools import islice
+from time import monotonic
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from chem_compute_ml.split_calibration import components, intervals
 
-ModelFamily = Literal["random_forest", "xgboost", "lightgbm", "catboost", "sisso", "pysr"]
+ModelFamily = Literal["random_forest", "xgboost", "lightgbm", "catboost", "sisso", "sissopp", "pysr"]
+SYMBOLIC_FAMILIES = {"sisso", "sissopp", "pysr"}
+TuningChoice = int | float | Literal["sqrt", "log2"]
 
 
 class _Record(BaseModel):
@@ -67,6 +70,27 @@ class SymbolicOptions(_Record):
     training_rmse_tolerance: float = Field(default=0.0, ge=0)
 
 
+class SissoppOptions(_Record):
+    operators: list[Literal["+", "-", "*", "/"]] = Field(min_length=1, max_length=4)
+    max_rung: int = Field(default=1, ge=0, le=2)
+    sis_features: int = Field(default=16, ge=1, le=64)
+    max_models: int = Field(default=4, ge=1, le=8)
+    fit_intercept: bool = False
+    training_rmse_tolerance: float = Field(default=0.0, ge=0)
+
+
+class TuningTrial(_Record):
+    state: Literal["COMPLETE", "PRUNED", "FAIL"]
+    params: dict[str, TuningChoice]
+    fold_mae: list[float] = Field(max_length=5)
+    error: str | None = None
+
+
+class TuningStudy(_Record):
+    study_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    trials: list[TuningTrial] = Field(max_length=64)
+
+
 class TuningOptions(_Record):
     """Bounded Optuna search performed inside each outer validation fold."""
 
@@ -76,8 +100,13 @@ class TuningOptions(_Record):
     timeout_seconds: float | None = Field(default=None, gt=0, le=300)
     prune_after_fold: bool = True
     study_name: str | None = None
-    completed_trials: list[dict] = Field(default_factory=list, max_length=64)
-    search_space: dict[str, list] = Field(default_factory=dict)
+    completed_trials: list[dict] = Field(
+        default_factory=list, max_length=64, deprecated=True,
+        description="Unbound legacy logs are rejected. Use the per-study resume checkpoint.",
+    )
+    search_space: dict[str, list[TuningChoice]] = Field(default_factory=dict)
+    resume: dict[str, TuningStudy] = Field(default_factory=dict, max_length=64)
+    expected_resume_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class GroupedRegression(_Record):
@@ -100,6 +129,7 @@ class GroupedRegression(_Record):
         default="random_forest", exclude_if=lambda value: value == "random_forest"
     )
     symbolic: SymbolicOptions | None = Field(default=None, exclude_if=lambda value: value is None)
+    sissopp: SissoppOptions | None = Field(default=None, exclude_if=lambda value: value is None)
     export_bayesian_reference: bool = Field(default=False, exclude_if=lambda value: not value)
     tuning: TuningOptions | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -332,6 +362,10 @@ def _build_regressor(batch, overrides=None):
         from chem_compute_ml.symbolic_regression import SymbolicRegressor
 
         return SymbolicRegressor(batch)
+    if family == "sissopp":
+        from chem_compute_ml.sissopp_regression import SissoppRegressor
+
+        return SissoppRegressor(batch)
     try:
         if family == "xgboost":
             from xgboost import XGBRegressor
@@ -373,112 +407,278 @@ def _build_regressor(batch, overrides=None):
     raise ValueError(f"model_family_unavailable:{family}")
 
 
-def _tune_model(batch, x, y, groups, train_indices):
-    """Tune only on an outer-fold training partition and return a replayable receipt."""
-    if batch.tuning is None:
-        return {}, None
-    if batch.model_family in ("sisso", "pysr"):
-        raise ValueError("tuning_requires_numeric_model_family")
-    import time
-
+def select_training_columns(x, y, select_k):
     import numpy as np
+    from sklearn.feature_selection import r_regression
 
-    try:
-        import optuna
-    except (ImportError, OSError) as exc:
-        raise ValueError("model_family_unavailable:optuna") from exc
-    options = batch.tuning
-    allowed = {
-        "random_forest": {"max_depth", "min_samples_leaf", "max_features", "max_samples"},
-        "xgboost": {"max_depth", "learning_rate", "subsample", "colsample_bytree", "min_child_weight"},
-        "lightgbm": {"max_depth", "learning_rate", "num_leaves", "min_child_samples", "feature_fraction"},
-        "catboost": {"depth", "learning_rate", "l2_leaf_reg", "random_strength", "bagging_temperature"},
-    }[batch.model_family]
-    if any(key not in allowed for key in options.search_space):
-        raise ValueError("tuning_unknown_search_parameter")
+    if select_k is None:
+        return list(range(x.shape[1]))
+    if len(y) < 2 or not np.ptp(y):
+        raise ValueError("insufficient_training_variation_for_selection")
+    centered = x - x.mean(axis=0)
+    centered[:, np.ptp(x, axis=0) == 0] = 0
+    scores = np.abs(r_regression(centered, y - y.mean(), center=False))
+    return np.argsort(-scores, kind="stable")[:select_k].tolist()
 
-    def values_for(name, trial):
-        values = options.search_space.get(name)
-        if values is None:
-            defaults = {
-                "max_depth": [3, 5, 8], "min_samples_leaf": [1, 2, 4],
-                "max_features": [0.5, 1.0], "max_samples": [0.7, 1.0],
-                "learning_rate": [0.03, 0.1], "subsample": [0.8, 1.0],
-                "colsample_bytree": [0.8, 1.0], "min_child_weight": [1.0, 3.0],
-                "num_leaves": [7, 15, 31], "min_child_samples": [5, 10, 20],
-                "feature_fraction": [0.7, 1.0], "depth": [4, 6, 8],
-                "l2_leaf_reg": [1.0, 3.0, 10.0], "random_strength": [0.0, 1.0],
-                "bagging_temperature": [0.0, 1.0],
-            }
-            values = defaults[name]
-        if not isinstance(values, list) or not values:
-            raise ValueError("tuning_search_space_empty")
-        if any(type(value) not in (int, float, str) or isinstance(value, bool) for value in values):
-            raise ValueError("tuning_search_space_value_invalid")
-        return trial.suggest_categorical(name, values)
 
-    train_indices = np.asarray(train_indices, dtype=int)
-    train_groups = [groups[i] for i in train_indices]
-    unique_groups = sorted(set(train_groups), key=str)
-    if len(unique_groups) < options.inner_folds:
-        raise ValueError("tuning_insufficient_inner_groups")
-    previous = [item for item in options.completed_trials if isinstance(item, dict) and item.get("state") == "COMPLETE"]
-    sampler = optuna.samplers.TPESampler(seed=options.seed)
-    pruner = optuna.pruners.MedianPruner(n_startup_trials=1, n_warmup_steps=0)
-    study = optuna.create_study(
-        direction="minimize", sampler=sampler, pruner=pruner,
-        study_name=options.study_name, load_if_exists=False,
-    )
-    from sklearn.model_selection import GroupKFold
+def fit_numeric_regressor(model, family, values, labels):
+    if family in ("catboost", "lightgbm") and len(values) < 2:
+        raise ValueError(f"insufficient_{family}_training_rows")
+    if family == "catboost":
+        import numpy as np
 
-    inner = list(GroupKFold(options.inner_folds).split(train_indices, groups=train_groups))
-    trial_records = list(options.completed_trials)
-    deadline = time.monotonic() + options.timeout_seconds if options.timeout_seconds else None
+        # Some macOS builds terminate on invalid native fits during C++ unwinding.
+        if np.all(labels == labels[0]):
+            raise ValueError("catboost_constant_training_labels")
+        if np.any(np.abs(values) > np.finfo(np.float32).max):
+            raise ValueError("catboost_training_feature_outside_float32_range")
+        quantized = values.astype(np.float32)
+        if np.all(quantized == quantized[0]):
+            raise ValueError("catboost_constant_training_features")
+    return model.fit(values, labels)
+
+
+class TuningInterrupted(ValueError):
+    def __init__(self, checkpoint, work, reason="tuning_time_budget_exhausted"):
+        super().__init__(reason)
+        self.checkpoint = checkpoint
+        self.sha256 = _tuning_digest(checkpoint)
+        self.work = work
+
+
+def _tuning_digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def fit_request(batch):
+    """Canonical model request, independent of timeout or checkpoint transport."""
+    data = batch.model_dump(mode="json")
+    if "tuning" in data:
+        options = data["tuning"]
+        options.update(timeout_seconds=None, resume={}, expected_resume_sha256=None)
+    return data
+
+
+def _tuning_space(family, options):
+    positive_unit = (0, 1, False, False)
+    nonnegative = (0, 1000, True, False)
+    rules = {
+        "random_forest": {
+            "max_depth": (1, 64, True, True), "min_samples_leaf": (1, 1024, True, True),
+            "max_features": positive_unit, "max_samples": positive_unit,
+        },
+        "xgboost": {
+            "max_depth": (1, 16, True, True), "learning_rate": positive_unit,
+            "subsample": positive_unit, "colsample_bytree": positive_unit, "min_child_weight": nonnegative,
+        },
+        "lightgbm": {
+            "max_depth": (1, 16, True, True), "learning_rate": positive_unit,
+            "num_leaves": (2, 1024, True, True), "min_child_samples": (1, 1024, True, True),
+            "feature_fraction": positive_unit,
+        },
+        "catboost": {
+            "depth": (1, 10, True, True), "learning_rate": positive_unit, "l2_leaf_reg": nonnegative,
+            "random_strength": nonnegative, "bagging_temperature": nonnegative,
+        },
+    }[family]
     defaults = {
         "random_forest": {"max_depth": [3], "min_samples_leaf": [1]},
         "xgboost": {"max_depth": [3], "learning_rate": [0.1]},
         "lightgbm": {"num_leaves": [15], "learning_rate": [0.1]},
         "catboost": {"depth": [6], "learning_rate": [0.1]},
-    }[batch.model_family]
-    for _trial_number in range(options.n_trials):
-        if deadline and time.monotonic() >= deadline:
-            break
+    }[family]
+    space = dict(sorted((options.search_space or defaults).items()))
+    for name, values in space.items():
+        if name not in rules:
+            raise ValueError("tuning_unknown_search_parameter")
+        low, high, inclusive, integer = rules[name]
+        bounded = []
+        for value in values:
+            if family == "random_forest" and name in ("max_features", "max_samples", "min_samples_leaf"):
+                bounded.append(
+                    (isinstance(value, str) and name == "max_features")
+                    or (type(value) is int and 1 <= value <= 1024)
+                    or (type(value) is float and 0 < value <= 1)
+                )
+            else:
+                bounded.append(
+                    not isinstance(value, str) and (low <= value if inclusive else low < value)
+                    and value <= high and (not integer or type(value) is int)
+                )
+        if not 1 <= len(values) <= 32 or len(set(values)) != len(values) or not all(bounded):
+            raise ValueError(f"tuning_search_space_value_invalid:{name}")
+    return space
+
+
+def _tune_model(batch, rows, x, y, groups, partitions):
+    """Use a separate, replayable Optuna study for each outer training partition."""
+    from importlib.metadata import version
+
+    import numpy as np
+    from sklearn.model_selection import GroupKFold
+
+    try:
+        import optuna
+    except (ImportError, OSError) as exc:
+        raise ValueError("model_family_unavailable:optuna") from exc
+
+    options = batch.tuning
+    if "completed_trials" in options.model_fields_set and options.model_dump()["completed_trials"]:
+        raise ValueError("tuning_unbound_trial_log: use the per-study tuning checkpoint")
+    if len(partitions) > 64:
+        raise ValueError("tuning_too_many_studies")
+    checkpoint = {key: study.model_dump(mode="json") for key, study in options.resume.items()}
+    if (
+        bool(checkpoint) != bool(options.expected_resume_sha256)
+        or (options.expected_resume_sha256 and options.expected_resume_sha256 != _tuning_digest(checkpoint))
+        or checkpoint.keys() - partitions.keys()
+    ):
+        raise ValueError("tuning_checkpoint_mismatch")
+
+    space = _tuning_space(batch.model_family, options)
+    runtime = {name: version(name) for name in ("optuna", "scikit-learn", "numpy")}
+    runtime.update(python=platform.python_version(), machine=platform.machine())
+    if batch.model_family != "random_forest":
+        from chem_compute_ml.portable_boosting import booster_version
+
+        runtime[batch.model_family] = booster_version(batch.model_family)
+
+    def partition_setup(scope, train):
+        train_groups = np.asarray([groups[i] for i in train])
+        if len(set(train_groups)) < options.inner_folds:
+            raise ValueError(f"tuning_insufficient_inner_groups:{scope}")
+        inner = list(GroupKFold(options.inner_folds).split(train, groups=train_groups))
+        fingerprint = _tuning_digest(dict(
+            revision="chem.ml.optuna.group_macro.v2", scope=scope, runtime=runtime,
+            family=batch.model_family, model_seed=batch.seed, trees=batch.trees, select_k=batch.select_k,
+            feature_columns=[col.model_dump(mode="json") for col in batch.features],
+            target=batch.target.model_dump(mode="json"), space=space, seed=options.seed,
+            prune_after_fold=options.prune_after_fold,
+            training_rows=[rows[i].model_dump(mode="json") for i in train],
+            connected_groups=train_groups.tolist(),
+            inner_splits=[held.tolist() for _, held in inner],
+        ))
+        prior = checkpoint.get(scope)
+        if prior and (prior["study_sha256"] != fingerprint or len(prior["trials"]) > options.n_trials):
+            raise ValueError(f"tuning_study_mismatch:{scope}")
+        return inner, train_groups, fingerprint
+
+    def tell(study, trial, record, scope, *, replay=False):
+        scores = record["fold_mae"]
+        state = record["state"]
+        if (
+            len(scores) > options.inner_folds or any(score < 0 for score in scores)
+            or (state == "COMPLETE" and len(scores) != options.inner_folds)
+        ):
+            raise ValueError(f"invalid_tuning_trial_scores:{scope}")
+        if replay and options.prune_after_fold:
+            for step in range(len(scores)):
+                trial.report(float(np.mean(scores[:step + 1])), step)
+        if state == "COMPLETE":
+            study.tell(trial, float(np.mean(scores)))
+        else:
+            study.tell(trial, state=optuna.trial.TrialState[state])
+
+    def ask(study):
         trial = study.ask()
-        params = {name: values_for(name, trial) for name in options.search_space or defaults}
-        errors = []
-        try:
-            for step, (inner_train, inner_test) in enumerate(inner):
-                fit_rows = train_indices[inner_train]
-                test_rows = train_indices[inner_test]
-                candidate = _build_regressor(batch, params)
-                candidate.fit(x[fit_rows], y[fit_rows])
-                errors.append(float(np.mean(np.abs(candidate.predict(x[test_rows]) - y[test_rows]))))
-                if options.prune_after_fold:
-                    trial.report(float(np.mean(errors)), step)
-                if options.prune_after_fold and trial.should_prune():
-                    raise optuna.TrialPruned()
-            value = float(np.mean(errors))
-            study.tell(trial, value)
-            trial_records.append(dict(number=trial.number, state="COMPLETE", value=value, params=params))
-        except optuna.TrialPruned:
-            study.tell(trial, state=optuna.trial.TrialState.PRUNED)
-            trial_records.append(dict(number=trial.number, state="PRUNED", params=params))
-        except Exception as exc:
-            study.tell(trial, state=optuna.trial.TrialState.FAIL)
-            trial_records.append(dict(number=trial.number, state="FAIL", params=params, error=str(exc)[:160]))
-    complete = [trial for trial in study.trials if trial.state == optuna.trial.TrialState.COMPLETE]
-    prior_best = min(previous, key=lambda item: float(item["value"])) if previous else None
-    if not complete and prior_best is None:
-        raise ValueError("tuning_no_completed_trials")
-    if prior_best and (not complete or float(prior_best["value"]) <= study.best_value):
-        best_params, best_value = prior_best["params"], float(prior_best["value"])
-    else:
-        best = study.best_trial
-        best_params, best_value = best.params, best.value
-    return dict(best_params=best_params, best_value=best_value, trial_count=len(trial_records),
-                completed_trials=trial_records, inner_folds=options.inner_folds,
-                seed=options.seed, objective="mean inner-group MAE", outer_labels_used=False,
-                interrupted=bool(deadline and time.monotonic() >= deadline)), best_params
+        return trial, {name: trial.suggest_categorical(name, choices) for name, choices in space.items()}
+
+    def group_mae(errors, held_groups):
+        _, members = np.unique(held_groups, return_inverse=True)
+        return float(np.mean(np.bincount(members, weights=errors) / np.bincount(members)))
+
+    # Check every supplied checkpoint against its fold before fitting anything.
+    contexts = {scope: partition_setup(scope, train) for scope, train in partitions.items()}
+    deadline = monotonic() + options.timeout_seconds if options.timeout_seconds else None
+    counts = dict(inner_fits=0, cached_fold_metrics=0, replayed_trials=0)
+    reports = {}
+    for scope, train in partitions.items():
+        inner, train_groups, fingerprint = contexts[scope]
+        entry = checkpoint.setdefault(scope, dict(study_sha256=fingerprint, trials=[]))
+        records = entry["trials"]
+        study = optuna.create_study(
+            direction="minimize", sampler=optuna.samplers.TPESampler(seed=options.seed),
+            pruner=optuna.pruners.MedianPruner(n_startup_trials=1, n_warmup_steps=0),
+            study_name=options.study_name,
+        )
+        observed = {}
+        for previous in records:
+            trial, params = ask(study)
+            if params != previous["params"]:
+                raise ValueError(f"tuning_trial_sequence_mismatch:{scope}")
+            tell(study, trial, previous, scope, replay=True)
+            for step, value in enumerate(previous["fold_mae"]):
+                key = (tuple(params.values()), step)
+                if observed.setdefault(key, value) != value:
+                    raise ValueError(f"inconsistent_tuning_trial_replay:{scope}")
+            counts["replayed_trials"] += 1
+
+        baselines = []
+        work = []
+        for fit_indices, valid_indices in inner:
+            fit, valid = train[fit_indices], train[valid_indices]
+            held_groups = train_groups[valid_indices]
+            med = np.median(y[fit])
+            baselines.append(group_mae(np.abs(y[valid] - med), held_groups))
+            work.append((fit, valid, held_groups))
+
+        # A selector is fitted on each inner training set and reused across trials.
+        prepared = {}
+        for _ in range(len(records), options.n_trials):
+            if deadline is not None and monotonic() >= deadline:
+                raise TuningInterrupted(checkpoint, counts)
+            trial, params = ask(study)
+            errors = []
+            state, error = "COMPLETE", None
+            try:
+                for step, (fit, valid, held_groups) in enumerate(work):
+                    if deadline is not None and monotonic() >= deadline:
+                        raise TuningInterrupted(checkpoint, counts)
+                    key = (tuple(params.values()), step)
+                    if key in observed:
+                        mae = observed[key]
+                        counts["cached_fold_metrics"] += 1
+                    else:
+                        if step not in prepared:
+                            selected = select_training_columns(x[fit], y[fit], batch.select_k)
+                            prepared[step] = x[fit][:, selected], x[valid][:, selected]
+                        fit_x, valid_x = prepared[step]
+                        candidate = _build_regressor(batch, params)
+                        counts["inner_fits"] += 1
+                        fit_numeric_regressor(candidate, batch.model_family, fit_x, y[fit])
+                        mae = group_mae(np.abs(candidate.predict(valid_x) - y[valid]), held_groups)
+                        if not np.isfinite(mae):
+                            raise ValueError("nonfinite_tuning_metric")
+                        observed[key] = mae
+                    errors.append(mae)
+                    if options.prune_after_fold:
+                        trial.report(float(np.mean(errors)), step)
+                        if trial.should_prune() and step + 1 < len(work):
+                            state = "PRUNED"
+                            break
+            except TuningInterrupted:
+                raise
+            except Exception as exc:
+                state, error = "FAIL", f"{type(exc).__name__}: {exc}"[:160]
+            record = dict(params=params, fold_mae=errors, state=state, error=error)
+            tell(study, trial, record, scope)
+            records.append(record)
+        trial_states = {name: sum(item["state"] == name for item in records) for name in (
+            "COMPLETE", "PRUNED", "FAIL",
+        )}
+        if not trial_states["COMPLETE"]:
+            raise TuningInterrupted(checkpoint, counts, f"tuning_no_completed_trials:{scope}")
+        reports[scope] = dict(
+            scope=scope, study_sha256=fingerprint, best_params=study.best_params, best_value=study.best_value,
+            trial_count=len(records), trial_states=trial_states, inner_folds=options.inner_folds,
+            inner_validation_rows=[len(valid) for _, valid, _ in work],
+            inner_validation_groups=[len(set(groups)) for _, _, groups in work],
+            inner_baseline_mae=float(np.mean(baselines)), seed=options.seed,
+            objective="mean inner-fold group-macro MAE", outer_labels_used=False,
+        )
+    return reports, checkpoint, counts
 
 
 def _permutation(model, x, y, groups, names, repeats, seed):
@@ -519,11 +719,15 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
 
     batch = GroupedRegression.model_validate(raw)
     forest = batch.model_family == "random_forest"
-    symbolic = batch.model_family == "pysr" and batch.symbolic is not None
-    if batch.tuning is not None and batch.model_family in ("sisso", "pysr"):
+    pysr = batch.model_family == "pysr" and batch.symbolic is not None
+    sissopp = batch.model_family == "sissopp"
+    symbolic = pysr or sissopp
+    if batch.tuning is not None and batch.model_family in SYMBOLIC_FAMILIES:
         raise ValueError("tuning_requires_numeric_model_family")
-    if not symbolic and batch.symbolic is not None:
+    if not pysr and batch.symbolic is not None:
         raise ValueError("symbolic_options_require_pysr")
+    if sissopp != (batch.sissopp is not None):
+        raise ValueError("sissopp_options_required_for_native_fit")
     if batch.export_bayesian_reference and not batch.export_model:
         raise ValueError("bayesian_reference_requires_export_model")
     names = [c.name for c in batch.features]
@@ -571,34 +775,32 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
         splits = list(islice(splits, 7))
         if len(splits) > 6:
             raise ValueError("symbolic_fit_exceeds_local_budget")
-    if symbolic and not _symbolic_worker:
+    if pysr and not _symbolic_worker:
         from chem_compute_ml.symbolic_regression import run_symbolic_worker
 
         return run_symbolic_worker(batch, matrix_spec)
-    model = _build_regressor(batch)
-    tuning_reports = []
+    final_fit = bool(independent or batch.candidates or batch.verify_reload or batch.export_model or symbolic)
+    tuning_reports = {}
+    if batch.tuning is not None:
+        splits = list(islice(splits, 65))
+        partitions = {f"fold:{fold}": train for fold, (train, _) in enumerate(splits)}
+        if final_fit:
+            partitions["final"] = np.arange(len(rows))
+        tuning_reports, tuning_checkpoint, tuning_work = _tune_model(batch, rows, x, y, groups, partitions)
 
-    def fit(train):
-        nonlocal model
-        from sklearn.feature_selection import r_regression
+    symbolic_model = _build_regressor(batch) if symbolic else None
 
-        selected = list(range(len(names)))
-        if batch.select_k:
-            if len(train) < 2 or not np.ptp(y[train]):
-                raise ValueError("insufficient_training_variation_for_selection")
-            centered = x[train] - x[train].mean(axis=0)
-            centered[:, np.ptp(x[train], axis=0) == 0] = 0
-            scores = np.abs(r_regression(centered, y[train] - y[train].mean(), center=False))
-            selected = np.argsort(-scores, kind="stable")[: batch.select_k].tolist()
-        tuning, tuned_params = _tune_model(batch, x[:, selected], y, groups, train)
-        if tuning is not None:
-            tuning_reports.append(tuning)
-            model = _build_regressor(batch, tuned_params)
+    def fit(train, scope):
+        tuning = tuning_reports.get(scope)
+        model = symbolic_model if symbolic else _build_regressor(
+            batch, tuning["best_params"] if tuning else None
+        )
+        selected = select_training_columns(x[train], y[train], batch.select_k)
         if symbolic:
             model.fit_selected(x[train][:, selected], y[train], selected)
         else:
-            model.fit(x[train][:, selected], y[train])
-        return selected
+            fit_numeric_regressor(model, batch.model_family, x[train][:, selected], y[train])
+        return model, selected
 
     def predict(train, samples):
         low, high = x[train].min(axis=0), x[train].max(axis=0)
@@ -625,7 +827,7 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
     folds = []
     for fold, (train, test) in enumerate(splits):
         held = [rows[i] for i in test]
-        selected = fit(train)
+        model, selected = fit(train, f"fold:{fold}")
         results = predict(train, held)
         median = float(np.median(y[train]))
         for r, i in zip(results, test, strict=True):
@@ -679,10 +881,9 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
         folds.append(summary)
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
-    request = batch.model_dump(mode="json")
-    final_fit = independent or batch.candidates or batch.verify_reload or batch.export_model or symbolic
+    request = fit_request(batch)
     if final_fit:
-        selected = fit(np.arange(len(rows)))
+        model, selected = fit(np.arange(len(rows)), "final")
     parameters = model.get_params()
     if batch.model_family == "xgboost":
         # The native adapter defaults to NaN as the sentinel. Inputs are finite.
@@ -712,7 +913,12 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
         interpretation="OOF metrics only. Candidates use all labels. Marginal feature ranges and tree spread are uncalibrated screening diagnostics.",
     )
     if tuning_reports:
-        result["tuning"] = tuning_reports
+        result.update(
+            tuning=list(tuning_reports.values()),
+            tuning_checkpoint=tuning_checkpoint,
+            tuning_checkpoint_sha256=_tuning_digest(tuning_checkpoint),
+            tuning_work=tuning_work,
+        )
     if final_fit:
         result["selected_features"] = [names[j] for j in selected]
         result["training_bounds"] = [x.min(axis=0).tolist(), x.max(axis=0).tolist()]
@@ -780,7 +986,7 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
 
         result.update(
             model_family=batch.model_family,
-            model_family_version=version(batch.model_family),
+            model_family_version=model.runtime["sissopp"] if sissopp else version(batch.model_family),
             uncertainty_basis="group_residual_calibration_only" if independent else "unavailable",
             interpretation="Point predictions. Empirical intervals require separate calibration groups.",
         )
