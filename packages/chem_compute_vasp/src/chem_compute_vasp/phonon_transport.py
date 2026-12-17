@@ -204,6 +204,7 @@ def read_thermal_conductivity(workdir: Path, spec: dict[str, Any]) -> dict[str, 
     unit = spec["thermal_conductivity_unit"]
     if unit != "W/m/K":
         raise ValueError("phono3py_thermal_conductivity_unit_must_be_W_per_m_K")
+    binding = spec.get("primitive_cell")
     try:
         with source.open("rb") as stream:
             before = os.fstat(stream.fileno())
@@ -211,6 +212,12 @@ def read_thermal_conductivity(workdir: Path, spec: dict[str, Any]) -> dict[str, 
                 temperatures, mesh = _transport_arrays(handle, spec)
                 report = _selection(handle, spec, temperatures)
                 gamma_present = _dataset(handle, "gamma", required=False) is not None
+                if binding is not None:
+                    cell_digest = handle.attrs.get("chem_compute_primitive_sha256")
+                    if cell_digest is not None and (
+                        not isinstance(cell_digest, str) or cell_digest != binding["yaml_sha256"].lower()
+                    ):
+                        raise ValueError("phono3py_native_primitive_binding_mismatch")
             stream.seek(0)
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
             after = source.stat()
@@ -225,6 +232,6 @@ def read_thermal_conductivity(workdir: Path, spec: dict[str, Any]) -> dict[str, 
         scattering_rate_scope="dataset_present_without_unit_interpretation" if gamma_present else "unavailable",
         scientific_qualification_status="not_evaluated",
     )
-    if "primitive_cell" in spec:
-        report["primitive_cell"] = _bound_cell(workdir, spec["primitive_cell"], digest)
+    if binding is not None:
+        report["primitive_cell"] = _bound_cell(workdir, binding, digest)
     return report

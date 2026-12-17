@@ -1250,34 +1250,47 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
 def _native_phonon_schema() -> JsonDict:
     positive = {"type": "number", "exclusiveMinimum": 0}
     digest = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+    vector = {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+    matrix = {
+        "type": "array", "minItems": 3, "maxItems": 3,
+        "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                  "items": {"type": "integer", "minimum": -128, "maximum": 128}},
+    }
+    mesh = {"type": "array", "minItems": 3, "maxItems": 3,
+            "items": {"type": "integer", "minimum": 1, "maximum": 64}}
     return object_schema({
         "operation": {"enum": ["plan", "solve"]},
         "unitcell_poscar": {"type": "string", "minLength": 1},
         "plan_sha256": digest,
         "reuse_observations": {"type": "boolean", "description": "Reuse unchanged verified local force frames across calls."},
-        "supercell_matrix": {
-            "type": "array", "minItems": 3, "maxItems": 3,
-            "items": {"type": "array", "minItems": 3, "maxItems": 3,
-                      "items": {"type": "integer", "minimum": -128, "maximum": 128}},
-        },
+        "supercell_matrix": matrix,
+        "harmonic_supercell_matrix": {**matrix, "description": "Independent FC2 supercell when transport is requested."},
+        "subtract_residual_forces": {"type": "boolean", "description": "Plan an undisplaced static reference for each supercell and subtract its ordered VASP forces."},
         "displacement_angstrom": {**positive, "maximum": 0.2},
         "masses_amu": {"type": "array", "minItems": 1, "maxItems": 128, "items": positive},
-        "born_file": {"type": "string", "minLength": 1},
-        "born_sha256": digest,
-        "mesh": {"type": "array", "minItems": 3, "maxItems": 3,
-                 "items": {"type": "integer", "minimum": 1, "maximum": 64}},
+        "born_file": {"type": "string", "minLength": 1, "description": "Optional Phonopy BORN file in the input primitive-cell convention. Requires born_sha256."},
+        "born_sha256": {**digest, "description": "SHA-256 of the BORN file. Requires born_file."},
+        "mesh": mesh,
+        "q_path": {"type": "array", "minItems": 1, "maxItems": 16,
+                   "items": object_schema({
+                       "start": vector, "end": vector, "points": {"type": "integer", "minimum": 2, "maximum": 128},
+                       "labels": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string"}},
+                   }, required=["start", "end", "points"])},
         "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                            "items": {"type": "number", "minimum": 0}},
         "dos_sigma_thz": positive,
         "imaginary_tolerance_thz": positive,
         "enforce_acoustic_sum_rule": {"type": "boolean"},
         "rta": object_schema({
+            "solver": {"enum": ["rta", "lbte"], "description": "Select native RTA (default) or direct LBTE with an RTA companion tensor."},
             "cutoff_frequency_thz": positive,
             "sigma_thz": positive,
             "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
                                "items": positive},
             "boundary_mfp_micrometre": positive,
-            "cartesian_direction": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+            "cartesian_direction": vector,
+            "comparison_meshes": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True, "items": mesh},
+            "comparison_tolerance_w_m_k": positive,
         }, required=["cutoff_frequency_thz", "sigma_thz", "temperatures_k"]),
     }, required=["operation", "unitcell_poscar", "supercell_matrix", "displacement_angstrom", "mesh",
                  "temperatures_k", "dos_sigma_thz", "imaginary_tolerance_thz", "enforce_acoustic_sum_rule"])
