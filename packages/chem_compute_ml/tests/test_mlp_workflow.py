@@ -422,6 +422,11 @@ async def _wire_flow(project, evidence, import_req):
                 {"server": "ml-train", "tool": "ml_train_mlp", "detail": "full"},
             )
             assert discovered.structuredContent["tools"][0]["inputSchema"]["required"]
+            relax_settings = discovered.structuredContent["tools"][0]["inputSchema"]["$defs"][
+                "RelaxationSettings"
+            ]["properties"]
+            assert relax_settings["cell_mode"]["enum"] == ["fixed", "variable"]
+            assert relax_settings["stress_fmax_ev_per_angstrom3"]["anyOf"][0]["exclusiveMinimum"] == 0
             removed, repeated_removal = await asyncio.gather(
                 call(bad_removal), call(bad_removal, connection=peer)
             )
@@ -604,6 +609,20 @@ async def _wire_flow(project, evidence, import_req):
         relaxation_request["model"] = model
         relaxation = await call(relaxation_request)
         assert relaxation["status"] in {"ok", "partial"}, relaxation
+        variable_cell_request = helper["skill_example"](
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="relax_variable_cell"
+        )["request"]
+        variable_cell_request["model"] = model
+        variable_cell = await call(variable_cell_request)
+        assert variable_cell["status"] in {"ok", "partial"}, variable_cell
+        variable_cell_page = await call(
+            {"operation": "inspect", "receipt": variable_cell["receipt"], "section": "frames"},
+            inspect=True,
+        )
+        variable_row = variable_cell_page["value"]["items"][0]
+        assert variable_row["cell_mode"] == "variable"
+        assert len(variable_row["stress_tensile_ev_per_angstrom3"]) == 6
+        assert variable_row["stress_max_abs_ev_per_angstrom3"] >= 0
         final_page = await call(
             {"operation": "inspect", "receipt": relaxation["receipt"], "section": "frames"},
             inspect=True,

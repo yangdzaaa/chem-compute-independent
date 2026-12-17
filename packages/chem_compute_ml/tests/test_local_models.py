@@ -112,6 +112,32 @@ def test_deployed_families_report_missing_registered_weight(local_models, model)
         select_local_model({"model": model}, symbols=["Si"], pbc=[True] * 3)
 
 
+def test_explicit_local_device_is_bound_without_silent_fallback(local_models):
+    recipe = select_local_model(
+        {"weight_ref": "mace/mh-1", "device": "cuda"}, symbols=["Cu"], pbc=[True] * 3
+    )
+    assert recipe["device"] == "cuda"
+    with pytest.raises(ValueError, match="local_device_not_supported"):
+        select_local_model(
+            {"weight_ref": "mace/mh-1", "device": "auto"}, symbols=["Cu"], pbc=[True] * 3
+        )
+    with pytest.raises(ValueError, match="local_mps_fallback_requires_mps_device"):
+        select_local_model(
+            {"weight_ref": "mace/mh-1", "device": "cpu", "mps_fallback": True},
+            symbols=["Cu"], pbc=[True] * 3,
+        )
+    precision = select_local_model(
+        {"weight_ref": "mace/mh-1", "device": "mps", "dtype": "float32"},
+        symbols=["Cu"], pbc=[True] * 3,
+    )
+    assert precision["device"] == "mps" and precision["dtype"] == "float32"
+    with pytest.raises(ValueError, match="local_model_dtype_override_not_supported"):
+        select_local_model(
+            {"weight_ref": "chgnet-0.3.0", "dtype": "float32"},
+            symbols=["Cu"], pbc=[True] * 3,
+        )
+
+
 def test_surface_applicability_limits(local_models):
     args = {"weight_ref": "chgnet-0.3.0", "purpose": "surface"}
     kwargs = dict(symbols=["Cu"], pbc=[True] * 3)

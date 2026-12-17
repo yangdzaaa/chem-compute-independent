@@ -69,7 +69,9 @@ def _calculator(payload: Any) -> Any:
     )
     model_id = payload["model_id"]
     weights_path = payload["weights_path"]
-    device = payload["device"]
+    device = payload.get("device", "cpu")
+    if device not in {"cpu", "mps", "cuda"}:
+        raise ValueError("local_mlip_device_not_supported")
     dtype = payload.get("dtype", "float32")
     variant = payload.get("variant", "generic")
     if device == "cuda" and not torch.cuda.is_available():
@@ -121,7 +123,16 @@ def _calculator(payload: Any) -> Any:
     elif model_id == "mace":
         calculators = importlib.import_module("mace.calculators")
 
-        kwargs = {"device": device, "default_dtype": dtype}
+        if device == "mps":
+            # MACE 0.3.16 can create forward helper tensors from the process
+            # default dtype even when its model parameters use float32.
+            torch.set_default_dtype(torch.float32)
+        use_mace_cpu_fallback = device == "mps" and payload.get("mps_fallback", False)
+        # MACE deserializes modules while loading. MPS cannot materialize the
+        # registered checkpoint's float64 tensors, so deserialize on CPU and
+        # move the explicitly requested float32 model after construction.
+        load_device = "cpu" if device == "mps" else device
+        kwargs = {"device": load_device, "default_dtype": dtype}
         if payload.get("head"):
             kwargs["head"] = payload["head"]
         if variant == "generic":
@@ -134,6 +145,14 @@ def _calculator(payload: Any) -> Any:
                 "polar": calculators.mace_polar,
             }[variant]
             calculator = loader(model=weights_path, **kwargs)
+        if device == "mps":
+            if dtype != "float32" or not hasattr(calculator, "models"):
+                raise ValueError("local_mace_mps_requires_float32_calculator")
+            if use_mace_cpu_fallback:
+                calculator._chem_compute_execution_device = "cpu"
+            else:
+                calculator.models = [model.to(dtype=torch.float32, device=device) for model in calculator.models]
+                calculator.device = torch.device(device)
     elif model_id == "matgl":
         matgl = importlib.import_module("matgl")
         PESCalculator = importlib.import_module("matgl.ext.ase").PESCalculator
@@ -266,7 +285,7 @@ def main() -> int:
                 "status": "failed",
                 "error_type": type(exc).__name__,
                 "error": str(exc)[:500],
-                "traceback": traceback.format_exc(limit=4)[-2000:],
+                "traceback": traceback.format_exc(limit=8)[-3000:],
             },
             sys.stdout,
         )
@@ -732,6 +751,9 @@ def _evaluate(payload: Any) -> Any:
     return {
         "status": "ok",
         "package_version": package_version,
+        "device": getattr(calculator, "_chem_compute_execution_device", payload.get("device", "cpu")),
+        "requested_device": payload.get("device", "cpu"),
+        "mps_fallback": bool(payload.get("mps_fallback", False)),
         "model_load_seconds": load_seconds,
         "model_loaded": calculator is not None,
         "rejected_checkpoint_ids": rejected_checkpoints,
@@ -753,6 +775,7 @@ def runtime_resources() -> dict[str, Any]:
                 "MKL_NUM_THREADS",
                 "OPENBLAS_NUM_THREADS",
                 "VECLIB_MAXIMUM_THREADS",
+                "PYTORCH_ENABLE_MPS_FALLBACK",
             )
         },
     }

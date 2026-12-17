@@ -135,6 +135,172 @@ def test_source_stdio_deployed_scoring_and_recovery(deployed_model):
     asyncio.run(_deployed_stdio(deployed_model))
 
 
+def test_registered_mace_and_sevennet_cpu_smoke_via_stdio(tmp_path):
+    from chem_compute_ml.local_catalog import read_catalog
+
+    catalog = read_catalog()
+    refs = ("mace/mpa-existing", "7net-0-11jul2024")
+    for ref in refs:
+        recipe = catalog["models"].get(ref)
+        if not recipe or not Path(recipe["weights_path"]).is_file():
+            pytest.skip(f"registered local weight unavailable: {ref}")
+    asyncio.run(_registered_model_stdio(tmp_path, refs))
+
+
+async def _registered_model_stdio(tmp_path, refs):
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession
+
+    root = Path(__file__).resolve().parents[3]
+    helpers = runpy.run_path(str(root / "packages/chem_compute_core/tests/_mcp_test_helpers.py"))
+    mace_float32_example = helpers["skill_example"](
+        "chem-ml-real-compute-runbook", "mlip_score_structure", case="registered_mace_float32"
+    )
+    atoms = Atoms("Si2", positions=[[0, 0, 0], [2.38, 0.13, 0.06]], cell=[9, 9, 9], pbc=True)
+    source = tmp_path / "registered-model-smoke.extxyz"
+    write(source, atoms)
+    server = helpers["router_stdio_parameters"](tmp_path)
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        inventory = await client.call_tool("chem_compute_list_servers", {"compact": True})
+        assert "mlip" in inventory.structuredContent["servers"]
+        discovery = await client.call_tool(
+            "chem_compute_list_tools", {"server": "mlip", "tool": "mlip_score_structure", "detail": "full"}
+        )
+        schema = discovery.structuredContent["tools"][0]["inputSchema"]["properties"]
+        assert schema["device"]["enum"] == ["cpu", "mps", "cuda"]
+        assert schema["dtype"]["enum"] == ["float32", "float64"]
+        assert schema["mps_fallback"]["type"] == "boolean"
+        for ref in refs:
+            base = {
+                "execution_site": "local", "structure": str(source),
+                "project_root": str(tmp_path), "weight_ref": ref, "threads": 1,
+                "dry_run": False,
+            }
+
+            async def score(device, mps_fallback=False, *, ref=ref, base=base):
+                options = (
+                    {"dtype": "float32"}
+                    if ref == "mace/mpa-existing" and device == "mps"
+                    else {}
+                )
+                return await client.call_tool("chem_compute_call_tool", {
+                    "server": "mlip", "tool": "mlip_score_structure",
+                    "arguments": {
+                        **base, "device": device, "mps_fallback": mps_fallback, **options,
+                    },
+                })
+
+            response = await score("cpu")
+            assert not response.isError, response
+            result = response.structuredContent["result"]
+            assert result is not None, json.dumps(response.structuredContent, default=str)
+            assert result["status"] == "ok", (ref, result)
+            assert result["device"] == "cpu"
+            assert result["package_version"]
+            assert len(result["records"]) == 1
+            assert result["records"][0]["forces_ev_per_angstrom"]
+            assert result["publication_ready"] is False
+            assert result["selection"]["applicability"]["calibrated_accuracy"] == "insufficient_evidence"
+            if ref == "mace/mpa-existing":
+                precision_result = await client.call_tool("chem_compute_call_tool", {
+                    "server": "mlip", "tool": "mlip_score_structure", "arguments": {
+                        **mace_float32_example, "structure": str(source), "project_root": str(tmp_path),
+                    },
+                })
+                assert not precision_result.isError, precision_result
+                precision_score = precision_result.structuredContent["result"]
+                assert precision_score["status"] == "ok", precision_score
+                assert precision_score["selection"]["dtype"] == "float32"
+                energy_delta = abs(
+                    precision_score["records"][0]["energy_ev"] - result["records"][0]["energy_ev"]
+                )
+                force_delta = np.asarray(
+                    precision_score["records"][0]["forces_ev_per_angstrom"], dtype=float
+                ) - np.asarray(result["records"][0]["forces_ev_per_angstrom"], dtype=float)
+                force_rmse = float(np.sqrt(np.mean(force_delta**2)))
+                assert np.isfinite(energy_delta) and np.isfinite(force_rmse)
+                print(f"{ref}: CPU float64-vs-float32 |dE|={energy_delta:.3g} eV, force RMSE={force_rmse:.3g} eV/angstrom")
+            if ref == "mace/mpa-existing":
+                accelerated = await score("mps")
+            else:
+                accelerated = await score("mps")
+            assert not accelerated.isError, accelerated
+            accelerated_result = accelerated.structuredContent["result"]
+            assert accelerated_result["status"] in {"ok", "failed"}
+            assert accelerated_result["selection"]["mps_fallback"] is False
+            if accelerated_result["status"] == "ok":
+                assert accelerated_result["device"] == "mps"
+                assert len(accelerated_result["records"]) == 1
+                assert accelerated_result["runtime_resources"]["environment"]["PYTORCH_ENABLE_MPS_FALLBACK"] == "0"
+                accelerator_outcome = "ok"
+            else:
+                assert accelerated_result["selection"]["device"] == "mps"
+                assert accelerated_result.get("execution_completed") is False
+                if ref == "7net-0-11jul2024":
+                    assert "scatter_reduce" in accelerated_result["worker_error"]["error"]
+                accelerator_outcome = json.dumps(accelerated_result.get("worker_error", {}), default=str)
+                assert accelerator_outcome
+            if ref == "mace/mpa-existing":
+                if accelerated_result["status"] == "ok":
+                    assert accelerated_result["device"] == "mps"
+                    native_energy_delta = abs(
+                        accelerated_result["records"][0]["energy_ev"]
+                        - precision_score["records"][0]["energy_ev"]
+                    )
+                    native_force_delta = np.asarray(
+                        accelerated_result["records"][0]["forces_ev_per_angstrom"], dtype=float
+                    ) - np.asarray(
+                        precision_score["records"][0]["forces_ev_per_angstrom"], dtype=float
+                    )
+                    assert native_energy_delta < 1e-4
+                    assert float(np.sqrt(np.mean(native_force_delta**2))) < 1e-4
+                else:
+                    native_error = accelerated_result["worker_error"]
+                    assert native_error["error_type"] == "TypeError"
+                    assert "MPS Tensor to float64" in native_error["error"]
+            fallback = await score("mps", mps_fallback=True)
+            assert not fallback.isError, fallback
+            fallback_result = fallback.structuredContent["result"]
+            assert fallback_result["selection"]["mps_fallback"] is True
+            if fallback_result["status"] == "ok":
+                assert fallback_result["requested_device"] == "mps"
+                assert fallback_result["device"] == (
+                    "cpu" if ref == "mace/mpa-existing" else "mps"
+                )
+                assert fallback_result["mps_fallback"] is True
+                assert fallback_result["runtime_resources"]["environment"]["PYTORCH_ENABLE_MPS_FALLBACK"] == "1"
+                assert len(fallback_result["records"]) == 1
+                if ref == "mace/mpa-existing":
+                    assert fallback_result["device"] == "cpu"
+                    fallback_energy_delta = abs(
+                        fallback_result["records"][0]["energy_ev"]
+                        - precision_score["records"][0]["energy_ev"]
+                    )
+                    fallback_force_delta = np.asarray(
+                        fallback_result["records"][0]["forces_ev_per_angstrom"], dtype=float
+                    ) - np.asarray(
+                        precision_score["records"][0]["forces_ev_per_angstrom"], dtype=float
+                    )
+                    fallback_force_rmse = float(np.sqrt(np.mean(fallback_force_delta**2)))
+                    assert fallback_energy_delta < 1e-8
+                    assert fallback_force_rmse < 1e-8
+                    print(
+                        f"MACE CPU-f32-vs-requested-MPS CPU-fallback |dE|="
+                        f"{fallback_energy_delta:.3g} eV, force RMSE="
+                        f"{fallback_force_rmse:.3g} eV/angstrom"
+                    )
+                else:
+                    assert fallback_result["device"] == "mps"
+                    assert "scatter_reduce" not in fallback_result.get("worker_error", {}).get("error", "")
+                fallback_outcome = "ok"
+            else:
+                fallback_outcome = json.dumps(fallback_result.get("worker_error", {}), default=str)
+            assert fallback_result["status"] == "ok", fallback_result
+            print(f"{ref}: cpu=ok mps_no_fallback={accelerator_outcome} mps_cpu_fallback={fallback_outcome}")
+
+
 async def _deployed_stdio(case):
     from mcp.client.stdio import stdio_client
 
@@ -157,8 +323,9 @@ async def _deployed_stdio(case):
         discovery = await client.call_tool("chem_compute_list_tools", {"server": "mlip", "tool": "mlip_score_structure", "detail": "full"})
         score_properties = discovery.structuredContent["tools"][0]["inputSchema"]["properties"]
         assert {
-            "species_to_type_name", "energy_units_to_eV", "length_units_to_A", "record_stress"
+            "device", "species_to_type_name", "energy_units_to_eV", "length_units_to_A", "record_stress"
         } <= score_properties.keys()
+        assert score_properties["device"]["enum"] == ["cpu", "mps", "cuda"]
 
         async def call(arguments):
             result = await client.call_tool("chem_compute_call_tool", {"server": "mlip", "tool": "mlip_score_structure", "arguments": arguments})
@@ -174,6 +341,7 @@ async def _deployed_stdio(case):
         cold = await call(request)
         cold_seconds = perf_counter() - started
         assert cold["status"] == "ok", cold
+        assert cold["device"] == "cpu"
         assert len(cold["records"]) == 4
         assert sum(row["calculator_evaluations"] for row in cold["records"]) == 3
         assert cold["publication_ready"] is False

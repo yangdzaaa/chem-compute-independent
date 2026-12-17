@@ -21,6 +21,18 @@ from chem_compute_ml.local_catalog import read_catalog, select_local_model, veri
 
 LOCAL_FIELDS = {
     "execution_site": {"type": "string", "enum": ["local", "remote"]},
+    "device": {
+        "type": "string", "enum": ["cpu", "mps", "cuda"],
+        "description": "Local inference device. Defaults to cpu; unavailable devices fail without fallback.",
+    },
+    "mps_fallback": {
+        "type": "boolean",
+        "description": "Explicitly allow PyTorch to run MPS-unsupported operators on CPU. Defaults to false and is only valid with device=mps.",
+    },
+    "dtype": {
+        "type": "string", "enum": ["float32", "float64"],
+        "description": "Optional inference precision override for MACE, Orb or UPET. Precision is never changed automatically for a requested device.",
+    },
     "system_kind": {"type": "string", "enum": ["molecule", "material"]},
     "purpose": {
         "type": "string",
@@ -498,6 +510,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     else:
         catalog = None
     recipe = select_local_model(arguments, symbols=symbols, pbc=pbc, catalog=catalog)
+    if recipe["device"] == "mps":
+        env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1" if recipe["mps_fallback"] else "0"
     group_applicability = {}
     if candidate_groups is not None:
         compositions = {}
@@ -548,6 +562,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         "input_hash": source_hash,
         "frame_count": len(frames),
         "requested_threads": int(env["CHEM_MLIP_THREADS"]),
+        "device": recipe["device"],
         "charge": charge,
         "multiplicity": multiplicity,
         "external_field": arguments.get("external_field"),
@@ -877,6 +892,9 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "status": "ok",
             "records": rows,
             "package_version": computed["package_version"],
+            "device": computed.get("device", recipe["device"]),
+            "requested_device": computed.get("requested_device", recipe["device"]),
+            "mps_fallback": computed.get("mps_fallback", recipe["mps_fallback"]),
             "model_identity": identity,
             "runtime_resources": computed.get("runtime_resources"),
             "worker_peak_rss_bytes": computed.get("worker_peak_rss_bytes"),

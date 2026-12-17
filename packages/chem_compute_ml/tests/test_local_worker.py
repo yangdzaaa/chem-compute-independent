@@ -176,3 +176,25 @@ def test_deployed_nequip_family_rejects_implicit_species_mapping(monkeypatch, wo
             "weights_path": "/fixture/deployed.pth",
             "device": "cpu",
         })
+
+
+@pytest.mark.parametrize(
+    ("device", "message"),
+    [("cuda", "local_mlip_cuda_device_unavailable"), ("mps", "local_mlip_mps_device_unavailable")],
+)
+def test_unavailable_accelerator_fails_without_cpu_fallback(
+    monkeypatch, worker_runtime, device, message
+):
+    torch = _module(
+        monkeypatch, "torch", set_num_threads=lambda _: None,
+        cuda=type("Cuda", (), {"is_available": staticmethod(lambda: False)})(),
+        backends=type("Backends", (), {
+            "mps": type("Mps", (), {"is_available": staticmethod(lambda: False)})(),
+        })(),
+    )
+    with pytest.raises(RuntimeError, match=message):
+        local_worker._calculator({
+            "model_id": "nequip", "weights_path": "/fixture/model.pth",
+            "device": device, "threads": 1,
+        })
+    assert torch

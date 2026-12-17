@@ -267,7 +267,27 @@ def select_local_model(
         raise ValueError("molecule_charge_and_multiplicity_required")
     if recipe["variant"] == "off" and (charge != 0 or multiplicity != 1):
         raise ValueError("mace_off_requires_neutral_closed_shell")
-    recipe.update({"device": "cpu", "selection_reason": reason, "routing_version": ROUTING_VERSION})
+    device = arguments.get("device", "cpu")
+    if device not in {"cpu", "mps", "cuda"}:
+        raise ValueError("local_device_not_supported")
+    mps_fallback = arguments.get("mps_fallback", False)
+    if type(mps_fallback) is not bool:
+        raise ValueError("local_mps_fallback_must_be_boolean")
+    if mps_fallback and device != "mps":
+        raise ValueError("local_mps_fallback_requires_mps_device")
+    if "dtype" in arguments:
+        if recipe["model_id"] not in {"mace", "orb", "upet"}:
+            raise ValueError("local_model_dtype_override_not_supported")
+        dtype = arguments["dtype"]
+        if dtype not in {"float32", "float64"}:
+            raise ValueError("local_model_dtype_not_supported")
+        recipe["dtype"] = dtype
+    recipe.update({
+        "device": device,
+        "mps_fallback": mps_fallback,
+        "selection_reason": reason,
+        "routing_version": ROUTING_VERSION,
+    })
     return recipe
 
 

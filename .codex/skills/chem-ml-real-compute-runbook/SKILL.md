@@ -332,6 +332,34 @@ If the trajectory records dissociation followed by recombination, check `endpoin
 - For local family availability, call `mlip/mlip_runtime_profile` with `execution_site="local"` and `availability_only=true`. `weights_and_runtime` confirms file presence and distribution metadata in a matching environment. `worker_support` identifies supported routes. `verify_weights=true` additionally hashes the selected weights and can read large files. A mismatched digest excludes that weight from the count. Check `package` when an environment is missing or the metadata probe fails. Keep the receipt digest with the observation. Model loading, numerical validation and hardware qualification require separate execution evidence.
 - On this machine, the local CPU `mlip_score_structure` route completed a two-atom periodic silicon smoke with registered MACE `mace/mpa-existing` and SevenNet `7net-0-11jul2024`, each with one model load, one frame evaluation, one thread and raw forces in eV/Å. The two models produced different energies and force magnitudes. This is an adapter and provenance check only. It does not calibrate either model or qualify silicon, surfaces or DFT accuracy. MACE and SevenNet have registered workers. NequIP and Allegro now have a deployed-TorchScript worker path, but no exact local checkpoint is registered on this machine. DeepMD remains unavailable in the shared runtime because its install would replace a pinned dependency. NEP is catalogued through the local Calorine installation and remains package-only here.
 
+For `mlip_score_structure` or `mlip_relax_short` at `execution_site="local"`, `device` accepts `cpu`, `mps` or `cuda` and defaults to `cpu`. The exact selection receipt and worker reply report the requested device. If the selected environment or calculator cannot initialize that device, the call fails and does not retry on CPU. Accelerator capability is an execution fact, separate from accuracy or stress qualification.
+
+The registered `mace/mpa-existing` recipe uses float64. CPU can explicitly run this weight as float32, which changes numerical precision and must be recorded when comparing results. MACE 0.3.16 still fails during this checkpoint's MPS forward pass with a float64 conversion even after loading on CPU and converting its model. `device="mps", mps_fallback=true, dtype="float32"` runs the calculator on CPU and returns the actual device in the receipt. On this Mac, CPU float64 versus float32 differed by about 1.1e-6 eV in energy and 5.9e-7 eV/angstrom force RMSE for the tested Si2 frame. SevenNet 0.12.1 fails natively on the unsupported MPS `scatter_reduce` operator, while `mps_fallback=true` completes a small scoring call with the model on MPS and that operator on CPU. This hybrid path is not full-device MPS acceleration. Receipts distinguish `requested_device` from actual `device` and record fallback choice. Leave fallback disabled for native-device timing or device qualification.
+
+```json mcp=mlip_score_structure case=registered_mace_float32
+{
+  "structure": "silicon.extxyz",
+  "execution_site": "local",
+  "weight_ref": "mace/mpa-existing",
+  "device": "cpu",
+  "dtype": "float32",
+  "threads": 1,
+  "dry_run": false
+}
+```
+
+```json mcp=mlip_score_structure case=registered_sevennet_mps_fallback
+{
+  "structure": "silicon.extxyz",
+  "execution_site": "local",
+  "weight_ref": "7net-0-11jul2024",
+  "device": "mps",
+  "mps_fallback": true,
+  "threads": 1,
+  "dry_run": false
+}
+```
+
 ```json mcp=mlip_runtime_profile case=local_family_availability
 {
   "execution_site": "local",
@@ -346,6 +374,7 @@ For a registered NequIP 0.6 deployed TorchScript or Allegro 0.3 deployment, sele
 {
   "structure": "silicon.extxyz",
   "execution_site": "local",
+  "device": "cpu",
   "weight_ref": "nequip-fixture",
   "species_to_type_name": {"Si": "silicon"},
   "energy_units_to_eV": 1.0,
@@ -398,6 +427,29 @@ When `record_stress=true`, score records include `stress_tensile_ev_per_angstrom
       "steps": 3,
       "fmax_ev_per_angstrom": 0.01,
       "max_step_angstrom": 0.05
+    }
+  }
+}
+```
+
+Variable-cell relaxation is available only when the fitted artifact was trained with stress labels, the structure is fully periodic, and no atoms are fixed. Set a finite positive `stress_fmax_ev_per_angstrom3` alongside the atomic force tolerance. The ASE `FrechetCellFilter` uses tensile-positive ASE stress. The workflow checks volume per atom and minimum pair distance against the fit's recorded support after every step and returns the last in-domain geometry when a boundary is crossed. This is a short geometry relaxation, not NPT dynamics or a pressure-controlled phase search. Validate the stress convention, reference labels and fitted model independently before interpreting relaxed lattice parameters.
+
+```json mcp=ml_train_mlp case=relax_variable_cell
+{
+  "project_root": "<project root>",
+  "output_dir": "<evidence directory>",
+  "artifact_read_root": "<evidence directory>",
+  "request": {
+    "operation": "relax",
+    "model": {"receipt": {"path": "<stress-trained fit receipt>", "sha256": "<receipt SHA-256>"}, "model_sha256": "<model SHA-256>"},
+    "settings": {
+      "geometry": {"species": ["Na", "Cl"], "positions_angstrom": [[0, 0, 0], [2.54, 0, 0]], "cell_angstrom": [[9, 0, 0], [0, 9, 0], [0, 0, 9]], "pbc": [true, true, true]},
+      "electronic_state": {"charge": 0, "multiplicity": 1},
+      "cell_mode": "variable",
+      "steps": 1,
+      "fmax_ev_per_angstrom": 0.2,
+      "max_step_angstrom": 0.01,
+      "stress_fmax_ev_per_angstrom3": 5.0
     }
   }
 }
