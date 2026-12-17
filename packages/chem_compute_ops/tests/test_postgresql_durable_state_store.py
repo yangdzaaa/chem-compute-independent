@@ -7,6 +7,7 @@ postgresql:// DSN (password via PGPASSFILE). Each test uses a fresh schema.
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from datetime import UTC, datetime
 
@@ -75,27 +76,131 @@ def test_compare_and_set_lifecycle(store) -> None:
     ]
 
 
-def test_reuses_one_bounded_connection_for_sequential_writes(store, monkeypatch) -> None:
+def test_reuses_bounded_pool_across_reads_and_writes(store) -> None:
     import chem_compute_ops.postgresql_durable_state_store as module
 
-    key = (store.dsn, False)
-    with module._CONNECTION_POOL_LOCK:
-        prior = module._CONNECTION_POOL.pop(key, [])
-    for connection in prior:
-        connection.close()
-    opened = []
-    original = store._open_connection
+    reader = PostgresqlDurableStateStore(dsn=DSN, schema=store.schema, read_only=True)
+    pool = module._pool_for(store)
+    assert pool is module._pool_for(reader)
+    assert pool.max_size == module._CONNECTION_POOL_LIMIT
+    task = DurableStateKey(scope="pooled", entity_id="task-1")
+    store.compare_and_set(_request(task, 0, {"value": 1}))
+    assert reader.read(task).payload == {"value": 1}
+    with reader._connect() as connection:
+        readonly_backend = connection.execute("select pg_backend_pid()").fetchone()[0]
+    with store._connect() as connection:
+        writable_backend = connection.execute("select pg_backend_pid()").fetchone()[0]
+    assert readonly_backend == writable_backend
+    next_task = DurableStateKey(scope="pooled", entity_id="task-2")
+    assert store.compare_and_set(_request(next_task, 0, {"value": 2})).status.value == "created"
 
-    def open_connection():
-        connection = original()
-        opened.append(connection)
-        return connection
 
-    monkeypatch.setattr(store, "_open_connection", open_connection)
-    for index in range(4):
-        task = DurableStateKey(scope="pooled", entity_id=f"task-{index}")
-        store.compare_and_set(_request(task, 0, {"index": index}))
-    assert len(opened) == 1
+def test_pool_caps_concurrent_mixed_read_modes(store) -> None:
+    import chem_compute_ops.postgresql_durable_state_store as module
+
+    worker_count = 24
+    active = 0
+    maximum_active = 0
+    counter_lock = threading.Lock()
+    start = threading.Barrier(worker_count)
+    failures = []
+
+    def hold_connection(index):
+        nonlocal active, maximum_active
+        selected_store = store if index % 2 else PostgresqlDurableStateStore(
+            dsn=DSN, schema=store.schema, read_only=True
+        )
+        try:
+            start.wait(timeout=5)
+            with selected_store._connect() as connection:
+                if selected_store.read_only:
+                    connection.execute("set transaction read only")
+                with counter_lock:
+                    active += 1
+                    maximum_active = max(maximum_active, active)
+                connection.execute("select pg_sleep(0.04)").fetchone()
+                with counter_lock:
+                    active -= 1
+        except Exception as exc:
+            failures.append(exc)
+
+    workers = [threading.Thread(target=hold_connection, args=(index,))
+               for index in range(worker_count)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=5)
+    assert all(not worker.is_alive() for worker in workers)
+    assert not failures
+    assert 1 < maximum_active <= module._CONNECTION_POOL_LIMIT
+
+
+def test_pool_timeout_is_mapped_to_storage_error(store, monkeypatch) -> None:
+    import chem_compute_ops.postgresql_durable_state_store as module
+
+    pool = module._pool_for(store)
+    pool_timeout = module._psycopg_pool().PoolTimeout
+
+    def timeout(*, timeout):
+        raise pool_timeout("synthetic pool exhaustion")
+
+    monkeypatch.setattr(pool, "connection", timeout)
+    with pytest.raises(DurableStateIntegrityError, match="pool timeout"), store._connect():
+        raise AssertionError("timed-out checkout unexpectedly succeeded")
+
+
+def test_terminated_idle_server_session_is_discarded_and_reopened(store) -> None:
+    import chem_compute_ops.postgresql_durable_state_store as module
+    import psycopg
+
+    key = DurableStateKey(scope="broken_session", entity_id="task-1")
+    store.compare_and_set(_request(key, 0, {"ready": True}))
+    with store._connect() as connection:
+        pid = connection.execute("select pg_backend_pid()").fetchone()[0]
+    with psycopg.connect(DSN, connect_timeout=10) as administrator:
+        assert administrator.execute("select pg_terminate_backend(%s)", (pid,)).fetchone()[0]
+    try:
+        store.read(key)
+    except DurableStateIntegrityError:
+        assert store.read(key).payload == {"ready": True}
+    else:
+        assert store.read(key).payload == {"ready": True}
+    assert module._pool_for(store).max_size == module._CONNECTION_POOL_LIMIT
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_forked_process_uses_private_session_and_parent_session_survives(store) -> None:
+    import chem_compute_ops.postgresql_durable_state_store as module
+
+    task = DurableStateKey(scope="fork_reuse", entity_id="task-1")
+    store.compare_and_set(_request(task, 0, {"value": 1}))
+    assert store.read(task).payload == {"value": 1}
+    with store._connect() as parent_connection:
+        parent_backend = parent_connection.execute("select pg_backend_pid()").fetchone()[0]
+        read_end, write_end = os.pipe()
+        child_pid = os.fork()
+        if child_pid == 0:
+            os.close(read_end)
+            try:
+                child_record = PostgresqlDurableStateStore(
+                    dsn=DSN, schema=store.schema, read_only=True,
+                ).read(task)
+                os.write(
+                    write_end,
+                    b"ok" if child_record and child_record.payload == {"value": 1} else b"bad",
+                )
+                os._exit(0)
+            except Exception:
+                os.write(write_end, b"error")
+                os._exit(1)
+        os.close(write_end)
+        with os.fdopen(read_end, "rb") as result_pipe:
+            result = result_pipe.read()
+        _, status = os.waitpid(child_pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0 and result == b"ok"
+        assert parent_connection.execute("select pg_backend_pid()").fetchone()[0] == parent_backend
+        assert not parent_connection.closed
+    assert module._pool_for(store).get_stats()["pool_size"] <= module._CONNECTION_POOL_LIMIT
 
 
 def test_read_only_store_refuses_writes(store) -> None:

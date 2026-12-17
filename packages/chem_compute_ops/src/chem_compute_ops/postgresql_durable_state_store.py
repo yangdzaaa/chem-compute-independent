@@ -11,8 +11,10 @@ Credentials never appear in the DSN: the password comes from the standard libpq
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,52 +38,42 @@ from chem_compute_ops.task_record_storage import DB_SCHEMA
 _SCHEMA_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 _CONNECTION_POOL_LIMIT = 8
 _CONNECTION_POOL_LOCK = threading.Lock()
-_CONNECTION_POOL: dict[tuple[str, bool], list[Any]] = {}
+_CONNECTION_POOLS: dict[tuple[int, str, int], Any] = {}
+_FORKED_CONNECTION_POOLS: list[dict[tuple[int, str, int], Any]] = []
 
 
-class _PooledConnectionContext:
-    """Reuse bounded libpq sessions while preserving each operation's scope."""
+def _reset_pool_after_fork() -> None:
+    global _CONNECTION_POOLS, _CONNECTION_POOL_LOCK
+    # Keep inherited pools alive in the child without touching parent sessions.
+    _FORKED_CONNECTION_POOLS.append(_CONNECTION_POOLS)
+    _CONNECTION_POOLS = {}
+    _CONNECTION_POOL_LOCK = threading.Lock()
 
-    def __init__(self, store: PostgresqlDurableStateStore) -> None:
-        self.store = store
-        self.connection: Any = None
-        self.force_failure = False
 
-    def __enter__(self) -> Any:
-        if self.force_failure:
-            raise DurableStateIntegrityError("durable state database connection closed")
-        key = (self.store.dsn, self.store.read_only)
-        with _CONNECTION_POOL_LOCK:
-            available = _CONNECTION_POOL.setdefault(key, [])
-            self.connection = available.pop() if available else None
-        if self.connection is None or self.connection.closed:
-            self.connection = self.store._open_connection()
-        return self.connection
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_pool_after_fork)
 
-    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        connection, self.connection = self.connection, None
-        if connection is None:
-            return
-        if connection.closed:
-            return
-        if exc_type is not None:
-            try:
-                connection.rollback()
-            except Exception:
-                connection.close()
-                return
-        key = (self.store.dsn, self.store.read_only)
-        with _CONNECTION_POOL_LOCK:
-            pool = _CONNECTION_POOL.setdefault(key, [])
-            if len(pool) < _CONNECTION_POOL_LIMIT:
-                pool.append(connection)
-            else:
-                connection.close()
 
-    def close(self) -> None:
-        """Allow fault injection to model a client-side disconnect."""
-        self.force_failure = True
-
+def _pool_for(store: PostgresqlDurableStateStore) -> Any:
+    key = (os.getpid(), store.dsn, store.connect_timeout)
+    with _CONNECTION_POOL_LOCK:
+        pool = _CONNECTION_POOLS.get(key)
+        if pool is None:
+            pool_module = _psycopg_pool()
+            pool = pool_module.ConnectionPool(
+                conninfo=store.dsn,
+                min_size=0,
+                max_size=_CONNECTION_POOL_LIMIT,
+                timeout=store.connect_timeout,
+                check=pool_module.ConnectionPool.check_connection,
+                kwargs={
+                    "application_name": "chem-compute-durable-state",
+                    "connect_timeout": store.connect_timeout,
+                },
+                open=True,
+            )
+            _CONNECTION_POOLS[key] = pool
+    return pool
 
 def validate_durable_state_dsn(dsn: str) -> str:
     """Accept only a credential-free postgresql:// DSN."""
@@ -372,20 +364,14 @@ class PostgresqlDurableStateStore:
                 "durable state database initialization failed"
             ) from exc
 
+    @contextmanager
     def _connect(self) -> Any:
-        return _PooledConnectionContext(self)
-
-    def _open_connection(self) -> Any:
-        psycopg = _psycopg()
+        pool_module = _psycopg_pool()
         try:
-            return psycopg.connect(
-                self.dsn,
-                connect_timeout=self.connect_timeout,
-                application_name="chem-compute-durable-state",
-                autocommit=True,
-            )
-        except psycopg.Error as exc:
-            raise DurableStateIntegrityError("durable state database connect failed") from exc
+            with _pool_for(self).connection(timeout=self.connect_timeout) as connection:
+                yield connection
+        except pool_module.PoolTimeout as exc:
+            raise DurableStateIntegrityError("durable state database pool timeout") from exc
 
     def _fetchone(self, query: str, params: tuple[object, ...]) -> tuple[Any, ...] | None:
         rows = self._fetchall(query, params)
@@ -394,9 +380,9 @@ class PostgresqlDurableStateStore:
     def _fetchall(self, query: str, params: tuple[object, ...]) -> list[tuple[Any, ...]]:
         psycopg = _psycopg()
         try:
-            with self._connect() as connection:
+            with self._connect() as connection, connection.transaction():
                 if self.read_only:
-                    connection.execute("set session characteristics as transaction read only")
+                    connection.execute("set transaction read only")
                 return list(connection.execute(query, params).fetchall())
         except psycopg.errors.UndefinedTable:
             # A schema nobody has written to yet holds no records; read-only
@@ -412,6 +398,14 @@ def _psycopg() -> Any:
     except ImportError as exc:  # pragma: no cover - dependency is declared
         raise DurableStateIntegrityError("psycopg is required for PostgreSQL state") from exc
     return psycopg
+
+
+def _psycopg_pool() -> Any:
+    try:
+        import psycopg_pool
+    except ImportError as exc:  # pragma: no cover - dependency is declared
+        raise DurableStateIntegrityError("psycopg-pool is required for PostgreSQL state") from exc
+    return psycopg_pool
 
 
 def _conflict(

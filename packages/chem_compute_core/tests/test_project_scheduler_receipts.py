@@ -226,9 +226,18 @@ connect = PostgresqlDurableStateStore._connect
 compare = PostgresqlDurableStateStore.compare_and_set
 
 def close_before_write(store):
-    connection = connect(store)
-    connection.close()
-    return connection
+    context = connect(store)
+
+    class ClosedConnection:
+        def __enter__(self):
+            connection = context.__enter__()
+            connection.close()
+            return connection
+
+        def __exit__(self, *args):
+            return context.__exit__(*args)
+
+    return ClosedConnection()
 
 def compare_and_set(store, request, **kwargs):
     if request.payload.get("record", {}).get("action") == "submit":
