@@ -31,8 +31,11 @@ def poll(application):
 
 def test_poll_40913(poll):
     path, run, _ = poll
+    steps = "".join(f"On scan point {i} out of 13\nOptimization completed.\n" for i in range(1, 14))
     path.write_text(
-        "SCF Done: E(RHF) = -1.0\n Frequencies -- -20 50 60\n Summary of Optimized Potential Surface Scan\n 1 2 3 4 5\n Eigenvalues -- -1 -2 -3 -4 -5\n 6 7 8 9 10\n Eigenvalues -- -6 -7 -8 -9 -10\n 11 12 13\n Eigenval"
+        "SCF Done: E(RHF) = -1.0\n Frequencies -- -20 50 60\n" + steps
+        + " Summary of Optimized Potential Surface Scan\n 1 2 3 4 5\n Eigenvalues -- -1 -2 -3 -4 -5\n"
+        + " 6 7 8 9 10\n Eigenvalues -- -6 -7 -8 -9 -10\n 11 12 13\n Eigenval"
     )
     a = run()
     assert a["progress"]["scan_energy_count"] == 10

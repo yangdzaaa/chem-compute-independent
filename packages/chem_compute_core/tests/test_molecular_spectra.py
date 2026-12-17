@@ -628,6 +628,14 @@ OPTIMIZATION HAS NOT CONVERGED
         invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 309)["result"]["result"]["rows"][0]
         assert invalid["reason"] == "incomplete_scan_summary"
         assert invalid["progress"]["last_confirmed_scan_point"]["point"] == 2
+        repeat = scan.replace("Summary of Optimized", "on scan point 2 out of 2\nSummary of Optimized", 1)
+        log.write_text(head + repeat + "Normal termination of Gaussian\n")
+        unverified = call_mcp_tool(process, "chem_compute_call_tool", request, 310)["result"]["result"]["rows"][0]
+        assert unverified["reason"] == "gaussian_relaxed_scan_requires_point_qualification"
+        assert "last_confirmed_scan_point" not in unverified["progress"]
+        log.write_text(head + scan + "Normal termination of Gaussian\n")
+        fixed = call_mcp_tool(process, "chem_compute_call_tool", request, 311)["result"]["result"]["rows"][0]
+        assert fixed["progress"]["last_confirmed_scan_point"] == point
     finally:
         process.terminate()
         process.wait(timeout=10)

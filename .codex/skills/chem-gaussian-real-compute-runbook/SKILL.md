@@ -250,7 +250,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 `io.read_bytes` 记录读取的源字节。`inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。证据需要额外从源文件回读时，`final_review_bytes` 给出这部分读量。普通文件增长仍核对完整前缀。正在写入的文件出现 `source_changed_during_analysis_read` 时，待本次写入结束后单独重试。
 
-同段已确认的扫描点可在 `progress.last_confirmed_scan_point` 回查。后续扫描出现点号但缺该次汇总时，仍保留过去的点作为观察，整段摘要返回 `incomplete_scan_summary`。
+同段已确认的扫描点可在 `progress.last_confirmed_scan_point` 回查。后续扫描出现点号但缺该次汇总时，仍保留过去的点作为观察，整段摘要返回 `incomplete_scan_summary`。同一汇总前重复出现某点时，核对该点最后一次优化的收敛证据。总点数声明冲突时，回查独立作业段与各自的扫描网格。
 
 大文件小幅增长且当前作业仍未结束时，只对新行更新进度。源前缀仍按字节核对。正常终止后再审查同段完整科学量，可对照 `inline_review_bytes` 与 `review_scanned_bytes`。
 

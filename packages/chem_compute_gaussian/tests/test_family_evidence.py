@@ -230,6 +230,21 @@ def test_previous_scan_does_not_qualify_an_unfinished_second_scan():
     assert "scan_point_convergence_unverified" in gate_gaussian_result("scan", {"log_text": failed + END})["blockers"]
 
 
+def test_scan_duplicate_point_requires_its_own_convergence_and_consistent_count():
+    prefix = "On scan point 1 out of 2\nOptimization completed.\nOn scan point 2 out of 2\nOptimization completed.\n"
+    table = (
+        "Summary of Optimized Potential Surface Scan (add -10.0 to energies):\n"
+        " 1 2\n Eigenvalues -- -0.10 -0.20\n R1 1.0 1.1\n D2 -180.0 -170.0\n"
+    )
+    repeat = "On scan point 2 out of 2\n"
+    request = {"log_text": prefix + repeat + table + END}
+    assert "scan_point_convergence_unverified" in gate_gaussian_result("scan", request)["blockers"]
+    request["log_text"] = prefix + repeat + "Optimization completed.\n" + table + END
+    assert gate_gaussian_result("scan", request)["status"] == "PASS"
+    request["log_text"] = (prefix + table + END).replace("point 1 out of 2", "point 1 out of 3")
+    assert "scan_table_incomplete" in gate_gaussian_result("scan", request)["blockers"]
+
+
 @pytest.mark.parametrize("row", ["2.0 0.8 -1.2", "2 0.8 0.9 -1.2", "2 1e999 0.8 -1.2"])
 def test_unrelaxed_scan_rejects_invalid_point_or_coordinate(row):
     source = f"Summary of the potential surface scan:\n N R1 Energy\n 1 0.7 -1.1\n {row}\n" + END

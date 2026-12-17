@@ -119,6 +119,7 @@ class FamilyEvidenceScanner:
         self._coordinate_rows: list[dict[str, Any]] = []
         self._point: int | None = None
         self._expected: int | None = None
+        self._scan_inventory_changed = False
         self._completed: set[int] = set()
         self._failed: set[int] = set()
         self._tail = ""
@@ -233,7 +234,13 @@ class FamilyEvidenceScanner:
         if "on scan point" in line and (
             step := re.search(r"on scan point\s+(\d+)\s+out of\s+(\d+)", line)
         ):
-            self._point, self._expected = map(int, step.groups())
+            point, expected = map(int, step.groups())
+            self._scan_inventory_changed |= (
+                not 1 <= point <= expected or (self._expected is not None and expected != self._expected)
+            )
+            self._completed.discard(point)
+            self._failed.discard(point)
+            self._point, self._expected = point, expected
             self._table = None
             return
         if line.startswith("optimization completed") and self._point is not None:
@@ -252,10 +259,13 @@ class FamilyEvidenceScanner:
                 "points": [],
                 "malformed": offset is None,
             }
+            if optimized and self._scan_inventory_changed:
+                self._table["invalid_row"] = True
             self._segments.append(self._table)
             self._columns = []
             self._coordinate_rows = []
             self._point = self._expected = None
+            self._scan_inventory_changed = False
             self._convergence = self._completed - self._failed
             self._completed = set()
             self._failed.clear()

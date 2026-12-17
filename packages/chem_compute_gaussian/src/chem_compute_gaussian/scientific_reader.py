@@ -12,7 +12,7 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v17"
+VERSION = "gaussian.scientific-reader.v18"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _POST_END_RESULT = re.compile(
@@ -46,6 +46,13 @@ def _accepted_energy(parsed, level):
         family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"])
     ):
         raise ValueError("incomplete_scan_summary")
+    if any(
+        point["converged"] is not True
+        for table in family.get("scan_segments", [])
+        if table["format"] == "optimized"
+        for point in table["points"]
+    ):
+        raise ValueError("gaussian_relaxed_scan_requires_point_qualification")
     if family.get("counterpoise_detected"):
         energies = {"CP": family.get("counterpoise_corrected_energy_hartree")} if family.get("bsse_energy_hartree") is not None else {}
     elif "oniom_gridpoints" in family:

@@ -31,6 +31,7 @@ def advance(state, raw):
     scan._convergence = set(saved.get("convergence", []))
     scan._point = saved.get("point")
     scan._expected = saved.get("expected")
+    scan._scan_inventory_changed = saved.get("inventory_changed", False)
     if saved.get("open"):
         scan._table = scan._segments[-1]
         scan._columns = saved["columns"]
@@ -129,6 +130,7 @@ def advance(state, raw):
             convergence=sorted(getattr(scan, "_convergence", [])),
             point=scan._point,
             expected=scan._expected,
+            inventory_changed=scan._scan_inventory_changed,
             open=scan._table is not None,
             columns=scan._columns,
             rows=len(scan._coordinate_rows),
