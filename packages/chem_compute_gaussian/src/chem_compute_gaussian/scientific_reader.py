@@ -151,7 +151,7 @@ class _SummaryStream:
                         parsed["log_scope"], self.observations is not None, self.observations)
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, irc_prepare=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
     if progress_state is not None:
         from .log_progress import advance
 
@@ -197,14 +197,22 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         if _POST_END_RESULT.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
             raise ValueError("gaussian_spectral_data_after_termination")
         return segment, source, {}
-    if irc_role in ("forward", "reverse") and summary_level is None and parser is Gaussian and not scoped_segment:
+    if irc_role in ("forward", "reverse", "transition_state") and summary_level is None and parser is Gaussian and not scoped_segment:
         from .irc import endpoint_record
         from .toolkit import parse_spin_diagnostics
 
-        return {**endpoint_record(segment, irc_role),
-                "segment": {"history": [], "history_truncated": False, **source},
-                "echoed_candidate_id": _candidate_title(segment),
-                "s2": parse_spin_diagnostics(segment).get("s2_after")}
+        record = {**endpoint_record(segment, irc_role),
+                  "segment": {"history": [], "history_truncated": False, **source},
+                  "echoed_candidate_id": _candidate_title(segment),
+                  "s2": parse_spin_diagnostics(segment).get("s2_after")}
+        if irc_prepare is not None:
+            from .irc import render_continuation
+
+            record["custom_isotopes"] = bool(re.search(
+                r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment,
+            ))
+            record["inputs"] = render_continuation(record, irc_role, irc_prepare)
+        return record
     if parser is Gaussian and not scoped_segment:
         parsed = parse_gaussian_text(segment)
         source = {**parsed["log_scope"], **source}

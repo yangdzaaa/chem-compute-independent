@@ -28,7 +28,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v23"
+VERSION = "orca.scientific-reader.v24"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
 THERMAL_FIELDS = {
@@ -217,7 +217,7 @@ class _SummaryStream:
                         observations=self.observations)
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, irc_prepare=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
     if progress_state is not None:
         from .log_progress import advance
 
@@ -278,9 +278,17 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if irc_role:
         from .irc import endpoint_record
 
-        return {**endpoint_record(segment, irc_role), "segment": source,
-                "echoed_candidate_id": _candidate_title(segment),
-                "s2": printed_electronic(segment).get("s2")}
+        record = {**endpoint_record(segment, irc_role), "segment": source,
+                  "echoed_candidate_id": _candidate_title(segment),
+                  "s2": printed_electronic(segment).get("s2")}
+        if irc_prepare is not None:
+            from .irc import render_continuation
+
+            record["custom_isotopes"] = bool(re.search(
+                r"(?i)\bIsotopes\b|\bmass\s*(?:=|\d)", segment,
+            ))
+            record["inputs"] = render_continuation(record, irc_role, irc_prepare, segment)
+        return record
     read = _cclib(segment)
     if read["status"] != "ok":
         raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))

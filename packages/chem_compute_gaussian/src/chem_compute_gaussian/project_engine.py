@@ -29,7 +29,7 @@ class GaussianProjectEngine(NativeProjectEngine):
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_cartesian_or_checkpoint_gjf_com",
-        "supported_task_families": ["single_point", "optimization", "frequency", "opt_freq"],
+        "supported_task_families": ["single_point", "optimization", "frequency", "opt_freq", "irc"],
         "recovery_modes": ["original", "final_geometry"],
         "limitations": ["The existing project audit requires explicit Cartesian geometry and matching Link0 resources.",
             "Single-job restart requires explicit task-local old and new checkpoint names.",

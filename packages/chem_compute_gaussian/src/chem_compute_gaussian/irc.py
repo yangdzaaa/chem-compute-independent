@@ -4,7 +4,7 @@ import re
 from bisect import bisect_left
 from itertools import pairwise
 
-from chem_compute_core.molecular_irc import printed_path_frames
+from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
 
 from .family_evidence import (
     IRC_COMPLETION,
@@ -219,7 +219,7 @@ def endpoint_record(segment, role, *, family_evidence=None):
             for v in finite_numbers(row)
         ]
     record["route"] = route
-    if role in ("stationary", "frequency"):
+    if role in ("stationary", "frequency", "reactant", "product"):
 
         def one(pattern):
             matches = re.findall(pattern, segment, re.I)
@@ -227,11 +227,29 @@ def endpoint_record(segment, role, *, family_evidence=None):
                 raise ValueError("gaussian_single_thermal_block_required")
             return float(matches[0].replace("D", "E"))
 
-        record.update(
-            temperature=one(r"Temperature\s+([\d.]+)\s+Kelvin"),
-            pressure=one(r"Pressure\s+([\d.]+)\s+Atm"),
-            freeenergy=one(r"Sum of electronic and thermal Free Energies\s*=\s*([-\d.D+E]+)"),
+        if record.get("energy_scope") == "oniom" and role in ("reactant", "product"):
+            total = evidence["oniom_extrapolated_energy_hartree"]
+            record["electronic"] = total
+            record["energy_evidence"] = {
+                "value_hartree": total,
+                "source": "ONIOM extrapolated energy",
+                "count": 1,
+            }
+            return record
+        thermal_patterns = (
+            r"Temperature\s+([\d.]+)\s+Kelvin",
+            r"Pressure\s+([\d.]+)\s+Atm",
+            r"Sum of electronic and thermal Free Energies\s*=\s*([-\d.D+E]+)",
         )
+        thermal_matches = [re.findall(pattern, segment, re.I) for pattern in thermal_patterns]
+        if role in ("stationary", "frequency") or any(thermal_matches):
+            if any(len(matches) != 1 for matches in thermal_matches):
+                raise ValueError("gaussian_single_thermal_block_required")
+            record.update(
+                temperature=float(thermal_matches[0][0].replace("D", "E")),
+                pressure=float(thermal_matches[1][0].replace("D", "E")),
+                freeenergy=float(thermal_matches[2][0].replace("D", "E")),
+            )
         enthalpies = re.findall(rf"(?im)^[ \t]*Sum of electronic and thermal Enthalpies\s*=\s*({NUMBER})[ \t\r]*$", segment)
         enthalpy_corrections = re.findall(
             rf"(?im)^[ \t]*Thermal correction to Enthalpy[ \t]*=[ \t]*({NUMBER})[ \t\r]*$", segment,
@@ -258,6 +276,16 @@ def endpoint_record(segment, role, *, family_evidence=None):
         if not energies or re.search(r"EUMP2|CCSD\(|E\(CORR\)", segment, re.I):
             raise ValueError("gaussian_unambiguous_scf_reference_required")
         record["electronic"] = float(energies[-1].replace("D", "E"))
+        record["energy_evidence"] = {
+            "value_hartree": record["electronic"],
+            "source": "SCF Done",
+            "count": len(energies),
+        }
+        record["frequency_evidence"] = {
+            "count": len(record["frequencies_cm1"]),
+            "unit": "cm^-1",
+            "source": "Frequencies --",
+        }
         corrections = re.findall(
             rf"(?im)^\s*Thermal correction to Gibbs Free Energy\s*=\s*({NUMBER})", segment
         )
@@ -266,3 +294,31 @@ def endpoint_record(segment, role, *, family_evidence=None):
                 raise ValueError("gaussian_single_gibbs_correction_required")
             record["printed_gibbs_correction_hartree"] = float(re.sub(r"[dD]", "E", corrections[0]))
     return record
+def render_continuation(record, role, settings):
+    from .toolkit import render_gaussian_input
+
+    seed = continuation_seed(record, role, settings)
+    model = settings["electronic_model"]
+    method_basis = f"{model['method']}/{model['basis']}"
+    source_route = re.sub(r"(?i)^\s*#(?:[pnt](?=\s))?\s*", "", record["route"]).strip()
+    source_route = re.sub(
+        r"(?i)(?<!\S)(?:opt|freq|irc)(?:\s*=\s*(?:\([^()]*\)|[\w-]+))?(?!\S)",
+        "", source_route,
+    )
+    if source_route.strip().casefold() != method_basis.casefold():
+        raise ValueError("gaussian_irc_seed_route_contains_additional_options")
+    cores, memory = settings["nprocshared"], settings["memory"]
+    if type(cores) is not int or not 1 <= cores <= 256 or not re.fullmatch(r"[1-9]\d*[KMGT]B", memory, re.I):
+        raise ValueError("valid_gaussian_irc_resources_required")
+    jobs = {}
+    for direction, stem in settings["stems"].items():
+        if role == "transition_state":
+            job = f"IRC=(CalcFC,{direction.title()},MaxPoints={settings['max_steps']})"
+        else:
+            job = "Opt Freq"
+        input_text = render_gaussian_input("irc" if role == "transition_state" else "opt_freq", {
+            **seed, "route": f"#p {method_basis} {job}", "title": settings["title"],
+            "checkpoint": f"{stem}.chk", "memory": memory, "nprocshared": cores,
+        }).text
+        jobs[direction] = input_text
+    return jobs

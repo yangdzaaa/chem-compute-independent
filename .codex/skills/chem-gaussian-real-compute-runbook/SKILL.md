@@ -103,6 +103,10 @@ Critical baseline fields:
 method, basis, job_type, charge, multiplicity, %nprocshared, %mem, %chk
 ```
 
+```json mcp=reaction_profile_energy_table case=irc_handoff
+{"server":"reaction-profile","tool":"reaction_profile_energy_table","arguments":{"nodes":[{"label":"reactant","energy_hartree":-112.46,"energy_source":"standard"},{"label":"ts","energy_hartree":-112.40,"energy_source":"standard"},{"label":"product","energy_hartree":-112.47,"energy_source":"standard"}]}}
+```
+
 Task-family additions:
 
 | Family | Additional reasons |
@@ -239,6 +243,12 @@ QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个�
 ```
 
 用 `expected_assignment` 指定两个方向应对应的极小值。用各项的 `expected_sha256` 锁定回收文件。方向证据要求连续点号、起始几何，以及每个点从点号到下一点或完成标志之间至少一帧坐标，取区间末帧。失败时按 `recovery` 的角色及 `failed_source` 的路径和段号回查。若 `reaction_free_energies` 返回 `irc_mode_recovery`，先按建议回查 TS 位移或原子映射，再决定是否用现有引擎入口准备两向路径。
+
+同段 Opt/Freq 已收敛且仅有一个达到指定阈值的虚频时，可从该段几何准备两份 Gaussian IRC 输入。例中为气相命名基组，分别用 `CalcFC` 和独立检查点。给出 `task_id` 时核对已收集父任务的输出身份。将 `jobs` 中各自的 `task_id`、输入路径和任务族交给项目准备与提交入口。若单向失败，指定 `directions=["reverse"]` 或 `["forward"]`，使用新前缀准备该向。可对已完成的一向使用 `phase="endpoint"` 及 `direction` 从末点生成 Opt/Freq；验证正频极小值后再比较端点并计算速率。 [Gaussian IRC 手册](https://gaussian.com/irc/)
+
+```json mcp=visualization_molecular_analysis case=irc_prepare
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","source_path":"ts.out","segment_index":0,"output_stem":"path","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocshared":1,"memory":"1GB"}}}}
+```
 
 ```json mcp=visualization_molecular_analysis case=irc_identity
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}

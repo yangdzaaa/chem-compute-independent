@@ -9,7 +9,7 @@ from itertools import pairwise
 import numpy as np
 from ase import Atoms
 from ase.build import minimize_rotation_and_translation
-from ase.data import covalent_radii
+from ase.data import chemical_symbols, covalent_radii
 from scipy.spatial.distance import pdist
 
 from .molecular_analysis import finite
@@ -23,6 +23,52 @@ def printed_path_frames(frames, frame_offsets, point_offsets, completion, role):
     if bounds[0] == 0 or any(a == b for a, b in pairwise(bounds)):
         raise ValueError(role + "_point_geometry_missing")
     return [frames[end - 1] for end in bounds]
+
+
+def continuation_seed(record, role, settings):
+    """Check geometry and state before writing a fresh molecular input."""
+    if record.get("energy_scope", "molecular") != "molecular" or not record["frames"]:
+        raise ValueError("molecular_irc_seed_required")
+    check_model(record["route"], settings["electronic_model"])
+    check_spin(record, settings.get("spin_tolerance"))
+    numbers, coordinates = record["frames"][-1]
+    charge, multiplicity = record["state"]
+    if len(numbers) < 2 or any(not 0 < z < len(chemical_symbols) for z in numbers):
+        raise ValueError("invalid_irc_seed_atoms")
+    geometry = np.asarray(coordinates)
+    if geometry.shape != (len(numbers), 3) or not np.isfinite(geometry).all():
+        raise ValueError("invalid_irc_seed_geometry")
+    electrons = sum(numbers) - charge
+    if not 1 <= multiplicity <= electrons + 1 or (electrons - multiplicity + 1) % 2:
+        raise ValueError("invalid_electronic_state")
+    if record.get("custom_isotopes"):
+        raise ValueError("irc_seed_requires_explicit_isotope_input")
+    model = settings["electronic_model"]
+    if model["environment"] != "gas" or "solvation_model" in model:
+        raise ValueError("irc_seed_renderer_requires_gas_phase")
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*().,_-]{0,79}", model[key])
+           for key in ("method", "basis")) or model["basis"].casefold() in {"gen", "genecp"}:
+        raise ValueError("irc_seed_requires_named_method_and_basis")
+    if role == "transition_state":
+        modes = record["frequencies_cm1"]
+        linear = np.linalg.matrix_rank(geometry - geometry.mean(axis=0), tol=1e-5) == 1
+        cutoff = settings["min_imaginary_cm1"]
+        if not finite(cutoff) or cutoff <= 0:
+            raise ValueError("positive_imaginary_frequency_threshold_required")
+        if (
+            len(modes) != 3 * len(numbers) - (5 if linear else 6)
+            or any(not finite(mode) or mode == 0 for mode in modes)
+            or len([mode for mode in modes if mode < 0]) != 1
+            or min(modes, default=0) > -cutoff
+        ):
+            raise ValueError("irc_seed_requires_one_confirmed_imaginary_frequency")
+    return {
+        "charge": charge, "multiplicity": multiplicity, "atomnos": numbers,
+        "coordinates": "\n".join(
+            f"{chemical_symbols[z]} {x:.10f} {y:.10f} {v:.10f}"
+            for z, (x, y, v) in zip(numbers, coordinates, strict=True)
+        ),
+    }
 
 
 def mode_recovery(reason):

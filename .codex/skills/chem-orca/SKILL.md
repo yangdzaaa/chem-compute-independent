@@ -29,6 +29,10 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"fragment_energies","engine":"orca","source_path":"dimer.out","parameters":{"complex_energy_kind":"uncorrected_electronic","complex":{"source":"dimer.out","energy":-1.1,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":1,"atom_indices":[0,1],"atomnos":[1,1],"xyz_angstrom":[[0,0,0],[0,0,0.74]]},"fragments":[{"label":"A","frozen":{"source":"A.out","energy":-0.5,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":2,"atom_indices":[0],"atomnos":[1],"xyz_angstrom":[[0,0,0]]}},{"label":"B","frozen":{"source":"B.out","energy":-0.5,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":2,"atom_indices":[1],"atomnos":[1],"xyz_angstrom":[[0,0,0.74]]}}]}}}
 ```
 
+```json mcp=reaction_profile_energy_table case=irc_handoff
+{"server":"reaction-profile","tool":"reaction_profile_energy_table","arguments":{"nodes":[{"label":"reactant","energy_hartree":-112.46,"energy_source":"standard"},{"label":"ts","energy_hartree":-112.40,"energy_source":"standard"},{"label":"product","energy_hartree":-112.47,"energy_source":"standard"}]}}
+```
+
 复用该示例读取 Gaussian 计数器校正时，将 `engine` 改为 `gaussian` 并引用独立 CP 输出。该段如包含 route，则核对方法、基组、溶剂和 `Counterpoise=N`。当只保留数值摘录时，结果只具有总能对照的证据。发现方法或片段数冲突时回查原段，禁止混入另一套 BSSE。
 
 相关能量用 `output_summaries` 选择与输入回显一致的级别，方法取自有效指令。MP2 和 RI-MP2 核对 `MP2 TOTAL ENERGY`，CCSD 和 DLPNO-CCSD(T) 核对各自打印总能及耦合簇收敛，并与末行总能交叉确认。若另有色散或其他能量项使两者不一致，先核对最终能量组成。单根 CASSCF 需明确活性电子数、轨道数和收敛根。多根或 NEVPT2 的根列表可用 `import` 后查看 `data.printed_electronic.multireference`，其能量以 Hartree 保留。核对失败后修正级别或回收完整日志。[ORCA 耦合簇手册](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/mdci.html) · [ORCA NEVPT2 手册](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/NEVPT2.html)
@@ -82,6 +86,18 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
 沿用[双向 IRC 身份示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)，将 `engine` 设为 `orca`，用 `expected_assignment` 锁定端点顺序。约束方向、段不完整或来源摘要变化时查 `failed_source`，准备新路径时保留原输出。
+
+若同一段打印 `FORWARD IRC` 和 `BACKWARD IRC` 标题、各向起点与逐点坐标及收敛标志，两向可引用同一个段号。分别按各向实际原子顺序填写映射，结果中的 `path_direction` 回指所用分支。仅有 `IRC PATH SUMMARY` 能量表时需回收方向轨迹和坐标证据。 [ORCA 6.0 IRC 示例](https://www.faccts.de/docs/orca/6.0/tutorials/react/irc.html)
+
+```json mcp=visualization_molecular_analysis case=irc_same_job
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"orca","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"both.out","segment_index":0,"atom_map":[0,1,2]},"reverse":{"path":"both.out","segment_index":0,"atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}
+```
+
+从同段已收敛的 OptTS/Freq 几何生成两份独立 IRC 输入时，用 `irc_endpoints` 的 `parameters.prepare`。填写方法、命名基组、负频阈值（cm⁻¹）、最大迭代数和每核内存（MB）。当前自动生成适用于气相且电子结构设置仅有方法和基组的输入。ORCA 在两向各自计算数值 Hessian。给出 `task_id` 时，将输出路径和 SHA-256 与已收集的父任务核对。返回 `jobs` 后用已有项目 `prepare` 和 `submit` 按任务 ID 操作。单向失败时给 `directions` 只选该向并换新输入前缀。收敛后用 `phase="endpoint"`、`direction="forward"` 或 `"reverse"`，以该方向输出作 `source_path`，生成独立 Opt/Freq。完成极小值频率验证后再做端点匹配及自由能计算。 [ORCA 6.1 IRC 手册](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/irc.html)
+
+```json mcp=visualization_molecular_analysis case=irc_prepare
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"orca","source_path":"ts.out","segment_index":0,"output_stem":"path","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocs":1,"maxcore_mb":250}}}}
+```
 
 Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `configured=false`，核对本机 MCP 进程的 `CHEM_COMPUTE_MULTIWFN_EXECUTABLE`。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。程序从私有工作目录按短文件名读取已核验的波函数副本，项目路径或证据根可以较深。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 
