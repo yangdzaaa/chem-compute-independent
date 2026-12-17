@@ -51,13 +51,10 @@ def paired_ratio_evidence(rows, weights, fractions):
     with np.errstate(divide="ignore"):
         logarithms = np.log(np.abs(flux)) + np.log(weights)
     scaled = np.sign(flux) * np.exp(logarithms - np.max(logarithms))
-    denominator = scaled.sum(axis=1)
+    denominator = np.asarray([math.fsum(row) for row in scaled])
     mean_denominator = float(denominator.mean())
     var_denominator = float(denominator.var(ddof=1)) / count
     mean_products = scaled.mean(axis=0)
-    covariance = ((scaled - mean_products) * (denominator - mean_denominator)[:, None]).sum(
-        axis=0
-    ) / (count * (count - 1))
     multiplier = float(t.isf(0.025, count - 1)) ** 2
     quadratic = mean_denominator**2 - multiplier * var_denominator
     variance_per_product = scaled.var(axis=0, ddof=1) / count
@@ -69,9 +66,9 @@ def paired_ratio_evidence(rows, weights, fractions):
     for index, fraction in enumerate(fractions):
         numerator = scaled[:, index]
         mean_numerator = float(mean_products[index])
-        cov = float(covariance[index])
         var_numerator = float(variance_per_product[index])
-        paired_variance = float(np.var(numerator - fraction * denominator, ddof=1)) / count
+        residual = numerator - fraction * denominator
+        paired_variance = float(np.var(residual, ddof=1)) / count
         independent_variance = (1 - fraction) ** 2 * var_numerator + fraction**2 * float(
             before[index] + after[index]
         )
@@ -80,6 +77,7 @@ def paired_ratio_evidence(rows, weights, fractions):
             "ci95": None,
             "paired_standard_error": None,
             "standard_error_ignoring_product_covariance": None,
+            "covariance_effect_on_standard_error": None,
         }
         if mean_denominator > 0:
             for name, variance in (
@@ -88,14 +86,24 @@ def paired_ratio_evidence(rows, weights, fractions):
             ):
                 error = math.sqrt(variance) / mean_denominator
                 row[name] = error if math.isfinite(error) else None
+            paired_error = row["paired_standard_error"]
+            unpaired_error = row["standard_error_ignoring_product_covariance"]
+            if paired_error is not None and unpaired_error is not None:
+                row["covariance_effect_on_standard_error"] = paired_error - unpaired_error
         if quadratic > 0 and mean_denominator > 0:
-            linear = mean_numerator * mean_denominator - multiplier * cov
-            constant = mean_numerator**2 - multiplier * var_numerator
-            discriminant = linear**2 - quadratic * constant
-            # Cauchy-Schwarz makes this discriminant nonnegative when the
-            # denominator is resolved. Roundoff can leave a small negative.
-            radius = math.sqrt(max(0.0, discriminant))
-            lower, upper = (linear - radius) / quadratic, (linear + radius) / quadratic
+            # Center the Fieller quadratic at the ratio of paired means.
+            # This keeps the discriminant nonnegative without subtracting
+            # two nearly equal variances for proportional product fluxes.
+            center = mean_numerator / mean_denominator
+            residual = numerator - center * denominator
+            var_residual = float(np.var(residual, ddof=1)) / count
+            cov_residual = float(np.dot(
+                residual - residual.mean(), denominator - mean_denominator
+            )) / (count * (count - 1))
+            linear = multiplier * cov_residual
+            radius = math.hypot(linear, math.sqrt(quadratic * multiplier * var_residual))
+            lower = center + (-linear - radius) / quadratic
+            upper = center + (-linear + radius) / quadratic
             if math.isfinite(lower) and math.isfinite(upper):
                 row.update(status="bounded", ci95=[lower, upper])
         evidence.append(row)

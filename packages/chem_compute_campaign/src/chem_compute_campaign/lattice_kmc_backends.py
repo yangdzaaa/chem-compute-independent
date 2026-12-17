@@ -56,6 +56,10 @@ _BACKENDS = (
         "distribution": None,
         "commands": ("zacros", "zacros.x"),
         "capabilities": ("lattice_kmc", "cluster_expansion"),
+        "license": {
+            "distribution_model": "publisher_license_required",
+            "source": "https://zacros.org/software/obtain-zacros",
+        },
     },
     {
         "id": "kmclib",
@@ -64,6 +68,11 @@ _BACKENDS = (
         "distribution": "KMCLib",
         "commands": (),
         "capabilities": ("lattice_kmc", "event_catalog"),
+        "license": {
+            "distribution_model": "upstream_open_source",
+            "upstream_license": "GPL-3.0",
+            "source": "https://github.com/leetmaa/KMCLib#license-and-copying",
+        },
     },
 )
 
@@ -71,7 +80,7 @@ _BACKENDS = (
 def _candidate_command(name: str, environ: dict[str, str]) -> str | None:
     path = shutil.which(name, path=environ.get("PATH"))
     if path:
-        return path
+        return str(Path(path).absolute())
     for root in (
         Path.home() / "Python" / "bin",
         Path.home() / ".local" / "bin",
@@ -130,20 +139,31 @@ def probe_backends(*, environ: dict[str, str] | None = None) -> dict:
         importable = bool(module and importlib.util.find_spec(module))
         distribution = specification["distribution"]
         distribution_version = None
+        installed_license = None
         if distribution:
             with suppress(importlib.metadata.PackageNotFoundError):
-                distribution_version = importlib.metadata.version(distribution)
+                metadata = importlib.metadata.metadata(distribution)
+                distribution_version = metadata.get("Version")
+                installed_license = metadata.get("License-Expression")
+        backend = specification["id"]
         command_path = None
         command_version = None
         probe_error = None
         for command in specification["commands"]:
             command_path = _candidate_command(command, environ)
             if command_path:
-                command_version, probe_error = _command_version(command_path)
+                if backend != "zacros":
+                    command_version, probe_error = _command_version(command_path)
                 break
-        available = specification["id"] == "internal" or importable or command_path is not None
-        backend = specification["id"]
+        available = backend == "internal" or importable or command_path is not None
         native = backend in NATIVE_BACKENDS
+        license_evidence = None
+        if "license" in specification:
+            license_evidence = {
+                **specification["license"],
+                "local_entitlement": "unknown" if backend == "zacros" else "not_assessed",
+                "installed_license_expression": installed_license,
+            }
         rows.append(
             {
                 "id": specification["id"],
@@ -154,6 +174,9 @@ def probe_backends(*, environ: dict[str, str] | None = None) -> dict:
                 "command_path": command_path,
                 "command_version": command_version,
                 "probe_error": probe_error,
+                "installation_evidence": "detected" if available else "not_detected",
+                "runtime_status": "available" if backend == "internal" else "unknown",
+                "license_evidence": license_evidence,
                 "capabilities": list(specification["capabilities"]),
                 "adapter": (
                     "in_tree" if backend == "internal" else
@@ -230,4 +253,8 @@ def input_receipt(
         potential = network["potential_response"]
         payload["potential_response_sha256"] = digest(potential)
         payload["potential_energy_point_sources"] = [point["evidence"] for point in potential["points"]]
+    if network and network.get("potential_protocol") is not None:
+        protocol = network["potential_protocol"]
+        payload["potential_protocol_sha256"] = digest(protocol)
+        payload["potential_protocol_source"] = protocol["evidence"]
     return {**payload, "receipt_sha256": digest(payload)}

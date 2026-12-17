@@ -6,8 +6,9 @@ from statistics import mean, stdev, variance
 from typing import Annotated, Literal
 
 import numpy as np
-from pydantic import Field
+from pydantic import Field, model_serializer
 
+from .kinetic_conditions import PotentialResponse
 from .kinetic_handoff import Input, Name
 from .lattice_kmc_diagnostics import diagnostic_digest
 from .lattice_kmc_model import Seed, digest
@@ -24,6 +25,14 @@ class RateSample(Input):
     larger_seeds: list[Annotated[list[Seed], Field(min_length=2, max_length=128)]] = Field(
         default_factory=list, max_length=7
     )
+    potential_response: PotentialResponse | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_grid(self, handler):
+        data = handler(self)
+        if self.potential_response is None:
+            data.pop("potential_response", None)
+        return data
 
 
 class RateStudy(Input):
@@ -55,6 +64,32 @@ def _network_signature(network):
     return values
 
 
+def _potential_signature(grid):
+    return (
+        grid.model_dump(exclude={"points"}),
+        [point.potential_v for point in grid.points],
+    )
+
+
+def _sample_grid(binding, sample, key):
+    reference = binding.potential_response
+    override = sample.potential_response
+    if override is not None and (
+        reference is None or _potential_signature(override) != _potential_signature(reference)
+    ):
+        raise ValueError(f"lattice_rate_sample_potential_context_mismatch:{key}")
+    changed = any(
+        row.g_ev != binding.document.species[name].g_ev
+        for name, row in sample.network.species.items()
+    ) or any(
+        a.forward_barrier_ev != b.forward_barrier_ev
+        for a, b in zip(sample.network.steps, binding.document.steps, strict=True)
+    )
+    if reference is not None and changed and override is None:
+        raise ValueError(f"lattice_rate_sample_requires_matching_potential_energy_grid:{key}")
+    return override or reference
+
+
 def _cases(model, study, sizes):
     if model.network is None:
         raise ValueError("lattice_rate_study_requires_mapped_open_network")
@@ -79,6 +114,7 @@ def _cases(model, study, sizes):
                 "document": sample.network,
                 "source": sample.source,
                 "evidence_kind": "replay",
+                "potential_response": _sample_grid(model.network, sample, key),
             }
         )
         children = []
@@ -190,6 +226,10 @@ def run_rate_study(model, options, checkpoint, run_single):
                 "seeds": case.seeds,
                 "completed_replicas": 0,
             }
+            if case.network.potential_response is not None:
+                report["potential_response_sha256"] = digest(
+                    case.network.potential_response.model_dump(mode="json")
+                )
             reports[key].append(report)
             if key not in advancing and child is None:
                 updated.append(None)

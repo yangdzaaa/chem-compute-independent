@@ -42,6 +42,7 @@ from .lattice_kmc_observables import (
     window_values,
 )
 from .lattice_kmc_products import ProductSelectivity, selectivity_report
+from .lattice_kmc_protocol import compile_staged_rates
 from .lattice_kmc_rate_study import RateStudy, RateStudyCheckpoint, run_rate_study
 from .lattice_kmc_sampling import (
     ReviewTolerance,
@@ -121,11 +122,12 @@ def lattice_kmc_schema() -> dict:
 class _PropensityTree:
     """Fixed reduction order, so a local update yields the full rebuild's sums."""
 
-    def __init__(self, compiled, state, update, interactions=None):
+    def __init__(self, compiled, state, update, interactions=None, rates=None):
         self.compiled = compiled
         self.state = state
         self.update = update
         self.interactions = interactions
+        self.rates = compiled.rates if rates is None else rates
         self.base = 1 << (len(compiled.instances) - 1).bit_length()
         self.sums = [0.0] * (2 * self.base)
         self.evaluations = 0
@@ -140,7 +142,7 @@ class _PropensityTree:
     def evaluate(self, index):
         self.evaluations += 1
         instance = self.compiled.instances[index]
-        rate = self.compiled.rates[instance.rule_index]
+        rate = self.rates[instance.rule_index]
         forward = self.forward(instance)
         if not forward and not all(
             self.state[site] == state
@@ -261,7 +263,9 @@ def _initial_record(seed, initial, compiled, layout, sampling, tracked):
     )
 
 
-def _load_checkpoint(value, fingerprint, model, initial, compiled, layout, sampling, tracked):
+def _load_checkpoint(
+    value, fingerprint, model, initial, compiled, layout, sampling, tracked, protocol
+):
     if isinstance(value, dict) and value.get("contract_version") != CHECKPOINT_VERSION:
         raise ValueError(
             "lattice_checkpoint_version_mismatch_rerun_original_document_without_checkpoint"
@@ -308,7 +312,11 @@ def _load_checkpoint(value, fingerprint, model, initial, compiled, layout, sampl
             )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
-        _check_checkpoint_history(record, model, initial, compiled, sampling, groups)
+        anchor = (
+            protocol.anchor(record.time_s, record.last_event_time_s)
+            if protocol else record.last_event_time_s
+        )
+        _check_checkpoint_history(record, model, initial, compiled, sampling, groups, anchor)
         for index, (start_s, end_s) in enumerate(sampling.windows()):
             for column, (rule, _, _) in enumerate(tracked):
                 time = record.first_hits[index][column]
@@ -347,7 +355,7 @@ def _save_checkpoint(records, fingerprint):
     return {**payload, "payload_sha256": digest(payload)}
 
 
-def _check_checkpoint_history(record, model, initial, compiled, sampling, groups):
+def _check_checkpoint_history(record, model, initial, compiled, sampling, groups, anchor):
     if not record.event_count and (record.last_event_time_s != 0 or record.state != initial):
         raise ValueError("invalid_lattice_checkpoint_initial_history")
     if record.event_count and record.last_event_time_s == 0:
@@ -372,7 +380,7 @@ def _check_checkpoint_history(record, model, initial, compiled, sampling, groups
     for start, counts in zip(sampling.boundaries[:-1], record.counts[2:], strict=True):
         if start > record.last_event_time_s and any(counts):
             raise ValueError("lattice_checkpoint_counts_ahead_of_clock")
-    durations = dict(sampling.spans(0.0, record.last_event_time_s))
+    durations = dict(sampling.spans(0.0, anchor))
     for index, row in enumerate(record.residence):
         for start, size, denominator in groups:
             actual = math.fsum(value / denominator for value in row[start : start + size])
@@ -397,35 +405,59 @@ def _accumulate_exposure(row, rates, duration):
 
 
 def _advance(
-    model, compiled, layout, sampling, interactions, tracked, options, record, horizon, diagnostics
+    model, compiled, layout, sampling, interactions, tracked, options, record, horizon,
+    diagnostics, protocol,
 ):
     generator = np.random.Generator(_bit_generator(record.seed, record))
     residence = Residence(layout, compiled, record.state)
-    propensities = _PropensityTree(compiled, record.state, options.rate_update, interactions)
+    stage = protocol.stage_at(record.time_s) if protocol else 0
+    anchor = protocol.anchor(record.time_s, record.last_event_time_s) if protocol else record.last_event_time_s
+    propensities = _PropensityTree(
+        compiled, record.state, options.rate_update, interactions,
+        protocol.rates[stage] if protocol else None,
+    )
     start_total = propensities.total
     if horizon < record.time_s:
         raise ValueError("stop_time_precedes_lattice_checkpoint")
     if not start_total and record.pending_hazard is not None:
         raise ValueError("lattice_checkpoint_hazard_in_absorbing_state")
-    if start_total and record.time_s > record.last_event_time_s and record.pending_hazard is None:
+    if start_total and record.time_s > anchor and record.pending_hazard is None:
         raise ValueError("lattice_checkpoint_missing_pending_hazard")
     used = 0
     tracked_columns = {rule: column for column, (rule, _, _) in enumerate(tracked)}
+
+    def close_residence(end):
+        tracked_rates = [propensities.range_total(start, stop) for _, start, stop in tracked]
+        for index, duration in sampling.spans(anchor, end):
+            residence.accumulate(record.residence[index], duration)
+            _accumulate_exposure(record.exposure[index], tracked_rates, duration)
+
     while record.time_s < horizon:
         total = propensities.total
-        if not total:
-            record.time_s = horizon
-            break
-        if record.pending_hazard is None:
+        boundary = (
+            protocol.boundaries[stage]
+            if protocol and stage < len(protocol.boundaries) else math.inf
+        )
+        if total and record.pending_hazard is None:
             hazard = 0.0
             while not hazard:
                 hazard = -math.log1p(-generator.random())
             record.pending_hazard = hazard
-        event_time = record.last_event_time_s + record.pending_hazard / total
-        if event_time <= record.last_event_time_s:
+        event_time = anchor + record.pending_hazard / total if total else math.inf
+        if event_time <= anchor:
             raise ValueError("lattice_clock_precision_exhausted")
         if event_time < record.time_s:
             raise ValueError("lattice_checkpoint_skipped_pending_event")
+        if boundary <= horizon and event_time >= boundary:
+            close_residence(boundary)
+            record.time_s = anchor = boundary
+            # Survival to a deterministic switch leaves a unit exponential
+            # residual hazard. Redraw only at a physical switch, never a stop.
+            record.pending_hazard = None
+            stage += 1
+            propensities.rates = protocol.rates[stage]
+            propensities.rebuild()
+            continue
         if event_time >= horizon:
             record.time_s = horizon
             break
@@ -433,10 +465,7 @@ def _advance(
             break
         instance = propensities.choose(generator.random())
         forward = propensities.forward(instance)
-        tracked_rates = [propensities.range_total(start, stop) for _, start, stop in tracked]
-        for index, duration in sampling.spans(record.last_event_time_s, event_time):
-            residence.accumulate(record.residence[index], duration)
-            _accumulate_exposure(record.exposure[index], tracked_rates, duration)
+        close_residence(event_time)
         tracked_column = tracked_columns.get(instance.rule_index)
         rows = sampling.count_rows(event_time)
         if record.diagnostics is not None:
@@ -456,7 +485,7 @@ def _advance(
                 record.first_hits[index][tracked_column] = event_time
         residence.update(instance.sites, instance.after if forward else instance.before)
         propensities.refresh(instance.changed_sites)
-        record.time_s = record.last_event_time_s = event_time
+        record.time_s = record.last_event_time_s = anchor = event_time
         record.pending_hazard = None
         used += 1
     record.event_count += used
@@ -464,7 +493,13 @@ def _advance(
     record.rng_state = format(bits["state"], "032x")
     record.rng_increment = format(bits["inc"], "032x")
     total = propensities.total
-    open_spans = dict(sampling.spans(record.last_event_time_s, record.time_s))
+    absorbed_at = None
+    if not total:
+        absorbed_at = (
+            protocol.terminal_zero_start(compiled, record.state, record.time_s, record.last_event_time_s)
+            if protocol else record.last_event_time_s
+        )
+    open_spans = dict(sampling.spans(anchor, record.time_s))
     values = [None] * sampling.row_count
     exposure = [row.copy() for row in record.exposure]
     tracked_rates = [propensities.range_total(start, stop) for _, start, stop in tracked]
@@ -485,7 +520,7 @@ def _advance(
             "propensity_evaluations_this_call": propensities.evaluations,
             "starting_total_propensity_s_inv": start_total,
             "final_total_propensity_s_inv": total,
-            "absorbed_at_s": None if total else record.last_event_time_s,
+            "absorbed_at_s": absorbed_at,
             "stop_reason": (
                 "event_budget"
                 if record.time_s < horizon
@@ -512,7 +547,9 @@ def _prepare(canonical_document):
         if rule.id in tracked_ids:
             tracked.append((index, start, stop))
         start = stop
-    return compiled, layout, sampling, compile_interactions(model, compiled), tracked, counts
+    interactions = compile_interactions(model, compiled)
+    protocol = compile_staged_rates(model, compiled.rates, interactions)
+    return compiled, layout, sampling, interactions, tracked, counts, protocol
 
 
 def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = None) -> dict:
@@ -561,7 +598,7 @@ def _run_single(
         # Seeds and initial overrides do not change the compiled topology.
         overrides = model.lattice.initial_overrides
         normalized["lattice"]["initial_overrides"] = {}
-    compiled, layout, sampling, interactions, tracked, instances_by_rule = _prepare(
+    compiled, layout, sampling, interactions, tracked, instances_by_rule, protocol = _prepare(
         canonical_json(normalized)
     )
     if (
@@ -594,6 +631,11 @@ def _run_single(
             raise ValueError(f"lattice_selectivity_unknown_reservoirs:{','.join(sorted(unknown))}")
     if controls.sampling_tolerance is not None and not sampling.boundaries:
         raise ValueError("lattice_sampling_tolerance_requires_production_blocks")
+    driven_production = protocol and any(
+        boundary > model.equilibration_s for boundary in protocol.boundaries
+    )
+    if driven_production and controls.sampling_tolerance is not None:
+        raise ValueError("lattice_steady_sampling_tolerance_requires_constant_production_potential")
     row_limit = controls.row_limit if controls.detail == "compact" else None
     row_offset = controls.row_offset
     page = slice(row_offset, row_offset + row_limit) if row_limit is not None else slice(None)
@@ -604,7 +646,7 @@ def _run_single(
         ]
         if checkpoint is None
         else _load_checkpoint(
-            checkpoint, fingerprint, model, initial, compiled, layout, sampling, tracked
+            checkpoint, fingerprint, model, initial, compiled, layout, sampling, tracked, protocol
         )
     )
     if diagnostic_options is not None:
@@ -634,6 +676,7 @@ def _run_single(
             record,
             horizon if advance else record.time_s,
             prepared_diagnostics,
+            protocol,
         )
         for record in records
     ]
@@ -734,6 +777,7 @@ def _run_single(
                 compiled,
                 prepared_diagnostics,
                 details=controls.detail == "replicas",
+                protocol=protocol,
             )
         if usable and diagnostic_options and diagnostic_options.local_flux:
             block_durations = (
@@ -854,8 +898,38 @@ def _run_single(
     }
     if backend_capabilities is not None:
         summary["backend_capabilities"] = backend_capabilities
+    if protocol:
+        summary["potential_protocol"] = {
+            "evidence": model.network.potential_protocol.evidence,
+            "hazard_method": "piecewise_constant_exponential_at_deterministic_switches",
+            "production_conditions": "driven" if driven_production else "constant",
+            "rate_row_count": len(model.rules),
+            "stages": [
+                {
+                    "start_s": start,
+                    "end_s": stage.end_time_s,
+                    "potential_v": stage.potential_v,
+                    "reservoir_activity_overrides": stage.reservoir_activities,
+                    "rates": [
+                        {
+                            "rule_id": rule.id,
+                            "forward_s_inv": rate.forward,
+                            "reverse_s_inv": rate.reverse,
+                            "potential_response": deepcopy(rate.provenance.get("potential_response")),
+                        }
+                        for rule, rate in zip(model.rules[page], rates[page], strict=True)
+                    ],
+                }
+                for start, stage, rates in zip(
+                    (0.0, *protocol.boundaries), model.network.potential_protocol.stages,
+                    protocol.rates, strict=True,
+                )
+            ],
+        }
     if interactions is not None:
         summary["local_detailed_balance"] = deepcopy(interactions.report)
+        if protocol:
+            summary["local_detailed_balance"]["scope"] = "initial_stage"
     if model.network is not None:
         summary["open_network"] = {
             "input_sha256": digest(model.network.document.model_dump(mode="json")),
@@ -944,6 +1018,7 @@ def _run_single(
                             details=True,
                             compiled=compiled,
                             prepared=prepared_diagnostics,
+                            protocol=protocol,
                         )
     if controls.detail == "compact":
         _compact(
@@ -967,6 +1042,9 @@ def _compact(summary, row_limit, *, truncate_windows=False, row_offset=0):
         report["rule_row_count"] = len(report["rules"])
         report["rules"] = report["rules"][page]
     if truncate_windows:
+        if "potential_protocol" in summary:
+            for stage in summary["potential_protocol"]["stages"]:
+                stage["rates"] = stage["rates"][page]
         for window in summary["windows"].values():
             tables = ("coverage", "pairs", "event_fluxes", "reservoir_fluxes")
             if "coverage" in window:

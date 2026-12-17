@@ -328,7 +328,8 @@ def _incidence(elapsed, hits, risk, enabled):
 
 
 def competition_report(
-    definition, records, metadata, sampling, index, compiled, prepared, *, details=False
+    definition, records, metadata, sampling, index, compiled, prepared, *,
+    details=False, protocol=None,
 ):
     start, end = sampling.windows()[index]
     observations = []
@@ -419,7 +420,8 @@ def competition_report(
             and path["direction"] == ("forward" if forward else "reverse")
         )
         base = compiled.rates[rule].forward if forward else compiled.rates[rule].reverse
-        path["rate_status"] = "enabled" if base else "zero_directional_rate"
+        enabled = protocol.direction_enabled(start, end, rule, forward) if protocol else bool(base)
+        path["rate_status"] = "enabled" if enabled else "zero_directional_rate"
         path["observed_events"] = sum(
             row.counts[index][2 * rule + int(not forward)] for row in records
         )
