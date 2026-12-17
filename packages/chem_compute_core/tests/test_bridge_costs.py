@@ -6,6 +6,165 @@ from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, star
 from pytest import approx
 
 
+def test_accounting_observations_stdio(tmp_path):
+    tool = "chem_compute_campaign_evidence_matrix"
+    request = skill_example("chem-real-compute-orchestration", tool, case="allocation-observations")
+    task = request["tasks"][0]
+    job = task["scheduler_receipt"]
+    older, latest = job["accounting_observations"]
+    latest["steps"] = [{"JobId": "12_3.batch", "AllocCPUS": 4, "ElapsedRaw": 1800}]
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+            "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process, "chem_compute_list_tools", dict(server="compute", tool=tool, detail="full"), 2
+        )
+        assert (
+            "comparison_window"
+            in schema["tools"][0]["inputSchema"]["properties"]["efficiency"]["properties"]
+        )
+        result = call_mcp_tool(process, tool, request, 3)["efficiency"]
+        assert result["costs"]["dft_core_hours"]["sum"] == 2
+        evidence = result["focused_attempts"]["static"]["accounting_sources"][0]
+        assert evidence["accounting_source_ref"] == "accounting-20"
+        job["accounting_observations"].append(dict(latest, ElapsedRaw=3600))
+        assert (
+            call_mcp_tool(process, tool, request, 4)["reason"]
+            == "conflicting_scheduler_accounting_observation"
+        )
+        job["accounting_observations"].pop()
+        job["as_of_s"] = 15
+        assert (
+            call_mcp_tool(process, tool, request, 5)["efficiency"]["costs"]["dft_core_hours"]["sum"]
+            == 1
+        )
+        job["as_of_s"] = 30
+        latest.update(allocation_segments=[], allocation_segments_complete=False)
+        assert (
+            call_mcp_tool(process, tool, request, 6)["efficiency"]["costs"]["dft_core_hours"]["sum"]
+            is None
+        )
+        latest.pop("allocation_segments")
+        latest.pop("allocation_segments_complete")
+        assert call_mcp_tool(process, tool, request, 7)["efficiency"] == result
+        older["WorkDir"] = "/other"
+        assert (
+            call_mcp_tool(process, tool, request, 8)["reason"]
+            == "scheduler_accounting_observation_identity_mismatch"
+        )
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_shared_allocation_and_traceable_costs():
+    from test_bridge_replay import matrix
+
+    receipt = dict(
+        JobId="77_4",
+        WorkDir="/run",
+        target="lab",
+        SLUID="one",
+        JobState="COMPLETED",
+        ElapsedRaw=3600,
+        AllocCPUS=4,
+        AllocTRES="gres/gpu=2",
+        hardware="node-a",
+    )
+    rows = [
+        dict(
+            system_id=task_id,
+            task_id=task_id,
+            attempt=1,
+            engine="vasp",
+            job_id="77_4",
+            remote_workdir="/run",
+            scheduler_receipt=receipt,
+            allocation_share={"fraction": share, "source_ref": "attribution"},
+            intervention_events=[
+                dict(event_id=1, task_id=task_id, source_ref="review", human_s=2),
+                dict(event_id=2, task_id=task_id, source_ref="handoff"),
+            ],
+        )
+        for task_id, share in (("a", 0.25), ("b", 0.75))
+    ]
+    rows[0]["collection_receipt"] = dict(
+        task_id="a",
+        status="ok",
+        result=dict(remote_workdir="/run", transfer_summary={"transferred_bytes": 10}),
+    )
+    rows[1].update(
+        mlip_output_hash="f" * 64,
+        mlip_receipt=dict(
+            task_id="b",
+            result=dict(
+                output_hash="f" * 64,
+                integrity_passed=True,
+                model_load_seconds=3,
+                model_identity={"weights_sha256": "a" * 64},
+            ),
+        ),
+    )
+    result = matrix(tasks=rows, efficiency={"closed": True})["efficiency"]
+    assert result["costs"]["dft_core_hours"]["sum"] == 4
+    assert result["by"]["hardware"]["node-a"]["gpu_hours"]["sum"] == 2
+    assert result["costs"]["model_load_s"]["sum"] == 3
+    assert result["costs"]["transfer_bytes"]["sum"] == 10
+    assert result["human_seconds_bounds"] == [4, None]
+    rows[1]["allocation_share"]["fraction"] = 0.8
+    assert matrix(tasks=rows, efficiency={})["reason"] == "scheduler_allocation_overallocated"
+    rows[1]["allocation_share"]["fraction"] = 0.75
+    rows[1]["intervention_events"][1]["task_id"] = "a"
+    assert matrix(tasks=rows, efficiency={})["reason"] == "intervention_event_identity_mismatch"
+
+
+def test_same_window_three_arm_comparison():
+    from test_bridge_replay import matrix
+
+    origin = dict(
+        metal="Cu",
+        facet="111",
+        adsorbate="NO",
+        site="top",
+        hardware="h",
+        dft_settings_hash="setup",
+        parent_id="p",
+        initial_hash="x",
+        pair_id="group",
+        prepared_s=1,
+        observed_s=12,
+        attempt=1,
+    )
+    rows = [
+        dict(origin, arm=arm, system_id=arm, accepted=True, state="COMPLETED", dft_core_hours=hours)
+        for arm, hours in zip("ABC", (1, 2, 3), strict=True)
+    ]
+    options = dict(closed=True, comparison_window={"start_s": 0, "end_s": 12})
+    result = matrix(tasks=rows, efficiency=options)["efficiency"]["comparison_window"]
+    assert result["status_counts"] == {"decided": 1}
+    assert result["pairs"][0]["arms"]["B"]["dft_core_hours"] == [2, 2]
+    assert result["causal_savings"] is None
+    rows[2]["observed_s"] = 13
+    result = matrix(tasks=rows, efficiency=options)["efficiency"]["comparison_window"]
+    assert result["status_counts"] == {"pending": 1}
+    rows[2]["hardware"] = "different"
+    result = matrix(tasks=rows, efficiency=options)["efficiency"]["comparison_window"]
+    assert result["status_counts"] == {"incomparable": 1}
+    rows[2]["parent_id"] = "held-out-rotation"
+    assert (
+        matrix(tasks=rows, efficiency=options)["reason"]
+        == "comparison_origin_shared_across_parents"
+    )
+
+
 def test_cross_stage_retry_and_reuse():
     fn = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
     rows = [
@@ -424,6 +583,7 @@ def test_diagnostic_bounds_match_all_label_completions():
 
 
 def test_local_history_status_collection_parse_and_cost(tmp_path):
+    import json
     from pathlib import Path
     from shutil import copyfile
 
@@ -441,6 +601,7 @@ def test_local_history_status_collection_parse_and_cost(tmp_path):
     parse_tool = "chem_compute_project_analyze"
     matrix_tool = "chem_compute_campaign_evidence_matrix"
     hash_tool = "chem_compute_campaign_hash_manifest"
+    event_tool = "chem_compute_project_tasks"
     process = start_mcp_server(
         "compute",
         env_overrides=dict(
@@ -458,7 +619,7 @@ def test_local_history_status_collection_parse_and_cost(tmp_path):
             "chem_compute_list_tools",
             dict(
                 server="compute",
-                tools=[status_tool, collect_tool, parse_tool, matrix_tool, hash_tool],
+                tools=[status_tool, collect_tool, parse_tool, matrix_tool, hash_tool, event_tool],
                 detail="full",
             ),
             2,
@@ -469,6 +630,7 @@ def test_local_history_status_collection_parse_and_cost(tmp_path):
             parse_tool,
             matrix_tool,
             hash_tool,
+            event_tool,
         }
         status = skill_example(
             "chem-real-compute-orchestration", status_tool, case="local_vasp_progress"
@@ -540,6 +702,67 @@ def test_local_history_status_collection_parse_and_cost(tmp_path):
         row["task_id"] = "different"
         blocked = call_mcp_tool(process, matrix_tool, dict(tasks=[row], efficiency={}), 9)
         assert blocked["reason"] == "analysis_receipt_mismatch"
+        events = call_mcp_tool(
+            process,
+            event_tool,
+            dict(
+                project_root=str(project),
+                task_id="local-fixture",
+                view="history",
+                limit=3,
+            ),
+            10,
+        )
+        assert events["status"] == "ok", events
+        event = events["events"][-1]
+        assert event["task_id"] == "local-fixture"
+        archive = skill_example(
+            "chem-real-compute-orchestration",
+            matrix_tool,
+            case="historical-pagination",
+        )["efficiency"]["history"]
+        archive.update(save_snapshot=True, group_limit=0, detail_ids=[])
+        report = call_mcp_tool(
+            process,
+            matrix_tool,
+            dict(
+                efficiency=dict(
+                    history=archive,
+                    events=[
+                        dict(
+                            event_id=event["event_id"],
+                            kind="output-identity",
+                            prediction=True,
+                            review=None,
+                        )
+                    ],
+                )
+            ),
+            11,
+        )["efficiency"]
+        assert report["diagnostics"]["output-identity"]["unknown"] == 1
+        summary = report["history"]
+        assert summary["dft_core_hours"]["sum"] == 1
+        anomaly = call_mcp_tool(
+            process,
+            matrix_tool,
+            dict(
+                efficiency=dict(
+                    history=dict(
+                        snapshot_ref=summary["snapshot_ref"],
+                        group_limit=0,
+                        detail_ids=["12"],
+                    )
+                )
+            ),
+            12,
+        )["efficiency"]["history"]
+        assert anomaly["details"]["12"]["snapshot"]["state"] == "PENDING"
+        assert anomaly["details"]["12"]["allocation"]["JobState"] == "COMPLETED"
+        print(
+            "fixture trace JSON bytes",
+            [len(json.dumps(x).encode()) for x in (native, events, report, anomaly)],
+        )
     finally:
         process.terminate()
         process.communicate(timeout=10)

@@ -50,12 +50,18 @@ class HistoricalSnapshot:
             ),
             index_only=True,
         )
+        self._record_reads = {}
 
-    def _read(self, token, *, directory=None):
+    def _read(self, token, *, directory=None, retain=False):
+        if directory == self.store.shards and token in self._record_reads:
+            return self._record_reads[token]
         raw = self.store._read(token, directory=directory)
         if raw is None or _digest(raw) != token:
             raise ValueError("historical_snapshot_unavailable_resend_full_history")
-        return json.loads(zlib.decompress(raw)) if directory is not None else json.loads(raw)
+        value = json.loads(zlib.decompress(raw)) if directory is not None else json.loads(raw)
+        if retain:
+            self._record_reads[token] = value
+        return value
 
     def _write(self, value, *, directory=None):
         raw = _encode(value, sort_keys=True)
@@ -81,12 +87,46 @@ class HistoricalSnapshot:
     def record_shard(key):
         return _digest(key.encode())[:2]
 
-    def source(self, manifest):
+    def source(self, manifest, changes=()):
         records = {key: {} for key in _RECORD_KEYS}
-        for token in manifest["records"].values():
-            for name, rows in self._read(token, directory=self.store.shards).items():
+        revised = {
+            self.record_shard(str(change["id"]))
+            for change in changes
+            if isinstance(change, dict) and "id" in change
+        }
+        for shard, token in manifest["records"].items():
+            for name, rows in self._read(
+                token,
+                directory=self.store.shards,
+                retain=shard in revised,
+            ).items():
                 records[name].update(rows)
         return records
+
+    def repair_records(self, manifest, repair):
+        """Restore the exact original shard, using only its caller-supplied archive rows."""
+        if not isinstance(repair, dict):
+            raise ValueError("invalid_historical_shard_repair")
+        shard = repair.get("shard")
+        supplied = repair.get("records")
+        if (
+            not isinstance(shard, str)
+            or shard not in manifest["records"]
+            or not isinstance(supplied, dict)
+            or supplied.keys() - _RECORD_KEYS.keys()
+        ):
+            raise ValueError("invalid_historical_shard_repair")
+        records = {
+            name: _index(rows, _RECORD_KEYS[name]) for name, rows in supplied.items() if rows
+        }
+        if any(self.record_shard(key) != shard for rows in records.values() for key in rows):
+            raise ValueError("historical_shard_repair_identity_mismatch")
+        token = manifest["records"][shard]
+        raw = zlib.compress(_encode(records, sort_keys=True), 1)
+        if _digest(raw) != token:
+            raise ValueError("historical_shard_repair_digest_mismatch")
+        self.store._write(self.store.shards, token, raw)
+        return shard
 
     def publish(self, spec, report, *, prior=None, retained=None):
         retained = retained or {}
@@ -162,20 +202,41 @@ class HistoricalSnapshot:
         if type(limit) is not int or not 0 <= limit <= 500 or (not limit and cursor):
             raise ValueError("snapshot_group_limit_must_be_between_0_and_500")
         start = 0
+        total = manifest["summary"]["group_count"]
+        filter_values = spec.get("group_filter")
+        matching = None
+        cursor_token = token
+        if filter_values is not None:
+            if (
+                not isinstance(filter_values, dict)
+                or not filter_values
+                or filter_values.keys() - set(manifest["group_by"])
+                or any(not isinstance(value, str) for value in filter_values.values())
+            ):
+                raise ValueError("invalid_historical_group_filter")
+            cursor_token = _digest(_encode([token, filter_values], sort_keys=True))
+            matching = [
+                row
+                for row in self.groups(manifest, 0, total)
+                if all(row.get(key) == value for key, value in filter_values.items())
+            ]
+            total = len(matching)
         if cursor is not None:
             if not isinstance(cursor, str) or not re.fullmatch(
                 r"[0-9a-f]{64}:[1-9][0-9]{0,11}", cursor
             ):
                 raise ValueError("invalid_historical_group_cursor")
             previous, offset = cursor.split(":")
-            if previous != token:
+            if previous != cursor_token:
                 raise ValueError("historical_group_cursor_changed")
             start = int(offset)
-        total = manifest["summary"]["group_count"]
         if cursor is not None and start >= total:
             raise ValueError("invalid_historical_group_cursor")
         stop = min(start + limit, total)
-        groups = list(self.groups(manifest, start, stop)) if limit else []
+        if matching is not None:
+            groups = matching[start:stop]
+        else:
+            groups = list(self.groups(manifest, start, stop)) if limit else []
         changes = self.change_page(token, manifest, spec)
         return dict(
             manifest["summary"],
@@ -184,7 +245,12 @@ class HistoricalSnapshot:
             details=self.details(manifest, ids),
             **changes,
             **_observation_age(manifest["metadata"], spec),
-            next_group_cursor=f"{token}:{stop}" if limit and stop < total else None,
+            **(
+                {"matching_group_count": total, "matching_totals": _group_totals(matching)}
+                if matching is not None
+                else {}
+            ),
+            next_group_cursor=f"{cursor_token}:{stop}" if limit and stop < total else None,
             snapshot_io=dict(
                 read_bytes=self.store.bytes_read, written_bytes=self.store.bytes_written
             ),
@@ -248,6 +314,30 @@ def _detail_ids(spec):
     return list(dict.fromkeys(map(str, ids)))
 
 
+def _group_totals(groups):
+    totals = {"receipts": sum(group["receipts"] for group in groups)}
+    for field in ("historical_states", "allocation_states", "scientific_evidence"):
+        counter = Counter()
+        for group in groups:
+            counter.update(group[field])
+        totals[field] = dict(counter)
+    for metric in ("dft_core_hours", "gpu_hours"):
+        counts = sum(group[metric]["n"] for group in groups)
+        missing = sum(group[metric]["unknown"] for group in groups)
+        observed = sum(group[metric]["sum"] or 0 for group in groups)
+        totals[metric] = dict(
+            n=counts,
+            unknown=missing,
+            sum=observed if counts else None,
+            mean=observed / counts if counts else None,
+        )
+        lower = sum(group[metric + "_bounds"][0] for group in groups)
+        if not _number(lower):
+            raise ValueError(f"cost_sum_overflow: {metric}")
+        totals[metric + "_bounds"] = [lower, None if missing or not counts else observed]
+    return totals
+
+
 def _observation_age(metadata, spec):
     if "max_observation_age_s" not in spec and "as_of_s" not in spec:
         return {}
@@ -299,7 +389,13 @@ def _apply_snapshot_changes(records, changes):
 
 def history(spec):
     token = spec.get("snapshot_ref")
-    comparison_keys = {"compare_to_ref", "change_cursor", "change_limit"}
+    comparison_keys = {
+        "compare_to_ref",
+        "change_cursor",
+        "change_limit",
+        "repair_records",
+        "group_filter",
+    }
     if token is None and spec.get("save_snapshot") is not True:
         if spec.keys() & ({"snapshot_ref", "changes", "snapshot_metadata"} | comparison_keys):
             raise ValueError("historical_snapshot_ref_required")
@@ -320,11 +416,15 @@ def history(spec):
         if spec.keys() & (_RECORD_KEYS.keys() | _METADATA | {"group_by", "save_snapshot"}):
             raise ValueError("historical_snapshot_requires_reference_or_inline_records")
         manifest = saved.manifest(token)
+        if "repair_records" in spec:
+            if spec.keys() & {"changes", "snapshot_metadata"}:
+                raise ValueError("historical_shard_repair_requires_unmodified_reference")
+            shard = saved.repair_records(manifest, spec["repair_records"])
+            return dict(saved.page(token, manifest, spec), repaired_shard=shard)
         if "changes" in spec or "snapshot_metadata" in spec:
             if spec.get("group_cursor") is not None or spec.get("change_cursor") is not None:
                 raise ValueError("historical_snapshot_revision_cannot_page")
-            records = saved.source(manifest)
-            touched = _apply_snapshot_changes(records, spec.get("changes", []))
+            changes = spec.get("changes", [])
             metadata = spec.get("snapshot_metadata", {})
             if not isinstance(metadata, dict) or metadata.keys() - {
                 "snapshot_observed_s",
@@ -339,6 +439,12 @@ def history(spec):
                 and (not _number(at) or at < old)
             ):
                 raise ValueError("historical_snapshot_observation_reversed")
+            if changes == [] and all(manifest["metadata"].get(k) == v for k, v in metadata.items()):
+                return saved.page(token, manifest, spec)
+            if not isinstance(changes, list):
+                raise ValueError("invalid_historical_snapshot_changes")
+            records = saved.source(manifest, changes)
+            touched = _apply_snapshot_changes(records, changes)
             if not touched and all(manifest["metadata"].get(k) == v for k, v in metadata.items()):
                 return saved.page(token, manifest, spec)
             source = {**manifest["metadata"], **metadata, "group_by": manifest["group_by"]}
@@ -590,8 +696,8 @@ def _historical_report(spec):
             )
         allocation_state = row.get("scheduler_state")
         key = labels[rel]
-        if hardware_pos is not None and allocation and allocation.get("hardware"):
-            key = (*key[:hardware_pos], str(allocation["hardware"]), *key[hardware_pos + 1 :])
+        if hardware_pos is not None and row.get("hardware"):
+            key = (*key[:hardware_pos], str(row["hardware"]), *key[hardware_pos + 1 :])
         job = dict(
             rel=rel,
             group=key,

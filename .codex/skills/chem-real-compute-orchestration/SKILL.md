@@ -912,6 +912,34 @@ Supply `as_of_s` and `max_observation_age_s` together to assess snapshot age aga
 
 For resized allocations, put independently evidenced resource intervals in `scheduler_receipt.allocation_segments` with `segment_id`, relative `start_s` and `end_s`, and segment-specific `AllocCPUS` and/or `AllocTRES`. Declare `allocation_segments_complete=true` only for continuous coverage of `ElapsedRaw`. Partial segments contribute observed lower bounds. Use individual array task IDs such as `123_4`, and bind requeues to distinct scheduler-proven `SLUID` values or normalized `allocation_epoch` identifiers. Charge monetary fees only from explicit fee evidence in its currency. Slurm Billing TRES is a site-defined weighted resource measure. [Slurm accounting](https://slurm.schedmd.com/accounting.html) · [Slurm sacct](https://slurm.schedmd.com/sacct.html)
 
+For cumulative `accounting_observations`, key the wrapper and every observation by the same `JobId`, `WorkDir`, optional target and allocation epoch. Give each observation `observed_s` and `source_ref`. The most recent observation through `as_of_s` replaces the earlier version in full, including its segments. An empty incomplete segment list records a withdrawal. Equal-time conflicts block evaluation. Nested steps carry diagnostic evidence and contribute zero additional allocation charge. For an explicitly shared allocation use `allocation_share` with `fraction` and one common attribution `source_ref` on each task. The shares apply to allocated CPU and GPU hours. Their sum may be less than one if the cohort covers only part of the allocation. [Slurm job arrays](https://slurm.schedmd.com/job_array.html)
+
+Use task-bound `collection_receipt`, `mlip_receipt` with `mlip_output_hash`, and `intervention_events` with their original event IDs and source references to attach recorded expenses. Model load time is wall time. Conversion to CPU/GPU hours requires allocation evidence. `comparison_window` uses a common `start_s` and `end_s` across A/B/C. Supply attempt preparation and observation timestamps in the same clock and method, hardware and parent identity on each arm. Compare only the pairs with complete comparable evidence.
+
+On a saved history, `group_filter` selects exact values from its declared grouping. The cursor binds the filter and reference. `matching_totals` reports the selected receipts across all matching pages. Cohort totals refer to the whole archive. To repair a damaged record shard, supply `repair_records` with its shard identifier and all original rows in that shard, keyed by collection. The shard identifier is the first two hexadecimal digits of SHA-256 of the UTF-8 record ID. The reconstructed bytes must match the saved digest before the tool restores the shard.
+
+```json mcp=chem_compute_campaign_evidence_matrix case=allocation-observations
+{
+  "tasks": [{
+    "system_id": "static", "task_id": "static", "attempt": 1, "engine": "vasp",
+    "job_id": "12_3", "remote_workdir": "/offline-archive/run",
+    "scheduler_receipt": {
+      "JobId": "12_3", "WorkDir": "/offline-archive/run", "SLUID": "allocation-1",
+      "as_of_s": 30,
+      "accounting_observations": [
+        {"JobId": "12_3", "WorkDir": "/offline-archive/run", "SLUID": "allocation-1",
+         "observed_s": 10, "source_ref": "accounting-10", "JobState": "RUNNING",
+         "AllocCPUS": 4, "ElapsedRaw": 900},
+        {"JobId": "12_3", "WorkDir": "/offline-archive/run", "SLUID": "allocation-1",
+         "observed_s": 20, "source_ref": "accounting-20", "JobState": "COMPLETED",
+         "AllocCPUS": 4, "ElapsedRaw": 1800}
+      ]
+    }
+  }],
+  "efficiency": {"closed": true, "focus_system_ids": ["static"]}
+}
+```
+
 To retract scientific acceptance on an attempt, set `acceptance_withdrawn=true` and include `withdrawal_source_ref`. Resource use remains counted. Diagnostic precision and miss rates summarize paired predictions and reviews. The bounds cover unlabeled events conditional on a closed supplied event roster. Intervention seconds retain missing values and expose an observed lower bound in an open window.
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=allocation-resize
