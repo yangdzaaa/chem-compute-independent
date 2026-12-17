@@ -412,3 +412,41 @@ def test_leave_one_parent_out_refits(spec, fitted):
         assert np.isfinite(metrics["overall"]["force_component_rmse_ev_per_angstrom"])
         folds.append(fold["model_sha256"])
     assert len(set(folds)) == len(pool)
+
+
+def test_step_lr_epoch_restart_matches_uninterrupted_fit_and_rejects_damage(spec):
+    pytest.importorskip("chgnet")
+    request = {**spec, "epochs": 4, "learning_rate_decay": {"step_size_epochs": 2, "gamma": 0.5}}
+    snapshots = {}
+
+    def capture(epoch, snapshot):
+        snapshots[epoch] = deepcopy(snapshot)
+
+    continuous = fit_mlp(request, on_epoch=(2, capture))
+    assert continuous["status"] == "ok", continuous
+    assert snapshots[2]["scheduler"]["_last_lr"] == [0.005]
+    resumed = fit_mlp(request, snapshot=snapshots[2], on_epoch=(2, lambda *_: None))
+    assert resumed["status"] == "ok", resumed
+    assert resumed["model_sha256"] == continuous["model_sha256"]
+    assert resumed["epoch_weighted_mse"] == continuous["epoch_weighted_mse"]
+    assert resumed["training_recovery"]["learning_rate_schedule"] == "step_lr"
+    assert resumed["training_recovery"]["resumed_epochs"] == 2
+    for kind in ("scheduler", "adam_length", "adam_shape", "torch_rng", "shuffle"):
+        damaged = deepcopy(snapshots[2])
+        if kind == "scheduler":
+            damaged["scheduler"]["_last_lr"][0] *= 2
+            expected = "scheduler_state"
+        elif kind == "adam_length":
+            damaged["adam"].pop()
+            expected = "optimizer_state"
+        elif kind == "adam_shape":
+            next(state for state in damaged["adam"] if state)["exp_avg"] = [0, 1]
+            expected = "optimizer_state"
+        elif kind == "torch_rng":
+            damaged["torch_cpu_rng"][0] = 256
+            expected = "rng_state"
+        else:
+            damaged["shuffle"]["bit_generator"] = "MT19937"
+            expected = "rng_state"
+        rejected = fit_mlp(request, snapshot=damaged, on_epoch=(2, lambda *_: pytest.fail("trained after damaged checkpoint")))
+        assert rejected["code"] == f"mlp_epoch_invalid_{expected}", (kind, rejected)

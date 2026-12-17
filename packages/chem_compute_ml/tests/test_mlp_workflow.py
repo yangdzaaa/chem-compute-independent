@@ -581,6 +581,23 @@ async def _wire_flow(project, evidence, import_req):
         assert resumed_fit["epoch_weighted_mse"] == fit["epoch_weighted_mse"]
         assert resumed_fit["validation"]["metrics"] == fit["validation"]["metrics"]
         assert resumed_fit["optimizer_checkpoint"]["path"].endswith("-004.json")
+        scheduled_request = {
+            **epoch_request,
+            "settings": {
+                **epoch_request["settings"],
+                "learning_rate_decay": {"step_size_epochs": 2, "gamma": 0.5},
+            },
+        }
+        await _kill_after_weight_publication(
+            server, project, evidence, scheduled_request, prefix="mlp-fit-epoch-"
+        )
+        scheduled_fit = await call(scheduled_request)
+        assert scheduled_fit["status"] == "ok", scheduled_fit
+        assert scheduled_fit["training_recovery"]["resumed_epochs"] == 2
+        assert scheduled_fit["training_recovery"]["learning_rate_schedule"] == "step_lr"
+        scheduled_final = json.loads(Path(scheduled_fit["optimizer_checkpoint"]["path"]).read_bytes())
+        assert scheduled_final["result"]["scheduler"]["last_epoch"] == 4
+        assert scheduled_final["result"]["scheduler"]["_last_lr"] == [SETTINGS["learning_rate"] * 0.25]
         relaxation_request = helper["skill_example"](
             "chem-ml-real-compute-runbook", "ml_train_mlp", case="relax_fitted"
         )["request"]

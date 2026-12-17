@@ -106,6 +106,12 @@ def test_explicit_chgnet_reference_never_falls_back_to_the_family_default(local_
         )
 
 
+@pytest.mark.parametrize("model", ["nequip", "allegro"])
+def test_deployed_families_report_missing_registered_weight(local_models, model):
+    with pytest.raises(ValueError, match="local_deployed_model_requires_explicit_weight_ref"):
+        select_local_model({"model": model}, symbols=["Si"], pbc=[True] * 3)
+
+
 def test_surface_applicability_limits(local_models):
     args = {"weight_ref": "chgnet-0.3.0", "purpose": "surface"}
     kwargs = dict(symbols=["Cu"], pbc=[True] * 3)

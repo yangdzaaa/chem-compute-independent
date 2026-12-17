@@ -37,6 +37,23 @@ LOCAL_FIELDS = {
     },
     "head": {"type": "string"},
     "external_field": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "species_to_type_name": {
+        "type": "object",
+        "additionalProperties": {"type": "string", "minLength": 1},
+        "description": "Required for deployed NequIP/Allegro models. Maps each chemical symbol to the deployed type name.",
+    },
+    "energy_units_to_eV": {
+        "type": "number", "exclusiveMinimum": 0,
+        "description": "NequIP/Allegro deployed-model output conversion to eV.",
+    },
+    "length_units_to_A": {
+        "type": "number", "const": 1.0,
+        "description": "NequIP/Allegro ASE adapter requires the deployed coordinate length unit to be angstrom.",
+    },
+    "record_stress": {
+        "type": "boolean",
+        "description": "Return native ASE Voigt stress in tensile-positive eV/angstrom^3 when the selected model provides it.",
+    },
     "all_frames": {"type": "boolean"},
 }
 
@@ -578,6 +595,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             }
             for index, frame in enumerate(frames)
         ],
+        "record_stress": bool(arguments.get("record_stress")),
     }
     if frame_range is not None:
         result["frame_range"] = {"offset": frame_offset, "count": len(frames)}

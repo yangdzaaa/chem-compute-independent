@@ -62,10 +62,18 @@ TRAINING_RECOVERY = {
 _MODEL_INITIALIZATION_LOCK = Lock()
 
 
+class StepLearningRate(MlpInput):
+    step_size_epochs: Annotated[int, Field(strict=True, ge=1, le=100)]
+    gamma: Annotated[FiniteFloat, Field(gt=0, lt=1)]
+
+
 class FitSettings(MlpInput):
     seed: Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
     epochs: Annotated[int, Field(strict=True, ge=1, le=100)]
     learning_rate: Annotated[FiniteFloat, Field(gt=0, le=0.1)]
+    learning_rate_decay: StepLearningRate | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     force_weight: Annotated[FiniteFloat, Field(gt=0, le=1000)]
     stress_weight: Annotated[FiniteFloat, Field(ge=0, le=1000)] = 0
     min_distance_angstrom: Annotated[FiniteFloat, Field(ge=0.4, lt=4.5)]
@@ -350,12 +358,13 @@ def _failure(exc, stage):
     }
 
 
-def _epoch_snapshot(model, optimizer, rng, torch, losses):
+def _epoch_snapshot(model, optimizer, rng, torch, losses, scheduler):
     return {
         "losses": losses.copy(),
         "weights": _encode_weights(model),
         "shuffle": rng.bit_generator.state,
         "torch_cpu_rng": torch.random.get_rng_state().tolist(),
+        **({"scheduler": scheduler.state_dict()} if scheduler is not None else {}),
         "adam": [
             {key: value.tolist() for key, value in optimizer.state[parameter].items()}
             if parameter in optimizer.state else None
@@ -364,12 +373,29 @@ def _epoch_snapshot(model, optimizer, rng, torch, losses):
     }
 
 
+def _restore_scheduler(optimizer, scheduler, state, epoch):
+    if scheduler is None:
+        if state is not None:
+            raise MlpError("mlp_epoch_invalid_scheduler_state")
+        return
+    expected = scheduler.state_dict()
+    rate = scheduler.base_lrs[0]
+    for _ in range(epoch // scheduler.step_size):
+        rate *= scheduler.gamma
+    expected.update(last_epoch=epoch, _step_count=epoch + 1, _last_lr=[rate])
+    if state != expected:
+        raise MlpError("mlp_epoch_invalid_scheduler_state")
+    scheduler.load_state_dict(state)
+    optimizer.param_groups[0]["lr"] = rate
+
+
 def _restore_epoch(model, optimizer, rng, torch, snapshot, expected_steps):
     _restore_weights(model, torch, snapshot["weights"])
     states = snapshot["adam"]
-    if not isinstance(states, list):
+    parameters = list(model.parameters())
+    if not isinstance(states, list) or len(states) != len(parameters):
         raise MlpError("mlp_epoch_invalid_optimizer_state")
-    for parameter, state in zip(model.parameters(), states, strict=True):
+    for parameter, state in zip(parameters, states, strict=True):
         if state is None:
             continue
         if not isinstance(state, dict) or state.keys() != {"step", "exp_avg", "exp_avg_sq"}:
@@ -391,14 +417,24 @@ def _restore_epoch(model, optimizer, rng, torch, snapshot, expected_steps):
         or any(type(word) is not int or not 0 <= word <= 255 for word in cpu_rng)
     ):
         raise MlpError("mlp_epoch_invalid_rng_state")
+    try:
+        rng.bit_generator.state = snapshot["shuffle"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MlpError("mlp_epoch_invalid_rng_state") from exc
     torch.random.set_rng_state(torch.tensor(cpu_rng, dtype=torch.uint8))
-    rng.bit_generator.state = snapshot["shuffle"]
 
 
 def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None):
     import numpy as np
 
     optimizer = torch.optim.Adam(model.parameters(), lr=request.learning_rate)
+    decay = request.learning_rate_decay
+    scheduler = (
+        torch.optim.lr_scheduler.StepLR(
+            optimizer, step_size=decay.step_size_epochs, gamma=decay.gamma
+        )
+        if decay is not None else None
+    )
     rng = np.random.default_rng(request.seed)
     steps = []
     if snapshot is not None:
@@ -408,6 +444,7 @@ def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None):
         ):
             raise MlpError("mlp_epoch_invalid_loss_history")
         _restore_epoch(model, optimizer, rng, torch, snapshot, len(steps) * len(prepared))
+        _restore_scheduler(optimizer, scheduler, snapshot.get("scheduler"), len(steps))
     for epoch in range(len(steps) + 1, request.epochs + 1):
         loss_sum = 0.0
         for index in rng.permutation(len(prepared)):
@@ -429,8 +466,10 @@ def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None):
             optimizer.step()
             loss_sum += float(loss.detach())
         steps.append(loss_sum / len(prepared))
+        if scheduler is not None:
+            scheduler.step()
         if on_epoch is not None and (epoch % on_epoch[0] == 0 or epoch == request.epochs):
-            on_epoch[1](epoch, _epoch_snapshot(model, optimizer, rng, torch, steps))
+            on_epoch[1](epoch, _epoch_snapshot(model, optimizer, rng, torch, steps, scheduler))
     return steps
 
 
@@ -616,7 +655,7 @@ def fit_mlp(
                     "optimizer_state_persisted": True,
                     "numpy_rng_state_persisted": True,
                     "torch_rng_state_persisted": True,
-                    "learning_rate_schedule": "constant",
+                    "learning_rate_schedule": "step_lr" if spec.learning_rate_decay else "constant",
                     "resumed_epochs": len(snapshot["losses"]) if snapshot is not None else 0,
                 } if on_epoch is not None else {}),
             },

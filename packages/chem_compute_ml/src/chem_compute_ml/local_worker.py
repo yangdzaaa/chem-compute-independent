@@ -26,6 +26,8 @@ def _package_version(model_id: str) -> str:
         "aimnet2": "aimnet",
         "orb": "orb-models",
         "upet": "upet",
+        "nequip": "nequip",
+        "allegro": "nequip-allegro",
     }.get(model_id)
     if distribution is None:
         raise ValueError("local_mlip_model_not_supported")
@@ -45,6 +47,10 @@ def _observed_graph_cutoffs(calculator, model_id):
         model = getattr(getattr(calculator, "potential", None), "model", None)
         config = getattr(model, "model_args", {})
         values = {"atom": config.get("cutoff"), "three_body": config.get("threebody_cutoff")}
+    elif model_id in {"nequip", "allegro"}:
+        cutoff = getattr(calculator, "r_max", None)
+        scale = getattr(calculator, "length_units_to_A", 1.0)
+        values = {"atom": cutoff * scale if cutoff is not None else None}
     else:
         return {}
     return {key: value for key, value in values.items()
@@ -179,6 +185,62 @@ def _calculator(payload: Any) -> Any:
             dtype=getattr(torch, dtype),
             non_conservative=False,
         )
+    elif model_id in {"nequip", "allegro"}:
+        # NequIP and Allegro checkpoints must be deployed TorchScript models.
+        # Raw training checkpoints do not carry the graph metadata required by
+        # the ASE calculator and must never be loaded through a guessed route.
+        metadata = payload.get("metadata")
+        species_to_type_name = payload.get("species_to_type_name")
+        if species_to_type_name is None and isinstance(metadata, dict):
+            species_to_type_name = metadata.get("species_to_type_name")
+        if not isinstance(species_to_type_name, dict) or not species_to_type_name:
+            raise ValueError("local_mlip_species_mapping_required")
+        if any(
+            not isinstance(symbol, str) or not isinstance(type_name, str)
+            for symbol, type_name in species_to_type_name.items()
+        ):
+            raise ValueError("local_mlip_species_mapping_invalid")
+        from ase.data import atomic_numbers
+
+        NequIPCalculator = importlib.import_module("nequip.ase").NequIPCalculator
+        deployment = importlib.import_module("nequip.scripts.deploy")
+        TypeMapper = importlib.import_module("nequip.data.transforms").TypeMapper
+        try:
+            model, deployed = deployment.load_deployed_model(
+                model_path=weights_path,
+                device=device,
+                set_global_options="warn",
+            )
+            type_names = deployed[deployment.TYPE_NAMES_KEY].split()
+            if len(set(type_names)) != len(type_names) or not type_names:
+                raise ValueError("invalid_deployed_type_names")
+            if (
+                not set(species_to_type_name) <= atomic_numbers.keys()
+                or set(species_to_type_name.values()) != set(type_names)
+                or len(species_to_type_name) != len(type_names)
+            ):
+                raise ValueError("deployed_type_mapping_mismatch")
+            cutoff = float(deployed[deployment.R_MAX_KEY])
+            energy_scale = payload["energy_units_to_eV"]
+            length_scale = payload["length_units_to_A"]
+            if any(
+                type(value) not in (float, int) or not math.isfinite(value) or value <= 0
+                for value in (cutoff, energy_scale, length_scale)
+            ):
+                raise ValueError("invalid_deployed_units_or_cutoff")
+            if length_scale != 1.0:
+                raise ValueError("local_nequip_length_units_must_be_angstrom")
+            # NequIP 0.6.2's factory filters on type names before applying its
+            # symbol map. Construct its public TypeMapper for custom type names.
+            transform = TypeMapper(chemical_symbol_to_type={
+                symbol: type_names.index(name) for symbol, name in species_to_type_name.items()
+            }, type_names=type_names)
+            calculator = NequIPCalculator(
+                model=model, r_max=cutoff, device=device, transform=transform,
+                energy_units_to_eV=energy_scale, length_units_to_A=length_scale,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise ValueError("local_mlip_deployed_model_required") from exc
     else:
         raise ValueError("local_mlip_model_not_supported")
     return calculator, _package_version(model_id)
@@ -409,8 +471,9 @@ def _evaluate(payload: Any) -> Any:
                 atoms.positions[:] = candidate["positions"]
             atoms.info.update(state)
             identity = hashlib.sha256(encode(atoms).encode()).hexdigest()
-            if optimizer_id == "none" and identity in current_scores:
-                original = current_scores[identity]
+            score_identity = _checkpoint_key([identity, bool(payload.get("record_stress"))])
+            if optimizer_id == "none" and score_identity in current_scores:
+                original = current_scores[score_identity]
                 records.append(dict(
                     records[original], candidate_id=candidate["candidate_id"], reused=True,
                     calculator_evaluations=0, wall_seconds=time.monotonic() - started,
@@ -421,13 +484,15 @@ def _evaluate(payload: Any) -> Any:
         if payload.get("checkpoint_dir"):
             if payload.get("content_identity"):
                 # The native calculator sees this exact ordered geometry, arrays and state.
-                score_key = _checkpoint_key([package_version, identity, "score"])
+                score_key = _checkpoint_key([package_version, score_identity, "score"])
                 score_checkpoint = Path(payload["checkpoint_dir"]) / score_key
                 mode = "score" if optimizer_id == "none" else [
                     optimizer_id, payload["max_steps"], payload["fmax_ev_per_angstrom"],
                     payload.get("capture_trajectory", False),
                 ]
-                key = _checkpoint_key([package_version, identity, mode])
+                if payload.get("record_stress"):
+                    mode = [mode, "tensile_stress"]
+                key = _checkpoint_key([package_version, score_identity, mode])
             else:
                 legacy_identity = candidate
                 if candidate.get("frame_sha256"):
@@ -455,7 +520,7 @@ def _evaluate(payload: Any) -> Any:
                         }
                     )
                     if payload.get("content_identity") and optimizer_id == "none":
-                        current_scores[identity] = len(records) - 1
+                        current_scores[score_identity] = len(records) - 1
                     continue
         if fresh >= payload.get("max_new_frames", 128):
             return dict(
@@ -590,6 +655,13 @@ def _evaluate(payload: Any) -> Any:
             optimizer_steps = int(getattr(optimizer, "nsteps", 0))
         energy = float(cast(Any, atoms.get_potential_energy)())
         forces = np.asarray(cast(Any, atoms.get_forces)(apply_constraint=False))
+        stress = None
+        if payload.get("record_stress"):
+            stress = np.asarray(atoms.get_stress(
+                voigt=True, apply_constraint=False, include_ideal_gas=False
+            ))
+            if stress.shape != (6,) or not np.isfinite(stress).all():
+                raise ValueError("local_mlip_invalid_tensile_stress")
         calculator.calculate = calculate
         if native_property is not None:
             calculator.get_property = native_property
@@ -609,6 +681,8 @@ def _evaluate(payload: Any) -> Any:
                 "pbc": atoms.pbc.tolist(),
             },
         }
+        if stress is not None:
+            record["stress_tensile_ev_per_angstrom3"] = stress.tolist()
         if optimizer_id == "none" and calculator.results.get("free_energy") is not None:
             record["free_energy_ev"] = float(calculator.results["free_energy"])
         if graph_cutoffs:
@@ -645,7 +719,7 @@ def _evaluate(payload: Any) -> Any:
                     partial.unlink(missing_ok=True)
         records.append(record)
         if payload.get("content_identity") and optimizer_id == "none":
-            current_scores[identity] = len(records) - 1
+            current_scores[score_identity] = len(records) - 1
     if payload.get("compact_worker_records"):
         for index, original in duplicate_rows.items():
             row = records[index]
