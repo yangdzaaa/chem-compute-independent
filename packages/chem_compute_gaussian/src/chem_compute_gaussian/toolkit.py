@@ -11,7 +11,7 @@ from typing import Any
 from chem_compute_core.file_output import write_new_text
 from chem_compute_core.log_stream import scan_text_log
 
-from chem_compute_gaussian.electronic_summary import ElectronicSummary
+from chem_compute_gaussian.electronic_summary import ElectronicSummary, route_methods
 from chem_compute_gaussian.family_evidence import (
     FamilyEvidenceScanner,
     family_blockers,
@@ -330,7 +330,8 @@ def audit_route(arguments: JsonDict) -> JsonDict:
     if "guess=read" in lower and not has_checkpoint_geometry:
         warnings.append("guess_read_without_geom_check")
     return boundary_payload(
-        {"route": normalized, "warnings": warnings, "blockers": blockers},
+        {"route": normalized, "warnings": warnings, "blockers": blockers,
+         "electronic_model_request": route_methods(normalized)},
         status="PASS" if not blockers else "BLOCK",
         scientific_gate_status="not_evaluated",
         side_effect_level="P0_readonly",
@@ -361,6 +362,7 @@ def audit_input_text(arguments: JsonDict) -> JsonDict:
     return boundary_payload(
         {
             "route_lines": route_lines,
+            "electronic_model_requests": [route_methods(route) for route in route_lines],
             "warnings": warnings,
             "blockers": blockers,
             "modredundant_findings": modredundant_findings,
@@ -511,7 +513,7 @@ class GaussianLogScanner:
         if self.electronic.section or any(
             marker in text for marker in (
                 "SCF Done:", "MP2", "CCSD", "Summary of Natural Population Analysis",
-                "Wiberg bond index matrix",
+                "Wiberg bond index matrix", "Normal termination of Gaussian",
             )
         ):
             for line in lines:

@@ -84,6 +84,19 @@ def check_spin(record, tolerance):
     return dict(expected=target, observed=value, tolerance=tolerance)
 
 
+def check_isotopes(expected, record, mapping):
+    observed = record.get("isotope_masses_amu")
+    if observed is None or len(observed) != len(mapping):
+        raise ValueError("printed_isotope_masses_required")
+    masses = [observed[i] for i in mapping]
+    if any(
+        not finite(value) or abs(value - mass) > 0.01
+        for value, mass in zip(masses, expected, strict=True)
+    ):
+        raise ValueError("mapped_isotope_masses_mismatch")
+    return masses
+
+
 def check_model(route, model):
     def has(word):
         return re.search(r"(?<![\w+-])" + re.escape(word) + r"(?![\w+-])", route, re.I)
@@ -147,6 +160,12 @@ def _match(params, read, result):
         raise ValueError("expected_assignment_requires_opposite_endpoints")
     numbers = params["atomnos"]
     n = len(numbers)
+    isotopes = params.get("isotope_masses_amu")
+    if isotopes is not None and (
+        not isinstance(isotopes, list) or len(isotopes) != n
+        or any(not finite(mass) or mass <= 0 for mass in isotopes)
+    ):
+        raise ValueError("invalid_isotope_mass_inventory")
     scale, limit = params["bond_scale"], params["max_rmsd_angstrom"]
     state = [params["charge"], params["multiplicity"]]
     if not all(finite(v) and v > 0 for v in (limit, scale)):
@@ -168,6 +187,8 @@ def _match(params, read, result):
         max_rmsd_angstrom=limit,
     )
     records = result["records"]
+    if isotopes is not None:
+        result["isotope_masses_amu"] = isotopes
     model = params.get("electronic_model")
     if model is not None:
         result["electronic_model"] = model
@@ -190,6 +211,8 @@ def _match(params, read, result):
                 raise ValueError(f"{role}_{exc}") from exc
         if data["state"] != state:
             raise ValueError(role + "_state_mismatch")
+        if isotopes is not None:
+            data["mapped_isotope_masses_amu"] = check_isotopes(isotopes, data, mapping)
         data["spin_check"] = check_spin(data, params.get("spin_tolerance"))
         frames = data.pop("frames")
         if not frames or (role in ROLES[:2] and len(frames) < 2):

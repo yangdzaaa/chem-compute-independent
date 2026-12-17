@@ -68,3 +68,14 @@ def test_connectivity_failure_can_be_isolated_from_other_frames():
     first, failed, last = candidates(good + broken + good, dict(params, skip_invalid_frames=True))
     assert failed == {"frame_index": 1, "status": "blocked", "reason": "candidate_connectivity_changed"}
     assert last["duplicate_of"] == first["candidate_id"]
+
+
+def test_native_frame_inventory_does_not_imply_statistical_degeneracy():
+    digest = "1" * 64
+    raw = (
+        '3\nnative_ensemble_sha256="sha256:' + digest + '" native_frame_index=4 charge=0 spin=1\n'
+        'O 0 0 0\nH 0.96 0 0\nH -0.24 0.93 0\n'
+    ).encode()
+    (row,) = candidates(raw, dict(smiles="O", charge=0, multiplicity=1, rmsd_angstrom=0.1))
+    assert row["declared_native_frame"] == {"ensemble_sha256": digest, "frame_index": 4}
+    assert row["degeneracy"] is None

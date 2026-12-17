@@ -180,6 +180,8 @@ def geometry_blockers(atoms, charge, multiplicity):
 
 
 def audit_input(text: str) -> dict[str, Any]:
+    from .electronic_methods import input_methods
+
     parsed = inspect_input(text)
     blockers = parsed["blockers"].copy()
     atoms = parsed["atoms"]
@@ -211,5 +213,6 @@ def audit_input(text: str) -> dict[str, Any]:
         "blockers": list(dict.fromkeys(blockers)),
         "warnings": [],
         "atom_count": len(atoms),
+        "electronic_model_request": input_methods(parsed["keywords"], text),
         "defaults_applied": False,
     }

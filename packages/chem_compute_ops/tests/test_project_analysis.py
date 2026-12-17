@@ -47,6 +47,10 @@ def test_shared_analysis_parser_reuse_edit_handoff_revisions_and_export(applicat
     again = service.execute(request)
     assert len(calls) == 1 and again["parser_reused"]
     assert first["document"]["analysis_id"] == again["document"]["analysis_id"]
+    (cache,) = list((evidence / "molecular-analysis").glob("*/*.json"))
+    cache.write_text('{"truncated":')
+    repaired = service.execute(request)
+    assert repaired == first and len(calls) == 2
     saved = service.execute({"operation": "scene", "document": first["document"], "output_path": "view.scene.json"})
     loaded = service.execute({"operation": "load", "path": saved["path"]})
     human = loaded["document"]
@@ -61,7 +65,7 @@ def test_shared_analysis_parser_reuse_edit_handoff_revisions_and_export(applicat
     assert spectrum["result"]["plot"]["figure_identity"]
     (root / "output.log").write_text("changed source")
     changed = service.execute(request)
-    assert len(calls) == 2 and changed["document"]["analysis_id"] != first["document"]["analysis_id"]
+    assert len(calls) == 3 and changed["document"]["analysis_id"] != first["document"]["analysis_id"]
     xlsx = service.execute({"operation": "export_data", "document": first["document"], "format": "xlsx", "output_path": "result.xlsx"})
     assert (root / xlsx["result"]["path"]).read_bytes().startswith(b"PK")
 

@@ -12,9 +12,10 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v19"
+VERSION = "gaussian.scientific-reader.v20"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
+_LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
 _POST_END_RESULT = re.compile(
     r"(?im)^[ \t]*(?:SCF Done:|Frequencies\s+--|Excited State\s+\d+|"
     r"\d+\s+[A-Z][a-z]?\s+Isotropic\s*=|g_iso\s*=)"
@@ -41,6 +42,8 @@ def _candidate_title(segment):
 def _accepted_energy(parsed, level):
     if not parsed["normal_termination"] or parsed["error_termination"]:
         raise ValueError("complete_gaussian_output_required")
+    if parsed["printed_electronic"]["correlated_after_termination"]:
+        raise ValueError("gaussian_correlated_energy_after_termination")
     family = parsed["family_evidence"]
     if family.get("scan_pending") or (
         family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"])
@@ -141,19 +144,18 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         from chem_compute_gaussian.log_segments import GaussianLogBoundary
 
         boundary = GaussianLogBoundary()
-        lines = text.splitlines(keepends=True)
-        starts = [0]
-        for index, line in enumerate(lines):
-            if boundary.consume_line(line):
-                starts.append(index)
+        starts = [(0, 0)]
+        for line in _LOG_LINE.finditer(text):
+            if boundary.consume_line(line[0]):
+                starts.append((line.start(), boundary.line_number - 1))
         selected = len(starts) - 1 if segment_index is None else segment_index
         if type(selected) is not int or not 0 <= selected < len(starts):
             raise ValueError("gaussian_segment_index_out_of_range")
-        end = starts[selected + 1] if selected + 1 < len(starts) else len(lines)
-        segment = text if selected == 0 and len(starts) == 1 else "".join(lines[starts[selected]:end])
-        del lines
+        start, first_line = starts[selected]
+        stop, end_line = starts[selected + 1] if selected + 1 < len(starts) else (len(text), boundary.line_number)
+        segment = text[start:stop]
         source = {"policy": "current_segment_only", "segment_index": selected,
-            "segment_count": len(starts), "start_line": starts[selected] + 1, "end_line": end}
+            "segment_count": len(starts), "start_line": first_line + 1, "end_line": end_line}
         parser = Gaussian
     if spectral:
         lower = segment.lower()
@@ -163,6 +165,14 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         if _POST_END_RESULT.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
             raise ValueError("gaussian_spectral_data_after_termination")
         return segment, source, {}
+    if irc_role in ("forward", "reverse") and summary_level is None and parser is Gaussian and not scoped_segment:
+        from .irc import endpoint_record
+        from .toolkit import parse_spin_diagnostics
+
+        return {**endpoint_record(segment, irc_role),
+                "segment": {"history": [], "history_truncated": False, **source},
+                "echoed_candidate_id": _candidate_title(segment),
+                "s2": parse_spin_diagnostics(segment).get("s2_after")}
     if parser is Gaussian and not scoped_segment:
         parsed = parse_gaussian_text(segment)
         source = {**parsed["log_scope"], **source}

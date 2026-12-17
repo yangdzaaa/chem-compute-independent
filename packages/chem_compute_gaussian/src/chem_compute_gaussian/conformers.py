@@ -69,7 +69,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     import numpy as np
     from ase import Atoms
     from ase.build import minimize_rotation_and_translation
-    from ase.io import read, write
+    from ase.io import iread, read, write
 
     root = Path(arguments["project_root"]).expanduser().resolve(strict=True)
     source = Path(arguments["structure"]).expanduser().resolve(strict=True)
@@ -253,7 +253,8 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             "scope": "xtb_before_crest",
             "method": "GFN2-xTB",
         }
-    frames = [optimized]
+    ensemble = best
+    frames = iter([optimized])
     if search:
         crest_dir = workdir / "crest"
         crest_dir.mkdir()
@@ -261,15 +262,31 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         crest_stdout = execute("crest", commands[1], crest_dir)
         if "CREST TERMINATED NORMALLY" not in crest_stdout.upper():
             raise ValueError("crest_normal_termination_not_found")
-        frames = cast(list[Atoms], read(crest_dir / "crest_conformers.xyz", index=":"))
+        ensemble = crest_dir / "crest_conformers.xyz"
+        frames = iread(ensemble, index=":")
+    ensemble_revision = _revision(ensemble)
+    ensemble_sha256 = _digest(ensemble)
     retained: list[Atoms] = []
-    for frame in frames:
+    clusters = []
+    unassigned = 0
+    count = 0
+    for index, frame in enumerate(frames):
+        count += 1
         require_ordered_geometry(frame)
-        if all(distinct_from(frame, other) for other in retained):
-            frame.info.update({"charge": charge, "spin": multiplicity})
+        for previous, cluster in zip(retained, clusters, strict=True):
+            if not distinct_from(frame, previous):
+                cluster["observed_members"] += 1
+                break
+        else:
+            if len(retained) == top_k:
+                unassigned += 1
+                continue
+            frame.info.update(charge=charge, spin=multiplicity, native_ensemble_sha256=f"sha256:{ensemble_sha256}",
+                              native_frame_index=index)
             retained.append(frame)
-        if len(retained) == top_k:
-            break
+            clusters.append({"candidate_index": len(retained) - 1, "native_frame_index": index, "observed_members": 1})
+    if _revision(ensemble) != ensemble_revision:
+        raise ValueError("native_conformer_source_changed_during_read")
     if not retained:
         raise ValueError("native_conformer_frames_missing")
     output = workdir / "candidates.extxyz"
@@ -298,8 +315,12 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             "status": "ok",
             "output": str(output),
             "output_sha256": _digest(output),
-            "generated_count": len(frames),
+            "generated_count": count,
             "retained_count": len(retained),
+            "ensemble_source": {"path": str(ensemble), "sha256": ensemble_sha256,
+                                "engine": "crest" if search else "xtb"},
+            "clusters": clusters,
+            "unassigned_after_limit": unassigned,
             "ranking_source": "native_search_order",
             "gaussian_inputs": gaussian_inputs,
             "next_step": "mlip_score_structure with execution_site=local, all_frames=true, structure=output",

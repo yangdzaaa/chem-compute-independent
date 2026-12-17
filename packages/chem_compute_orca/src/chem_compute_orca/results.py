@@ -20,7 +20,7 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
 from chem_compute_orca.inputs import NUMBER
 
-PARSER_CONTRACT = "orca.native-output.v5"
+PARSER_CONTRACT = "orca.native-output.v6"
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
@@ -109,17 +109,44 @@ def without_credits(segment: str) -> str:
     )
 
 
+def electronic_route(segment):
+    """Retain simple keywords and explicit solvent settings echoed from the input."""
+    route, echoed = [], []
+    for match in re.finditer(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]?([^\r\n]*)|!([^\r\n]*))", segment):
+        if match[1] is not None:
+            line = match[1].split("#", 1)[0].strip()
+            if line.startswith("!"):
+                route.append(line[1:].strip())
+            echoed.append(line)
+        else:
+            route.append(match[2].split("#", 1)[0].strip())
+    if echoed:
+        echo = "\n".join(echoed)
+        cpcm = re.search(r"(?is)%cpcm\b(.*?)(?=\bend\b)", echo)
+        if cpcm:
+            solvents = re.findall(r'(?i)\bSMDsolvent[ \t]+"([^"\r\n]+)"', cpcm[1])
+            explicit_smd = re.findall(r"(?i)\bSMD[ \t]+(true|false)\b", cpcm[1])
+            if len(solvents) == 1 and [v.lower() for v in explicit_smd] == ["true"]:
+                route.append(f"SMD({solvents[0]})")
+    return " ".join(route)
+
+
 def single_point_reference(segment: str) -> dict[str, Any]:
     """Independent complex energy only. Never infer a CP sequence from line order."""
     segment = without_credits(segment)
-    energies = re.findall(rf"^\s*FINAL SINGLE POINT ENERGY\s+({NUMBER})\s*$", segment, re.M)
+    energies = list(re.finditer(rf"(?m)^[ \t]*{FINAL_ENERGY.pattern}[ \t\r]*$", segment))
+    endings = list(re.finditer(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+", segment))
     if (
         len(energies) != 1
-        or not re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment)
-        or re.search(r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION", segment, re.I)
+        or len(endings) != 1
+        or energies[0].end() >= endings[0].start()
+        or re.search(
+            r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|TERMINATED ABNORMALLY|FINISHED BY ERROR",
+            segment, re.I,
+        )
     ):
         raise ValueError("orca_unambiguous_uncorrected_single_point_required")
-    value = float(energies[0].replace("D", "E").replace("d", "e"))
+    value = float(energies[0][1].replace("D", "E").replace("d", "e"))
     if not math.isfinite(value):
         raise ValueError("orca_finite_single_point_required")
     return {"complex_energy_hartree": value}
@@ -321,6 +348,8 @@ def _cclib(text: str) -> dict[str, Any]:
 
 
 def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None) -> dict[str, Any]:
+    from .electronic_methods import multireference_evidence
+
     before = path.stat()
     raw = path.read_bytes() if raw is None else raw
     text = raw.decode("utf-8", errors="replace")
@@ -367,6 +396,10 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     # Mode identities are ORCA's printed zero-based indices, not list positions.
     for stick, mode in zip(spectrum["sticks"], vibrations.get("mode_indices", []), strict=False):
         stick["mode_index"] = mode
+    electronic = printed_electronic(segment)
+    route = electronic_route(segment)
+    if multireference := multireference_evidence(segment, route):
+        electronic["multireference"] = multireference
     return {
         "engine": "orca",
         "parser_contract": PARSER_CONTRACT,
@@ -385,7 +418,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         if re.search(r"\bQM/?MM\b", without_credits(segment), re.I)
         else "molecular",
         "vibrations": vibrations,
-        "printed_electronic": printed_electronic(segment),
+        "printed_electronic": electronic,
         "ir_spectrum": spectrum,
         "cclib": enrichment,
         "warnings": [] if enrichment["status"] == "ok" else ["cclib_enrichment_unavailable"],
