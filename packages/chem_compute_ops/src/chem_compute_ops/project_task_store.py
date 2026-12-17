@@ -44,6 +44,10 @@ def _no_monitor(arguments: dict[str, Any], result: dict[str, Any]) -> Any:
     return {"status": "skipped", "reason": "independent_service_owns_monitoring"}
 
 
+def _no_monitor_action(arguments: dict[str, Any]) -> Any:
+    return {"status": "blocked", "blockers": ["project_monitor_integration_not_configured"]}
+
+
 def _no_engine_tools(executor: Any, *, facade: Any=None) -> Any:
     return []
 
@@ -62,6 +66,7 @@ class TaskIntegrations:
 
     thread_identity: Callable[[], Any] = _no_thread_identity
     register_monitor: Callable[[dict[str, Any], dict[str, Any]], Any] = _no_monitor
+    monitor_action: Callable[[dict[str, Any]], Any] = _no_monitor_action
     engine_tools: Callable[..., Any] = _no_engine_tools
     layout_operations: Callable[[], Any] = _no_layout_operations
     recover_geometry: Callable[[dict[str, Any], Any, Any, Any], Any] = _no_geometry_recovery
@@ -309,7 +314,7 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
         return "collected"
     if _has_collected_gaussian_analysis(record):
         return "collected"
-    if record.get("local_run_id") and action in {"submit", "status", "reconcile"}:
+    if record.get("local_run_id") and action in {"submit", "status", "monitor", "reconcile"}:
         local = record.get("local_process_status")
         if local in {"running", "completed", "failed", "timeout"}:
             return local
@@ -322,7 +327,7 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
             return terminal_stage
         if scheduler_state in {"RUNNING", "COMPLETING", "CONFIGURING"}:
             return "running"
-    if action in {"status", "reconcile"}:
+    if action in {"status", "monitor", "reconcile"}:
         if status == "completed" or (
             record.get("scheduler_terminal_confirmed")
             and result.get("accounting")

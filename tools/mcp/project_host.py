@@ -13,7 +13,7 @@ from chem_compute_core.execution_mode import (
     active_execution_mode,
     normalize_execution_mode,
 )
-from chem_compute_core.runtime_support import JsonDict
+from chem_compute_core.runtime_support import JsonDict, run_process, run_remote_process
 from mcp_profiles import PROJECT_FACADE_CONTRACT_VERSION
 
 from chem_compute_ops import project_task_store
@@ -97,6 +97,18 @@ def _engine_tools(executor, *, facade=None):
     return importlib.import_module("project_vasp").project_vasp_tools(executor, facade=facade)
 
 
+def _monitor_action(arguments):
+    """Run the one-shot project monitor through the ordinary application service."""
+    from chem_compute_campaign.project_workbench import build_project_engines
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_execution import ProjectExecutionRuntime
+
+    root = arguments.get("project_root") or os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()
+    runtime = ProjectExecutionRuntime(executor=run_remote_process, transfer=run_process)
+    application = ProjectApplication(root, engines=build_project_engines(runtime), executor=run_remote_process)
+    return application.call("monitor", arguments)
+
+
 def _layout_operations():
     module = importlib.import_module("project_layout_migration")
     return module.inventory, module.organize_project
@@ -138,6 +150,7 @@ def mcp_task_integrations():
     return project_task_store.TaskIntegrations(
         thread_identity=_thread_identity,
         register_monitor=_register_monitor,
+        monitor_action=_monitor_action,
         engine_tools=_engine_tools,
         layout_operations=_layout_operations,
         recover_geometry=_recover_geometry,

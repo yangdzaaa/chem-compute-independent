@@ -102,10 +102,10 @@ class ProjectApplication:
                 request["view"] = "full"
             if action in {"tasks", "reconcile", "cancel", "recover", "rebuild_projection"}:
                 return self._enrich_listing(self._task_action(action, request)) if action == "tasks" else self._task_action(action, request)
-            if action not in {"check", "prepare", "submit", "status", "logs", "collect", "analyze"}:
+            if action not in {"check", "prepare", "submit", "status", "monitor", "logs", "collect", "analyze"}:
                 return {"status": "blocked", "blockers": ["project_action_not_supported"]}
             tracked_action = "prepare" if action == "check" else "status" if action == "logs" else action
-            if action == "status":
+            if action in {"status", "monitor"}:
                 request.setdefault("execute", True)
             if action == "check":
                 request["check_only"] = True
@@ -126,8 +126,12 @@ class ProjectApplication:
         project_task_call wrapper and delegates here without recording twice.
         """
         mode = normalize_execution_mode(arguments.get("execution_mode"))
-        outcome = ({"status": "blocked", "blockers": ["native_project_workbench_requires_assist_or_reproducible"]}
-                   if mode.value == "controlled" else self._engine_action(action, arguments))
+        if mode.value == "controlled":
+            outcome = {"status": "blocked", "blockers": ["native_project_workbench_requires_assist_or_reproducible"]}
+        elif action == "monitor":
+            outcome = self._monitor_action(arguments)
+        else:
+            outcome = self._engine_action(action, arguments)
         return {"contract_version": "chem.mcp.project-facade.v1", "action": action,
             "project_root": str(self.project_root), "task_id": arguments.get("task_id"),
             "engine": arguments.get("engine", ""), "backend": arguments.get("backend"),
@@ -140,6 +144,129 @@ class ProjectApplication:
                 or outcome.get("collect_executed") or outcome.get("output_parsed")),
             "can_promote_to_success": False, "scientific_warnings": outcome.get("warnings") or [],
             "observed_at": datetime.now(UTC).isoformat(), **outcome}
+
+    @staticmethod
+    def _latest_valid_step(progress: Any) -> JsonDict | None:
+        """Expose one engine-neutral progress coordinate without guessing units."""
+        if not isinstance(progress, dict):
+            return None
+        for key in (
+            "latest_valid_step", "last_step", "step", "ionic_step", "electronic_step",
+            "scf_energy_count", "geometry_steps", "scan_points", "frame", "iteration",
+        ):
+            value = progress.get(key)
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)) and value >= 0:
+                return {"name": key, "value": value, "unit": "step"}
+            if isinstance(value, list) and value:
+                return {"name": key, "value": len(value), "unit": "items"}
+        for key in ("parsed", "details", "result", "analysis_result"):
+            nested = ProjectApplication._latest_valid_step(progress.get(key))
+            if nested:
+                return nested
+        return None
+
+    @staticmethod
+    def _convergence_summary(progress: Any) -> JsonDict:
+        """Summarize explicit parser markers and keep unknown separate."""
+        if not isinstance(progress, dict):
+            return {"status": "unknown", "evidence": []}
+        evidence: list[dict[str, Any]] = []
+        for key in ("converged", "optimization_converged", "irc_converged", "normal_termination"):
+            value = progress.get(key)
+            if isinstance(value, bool):
+                evidence.append({"name": key, "value": value})
+        nested = progress.get("parsed")
+        if isinstance(nested, dict):
+            evidence.extend(ProjectApplication._convergence_summary(nested)["evidence"])
+        if any(item["value"] is False for item in evidence):
+            state = "not_converged"
+        elif any(item["value"] is True for item in evidence):
+            state = "converged"
+        else:
+            state = "unknown"
+        return {"status": state, "evidence": evidence[:16]}
+
+    def _monitor_action(self, arguments: JsonDict) -> JsonDict:
+        """Observe once and return lifecycle, scientific and recovery next steps."""
+        record = latest_task(arguments) or {}
+        context = record.get("context") or {}
+        engine = str(context.get("engine") or arguments.get("engine") or "").lower()
+        if engine == "vasp":
+            return {"status": "blocked", "blockers": ["project_monitor_non_vasp_only"],
+                    "next_action": "status", "retry_permitted": False}
+        observed = self._engine_action("status", arguments)
+        raw_status = str(observed.get("status") or "unknown")
+        local_status = str(observed.get("local_process_status") or "")
+        scheduler_states = observed.get("scheduler_states") or []
+        terminal = observed.get("local_terminal_confirmed") is True or observed.get(
+            "scheduler_terminal_confirmed"
+        ) is True
+        if observed.get("submission_uncertain") or observed.get("blockers"):
+            lifecycle = "uncertain" if observed.get("submission_uncertain") else "blocked"
+        elif local_status in {"starting", "running"} or raw_status in {"submitted", "pending", "running"}:
+            lifecycle = "running"
+        elif terminal and raw_status in {"completed", "failed", "cancelled", "timeout"}:
+            lifecycle = raw_status
+        elif terminal:
+            lifecycle = "completed"
+        elif scheduler_states and all(str(state) in {"PENDING", "CONFIGURING"} for state in scheduler_states):
+            lifecycle = "pending"
+        else:
+            lifecycle = raw_status
+        collected = bool(record.get("output_identity") and record.get("output_origin"))
+        collection = "collected" if collected else "ready" if terminal and lifecycle == "completed" else "not_ready"
+        progress = observed.get("progress")
+        convergence = self._convergence_summary(progress)
+        failure = {
+            "status": "present" if observed.get("blockers") else "none",
+            "blockers": list(observed.get("blockers") or []),
+        }
+        if isinstance(progress, dict):
+            parsed = progress.get("parsed") if isinstance(progress.get("parsed"), dict) else progress
+            markers = parsed.get("error_markers") or parsed.get("failure_class")
+            if markers:
+                failure["status"] = "present"
+                failure["markers"] = markers
+        if observed.get("submission_uncertain"):
+            next_action = "reconcile"
+        elif lifecycle in {"running", "pending", "submitted"}:
+            next_action = "monitor"
+        elif lifecycle == "completed" and collection == "ready":
+            next_action = "collect"
+        elif lifecycle in {"failed", "cancelled", "timeout"}:
+            next_action = "recover"
+        elif collection == "collected":
+            next_action = "analyze"
+        else:
+            next_action = "review"
+        recovery = {
+            "tool": "chem_compute_project_recover",
+            "arguments": {"project_root": str(self.project_root), "task_id": arguments.get("task_id"),
+                          "engine": context.get("engine") or arguments.get("engine"), "execute": False},
+            "requires_explicit_new_task_id": True,
+            "source_preserved": True,
+        }
+        return {
+            **observed,
+            "monitor": {
+                "lifecycle": lifecycle,
+                "scheduler": {"status": raw_status, "states": scheduler_states,
+                               "terminal_confirmed": bool(observed.get("scheduler_terminal_confirmed"))},
+                "process": {"status": local_status or None,
+                             "terminal_confirmed": bool(observed.get("local_terminal_confirmed"))},
+                "collection": {"status": collection, "output_identity_bound": collected},
+                "failure": failure,
+                "convergence": convergence,
+                "latest_valid_step": self._latest_valid_step(progress),
+                "observed_at": observed.get("observed_at"),
+            },
+            "next_action": next_action,
+            "recovery": recovery,
+            "task_engine": context.get("engine") or arguments.get("engine"),
+            "task_site": context.get("target") or arguments.get("target"),
+        }
 
     def _enrich_listing(self, result: dict[str, Any]) -> Any:
         from chem_compute_ops.project_execution import (

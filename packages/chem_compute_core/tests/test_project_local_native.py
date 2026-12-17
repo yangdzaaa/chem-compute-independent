@@ -28,6 +28,7 @@ ANALYZE = "chem_compute_project_analyze"
 RECOVER = "chem_compute_project_recover"
 PREPARE = "chem_compute_project_prepare"
 TASKS = "chem_compute_project_tasks"
+MONITOR = "chem_compute_project_monitor"
 
 _SERVER = """
 import os, sys
@@ -592,7 +593,7 @@ def test_native_local_gaussian_irc_uses_stdin_and_keeps_direction(native_case, d
     executable.chmod(0o700)
     env["CHEM_COMPUTE_LOCAL_GAUSSIAN_EXECUTABLE"] = str(executable)
     with _server(env) as process:
-        schemas = _discover(process, [PREPARE, SUBMIT, STATUS, COLLECT, ANALYZE, RECOVER, RECONCILE, TASKS])
+        schemas = _discover(process, [PREPARE, SUBMIT, STATUS, MONITOR, COLLECT, ANALYZE, RECOVER, RECONCILE, TASKS])
         common = {"project_root": str(root), "task_id": "irc-local", "engine": "gaussian",
                   "backend": "local", "input_path": "irc.gjf", "task_family": "irc",
                   "resources": {"nodes": 1, "ntasks": 1, "mem": "256M", "partition": "local",
@@ -625,10 +626,21 @@ def test_native_local_gaussian_irc_uses_stdin_and_keeps_direction(native_case, d
         assert live["status"] == "running", live
         assert live["progress"]["parsed"]["family_evidence"]["irc_" + direction + "_points"] == 2
         assert sum(item.get("bytes_read", 0) for item in live["logs"]) <= 3 * 32 * 1024
+        monitor_example = skill_example("chem-real-compute-orchestration", MONITOR, case="one_shot_non_vasp_monitor")
+        monitor = call_mcp_tool(process, MONITOR, {
+            **monitor_example, **{key: value for key, value in task_args.items() if key != "receipt_detail"}
+        }, 22)
+        assert monitor["monitor"]["lifecycle"] == "running", monitor
+        assert monitor["monitor"]["process"]["status"] == "running"
+        assert monitor["next_action"] == "monitor"
         (directory / "release").touch()
         _wait_for((task_files / "local-run-exit.json").exists)
         status = call_mcp_tool(process, STATUS, task_args, 23)
         assert status["status"] == "completed", status
+        monitor = call_mcp_tool(process, MONITOR,
+                                {key: value for key, value in task_args.items() if key != "receipt_detail"}, 23)
+        assert monitor["monitor"]["lifecycle"] == "completed", monitor
+        assert monitor["next_action"] == "collect"
         exit_path = task_files / "local-run-exit.json"
         original_receipt = exit_path.read_bytes()
         exit_path.write_text(json.dumps({**json.loads(original_receipt), "id": "0" * 32}))

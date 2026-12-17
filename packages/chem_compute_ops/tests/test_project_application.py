@@ -455,6 +455,55 @@ def test_independent_scheduler_resources_and_unknown_identity(application, monke
     assert failed_task["action_reasons"]["submit"]
 
 
+def test_one_shot_monitor_returns_lifecycle_progress_and_recovery_card(application):
+    app, runtime, _, _ = application
+    prepared = prepare_gaussian(app)
+    assert prepared["status"] == "prepared", prepared
+    hydrated, _ = app.hydrate({**app.configuration, "task_id": "water"})
+    from chem_compute_ops.project_task_store import save_task_event
+
+    save_task_event(hydrated, action="submit", result={
+        "status": "submitted", "job_id": "123",
+        "scheduler_identity": {"owner": "fixture", "workdir": hydrated["remote_workdir"],
+                               "submit_time": "2026-11-27T12:00:00"},
+    })
+    workdir = hydrated["remote_workdir"]
+
+    def running_executor(**values):
+        if values["tool_id"].startswith("slurm-scontrol:"):
+            return {"status": "completed", "exit_code": 0, "stdout":
+                    f"JobId=123 JobState=RUNNING UserId=fixture(1000) WorkDir={workdir} "
+                    "NumCPUs=2 NumNodes=1 RunTime=00:00:04 TimeLimit=00:01:00 "
+                    "Partition=test SubmitTime=2026-11-27T12:00:00"}
+        return {"status": "completed", "exit_code": 0, "stdout":
+                "JobID|JobIDRaw|State|WorkDir|User|ReqCPUS|AllocCPUS|ReqMem|Partition|Elapsed|Timelimit|Submit|\n"
+                f"123|123|RUNNING|{workdir}|fixture|1|2|1Gn|test|00:00:04|00:01:00|2026-11-27T12:00:00|\n"}
+
+    runtime.executor = running_executor
+    running = app.call("monitor", {"task_id": "water", "include_progress": False})
+    assert running["monitor"]["lifecycle"] == "running", running
+    assert running["monitor"]["scheduler"]["states"] == ["RUNNING"]
+    assert running["next_action"] == "monitor"
+    assert running["recovery"]["requires_explicit_new_task_id"] is True
+    assert running["task_engine"] == "gaussian"
+
+    def completed_executor(**values):
+        if values["tool_id"].startswith("slurm-scontrol:"):
+            return {"status": "completed", "exit_code": 0, "stdout":
+                    f"JobId=123 JobState=COMPLETED UserId=fixture(1000) WorkDir={workdir} "
+                    "NumCPUs=2 NumNodes=1 RunTime=00:00:04 TimeLimit=00:01:00 "
+                    "Partition=test SubmitTime=2026-11-27T12:00:00"}
+        return {"status": "completed", "exit_code": 0, "stdout":
+                "JobID|JobIDRaw|State|WorkDir|User|ReqCPUS|AllocCPUS|ReqMem|Partition|Elapsed|Timelimit|Submit|End|\n"
+                f"123|123|COMPLETED|{workdir}|fixture|1|2|1Gn|test|00:00:04|00:01:00|2026-11-27T12:00:00|2026-11-27T12:00:04|\n"}
+
+    runtime.executor = completed_executor
+    finished = app.call("monitor", {"task_id": "water", "include_progress": False})
+    assert finished["monitor"]["lifecycle"] == "completed", finished
+    assert finished["monitor"]["collection"]["status"] == "ready"
+    assert finished["next_action"] == "collect"
+
+
 def test_historical_unbound_job_keeps_observed_facts_without_mutation_actions(application):
     app, runtime, _, _ = application
     prepare_gaussian(app)
