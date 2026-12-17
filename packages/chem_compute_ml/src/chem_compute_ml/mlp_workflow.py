@@ -25,6 +25,7 @@ from chem_compute_ml.mlp_aimd import (
     AimdFrameBinding,
     LocalRelabel,
     RelabelBudget,
+    feedback_report,
     import_aimd_labels,
     plan_relabel_candidates,
     relabel_extxyz,
@@ -70,10 +71,12 @@ from chem_compute_ml.mlp_fitting_data import (
     geometry_key,
     json_bytes,
     labeled_frames_from_extxyz,
+    mace_label_extxyz,
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
 OPERATION_REVISION = 13
+AIMD_IMPORT_REVISION = 14
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
 FORCE_PAGE_LIMIT = 16
@@ -274,13 +277,33 @@ class PlanOperation(MlpInput):
         return self
 
 
+class SinglePointFeedback(MlpInput):
+    method_ref: Name
+    energy_kind: Literal["potential_ev", "electronic_free_energy_ev"]
+    labels: tuple[FileRef, ...] = Field(
+        min_length=1, max_length=128,
+        description="Pinned result JSON objects from md_analysis_aimd operation=label.",
+    )
+
+
 class AimdOperation(MlpInput):
     operation: Literal["import_aimd"]
-    report: FileRef
+    report: FileRef | None = Field(default=None, exclude_if=lambda value: value is None)
     bindings: tuple[AimdFrameBinding, ...] = Field(max_length=128)
     energy_reference: Name
     feedback_plan: FileRef | None = None
     previous_import: FileRef | None = None
+    single_point_feedback: SinglePointFeedback | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+    @model_validator(mode="after")
+    def _label_source(self):
+        if (self.report is None) == (self.single_point_feedback is None):
+            raise ValueError("provide a report or single_point_feedback")
+        if self.single_point_feedback is not None and self.feedback_plan is None:
+            raise ValueError("single_point_feedback requires a pinned feedback_plan")
+        return self
 
 
 class InspectOperation(MlpInput):
@@ -301,6 +324,7 @@ class InspectOperation(MlpInput):
         "dataset_labels",
         "dataset_diff",
         "dataset_export",
+        "dataset_mace_extxyz",
         "force_calibration_strata",
         "calibration_stratum_coverage",
         "manifest",
@@ -320,9 +344,11 @@ class InspectOperation(MlpInput):
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
             raise ValueError("compare_dataset is required only for dataset_diff")
         if self.dataset_split is not None and self.section not in {
-            "dataset_labels", "dataset_diff", "dataset_export"
+            "dataset_labels", "dataset_diff", "dataset_export", "dataset_mace_extxyz"
         }:
             raise ValueError("dataset_split requires a dataset section")
+        if self.section == "dataset_mace_extxyz" and self.dataset_split is None:
+            raise ValueError("dataset_mace_extxyz requires dataset_split")
         return self
 
 
@@ -348,7 +374,10 @@ class MlpWorkflowRequest(MlpInput):
     training_checkpoint_sha256: SHA256 | None = None
     optimizer_resume: FileRef | None = Field(
         default=None,
-        description="Pin a published step checkpoint from the same fit in the output directory.",
+        description=(
+            "Pin a step checkpoint of this fit inside the evidence read scope. "
+            "For rollback, use an earlier verified checkpoint and a fresh output directory."
+        ),
     )
     request: Operation
 
@@ -427,6 +456,8 @@ def _inspection_document(raw):
 
 def _source_refs(operation):
     yield from (event.selection for event in getattr(operation, "aimd_events", ()))
+    if isinstance(operation, AimdOperation) and operation.single_point_feedback is not None:
+        yield from operation.single_point_feedback.labels
     for key in (
         "report",
         "previous",
@@ -676,8 +707,16 @@ def _perform(
                 if operation.previous_import
                 else None
             )
+            feedback = operation.single_point_feedback
+            report = (
+                feedback_report(
+                    manifest, [receipts[ref] for ref in feedback.labels],
+                    method_ref=feedback.method_ref, energy_kind=feedback.energy_kind,
+                )
+                if feedback is not None else receipts[operation.report]
+            )
             return import_aimd_labels(
-                receipts[operation.report],
+                report,
                 operation.bindings,
                 energy_reference=operation.energy_reference,
                 expected_manifest=manifest,
@@ -1042,7 +1081,8 @@ def _dataset_rows(entries, split):
 
 def _dataset_page(request, revision, directory):
     export = request.section == "dataset_export"
-    limit = min(request.limit, 16) if export else request.limit
+    mace_export = request.section == "dataset_mace_extxyz"
+    limit = min(request.limit, 16) if export or mace_export else request.limit
     page_end = request.offset + limit
     preceding, slices = 0, {}
     for bucket, ref in sorted(revision["shards"].items()):
@@ -1059,7 +1099,7 @@ def _dataset_page(request, revision, directory):
     frame_ids = [
         frame_id for bucket, selection in slices.items() for frame_id in grouped[bucket][selection]
     ]
-    return {
+    result = {
         "total": preceding,
         "offset": request.offset,
         "next_offset": page_end if page_end < preceding else None,
@@ -1073,6 +1113,18 @@ def _dataset_page(request, revision, directory):
             for frame_id in frame_ids
         ],
     }
+    if mace_export:
+        extxyz, missing_stress = mace_label_extxyz(entries[frame_id] for frame_id in frame_ids)
+        result.update(
+            split=request.dataset_split,
+            extxyz=extxyz,
+            extxyz_sha256=_file_sha(extxyz.encode()),
+            missing_stress_frames=missing_stress,
+            units={"energy": "eV", "force": "eV/angstrom", "stress": "eV/angstrom^3"},
+            stress_sign="tensile_positive",
+            stress_order=["xx", "yy", "zz", "yz", "xz", "xy"],
+        )
+    return result
 
 
 def _dataset_diff(request, before, after, old_directory, new_directory):
@@ -1250,7 +1302,7 @@ def run_mlp_workflow(arguments, *, project: Path):
         request_sha = digest(
             [
                 VERSION,
-                OPERATION_REVISION,
+                AIMD_IMPORT_REVISION if isinstance(operation, AimdOperation) else OPERATION_REVISION,
                 MODEL_VERSION,
                 runtime,
                 training_environment,
@@ -1259,17 +1311,32 @@ def run_mlp_workflow(arguments, *, project: Path):
         )
         filename = f"mlp-{name}-{request_sha}.json"
         shard_bytes_restored = 0
+        optimizer_seed = None
         with PinnedOutputDirectory(output) as directory:
             _lock_output(directory)
             if spec.optimizer_resume is not None:
                 ref = spec.optimizer_resume
-                path = Path(ref.path)
-                if path.parent != output or not path.name.startswith(f"mlp-fit-step-{request_sha}-"):
+                path = worker_local_input(ref.path, project_root=output, artifact_read_root=scope)
+                if (
+                    (path.parent != output and not path.is_relative_to(scope))
+                    or not path.name.startswith(f"mlp-fit-step-{request_sha}-")
+                ):
                     raise MlpError("mlp_step_checkpoint_binding_mismatch")
-                pinned, _ = directory.read_bytes(path.name, max_bytes=MAX_ARTIFACT_BYTES)
+                if path.parent == output:
+                    pinned, _ = directory.read_bytes(path.name, max_bytes=MAX_ARTIFACT_BYTES)
+                else:
+                    with PinnedOutputDirectory(path.parent) as source:
+                        pinned, _ = source.read_bytes(path.name, max_bytes=MAX_ARTIFACT_BYTES)
                 if ref.sha256 != _file_sha(pinned):
                     raise MlpError("mlp_step_checkpoint_pin_mismatch")
-                _result_envelope(_decode(pinned), "fit_step", request_sha)
+                envelope = _decode(pinned)
+                _result_envelope(envelope, "fit_step", request_sha)
+                if (
+                    envelope.get("runtime_versions") != runtime
+                    or envelope.get("training_environment") != training_environment
+                ):
+                    raise MlpError("mlp_step_checkpoint_binding_mismatch", path.name)
+                optimizer_seed = (path, envelope, len(pinned), ref.sha256)
             try:
                 raw, _ = directory.read_bytes(filename, max_bytes=MAX_ARTIFACT_BYTES)
             except FileNotFoundError:
@@ -1286,6 +1353,7 @@ def run_mlp_workflow(arguments, *, project: Path):
                         request_sha,
                         training_environment,
                         spec.training_checkpoint_sha256,
+                        optimizer_seed=optimizer_seed,
                         selected_frames=selected_frames,
                         dataset_holdout=dataset_holdout,
                     )
@@ -1418,6 +1486,7 @@ def _fit_with_checkpoint(
     training_environment,
     checkpoint_pin,
     *,
+    optimizer_seed=None,
     selected_frames=None,
     dataset_holdout=None,
 ):
@@ -1513,10 +1582,22 @@ def _fit_with_checkpoint(
                 offset for offset in reversed(range(interval, total, interval))
                 if checkpoint_name(offset) in names
             ), None)
-        if position is not None:
+        seed_position = optimizer_seed[1].get("update") if optimizer_seed is not None else None
+        if optimizer_seed is not None and (
+            type(seed_position) is not int or not 1 <= seed_position <= total
+            or (seed_position != total and seed_position % interval != 0)
+            or optimizer_seed[0].name != checkpoint_name(seed_position)
+        ):
+            raise MlpError("mlp_step_checkpoint_binding_mismatch")
+        if seed_position is not None and (position is None or seed_position >= position):
+            position = seed_position
+            source, envelope, size, source_sha = optimizer_seed
+        elif position is not None:
             name = checkpoint_name(position)
             raw, _ = directory.read_bytes(name, max_bytes=MAX_ARTIFACT_BYTES)
             envelope = _decode(raw)
+            source, size, source_sha = directory.path / name, len(raw), _file_sha(raw)
+        if position is not None:
             snapshot = _result_envelope(envelope, f"fit_{operator}", request_sha)
             epochs, cursor = divmod(position, count) if operator == "step" else (position, None)
             if (
@@ -1527,9 +1608,9 @@ def _fit_with_checkpoint(
                 or len(snapshot["losses"]) != epochs
                 or snapshot.get("offset") != cursor
             ):
-                raise MlpError(f"mlp_{operator}_checkpoint_binding_mismatch", name)
-            optimizer_receipt = {"path": str(directory.path / name), "sha256": _file_sha(raw)}
-            optimizer_io["read_bytes"] = len(raw)
+                raise MlpError(f"mlp_{operator}_checkpoint_binding_mismatch", source.name)
+            optimizer_receipt = {"path": str(source), "sha256": source_sha}
+            optimizer_io["read_bytes"] = size
         if operator == "step":
             on_step = (interval, publish_optimizer)
         else:
@@ -1646,7 +1727,9 @@ def inspect_mlp_workflow(arguments, *, project: Path):
                 value = result.get("metrics", result.get("validation", {}).get("metrics"))
             elif section == "manifest_frames":
                 value = result.get("manifest", {}).get("frames")
-            elif section in {"dataset_labels", "dataset_diff", "dataset_export"} and "shards" in result:
+            elif section in {
+                "dataset_labels", "dataset_diff", "dataset_export", "dataset_mace_extxyz"
+            } and "shards" in result:
                 value = _dataset_detail(project, scope, request, result)
             elif section == "force_calibration_strata":
                 value = result.get("force_calibration", {}).get("strata")

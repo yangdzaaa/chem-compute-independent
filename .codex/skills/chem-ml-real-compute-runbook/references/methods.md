@@ -18,7 +18,142 @@ Use `ml_train_mlp` on `ml-train` with `settings.backend="sevennet"` for a small 
 
 For ASE-labelled structures, pass `frames.ase_labels` with one file per split. Each entry has a project path, SHA-256 and ordered `bindings` with frame and group IDs, split and per-frame label source. Bind each source to the file digest and zero-based frame index. The ExtXYZ must carry ASE `energy`, raw `forces` and, for stress-trained data, tensile-positive `stress`. Geometry-only trajectory exports first need reference labels. The example uses a receipt from `import_aimd`; replace `frames.imports` with `frames.ase_labels` for labelled ExtXYZ.
 
-Set `checkpoint_every_steps` to persist completed optimizer updates, including the current permutation and sample cursor, partial epoch loss, Adam, StepLR and both random states. Repeat the identical request in the same output directory. Optionally provide `optimizer_resume={path,sha256}` with an independently retained step receipt. The pin verifies that receipt belongs to the request. Recovery then uses the latest intact published update. Restore a damaged checkpoint from a verified copy or restart in a fresh output directory. Review `training_recovery.resumed_optimizer_steps`. A new training dataset or altered seed is a different fit. Short runs can checkpoint every update. For larger runs choose an interval that bounds both repeated work and the number of snapshots written.
+For CP2K or QE, discover `md_engine_aimd_run` and `md_analysis_aimd`. Ingest the native trajectory, select committed frames with `static_steps`, then run isolated single-point calculations on the exact selected cell and ordered geometry with the same method. Bind converged labels with `md_analysis_aimd` and pass the pinned report to `import_aimd`. Use one parent and trajectory ID per independent trajectory. Do not mix CP2K and QE energies in one fit solely because the nominal functional matches. If the bound report includes tensile-positive stress in eV/Å³, this is used automatically. An optional manual stress binding must agree with the reported tensor after converting units and pressure sign. A missing tensor stays missing and blocks stress-weighted fitting on that frame. [CP2K analytical stress](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/FORCE_EVAL.html#STRESS_TENSOR) · [PWscf stress and force output](https://www.quantum-espresso.org/Doc/INPUT_PW.html#tstress)
+
+```json mcp=ml_train_mlp case=native_static_label
+{
+  "request": {
+    "operation": "import_aimd",
+    "report": {"path": "<bound label report>", "sha256": "<report SHA-256>"},
+    "energy_reference": "<method-specific energy reference>",
+    "bindings": [{
+      "frame_id": "<frame SHA-256>",
+      "parent_id": "<mother trajectory group>",
+      "trajectory_id": "<source trajectory>",
+      "split": "train",
+      "electronic_state": {"charge": 0, "multiplicity": 1}
+    }]
+  }
+}
+```
+
+For a candidate from `plan_relabel`, obtain the full standalone result of
+`md_analysis_aimd(operation="label")` for the converged single point. Save each
+result JSON in the evidence directory and pin its bytes. Supply the original
+feedback plan and the candidate's declared parent, trajectory and electronic
+state in `bindings`. Keep the static calculation at the planned geometry,
+charge and spin. The import checks ordered elements, the zero-based mapping,
+cell, positions, force provenance and energy convention against the plan.
+A changed geometry or method blocks the import. Re-run the single point or
+correct the binding, then retry with a new digest. Keep incomplete imports
+and pass their receipt as `previous_import` when remaining labels arrive.
+
+```json mcp=ml_train_mlp case=single_point_feedback
+{
+  "request": {
+    "operation": "import_aimd",
+    "energy_reference": "<method-specific energy reference>",
+    "feedback_plan": {"path": "<relabel plan receipt>", "sha256": "<plan SHA-256>"},
+    "single_point_feedback": {
+      "method_ref": "<single-point method reference>",
+      "energy_kind": "potential_ev",
+      "labels": [{"path": "<standalone label result JSON>", "sha256": "<label JSON SHA-256>"}]
+    },
+    "bindings": [{
+      "frame_id": "<candidate frame SHA-256>",
+      "parent_id": "<candidate parent ID>",
+      "trajectory_id": "<candidate trajectory ID>",
+      "split": "train",
+      "electronic_state": {"charge": 0, "multiplicity": 1}
+    }]
+  }
+}
+```
+
+For an external MACE comparison, first use `revise_dataset` to publish the
+common, leakage-checked split. Read one split at a time from the revision
+receipt with `mlp_read_receipt`. Verify each `extxyz_sha256` and append pages
+in `next_offset` order, up to 16 frames per page. The response includes the
+dataset digest and a frame-to-label digest map. The XYZ uses `REF_energy`
+(total eV), ordered raw `REF_forces` (eV/Å), and tensile-positive
+`REF_stress` (eV/Å³, xx yy zz yz xz xy). It retains `config_weight` and
+exports Cartesian columns at ASE's eight decimal places. A missing stress
+tensor is absent in ExtXYZ and counted as `missing_stress_frames`. Require
+complete stress coverage before a paired stress-training comparison.
+
+```json mcp=mlp_read_receipt case=mace_dataset_partition
+{
+  "request": {
+    "operation": "inspect",
+    "receipt": {"path": "<dataset revision receipt>", "sha256": "<revision SHA-256>"},
+    "section": "dataset_mace_extxyz",
+    "dataset_split": "train",
+    "limit": 16
+  }
+}
+```
+
+With the MACE 0.3.16 interpreter and three separately saved partitions, the
+periodic H₂ smoke case uses the following arguments in an isolated evidence
+directory. Set the atomic reference for the actual method and species. The
+test partition is used only after training. The native MACE checkpoint
+resumes at an epoch checkpoint. Reuse an identical configuration and
+`--restart_latest` for an intact checkpoint. Use only a model created in
+your trusted training directory and verify its digest before reloading it.
+This short CPU test checks the label and prediction interface. It does not
+establish H₂ accuracy or GPU or optimizer equivalence between frameworks.
+[MACE training guide](https://mace-docs.readthedocs.io/en/latest/guide/training.html)
+
+```sh
+python -m mace.cli.run_train --name=h2 --device=cpu --train_file=train.xyz \
+  --valid_file=validation.xyz --seed=9 --max_num_epochs=4 --batch_size=1 \
+  --valid_batch_size=1 --num_interactions=1 --hidden_irreps=4x0e --max_ell=1 --r_max=3 \
+  --E0s='{1: -13.6}' --loss=stress --energy_weight=1 --forces_weight=1 --stress_weight=10 \
+  --energy_key=REF_energy --forces_key=REF_forces --stress_key=REF_stress
+python -m mace.cli.eval_configs --device=cpu --compute_stress --configs=test.xyz \
+  --model=h2.model --output=predictions.xyz
+```
+
+NequIP 0.6.2 can read the same three files. For the unweighted smoke case,
+set `dataset=ase` and `validation_dataset=ase` with their own file names.
+Use `dataset_key_mapping` and `validation_dataset_key_mapping` equal to
+`{REF_energy: total_energy, REF_forces: forces, REF_stress: stress}`.
+Include `PerSpeciesRescale` before `StressForceOutput` in the
+`model_builders`. Set `per_species_rescale_shifts` in the declared
+type order and include the stress term in `loss_coeffs`. This comparison
+uses unit sample weights. The unweighted NequIP configuration does not
+apply MACE's `config_weight` metadata. Run `python -m nequip.scripts.train
+config.yaml`, then `python -m nequip.scripts.deploy build --train-dir
+results/run deployed.pth` on your own training directory. Use that
+deployed artifact and its digest for ASE scoring on the test split.
+[NequIP 0.6.2 native configuration](https://github.com/mir-group/nequip/blob/v0.6.2/configs/example.yaml)
+
+For the locally registered MACE 0.3.16 ScaleShiftMACE model, the Apple
+GPU option below runs the model on MPS at float32. The ASE worker uses
+float32 for MACE's per-atom energy diagnostic on MPS. PyTorch may run
+unsupported operators on CPU. The tested stress path uses CPU fallback
+for the cell determinant. Compare against the same CPU weights with
+explicit float32 and report `device`, `requested_device`, `mps_fallback`
+and `runtime_resources.mace_node_energy_dtype`. When a score is reused
+without loading the model, `records[].evaluated_device` identifies where it
+was computed. For CPU-only execution, select `device="cpu"`.
+
+```json mcp=mlip_score_structure case=registered_mace_mps_fallback
+{
+  "execution_site": "local",
+  "structure": "<project structure>",
+  "project_root": "<local project>",
+  "weight_ref": "mace/mpa-existing",
+  "device": "mps",
+  "dtype": "float32",
+  "mps_fallback": true,
+  "record_stress": true,
+  "dry_run": false,
+  "threads": 1
+}
+```
+
+Set `checkpoint_every_steps` to persist completed optimizer updates, including the current permutation and sample cursor, partial epoch loss, Adam, StepLR and both random states. Repeat the identical request in the same output directory. Optionally provide `optimizer_resume={path,sha256}` with an independently retained step receipt. The pin verifies that the checkpoint belongs to the request. If the latest checkpoint in the old directory is damaged, use a fresh output directory and set `artifact_read_root` to the evidence scope containing the earlier good checkpoint. Pin that good checkpoint with `optimizer_resume`; the original artifacts remain available for inspection. Review `training_recovery.resumed_optimizer_steps`. A new training dataset or altered seed is a different fit. Short runs can checkpoint every update. For larger runs choose an interval that bounds both repeated work and the number of snapshots written.
 
 ```json mcp=ml_train_mlp case=sevennet_step_checkpoint
 {

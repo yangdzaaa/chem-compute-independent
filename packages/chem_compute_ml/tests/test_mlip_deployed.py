@@ -185,6 +185,15 @@ async def _registered_model_stdio(tmp_path, refs):
     mace_float32_example = helpers["skill_example"](
         "chem-ml-real-compute-runbook", "mlip_score_structure", case="registered_mace_float32"
     )
+    skill = "chem-ml-real-compute-runbook"
+    skills_root = tmp_path / "references"
+    (skills_root / skill).mkdir(parents=True)
+    portable = helpers["portable_test_binding"]()
+    installed = portable[1] / "skills" if portable else root / ".codex" / "skills"
+    (skills_root / skill / "SKILL.md").symlink_to(installed / skill / "references" / "methods.md")
+    mace_mps_example = helpers["skill_example"](
+        skill, "mlip_score_structure", case="registered_mace_mps_fallback", skills_root=skills_root,
+    )
     atoms = Atoms("Si2", positions=[[0, 0, 0], [2.38, 0.13, 0.06]], cell=[9, 9, 9], pbc=True)
     source = tmp_path / "registered-model-smoke.extxyz"
     write(source, atoms)
@@ -235,6 +244,7 @@ async def _registered_model_stdio(tmp_path, refs):
                 precision_result = await client.call_tool("chem_compute_call_tool", {
                     "server": "mlip", "tool": "mlip_score_structure", "arguments": {
                         **mace_float32_example, "structure": str(source), "project_root": str(tmp_path),
+                        "record_stress": True,
                     },
                 })
                 assert not precision_result.isError, precision_result
@@ -285,22 +295,39 @@ async def _registered_model_stdio(tmp_path, refs):
                     assert float(np.sqrt(np.mean(native_force_delta**2))) < 1e-4
                 else:
                     native_error = accelerated_result["worker_error"]
-                    assert native_error["error_type"] == "TypeError"
-                    assert "MPS Tensor to float64" in native_error["error"]
-            fallback = await score("mps", mps_fallback=True)
+                    assert native_error["error_type"] == "NotImplementedError"
+                    assert "linalg_det" in native_error["error"]
+            if ref == "mace/mpa-existing":
+                fallback_args = {
+                    **mace_mps_example, "structure": str(source), "project_root": str(tmp_path),
+                    "checkpoint": True,
+                }
+                fallback = await client.call_tool("chem_compute_call_tool", {
+                    "server": "mlip", "tool": "mlip_score_structure", "arguments": fallback_args,
+                })
+            else:
+                fallback = await score("mps", mps_fallback=True)
             assert not fallback.isError, fallback
             fallback_result = fallback.structuredContent["result"]
             assert fallback_result["selection"]["mps_fallback"] is True
+            if ref == "mace/mpa-existing":
+                assert fallback_result["status"] == "ok", fallback_result
             if fallback_result["status"] == "ok":
                 assert fallback_result["requested_device"] == "mps"
-                assert fallback_result["device"] == (
-                    "cpu" if ref == "mace/mpa-existing" else "mps"
-                )
+                assert fallback_result["device"] == "mps"
                 assert fallback_result["mps_fallback"] is True
                 assert fallback_result["runtime_resources"]["environment"]["PYTORCH_ENABLE_MPS_FALLBACK"] == "1"
                 assert len(fallback_result["records"]) == 1
                 if ref == "mace/mpa-existing":
-                    assert fallback_result["device"] == "cpu"
+                    assert fallback_result["runtime_resources"]["mace_node_energy_dtype"] == "float32"
+                    warmed = await client.call_tool("chem_compute_call_tool", {
+                        "server": "mlip", "tool": "mlip_score_structure", "arguments": fallback_args,
+                    })
+                    cache = warmed.structuredContent["result"]
+                    assert cache["status"] == "ok" and not cache["model_loaded"], cache
+                    assert cache["device"] == "mps"
+                    assert cache["runtime_resources"]["mace_node_energy_dtype"] == "float32"
+                    assert cache["records"][0]["evaluated_device"] == "mps"
                     fallback_energy_delta = abs(
                         fallback_result["records"][0]["energy_ev"]
                         - precision_score["records"][0]["energy_ev"]
@@ -311,10 +338,14 @@ async def _registered_model_stdio(tmp_path, refs):
                         precision_score["records"][0]["forces_ev_per_angstrom"], dtype=float
                     )
                     fallback_force_rmse = float(np.sqrt(np.mean(fallback_force_delta**2)))
-                    assert fallback_energy_delta < 1e-8
-                    assert fallback_force_rmse < 1e-8
+                    assert fallback_energy_delta < 1e-4
+                    assert fallback_force_rmse < 1e-4
+                    np.testing.assert_allclose(
+                        fallback_result["records"][0]["stress_tensile_ev_per_angstrom3"],
+                        precision_score["records"][0]["stress_tensile_ev_per_angstrom3"], atol=3e-6,
+                    )
                     print(
-                        f"MACE CPU-f32-vs-requested-MPS CPU-fallback |dE|="
+                        f"MACE CPU-f32-vs-MPS with operator fallback |dE|="
                         f"{fallback_energy_delta:.3g} eV, force RMSE="
                         f"{fallback_force_rmse:.3g} eV/angstrom"
                     )

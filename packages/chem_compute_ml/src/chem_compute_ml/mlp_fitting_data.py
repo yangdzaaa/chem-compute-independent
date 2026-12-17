@@ -80,6 +80,9 @@ class MlpLabelSource(MlpInput):
     )
     origin_trajectory_ref: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     upstream_energy_kind: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    upstream_force_source: Name | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     upstream_source_to_label_atom_index: tuple[AtomIndex, ...] | None = Field(
         default=None,
         max_length=128,
@@ -383,6 +386,32 @@ def canonical_labels(frame):
     ):
         raise MlpError("nonfinite_converted_label", frame.frame_id)
     return atoms, energy, forces, stress
+
+
+def mace_label_extxyz(entries):
+    """Write one bounded partition page in the MACE 0.3.16 label convention."""
+    from ase.io.extxyz import write_xyz
+    from ase.stress import full_3x3_to_voigt_6_stress
+
+    images, missing_stress = [], 0
+    for entry in entries:
+        frame = MlpLabeledFrame.model_validate(entry["frame"])
+        atoms, energy, forces, stress = canonical_labels(frame)
+        atoms.info.update(
+            REF_energy=energy,
+            config_weight=frame.sample_weight,
+            label_digest=f"sha256:{entry['label_sha256']}",
+        )
+        atoms.new_array("REF_forces", forces)
+        if stress is None:
+            missing_stress += 1
+        else:
+            atoms.info["REF_stress"] = full_3x3_to_voigt_6_stress(stress)
+        images.append(atoms)
+    buffer = io.StringIO()
+    if images:
+        write_xyz(buffer, images, write_results=False)
+    return buffer.getvalue(), missing_stress
 
 
 def check_dataset(frames, *, require_train=True, geometries_in_order=None):

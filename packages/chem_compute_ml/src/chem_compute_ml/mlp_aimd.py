@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import Field, FiniteFloat
+from pydantic import Field, FiniteFloat, TypeAdapter
 
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
@@ -38,6 +38,7 @@ ENERGY_KINDS = {
 }
 EVIDENCE_KINDS = {"native_output": "native", "synthetic": "synthetic", "replay": "replay"}
 OPTIONAL_HOLDOUT_GROUPS = {"metal": "metal_group", "rotation": "rotation_group"}
+_VOIGT_VALUES = TypeAdapter(Voigt)
 
 
 def _aimd_digest(value):
@@ -121,10 +122,43 @@ def _verify_label(frame, label, mapped):
     return source, forces[order].tolist()
 
 
+def feedback_report(manifest, labels, *, method_ref, energy_kind):
+    """Bind standalone md_analysis_aimd label results to the pinned MLP plan."""
+    plan = {frame["frame_id"]: frame for frame in manifest["frames"]}
+    accepted = []
+    for label in labels:
+        frame_id = label["frame_id"]
+        if frame_id not in plan:
+            raise MlpError("aimd_feedback_label_outside_plan", frame_id)
+        frame = plan[frame_id]
+        count = len(frame["geometry"]["symbols"])
+        order, forces = label["source_to_label_atom_index"], label["forces_ev_per_angstrom"]
+        if (
+            len(order) != count or len(forces) != count
+            or any(type(index) is not int for index in order)
+            or sorted(order) != list(range(count))
+        ):
+            raise MlpError("aimd_label_atom_mapping_invalid", frame_id)
+        accepted.append({
+            "frame_id": frame_id, "frame": frame, "label": label,
+            "mapped_forces_ev_per_angstrom": [forces[index] for index in order],
+        })
+    return {
+        "schema_version": AIMD_SCHEMA, "status": "ok",
+        "method_ref": method_ref, "energy_kind": energy_kind,
+        "energy_units": "eV", "force_units": "eV/angstrom",
+        "stress_units": "eV/angstrom^3", "stress_sign": "tensile_positive",
+        "accepted": accepted, "rejected": [], "missing_frame_ids": [],
+    }
+
+
 def import_aimd_labels(
     report, bindings, *, energy_reference, expected_manifest=None, previous=None
 ):
     """Recheck accepted geometry and mapping. Source hashes are declarations from upstream."""
+    import numpy as np
+    from ase.stress import full_3x3_to_voigt_6_stress
+
     if report.get("schema_version") != AIMD_SCHEMA or report.get("status") not in {"ok", "partial"}:
         raise MlpError("aimd_relabel_report_required")
     if report.get("force_units") != "eV/angstrom" or report.get("energy_units") != "eV":
@@ -200,6 +234,19 @@ def import_aimd_labels(
             raise MlpError("aimd_label_source_digest_mismatch", frame_id)
         geometry, forces = _verify_label(frame, label, row["mapped_forces_ev_per_angstrom"])
         stress_options = {}
+        native_stress = label.get("stress_ev_per_angstrom3")
+        if native_stress is not None:
+            if (
+                report.get("stress_units") != "eV/angstrom^3"
+                or report.get("stress_sign") != "tensile_positive"
+            ):
+                raise MlpError("aimd_native_stress_convention_mismatch", frame_id)
+            native_stress = _VOIGT_VALUES.validate_python(native_stress)
+            stress_options = {
+                "stress": native_stress,
+                "stress_unit": "eV/angstrom^3",
+                "stress_sign": "tensile_positive",
+            }
         if binding.stress is not None:
             if binding.stress.artifact_sha256 != artifact_sha:
                 raise MlpError("aimd_stress_source_digest_mismatch", frame_id)
@@ -229,6 +276,7 @@ def import_aimd_labels(
                 "energy_kind": energy_kind,
                 "upstream_energy_kind": label["energy_kind"],
                 "upstream_source_to_label_atom_index": label["source_to_label_atom_index"],
+                "upstream_force_source": label.get("force_source"),
                 "electronic_converged": True,
                 "electronic_state": binding.electronic_state,
                 "origin_trajectory_ref": origin,
@@ -241,7 +289,14 @@ def import_aimd_labels(
             sample_weight=binding.sample_weight,
             **stress_options,
         )
-        canonical_labels(resolved)
+        _, _, _, canonical_stress = canonical_labels(resolved)
+        if (
+            native_stress is not None and binding.stress is not None
+            and not np.allclose(
+                full_3x3_to_voigt_6_stress(canonical_stress), native_stress, rtol=0, atol=1e-10
+            )
+        ):
+            raise MlpError("aimd_native_stress_value_mismatch", frame_id)
         frames.append(resolved.model_dump(mode="json"))
     rejected = report["rejected"]
     missing = set(report["missing_frame_ids"])

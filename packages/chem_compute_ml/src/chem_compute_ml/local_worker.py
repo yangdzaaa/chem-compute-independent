@@ -57,6 +57,31 @@ def _observed_graph_cutoffs(calculator, model_id):
             if type(value) in (float, int) and value > 0 and math.isfinite(value)}
 
 
+def _mace_mps_node_energy(calculator, torch):
+    """Keep ScaleShiftMACE 0.3.16's per-atom diagnostic in float32 on MPS."""
+    from torch.overrides import TorchFunctionMode
+
+    class NodeEnergyDtype(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            # ScaleShiftMACE.forward explicitly calls .double() on copies
+            # used for node_energy. The E/F/stress derivatives use inter_e.
+            if (
+                func is torch.Tensor.double and args[0].device.type == "mps"
+                and args[0].dtype == torch.float32 and args[0].ndim == 1
+            ):
+                return args[0]
+            return func(*args, **(kwargs or {}))
+
+    calculate = calculator.calculate
+
+    def calculate_on_mps(*args, **kwargs):
+        with NodeEnergyDtype():
+            return calculate(*args, **kwargs)
+
+    calculator.calculate = calculate_on_mps
+    calculator._chem_compute_mace_node_energy_dtype = "float32"
+
+
 def _calculator(payload: Any) -> Any:
     torch = importlib.import_module("torch")
 
@@ -127,7 +152,6 @@ def _calculator(payload: Any) -> Any:
             # MACE 0.3.16 can create forward helper tensors from the process
             # default dtype even when its model parameters use float32.
             torch.set_default_dtype(torch.float32)
-        use_mace_cpu_fallback = device == "mps" and payload.get("mps_fallback", False)
         # MACE deserializes modules while loading. MPS cannot materialize the
         # registered checkpoint's float64 tensors, so deserialize on CPU and
         # move the explicitly requested float32 model after construction.
@@ -148,11 +172,22 @@ def _calculator(payload: Any) -> Any:
         if device == "mps":
             if dtype != "float32" or not hasattr(calculator, "models"):
                 raise ValueError("local_mace_mps_requires_float32_calculator")
-            if use_mace_cpu_fallback:
+            fallback = payload.get("mps_fallback", False)
+            node_energy_compat = (
+                _package_version("mace") == "0.3.16"
+                and all(
+                    type(model).__module__ == "mace.modules.models"
+                    and type(model).__name__ == "ScaleShiftMACE"
+                    for model in calculator.models
+                )
+            )
+            if fallback and not node_energy_compat:
                 calculator._chem_compute_execution_device = "cpu"
             else:
                 calculator.models = [model.to(dtype=torch.float32, device=device) for model in calculator.models]
                 calculator.device = torch.device(device)
+                if node_energy_compat:
+                    _mace_mps_node_energy(calculator, torch)
     elif model_id == "matgl":
         matgl = importlib.import_module("matgl")
         PESCalculator = importlib.import_module("matgl.ext.ase").PESCalculator
@@ -475,6 +510,7 @@ def _evaluate(payload: Any) -> Any:
     resources = None
     graph_cutoffs = {}
     load_seconds = 0.0
+    requested_device = payload.get("device", "cpu")
     package_version = (
         _package_version(payload["model_id"]) if payload.get("checkpoint_dir") else None
     )
@@ -575,6 +611,9 @@ def _evaluate(payload: Any) -> Any:
             package_version = loaded_version
             load_seconds = time.monotonic() - load_start
             resources = runtime_resources()
+            node_energy_dtype = getattr(calculator, "_chem_compute_mace_node_energy_dtype", None)
+            if node_energy_dtype is not None:
+                resources["mace_node_energy_dtype"] = node_energy_dtype
             graph_cutoffs = _observed_graph_cutoffs(calculator, payload.get("model_id"))
             started = time.monotonic()
             cpu_start = time.process_time()
@@ -714,6 +753,12 @@ def _evaluate(payload: Any) -> Any:
                 "pbc": atoms.pbc.tolist(),
             },
         }
+        if requested_device == "mps":
+            record["evaluated_device"] = getattr(
+                calculator, "_chem_compute_execution_device", requested_device,
+            )
+            if "mace_node_energy_dtype" in resources:
+                record["mace_node_energy_dtype"] = resources["mace_node_energy_dtype"]
         if stress is not None:
             record["stress_tensile_ev_per_angstrom3"] = stress.tolist()
         if optimizer_id == "none" and calculator.results.get("free_energy") is not None:
@@ -756,6 +801,11 @@ def _evaluate(payload: Any) -> Any:
         records.append(record)
         if payload.get("content_identity") and optimizer_id == "none":
             current_scores[score_identity] = len(records) - 1
+    evaluated_device = records[0].get("evaluated_device", requested_device) if records else requested_device
+    if resources is None:
+        resources = {"torch_num_threads": None}
+        if records and "mace_node_energy_dtype" in records[0]:
+            resources["mace_node_energy_dtype"] = records[0]["mace_node_energy_dtype"]
     if payload.get("compact_worker_records"):
         for index, original in duplicate_rows.items():
             row = records[index]
@@ -768,13 +818,13 @@ def _evaluate(payload: Any) -> Any:
     return {
         "status": "ok",
         "package_version": package_version,
-        "device": getattr(calculator, "_chem_compute_execution_device", payload.get("device", "cpu")),
-        "requested_device": payload.get("device", "cpu"),
+        "device": evaluated_device,
+        "requested_device": requested_device,
         "mps_fallback": bool(payload.get("mps_fallback", False)),
         "model_load_seconds": load_seconds,
         "model_loaded": calculator is not None,
         "rejected_checkpoint_ids": rejected_checkpoints,
-        "runtime_resources": resources if resources is not None else {"torch_num_threads": None},
+        "runtime_resources": resources,
         "sampled_offsets": payload.get("sampled_offsets"),
         "refined":payload.get("refined",[]),
         "records": records,

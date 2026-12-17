@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from ase import units
 from ase.calculators.singlepoint import SinglePointCalculator
-from ase.io.extxyz import write_extxyz
+from ase.io.extxyz import read_extxyz, write_extxyz
 from chem_compute_ml.mlp_fitting import (
     _load,
     fit_mlp,
@@ -30,6 +30,7 @@ from chem_compute_ml.mlp_fitting_data import (
     MlpLabeledFrame,
     canonical_labels,
     digest,
+    mace_label_extxyz,
 )
 
 
@@ -66,6 +67,32 @@ def frame(i, distance, split="train", *, species=("Na", "Cl")):
         "stress_unit": "eV/angstrom^3",
         "stress_sign": "tensile_positive",
     }
+
+
+def test_mace_export_normalizes_order_units_weights_and_missing_stress():
+    mixed = frame(17, 2.71)
+    mixed.update(
+        energy=-0.25, energy_unit="Ha", force_unit="Ha/bohr",
+        forces=[[0.03, -0.02, 0.01], [-0.03, 0.02, -0.01]],
+        force_species=["Cl", "Na"], label_to_geometry=[1, 0],
+        stress=[1, -2, 3, -4, 5, -6], stress_unit="kbar", stress_sign="pressure_positive",
+        sample_weight=0.25,
+    )
+    unlabeled_stress = {**frame(18, 2.8), "stress": None, "stress_unit": None, "stress_sign": None}
+    text, missing = mace_label_extxyz([
+        {"frame": row, "label_sha256": digest(row)} for row in (mixed, unlabeled_stress)
+    ])
+    known, unknown = read_extxyz(io.StringIO(text), slice(None))
+    assert missing == 1 and "REF_stress" not in unknown.info
+    assert known.get_chemical_symbols() == ["Na", "Cl"]
+    assert known.info["label_digest"] == f"sha256:{digest(mixed)}"
+    assert known.info["config_weight"] == 0.25
+    assert known.info["REF_energy"] == pytest.approx(-0.25 * units.Hartree)
+    np.testing.assert_allclose(
+        known.arrays["REF_forces"], np.asarray(mixed["forces"][::-1]) * units.Hartree / units.Bohr,
+        rtol=0, atol=5e-9,
+    )
+    np.testing.assert_allclose(known.info["REF_stress"], -0.1 * units.GPa * np.asarray(mixed["stress"]))
 
 
 @pytest.fixture(scope="module")
