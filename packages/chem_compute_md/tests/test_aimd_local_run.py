@@ -815,6 +815,30 @@ def test_native_cp2k_small_molecule_through_stdio(tmp_path):
                     assert moved["parsed_trajectory"]["scf"]["converged"] >= 1
                     await _native_static_label(client, template, moved, step=1)
 
+            nvt = await calculate(
+                "cp2k-nvt",
+                "md",
+                ensemble="NVT",
+                thermostat="csvr",
+                thermostat_tau_fs=25,
+                steps=2,
+                timestep_fs=0.5,
+                temperature_k=100,
+            )
+            assert nvt["checkpoint"]["thermostat_state"] == "exact"
+            resumed = await calculate(
+                "cp2k-nvt-resume",
+                "md",
+                continuation=dict(run_id="cp2k-nvt", receipt_sha256=nvt["receipt_sha256"]),
+                ensemble="NVT",
+                thermostat="csvr",
+                thermostat_tau_fs=25,
+                steps=1,
+                timestep_fs=0.5,
+                temperature_k=100,
+            )
+            assert resumed["checkpoint"]["thermostat_state"] == "exact"
+
     asyncio.run(run())
 
 
@@ -1068,6 +1092,113 @@ def test_cp2k_checkpoint_lineage_and_concurrent_recovery(tmp_path):
             checkpoint.write_text(checkpoint.read_text().replace("0.75", "0.79"))
             denied = (await _engine(first, continuation))["result"]
             assert "pinned checkpoint" in denied["diagnostic"]
+
+    asyncio.run(run())
+
+
+def test_cp2k_thermostat_requires_native_restart_state(tmp_path):
+    project = tmp_path.resolve()
+    binaries = project / "bin"
+    binaries.mkdir()
+    prepare = _example(project, "local-aimd-prepare")
+    prepare["project_root"] = str(project)
+    protocol = _cp2k_protocol(project, prepare)
+    protocol.update(
+        task="md",
+        ensemble="NVT",
+        thermostat="csvr",
+        thermostat_tau_fs=25,
+        steps=1,
+        timestep_fs=0.5,
+        temperature_k=100,
+        timeout_seconds=4,
+    )
+    log, outputs = _cp_motion("md", 0, 1)
+    code = "".join(f"{line}\n" for line in outputs.splitlines())
+    _stub(binaries, "cp2k", "CP2K version 2025.1", "", code=code + f"print({log!r})\n")
+
+    async def run():
+        settings = router_stdio_parameters(project, PATH=str(binaries))
+        async with stdio_client(settings) as stream, ClientSession(*stream) as client:
+            await client.initialize()
+            plan = _ok(await _engine(client, prepare))
+            assert "ENSEMBLE NVT" in plan["input_text"]
+            assert "&CSVR" in plan["input_text"]
+            result = _ok(await _engine(
+                client,
+                prepare | dict(
+                    operation="run", run_id="nvt", execute=True,
+                    expected_input_sha256=plan["input_sha256"],
+                ),
+            ))
+            assert result["state"] == "finished"
+            assert result["checkpoint"] is None
+            continuation = prepare | {
+                "continuation": dict(run_id="nvt", receipt_sha256=result["receipt_sha256"])
+            }
+            blocked = (await _engine(client, continuation))["result"]
+            assert "pinned checkpoint" in blocked["diagnostic"]
+
+    asyncio.run(run())
+
+
+def test_qe_native_berendsen_short_track_marks_restart_state_unavailable(tmp_path):
+    pw = os.environ.get("CHEM_COMPUTE_TEST_PW_X")
+    pseudo = os.environ.get("CHEM_COMPUTE_TEST_H_UPF")
+    if not pw or not pseudo:
+        pytest.skip("set the native pw.x and public H UPF paths for an isolated integration check")
+    project = tmp_path.resolve()
+    template = _example(project, "local-qe-nvt-prepare")
+    template["project_root"] = str(project)
+    protocol = template["protocol"]
+    data = Path(pseudo).read_bytes()
+    target = project / "H.upf"
+    target.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    protocol.update(
+        expected_version=os.environ.get("CHEM_COMPUTE_TEST_QE_VERSION", "7.6"),
+        method_ref="qe-berendsen-h2-" + digest,
+        task="md",
+        ensemble="NVT",
+        thermostat="berendsen",
+        steps=2,
+        timestep_fs=0.5,
+        temperature_k=100,
+        geometry=dict(
+            symbols=["H", "H"],
+            positions_angstrom=[[2.5, 3, 3], [3.45, 3, 3]],
+            cell_angstrom=[[6, 0, 0], [0, 6, 0], [0, 0, 6]],
+        ),
+        method=dict(
+            engine="qe",
+            cutoff_ry=35,
+            density_cutoff_ry=280,
+            kinds={"H": dict(mass_amu=1.008, potential=dict(path="H.upf", sha256=digest))},
+        ),
+    )
+
+    async def run():
+        settings = router_stdio_parameters(
+            project, PATH=str(Path(pw).parent) + os.pathsep + os.defpath
+        )
+        async with stdio_client(settings) as stream, ClientSession(*stream) as client:
+            await client.initialize()
+            plan = _ok(await _engine(client, template))
+            assert "ion_temperature  = 'berendsen'" in plan["input_text"]
+            result = _ok(await _engine(
+                client,
+                template | dict(
+                    operation="run", run_id="qe-nvt", execute=True,
+                    expected_input_sha256=plan["input_sha256"],
+                ),
+            ))
+            assert result["state"] == "finished", _native_diagnostic(result)
+            assert result["checkpoint"]["thermostat_state"] == "unavailable"
+            continuation = template | {
+                "continuation": dict(run_id="qe-nvt", receipt_sha256=result["receipt_sha256"])
+            }
+            blocked = (await _engine(client, continuation))["result"]
+            assert "thermostat state is unavailable" in blocked["diagnostic"]
 
     asyncio.run(run())
 
