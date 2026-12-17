@@ -564,8 +564,11 @@ def project_local_batch_versions(
             and isinstance(body, dict)
         ):
             try:
+                identity = [binding, project_roots.get(item["id"]), item["id"]]
+                if "server" in item:
+                    identity.extend((item["server"], item["tool"]))
                 encoded = json.dumps(
-                    [binding, project_roots.get(item["id"]), item["id"], body],
+                    [*identity, body],
                     sort_keys=True,
                     separators=(",", ":"),
                     ensure_ascii=True,

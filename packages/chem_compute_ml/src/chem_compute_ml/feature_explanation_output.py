@@ -20,6 +20,18 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
         raise ValueError("unknown_explanation_detail_fold")
     primary_detail = request.detail_fold if request.detail_holdout is None else None
     report = _project_section(analysis, request, detail_fold=primary_detail)
+    if "group_errors" in report:
+        groups = report["group_errors"]
+        records = groups["records"]
+        start = request.group_error_offset
+        stop = start + request.group_error_limit
+        page = records[start:stop]
+        report["group_errors"] = dict(
+            groups, records=page, page=dict(
+                total=len(records), offset=start, returned=len(page),
+                next_offset=stop if stop < len(records) else None,
+            ),
+        )
     if report["portable_replay"] and report["portable_replay"]["candidates"]:
         replay = report["portable_replay"].copy()
         candidates = replay["candidates"].copy()

@@ -19,7 +19,7 @@ from mcp_operation_values import local_read_check_cancelled
 from mcp_operation_values import optional_string as optional_string
 from mcp_profiles import _DIRECT_SLURM_SUBMIT_TOOLS as _DIRECT_SLURM_SUBMIT_TOOLS
 from mcp_profiles import _REQUEST_CONTEXT_BINDING_TOOLS as _REQUEST_CONTEXT_BINDING_TOOLS
-from mcp_profiles import LOCAL_BATCH_TOOLS, LOCAL_CURSOR_TOOLS
+from mcp_profiles import LOCAL_BATCH_TOOLS, LOCAL_CURSOR_TOOLS, local_read_arguments
 from mcp_profiles import SERVER_CHOICES as SERVER_CHOICES
 from mcp_protocol import run_sdk_mcp_server as serve_sdk_mcp
 from mcp_results import canonical_mcp_error as canonical_mcp_error
@@ -69,12 +69,18 @@ def _local_read_requests(
 ) -> list[Mapping[str, Any]] | None:
     if (
         payload.get("contract_version") != "chem.mcp.invocation.v1"
-        or payload.get("canonical_tool") not in LOCAL_BATCH_TOOLS.get(payload.get("server"), ())
         or payload.get("execution_mode") not in {"assist", "reproducible"}
         or execution_binding is not None
         or "decision_context" in arguments
         or payload.get("call_status") != "ok"
     ):
+        return None
+    if payload.get("server") == "compute" and payload.get("canonical_tool") == "chem_compute_call_tool":
+        # Mixed batches already check every route before dispatch. Failed rows
+        # are never eligible for result-version omission.
+        return [item["arguments"] for item in arguments["batch"]]
+    tool = payload.get("canonical_tool")
+    if tool not in LOCAL_BATCH_TOOLS.get(payload.get("server"), ()):
         return None
     stage = payload.get("stage_response") or {}
     if any(
@@ -87,30 +93,7 @@ def _local_read_requests(
         if "batch" in arguments
         else [common]
     )
-    for request in requests:
-        if (
-            request.get("backend", "local") != "local"
-            or request.get("execute")
-            or any(
-                key in request
-                for key in ("target", "remote_root", "execution_binding", "decision_context")
-            )
-        ):
-            return None
-        if (
-            payload["canonical_tool"] in LOCAL_CURSOR_TOOLS
-            and request.get("incremental")
-            and request.get("persistent_cursor")
-        ):
-            return None
-        if payload["canonical_tool"] == "ml_train_evaluate_predictions":
-            operation = request.get("request")
-            if (
-                not isinstance(operation, dict)
-                or operation.get("operation") != "feature_explanation_v1"
-            ):
-                return None
-    return requests
+    return requests if all(local_read_arguments(tool, request) for request in requests) else None
 
 
 def _metadata_mapping(value: object) -> Mapping[str, object]:

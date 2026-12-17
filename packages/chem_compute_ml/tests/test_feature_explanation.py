@@ -251,6 +251,46 @@ def test_independent_receipt_checks_test_predictions_only():
         explanation.explain_grouped_regression(request(batch, regression_receipt=previous))
 
 
+def test_group_error_pages_reconstruct_weighted_model_and_baseline_scores():
+    batch = regression()
+    opts = request(
+        batch, include_group_errors=True, group_error_limit=5,
+        evaluation_weights={"test-00-CO": 4}, ablate=False, show_cache_status=True,
+    )
+    opts.update(permutation_repeats=0, bootstrap_repeats=0)
+    cache = explanation.FeatureExplanationCache()
+    first = explanation.explain_grouped_regression(opts, cache=cache)
+    page = first["group_errors"]
+    rows = page["records"][:]
+    assert page["unit"] == "eV" and page["page"]["total"] == 12
+    for offset in (5, 10):
+        assert page["page"]["next_offset"] == offset
+        next_page = explanation.explain_grouped_regression(dict(
+            opts, group_error_offset=offset, expected_analysis_sha256=first["analysis_sha256"],
+        ), cache=cache)
+        assert next_page["cache_status"] == "hit"
+        page = next_page["group_errors"]
+        rows.extend(page["records"])
+    assert page["page"]["next_offset"] is None
+    assert {row["fold"] for row in rows} == {"test"}
+    assert sum(row["rows"] for row in rows) == 24
+    for key, metric in (("model_mae", "model"), ("training_median_mae", "training_median")):
+        assert np.mean([row[key] for row in rows]) == pytest.approx(
+            first["metrics"][metric]["group_mae"]
+        )
+    first_labels = [r["label"] for r in batch["rows"] if r["sample_id"].startswith("test-00-")]
+    median = float(np.median([r["label"] for r in batch["rows"] if r["split"] == "train"]))
+    expected = (4 * abs(median - first_labels[0]) + abs(median - first_labels[1])) / 5
+    assert rows[0]["training_median_mae"] == pytest.approx(expected)
+
+    altered = copy.deepcopy(opts)
+    altered["regression"]["rows"][-1]["label"] += 0.5
+    with pytest.raises(ValueError, match="explanation_analysis_digest_mismatch"):
+        explanation.explain_grouped_regression(
+            dict(altered, expected_analysis_sha256=first["analysis_sha256"]), cache=cache
+        )
+
+
 def test_leave_one_metal_out_records_disagreement_and_non_exchangeable_groups():
     batch = regression(explicit=False)
     batch["leave_out_by"] = "element"

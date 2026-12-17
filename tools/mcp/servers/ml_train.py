@@ -222,6 +222,7 @@ def tools() -> list[ToolSpec]:
                 " Optional model_family=xgboost, lightgbm or catboost fits installed CPU backends with the same split and grouped calibration. Their version-pinned native model data support reload and explicit local_sample_ids for native Tree SHAP."
                 " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires an existing offline pinned Julia runtime and external evidence root. SISSO requires a separate workflow."
                 " feature_explanation_v1 can use local_attribution=tree_shap for explicit local_sample_ids when SHAP is installed."
+                " Use include_group_errors and group_error_offset to inspect primary-scope model and baseline error by connected group in target units."
                 " Optional dataset accepts vasp.electronic.dataset.v1 alongside its feature_matrix and task-bound labels."
                 " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."
                 " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"

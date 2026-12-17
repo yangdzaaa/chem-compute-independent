@@ -24,6 +24,7 @@ from chem_compute_ml.feature_explanation_statistics import (
     conditioning_strata,
     correlation_sets,
     error_summary,
+    group_error_records,
     group_means,
     paired_effect,
     rank_stability,
@@ -34,7 +35,7 @@ from chem_compute_ml.portable_forest import versions
 from chem_compute_ml.regression_cache import RegressionCache as FeatureExplanationCache
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 10
+_REVISION = 11
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -50,6 +51,8 @@ _VIEW_FIELDS = {
     "max_output_bytes",
     "candidate_offset",
     "candidate_limit",
+    "group_error_offset",
+    "group_error_limit",
 }
 
 
@@ -107,6 +110,12 @@ class FeatureExplanation(_Record):
     interval_level: float = Field(default=0.95, gt=0, lt=1)
     local_sample_ids: list[str] = Field(default_factory=list, max_length=64)
     local_attribution: Literal["tree_path", "tree_shap"] = "tree_path"
+    include_group_errors: bool = Field(
+        default=False,
+        description="Include paged scores by independent connected group for the primary scope.",
+    )
+    group_error_offset: int = Field(default=0, ge=0, le=20000)
+    group_error_limit: int = Field(default=32, ge=1, le=128)
     candidate_explanation: CandidateExplanation | None = None
     candidate_offset: int = Field(default=0, ge=0, le=1000)
     candidate_limit: int = Field(default=32, ge=1, le=128)
@@ -167,6 +176,8 @@ class FeatureExplanation(_Record):
             raise ValueError("conditional_effect_requires_permutation_repeats")
         if self.negative_control_repeats and self.scope == "training":
             raise ValueError("negative_control_requires_held_out_evaluation")
+        if self.group_error_offset and not self.include_group_errors:
+            raise ValueError("group_error_offset_requires_group_errors")
         if self.expected_regression_receipt_sha256 and self.regression_receipt is None:
             raise ValueError("missing_pinned_regression_receipt")
         if self.expected_artifact_sha256 and (
@@ -209,11 +220,11 @@ def explain_grouped_regression(raw, *, cache=None):
     runtime = dict(
         **versions(), scipy=version("scipy"), ase=version("ase"), pydantic=version("pydantic")
     )
-    try:
-        shap_version = version("shap")
-    except PackageNotFoundError:
-        shap_version = None
-    runtime["shap_distribution"] = shap_version
+    if request.local_attribution == "tree_shap":
+        try:
+            runtime["shap_distribution"] = version("shap")
+        except PackageNotFoundError:
+            runtime["shap_distribution"] = None
     serialized = request.model_dump(mode="json")
     input_sha = digest(serialized)
     if (
@@ -337,14 +348,17 @@ def _analyse(request, runtime, input_sha):
         )
 
     inputs = (batch, values, targets, groups, columns, contrasts, condition_indices, weights)
-    result = _evaluate(request, primary, inputs, leave_out_by=batch.leave_out_by, matrix=matrix)
+    result = _evaluate(
+        request, primary, inputs, leave_out_by=batch.leave_out_by, matrix=matrix, budget=budget
+    )
     local_comparisons = {}
     for category, plans in comparisons.items():
         if category == batch.leave_out_by:
             section = result
         else:
             section = _evaluate(
-                comparison_request, plans, inputs, leave_out_by=category, matrix=None
+                comparison_request.model_copy(update={"include_group_errors": False}),
+                plans, inputs, leave_out_by=category, matrix=None, budget=budget,
             )
         summary = {
             key: section[key] for key in ("metrics", "fold_reports", "effects", "negative_control")
@@ -404,7 +418,7 @@ def _compare_local(locals_, comparisons, holdouts):
             local["holdout_stability"] = paths
 
 
-def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
+def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
     import numpy as np
     from ase.data import atomic_numbers
 
@@ -436,9 +450,12 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
     effects = defaultdict(list)
     fold_reports, local = [], []
     controls = []
+    group_folds = {}
     prediction_checks = 0
     portable = None
     for fold, plan in enumerate(plans):
+        if request.include_group_errors:
+            group_folds.update(dict.fromkeys(groups[plan.held].tolist(), plan.name))
         model, selected = fit_forest(
             batch, values[plan.train], targets[plan.train], range(len(names))
         )
@@ -548,6 +565,18 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         fold_reports.append(fold_report)
         local_indices = [index for index in plan.held if rows[index].sample_id in local_ids]
         if local_indices and request.local_attribution == "tree_shap":
+            work = len(local_indices) * int(sum(
+                tree.get_n_leaves() * max(1, tree.get_depth()) ** 2
+                for tree in model.estimators_
+            ))
+            remaining = budget["max_work"] - budget["estimated_work"]
+            if work > remaining:
+                raise ValueError(
+                    f"explanation_shap_budget_exceeded: estimated_tree_work={work}, "
+                    f"remaining={remaining}; select fewer local_sample_ids or use tree_path"
+                )
+            budget["estimated_work"] += work
+            budget["tree_shap_work"] = budget.get("tree_shap_work", 0) + work
             attributions = tree_shap_contributions(
                 model, values[local_indices], selected, predictions[local_indices]
             )
@@ -635,7 +664,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         len(plans),
         weights,
     )
-    return dict(
+    result = dict(
         schema_version=_METHOD,
         regression_request_sha256=digest(batch.model_dump(mode="json")),
         evaluation_scope=request.scope,
@@ -716,6 +745,21 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             controls, request, groups, evaluated, batch.seed, weights
         ),
     )
+    if request.include_group_errors:
+        result["group_errors"] = dict(
+            unit=batch.target.unit,
+            weighting="within-group sample weights",
+            records=group_error_records(
+                predictions[evaluated] - targets[evaluated],
+                baseline_errors,
+                eval_groups,
+                weights[evaluated],
+                outside_selected[evaluated],
+                exact_overlap[evaluated] if request.scope != "training" else None,
+                group_folds,
+            ),
+        )
+    return result
 
 
 def _feature_diagnostics(values, names):
