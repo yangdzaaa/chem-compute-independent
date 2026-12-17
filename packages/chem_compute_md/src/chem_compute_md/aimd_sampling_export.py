@@ -1199,6 +1199,13 @@ def aimd_dft_label_from_store(
 def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom_index) -> dict:
     if energy_kind not in {"potential_ev", "electronic_free_energy_ev"}:
         raise ValueError("choose the explicitly parsed potential or electronic free energy")
+    if (
+        frame["source"]["format"] == "qe_pw_output"
+        and frame["source_calculation_mode"] != "single_point"
+    ):
+        raise ValueError(
+            "PWscf labels require an aligned SCF input and confirmed single-point output"
+        )
     energy = frame["thermo"].get(energy_kind)
     if energy is None or frame["forces_ev_per_angstrom"] is None:
         raise ValueError("the label step requires the chosen energy convention and native forces")

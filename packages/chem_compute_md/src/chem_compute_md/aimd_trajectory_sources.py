@@ -25,7 +25,9 @@ from ase.io.vasp import (
 )
 from ase.stress import full_3x3_to_voigt_6_stress
 
+from .aimd_cp2k_input import crosscheck_input, input_evidence
 from .aimd_models import Segment, TrajectorySourceError
+from .aimd_pwscf import normalized_images
 from .aimd_trajectory_logs import cp2k_log, vasp_log
 
 
@@ -928,12 +930,40 @@ def _contcar_velocities(path):
         return atoms, velocities * units.fs
 
 
+def _qe_frames(segment, audit):
+    start = segment.first_native_step or 0
+    for ordinal, atoms, status, mode, basis in normalized_images(segment, audit):
+        results = atoms.calc.results
+        energy = results.get("energy")
+        forces, stress = results.get("forces"), results.get("stress")
+        thermo = dict(qe_total_energy_ev=energy) if energy is not None else {}
+        if energy is not None and basis == "fixed_total_energy":
+            thermo["potential_ev"] = energy
+        elif energy is not None and basis == "smearing_free_energy":
+            thermo["electronic_free_energy_ev"] = energy
+        yield SourceFrame(
+            start + ordinal * segment.step_interval,
+            ordinal,
+            tuple(atoms.symbols),
+            atoms.positions,
+            atoms.cell.array,
+            forces=forces,
+            thermo=thermo,
+            scf_status=status,
+            calculation_mode=mode,
+            stress=stress,
+            stress_source="qe_pwscf" if stress is not None else None,
+            force_source="qe_pwscf" if forces is not None else None,
+        )
+
+
 def read_frames(
     segment: Segment, audit: dict, *, resume=None, late_velocity=None
 ) -> Iterator[SourceFrame]:
     """Yield complete ordered frames and update companion counts after exhaustion."""
     track = (segment.allow_partial_tail or resume is not None) and segment.paths().keys() <= {
         "path",
+        "input_path",
         "time_path",
         "stress_path",
         "pressure_path",
@@ -948,6 +978,7 @@ def read_frames(
     if resume:
         cursors = {name: state.copy() for name, state in resume["streams"].items()}
     companions = {}
+    cp2k_input = None
     try:
         growing = segment.allow_partial_tail
         snapshot = (
@@ -970,7 +1001,23 @@ def read_frames(
                 companions[role] = _Companion(
                     _indexed_csv(path, columns, growing=growing, cursor=cursors.get(role)), path
                 )
-        if segment.format == "cp2k_xyz":
+        if segment.format == "qe_pw_output":
+            frames = _qe_frames(segment, audit)
+        elif segment.format == "cp2k_xyz":
+            if segment.input_path is not None:
+                cp2k_input = input_evidence(segment.input_path)
+                audit["cp2k_input"] = cp2k_input
+                dt = cp2k_input.get("timestep_fs")
+                if (
+                    dt is not None
+                    and segment.timestep_fs is not None
+                    and not math.isclose(dt, segment.timestep_fs, rel_tol=1e-8, abs_tol=1e-10)
+                ):
+                    raise TrajectorySourceError(
+                        "cp2k_input_timestep_conflict",
+                        "declared timestep disagrees with CP2K input",
+                        path=segment.input_path,
+                    )
             for name, path in segment.paths().items():
                 if name == "cell_path":
                     companions["cell"] = _Companion(
@@ -1065,6 +1112,8 @@ def read_frames(
                     resume_streams[name] = companion.checkpoint(cursors[name])
             audit["_resume_cursor"] = dict(last_native_step=previous, streams=resume_streams)
         for frame in frames:
+            if cp2k_input is not None:
+                crosscheck_input(segment, cp2k_input, frame)
             step = frame.native_step
             if step < 0 or (previous is not None and step <= previous):
                 raise TrajectorySourceError(
@@ -1116,7 +1165,7 @@ def read_frames(
                     frame.thermo.update(row)
                     if segment.format == "vasp_xdatcar":
                         frame.calculation_mode = "md"
-            if segment.format != "cp2k_xyz":
+            if segment.engine == "vasp":
                 log = _log_at(companions, segment, step)
                 if log:
                     _vasp_log_alignment(frame, log, segment)

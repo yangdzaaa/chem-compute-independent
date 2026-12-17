@@ -458,8 +458,8 @@ def _aimd_tool() -> ToolSpec:
     return ToolSpec(
         name="md_analysis_aimd",
         description=(
-            "Read local VASP and CP2K AIMD outputs into a project-local resumable cache. "
-            "Operations: ingest, inspect, frame, analyze, vibrations, displacement, export_window, select, label, bind. "
+            "Read local VASP, CP2K and closed PWscf outputs into a project-local AIMD cache. "
+            "Operations: ingest, inspect, frame, analyze, bias_evidence, vibrations, displacement, export_window, select, label, bind. "
             "Use execute=true to ingest segments, materialize selection pages or publish a new bundle. "
             "Opt in to open-tail recovery on the final segment or bracketed gap filling on a closed segment. "
             "Sealed suffix replacement replays from the first changed segment in one transaction. "
@@ -472,6 +472,7 @@ def _aimd_tool() -> ToolSpec:
             "Declare integrator, ensemble coupling, constraints and COM velocity removal to document kinetic DOF. "
             "Interfacial areal densities use two declared periodic lattice axes. "
             "Optional physical-lag correlations use observed pairs on irregular time grids. "
+            "Align Blue Moon, umbrella and well-tempered metadynamics observations with trajectory evidence. "
             "Analyze supports conditional block-mean uncertainty on a uniform time grid. "
             "Hydrostatic stress traces and declared scalar thermodynamic pressure remain distinguishable in GPa. "
             "Step-indexed velocity companions use declared units and frames return Å/fs. "

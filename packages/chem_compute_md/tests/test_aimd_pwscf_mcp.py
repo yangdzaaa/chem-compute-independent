@@ -1,0 +1,534 @@
+"""AIMD producer, method evidence and supervised handoff through source MCP."""
+
+import ast
+import asyncio
+import hashlib
+from io import StringIO
+from pathlib import Path
+
+import ase
+import pytest
+from ase.io import read
+from ase.units import create_units
+from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+from packages.chem_compute_md.tests.test_aimd_mcp import TOOL, _call, _ok, _router
+
+_HEADER = """     Program PWSCF v.7.4.1
+     number of atoms/cell      =            2
+     number of atomic types    =            2
+     celldm(1)=  10.000000000
+     crystal axes:
+               a(1) = (   1.000000   0.000000   0.000000 )
+               a(2) = (   0.000000   1.000000   0.000000 )
+               a(3) = (   0.000000   0.000000   1.000000 )
+
+     site n.     atom                  positions (alat units)
+         1           O   tau(   1) = (   0.0000000   0.0000000   0.0000000  )
+         2           H   tau(   2) = (   0.3000000   0.0000000   0.0000000  )
+"""
+_RESULTS = """!    total energy              =    -21.2 Ry
+     convergence has been achieved in  8 iterations
+
+     Forces acting on atoms (Ry/au):
+
+     atom    1 type  1   force =     0.01000000    0.02000000    0.00000000
+     atom    2 type  2   force =    -0.01000000   -0.02000000    0.00000000
+
+          total   stress  (Ry/bohr**3)                   (kbar)     P= 0
+   0.00001000   0.00000100   0.00000200        0.00      0.00      0.00
+   0.00000100   0.00003000   0.00000300        0.00      0.00      0.00
+   0.00000200   0.00000300   0.00002000        0.00      0.00      0.00
+"""
+_INPUT = """&CONTROL
+  calculation = 'MODE'
+/
+&SYSTEM
+  ibrav = 0, nat = 2, ntyp = 2
+/
+&ELECTRONS
+/
+ATOMIC_SPECIES
+O 16 O.upf
+H 1 H.upf
+CELL_PARAMETERS bohr
+10 0 0
+0 10 0
+0 0 10
+ATOMIC_POSITIONS crystal
+O 0.0 0.0 0.0
+H 0.3 0.0 0.0
+K_POINTS gamma
+"""
+
+
+async def _discover(client):
+    servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
+    assert "md-analysis" in servers.structuredContent["servers"]
+    catalog = await client.call_tool(
+        "chem_compute_list_tools",
+        dict(
+            server="md-analysis",
+            tools=[TOOL, "md_analysis_bias"],
+            detail="full",
+        ),
+    )
+    return {entry["name"]: entry["inputSchema"] for entry in catalog.structuredContent["tools"]}
+
+
+async def _example(client, payload):
+    reply = await client.call_tool(
+        "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=payload)
+    )
+    return reply.structuredContent
+
+
+def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
+    from chem_compute_ml.mlp_fitting_data import labeled_frames_from_extxyz
+
+    project = tmp_path.resolve()
+    prefix = (
+        _HEADER
+        + _RESULTS
+        + (
+            "\n Entering Dynamics: iteration = 1\n time = 0.0010 pico-seconds\n"
+            "\nATOMIC_POSITIONS (crystal)\nO 0 0 0\nH .4 0 0\n\n"
+        )
+    )
+    native = prefix + _RESULTS + "\n JOB DONE.\n"
+    (project / "md.pwi").write_text(_INPUT.replace("MODE", "md"))
+    (project / "md.pwo").write_text(prefix)
+    (project / "label.pwi").write_text(_INPUT.replace("MODE", "scf"))
+    (project / "label.pwo").write_text(_HEADER + _RESULTS + "\n JOB DONE.\n")
+    sample = skill_example("chem-md-real-compute-runbook", TOOL, case="pwscf-replay")
+    sample["project_root"] = str(project)
+
+    async def run():
+        async with _router(project) as client:
+            schemas = await _discover(client)
+            assert (
+                "qe_pw_output" in schemas[TOOL]["$defs"]["Segment"]["properties"]["format"]["enum"]
+            )
+            rejected = await _example(client, sample)
+            assert rejected["result"]["error"]["code"] == "qe_output_unusable"
+            assert "JOB DONE" in rejected["result"]["error"]["message"]
+            (project / "md.pwo").write_text(native)
+            assert _ok(await _example(client, sample))["frame_count"] == 2
+            a = _ok(await _call(client, project, "frame", store_path="qe.db", step=0))
+            second = _ok(await _call(client, project, "frame", store_path="qe.db", step=1))
+            assert second["scf"] == "converged" and second["time_fs"] == 1
+            assert "temperature_k" not in second["thermo"]
+            u = create_units("2006")
+            assert second["positions_angstrom"][1][0] == pytest.approx(4 * u.Bohr)
+            assert a["force_source"] == "qe_pwscf" and a["stress_source"] == "qe_pwscf"
+            assert a["thermo"]["qe_total_energy_ev"] == pytest.approx(-21.2 * u.Ry)
+            assert a["forces_ev_per_angstrom"][0] == pytest.approx(
+                [0.01 * u.Ry / u.Bohr, 0.02 * u.Ry / u.Bohr, 0]
+            )
+            assert a["stress_ev_per_angstrom3"] == pytest.approx(
+                [-x * 1e-6 * u.Ry / u.Bohr**3 for x in (10, 30, 20, 3, 2, 1)]
+            )
+            chosen = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    store_path="qe.db",
+                    execute=True,
+                    destination="selected",
+                    options=dict(
+                        first_step=0, last_step=0, minimum_spacing_fs=1, converged_only=True
+                    ),
+                )
+            )
+            frame = chosen["frames"][0]
+            spec = dict(
+                format="qe_pw_output",
+                path="label.pwo",
+                input_path="label.pwi",
+                source_kind="native_output",
+                task_ref="qe-single",
+                method_ref="qe-pbe",
+            )
+            # A knowingly synthesized label keeps synthetic evidence in the MLP receipt.
+            spec["source_kind"] = "synthetic"
+            assert (
+                _ok(
+                    await _call(
+                        client,
+                        project,
+                        "ingest",
+                        store_path="label.db",
+                        execute=True,
+                        segments=[spec],
+                    )
+                )["frame_count"]
+                == 1
+            )
+            label = dict(
+                frame_id=frame["frame_id"],
+                label_step=0,
+                label_store_path="label.db",
+                source_to_label_atom_index=[0, 1],
+            )
+            bind = dict(
+                store_path="qe.db",
+                destination="training",
+                execute=True,
+                method_ref="qe-pbe",
+                selection_manifest_path="selected/manifest.json",
+                selection_manifest_sha256=chosen["manifest_sha256"],
+                energy_kind="potential_ev",
+                labels=[label],
+                mlp_backfill=dict(split="train", energy_reference="qe-pbe-total-energy"),
+            )
+            grounded = _ok(await _call(client, project, "bind", **bind))
+            binding = grounded["mlp_bindings"][frame["filename"]]
+            read = labeled_frames_from_extxyz(
+                (project / "training" / frame["filename"]).read_text(),
+                binding["source"]["source_sha256"],
+                [binding],
+            )
+            assert read[0]["trajectory_id"] == "qe-test"
+            assert read[0]["source"]["evidence_kind"] == "synthetic"
+            assert grounded["label_stores_read"] == 1
+            feedback = dict(
+                selection_manifest_path="selected/manifest.json",
+                selection_manifest_sha256=chosen["manifest_sha256"],
+                training_manifest_path="training/manifest.json",
+                training_manifest_sha256=grounded["manifest_sha256"],
+                split="train",
+            )
+            proposals = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    store_path="qe.db",
+                    feedback=feedback,
+                    options=dict(minimum_spacing_fs=1, converged_only=True),
+                )
+            )
+            assert [item["step"] for item in proposals["frames"]] == [1]
+            isolated = await _call(
+                client,
+                project,
+                "select",
+                store_path="qe.db",
+                feedback=feedback | {"split": "test"},
+                options=dict(minimum_spacing_fs=1, converged_only=True),
+            )
+            assert "feedback split disagrees" in isolated["result"]["message"]
+            wrong = native.replace("atom    2 type  2", "atom    1 type  2")
+            (project / "md.pwo").write_text(wrong)
+            invalid = await _call(
+                client,
+                project,
+                "ingest",
+                store_path="wrong.db",
+                execute=True,
+                segments=sample["request"]["segments"],
+            )
+            assert "force atom indices" in invalid["result"]["error"]["message"]
+            (project / "md.pwo").write_text(native)
+            again = _ok(await _example(client, sample))
+            assert again["normalized_source_frames_read"] == 0
+
+    asyncio.run(run())
+
+
+def test_signed_bias_terms_and_metadynamics_handoff(tmp_path):
+    project = tmp_path.resolve()
+    (project / "run.inp").write_text(
+        "&GLOBAL\nRUN_TYPE MD ! author's annotation\n&END GLOBAL\n"
+        "&MOTION\n&MD\nENSEMBLE NVT\nTIMESTEP [ps] 0.001\n&END MD\n&END MOTION\n"
+    )
+    xyz, log = project / "pos.xyz", project / "run.out"
+    xyz.write_text(
+        "".join(f"2\ni={step}, time={step}, E=-2\nO 7.5 0 0\nH 0.5 0 0\n" for step in range(4))
+    )
+    log.write_text(
+        "".join(
+            f" *** SCF run converged ***\n ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -2\n"
+            f" MD| Step number {step}\n MD| Time [fs] {step}\n MD| Potential energy [hartree] -2\n"
+            for step in range(4)
+        )
+    )
+    path = project / "constraint.csv"
+    sample = skill_example("chem-md-real-compute-runbook", TOOL, case="blue-moon-evidence")
+    sample["project_root"] = str(project)
+    request = sample["request"]
+
+    def set_table(header, rows):
+        body = header + "\n" + "".join(",".join(map(str, row)) + "\n" for row in rows)
+        path.write_text(body)
+        request["observation_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+
+    async def run():
+        async with _router(project) as client:
+            schemas = await _discover(client)
+            assert "BiasEvidence" in schemas[TOOL]["$defs"]
+            segment = dict(
+                format="cp2k_xyz",
+                path=xyz.name,
+                log_path=log.name,
+                input_path="run.inp",
+                fixed_cell_angstrom=[[8, 0, 0], [0, 8, 0], [0, 0, 8]],
+                timestep_fs=1,
+                expected_last_step=3,
+            )
+            bad = await _call(
+                client,
+                project,
+                "ingest",
+                execute=True,
+                store_path="bad.db",
+                segments=[segment | {"timestep_fs": 2}],
+            )
+            assert bad["result"]["error"]["code"] == "cp2k_input_timestep_conflict"
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path="constraint.db",
+                    segments=[segment],
+                )
+            )
+            checked = _ok(await _call(client, project, "inspect", store_path="constraint.db"))
+            evidence = checked["segments"]["items"][0]["companions"]["cp2k_input"]
+            assert evidence["ensemble"] == "NVT" and evidence["timestep_fs"] == 1
+            rows = [(0, 0, 1, 2, 1, 1), (1, 1, 1, 3, 2, 1), (2, 2, 1, 4, 1, 1)]
+            columns = "step,time_fs,cv,lambda,metric_weight,metric_correction"
+            set_table(columns, [rows[0], (1, 1.5, 1, 3, 2, 1)])
+            denied = await _example(client, sample)
+            assert "step/time is not aligned" in denied["result"]["message"]
+            set_table(columns, rows)
+            blue = _ok(await _example(client, sample))
+            assert blue["weighted_gradient"] == pytest.approx(-2)
+            assert blue["metric_weight_ess"] == pytest.approx(16 / 6)
+            assert blue["gradient_unit"] == "kJ/mol/angstrom"
+            options = request["options"]
+            options["method"] = dict(
+                kind="umbrella", center=1.5, k_kj_mol_per_cv2=8, bias_tolerance_kj_mol=1e-8
+            )
+            set_table("step,time_fs,cv,bias", [(i, i, 1, 2) for i in range(4)])
+            assert "harmonic window" in (await _example(client, sample))["result"]["message"]
+            set_table("step,time_fs,cv,bias", [(i, i, 1, 1) for i in range(4)])
+            umbrella = _ok(await _example(client, sample))
+            assert umbrella["wham_window"]["samples"] == [1] * 4
+            options["method"]["center"] = 0.5
+            left = _ok(await _example(client, sample))
+            harmonic = await client.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_bias",
+                    arguments=dict(
+                        edges=[0.5, 0.9, 1.1, 1.6],
+                        temperature_k=300,
+                        cv_unit="angstrom",
+                        windows=[left["wham_window"], umbrella["wham_window"]],
+                    ),
+                ),
+            )
+            assert _ok(harmonic.structuredContent)["pmf_kj_mol"] == [None, 0.0, None]
+            options["method"] = dict(kind="well_tempered_metadynamics", bias_factor=8)
+            set_table("step,time_fs,cv,bias,offset_ct", [(i, i, 1, i + 2, i) for i in range(4)])
+            meta = _ok(await _example(client, sample))
+            assert meta["metadynamics"]["rbias_kj_mol"] == [2] * 4
+            pmf = await client.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_bias",
+                    arguments=dict(
+                        edges=[0.5, 0.9, 1.1, 1.5],
+                        temperature_k=300,
+                        cv_unit="angstrom",
+                        metadynamics=meta["metadynamics"],
+                    ),
+                ),
+            )
+            result = _ok(pmf.structuredContent)
+            assert result["weight_ess"] == pytest.approx(4)
+            path.write_text(path.read_text() + "\n")
+            corrupt = await _example(client, sample)
+            assert "hash or byte budget mismatch" in corrupt["result"]["message"]
+
+    asyncio.run(run())
+
+
+def test_event_persistence_respects_gaps_and_physical_time(tmp_path):
+    project = tmp_path.resolve()
+    path = project / "events.xyz"
+    path.write_text(
+        "".join(
+            f"2\ni={step}, time={time}, E=-2\nO 7.9 0 0\nH {(7.9 + distance) % 8} 0 0\n"
+            for step, time, distance in (
+                (0, 0, 1.5),
+                (1, 1, 0.6),
+                (2, 2, 1.4),
+                (3, 3, 0.6),
+                (5, 5, 1.4),
+                (6, 6, 1.4),
+                (7, 7, 0.6),
+                (8, 7.5, 0.5),
+                (9, 8.25, 0.6),
+                (10, 9.25, 0.6),
+            )
+        )
+    )
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="persistent-contact-change")
+    example["project_root"] = str(project)
+
+    async def run():
+        async with _router(project) as client:
+            schemas = await _discover(client)
+            assert "persistence_fs" in schemas[TOOL]["$defs"]["PairEvent"]["properties"]
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="events.db",
+                    execute=True,
+                    segments=[
+                        dict(
+                            format="cp2k_xyz",
+                            path=path.name,
+                            expected_last_step=10,
+                            fixed_cell_angstrom=[[8, 0, 0], [0, 8, 0], [0, 0, 8]],
+                        )
+                    ],
+                )
+            )
+            result = _ok(await _example(client, example))
+            assert result["event_page"]["count"] == 1
+            item = result["event_page"]["items"][0]
+            # The source gap erases the earlier incomplete transition.
+            assert item["direction"] == "enter"
+            assert item["before_source"]["step"] == 6
+            assert item["entry_source"]["step"] == 7
+            assert item["confirmation_source"]["step"] == 9
+            assert item["persistence_frames"] == 3 and item["persistence_fs"] == 1.25
+            assert item["second_atom_image_shift"] == [1, 0, 0]
+
+    asyncio.run(run())
+
+
+def test_pwscf_cell_and_failed_scf_are_aligned_to_distinct_geometry(tmp_path):
+    project = tmp_path.resolve()
+    (project / "variable.pwi").write_text(_INPUT.replace("MODE", "vc-md"))
+    failed = "     convergence NOT achieved after 100 iterations: stopping\n"
+    aligned = (
+        _HEADER
+        + _RESULTS
+        + (
+            "\n Entering Dynamics: iteration = 1\n"
+            "\nCELL_PARAMETERS (bohr)\n11 0 0\n0 10 0\n0 0 10\n\n"
+            "ATOMIC_POSITIONS (crystal)\nO 0 0 0\nH .4 0 0\n\n"
+        )
+        + failed
+        + "\n JOB DONE.\n"
+    )
+    output = project / "variable.pwo"
+    spec = dict(
+        format="qe_pw_output",
+        path=output.name,
+        input_path="variable.pwi",
+        expected_last_step=1,
+        timestep_fs=1,
+        source_kind="synthetic",
+    )
+
+    async def run():
+        async with _router(project) as client:
+            await _discover(client)
+
+            async def submit(store):
+                return await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path=store,
+                    execute=True,
+                    segments=[spec],
+                )
+
+            output.write_text(aligned.replace("\nATOMIC_POSITIONS", "\n\nATOMIC_POSITIONS"))
+            bad = await submit("variable.db")
+            assert "cell card is not aligned" in bad["result"]["error"]["message"]
+            output.write_text(aligned)
+            assert _ok(await submit("variable.db"))["frame_count"] == 2
+            frame = _ok(await _call(client, project, "frame", store_path="variable.db", step=1))
+            assert frame["scf"] == "failed"
+            assert frame["cell_angstrom"][0][0] == pytest.approx(11 * create_units("2006").Bohr)
+            assert frame["thermo"] == {} and frame["forces_ev_per_angstrom"] is None
+            analysis = _ok(await _call(client, project, "analyze", store_path="variable.db"))
+            assert analysis["frames"] == analysis["excluded_scf_frames"] == 1
+            output.write_text(aligned.replace(_RESULTS, _RESULTS * 2, 1))
+            ambiguous = await submit("ambiguous.db")
+            assert "multiple electronic evaluations" in ambiguous["result"]["error"]["message"]
+
+    asyncio.run(run())
+
+
+def test_pwscf_ase_public_stdout_excerpt_through_mcp(tmp_path):
+    fixture = Path(ase.__file__).parent / "test/fio/test_espresso.py"
+    if not fixture.is_file():
+        pytest.skip("ASE installation excludes public PWscf fixture")
+    document = ast.parse(fixture.read_text())
+    legacy = next(
+        ast.literal_eval(node.value)
+        for node in document.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "pw_output_text"
+            for target in node.targets
+        )
+    )
+    project = tmp_path.resolve()
+    excerpt = project / "ase-excerpt.pwo"
+    expected = read(StringIO(legacy), index=":", format="espresso-out")
+
+    async def run():
+        async with _router(project) as client:
+            await _discover(client)
+            segment = dict(format="qe_pw_output", path=excerpt.name, source_kind="replay")
+            excerpt.write_text(legacy)
+            incomplete = await _call(
+                client,
+                project,
+                "ingest",
+                execute=True,
+                store_path="replay.db",
+                segments=[segment],
+            )
+            assert "JOB DONE" in incomplete["result"]["error"]["message"]
+            # ASE's excerpt omits the footer. Exercise closed replay with a fixture footer.
+            excerpt.write_text(legacy + "\n JOB DONE.\n")
+            receipt = _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path="replay.db",
+                    segments=[segment],
+                )
+            )
+            assert receipt["frame_count"] == len(expected) == 2
+            for step, atoms in enumerate(expected):
+                frame = _ok(
+                    await _call(client, project, "frame", store_path="replay.db", step=step)
+                )
+                assert frame["source_calculation_mode"] == "ionic_steps"
+                assert frame["cell_angstrom"] == pytest.approx(atoms.cell.array)
+                assert frame["forces_ev_per_angstrom"] == pytest.approx(atoms.get_forces())
+                assert frame["stress_ev_per_angstrom3"] == pytest.approx(atoms.get_stress())
+                assert frame["thermo"]["electronic_free_energy_ev"] == pytest.approx(
+                    atoms.get_potential_energy()
+                )
+
+    asyncio.run(run())
