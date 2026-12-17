@@ -670,6 +670,34 @@ Variable-cell relaxation is available only when the fitted artifact was trained 
 
 - `grouped_regression_v1` and `matrix_regression_v1` accept `model_family="xgboost"`, `"lightgbm"` or `"catboost"` for the same held-out splits, baselines and residual calibration as the default random forest. Set `export_model=true` for version-pinned XGBoost JSON, LightGBM text or CatBoost JSON. The export verifies prediction equivalence locally. Store the whole artifact digest separately and load only data from a trusted export. The digest checks integrity without authenticating origin. Retry version mismatches in the recorded environment or regenerate the artifact from the original grouped data. Boosting reports point predictions and any independently fitted residual calibration. Its trees don't supply independent votes.
 
+- Add `tuning` to run a bounded Optuna search. Each outer fold constructs its own inner `GroupKFold` from the outer training rows after material, parent and rotation components have been formed. The outer labels and all calibration/test rows are unavailable to the objective. Supported model families are the random forest and the installed XGBoost, LightGBM and CatBoost adapters. Supply a small `search_space` of categorical values, `n_trials`, `inner_folds`, `seed` and optional `timeout_seconds`. `completed_trials` is a trusted replay log from an interrupted run and carries no new labels. Inspect `tuning[].best_params`, inner MAE, failed/pruned trials and `outer_labels_used=false`. The final outer-fold model is refit with the chosen parameters. This receipt reports model selection evidence and does not establish independent accuracy.
+
+```json mcp=ml_train_evaluate_predictions case=optuna-grouped-tuning
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "grouped_regression_v1",
+    "features": [{"name": "descriptor", "unit": "eV", "source": "declared descriptor"}],
+    "target": {"name": "delta_E", "unit": "eV", "source": "dft"},
+    "rows": [],
+    "model_family": "random_forest",
+    "leave_out_by": "element",
+    "seed": 7,
+    "trees": 16,
+    "tuning": {
+      "n_trials": 6,
+      "inner_folds": 2,
+      "seed": 19,
+      "search_space": {"max_depth": [3, 6], "min_samples_leaf": [1, 2]}
+    }
+  }
+}
+```
+
+- For a stopped run pass the prior `tuning` object with its `completed_trials` and a new bounded trial count. The best prior completed value remains eligible when no additional trial fits before the timeout. A missing inner group, unsupported parameter, failed trial set or symbolic family returns a blocking diagnostic. Change an outer test label and rerun to confirm the tuning receipt and selected parameters remain unchanged before using the final blind-test metrics.
+
+- `model_family="sisso"` is currently rejected with `symbolic_regression_requires_external_workflow:sisso`. The main environment has no SISSO or SISSO++ executable or importable package, so the MCP does not silently substitute PySR or claim a SISSO result. Use the configured offline PySR path when an expression search is needed, or provide a separately installed, version-pinned SISSO implementation before adding a native adapter. A future adapter must bind operator set, dimensional constraints, descriptor count, seed, runtime version and an independent expression re-evaluation before export.
+
 ```json mcp=ml_train_evaluate_predictions case=boosted-matrix
 {
   "project_root": "<project_root>",

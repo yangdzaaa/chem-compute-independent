@@ -14,6 +14,7 @@ from chem_compute_ml.grouped_regression import (
     LabelEvidence,
     ModelFamily,
     SymbolicOptions,
+    TuningOptions,
     _Record,
 )
 from chem_compute_ml.regression_acquisition import AcquisitionFeedback, bind_feedback
@@ -100,6 +101,7 @@ class MatrixRegression(_Record):
     )
     symbolic: SymbolicOptions | None = Field(default=None, exclude_if=lambda value: value is None)
     export_bayesian_reference: bool = Field(default=False, exclude_if=lambda value: not value)
+    tuning: TuningOptions | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class StudyRegression(MatrixRegression):

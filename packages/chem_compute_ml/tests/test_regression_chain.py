@@ -369,6 +369,84 @@ def test_optional_model_backends_fail_closed_when_uninstalled(call, family, monk
     assert f"model_family_unavailable:{family}" in result["message"]
 
 
+def test_optuna_tuning_is_inner_grouped_and_blind_to_outer_labels(call):
+    pytest.importorskip("optuna", exc_type=ImportError)
+    request = training()
+    request["tuning"] = dict(
+        n_trials=4,
+        inner_folds=2,
+        seed=19,
+        search_space={"max_depth": [3, 6], "min_samples_leaf": [1, 2]},
+    )
+    tuned = call(request)["receipt"]
+    assert len(tuned["tuning"]) >= 2
+    for report in tuned["tuning"]:
+        assert report["outer_labels_used"] is False
+        assert report["inner_folds"] == 2
+        assert report["trial_count"] <= 4
+        assert report["best_params"]["max_depth"] in (3, 6)
+        assert report["best_params"]["min_samples_leaf"] in (1, 2)
+        assert report["objective"] == "mean inner-group MAE"
+    changed = deepcopy(request)
+    for row in changed["labels"]:
+        if row["split"] == "test":
+            row["label"] += 10000
+    changed_receipt = call(changed)["receipt"]
+    assert [item["best_params"] for item in changed_receipt["tuning"]] == [
+        item["best_params"] for item in tuned["tuning"]
+    ]
+    assert [item["best_value"] for item in changed_receipt["tuning"]] == [
+        item["best_value"] for item in tuned["tuning"]
+    ]
+    resumed = deepcopy(request)
+    resumed["tuning"]["n_trials"] = 1
+    resumed["tuning"]["timeout_seconds"] = 0.0001
+    resumed["tuning"]["completed_trials"] = tuned["tuning"][0]["completed_trials"]
+    resumed_receipt = call(resumed)["receipt"]
+    assert resumed_receipt["tuning"][0]["best_value"] == tuned["tuning"][0]["best_value"]
+    invalid = deepcopy(request)
+    invalid["tuning"]["search_space"] = {"n_estimators": [2, 4]}
+    assert "tuning_unknown_search_parameter" in call(invalid)["message"]
+    symbolic = deepcopy(request)
+    symbolic["model_family"] = "pysr"
+    symbolic["symbolic"] = {"operators": ["+"], "iterations": 1, "max_complexity": 4}
+    assert "tuning_requires_numeric_model_family" in call(symbolic)["message"]
+
+
+@pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
+def test_optuna_tuning_reuses_boosted_backend(call, family):
+    pytest.importorskip(family, exc_type=ImportError)
+    request = dict(
+        operation="grouped_regression_v1",
+        features=[dict(name="descriptor", unit="eV", source="fixture")],
+        target=dict(name="response", unit="eV", source="fixture"),
+        seed=11,
+        folds=3,
+        rows=[
+            dict(
+                sample_id=f"r{i}", values=[float(i)], label=float(2 * i + i % 2),
+                material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"p{i}",
+            )
+            for i in range(12)
+        ],
+    )
+    request.update(
+        model_family=family,
+        tuning=dict(
+            n_trials=2, inner_folds=2, seed=23,
+            search_space={"learning_rate": [0.03, 0.1]}
+            if family != "catboost" else {"depth": [4, 6]},
+        ),
+        export_model=True,
+    )
+    receipt = call(request)["receipt"]
+    assert receipt["tuning"]
+    assert receipt["artifact"]["tuning"] == receipt["tuning"]
+    assert receipt["model_family"] == family
+    assert receipt["reload"]["identical_predictions"]
+    assert all(report["outer_labels_used"] is False for report in receipt["tuning"])
+
+
 @pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
 def test_boosted_backends_use_same_matrix_split_and_calibration(call, family):
     pytest.importorskip(family, exc_type=ImportError)
@@ -430,6 +508,54 @@ def test_symbolic_regression_does_not_bootstrap_a_runtime(call, family, monkeypa
     monkeypatch.setitem(sys.modules, "pysr", None)
     result = call(dict(training(), model_family=family, export_model=False))
     assert f"symbolic_regression_requires_external_workflow:{family}" in result["message"]
+
+
+def test_optuna_skill_example_through_source_stdio(tmp_path, monkeypatch):
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "ml_train_evaluate_predictions"
+    example = skill_example("chem-ml-real-compute-runbook", tool, case="optuna-grouped-tuning")
+    request = example["request"]
+    request["export_model"] = True
+    request["rows"] = [
+        dict(
+            sample_id=f"r{i}", values=[float(i)], label=float(2 * i + i % 2),
+            material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"p{i}",
+            source_sha256=hashlib.sha256(f"r{i}".encode()).hexdigest(),
+            task_id=f"task-{i}", element="Fe" if i < 6 else "Ni", species="O",
+        )
+        for i in range(12)
+    ]
+    source = start_mcp_server(
+        "compute", env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        }
+    )
+    sequence = count(2)
+    try:
+        initialize_mcp(source)
+        assert "ml-train" in call_mcp_tool(
+            source, "chem_compute_list_servers", {"compact": True}, next(sequence)
+        )["servers"]
+        schema = call_mcp_tool(source, "chem_compute_list_tools", {
+            "server": "ml-train", "tool": tool, "detail": "full",
+        }, next(sequence))
+        assert "TuningOptions" in schema["tools"][0]["inputSchema"]["$defs"]
+        response = call_mcp_tool(source, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": tool,
+            "arguments": {"project_root": str(tmp_path), "request": request},
+        }, next(sequence))["result"]
+        assert response["status"] == "ok", response
+        receipt = response["receipt"]
+        assert receipt["tuning"][0]["outer_labels_used"] is False
+        assert receipt["artifact"]["tuning"] == receipt["tuning"]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
 
 
 @pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
