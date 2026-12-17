@@ -3,11 +3,12 @@
 import hashlib
 import json
 from collections import defaultdict
-from math import isfinite
+from math import isfinite, sqrt
 from random import Random
-from statistics import mean
+from statistics import mean, variance
 
 from .result_cost import (
+    _cost_bounds,
     _decision,
     _outcomes,
     _stats,
@@ -41,23 +42,29 @@ METRICS = (
 )
 
 
-def _paired_delta(pairs, field):
+def _pair_difference(a, b, field):
+    x, y = a.get(field), b.get(field)
+    if (
+        (field == "wall_s" and a.get("wall_s_basis") != b.get("wall_s_basis"))
+        or x is None
+        or y is None
+    ):
+        return None
+    if field in ("accepted", "identity_retained") and (type(x) is not bool or type(y) is not bool):
+        raise ValueError("expected_boolean_outcome")
+    if not isfinite(x) or not isfinite(y):
+        raise ValueError("nonfinite_pair")
+    return float(y) - float(x)
+
+
+def _paired_delta(pairs, field, parent_units):
     from scipy.stats import t
 
     groups = defaultdict(list)
     for a, b in pairs:
-        x, y = a.get(field), b.get(field)
-        if field == "wall_s" and a.get("wall_s_basis") != b.get("wall_s_basis"):
-            continue
-        if x is None or y is None:
-            continue
-        if field in ("accepted", "identity_retained") and (
-            type(x) is not bool or type(y) is not bool
-        ):
-            raise ValueError("expected_boolean_outcome")
-        if not isfinite(x) or not isfinite(y):
-            raise ValueError("nonfinite_pair")
-        groups[a["parent_id"]].append(float(y) - float(x))
+        difference = _pair_difference(a, b, field)
+        if difference is not None:
+            groups[parent_units[a["parent_id"]]].append(difference)
     values = [mean(v) for v in groups.values()]
     interval = None
     if len(values) > 1:
@@ -73,12 +80,54 @@ def _paired_delta(pairs, field):
     }
 
 
+def _sampled_delta(pairs, field, strata):
+    """Finite-roster mean and SRSWOR standard error, distinct from a parent mean."""
+    values = defaultdict(list)
+    for direct, alternative in pairs:
+        value = _pair_difference(direct, alternative, field)
+        if value is not None:
+            key = tuple(direct[k] for k in ("metal", "facet", "adsorbate"))
+            values[key].append(value)
+    population = sum(total for total, _ in strata.values())
+    complete = all(len(values[key]) == drawn for key, (_, drawn) in strata.items())
+    mean_delta = None
+    standard_error = None
+    if complete and population:
+        mean_delta = (
+            sum(total * mean(values[key]) for key, (total, _) in strata.items()) / population
+        )
+        if all(drawn > 1 or drawn == total for total, drawn in strata.values()):
+            standard_error = (
+                sqrt(
+                    sum(
+                        total**2 * (1 - drawn / total) * variance(values[key]) / drawn
+                        for key, (total, drawn) in strata.items()
+                        if drawn < total
+                    )
+                )
+                / population
+            )
+    return dict(
+        population=population,
+        observed_pairs=sum(map(len, values.values())),
+        delta=mean_delta,
+        standard_error=standard_error,
+    )
+
+
 def _arm_summary(rows, closed):
     accepted = _outcomes([r.get("accepted") for r in rows], closed)
     identity = _outcomes([r.get("identity_retained") for r in rows], closed)
     costs = _stats(rows, "dft_core_hours")
-    observed = _stats([r for r in rows if r.get("dft_core_hours") is None], "observed_core_hours")
-    minimum = (costs["sum"] or 0) + (observed["sum"] or 0)
+    observed = _stats(
+        [
+            r
+            for r in rows
+            if r.get("dft_core_hours") is None and r.get("dft_core_hours_lower") is None
+        ],
+        "observed_core_hours",
+    )
+    minimum = _cost_bounds(rows, "dft_core_hours", False)[0] + (observed["sum"] or 0)
     results = [r.get("result_id") for r in rows if r.get("accepted") is True]
     unique = len(set(results)) if all(results) else None
     return {
@@ -118,7 +167,10 @@ def _join_tasks(plan, tasks):
         for i, row in enumerate(group, 1):
             if (
                 row["attempt"] != i
-                or any(row.get(k) != last.get(k) for k in (*MATCH, "hardware", "system_id"))
+                or any(
+                    row.get(k) != last.get(k)
+                    for k in (*MATCH, "hardware", "system_id", "rotation_group")
+                )
                 or (row is not last and _decision(row) is None)
             ):
                 raise ValueError("unmatched_or_incomplete_attempt_history")
@@ -138,6 +190,9 @@ def _join_tasks(plan, tasks):
             if field == "dft_core_hours" and (values["unknown"] or result["accepted"] is None):
                 result["observed_core_hours"] = values["sum"]
                 result.pop(field)
+                lower = _cost_bounds(group, field, False)[0]
+                if lower or any(row.get(field + "_lower") is not None for row in group):
+                    result[field + "_lower"] = lower
         if any(
             {"execution_started_s", "execution_stopped_s", "execution_skipped"} & row.keys()
             for row in group
@@ -165,30 +220,55 @@ def evaluate_pairs(plan, tasks=()):
         raise ValueError("invalid_reliability_limits")
     held = set(plan["holdout_metals"])
     splits = {}
+    parent_by_origin = {}
+    parent_units = {}
+
+    def parent_unit(parent):
+        while parent in parent_units:
+            representative = parent_units[parent]
+            parent_units[parent] = parent_units.get(representative, representative)
+            parent = parent_units[parent]
+        return parent
+
     selected = {}
     strata = defaultdict(list)
     for row in plan["origins"]:
         if not all(row.get(k) for k in (*MATCH, "pair_id")):
             raise ValueError("incomplete_matching_fields")
         split = "test" if row["metal"] in held else "development"
-        for group in (("parent", row["parent_id"]), ("geometry", row["initial_hash"])):
+        isolation = [("parent", row["parent_id"]), ("geometry", row["initial_hash"])]
+        if "rotation_group" in row:
+            rotation = row["rotation_group"]
+            if not isinstance(rotation, str) or not rotation.strip():
+                raise ValueError("invalid_rotation_group")
+            isolation.append(("rotation_group", rotation))
+        for group in isolation:
             if splits.setdefault(group, split) != split:
                 raise ValueError("parent_or_geometry_leakage")
+            other = parent_by_origin.setdefault(group, row["parent_id"])
+            left, right = sorted((parent_unit(row["parent_id"]), parent_unit(other)))
+            if left != right:
+                parent_units[right] = left
         if row["pair_id"] in selected:
             raise ValueError("duplicate_pair_id")
         selected[row["pair_id"]] = {**row, "split": split}
         strata[(row["metal"], row["facet"], row["adsorbate"])].append(row["pair_id"])
+    sample = {}
     if "per_stratum" in plan:
         budget = plan["per_stratum"]
         if type(budget) is not int or budget < 1:
             raise ValueError("invalid_stratum_budget")
         rng = Random(plan["seed"])
-        ids = [
-            i
-            for k in sorted(strata)
-            for i in rng.sample(sorted(strata[k]), min(budget, len(strata[k])))
-        ]
-        selected = {i: selected[i] for i in ids}
+        draws = {
+            key: rng.sample(sorted(strata[key]), min(budget, len(strata[key])))
+            for key in sorted(strata)
+        }
+        sample = {key: (len(strata[key]), len(ids)) for key, ids in draws.items()}
+        selected = {
+            i: dict(selected[i], inclusion_probability=sample[key][1] / sample[key][0])
+            for key, ids in draws.items()
+            for i in ids
+        }
     runs = {}
     hardware = {}
     for run in plan.get("runs", []):
@@ -197,7 +277,9 @@ def evaluate_pairs(plan, tasks=()):
         if arm not in ("A", "B", "C") or pid not in selected or (pid, arm) in runs:
             raise ValueError("unknown_or_duplicate_pair_arm")
         origin = selected[pid]
-        if any(run.get(k) != origin[k] for k in MATCH):
+        if any(run.get(k) != origin[k] for k in MATCH) or (
+            run.get("rotation_group", origin.get("rotation_group")) != origin.get("rotation_group")
+        ):
             raise ValueError("unmatched_pair")
         if run.get("state") or run.get("dft_core_hours") is not None:
             hw = run.get("hardware")
@@ -239,7 +321,10 @@ def evaluate_pairs(plan, tasks=()):
             if run["accepted"] is None and "dft_core_hours" in run:
                 run["observed_core_hours"] = run.pop("dft_core_hours")
         runs[pid, arm] = run
+    if not plan.get("from_tasks"):
+        check_distinct_allocations(runs.values())
     groups = defaultdict(list)
+    units = {row["parent_id"]: parent_unit(row["parent_id"]) for row in selected.values()}
     for pid, r in selected.items():
         groups[r["split"], r["metal"], r["facet"], r["adsorbate"]].append(pid)
         groups[r["split"], None, None, None].append(pid)
@@ -253,7 +338,17 @@ def evaluate_pairs(plan, tasks=()):
             pairs = [
                 (runs[i, "A"], runs[i, arm]) for i in ids if (i, "A") in runs and (i, arm) in runs
             ]
-            metrics = {k: _paired_delta(pairs, k) for k in METRICS}
+            metrics = {k: _paired_delta(pairs, k, units) for k in METRICS}
+            population_complete = True
+            if sample:
+                group_strata = {
+                    (selected[i]["metal"], selected[i]["facet"], selected[i]["adsorbate"])
+                    for i in ids
+                }
+                group_sample = {key: sample[key] for key in sorted(group_strata)}
+                population_complete = all(total == drawn for total, drawn in group_sample.values())
+                for field in METRICS:
+                    metrics[field]["finite_roster"] = _sampled_delta(pairs, field, group_sample)
             limits = plan.get("limits", {})
             decision = "insufficient_evidence"
             direct_cost = summaries["A"]["dft_core_hours_per_unique_valid"]
@@ -261,6 +356,7 @@ def evaluate_pairs(plan, tasks=()):
             if (
                 split == "test"
                 and plan.get("closed", True)
+                and population_complete
                 and all(
                     k in limits
                     for k in (
@@ -349,6 +445,9 @@ def evaluate_pairs(plan, tasks=()):
         "comparisons": comparisons,
         "runs": list(runs.values()),
         "missing": [[i, k] for i in selected for k in "ABC" if (i, k) not in runs],
-        "interval_assumption": "independent parent means, Student t, descriptive for small groups",
+        "interval_assumption": (
+            "independent parent means, merging parents linked by geometry or rotation group; "
+            "Student t, descriptive for small groups"
+        ),
         "execution_performed": False,
     }

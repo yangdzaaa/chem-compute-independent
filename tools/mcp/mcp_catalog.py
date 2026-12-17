@@ -1460,7 +1460,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                             "type": "array", "items": {"type": "object"},
                             "description": (
                                 "id, stages, currency, optional window_complete, report_execution "
-                                "and evidence-backed upper_bounds."
+                                "and evidence-backed upper_bounds for elapsed_s, fee, dft_core_hours, "
+                                "mlip_cpu_hours, gpu_hours, queue_s, transfer_s and human_s."
                             ),
                         },
                         "focus_system_ids": {
@@ -1498,7 +1499,15 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                                 },
                                 "change_limit": {"type": "integer", "minimum": 1, "maximum": 500},
                                 "change_cursor": {"type": "string"},
-                                "snapshot_metadata": {"type": "object"},
+                                "snapshot_metadata": {
+                                    "type": "object",
+                                    "description": "Update observation metadata without rereading accounting records.",
+                                    "properties": {
+                                        "snapshot_observed_s": {"type": ["number", "null"], "minimum": 0},
+                                        "snapshot_error": {"type": ["string", "null"]},
+                                    },
+                                    "additionalProperties": False,
+                                },
                                 "changes": {
                                     "type": "array",
                                     "items": {
@@ -1554,7 +1563,33 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                     },
                 },
                 "validation": {"type": "object", "description": "frames: candidate_id, ml, dft, zero-based atom_map, geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom, groups. calibration: edges, holdout_metals, group, optional rule_id, max_component_rmse and min_parents. screens: composition, model_version, dft_settings_hash, k, degeneracy_ev, validity_rule, candidates. For stratified_srswor sampling, optional draw: seed, rejected_per_stratum."},
-                "paired": {"type": "object", "description": "origins, holdout_metals, optional per_stratum and seed, matched runs A/B/C, limits. Runs accept project analysis_receipt and scheduler_receipt as in efficiency. Supply result_id for accepted runs to compare cost per unique result. See MCP_USAGE."},
+                "paired": {
+                    "type": "object",
+                    "description": (
+                        "Match A/B/C by source geometry, parent, method and hardware. Keep "
+                        "optional origin rotation_group within one holdout split. With per_stratum "
+                        "and seed, finite_roster compares sampled metal/facet/adsorbate strata "
+                        "using their population sizes. Supply result_id for accepted runs."
+                    ),
+                    "properties": {
+                        "origins": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"rotation_group": {"type": "string", "minLength": 1}},
+                            },
+                        },
+                        "runs": {"type": "array", "items": {"type": "object"}},
+                        "holdout_metals": {"type": "array", "items": {"type": "string"}},
+                        "per_stratum": {"type": "integer", "minimum": 1},
+                        "seed": {"type": "integer"},
+                        "from_tasks": {"type": "boolean"},
+                        "closed": {"type": "boolean"},
+                        "limits": {"type": "object"},
+                        "paired": {"type": "object"},
+                        "paired_sha256": {"type": "string"},
+                    },
+                },
             }),
             handler=_handlers['chem_compute_campaign_evidence_matrix'],
         ),

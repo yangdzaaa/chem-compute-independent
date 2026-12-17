@@ -128,6 +128,14 @@ def test_local_no3rr_campaign_replay_stdio(tmp_path, monkeypatch):
         assert len({(group["metal"], group["facet"]) for group in report["groups"]}) == 83
         assert len({group["adsorbate"] for group in report["groups"]}) == 13
         assert report["dft_core_hours"] == dict(n=0, unknown=1079, sum=None, mean=None)
+        assert report["evidence_coverage"] == dict(
+            submitted_receipts=1079,
+            scheduler_snapshots=1079,
+            allocation_receipts=0,
+            final_core_hour_receipts=0,
+            final_gpu_hour_receipts=0,
+            resolved_scientific_reviews=0,
+        )
         assert (
             report["current_status"]
             is report["matched_arm_pairs"]
@@ -267,6 +275,14 @@ def test_history_conflicts_retries_and_cost_coverage():
     history["allocations"][1]["WorkDir"] = "/wrong/" + rel
     assert run()["reason"] == "scheduler_receipt_mismatch"
     history["allocations"][1]["WorkDir"] = abs_path
+    for allocation in history["allocations"]:
+        allocation.update(target="scheduler-a", SLUID="same-proven-epoch")
+    assert run()["reason"] == "scheduler_allocation_epoch_reused_across_jobs"
+    history["allocations"][1]["SLUID"] = "independent-epoch"
+    assert run()["efficiency"]["history"] == observed | {
+        "details": observed["details"]
+        | {"1": observed["details"]["1"] | {"allocation": history["allocations"][0]}}
+    }
     history["inputs"][0]["observed_hashes"] = {"POSCAR": "b" * 64}
     assert run()["reason"] == "historical_input_hash_mismatch"
     history["inputs"][0]["observed_hashes"]["POSCAR"] = "a" * 64
@@ -402,6 +418,21 @@ def test_history_10000_stdio_parallel_replay(tmp_path, monkeypatch):
     )["efficiency"]["history"]
     assert next_change["changed_records"] == {"allocations": ["733"]}
     assert next_change["next_change_cursor"] is None
+    before_metadata = perf_counter()
+    refreshed = replay(
+        dict(
+            snapshot_ref=revised["snapshot_ref"],
+            compare_to_ref=revised["snapshot_ref"],
+            group_limit=0,
+            snapshot_metadata={"snapshot_error": "archived refresh unavailable"},
+        )
+    )["efficiency"]["history"]
+    metadata_s = perf_counter() - before_metadata
+    assert refreshed["dft_core_hours"] == revised["dft_core_hours"]
+    assert refreshed["evidence_coverage"] == revised["evidence_coverage"]
+    assert refreshed["changed_record_count"] == 0 and refreshed["metadata_changed"]
+    assert refreshed["snapshot_io"]["read_bytes"] < revised["snapshot_io"]["read_bytes"] / 5
+    assert refreshed["snapshot_io"]["written_bytes"] < revised["snapshot_io"]["written_bytes"]
     print(
         "history-10000",
         {
@@ -413,6 +444,8 @@ def test_history_10000_stdio_parallel_replay(tmp_path, monkeypatch):
             "storage_publish": saved["snapshot_io"],
             "storage_page": page["snapshot_io"],
             "storage_delta": revised["snapshot_io"],
+            "metadata_seconds": round(metadata_s, 3),
+            "storage_metadata": refreshed["snapshot_io"],
         },
     )
 
@@ -445,6 +478,8 @@ def test_saved_history_pages_delta_and_recovery(tmp_path, monkeypatch):
     assert evidence["details"]["12"] == base["details"]["12"]
     assert evidence["snapshot_io"]["written_bytes"] == 0
     assert evidence["report_boundary"]["scientific_claim_release"] is False
+    assert evidence["report_boundary"]["details_requested"] == ["12"]
+    assert evidence["report_boundary"]["details_returned"] == 1
     filtered = run(dict(snapshot_ref=ref, group_filter={"metal": "Cu"}))["efficiency"]["history"]
     assert filtered["matching_group_count"] == 1 and filtered["group_count"] == 2
     assert filtered["groups"][0]["metal"] == "Cu" and filtered["receipts"] == 2
