@@ -607,7 +607,7 @@ def bond_component(directory, component, before, context, stamps, cache):
         unchanged(stamps[:2])
         return json.dumps(parsed, allow_nan=False)
 
-    quality = json.loads(cache.get(["lobster_quality.v1", str(log), before[log.name]], read_quality))
+    quality = json.loads(cache.get(["lobster_quality.v1", str(log), before[log.name]], read_quality, count=False))
     parsed = json.loads(cache.get([
         "lobster_curves.v6", str(directory), component, before[curve.name], before[listing.name],
         curve.name, listing.name, labels,
