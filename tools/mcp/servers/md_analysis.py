@@ -455,7 +455,10 @@ def tools() -> list[ToolSpec]:
                 "equilibration_start_indices": {
                     "type": "array", "items": {"type": "integer", "minimum": 0},
                 },
-                "minimum_sampled_overlap": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                "minimum_sampled_overlap": {
+                    "type": "number", "minimum": 0, "exclusiveMaximum": 1,
+                    "description": "MBAR sampled windows must be connected by paths of bidirectional overlaps above this cutoff. Unsampled targets cannot bridge gaps.",
+                },
                 "include_sample_indices": {"type": "boolean"},
                 **refs,
             }, required=["temperature_k"]) | {"oneOf": [

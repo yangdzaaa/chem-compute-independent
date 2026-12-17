@@ -411,7 +411,21 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。每个窗口显�
 ```
 
 `method=mbar` 使用同温的无量纲约化势。前 K 行为采样态，列按 `sample_counts` 的状态顺序分组。可追加零自采样目标态，例如无偏态。可指定各态的 `equilibration_start_indices`，也可传与原始列一一对应的 `decorrelation_observables`。查询 `selected_input_column_indices` 时设置 `include_sample_indices=true`。权重有效量用于检查目标态的样本权重是否集中，时间序列有效量用于诊断相关性。PyMBAR 的协方差误差以保留样本近似独立为前提。若采样态在指定重叠阈值下失联，检查相邻态证据、补采样再计算。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/4.0.3/mbar.html)
-`overlap_diagnostics.identifiability=numerically_disconnected` 表示最小样本态重叠已到浮点数值底，输出被阻断。即使显式设置 `minimum_sampled_overlap`，也只改变诊断阈值，不能恢复不可辨识的自由能。此时补充平衡的中间 lambda 窗，再查看重叠图和有效样本。`disconnected_at_requested_threshold` 表示按用户指定阈值断开，保留最小重叠和阈值供复核。`weak_overlap` 表示仍可数值求解但重叠低于单态样本量的经验参考，结果仍标记为未评估。
+用 PyMBAR 重叠矩阵检查采样窗口能否通过中间窗口连通。每条边取两个方向概率的较小值，必须高于 `minimum_sampled_overlap` 和浮点数值底。零采样目标态不参与连通判断。下面的对称双势阱算例中，首尾没有显著直接重叠，中间态覆盖两端，首尾自由能差为零。
+
+```json mcp=md_analysis_free_energy case=mbar_bridge
+{
+  "method": "mbar", "temperature_k": 300, "minimum_sampled_overlap": 0.1,
+  "sample_counts": [4, 8, 4],
+  "reduced_potentials": [
+    [0,0,0,0,0,0,0,0,80,80,80,80,80,80,80,80],
+    [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+    [80,80,80,80,80,80,80,80,0,0,0,0,0,0,0,0]
+  ]
+}
+```
+
+阻断时读取 `result.identifiability.status`。若为 `numerically_disconnected` 或 `disconnected_at_requested_threshold`，检查窗口间的断点并补采样。成功时若 `overlap_diagnostics.identifiability=weak_overlap`，说明按最大保留样本数的倒数这一经验参考检查时网络断开。应复核有效样本和误差，连通本身不能证明采样收敛。
 
 ```json mcp=md_analysis_free_energy case=mbar_targets
 {

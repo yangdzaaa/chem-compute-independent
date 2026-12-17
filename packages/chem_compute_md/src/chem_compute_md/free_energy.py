@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 from scipy.optimize import brentq
+from scipy.sparse.csgraph import connected_components
 from scipy.special import expit, logsumexp
 
 R_KJ_MOL_K = 0.00831446261815324
@@ -484,52 +485,36 @@ def mbar_delta(spec):
     min_pair_overlap = float(upper.min()) if len(upper) else 1.0
     numerical_floor = np.finfo(float).eps * max(1, len(counts))
     weak_reference = 1 / float(max(selected_counts))
-    if threshold > 0 and min_pair_overlap <= threshold:
-        diagnostic = dict(
-            status="disconnected_at_requested_threshold",
-            minimum_pair_overlap=min_pair_overlap,
-            requested_threshold=threshold,
-            sampled_state_count=len(counts),
-            suggestion="Add equilibrated intermediate windows or lower the diagnostic threshold only when independent overlap evidence supports it.",
-        )
+    # PyMBAR O[i,j] describes direct overlap. Distant lambda windows may be
+    # linked only through intermediate sampled states. Targets cannot bridge.
+    def connected(cutoff):
+        return connected_components(
+            pair_overlap > cutoff, directed=False, return_labels=False
+        ) == 1
+
+    if threshold > 0 and not connected(threshold):
         raise FreeEnergyIdentifiabilityError(
             "MBAR sampled states are disconnected at the supplied overlap threshold",
-            diagnostic,
+            dict(
+                status="disconnected_at_requested_threshold",
+                minimum_pair_overlap=min_pair_overlap,
+                requested_threshold=threshold,
+                sampled_state_count=len(counts),
+                suggestion="Check adjacent windows and add equilibrated intermediate lambda windows.",
+            ),
         )
-    if min_pair_overlap <= numerical_floor:
-        diagnostic = dict(
-            status="numerically_disconnected",
-            minimum_pair_overlap=min_pair_overlap,
-            numerical_floor=numerical_floor,
-            sampled_state_count=len(counts),
-            suggestion="Add one or more equilibrated intermediate lambda windows and rerun overlap diagnostics before interpreting MBAR.",
-        )
+    if not connected(numerical_floor):
         raise FreeEnergyIdentifiabilityError(
-            "MBAR sampled states are numerically disconnected: "
-            f"minimum pair overlap {min_pair_overlap:.3e} is at the "
-            f"floating-point floor {numerical_floor:.3e}; add an intermediate window",
-            diagnostic,
+            "MBAR sampled states are numerically disconnected at the floating-point floor",
+            dict(
+                status="numerically_disconnected",
+                minimum_pair_overlap=min_pair_overlap,
+                numerical_floor=numerical_floor,
+                sampled_state_count=len(counts),
+                suggestion="Add equilibrated intermediate lambda windows and rerun overlap diagnostics.",
+            ),
         )
-    identifiability = "weak_overlap" if min_pair_overlap < weak_reference else "connected"
-    reachable = np.arange(len(counts)) == 0
-    edges = np.minimum(sampled_overlap, sampled_overlap.T) > threshold
-    while True:
-        expanded = reachable | edges[reachable].any(axis=0)
-        if np.array_equal(expanded, reachable):
-            break
-        reachable = expanded
-    if not reachable.all():
-        diagnostic = dict(
-            status="disconnected_at_requested_threshold",
-            minimum_pair_overlap=min_pair_overlap,
-            requested_threshold=threshold,
-            sampled_state_count=len(counts),
-            suggestion="Add equilibrated intermediate windows or lower the diagnostic threshold only when independent overlap evidence supports it.",
-        )
-        raise FreeEnergyIdentifiabilityError(
-            "MBAR sampled states are disconnected at the supplied overlap threshold",
-            diagnostic,
-        )
+    identifiability = "connected" if connected(weak_reference) else "weak_overlap"
     delta = model.compute_free_energy_differences(compute_uncertainty=True)
     if not (np.isfinite(delta["Delta_f"]).all() and np.isfinite(delta["dDelta_f"]).all()):
         raise ValueError("MBAR returned nonfinite free-energy differences or uncertainties")
@@ -544,7 +529,7 @@ def mbar_delta(spec):
             numerical_floor=numerical_floor,
             weak_overlap_reference=weak_reference,
             identifiability=identifiability,
-            connected_at_requested_threshold=bool(reachable.all()),
+            connected_at_requested_threshold=True,
         ),
         sampled_overlap_threshold=threshold,
         state_sampling=sampling,

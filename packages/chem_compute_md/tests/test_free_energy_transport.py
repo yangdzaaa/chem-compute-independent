@@ -166,6 +166,26 @@ def test_ti_equal_duration_blocks_weight_irregular_samples():
     assert uncertainty["ci95_kj_mol"][0] < result["delta_kj_mol"]
 
 
+def test_mbar_identifies_endpoints_through_an_intermediate_window():
+    from chem_compute_md.free_energy import FreeEnergyIdentifiabilityError, mbar_delta
+
+    # Two equal-volume basins. State 1 samples both, states 0 and 2 one each.
+    spec = dict(
+        temperature_k=300,
+        reduced_potentials=[[0] * 8 + [80] * 8, [0] * 16, [80] * 8 + [0] * 8],
+        sample_counts=[4, 8, 4],
+    )
+    for threshold in (0, 0.1):
+        result = mbar_delta(dict(spec, minimum_sampled_overlap=threshold))
+        assert result["overlap"][0][2] < np.finfo(float).eps
+        assert result["overlap_diagnostics"]["identifiability"] == "connected"
+        assert result["free_energy_differences_kj_mol"][0][2] == pytest.approx(0)
+        assert result["uncertainty_kj_mol"][0][2] > 0
+    with pytest.raises(FreeEnergyIdentifiabilityError) as exc:
+        mbar_delta(dict(spec, minimum_sampled_overlap=0.3))
+    assert exc.value.diagnostic["status"] == "disconnected_at_requested_threshold"
+
+
 def test_mbar_tracks_decorrelated_columns_and_checks_sampled_overlap():
     from chem_compute_md.free_energy import R_KJ_MOL_K, mbar_delta
     from pymbar import MBAR
@@ -814,6 +834,9 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
             mbar = await call(free_tool, skill_example(skill, free_tool, case="mbar_targets"))
             assert mbar["target_state_indices"] == [2, 3]
             assert mbar["selected_input_column_indices"] == [[1, 2, 3], [5, 6, 7]]
+            bridged = await call(free_tool, skill_example(skill, free_tool, case="mbar_bridge"))
+            assert bridged["overlap_diagnostics"]["identifiability"] == "connected"
+            assert bridged["free_energy_differences_kj_mol"][0][2] == pytest.approx(0)
             disconnected = skill_example(skill, free_tool, case="mbar_targets")
             disconnected["reduced_potentials"] = [
                 [0, 0, 0, 0, 50, 50, 50, 50],
