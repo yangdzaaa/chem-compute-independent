@@ -9,7 +9,7 @@ from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
     electrochemical_reservoir_corrections,
 )
-from pydantic import Field
+from pydantic import Field, model_validator
 from scipy.constants import Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
@@ -30,6 +30,31 @@ class Conditions(Input):
     potential_reference_v: float
     transfer_coefficients: dict[Name, Annotated[float, Field(ge=0, le=1)]] = Field(min_length=1)
 
+    @model_validator(mode="after")
+    def validate_ranges_and_references(self):
+        for label, bounds, value in (
+            ("potential", self.potential_range_v, self.potential_v),
+            ("pH", self.ph_range, self.ph),
+        ):
+            if bounds is not None and (
+                not all(math.isfinite(item) for item in bounds)
+                or bounds[0] > bounds[1]
+                or not bounds[0] <= value <= bounds[1]
+            ):
+                raise ValueError(f"{label}_range_requires_finite_ordered_bounds_containing_value")
+        if not all(
+            math.isfinite(value)
+            for value in (
+                self.temperature_k,
+                self.ph,
+                self.ph_reference,
+                self.potential_v,
+                self.potential_reference_v,
+            )
+        ):
+            raise ValueError("CHE_requires_finite_condition_values")
+        return self
+
 
 class PotentialPoint(Input):
     potential_v: float
@@ -48,6 +73,19 @@ class PotentialResponse(Input):
     reference_state: Name
     points: list[PotentialPoint] = Field(min_length=2, max_length=64)
     require_verified_constant_potential: bool = False
+
+    @model_validator(mode="after")
+    def validate_grid_values(self):
+        values = [self.potential_v, self.reference_potential_v, self.temperature_k]
+        values.extend(point.potential_v for point in self.points)
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("potential_response_requires_finite_grid_values")
+        potentials = [point.potential_v for point in self.points]
+        if potentials != sorted(set(potentials)):
+            raise ValueError("potential_response_grid_requires_strictly_increasing_potentials")
+        if self.reference_potential_v not in potentials:
+            raise ValueError("potential_response_reference_missing_from_grid")
+        return self
 
 
 def potential_response(data):
