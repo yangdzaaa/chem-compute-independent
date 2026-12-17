@@ -34,6 +34,7 @@ _VERSION = re.compile(r"Program PWSCF\s+v[.\s]*([^\s]+)")
 _ENERGY = re.compile(r"^\s*!\s+total energy\s*=\s*\S+\s+Ry\b")
 _FORCE = re.compile(r"^\s*atom\s+(\d+)\s+type\s+(\d+)\s+force\s*=")
 _SMEARING = re.compile(r"^\s*smearing contrib\.", flags=re.I)
+_TEMPERATURE = re.compile(r"^\s*temperature\s*=\s*(\S+)\s*K\s*$", flags=re.I)
 _RESULT_BLOCKS = ("Forces acting on atoms", "total   stress")
 
 
@@ -100,6 +101,19 @@ def _status(lines):
     return signals[-1] if signals else "unknown"
 
 
+def _temperature(lines):
+    values = [
+        float(match[1].replace("D", "E").replace("d", "e"))
+        for line in lines
+        if (match := _TEMPERATURE.match(line))
+    ]
+    if len(values) > 1:
+        raise ValueError("PWscf output has multiple thermostat temperatures for one geometry")
+    if values and (not math.isfinite(values[0]) or values[0] < 0):
+        raise ValueError("PWscf output has an invalid thermostat temperature")
+    return values[0] if values else None
+
+
 def normalized_images(segment, evidence):
     """Keep QE configuration ordinals distinct from native integration steps."""
     path = segment.path
@@ -128,6 +142,7 @@ def normalized_images(segment, evidence):
         occupations = input_metadata.get("occupations")
         restarting = input_metadata.get("restart_mode") == "restart"
         bounds = list(zip(marks, [*marks[1:], len(lines)], strict=True))
+        all_bounds = bounds
         xml_steps = None
         native_status = None
         if segment.qe_xml_path is not None:
@@ -162,6 +177,15 @@ def normalized_images(segment, evidence):
         ):
             raise ValueError("stopped PWscf MD requires XML to identify the evaluated prefix")
         statuses = [_status(lines[begin:end]) for begin, end in bounds]
+        all_temperatures = [_temperature(lines[begin:end]) for begin, end in all_bounds]
+        temperatures = all_temperatures[: len(bounds)]
+        dynamic_temperatures = (
+            all_temperatures[-len(runs) :] if runs else all_temperatures
+        )
+        if declared in {"md", "vc-md"} and input_metadata.get("sampling_declarations", {}).get(
+            "ion_temperature"
+        ) not in {None, "initial"} and any(value is None for value in dynamic_temperatures):
+            raise ValueError("PWscf thermostat temperature evidence is incomplete")
         has_values = [_single_evaluation(lines[begin:end]) for begin, end in bounds]
         last_observed = max(
             (
@@ -212,6 +236,11 @@ def normalized_images(segment, evidence):
                 else "printed_configuration_ordinal_with_declared_origin_and_stride"
             ),
             native_exit_status=native_status,
+            thermostat_temperature_evidence=(
+                "stdout_ionic_temperature"
+                if any(value is not None for value in dynamic_temperatures)
+                else None
+            ),
             native_dynamics_thermo="not_bound_to_geometry_in_stdout_replay",
             job_done=complete,
         )
@@ -230,7 +259,7 @@ def normalized_images(segment, evidence):
                 )
                 precise.calc = SinglePointCalculator(precise, **atoms.calc.results)
                 atoms = precise
-            yield ordinal, atoms, statuses[ordinal], mode, basis
+            yield ordinal, atoms, statuses[ordinal], mode, basis, temperatures[ordinal]
     except (
         OSError,
         ValueError,

@@ -120,7 +120,10 @@ class PreparedInput(Parameters):
     protocol: Protocol
     continuation: Continuation | None = Field(
         default=None,
-        description="Resume a verified local CP2K or QE fixed-cell NVE checkpoint in a new run ID.",
+        description=(
+            "Resume a verified local fixed-cell CP2K or QE MD checkpoint in a new run ID. "
+            "NVE and CP2K CSVR require native integrator state. QE thermostat state is not resumable."
+        ),
     )
 
 
