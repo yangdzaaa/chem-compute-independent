@@ -1,4 +1,4 @@
-"""Exercise the source stdio router and CHGNet workflow with isolated synthetic labels."""
+"""Exercise source stdio MLP workflows with isolated synthetic labels."""
 
 from __future__ import annotations
 
@@ -19,7 +19,12 @@ import pytest
 from ase.io import read
 from chem_compute_ml.mlp_aimd import AIMD_SCHEMA, _aimd_digest
 from chem_compute_ml.mlp_fitting import GenerationTolerance, _compare_generations
-from chem_compute_ml.mlp_fitting_data import MlpGeometry, geometry_key
+from chem_compute_ml.mlp_fitting_data import (
+    MlpGeometry,
+    MlpLabeledFrame,
+    canonical_labels,
+    geometry_key,
+)
 
 from chem_compute_ml import mlp_workflow
 
@@ -2020,10 +2025,228 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     envelope = json.loads(checkpoint.read_bytes())
     if prefix == "mlp-training-":
         assert envelope["result"]["training_completed"]
+    elif prefix == "mlp-fit-step-":
+        assert envelope["operation"] == "fit_step" and envelope["update"] == 1
     else:
         assert envelope["operation"] == "fit_epoch" and envelope["epoch"] == 2
     assert not (evidence / f"mlp-fit-{envelope['request_sha256']}.json").exists()
     return checkpoint
+
+
+def test_source_stdio_sevennet_training_recovery_and_feedback(tmp_path):
+    pytest.importorskip("sevenn")
+    project = tmp_path.resolve() / "project"
+    evidence = tmp_path.resolve() / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    args = _import(
+        project, _manifest([2.23, 2.48, 2.70, 2.80, 2.59]),
+        ["train", "train", "train", "validation", "test"],
+        filename="sevennet-labels.json", stress=True,
+    )
+    asyncio.run(_sevennet_workflow(project, evidence, args))
+
+
+async def _sevennet_workflow(project, evidence, import_request):
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    server = StdioServerParameters(
+        command=sys.executable, args=[str(ROOT / "tools/mcp/chem_mcp_server.py")], cwd=ROOT,
+        env={**_environment(), "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+             "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence)},
+    )
+    reference = ROOT / ".codex/skills/chem-ml-real-compute-runbook/references/methods.md"
+    example = json.loads(reference.read_text().split(
+        "```json mcp=ml_train_mlp case=sevennet_step_checkpoint\n", 1
+    )[1].split("```", 1)[0])
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        available = await client.call_tool("chem_compute_list_servers", {"compact": True})
+        assert "ml-train" in available.structuredContent["servers"]
+        discovery = await client.call_tool("chem_compute_list_tools", {
+            "server": "ml-train", "tools": ["ml_train_mlp", "mlp_read_receipt"], "detail": "full",
+        })
+        schema = discovery.structuredContent["tools"][0]["inputSchema"]
+        assert schema["$defs"]["FitSettings"]["properties"]["backend"]["enum"] == ["chgnet", "sevennet"]
+        assert "checkpoint_every_steps" in schema["$defs"]["FitOperation"]["properties"]
+        assert "ase_labels" in schema["$defs"]["FrameSet"]["properties"]
+
+        async def call(request, *, inspect=False, **options):
+            response = await client.call_tool("chem_compute_call_tool", {
+                "server": example["server"],
+                "tool": "mlp_read_receipt" if inspect else example["tool"],
+                "arguments": {
+                    "project_root": str(project), "artifact_read_root": str(evidence),
+                    **({} if inspect else {"output_dir": str(evidence)}),
+                    "request": request, **options,
+                },
+            })
+            assert not response.isError, response
+            assert response.structuredContent["handler_executed"]
+            return response.structuredContent["result"]
+
+        imported = await call(import_request)
+        label_page = await call(
+            {"operation": "inspect", "receipt": imported["receipt"], "section": "frames"},
+            inspect=True,
+        )
+        ase_labels = _ase_partitions(project, label_page["value"]["items"])
+        fit = {**example["arguments"]["request"], "frames": {"imports": [imported["receipt"]]}}
+        from_ase = {**fit, "frames": {"ase_labels": ase_labels}}
+        assert (await call({
+            **from_ase, "frames": {"ase_labels": [{**ase_labels[0], "sha256": "a" * 64}, *ase_labels[1:]]},
+        }))["code"] == "mlp_source_digest_mismatch"
+        with_ase = await call(from_ase)
+        assert with_ase["status"] == "ok", with_ase
+        checkpoint = await _kill_after_weight_publication(
+            server, project, evidence, fit, prefix="mlp-fit-step-",
+        )
+        checkpoint_bytes = checkpoint.read_bytes()
+        pin = {"path": str(checkpoint), "sha256": hashlib.sha256(checkpoint_bytes).hexdigest()}
+        assert (await call(fit, optimizer_resume={**pin, "sha256": "0" * 64}))["code"] == (
+            "mlp_step_checkpoint_pin_mismatch"
+        )
+        foreign_labels = await call(_import(
+            project, _manifest([2.24, 2.48, 2.70, 2.80, 2.59], origin="replacement"),
+            ["train", "train", "train", "validation", "test"],
+            filename="replacement.json", base_index=100, stress=True,
+        ))
+        assert (await call(
+            {**fit, "frames": {"imports": [foreign_labels["receipt"]]}}, optimizer_resume=pin,
+        ))["code"] == "mlp_step_checkpoint_binding_mismatch"
+        checkpoint.write_bytes(checkpoint_bytes[:-9])
+        try:
+            assert (await call(fit))["code"] == "invalid_mlp_json"
+        finally:
+            checkpoint.write_bytes(checkpoint_bytes)
+        started = perf_counter()
+        resumed = await call(fit, optimizer_resume=pin)
+        resume_seconds = perf_counter() - started
+        assert resumed["status"] == "ok", resumed
+        assert resumed["training_recovery"]["resumed_optimizer_steps"] == 1
+        recovery_io = resumed["optimizer_checkpoint_io"]
+        assert recovery_io["read_bytes"] == len(checkpoint_bytes)
+        assert recovery_io["checkpoints_written"] == 8
+        assert resumed["optimizer_steps"] == 9
+        started = perf_counter()
+        continuous = await call({k: v for k, v in fit.items() if k != "checkpoint_every_steps"})
+        fresh_seconds = perf_counter() - started
+        assert continuous["model_sha256"] == resumed["model_sha256"]
+        assert continuous["epoch_weighted_mse"] == resumed["epoch_weighted_mse"]
+        assert with_ase["epoch_weighted_mse"] == resumed["epoch_weighted_mse"]
+        started = perf_counter()
+        repeated = await call(fit, optimizer_resume=pin)
+        warm_seconds = perf_counter() - started
+        assert repeated["receipt"] == resumed["receipt"] and repeated["reused"]
+        print(f"SevenNet fit {fresh_seconds:.3f}s, resumed {resume_seconds:.3f}s, warm {warm_seconds:.3f}s, "
+              f"step checkpoint {len(checkpoint_bytes)} B, reply {len(json.dumps(resumed))} B")
+
+        model = {"receipt": resumed["receipt"], "model_sha256": resumed["model_sha256"]}
+        peer_fit = await call({
+            **fit, "settings": {**fit["settings"], "seed": 22},
+        })
+        peer = {"receipt": peer_fit["receipt"], "model_sha256": peer_fit["model_sha256"]}
+        score = {"operation": "score", "model": model, "electronic_state": STATE,
+                 "geometries": [_dynamics(model)["settings"]["geometry"]]}
+        ranked = await call(score, compact=False)
+        assert ranked["status"] == "ok", ranked
+        outside = deepcopy(score)
+        outside["geometries"][0]["positions_angstrom"][1][0] = 3.3
+        unsupported = await call(outside, compact=False)
+        assert unsupported["records"][0]["code"] == "neighbor_distance_outside_training_domain"
+        wrong = {**model, "model_sha256": peer["model_sha256"]}
+        assert (await call({**score, "model": wrong}))["code"] == "mlp_model_provenance_mismatch"
+
+        dynamics = _dynamics(model)
+        dynamics["settings"]["record_stress"] = True
+        head = await call({**dynamics, "steps": 2})
+        tail = await call({**dynamics, "steps": 3, "previous": head["receipt"]})
+        whole = await call(dynamics)
+        assert tail["status"] == whole["status"] == "ok", (tail, whole)
+        assert tail["checkpoint_sha256"] == whole["checkpoint_sha256"]
+        assert whole["max_nve_abs_drift_ev_per_mobile_atom"] < 1e-5
+        nvt = _dynamics(model, "nvt")
+        thermostat_head = await call({**nvt, "steps": 2})
+        thermostat_tail = await call({**nvt, "steps": 3, "previous": thermostat_head["receipt"]})
+        thermostat_whole = await call(nvt)
+        assert thermostat_tail["checkpoint_sha256"] == thermostat_whole["checkpoint_sha256"]
+        assert thermostat_tail["random_state"]["restored"] is True
+        assert thermostat_tail["momenta_restored"] is True
+        replay = await call({
+            "operation": "score", "model": model, "electronic_state": STATE,
+            "trajectory_frame": {"receipt": whole["receipt"], "step": 5},
+        }, compact=False)
+        assert replay["trajectory_frame"]["energy_delta_ev"] == pytest.approx(0, abs=1e-10)
+        plan = await call({
+            "operation": "plan_relabel", "segments": [whole["receipt"]],
+            "comparison_models": [model, peer],
+            "budget": {"max_candidates": 1, "budget": 1, "cost_per_label": 1, "cost_unit": "label"},
+        }, compact=False)
+        assert plan["status"] == "ok", plan
+        assert plan["manifest"]["comparison"]["model_loads"] == 2
+        manifest = plan["manifest"]
+        feedback = await call(_import(
+            project, manifest, ["train"], filename="sevennet-feedback.json",
+            feedback=plan["receipt"], base_index=50, stress=True,
+        ))
+        assert feedback["status"] == "ok", feedback
+        test = await call(_import(
+            project, _manifest([2.57], origin="independent"), ["test"],
+            filename="sevennet-test.json", base_index=90, stress=True,
+        ))
+        test_frames = {"imports": [test["receipt"]]}
+        before = await call({"operation": "validate", "model": model, "frames": test_frames})
+        assert before["status"] == "ok", before
+        update = {
+            **fit, "initial": model, "independent_holdouts": [before["receipt"]],
+        }
+        training = [{**imported["receipt"], "splits": ["train"]}, feedback["receipt"]]
+        denied = await call({**update, "frames": {"imports": [*training, test["receipt"]]}})
+        assert denied["code"] == "evaluation_overlaps_prior_dataset", denied
+        fresh = await call(_import(
+            project, _manifest([2.62], origin="audit"), ["test"],
+            filename="sevennet-audit.json", base_index=91, stress=True,
+        ))
+        newer = await call({**update, "frames": {"imports": [*training, fresh["receipt"]]}})
+        assert newer["status"] == "ok" and newer["model_sha256"] != model["model_sha256"], newer
+        after = await call({
+            "operation": "validate", "frames": test_frames,
+            "model": {"receipt": newer["receipt"], "model_sha256": newer["model_sha256"]},
+            "previous_evaluation": before["receipt"],
+        })
+        assert after["status"] == "ok", after
+        assert after["scientific_qualification"] == "not_assessed"
+
+
+def _ase_partitions(project, rows):
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from ase.io import write
+
+    files = []
+    for split in ("train", "validation", "test"):
+        labels = [row for row in rows if row["split"] == split]
+        path = project / f"sevennet-{split}.extxyz"
+        structures = []
+        for row in labels:
+            atoms, energy, forces, stress = canonical_labels(MlpLabeledFrame.model_validate(row))
+            atoms.calc = SinglePointCalculator(atoms, energy=energy, forces=forces, stress=stress)
+            structures.append(atoms)
+        write(path, structures)
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        bindings = [
+            {
+                **{field: row[field] for field in ("frame_id", "parent_id", "trajectory_id", "split")},
+                "source": {
+                    **row["source"], "source_ref": path.name, "source_sha256": sha,
+                    "source_frame_index": index,
+                },
+            }
+            for index, row in enumerate(labels)
+        ]
+        files.append({"path": str(path), "sha256": sha, "bindings": bindings})
+    return files
 
 
 async def _read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail, fit):

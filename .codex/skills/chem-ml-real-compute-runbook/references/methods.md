@@ -14,6 +14,42 @@ Bind model family/package version, exact weights digest, head/modal, dtype, elem
 
 For training/fine tuning preserve train/validation/test identities, reference theory, energy/force/stress units, normalization and stress sign, loss weights, random seeds and checkpoint selection. Keep trajectories and near-duplicate configurations in the same split to avoid leakage. MLMD must record timestep, integrator, ensemble, thermostat, restart and extrapolation/uncertainty stop criteria. A closed active-learning iteration needs actual selection, reference labels, retraining and independent reassessment; a loop diagram does not establish it.
 
+Use `ml_train_mlp` on `ml-train` with `settings.backend="sevennet"` for a small CPU SevenNet 0.12.1 potential. Supply fully periodic ordered labels with independent parent, trajectory and source groups. Declared electronic states must be neutral singlets. Missing state is unverified. The loss uses energy residuals per atom in eV after any declared atomic references, raw Cartesian forces in eV/Å and tensile-positive stress in eV/Å³. A positive stress weight requires stress on every training frame. The fitted model exposes training composition, volume and neighbor-distance checks. Independent target labels are needed to assess error and applicability. The graph, energy derivatives and ASE calculator use [SevenNet 0.12.1](https://pypi.org/project/sevenn/0.12.1/).
+
+For ASE-labelled structures, pass `frames.ase_labels` with one file per split. Each entry has a project path, SHA-256 and ordered `bindings` with frame and group IDs, split and per-frame label source. Bind each source to the file digest and zero-based frame index. The ExtXYZ must carry ASE `energy`, raw `forces` and, for stress-trained data, tensile-positive `stress`. Geometry-only trajectory exports first need reference labels. The example uses a receipt from `import_aimd`; replace `frames.imports` with `frames.ase_labels` for labelled ExtXYZ.
+
+Set `checkpoint_every_steps` to persist completed optimizer updates, including the current permutation and sample cursor, partial epoch loss, Adam, StepLR and both random states. Repeat the identical request in the same output directory. Optionally provide `optimizer_resume={path,sha256}` with an independently retained step receipt. The pin verifies that receipt belongs to the request. Recovery then uses the latest intact published update. Restore a damaged checkpoint from a verified copy or restart in a fresh output directory. Review `training_recovery.resumed_optimizer_steps`. A new training dataset or altered seed is a different fit. Short runs can checkpoint every update. For larger runs choose an interval that bounds both repeated work and the number of snapshots written.
+
+```json mcp=ml_train_mlp case=sevennet_step_checkpoint
+{
+  "server": "ml-train",
+  "tool": "ml_train_mlp",
+  "arguments": {
+    "project_root": "<local project>",
+    "output_dir": "<existing evidence directory>",
+    "request": {
+      "operation": "fit",
+      "frames": {"imports": [{"path": "<import_aimd receipt>", "sha256": "<receipt digest>"}]},
+      "settings": {
+        "backend": "sevennet",
+        "seed": 11,
+        "epochs": 3,
+        "learning_rate": 0.004,
+        "learning_rate_decay": {"step_size_epochs": 1, "gamma": 0.8},
+        "force_weight": 1,
+        "stress_weight": 10,
+        "min_distance_angstrom": 1.4
+      },
+      "checkpoint_every_steps": 1
+    }
+  }
+}
+```
+
+Use the fit receipt and model digest with `score`, `validate`, `relax` or `dynamics`. The receipt carries numeric weights for the versioned architecture. Keep the same SevenNet and dependency versions for reload. Start a short fixed-cell segment with explicit velocity seed, force and displacement limits. Check drift for NVE and momenta and thermostat RNG recovery for NVT. Pass the segment and at least two distinct model receipts to `plan_relabel` for bounded disagreement sampling. Bind returned labels to that plan with `import_aimd`. Fine-tune with a same-architecture `initial` receipt and training-only feedback, then validate against an independent or explicitly protected panel. Preserve the previous fit for rollback.
+
+For a trusted Allegro 0.3.0 artifact deployed with NequIP 0.6.2, use the local `mlip_score_structure` deployed NequIP example with the Allegro registry reference. Supply the complete chemical-symbol to deployed-type mapping, energy conversion to eV and length conversion 1 for Å coordinates. The force and stress result follows ASE signs and units. Inspect each record's `deployment` for the type order, deployed version metadata and declared conversion factors. Missing exporter metadata stays unknown. A raw training checkpoint cannot seed this route. After a digest or type mismatch, restore the trusted deployed file and verify the selection before retrying. The isolated test deploys untrained Allegro weights and compares analytic derivatives with finite differences. [Allegro 0.3.0 model configuration](https://github.com/mir-group/allegro/blob/v0.3.0/configs/example.yaml)
+
 Use `mace` with task family `mlp_training` for local MACE fitting from three prepared extxyz partitions. It runs MACE training, saves a validation-selected model and checkpoint, and reloads the model for test evaluation after training. Group fields and a pair-distance screen reject cross-split contamination. The collected result binds label source, dataset hashes, versions, device and model reference. CPU, a reserved RTX 5060 and CPU fine-tuning were executed with the public analytic MACE regression dataset. Set `CHEM_COMPUTE_LOCAL_MACE_EXECUTABLE` to the dedicated MACE interpreter. Current support and required keys are documented in `repo:docs/mace-training.md`.
 
 Use the optional `committee` configuration of `mace-mlmd` to run ASE dynamics on the mean MACE force. Supply digest-bound compatible members and explicit force-disagreement threshold, minimum step separation and candidate count. The force disagreement series and source-bound geometry-only candidates can guide reference calculations. Calibrate the disagreement threshold with independent labels and check overlap with existing training data. See `repo:docs/mace-dynamics.md` for the metric, configuration and sample outputs.

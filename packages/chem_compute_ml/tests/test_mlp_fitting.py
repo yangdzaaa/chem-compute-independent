@@ -91,6 +91,57 @@ def fitted(spec):
     return result
 
 
+def test_sevennet_fit_and_optimizer_step_resume(spec):
+    pytest.importorskip("sevenn")
+    request = {
+        **spec, "backend": "sevennet", "epochs": 3,
+        "learning_rate_decay": {"step_size_epochs": 1, "gamma": 0.8},
+    }
+    snapshots = {}
+    full = fit_mlp(request, on_step=(2, lambda step, state: snapshots.update({step: state})))
+    assert full["status"] == "ok", full
+    assert snapshots[2]["offset"] == 2 and snapshots[2]["losses"] == []
+    resumed = fit_mlp(request, snapshot=snapshots[6], on_step=(2, lambda *_: None))
+    assert resumed["status"] == "ok", resumed
+    assert resumed["training_recovery"]["resumed_optimizer_steps"] == 6
+    assert resumed["model_sha256"] == full["model_sha256"]
+    assert resumed["epoch_weighted_mse"] == full["epoch_weighted_mse"]
+    assert resumed["validation"] == full["validation"]
+    charged = deepcopy(request)
+    # NaCl has 28 electrons when neutral, so the charged configuration is a doublet.
+    for row in charged["frames"]:
+        row["source"]["electronic_state"] = {"charge": 1, "multiplicity": 2}
+    assert fit_mlp(charged)["code"] == "sevennet_requires_neutral_singlet_labels"
+    artifact, model_sha = full["artifact"], full["model_sha256"]
+    atoms = MlpLabeledFrame.model_validate(frame(17, 2.71)).geometry.to_ase()
+    atoms.calc = load_mlp_calculator(artifact, model_sha)
+    force = atoms.get_forces()
+    stress = atoms.get_stress()
+    np.testing.assert_allclose(force.sum(axis=0), 0, atol=1e-7)
+    step = 0.003
+    energies = []
+    for direction in (1, -1):
+        moved = atoms.copy()
+        moved.calc = atoms.calc
+        moved.positions[1, 0] += direction * step
+        energies.append(moved.get_potential_energy())
+    assert force[1, 0] == pytest.approx(-(energies[0] - energies[1]) / (2 * step), abs=1e-4)
+    energies = []
+    for direction in (1, -1):
+        moved = atoms.copy()
+        moved.calc = atoms.calc
+        cell = atoms.cell.array.copy()
+        cell[0] += direction * step * cell[1]
+        moved.set_cell(cell, scale_atoms=True)
+        moved.positions[1, 1] += 0.26
+        energies.append(moved.get_potential_energy())
+    atoms.positions[1, 1] += 0.26
+    shear_stress = (energies[0] - energies[1]) / (2 * step * atoms.get_volume())
+    # The offset is added after the shear and preserves the affine strain derivative.
+    assert atoms.get_stress()[5] == pytest.approx(shear_stress, abs=1e-6)
+    assert np.isfinite(stress).all()
+
+
 def test_charge_net_fit_independent_evaluation_and_fine_tune(spec, fitted):
     assert fitted["epoch_weighted_mse"][-1] < fitted["epoch_weighted_mse"][0]
     assert fitted["validation"]["metrics"]["test"]["overall"]["stress_label_frames"] == 1

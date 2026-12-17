@@ -18,6 +18,7 @@ from chem_compute_core.engine_worker import worker_artifact_read_root, worker_lo
 from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
 from pydantic import Field, field_validator, model_validator
 
+from chem_compute_ml import mlp_sevennet
 from chem_compute_ml.mlp_aimd import (
     DISAGREEMENT_VERSION,
     FORCE_SCORING_CONVENTION,
@@ -58,6 +59,7 @@ from chem_compute_ml.mlp_fitting import (
 )
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
+    FrameBinding,
     MlpElectronicState,
     MlpError,
     MlpGeometry,
@@ -67,6 +69,7 @@ from chem_compute_ml.mlp_fitting_data import (
     digest,
     geometry_key,
     json_bytes,
+    labeled_frames_from_extxyz,
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
@@ -104,9 +107,20 @@ class ImportRef(FileRef):
         return tuple(sorted(set(values)))
 
 
+class AseLabelFile(FileRef):
+    bindings: tuple[FrameBinding, ...] = Field(min_length=1, max_length=128)
+
+    def file_ref(self):
+        return FileRef(path=self.path, sha256=self.sha256)
+
+
 class FrameSet(MlpInput):
     inline: tuple[MlpLabeledFrame, ...] = Field(default=(), max_length=128)
     imports: tuple[ImportRef, ...] = Field(default=(), max_length=16)
+    ase_labels: tuple[AseLabelFile, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda value: not value,
+        description="Pinned ASE extxyz label files, one partition per file, with ordered provenance.",
+    )
     dataset: FileRef | None = None
     frame_ids: tuple[Name, ...] = Field(default=(), max_length=128)
 
@@ -120,7 +134,8 @@ class FrameSet(MlpInput):
         if bool(self.frame_ids) != (self.dataset is not None):
             raise ValueError("dataset and frame_ids are required together")
         if self.dataset and (
-            self.imports or self.inline or len(set(self.frame_ids)) != len(self.frame_ids)
+            self.imports or self.inline or self.ase_labels
+            or len(set(self.frame_ids)) != len(self.frame_ids)
         ):
             raise ValueError("select unique frame_ids without inline frames or imports")
         return self
@@ -151,6 +166,16 @@ class FitOperation(MlpInput):
         default=None, exclude_if=lambda value: value is None,
         description="Local CPU. Publish Adam and RNG state at this epoch interval and at the final epoch.",
     )
+    checkpoint_every_steps: Annotated[int, Field(strict=True, ge=1, le=2048)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Publish optimizer, scheduler, RNG and sample cursor after this many updates.",
+    )
+
+    @model_validator(mode="after")
+    def _checkpoint_cadence(self):
+        if self.checkpoint_every_epochs is not None and self.checkpoint_every_steps is not None:
+            raise ValueError("choose one optimizer checkpoint cadence")
+        return self
 
 
 class EvaluateOperation(MlpInput):
@@ -321,6 +346,10 @@ class MlpWorkflowRequest(MlpInput):
     compact: bool = True
     publish_scoring_pages: bool = False
     training_checkpoint_sha256: SHA256 | None = None
+    optimizer_resume: FileRef | None = Field(
+        default=None,
+        description="Pin a published step checkpoint from the same fit in the output directory.",
+    )
     request: Operation
 
 
@@ -419,6 +448,7 @@ def _source_refs(operation):
         if frames.dataset is not None:
             yield frames.dataset
         yield from (reference.file_ref() for reference in frames.imports)
+        yield from (reference.file_ref() for reference in frames.ase_labels)
     yield from getattr(operation, "segments", ())
     yield from getattr(operation, "previous_plans", ())
     yield from getattr(operation, "independent_holdouts", ())
@@ -579,6 +609,12 @@ def _frames(source, receipts, *, minimum=1, maximum=128, dataset_loader=None):
         for row in imported["frames"]:
             if row["split"] in reference.splits:
                 keep(row)
+    for reference in source.ase_labels:
+        raw = receipts[reference.file_ref()]
+        for row in labeled_frames_from_extxyz(
+            raw.decode("utf-8"), reference.sha256, reference.bindings,
+        ):
+            keep(row)
     if not minimum <= len(frames) <= maximum:
         raise MlpError("mlp_frame_budget_exceeded")
     return list(frames.values())
@@ -622,6 +658,7 @@ def _perform(
     on_trained=None,
     snapshot=None,
     on_epoch=None,
+    on_step=None,
     dataset_loader=None,
     dataset_identities=None,
     selected_frames=None,
@@ -678,6 +715,7 @@ def _perform(
                 on_trained=on_trained,
                 snapshot=snapshot,
                 on_epoch=on_epoch,
+                on_step=on_step,
             )
         case EvaluateOperation():
             artifact, sha = _model(operation.model, receipts)
@@ -768,11 +806,19 @@ def _perform(
                 for ref in dict.fromkeys((*scoring_refs, *operation.previous_plans))
             }
             active_models = {sha for _, sha in comparison}
+            model_versions = {
+                sha: PotentialArtifact.model_validate(artifact).runtime_versions
+                for artifact, sha in comparison
+            }
             for ref in dict.fromkeys(scoring_refs):
-                if receipts[ref].get("runtime_versions") != (runtime or _runtime(operation)):
-                    raise MlpError("mlp_relabel_scoring_provenance_mismatch")
+                source_versions = receipts[ref].get("runtime_versions", {})
                 for sha, predictions in _plan_force_table(prior_manifests[ref]).items():
                     if sha in active_models:
+                        if any(
+                            source_versions.get(name) != version or runtime.get(name) != version
+                            for name, version in model_versions[sha].items()
+                        ):
+                            raise MlpError("mlp_relabel_scoring_provenance_mismatch")
                         current = previous_scoring.setdefault(sha, {})
                         for key, prediction in predictions.items():
                             if current.setdefault(key, prediction) != prediction:
@@ -859,13 +905,26 @@ def _without_stale_disagreement(row, prior_models):
     return row
 
 
-def _runtime(operation):
-    names = (
-        ("numpy", "ase", "chgnet", "torch")
-        if operation.operation in {"fit", "score", "validate", "dynamics", "relax"}
-        or (isinstance(operation, PlanOperation) and operation.comparison_models)
-        else ("numpy", "ase")
+def _runtime(operation, sources, decoded):
+    models = (
+        operation.comparison_models or () if isinstance(operation, PlanOperation)
+        else (operation.model,) if isinstance(
+            operation, (ScoreOperation, EvaluateOperation, DynamicsOperation, RelaxOperation)
+        ) else ()
     )
+    names = {"numpy", "ase"}
+    if isinstance(operation, FitOperation):
+        names.add("torch")
+        names.update(mlp_sevennet.SEVENNET_VERSIONS if operation.settings.backend == "sevennet"
+                     else ("chgnet",))
+    for model in models:
+        if model.receipt not in decoded:
+            decoded[model.receipt] = _decode(sources[model.receipt])
+        artifact, _ = _model(model, decoded)
+        payload = PotentialArtifact.model_validate(artifact)
+        names.add("torch")
+        names.update(mlp_sevennet.SEVENNET_VERSIONS if payload.version == mlp_sevennet.VERSION
+                     else ("chgnet",))
     return {name: importlib.metadata.version(name) for name in names}
 
 
@@ -1112,6 +1171,10 @@ def run_mlp_workflow(arguments, *, project: Path):
         name = operation.operation
         if spec.training_checkpoint_sha256 is not None and not isinstance(operation, FitOperation):
             raise MlpError("mlp_training_pin_requires_fit")
+        if spec.optimizer_resume is not None and (
+            not isinstance(operation, FitOperation) or operation.checkpoint_every_steps is None
+        ):
+            raise MlpError("mlp_optimizer_resume_requires_step_checkpointing")
         if spec.publish_scoring_pages and (
             not isinstance(operation, PlanOperation) or not operation.comparison_models
         ):
@@ -1155,7 +1218,17 @@ def run_mlp_workflow(arguments, *, project: Path):
                 dataset_holdout = (groups, keys)
                 request_data["frames"]["holdout_sha256"] = digest([sorted(groups), sorted(keys)])
         source_read_seconds = perf_counter() - started
-        runtime = _runtime(operation)
+        runtime = _runtime(operation, sources, decoded)
+        frames = getattr(operation, "frames", None)
+        ase_files = {ref.file_ref() for ref in frames.ase_labels} if frames else set()
+        if ase_files and ase_files & {ref.file_ref() for ref in frames.imports}:
+            raise MlpError("mlp_conflicting_label_file_formats")
+
+        def decode_sources():
+            for ref, source in sources.items():
+                if ref not in decoded:
+                    decoded[ref] = source if ref in ase_files else _decode(source)
+
         training_environment = (
             {
                 "platform": sys.platform,
@@ -1188,15 +1261,22 @@ def run_mlp_workflow(arguments, *, project: Path):
         shard_bytes_restored = 0
         with PinnedOutputDirectory(output) as directory:
             _lock_output(directory)
+            if spec.optimizer_resume is not None:
+                ref = spec.optimizer_resume
+                path = Path(ref.path)
+                if path.parent != output or not path.name.startswith(f"mlp-fit-step-{request_sha}-"):
+                    raise MlpError("mlp_step_checkpoint_binding_mismatch")
+                pinned, _ = directory.read_bytes(path.name, max_bytes=MAX_ARTIFACT_BYTES)
+                if ref.sha256 != _file_sha(pinned):
+                    raise MlpError("mlp_step_checkpoint_pin_mismatch")
+                _result_envelope(_decode(pinned), "fit_step", request_sha)
             try:
                 raw, _ = directory.read_bytes(filename, max_bytes=MAX_ARTIFACT_BYTES)
             except FileNotFoundError:
                 raw = None
             if raw is None:
                 reused = False
-                for ref, source in sources.items():
-                    if ref not in decoded:
-                        decoded[ref] = _decode(source)
+                decode_sources()
                 if isinstance(operation, FitOperation):
                     result = _fit_with_checkpoint(
                         directory,
@@ -1243,7 +1323,7 @@ def run_mlp_workflow(arguments, *, project: Path):
                 if isinstance(operation, ReviseDatasetOperation) and dataset_publication_missing(
                     result, directory
                 ):
-                    decoded.update({ref: _decode(source) for ref, source in sources.items()})
+                    decode_sources()
                     repaired, revision_bytes, identity_bytes_read = _revise_dataset(
                         operation, decoded, dataset_loader, directory, project, scope, cached=result
                     )
@@ -1345,7 +1425,8 @@ def _fit_with_checkpoint(
     checkpoint_raw = None
     trained = None
     checkpoint_write_seconds = None
-    snapshot, on_epoch, epoch_receipt = None, None, None
+    snapshot, on_epoch, on_step, optimizer_receipt = None, None, None, None
+    optimizer_io = {"checkpoints_written": 0, "bytes_written": 0, "read_bytes": 0}
 
     def publish(result):
         nonlocal checkpoint_raw, checkpoint_write_seconds
@@ -1383,48 +1464,82 @@ def _fit_with_checkpoint(
             raise MlpError("mlp_training_checkpoint_binding_mismatch")
     checkpoint_read_seconds = perf_counter() - read_started if trained is not None else None
     interval = operation.checkpoint_every_epochs
-    if trained is None and interval is not None:
-        def epoch_name(epoch):
-            return f"mlp-fit-epoch-{request_sha}-{epoch:03d}.json"
+    step_interval = operation.checkpoint_every_steps
+    if trained is None and (interval is not None or step_interval is not None):
+        operator = "step" if step_interval is not None else "epoch"
+        field = "update" if operator == "step" else "epoch"
+        total = operation.settings.epochs
+        width = 4 if operator == "step" else 3
+        if operator == "step":
+            interval = step_interval
+            selected_frames = (
+                selected_frames if selected_frames is not None
+                else _frames(operation.frames, decoded)
+            )
+            count = sum(row["split"] == "train" for row in selected_frames)
+            if not count:
+                raise MlpError("train_and_test_splits_required")
+            total *= count
+            if total > 2048:
+                raise MlpError("mlp_optimizer_step_budget_exceeded")
 
-        def publish_epoch(epoch, state):
-            nonlocal epoch_receipt
-            name = epoch_name(epoch)
+        def checkpoint_name(position):
+            return f"mlp-fit-{operator}-{request_sha}-{position:0{width}d}.json"
+
+        def publish_optimizer(position, state):
+            nonlocal optimizer_receipt
+            name = checkpoint_name(position)
             payload = _receipt_bytes(
-                state, operation="fit_epoch", request_sha256=request_sha, epoch=epoch,
+                state, operation=f"fit_{operator}", request_sha256=request_sha,
                 runtime_versions=runtime, training_environment=training_environment,
+                **{field: position},
             )
             if len(payload) > MAX_ARTIFACT_BYTES:
                 raise MlpError("mlp_result_byte_budget_exceeded")
             directory.verify()
             publish_new_bytes(Path(name), payload, parent_fd=directory.fd)
             directory.verify()
-            epoch_receipt = {"path": str(directory.path / name), "sha256": _file_sha(payload)}
+            optimizer_receipt = {"path": str(directory.path / name), "sha256": _file_sha(payload)}
+            optimizer_io["checkpoints_written"] += 1
+            optimizer_io["bytes_written"] += len(payload)
 
-        epochs = operation.settings.epochs
-        for epoch in sorted({*range(interval, epochs + 1, interval), epochs}, reverse=True):
-            name = epoch_name(epoch)
-            try:
-                raw, _ = directory.read_bytes(name, max_bytes=MAX_ARTIFACT_BYTES)
-            except FileNotFoundError:
-                continue
+        # List candidate names once. A cold start or early interruption must
+        # not issue a failed file lookup for every future optimizer update.
+        final_name = checkpoint_name(total)
+        if final_name in (names := set(os.listdir(directory.fd))):
+            position = total
+        else:
+            position = next((
+                offset for offset in reversed(range(interval, total, interval))
+                if checkpoint_name(offset) in names
+            ), None)
+        if position is not None:
+            name = checkpoint_name(position)
+            raw, _ = directory.read_bytes(name, max_bytes=MAX_ARTIFACT_BYTES)
             envelope = _decode(raw)
-            snapshot = _result_envelope(envelope, "fit_epoch", request_sha)
+            snapshot = _result_envelope(envelope, f"fit_{operator}", request_sha)
+            epochs, cursor = divmod(position, count) if operator == "step" else (position, None)
             if (
                 envelope.get("runtime_versions") != runtime
                 or envelope.get("training_environment") != training_environment
-                or envelope.get("epoch") != epoch
+                or envelope.get(field) != position
                 or not isinstance(snapshot.get("losses"), list)
-                or len(snapshot["losses"]) != epoch
+                or len(snapshot["losses"]) != epochs
+                or snapshot.get("offset") != cursor
             ):
-                raise MlpError("mlp_epoch_checkpoint_binding_mismatch", name)
-            epoch_receipt = {"path": str(directory.path / name), "sha256": _file_sha(raw)}
-            break
-        on_epoch = (interval, publish_epoch)
+                raise MlpError(f"mlp_{operator}_checkpoint_binding_mismatch", name)
+            optimizer_receipt = {"path": str(directory.path / name), "sha256": _file_sha(raw)}
+            optimizer_io["read_bytes"] = len(raw)
+        if operator == "step":
+            on_step = (interval, publish_optimizer)
+        else:
+            on_epoch = (interval, publish_optimizer)
 
     def publish_completed(result):
-        if epoch_receipt is not None:
-            result["optimizer_checkpoint"] = epoch_receipt
+        if optimizer_receipt is not None:
+            result["optimizer_checkpoint"] = optimizer_receipt
+            if step_interval is not None:
+                result["optimizer_checkpoint_io"] = optimizer_io
         publish(result)
 
     result = _perform(
@@ -1434,6 +1549,7 @@ def _fit_with_checkpoint(
         on_trained=publish_completed,
         snapshot=snapshot,
         on_epoch=on_epoch,
+        on_step=on_step,
         runtime=runtime,
         selected_frames=selected_frames,
         dataset_holdout=dataset_holdout,
