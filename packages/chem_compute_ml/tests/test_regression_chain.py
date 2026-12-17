@@ -637,6 +637,41 @@ def test_booster_skill_cross_process(tmp_path, monkeypatch, family):
         source.wait(timeout=10)
 
 
+def test_catboost_json_replay_preserves_binary64_leaf_predictions_and_shap(tmp_path):
+    import numpy as np
+
+    catboost = pytest.importorskip("catboost", exc_type=ImportError)
+    from chem_compute_ml.portable_boosting import export_booster, load_booster, replay_booster
+
+    rng = np.random.default_rng(42)
+    values = rng.normal(size=(192, 4))
+    labels = rng.normal(size=len(values)) * np.pi
+    model = catboost.CatBoostRegressor(
+        iterations=31, depth=5, thread_count=1, random_seed=0, verbose=False,
+        allow_writing_files=False,
+    ).fit(values, labels)
+    model.set_scale_and_bias(1.0, 0.6180339887498949)
+    payload = export_booster(model, "catboost")
+    raw = json.loads(payload)
+    saved = [value for tree in raw["oblivious_trees"] for value in tree["leaf_values"]]
+    np.testing.assert_array_equal(saved, model.get_leaf_values())
+    native = tmp_path / "model.cbm"
+    model.save_model(native)
+    reference = catboost.CatBoostRegressor().load_model(native)
+    restored = load_booster("catboost", payload, columns=4)
+    chosen = [12, 4, 23]
+    expected_shap = reference.get_feature_importance(
+        catboost.Pool(values[chosen]), type="ShapValues", thread_count=1,
+    )
+    np.testing.assert_array_equal(restored.get_leaf_values(), reference.get_leaf_values())
+    np.testing.assert_array_equal(restored.get_leaf_weights(), reference.get_leaf_weights())
+    assert restored.get_borders() == reference.get_borders()
+    assert restored.get_scale_and_bias() == reference.get_scale_and_bias()
+    predictions, contributions = replay_booster("catboost", payload, values, chosen)
+    np.testing.assert_array_equal(predictions, reference.predict(values))
+    np.testing.assert_array_equal(contributions, expected_shap)
+
+
 def test_lightgbm_native_shap_matches_two_feature_coalitions(call):
     lightgbm = pytest.importorskip("lightgbm", exc_type=ImportError)
     features = [
