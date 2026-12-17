@@ -116,13 +116,7 @@ class SnapshotRows:
         return advise(row)
 
 
-def _vasp_tail_iteration(task, path):
-    from chem_compute_vasp.text_output import (
-        _OUTCAR_MAGNETIZATION_RECORD,
-        ElectronicCycleTracker,
-        _finite_outcar_energy_number,
-    )
-
+def _verified_outcar_tail(task, path):
     meta = (task.get("files") or {}).get("OUTCAR") or {}
     body = task.get("outcar_tail") or ""
     if (
@@ -136,13 +130,26 @@ def _vasp_tail_iteration(task, path):
         )
         != ("observed", path, "observed", posixpath.join(path, "OUTCAR"))
     ):
-        return None
+        return "", [], False
     lines = body.splitlines()
     if not body.endswith("\n"):
         lines = lines[:-1]
-    headers = [index for index, line in enumerate(lines) if re.match(r"^\s*vasp\.\d", line)]
-    if headers:
-        lines = lines[headers[-1] :]
+    if task.get("outcar_tail_truncated"):
+        lines = lines[1:]
+    for index in range(len(lines) - 1, -1, -1):
+        if re.match(r"^\s*vasp\.\d", lines[index]):
+            return body, lines[index:], True
+    return body, lines, False
+
+
+def _vasp_tail_iteration(task, path):
+    from chem_compute_vasp.text_output import (
+        _OUTCAR_MAGNETIZATION_RECORD,
+        ElectronicCycleTracker,
+        _finite_outcar_energy_number,
+    )
+
+    body, lines, header = _verified_outcar_tail(task, path)
     tracker = ElectronicCycleTracker()
     moment = None
     for line in lines:
@@ -150,15 +157,15 @@ def _vasp_tail_iteration(task, path):
         match = _OUTCAR_MAGNETIZATION_RECORD.search(line)
         if match:
             moment = _finite_outcar_energy_number(match[1])
-    if not (headers or tracker.last_iteration or moment is not None):
+    if not (header or tracker.last_iteration or moment is not None):
         return None
     ionic, electronic = tracker.last_iteration or (None, None)
     return dict(
         source="OUTCAR",
         scope="latest_visible_complete_lines",
         sha256=hashlib.sha256(body.encode()).hexdigest(),
-        mtime_epoch_seconds=meta.get("mtime_epoch_seconds"),
-        run_header_observed=bool(headers),
+        mtime_epoch_seconds=task["files"]["OUTCAR"].get("mtime_epoch_seconds"),
+        run_header_observed=header,
         ionic_iteration=ionic,
         electronic_iteration=electronic,
         last_reported_total_moment_mu_b=moment,
@@ -221,12 +228,24 @@ def _native_evidence(evidence, path, allocation):
 
 def _vasp_evidence(row, task, candidate, allocation):
     from chem_compute_vasp.calculation_analysis import incar_values
+    from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
     from chem_compute_vasp.text_output import ElectronicCycleTracker
 
     path = row.get("workdir")
     evidence = _native_evidence(candidate, path, allocation)
-    values = incar_values((evidence.get("input_texts") or {}).get("INCAR", "")) if evidence else {}
+    inputs = (evidence or {}).get("input_texts") or {}
+    values = incar_values(inputs.get("INCAR", ""))
     forces = (evidence.get("forces") or {}) if evidence else {}
+    _, lines, header = _verified_outcar_tail(task, path)
+    if header and evidence:
+        # Older appended invocations may have supplied the native aggregate's last force.
+        # With a visible run header, require a complete table in the current segment.
+        forces = {}
+        if inputs.get("POSCAR"):
+            tracker = ForceMetrics(poscar_mask_text(inputs["POSCAR"]))
+            for line in lines:
+                tracker.consume_line(line)
+            forces = tracker.result()
     force = forces.get("active_max_force_ev_per_ang")
     force = (
         force
@@ -239,9 +258,10 @@ def _vasp_evidence(row, task, candidate, allocation):
         else None
     )
     threshold = ediffg = None
+    aimd = values.get("IBRION") == "0"
     try:
         ediffg = float(values["EDIFFG"])
-        if math.isfinite(ediffg) and ediffg < 0:
+        if not aimd and math.isfinite(ediffg) and ediffg < 0:
             threshold = -ediffg
     except (KeyError, ValueError):
         pass
@@ -249,15 +269,19 @@ def _vasp_evidence(row, task, candidate, allocation):
     ratio = ratio if ratio is not None and math.isfinite(ratio) else None
     reasons = {}
     if force is None:
-        reasons["active_force"] = "allocation_bound_complete_force_and_constraints_unavailable"
-    if threshold is None:
+        reasons["active_force"] = (
+            "latest_outcar_segment_complete_force_unavailable"
+            if header
+            else "allocation_bound_complete_force_and_constraints_unavailable"
+        )
+    if threshold is None and not aimd:
         reasons["force_threshold"] = "force_criterion_not_observed"
         if ediffg is not None and math.isfinite(ediffg) and ediffg > 0:
             reasons["force_threshold"] = "ediffg_uses_energy"
     electronic = (evidence.get("electronic") or {}) if evidence else {}
     electronic_status = "unknown"
     electronic_source = None
-    if electronic.get("cycles"):
+    if electronic.get("cycles") and not header:
         electronic_status = (
             "converged" if electronic.get("last_cycle_converged") else "criterion_not_confirmed"
         )
@@ -265,34 +289,30 @@ def _vasp_evidence(row, task, candidate, allocation):
     else:
         # Require the final cycle to be visible in the verified tail. An EDIFF
         # marker preceding a newer cycle cannot qualify the newer cycle.
-        meta = (task.get("files") or {}).get("OUTCAR") or {}
-        if (
-            task.get("path_status"),
-            task.get("resolved_workdir"),
-            meta.get("path_status"),
-            meta.get("resolved_path"),
-        ) == ("observed", path, "observed", posixpath.join(path, "OUTCAR")):
+        if lines:
             tracker = ElectronicCycleTracker()
-            tail = task.get("outcar_tail") or ""
-            for line in tail.splitlines():
+            for line in lines:
                 tracker.consume_line(line)
             latest = tracker.ITERATION.findall(task.get("latest_outcar_iteration") or "")
-            tail_iterations = tracker.ITERATION.findall(tail)
             if tracker.result()["last_cycle_converged"] and (
-                not latest or (tail_iterations and latest[-1][0] == tail_iterations[-1][0])
+                not latest or tracker.last_iteration == tuple(map(int, latest[-1]))
             ):
                 electronic_status = "criterion_observed_in_tail"
                 electronic_source = "bounded_outcar_tail"
     if electronic_status == "unknown":
         reasons["electronic_convergence"] = "complete_cycle_evidence_unavailable"
     force_complete = forces.get("latest_force_block_complete")
-    if ratio is None:
+    if aimd:
+        force_criterion = "not_applicable_to_aimd"
+    elif ratio is None:
         force_criterion = "unknown"
     elif not force_complete:
         force_criterion = "last_complete_step_only"
     elif ratio < 1:
         force_criterion = "below_threshold"
-    elif evidence.get("normal_termination"):
+    elif evidence.get("normal_termination") and (
+        not header or any("General timing and accounting" in line for line in lines)
+    ):
         force_criterion = "criterion_not_met_at_terminal_output"
     else:
         force_criterion = "above_or_at_threshold_at_observation"
@@ -301,7 +321,11 @@ def _vasp_evidence(row, task, candidate, allocation):
         force_threshold_ev_per_ang=threshold,
         force_to_threshold_ratio=ratio,
         force_criterion_status=force_criterion,
-        force_source="last_complete_outcar_force_with_poscar_constraints"
+        force_source=(
+            "latest_outcar_segment_force_with_poscar_constraints"
+            if header
+            else "last_complete_outcar_force_with_poscar_constraints"
+        )
         if force is not None
         else None,
         threshold_source="INCAR.EDIFFG" if threshold is not None else None,
@@ -309,6 +333,8 @@ def _vasp_evidence(row, task, candidate, allocation):
             forces.get("complete_force_blocks") and not forces.get("latest_force_block_complete")
         ),
         outcar_sha256=evidence.get("outcar_sha256") if evidence else None,
+        outcar_mtime_epoch_seconds=evidence.get("outcar_mtime") if evidence else None,
+        observed_at=row.get("observed_at"),
         electronic_status=electronic_status,
         electronic_source=electronic_source,
         missing=reasons,
@@ -410,7 +436,10 @@ def status_row(row, *, full, target, root):
         and row.get("identity") == "matched"
         and (
             (row["status"] == "running" and evidence.get("missing"))
-            or (row.get("scheduler_terminal_confirmed") and not evidence)
+            or (
+                row.get("scheduler_terminal_confirmed")
+                and (not evidence or evidence.get("missing"))
+            )
         )
     ):
         row["evidence_status"] = "native_evidence_missing"
