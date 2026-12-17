@@ -317,7 +317,13 @@ elif sys.argv[1:2] == ["--cli"]:
     from chem_compute_cli.main import app
     app()
 elif sys.argv[1:] == ["--runtime-probe"]:
-    runpy.run_module("runtime_probe", run_name="__main__")
+    from runtime_probe import main as run_runtime_probe
+    raise SystemExit(run_runtime_probe(binding={
+        "release": str(root),
+        "python": sys.executable,
+        "release_id": expected_release_id,
+        "manifest_sha256": manifest_digest,
+    }))
 else:
     runpy.run_module("chem_mcp_server", run_name="__main__", alter_sys=True)
 """

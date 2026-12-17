@@ -24,6 +24,7 @@ sys.argv = [str(runtime / "chem_mcp_server.py")]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
 DISCOVER = "chem_compute_list_tools"
+ML_REGRESSION = "ml_train_evaluate_predictions"
 
 
 def encoded(data):
@@ -46,6 +47,27 @@ def make_test_revision(release):
         b"Read project choices;", b"Read project choices (portable upgrade fixture);", 1
     )
     assert updated != original
+    handler = b"    return lambda arguments: service_action(action, arguments)"
+    assert handler in updated
+    updated = updated.replace(handler, b"""    if action != "status":
+        return lambda arguments: service_action(action, arguments)
+
+    def read_status(arguments):
+        import os
+        import time
+        from pathlib import Path
+
+        if barrier := os.environ.get("CHEM_COMPUTE_SMOKE_STATUS_BARRIER"):
+            root = Path(barrier)
+            (root / "started").touch()
+            deadline = time.monotonic() + 60
+            while not (root / "continue").exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("portable status barrier timed out")
+                time.sleep(0.02)
+        return {"status": "ok", "served_by": "portable upgrade fixture"}
+
+    return read_status""", 1)
     path.write_bytes(updated)
     manifest_path = release / "install-manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -149,7 +171,91 @@ def assert_same_catalog(expected, actual):
             assert not different, (server, name, different)
 
 
-def bind_template(skill, tool, case, arguments):
+def regression_fixture_rows(request):
+    """Match the fixture dimensions to the documented feature order."""
+    names = [feature["name"] for feature in request["features"]]
+    if set(names) == {"force", "distance"}:
+        pairs = [(1, 3), (2, 1.5), (3, 5), (4, 2), (5, 6), (6, 3), (7, 1), (8, 8)]
+        examples = [
+            ({"force": force, "distance": distance}, 2.75 * force * distance)
+            for force, distance in pairs
+        ]
+    else:
+        examples = [
+            ({name: float(i + offset) for offset, name in enumerate(names)}, float(2 * i + i % 2))
+            for i in range(12)
+        ]
+    return [
+        dict(
+            sample_id=f"fixture-{i}", values=[features[name] for name in names], label=label,
+            material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"p{i}",
+            source_sha256=hashlib.sha256(f"fixture-{i}".encode()).hexdigest(),
+            task_id=f"task-{i}", element="Fe" if i < len(examples) // 2 else "Ni", species="O",
+        )
+        for i, (features, label) in enumerate(examples)
+    ]
+
+
+def descriptor_fixture_matrix(samples):
+    return {
+        "samples": samples,
+        "columns": [{"name": "states"}],
+        "values": [[float(index)] for index, _ in enumerate(samples, 1)],
+        "provenance": [{} for _ in samples],
+        "missing_reasons": [[None] for _ in samples],
+        "reference": "E-E_F per sample",
+        "normalization": "cell or sum of selected atoms",
+        "width": "weighted standard deviation",
+        "window_ev": [-1.0, 1.0],
+        "near_fermi_ev": [-0.5, 0.5],
+        "imputed": False,
+        "method_compatibility_verified": False,
+        "selections": [],
+    }
+
+
+def bind_regression_template(request):
+    if request.get("regression") == {}:
+        request["regression"] = {
+            "operation": "grouped_regression_v1",
+            "features": [{"name": "descriptor", "unit": "eV", "source": "synthetic fixture"}],
+            "target": {"name": "energy", "unit": "eV", "source": "synthetic fixture"},
+            "rows": [], "model_family": "random_forest", "trees": 8, "folds": 2, "seed": 7,
+        }
+    regression = request.get("regression", request)
+    if regression.get("operation") == "grouped_regression_v1" and regression.get("rows") == []:
+        regression["rows"] = regression_fixture_rows(regression)
+
+    if request.get("feature_matrix") == {}:
+        samples = list(request.get("interval_contexts") or ["left", "right"])
+        request["feature_matrix"] = descriptor_fixture_matrix(samples)
+    acquisition = request.get("acquisition", {})
+    if acquisition.get("rows") == []:
+        acquisition["rows"] = [
+            dict(sample_id=k, parent_id=k, material_id=k, rotation_group=k, cost=1)
+            for k in request["feature_matrix"]["samples"]
+        ]
+    explanation = request.get("candidate_explanation", {})
+    if explanation.get("feature_matrices") == []:
+        samples = []
+        for pair in explanation.get("pairs", []):
+            for side in ("left", "right"):
+                if pair[side].startswith("<") and pair[side].endswith(">"):
+                    pair[side] = side
+                if pair[side] not in samples:
+                    samples.append(pair[side])
+        explanation["feature_matrices"] = [descriptor_fixture_matrix(samples or ["left", "right"])]
+    if explanation.get("candidates") == []:
+        explanation["candidates"] = [{"sample_id": "left", "values": [1.0, 2.0, 3.0]}]
+    sample_ids = request.get("local_sample_ids", [])
+    available = [row["sample_id"] for row in regression.get("rows", [])]
+    available = available or request.get("feature_matrix", {}).get("samples", [])
+    for i, (sample, fixture_id) in enumerate(zip(sample_ids, available, strict=False)):
+        if sample.startswith("<") and sample.endswith(">"):
+            sample_ids[i] = fixture_id
+
+
+def bind_template(skill, tool, arguments):
     """Fill documented runtime inputs solely to verify JSON Schema binding."""
     def bind(value):
         if isinstance(value, str) and value.startswith("<") and value.endswith(">"):
@@ -183,68 +289,8 @@ def bind_template(skill, tool, case, arguments):
             bound["dos_batch"].setdefault("selections", [{"site": "cell", "orbital": "total"}])
             bound["dos_batch"].setdefault("window_ev", [-0.5, 0.5])
             bound["dos_batch"].setdefault("near_fermi_ev", 0.25)
-    if tool == "ml_train_evaluate_predictions" and isinstance(bound.get("request"), dict):
-        request = bound["request"]
-        if case == "sissopp-grouped-fit" and request["rows"] == []:
-            request["rows"] = [
-                dict(sample_id=f"r{i}", values=[force, distance], label=2.75 * force * distance,
-                     material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"rot{i}")
-                for i, (force, distance) in enumerate(((1, 3), (2, 1.5), (3, 5), (4, 2)))
-            ]
-        if case == "optuna-grouped-tuning" and request["rows"] == []:
-            request["rows"] = [
-                dict(
-                    sample_id=f"r{i}", values=[float(i)], label=float(2 * i + i % 2),
-                    material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"p{i}",
-                    source_sha256=hashlib.sha256(f"r{i}".encode()).hexdigest(),
-                    task_id=f"task-{i}", element="Fe" if i < 6 else "Ni", species="O",
-                )
-                for i in range(12)
-            ]
-        matrices = (request["candidate_explanation"].setdefault("feature_matrices", [])
-                    if case == "candidate-explanation" else [])
-        if request.get("feature_matrix") == {} or (case == "candidate-explanation" and not matrices):
-            contexts = request.get("interval_contexts", {})
-            # Keep the documented context IDs when supplying only the missing matrix.
-            samples = [*contexts] if isinstance(contexts, dict) and contexts else ["left", "right"]
-            n = len(samples)
-            matrix = {
-                "samples": samples,
-                "columns": [{"name": "states"}],
-                "values": [[float(index)] for index in range(1, n + 1)],
-                "provenance": [{} for _ in samples],
-                "missing_reasons": [[None] for _ in samples],
-                "reference": "E-E_F per sample",
-                "normalization": "cell or sum of selected atoms",
-                "width": "weighted standard deviation",
-                "window_ev": [-1.0, 1.0],
-                "near_fermi_ev": [-0.5, 0.5],
-                "imputed": False,
-                "method_compatibility_verified": False,
-                "selections": [],
-            }
-            if case == "candidate-explanation":
-                matrices.append(matrix)
-            else:
-                request["feature_matrix"] = matrix
-        if case in {"pareto-acquisition", "bayesian-acquisition"} and request["acquisition"]["rows"] == []:
-            request["acquisition"]["rows"] = [
-                dict(sample_id=k, parent_id=k, material_id=k, rotation_group=k, cost=1)
-                for k in request["feature_matrix"]["samples"]
-            ]
-    if (
-        tool == "ml_train_evaluate_predictions"
-        and case == "symbolic-dimensional"
-        and bound["request"]["rows"] == []
-    ):
-        bound["request"]["rows"] = [
-            dict(sample_id=k, parent_id=k, material_id=k, values=[x], label=2 * x)
-            for k, x in (("left", 1.0), ("right", 2.0))
-        ]
-    if tool == "ml_train_evaluate_predictions" and case == "candidate-ranking":
-        candidates = bound["request"]["candidate_explanation"]["candidates"]
-        if not candidates:
-            candidates.append({"sample_id": "left", "values": [1.0, 2.0, 3.0]})
+    if tool == ML_REGRESSION and isinstance(bound.get("request"), dict):
+        bind_regression_template(bound["request"])
     return bound
 
 
@@ -265,7 +311,7 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
         source_args = helpers.skill_example(skill, tool, case=case, skills_root=source_root)
         assert source_args == helpers.skill_example(skill, tool, case=case, skills_root=installed_root)
         try:
-            args = bind_template(skill, tool, case, source_args)
+            args = bind_template(skill, tool, source_args)
             bound_count += args != source_args
             if "server" in args and "tool" in args:
                 validate(args, snapshot["public"]["chem_compute_call_tool"]["inputSchema"])
@@ -278,7 +324,7 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
                     validate(common, definition["inputSchema"])
             else:
                 validate(args, by_tool[tool]["inputSchema"])
-            if tool == "ml_train_evaluate_predictions" and case == "supported-intervals":
+            if tool == ML_REGRESSION and args["request"].get("interval_contexts"):
                 request = args["request"]
                 unknown = request["interval_contexts"].keys() - set(request["feature_matrix"]["samples"])
                 assert not unknown, f"interval contexts reference unknown samples: {sorted(unknown)}"
@@ -537,8 +583,9 @@ async def smoke(base: Path):
 
     from mcp import ClientSession, StdioServerParameters
 
-    if base.exists():
+    if base.exists() or base.is_symlink():
         raise ValueError("smoke_destination_must_be_new")
+    base = base.resolve()
     base.mkdir(parents=True)
     installer = load("portable_installer_smoke", ROOT / "tools/mcp/install_portable_mcp.py")
     manager = load("portable_manager_smoke", ROOT / "tools/mcp/manage_portable_mcp.py")
@@ -658,8 +705,14 @@ async def smoke(base: Path):
     assert source_origin["status"] == "ok" and installed_origin == source_origin
     assert source_origin["router_module"] == "tools/mcp/chem_mcp_server.py"
     assert source_origin["core_module"] == "packages/chem_compute_core/src/chem_compute_core/__init__.py"
-    active = params.model_copy(update={"args": ["-I", str(runtime / "launch_active.py")]})
+    barrier = base / "in-flight"
+    barrier.mkdir()
+    active = params.model_copy(update={
+        "args": ["-I", str(runtime / "launch_active.py")],
+        "env": {**env, "CHEM_COMPUTE_SMOKE_STATUS_BARRIER": str(barrier)},
+    })
     lazy_query = {"server": "services", "tool": "services_status", "detail": "full"}
+    switch_metrics = {"calls": 0, "response_bytes": 0}
     async with stdio_client(active) as streams, ClientSession(*streams) as session:
         init = await session.initialize()
         assert init.model_dump(mode="json") == source_catalog["identity"]
@@ -676,15 +729,45 @@ async def smoke(base: Path):
             assert failed_overwrite["error_code"] == "install_managed_release_requires_manager", failed_overwrite
             assert await reader.send_ping()
         make_test_revision(second)
+        pointer = runtime / "active-release.json"
+        old_state = pointer.read_bytes()
+        manifest = second / "install-manifest.json"
+        expected_manifest = manifest.read_bytes()
+        manifest.write_bytes(b"{}")
+        try:
+            await asyncio.to_thread(manager.activate, runtime, second, Path(sys.executable))
+        except manager.ManagerFailure as exc:
+            assert exc.error_code.startswith("manifest_")
+        else:
+            raise AssertionError("activation accepted a damaged candidate manifest")
+        finally:
+            manifest.write_bytes(expected_manifest)
+        assert pointer.read_bytes() == old_state
+        assert await session.send_ping()
         started = perf_counter()
         await asyncio.to_thread(manager.activate, runtime, second, Path(sys.executable))
         timings["upgrade_seconds"] = perf_counter() - started
+        observed_old = await call(
+            session, "chem_compute_list_servers", {"compact": True}, metrics=switch_metrics
+        )
+        assert observed_old["server_version"] == init.serverInfo.version
+        active_probe = await asyncio.to_thread(parity.probe_new_process, runtime, include_binding=True)
+        transition = parity.session_transition(observed_old["server_version"], active_probe)
+        assert active_probe["active_binding_status"] == "confirmed", active_probe
+        assert transition["status"] == "session_version_differs"
+        started = perf_counter()
         async with stdio_client(active) as new_streams, ClientSession(*new_streams) as new_session:
             revised = await new_session.initialize()
-            assert revised.serverInfo.version != init.serverInfo.version
+            timings["reconnect_initialize_seconds"] = perf_counter() - started
+            assert revised.serverInfo.version == transition["fresh_version"]
             assert [tool.name for tool in (await new_session.list_tools()).tools] == names
+            observed_new = await call(
+                new_session, "chem_compute_list_servers", {"compact": True}, metrics=switch_metrics
+            )
+            assert observed_new["server_version"] == revised.serverInfo.version
             refreshed = await call(
-                new_session, DISCOVER, {**schema_input, "if_schema_version": installed_version}
+                new_session, DISCOVER, {**schema_input, "if_schema_version": installed_version},
+                metrics=switch_metrics,
             )
             assert not refreshed["not_modified"] and refreshed["tools"]
             previous = await call(
@@ -697,13 +780,29 @@ async def smoke(base: Path):
                 source_catalog["rows"]["services"]["services_status"]["description"]
             )
             assert "portable upgrade fixture" in new_lazy["tools"][0]["description"]
-            started = perf_counter()
-            await asyncio.to_thread(manager.rollback, runtime)
-            timings["rollback_seconds"] = perf_counter() - started
+            in_flight = asyncio.create_task(call(new_session, "chem_compute_call_tool", {
+                "server": "services", "tool": "services_status",
+                "arguments": {"project_root": str(project)},
+            }, metrics=switch_metrics))
+            try:
+                async with asyncio.timeout(20):
+                    while not (barrier / "started").exists():
+                        assert not in_flight.done(), await in_flight
+                        await asyncio.sleep(0.02)
+                started = perf_counter()
+                await asyncio.to_thread(manager.rollback, runtime)
+                timings["rollback_seconds"] = perf_counter() - started
+                assert not in_flight.done()
+                async with stdio_client(active) as rolled_streams, ClientSession(*rolled_streams) as rolled:
+                    restored = await rolled.initialize()
+                    assert restored.serverInfo.version == init.serverInfo.version
+                    assert await rolled.send_ping()
+                    assert not in_flight.done()
+            finally:
+                (barrier / "continue").touch()
+                completed = await asyncio.wait_for(in_flight, timeout=20)
+            assert completed["result"]["served_by"] == "portable upgrade fixture"
             assert await new_session.send_ping()
-    async with stdio_client(active) as streams, ClientSession(*streams) as session:
-        restored = await session.initialize()
-        assert restored.serverInfo.version == init.serverInfo.version
     standalone = installer.install(base / "standalone")
     original_config = standalone / "mcp-config.json"
     original_config.write_text('{"custom_fixture": true}', encoding="utf-8")
@@ -733,6 +832,9 @@ async def smoke(base: Path):
             assert init.serverInfo.version != old_version
         new_origin = parity.probe_new_process(standalone)
         assert new_origin == installed_origin == parity.probe_new_process(migration_manager)
+        migrated_binding = parity.probe_new_process(standalone / "launch.py", include_binding=True)
+        assert migrated_binding["active_binding_status"] == "confirmed", migrated_binding
+        assert migrated_binding["active_binding"]["manager_root"] == str(migration_manager)
         await asyncio.to_thread(manager.rollback, migration_manager)
         async with stdio_client(registered) as rolled_streams, ClientSession(*rolled_streams) as rolled:
             assert (await rolled.initialize()).serverInfo.version == old_version
@@ -754,6 +856,9 @@ async def smoke(base: Path):
         symlink_verify = codex_install.verify_install(registered_symlink)
         assert symlink_verify["status"] == "verified", symlink_verify
         assert symlink_verify["binding_layout"] == "registered_manager_symlink"
+        linked_binding = parity.probe_new_process(registered_symlink, include_binding=True)
+        assert linked_binding["active_binding_status"] == "confirmed", linked_binding
+        assert linked_binding["server_version"] == old_version
         symlink_params = params.model_copy(update={"args": ["-I", str(registered_symlink / "launch.py")]})
         async with stdio_client(symlink_params) as streams, ClientSession(*streams) as session:
             assert (await session.initialize()).serverInfo.version == old_version
@@ -790,6 +895,8 @@ async def smoke(base: Path):
         "server_version": init.serverInfo.version,
         "upgraded_server_version": revised.serverInfo.version,
         "rollback_server_version": restored.serverInfo.version,
+        "session_transition": transition,
+        "session_transition_metrics": switch_metrics,
         "tool_count": len(names),
         "codex_verify": verification,
         "runtime_handshake": {

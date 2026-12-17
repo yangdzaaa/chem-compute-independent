@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-from tools.mcp.runtime_parity import compare_runtime_files, file_hashes, runtime_content_sha256
+from tools.mcp.runtime_parity import (
+    compare_runtime_files,
+    file_hashes,
+    probe_new_process,
+    runtime_content_sha256,
+    session_transition,
+)
 
 
 def test_source_has_one_unified_mcp_wrapper() -> None:
@@ -73,3 +80,39 @@ def test_runtime_identity_includes_extracted_handlers_and_engine_sources(tmp_pat
     (source / "parser.py").write_text("# changed parser\n")
     runtime_content_sha256.cache_clear()
     assert runtime_content_sha256(runtime, tmp_path / "packages") != moved
+
+
+def test_probe_reports_pointer_change_instead_of_pairing_two_releases(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+
+    manager = tmp_path / "manager 发行"
+    manager.mkdir()
+    launcher = manager / "launch_active.py"
+    launcher.touch()
+    state = manager / "active-release.json"
+    opened = {
+        "release": str(tmp_path / "release-a"), "python": str(tmp_path / "venv" / "python"),
+        "release_id": "a", "manifest_sha256": "a" * 64,
+    }
+
+    def point_at(binding):
+        state.write_text(json.dumps({"version": "chem.compute.active-release.v1", "current": binding}))
+
+    point_at(opened)
+
+    def completes_as_pointer_changes(command, **options):
+        assert command[1:] == ["-I", str(launcher), "--runtime-probe"]
+        assert options["env"]["CHEM_COMPUTE_RUNTIME_PROBE_BINDING"] == "1"
+        point_at({**opened, "release_id": "b", "manifest_sha256": "b" * 64})
+        return CompletedProcess(command, 0, json.dumps({
+            "server_version": "0.1.0+release-a", "probed_release": opened,
+        }))
+
+    monkeypatch.setattr("tools.mcp.runtime_parity.subprocess.run", completes_as_pointer_changes)
+    probe = probe_new_process(launcher, include_binding=True)
+    assert probe["probed_release"] == opened
+    assert probe["active_binding"]["release_id"] == "b"
+    assert probe["active_binding_status"] == "changed_during_probe"
+    assert session_transition("0.1.0+release-b", probe)["status"] == "retry_probe"
+    assert session_transition("0.1.0+release-b", {"status": "error"})["status"] == "fresh_launch_unverified"
+    assert session_transition("a", {"status": "ok", "server_version": "a"})["status"] == "same_runtime_version"

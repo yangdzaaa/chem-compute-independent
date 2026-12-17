@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 _verified_digests: dict[tuple[Path, Path], str] = {}
+DISCOVERY_TOOL = "chem_compute_list_tools"
 
 
 def _hash_inventory(hashes: dict[str, str]) -> str:
@@ -97,6 +98,57 @@ def compare_runtime_files(source_root: Path, installed_root: Path) -> dict[str, 
     }
 
 
+def _inspect_active_binding(launcher: Path, payload: dict[str, Any]) -> None:
+    """Compare the current pointer with the release actually opened by the probe."""
+    try:
+        manager = launcher.resolve(strict=True)
+        if manager.name == "launch.py":
+            with manager.open(encoding="utf-8") as stream:
+                if stream.readline().rstrip() != "# chem.compute.portable-manager-entry.v1":
+                    return
+                manager = Path(json.loads(stream.readline().removeprefix("# ")))
+        if manager.name != "launch_active.py" or not manager.is_absolute():
+            return
+        state_path = manager.with_name("active-release.json")
+        if state_path.is_symlink():
+            raise ValueError("linked manager state")
+        state = json.loads(state_path.read_bytes())
+        current = state["current"]
+        if state["version"] != "chem.compute.active-release.v1" or not all(
+            Path(current[field]).is_absolute() for field in ("release", "python")
+        ):
+            raise ValueError("invalid manager binding")
+        payload["active_binding"] = {
+            "manager_root": str(manager.parent),
+            "release": current["release"],
+            "python": current["python"],
+            "release_id": current.get("release_id"),
+            "manifest_sha256": current.get("manifest_sha256"),
+        }
+    except (OSError, RuntimeError, UnicodeError, ValueError, TypeError, KeyError):
+        payload["active_binding_error"] = "active_release_binding_unreadable"
+        return
+    observed = payload.get("probed_release")
+    if observed is None:
+        origin = payload.get("runtime_root")
+        status = (
+            "changed_during_probe"
+            if origin and Path(origin) != Path(current["release"]) / "tools" / "mcp"
+            else "legacy_probe"
+        )
+    else:
+        matches = (
+            Path(observed["release"]) == Path(current["release"])
+            and Path(observed["python"]) == Path(current["python"])
+            and all(
+                current.get(field) in (None, observed[field])
+                for field in ("release_id", "manifest_sha256")
+            )
+        )
+        status = "confirmed" if matches else "changed_during_probe"
+    payload["active_binding_status"] = status
+
+
 def probe_new_process(
     installed_root: Path,
     python_executable: str | None = None,
@@ -105,7 +157,12 @@ def probe_new_process(
     include_binding: bool = False,
 ) -> dict[str, Any]:
     """Import the installed router in a fresh process and return its metadata."""
-    installed_root = installed_root.resolve()
+    entrypoint = None
+    if installed_root.name in {"launch.py", "launch_active.py"} and not installed_root.is_dir():
+        entrypoint = installed_root.parent.resolve() / installed_root.name
+        installed_root = entrypoint.parent
+    else:
+        installed_root = installed_root.resolve()
     runtime = (
         installed_root / "tools" / "mcp"
         if (installed_root / "tools" / "mcp").is_dir()
@@ -115,8 +172,10 @@ def probe_new_process(
         name: value for name, value in os.environ.items()
         if name != "PYTHONPATH" and not name.startswith("CHEM_")
     }
-    if include_origin:
+    if include_origin or include_binding:
         environment["CHEM_COMPUTE_RUNTIME_PROBE_ORIGIN"] = "1"
+    if include_binding:
+        environment["CHEM_COMPUTE_RUNTIME_PROBE_BINDING"] = "1"
     bootstrap = (
         "import runpy, sys; from pathlib import Path; runtime, root = map(Path, sys.argv[1:]); "
         "sys.path[:0] = [str(runtime), str(root), "
@@ -126,8 +185,12 @@ def probe_new_process(
     )
     try:
         manager = installed_root / "launch_active.py"
-        if manager.is_file():
+        if entrypoint is not None:
+            launch_probe = [str(entrypoint), "--runtime-probe"]
+        elif manager.is_file():
             launch_probe = [str(manager), "--runtime-probe"]
+        elif (installed_root / "launch.py").is_file() and runtime == installed_root:
+            launch_probe = [str(installed_root / "launch.py"), "--runtime-probe"]
         elif runtime.name == "mcp" and runtime.parent.name == "tools":
             project = runtime.parents[1]
             launcher = project / "launch.py"
@@ -145,6 +208,7 @@ def probe_new_process(
             [python_executable or sys.executable, "-I", *launch_probe],
             cwd=installed_root,
             env=environment,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -171,30 +235,43 @@ def probe_new_process(
     payload["status"] = "ok"
     if include_origin and "runtime_root" not in payload and launch_probe[0] == "-c":
         payload["runtime_root"] = str(runtime)
-    if include_binding:
-        manager_root = installed_root if (installed_root / "active-release.json").is_file() else None
-        registered = installed_root / "launch.py"
-        if manager_root is None and registered.is_symlink():
-            try:
-                manager_root = registered.resolve(strict=True).parent
-            except (OSError, RuntimeError):
-                manager_root = None
-        if manager_root is not None:
-            state_path = manager_root / "active-release.json"
-            try:
-                state = json.loads(state_path.read_bytes())
-                current = state["current"]
-                if state.get("version") == "chem.compute.active-release.v1":
-                    payload["active_binding"] = {
-                        "manager_root": str(manager_root),
-                        "release": current["release"],
-                        "python": current["python"],
-                        "release_id": current.get("release_id"),
-                        "manifest_sha256": current.get("manifest_sha256"),
-                    }
-            except (OSError, UnicodeError, ValueError, TypeError, KeyError):
-                payload["active_binding_error"] = "active_release_binding_unreadable"
+    if include_binding and launch_probe[0] != "-c":
+        _inspect_active_binding(Path(launch_probe[0]), payload)
+    if not include_origin:
+        payload.pop("runtime_root", None)
     return payload
+
+
+def session_transition(session_version: str, fresh_process: dict[str, Any]) -> dict[str, Any]:
+    """Compare a version read from the running connection with a verified launch."""
+    fresh_version = fresh_process.get("server_version")
+    report = {"session_version": session_version, "fresh_version": fresh_version}
+    if fresh_process.get("active_binding_status") == "changed_during_probe":
+        return {
+            **report, "status": "retry_probe",
+            "next_action": "Run the probe again after activation or rollback finishes.",
+        }
+    if (
+        fresh_process.get("status") != "ok" or not isinstance(fresh_version, str)
+        or not fresh_version or "active_binding_error" in fresh_process
+    ):
+        return {
+            **report, "status": "fresh_launch_unverified",
+            "next_action": "Verify the registered entrypoint and active release before switching sessions.",
+        }
+    if session_version == fresh_version:
+        return {**report, "status": "same_runtime_version"}
+    return {
+        **report, "status": "session_version_differs",
+        "next_action": (
+            "Open a fresh MCP connection through the same binding. "
+            "Let in-flight calls finish on the original connection."
+        ),
+        "discovery_calls": [
+            {"tool": "chem_compute_list_servers", "arguments": {"compact": True}},
+            {"tool": DISCOVERY_TOOL, "arguments": {"server": "compute", "detail": "full"}},
+        ],
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -202,8 +279,11 @@ def main(argv: list[str] | None = None) -> int:
         description="Compare source and installed Chem MCP runtime bytes."
     )
     parser.add_argument("source_root", type=Path, help="repository tools/mcp directory")
-    parser.add_argument("installed_root", type=Path, help="release, manager, registered root, or installed tools/mcp")
+    parser.add_argument(
+        "installed_root", type=Path, help="release, manager, registered root or launch script"
+    )
     parser.add_argument("--python", dest="python_executable", default=None)
+    parser.add_argument("--session-version", help="server_version from the running connection's list_servers")
     args = parser.parse_args(argv)
     source_process = probe_new_process(
         args.source_root, args.python_executable, include_origin=True, include_binding=True
@@ -225,8 +305,14 @@ def main(argv: list[str] | None = None) -> int:
         ) == installed_process.get("server_version")
     else:
         report["process_version_match"] = False
+    if args.session_version is not None:
+        report["session_transition"] = session_transition(args.session_version, installed_process)
     print(json.dumps(report, ensure_ascii=True, sort_keys=True))
-    return 0 if report["status"] == "match" and report["process_version_match"] else 1
+    active_stable = (
+        installed_process.get("active_binding_status") != "changed_during_probe"
+        and "active_binding_error" not in installed_process
+    )
+    return 0 if report["status"] == "match" and report["process_version_match"] and active_stable else 1
 
 
 if __name__ == "__main__":

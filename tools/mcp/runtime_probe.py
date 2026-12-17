@@ -12,7 +12,7 @@ from mcp_paths import PROJECT_ROOT, RUNTIME_ROOT
 import chem_compute_core
 
 
-def main() -> int:
+def main(*, binding: dict[str, str] | None = None) -> int:
     router = Path(mcp_server.__file__).resolve()
     core = Path(chem_compute_core.__file__).resolve()
     if not router.is_relative_to(RUNTIME_ROOT) or not core.is_relative_to(PROJECT_ROOT / "packages"):
@@ -28,6 +28,8 @@ def main() -> int:
                 "core_module": core.relative_to(PROJECT_ROOT).as_posix(),
                 **({"runtime_root": str(RUNTIME_ROOT)}
                    if os.environ.get("CHEM_COMPUTE_RUNTIME_PROBE_ORIGIN") == "1" else {}),
+                **({"probed_release": binding}
+                   if binding and os.environ.get("CHEM_COMPUTE_RUNTIME_PROBE_BINDING") == "1" else {}),
             },
             ensure_ascii=True,
         )
