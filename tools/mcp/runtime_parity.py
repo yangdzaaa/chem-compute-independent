@@ -110,7 +110,7 @@ def _inspect_active_binding(launcher: Path, payload: dict[str, Any]) -> None:
         if manager.name != "launch_active.py" or not manager.is_absolute():
             return
         state_path = manager.with_name("active-release.json")
-        if state_path.is_symlink():
+        if state_path.is_symlink() or state_path.is_junction():
             raise ValueError("linked manager state")
         state = json.loads(state_path.read_bytes())
         current = state["current"]
@@ -307,13 +307,16 @@ def main(argv: list[str] | None = None) -> int:
         report = {"status": "unverified", "error_code": "runtime_probe_origin_unavailable"}
     report["source_process"] = source_process
     report["fresh_process"] = installed_process
+    source_content = source_process.get("runtime_content_sha256")
+    installed_content = installed_process.get("runtime_content_sha256")
+    content_available = all(
+        isinstance(value, str) and len(value) == 64 for value in (source_content, installed_content)
+    )
     if source_process.get("status") == "ok" and installed_process.get("status") == "ok":
         report["process_version_match"] = source_process.get(
             "server_version"
         ) == installed_process.get("server_version")
-        report["runtime_content_match"] = source_process.get(
-            "runtime_content_sha256"
-        ) == installed_process.get("runtime_content_sha256")
+        report["runtime_content_match"] = content_available and source_content == installed_content
     else:
         report["process_version_match"] = False
         report["runtime_content_match"] = False
@@ -324,7 +327,11 @@ def main(argv: list[str] | None = None) -> int:
         installed_process.get("active_binding_status") != "changed_during_probe"
         and "active_binding_error" not in installed_process
     )
-    return 0 if report["status"] == "match" and report["process_version_match"] and active_stable else 1
+    matches = (
+        report["status"] == "match" and report["process_version_match"] and active_stable
+        and (not content_available or report["runtime_content_match"])
+    )
+    return 0 if matches else 1
 
 
 if __name__ == "__main__":

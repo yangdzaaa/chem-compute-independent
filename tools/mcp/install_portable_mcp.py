@@ -57,9 +57,10 @@ runtime_lock_suffix = ".runtime-lock.sqlite3"
 expected_release_id = "@RELEASE_ID@"
 files_only = sys.argv[1:] == ["--verify-files"]
 verify_mode = files_only or sys.argv[1:] == ["--verify-install"]
+probe_mode = sys.argv[1:] == ["--runtime-probe"]
 
 def fail(error_code, *, manifest_verified=False, relative=None):
-    if verify_mode:
+    if verify_mode or probe_mode:
         payload = {
             "status": "failed",
             "error_code": error_code,
@@ -69,6 +70,7 @@ def fail(error_code, *, manifest_verified=False, relative=None):
             "installed_integrity_verified": False,
             "runtime_handshake_verified": False,
             "runtime_handshake_status": "not_checked",
+            "python": sys.executable,
         }
         if relative is not None:
             payload["affected_file"] = relative
@@ -131,7 +133,7 @@ if not verify_mode or (not files_only and lock_path.exists()):
         if manifest_path.read_bytes() != manifest_raw:
             raise ValueError("release changed during startup")
     except (OSError, sqlite3.Error, ValueError):
-        if verify_mode:
+        if verify_mode or probe_mode:
             fail("portable_release_unavailable", manifest_verified=True)
         raise SystemExit(
             "portable_release_unavailable: installation changed or is being upgraded; "
@@ -218,20 +220,20 @@ try:
 except (OSError, RuntimeError, ValueError):
     fail("installed_file_inventory_unavailable", manifest_verified=True)
 
-if verify_mode:
+if (verify_mode and not files_only) or probe_mode:
     import importlib
     try:
-        if not files_only:
-            for dependency in (
-                "mcp.server", "yaml", "jsonschema", "pydantic", "starlette", "uvicorn",
-                "psycopg", "psycopg_pool",
-            ):
-                importlib.import_module(dependency)
+        for dependency in (
+            "mcp.server", "yaml", "jsonschema", "pydantic", "starlette", "uvicorn",
+            "psycopg", "psycopg_pool",
+        ):
+            importlib.import_module(dependency)
     except ModuleNotFoundError as exc:
         print(json.dumps({
             "status": "failed",
             "error_code": "runtime_dependency_missing",
             "missing_dependency": exc.name,
+            "python": sys.executable,
             "source_integrity_verified": False,
             "source_integrity_status": "not_checked",
             "manifest_integrity_verified": True,
@@ -247,6 +249,7 @@ if verify_mode:
             "status": "failed",
             "error_code": "runtime_dependency_import_failed",
             "dependency": dependency,
+            "python": sys.executable,
             "exception_type": type(exc).__name__,
             "source_integrity_verified": False,
             "source_integrity_status": "not_checked",
@@ -258,6 +261,7 @@ if verify_mode:
             "verified_files": len(files),
         }))
         raise SystemExit(2)
+if verify_mode:
     print(json.dumps({
         "status": "ok",
         "release_root": str(root),
@@ -316,7 +320,7 @@ elif sys.argv[1:2] == ["--cli"]:
     sys.argv.pop(1)
     from chem_compute_cli.main import app
     app()
-elif sys.argv[1:] == ["--runtime-probe"]:
+elif probe_mode:
     from runtime_probe import main as run_runtime_probe
     raise SystemExit(run_runtime_probe(binding={
         "release": str(root),

@@ -85,6 +85,185 @@ def portable(tmp_path_factory):
     return install(tmp_path_factory.mktemp("portable-science").resolve() / "科研 副本")
 
 
+def test_source_and_relocated_isotope_and_multiobjective_workflows(portable, tmp_path, record_property):
+    import _mcp_test_helpers as helpers
+    from jsonschema import validate
+    from mcp.client.stdio import stdio_client
+    from tools.portable_install_smoke import ML_REGRESSION, call
+    from tools.portable_install_smoke import SOURCE_ENTRY as source_bootstrap
+
+    from mcp import ClientSession, StdioServerParameters
+
+    isotope = "reaction_profile_isotope_rates"
+    reader = "visualization_molecular_analysis"
+    skills = ROOT / ".codex/skills"
+    project, evidence = tmp_path / "project", tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
+    }
+    async def exercise(launch, skill_root):
+        metrics = {"calls": 0, "response_bytes": 0}
+        started = perf_counter()
+        params = StdioServerParameters(command=sys.executable, args=launch, env=env, cwd=project)
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            version = (await session.initialize()).serverInfo.version
+            initialized = perf_counter()
+            domains = await call(session, "chem_compute_list_servers", {"compact": True}, metrics=metrics)
+            assert {"visualization", "reaction-profile", "ml-train"} <= set(domains["servers"])
+            definitions = await call(session, "chem_compute_list_tools", {
+                "selections": {"visualization": [reader], "reaction-profile": [isotope],
+                               "ml-train": [ML_REGRESSION]},
+                "detail": "full", "text_mode": "summary",
+            }, text_full=False, metrics=metrics)
+            assert definitions["status"] == "ok", definitions.get("error")
+            schemas = {row["canonical_name"]: row["inputSchema"] for row in definitions["tools"]}
+            assert set(schemas) == {reader, isotope, ML_REGRESSION}
+
+            def example(skill, tool, case):
+                return helpers.skill_example(skill, tool, case=case, skills_root=skill_root)
+
+            async def invoke(server, tool, arguments):
+                validate(arguments, schemas[tool])
+                result = await call(session, "chem_compute_call_tool", {
+                    "server": server, "tool": tool, "arguments": arguments,
+                }, metrics=metrics)
+                return result["result"]
+
+            isotope_outcome = await _exercise_isotope(project, example, invoke, reader, isotope)
+            ml_outcome = await _exercise_multiobjective(project, example, invoke, ML_REGRESSION)
+        return (version, schemas, isotope_outcome, ml_outcome), {
+            **metrics, "initialize_seconds": initialized - started, "seconds": perf_counter() - started,
+        }
+
+    source, source_metrics = asyncio.run(exercise(["-I", "-c", source_bootstrap, str(ROOT)], skills))
+    moved = portable.with_name("迁移后的科学副本")
+    portable.rename(moved)
+    try:
+        installed, installed_metrics = asyncio.run(
+            exercise(["-I", str(moved / "launch.py")], moved / "skills")
+        )
+        assert source == installed
+    finally:
+        moved.rename(portable)
+    record_property("source", json.dumps(source_metrics))
+    record_property("installed", json.dumps(installed_metrics))
+
+
+async def _exercise_isotope(project, example, invoke, reader, tool):
+    from copy import deepcopy
+    from math import exp
+
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Boltzmann, physical_constants
+
+    args = batch(project, "gaussian")
+    names = ("ts", "reactant", "product", "second", "forward", "reverse")
+    logs = {name: (project / f"{name}.out").read_text(encoding="utf-8") for name in names}
+    cases = []
+    for identifier, mass, saddle_g in (("light", 1.008, -112.44), ("heavy", 2.014, -112.438)):
+        parameters = deepcopy(args["parameters"])
+        irc = parameters["species"]["ts"]["conformers"][0]["irc"]
+        for name, original in logs.items():
+            path = f"{identifier}-{name}.out"
+            data = f" AtmWgt= 12.000 15.995 {mass}\n" + original
+            if name == "ts":
+                data = data.replace("-112.44", str(saddle_g))
+            (project / path).write_text(data, encoding="utf-8")
+            if name in irc["sources"]:
+                irc["sources"][name].update(path=path, expected_sha256=hashlib.sha256(data.encode()).hexdigest())
+            if name in parameters["species"]:
+                parameters["species"][name]["conformers"][0]["path"] = path
+        parameters["species"]["reactant"]["conformers"][1]["path"] = f"{identifier}-second.out"
+        for species in parameters["species"].values():
+            species["isotope_masses_amu"] = [12.0, 15.995, mass]
+        cases.append({"id": identifier, "engine": "gaussian", "parameters": parameters})
+    output = await invoke("visualization", reader, {
+        "project_root": str(project), "operation": "reaction_free_energies",
+        "parameters": {"cases": cases, "workers": 1},
+    })
+    report = output["result"]
+    assert [case["status"] for case in report["runs"]] == ["complete", "complete"], report
+    request = example("chem-gaussian-real-compute-runbook", tool, "irc_isotopes")["arguments"]
+    request["molecular"] = report
+    heavy = report["runs"][1]
+    original = heavy["conditions"]
+    heavy["conditions"] = {**original, "temperature_k": 330.0}
+    blocked = await invoke("reaction-profile", tool, request)
+    assert blocked["status"] == "BLOCK"
+    assert blocked["comparisons"][0]["reason"] == "isotope_cases_require_same_engine_and_conditions"
+    heavy["conditions"] = original
+    compared = await invoke("reaction-profile", tool, request)
+    assert compared["status"] == "ok", compared
+    assert compared["rate_model"] == "classical_eyring"
+    (result,) = compared["comparisons"]
+    expected = exp(0.002 * physical_constants["Hartree energy"][0] / (Boltzmann * result["temperature_k"]))
+    for direction in ("forward", "reverse"):
+        assert result["rates"][0][direction]["rate_ratio"] == pytest.approx(expected, rel=1e-8)
+    return result
+
+
+async def _exercise_multiobjective(project, example, invoke, tool):
+    from copy import deepcopy
+
+    from packages.chem_compute_ml.tests.test_regression_chain import matrix, training
+
+    skill = "chem-ml-real-compute-runbook"
+    energy = training()
+    energy["target"]["name"] = "energy"
+    charge = deepcopy(energy)
+    charge["target"] = {"name": "charge_transfer", "unit": "1", "source": "synthetic fixture"}
+    for label in charge["labels"]:
+        label["label"] = (1 + label["label"]) / 10
+    args = example(skill, tool, "multiobjective-fit")
+    args.update(project_root=str(project))
+    args["request"]["targets"] = [energy, charge]
+    fitted = await invoke("ml-train", tool, args)
+    assert fitted["status"] == "ok", fitted
+    receipt = fitted["receipt"]
+    assert receipt["blind_front"]["groups"] == 2
+    args = example(skill, tool, "multiobjective-selection")
+    args.update(project_root=str(project))
+    request = args["request"]
+    request.update(
+        bundle=receipt["bundle"], expected_bundle_sha256="0" * 64,
+        feature_matrix=matrix(10, 3, offset=10), compact=False, cache_policy="use",
+    )
+    selection = request["selection"]
+    selection.pop("front_verification")
+    selection["rows"] = [
+        dict(sample_id=key, material_id=key, parent_id=key, rotation_group=key, cost=1,
+             element="Fe", species="O")
+        for key in request["feature_matrix"]["samples"]
+    ]
+    failed = await invoke("ml-train", tool, args)
+    assert "multiobjective_bundle_digest_mismatch" in failed["message"]
+    request["expected_bundle_sha256"] = receipt["bundle_sha256"]
+    recovered = await invoke("ml-train", tool, args)
+    assert recovered["status"] == "ok", recovered
+    checked = recovered["receipt"]
+    assert checked["cache_status"] == "miss"
+    plan = checked["plan"]
+    points = {row["sample_id"]: (
+        row["predictions"]["energy"]["prediction"],
+        -row["predictions"]["charge_transfer"]["prediction"],
+    ) for row in checked["candidates"]}
+    expected = {
+        key for key, point in points.items()
+        if not any(other != point and all(a <= b for a, b in zip(other, point, strict=True))
+                   for other in points.values())
+    }
+    assert set(plan["pareto_front_ids"]) == expected and plan["cost"] <= 4
+    request.update(expected_plan_sha256=plan["plan_sha256"], page_offset=1, page_size=1)
+    warm = (await invoke("ml-train", tool, args))["receipt"]
+    assert warm["cache_status"] == "hit" and warm["candidates"] == checked["candidates"][1:2]
+    return {"blind_front": receipt["blind_front"], "plan": plan, "points": points}
+
+
 @pytest.mark.parametrize("case", ["optuna-grouped-tuning", "tree-shap", "sissopp-grouped-fit"])
 def test_source_and_portable_ml_skill_recovery(portable, tmp_path, case, record_property):
     import _mcp_test_helpers as helpers
