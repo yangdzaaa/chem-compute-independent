@@ -170,6 +170,10 @@ def analysis_schema():
             "items": {"type": "number", "minimum": 0},
             "description": "Optics only. Integrate projected dielectric loss inside a covered interval and retain native points in that interval.",
         },
+        gw_iteration={
+            "type": "integer", "minimum": 1,
+            "description": "GW only. Select the numbered QP iteration as printed by VASP.",
+        },
         kpath={
             "type": "string",
             "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",

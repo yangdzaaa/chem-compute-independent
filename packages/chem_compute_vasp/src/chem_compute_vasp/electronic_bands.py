@@ -707,6 +707,8 @@ def batch(root, options, *, cache=None):
         try:
             if "photon_window_ev" in item and item.get("kind") != "optics":
                 raise ValueError("photon_window_requires_optics")
+            if "gw_iteration" in item and item.get("kind") != "gw":
+                raise ValueError("gw_iteration_requires_gw")
             stamps = (
                 verified_file(
                     root, item, 512_000_000, incremental=options.get("incremental", False)
@@ -737,6 +739,8 @@ def batch(root, options, *, cache=None):
             version = "analysis_optics.v2" if item.get("kind") in {"optics", "bse"} else "analysis.v7"
             if item.get("kind") == "dfpt":
                 version = "analysis_static_response.v1"
+            elif item.get("kind") in {"gw", "bse"}:
+                version = "analysis_many_body.v1"
             raw = (
                 cache.get([version, item["source_sha256"], recipe], compute)
                 if cache

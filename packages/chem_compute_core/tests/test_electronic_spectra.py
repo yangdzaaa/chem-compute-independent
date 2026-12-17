@@ -590,18 +590,24 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
-    bse = '<modeling><i name="ALGO">BSE</i><varray name="opticaltransitions"><v>3.0 0</v><v>3.1 2</v></varray></modeling>'
+    bse = (
+        '<modeling><generator><i name="version">6.4.3</i></generator>'
+        '<parameters><i name="ALGO">BSE</i><i name="NBANDSO">4</i><i name="NBANDSV">8</i></parameters>'
+        '<varray name="opticaltransitions"><v>3.0 0</v><v>3.1 2</v></varray></modeling>'
+    )
     qp = (
         "k-point 1 : 0 0 0\n band No. KS-energies QP-energies sigma(KS) V_xc(KS) V^pw_x(r,r') Z occupation Imag(sigma)\n\n"
         " 4 -2.0D+0 -1.8 -2.6 -1.5 -3.7 0.8 2.0 0.07\n 5 1.0 1.9 0.1 0.3 0.4 0.9 0.0 0.01\n"
     )
     method = (
-        " ALGO = EVGW0\nQP shifts <psi_nk| G(iteration)W_0 |psi_nk>: iteration 1\n"
+        " vasp.6.4.3 05Jul24\n ALGO = EVGW0\n NELMGW = 2\nQP shifts <psi_nk| G(iteration)W_0 |psi_nk>: iteration 1\n"
         "for sc-GW calculations column KS-energies equals QP-energies in previous step\n"
     )
     args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="gw_bse_readback")
     args["workdir"] = str(tmp_path)
     assert [entry["kind"] for entry in args["analysis_batch"]["samples"]] == ["bse", "gw"]
+    iteration = args["analysis_batch"]["samples"][1]["gw_iteration"]
+    second_iteration = method.replace("iteration 1", "iteration 2") + qp.replace("KS-energies", "old QP-enery")
     samples = []
     for filename, kind, content in (
         ("bse.xml", "bse", bse),
@@ -610,6 +616,7 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
         ("repeat.out", "gw", qp + qp),
         ("truncated.out", "gw", qp + qp.replace("k-point 1", "k-point 2").rsplit(" 5", 1)[0]),
         ("mixed.out", "gw", method + qp + method.replace("iteration 1", "iteration 2") + qp.replace("k-point 1", "k-point 2")),
+        ("selected.out", "gw", method + qp + second_iteration),
     ):
         (tmp_path / filename).write_text(content)
         samples.append(
@@ -645,7 +652,7 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
             ]["kind"]["enum"]
         )
         for detail in (True, False):
-            args["analysis_batch"].update(samples=samples, detail=detail)
+            args["analysis_batch"].update(samples=samples[:6], detail=detail)
             response = call_mcp_tool(
                 server,
                 "chem_compute_call_tool",
@@ -665,6 +672,9 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
             ]
             bse_record, gw_record = result["records"]
             assert bse_record["lowest_reported_transition_ev"] == 3.0
+            assert bse_record["energy_reference"] == "excitation_energy"
+            assert bse_record["vasp_version"] == "6.4.3"
+            assert bse_record["method_evidence"]["effective_parameters_as_stored"]["NBANDSO"] == "4"
             assert bse_record["optical_gap_ev"] is None
             assert gw_record["parsed_blocks"] == 2 and not gw_record["coverage_verified"]
             assert gw_record["method_evidence"] == {"algorithm": "EVGW0", "family": "gw", "iteration": 1}
@@ -676,11 +686,29 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
                 assert gw_record["kpoint_blocks"][1]["coordinate_as_stored"] == [0.5, 0, 0]
             else:
                 assert "transitions" not in bse_record and "quasiparticles" not in gw_record and "kpoint_blocks" not in gw_record
-        args["analysis_batch"].update(samples=[samples[0], samples[2]], detail=True)
-        recovered = call_mcp_tool(server, "chem_compute_call_tool", {
-            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
-        }, 23)["result"]
+        selected = dict(samples[6], gw_iteration=iteration)
+        args["analysis_batch"].update(samples=[samples[0], selected], detail=True)
+
+        def replay(index):
+            return call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)["result"]
+
+        recovered = replay(23)
         assert not recovered["errors"]
+        gw_record = recovered["records"][1]
+        assert gw_record["vasp_version"] == "6.4.3"
+        assert gw_record["reported_controls"]["NELMGW"] == 2
+        assert gw_record["correction_reference"] == "reported_ks_column"
+        selected["gw_iteration"] = 2
+        second = replay(24)["records"][1]
+        assert second["correction_reference"] == "previous_qp"
+        assert second["quasiparticles"][0]["ks_ev"] is None
+        assert second["quasiparticles"][0]["baseline_energy_ev"] == -2
+        selected["gw_iteration"] = 3
+        assert replay(25)["errors"][0]["reason"] == "requested_gw_iteration_missing"
+        selected["gw_iteration"] = iteration
+        assert replay(26)["records"] == recovered["records"]
     finally:
         server.kill()
         server.wait()

@@ -596,12 +596,14 @@ Supply the hash-bound XML source fields and use the dielectric comment and Carte
   "parse_only": true,
   "analysis_batch": {"detail": true, "samples": [
     {"kind": "bse", "id": "bse", "path": "bse.xml", "source_sha256": "<bse-source-sha256>"},
-    {"kind": "gw", "id": "gw", "path": "gw.out", "source_sha256": "<gw-source-sha256>"}
+    {"kind": "gw", "id": "gw", "path": "gw.out", "source_sha256": "<gw-source-sha256>", "gw_iteration": 1}
   ]}
 }
 ```
 
-Bind the BSE output XML and GW OUTCAR to their own source paths and digests. The BSE result returns reported transition energies and oscillator strengths. The GW detail reports the printed k-point blocks, KS and quasiparticle energies and available occupation and renormalization columns. Algorithm and iteration evidence come from the output. If tables are repeated or span iterations, provide the complete output for a single iteration. A lowest reported transition and a sampled quasiparticle correction leave the optical gap and exciton binding energy undetermined. [VASP GW output](https://vasp.at/wiki/Practical_guide_to_GW_calculations)
+Bind the BSE output XML and GW OUTCAR to their own paths and digests. The BSE record reports excitation energies, oscillator strengths as stored, nonpositive transition count and printed band-window controls. Its energy axis is excitation energy. GW detail retains the printed k-point blocks, quasiparticle energies, occupation and renormalization columns where reported. Use `gw_iteration` to select an explicitly numbered table, updating it when the requested cycle changes. Check `correction_reference` before using the difference between the two energy columns: the first may be the previous QP iterate. Even the KS-named column can contain prior QP energies in self-consistent GW. Tables repeated within a selected iteration or inconsistent across its k-point blocks require a clean output. A sampled transition and a sampled quasiparticle correction leave the optical gap and exciton binding energy undetermined. [VASP GW output](https://vasp.at/wiki/Practical_guide_to_GW_calculations)
+
+For GW inputs, check the VASP version and whether NBANDS was explicitly set. VASP 6.3 and later offer a single-step route when the supported GW algorithm is used and NBANDS is omitted. In two-step calculations, check the basis, k-grid, spin and the matching WAVECAR and, where required, WAVEDER. Use the actual OUTCAR and the documented version-specific iteration tag to determine what ran. Conventional BSE also needs screening from the preceding GW calculation and explicit checks on the occupied/empty bands and electron-hole energy cutoff. Model BSE uses its own screening parameters. Parsed controls identify what was printed. Scientific checks still require convergence and verifiable parent artifacts. [VASP BSE inputs](https://vasp.at/wiki/BSE_calculations)
 
 When the XML contains several dielectric responses, select the exact comment, such as `density-density` or `current-current`. The parser honors reported tensor column names and accepts equivalent off-diagonal names of a symmetric tensor. Recover the original column definitions after a tensor-column error.
 
