@@ -20,6 +20,57 @@ For ASE-labelled structures, pass `frames.ase_labels` with one file per split. E
 
 For CP2K or QE, discover `md_engine_aimd_run` and `md_analysis_aimd`. Ingest the native trajectory, select committed frames with `static_steps`, then run isolated single-point calculations on the exact selected cell and ordered geometry with the same method. Bind converged labels with `md_analysis_aimd` and pass the pinned report to `import_aimd`. Use one parent and trajectory ID per independent trajectory. Do not mix CP2K and QE energies in one fit solely because the nominal functional matches. If the bound report includes tensile-positive stress in eV/Å³, this is used automatically. An optional manual stress binding must agree with the reported tensor after converting units and pressure sign. A missing tensor stays missing and blocks stress-weighted fitting on that frame. [CP2K analytical stress](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/FORCE_EVAL.html#STRESS_TENSOR) · [PWscf stress and force output](https://www.quantum-espresso.org/Doc/INPUT_PW.html#tstress)
 
+For a bounded MLP reaction-path probe, use `operation="neb"` with the same model receipt, ordered elements, full-periodic fixed cell and declared electronic state at both endpoints. The implementation uses ASE's NEB force projection and a deterministic per-atom displacement cap. It writes the full image path, raw image forces, projected NEB forces, endpoint energy difference and force or barrier candidates. `steps` is a segment length. The checkpoint stores every image geometry and the request/model digest. Running two segments with `previous` reproduces a continuous run, including candidate geometry hashes. This is a path exploration and engineering check. The barrier is not a qualified transition-state barrier without independent reference labels and endpoint and transition-state convergence.
+
+Pass the NEB receipt in `plan_relabel.neb_paths` with the same two-model comparison used for MD candidates. The existing grouped disagreement selector applies parent, trajectory, rotation, holdout and spacing filters. Label the selected image through `single_point_feedback` using its manifest binding. A candidate remains unlabeled until that pinned native single-point result is imported.
+
+```json mcp=ml_train_mlp case=neb_reaction_path
+
+{
+  "request": {
+    "operation": "neb",
+    "model": {
+      "receipt": {"path": "<fitted model receipt>", "sha256": "<receipt SHA-256>"},
+      "model_sha256": "<model SHA-256>"
+    },
+    "steps": 4,
+    "settings": {
+      "trajectory_id": "mlp-neb-round-1",
+      "parent_id": "reaction-parent-1",
+      "initial": "<ordered full-periodic MlpGeometry>",
+      "final": "<ordered full-periodic MlpGeometry>",
+      "electronic_state": {"charge": 0, "multiplicity": 1},
+      "internal_images": 3,
+      "spring_constant": 0.1,
+      "steps": 4,
+      "fmax_ev_per_angstrom": 0.05,
+      "max_step_angstrom": 0.03,
+      "interpolation": "linear",
+      "climb": false,
+      "candidate_count": 2,
+      "fixed_indices": [0]
+    }
+  }
+}
+```
+
+```json mcp=ml_train_mlp case=neb_disagreement_relabel
+{
+  "request": {
+    "operation": "plan_relabel",
+    "segments": [],
+    "neb_paths": [{"path": "<NEB receipt>", "sha256": "<receipt SHA-256>"}],
+    "comparison_models": ["<model reference 1>", "<model reference 2>"],
+    "budget": {
+      "max_candidates": 1,
+      "budget": 1,
+      "cost_per_label": 1,
+      "cost_unit": "single_point_label"
+    }
+  }
+}
+```
+
 ```json mcp=ml_train_mlp case=native_static_label
 {
   "request": {

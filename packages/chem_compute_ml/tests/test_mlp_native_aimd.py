@@ -93,6 +93,12 @@ async def _exercise(server, project, root, template, engine):
     sample_mace = skill_example(
         skill, "mlp_read_receipt", case="mace_dataset_partition", skills_root=skills
     )
+    sample_neb = skill_example(
+        skill, "ml_train_mlp", case="neb_reaction_path", skills_root=skills
+    )
+    sample_neb_plan = skill_example(
+        skill, "ml_train_mlp", case="neb_disagreement_relabel", skills_root=skills
+    )
     async with stdio_client(server) as stream, ClientSession(*stream) as client:
         await client.initialize()
         servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
@@ -105,7 +111,11 @@ async def _exercise(server, project, root, template, engine):
         schemas = {row["name"]: row["inputSchema"] for row in discovery.structuredContent["tools"]}
         assert len(schemas) == 4
         assert "SinglePointFeedback" in schemas["ml_train_mlp"]["$defs"]
+        assert "NebOperation" in schemas["ml_train_mlp"]["$defs"]
         assert "dataset_mace_extxyz" in (
+            schemas["mlp_read_receipt"]["$defs"]["InspectOperation"]["properties"]["section"]["enum"]
+        )
+        assert "neb_candidates" in (
             schemas["mlp_read_receipt"]["$defs"]["InspectOperation"]["properties"]["section"]["enum"]
         )
 
@@ -251,6 +261,71 @@ async def _exercise(server, project, root, template, engine):
         evaluation = await ml({"operation": "validate", "model": model_ref,
                                "frames": {"imports": [validation]}})
         assert evaluation["status"] == "ok", evaluation
+
+        def neb_geometry(raw):
+            value = deepcopy(raw)
+            if "symbols" in value:
+                value["species"] = value.pop("symbols")
+            return value
+
+        neb_settings = {
+            "trajectory_id": "sevennet-neb",
+            "parent_id": "sevennet-h2",
+            "initial": neb_geometry(rows[0]["geometry"]),
+            "final": neb_geometry(rows[1]["geometry"]),
+            "electronic_state": STATE,
+            "internal_images": 2,
+            "steps": 4,
+            "spring_constant": 0.1,
+            "fmax_ev_per_angstrom": 1e-12,
+            "max_step_angstrom": 0.01,
+            "candidate_count": 2,
+            "fixed_indices": [0],
+        }
+        neb_request = {
+            **sample_neb["request"],
+            "model": model_ref,
+            "settings": {**sample_neb["request"]["settings"], **neb_settings},
+        }
+        neb_full = await ml({**neb_request, "steps": 4})
+        neb_first = await ml({**neb_request, "steps": 2})
+        assert neb_full["status"] == "ok", neb_full
+        assert neb_first["status"] == "ok", neb_first
+        neb_second = await ml({
+            **neb_request, "steps": 2, "previous": neb_first["receipt"],
+        })
+        assert neb_full["status"] == neb_second["status"] == "ok", (neb_full, neb_second)
+        assert neb_full["checkpoint_sha256"] == neb_second["checkpoint_sha256"]
+        assert neb_full["path_sha256"] == neb_second["path_sha256"]
+        neb_page = await ml({
+            "operation": "inspect", "receipt": neb_second["receipt"],
+            "section": "neb_candidates",
+        }, inspect=True)
+        assert len(neb_page["value"]["items"]) == 2
+
+        neb_plan = await ml({
+            **sample_neb_plan["request"],
+            "neb_paths": [neb_second["receipt"]],
+            "comparison_models": [model_ref, peer_ref],
+            "known_labels": [train, test, validation],
+        })
+        assert neb_plan["status"] == "ok", neb_plan
+        neb_manifest = await ml({
+            "operation": "inspect", "receipt": neb_plan["receipt"], "section": "manifest_frames",
+        }, inspect=True)
+        neb_frame = neb_manifest["value"]["items"][0]
+        neb_label, _ = await single_point(neb_frame, "neb-feedback")
+        neb_feedback = await ml({
+            **sample_feedback["request"],
+            "energy_reference": method,
+            "feedback_plan": neb_plan["receipt"],
+            "bindings": [bind(neb_frame, "train")],
+            "single_point_feedback": {
+                "method_ref": method, "energy_kind": "potential_ev",
+                "labels": [persist(neb_label, "neb-feedback-label")],
+            },
+        })
+        assert neb_feedback["status"] == "ok", neb_feedback
 
         geometry = deepcopy(rows[0]["geometry"])
         geometry["positions_angstrom"][1][0] += 0.045
