@@ -1025,13 +1025,28 @@ def test_paired_selectivity_accounts_for_shared_flux_and_withholds_unresolved_de
     assert evidence[0]["status"] == "bounded"
     assert evidence[0]["standard_error_ignoring_product_covariance"] > 0.1
     assert evidence[0]["paired_standard_error"] < 1e-14
-    assert evidence[0]["ci95"] == pytest.approx([1 / 3, 1 / 3], abs=1e-7)
+    assert evidence[0]["ci95"] == pytest.approx([1 / 3, 1 / 3], abs=1e-13)
+    assert evidence[0]["covariance_effect_on_standard_error"] == pytest.approx(
+        -evidence[0]["standard_error_ignoring_product_covariance"]
+    )
     unresolved = paired_ratio_evidence(
         [[0.0, 0.0], [3e-260, 9e-260], [0.0, 0.0]], [1, 1], [0.25, 0.75]
     )
     assert unresolved[0]["status"] == "denominator_unresolved"
     assert unresolved[0]["ci95"] is None
     assert paired_ratio_evidence([[1, 2]], [1, 1], [1 / 3, 2 / 3]) is None
+
+
+def test_paired_selectivity_keeps_invariant_total_with_anticorrelated_products():
+    rows = [[0.001 * i, 0.001 * (10 - i)] for i in range(1, 10)]
+    small = 1e-240
+    scaled = [[value * small for value in row] for row in rows]
+    evidence = paired_ratio_evidence(scaled, [1, 1], [0.5, 0.5])
+    for row in evidence:
+        assert row["status"] == "bounded"
+        assert row["ci95"][0] + row["ci95"][1] == pytest.approx(1.0, abs=1e-12)
+        assert row["covariance_effect_on_standard_error"] > 0
+        assert row["paired_standard_error"] == pytest.approx(math.sqrt(7.5 / 9) / 10)
 
 
 def test_selectivity_across_periodic_sizes_retains_paired_replica_evidence():

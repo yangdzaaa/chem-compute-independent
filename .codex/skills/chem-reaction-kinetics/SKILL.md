@@ -9,7 +9,7 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly with `{"task":{"task_family":"microkinetics","schema":"lattice_kmc"}}` for the current model and option definitions. The example below uses synthetic reversible adsorption on four independent sites. Its gate applies only to this fixture. Use the actual upstream gate and sourced rates for research.
 
-The returned schema includes `backend_capabilities` with local installation and version evidence for kmos, kmcos, Zacros and KMCLib. `adapter="finite_cell"` identifies the opt-in kmos and kmcos cross-check. `adapter="probe_only"` identifies Zacros and KMCLib. `backend_probe=true` adds the same capability snapshot to a run. Every run emits `input_receipt` with the document, options, network, source and evidence-kind digests. Preserve this receipt when handing MKM, DFT or MLP rates into a spatial run.
+The returned schema includes `backend_capabilities` with local installation and version evidence for kmos, kmcos, Zacros and KMCLib. `adapter="finite_cell"` identifies the opt-in kmos and kmcos cross-check. `adapter="probe_only"` identifies Zacros and KMCLib. Read `installation_evidence`, `runtime_status` and `license_evidence` independently. Zacros discovery checks for an executable without starting it. Its local entitlement remains `unknown`. KMCLib's upstream GPLv3 applies to the upstream repository. An installed distribution's license expression is reported only when its metadata provides it. `backend_probe=true` adds the same capability snapshot to a run. Every run emits `input_receipt` with the document, options, network, source and evidence-kind digests. Preserve this receipt when handing MKM, DFT or MLP rates into a spatial run. [Zacros distribution](https://zacros.org/software/obtain-zacros) · [KMCLib license](https://github.com/leetmaa/KMCLib#license-and-copying)
 
 For a normal in-tree run with capability evidence, add `backend_probe: true` to the existing `options` object. The receipt is returned for every run, including compact and partial responses.
 
@@ -70,13 +70,14 @@ Set `options.backend` to `kmos` or `kmcos` for a bounded local cross-check. Set 
         "chemistry":{"source":"synthetic carbon inventory","surface":{"*":{"formula":"","charge":0},"C":{"formula":"C","charge":0}},"reservoirs":{"C(g)":{"formula":"C","charge":0}}},
         "seeds":[17,39,61,83],"equilibration_s":20,"end_time_s":200,"production_blocks":4
       },
-      "options":{"backend":"kmos","event_budget":6000,"stop_time_s":0.2,"include_checkpoint":true}
+      "options":{"backend":"kmos","event_budget":6000,"stop_time_s":0.2,"include_checkpoint":true,
+        "diagnostics":{"competition":{"origin":"window","channels":{"adsorption":{"rule_id":"ads_top","direction":"forward"},"diffusion":{"rule_id":"hop","direction":"forward"}}}}}
     }
   }
 }
 ```
 
-Expect a partial native receipt. Remove `stop_time_s` and supply the returned checkpoint using the same backend, version, document and seeds. This reconstructs the event prefix in a fresh process and verifies its digest before using the new segment. A corrupted or mismatching prefix is blocked. The earlier event count plus the next event budget must fit the cumulative limit. After a complete run compare time-weighted coverage, directed pairs and fluxes in physical seconds, using independent-replica or time-block errors. A finite-cell comparison supplies numerical cross-check evidence. Scientific qualification remains `not_evaluated`. If the executable, interpreter or build toolchain is unavailable, inspect the blocker and retry after repair, or start a fresh run with `backend="internal"`. Use the internal backend for finite-size and rate-sample studies, exposure, competing first-passage diagnostics and larger cells.
+Expect a partial native receipt. Remove `stop_time_s` and supply the returned checkpoint using the same backend, version, document and seeds. This reconstructs the event prefix in a fresh process and verifies its digest before using the new segment. A corrupted or mismatching prefix is blocked. The earlier event count plus the next event budget must fit the cumulative limit. Finished runs support time-weighted coverage, directed pairs, fluxes and competing first outcomes. Incidence uses independent replicas with the same observation horizon. Use compact pagination for rate, coverage, pair and flux rows. `native_receipt.build_reused` indicates that the current MCP process reused a matching compiled model in memory. A fresh MCP process rebuilds locally. Failed builds are retryable with the original input after fixing the reported blocker. A finite-cell comparison supplies numerical cross-check evidence. Scientific qualification remains `not_evaluated`. Use the internal backend for finite-size and rate-sample studies, integrated exposure, local coordination and larger cells.
 
 For rates at a fixed potential, use `document.network.potential_response` with the unshifted reference MKM, matched surface-state and transition-state grand energies in eV, the potential scale, and evidence per grid point. The same interpolation as the open MKM yields both directional standard-state rates. Spatial mapping then applies activities and the assignment factor once. If you declare `local_balance`, supply the grand-energy change at the **run** potential and reservoir activities. Pair-energy parameters still need their own evidence at those conditions. A target outside the supplied bracket, a reference mismatch or a request for verified constant-potential evidence blocks the run.
 
@@ -108,6 +109,46 @@ For rates at a fixed potential, use `document.network.potential_response` with t
 ```
 
 Inspect `rates[].provenance.potential_response` for the bracket and evaluated network digest, and `input_receipt.potential_energy_point_sources` for the grid sources. This fixture interpolates forward and reverse barriers to 0.74 and 0.77 eV before the forward adsorption activity of 0.35 is applied. If the grid changes, start from fresh initialization and keep the earlier checkpoint with its original input.
+
+For piecewise-constant conditions in one trajectory, set `document.network.potential_protocol`. Each stage ends at an absolute physical time in seconds. End times strictly increase and the last equals `document.end_time_s`. The first stage uses the grid target and reference activities. Later stages can replace individual dimensionless reservoir activities for that interval. Omitted values return to the reference, so changes never compound. The native kmos/kmcos cross-check takes one fixed condition per run. Use the internal solver for an evolving potential.
+
+```json mcp=chem_compute_campaign_plan_followups case=spatial_potential_protocol
+{
+  "task":{"task_id":"spatial-potential-protocol","task_family":"microkinetics","gate_status":"PASS","handoff":{
+    "model":"lattice_kmc",
+    "document":{
+      "lattice":{"mode":"explicit","source":"synthetic single-site reference","sites":[{"id":"a","site_type":"A","initial":"*"}]},
+      "site_types":{"A":["*","C"]},
+      "rules":[{"id":"adsorb","roles":[{"site_type":"A","before":"*","after":"C"}],
+        "rate":{"mode":"open_network","ts":"ads","factor_per_assignment":1,"mapping_source":"single-site adsorption"}}],
+      "network":{"source":"synthetic reference MKM","evidence_kind":"synthetic","site_type_pools":{"A":"A"},
+        "document":{"model":"open","pools":{"A":1},"initial":{"*":1,"C":0},"time_s":2.5,"residual_tolerance_s_inv":0.000001,
+          "species":{
+            "*":{"formula":"","charge":0,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+            "C":{"formula":"C","charge":0,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+            "C(g)":{"formula":"C","charge":0,"sites":{},"g_ev":0,"activity":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"}},
+          "steps":[{"ts":"ads","reactants":{"C(g)":1,"*":1},"products":{"C":1},"forward_barrier_ev":0.76,"imaginary_modes":1,"connectivity_evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"}]},
+        "potential_response":{"model":"linear_grand_free_energy_interpolation","potential_scale":"synthetic scale","potential_v":0,"reference_potential_v":0,
+          "temperature_k":300,"method_profile":"analytic","reference_state":"1bar","points":[
+            {"potential_v":0,"surface_ev":{"*":0,"C":0},"transition_ev":{"ads":0.76},"evidence":"synthetic reference"},
+            {"potential_v":0.2,"surface_ev":{"*":0,"C":-0.06},"transition_ev":{"ads":0.72},"evidence":"synthetic shifted"}]},
+        "potential_protocol":{"evidence":"synthetic zero-feed then two operating points","stages":[
+          {"end_time_s":0.5,"potential_v":0},
+          {"end_time_s":1.5,"potential_v":0.1,"reservoir_activities":{"C(g)":0.35}},
+          {"end_time_s":2.5,"potential_v":0.2,"reservoir_activities":{"C(g)":0.12}}]}},
+      "seeds":[1,3,7,9],"equilibration_s":0,"end_time_s":2.5,"production_blocks":4,"track_exposure":["adsorb"]
+    },
+    "options":{"event_budget":1000,"stop_time_s":0.5,"include_checkpoint":true,"detail":"compact",
+      "diagnostics":{"competition":{"channels":{"adsorption":{"rule_id":"adsorb","direction":"forward"},"desorption":{"rule_id":"adsorb","direction":"reverse"}}}}}
+  }}
+}
+```
+
+The first call stops at the switch with zero events. A later positive rate keeps the vacant lattice from being classified as absorbing. Resume with the returned checkpoint and remove `stop_time_s`. Read `potential_protocol.stages[].rates` for each condition and `windows.production` for time-integrated coverage, flux and first passage across the protocol. Top-level `rates` describe the first stage. For compact output the same `row_offset` and `row_limit` page each stage's rate table. A malformed boundary, out-of-grid target or changed protocol blocks the run. Restore the original protocol to resume, or start a fresh run for a changed protocol.
+
+The protocol assumes the same spatial topology and pair energies throughout. With local detailed balance, declare the first stage's grand-energy change using its activities. Later changes are derived from the same energy grid and reservoir activity ratios. Zero activity can disable an event direction. If a rule explicitly claims reversible local balance, both rates must remain positive at each stage. A production window that crosses a switch gives driven trajectory statistics. `sampling_tolerance` for steady production requires all switches to precede that window. Within each stage the next-event clock uses the constant total propensity in the current state. At a deterministic switch the remaining unit-exponential hazard can be resampled by memorylessness. This is the piecewise-constant case of integrated intensities for time-dependent reactions. [Anderson, 2007](https://doi.org/10.1063/1.2799998)
+
+For joint rate and finite-size uncertainty, supply `options.rate_study` and `options.size_study`. If a rate sample changes the reference energies or barriers for a potential-dependent model, include its matching `potential_response` grid in that sample. The potential scale, target, reference, temperature and grid coordinates must agree across samples. Each sample returns its own grid digest. Use independent seed sets for independent sampling, or the same ordered replica seeds within each size for paired comparisons. The outputs describe uncertainty under the supplied parameter samples and protocol.
 
 For tracked rules, `first_passage.checkpoints` reports the empirical chance of a first event by each quarter of a complete physical window. The exact intervals are pointwise and apply across independent replicas. `median_wait_s` is available when half the full ensemble hit. Use `options.detail="replicas"` to see the first wait in seconds from each window or block start, elapsed observation for right-censored replicas and absorption before a hit. A budget-truncated window has incomplete observations and withholds the ensemble probability. Resume with the v4 checkpoint to continue the same first-event history.
 
@@ -144,7 +185,7 @@ Continue with the returned checkpoint, remove the short `stop_time_s`, and prese
 
 For selectivity supply `handoff.options.selectivity` with named reservoir products and positive weights in `products`, a `basis` of `gross_production` or `net_production`, and the `source` of the weighting. Inspect `mean_flux_molecules_per_s`, the weight and the fraction for each product in `windows.production.selectivity`. The ratio uses ensemble fluxes. Use gross production when reporting all formation events, and net production for signed reservoir exchange with nonnegative production for every selected species. Zero total product flux or net consumption leaves fractions undefined. Inspect the defined block count and lag-1 correlation before using block errors.
 
-Check `paired_flux_uncertainty` for the approximate Fieller interval and paired standard error. Compare `standard_error_ignoring_product_covariance` to quantify the effect of shared fluctuations between products. If the total weighted flux cannot be distinguished from zero, the bounded interval is withheld. `paired_block_flux_uncertainty` uses contemporaneous product fluxes and assumes weak correlation between the blocks. For independent size ensembles, add `options.size_study.tolerance.selectivity` to compare like-for-like fractions.
+Check `paired_flux_uncertainty` for the approximate Fieller interval and paired standard error. `covariance_effect_on_standard_error` gives the paired standard error minus the standard error computed with zero product covariances. Positive values indicate that covariance enlarges the estimated error. If the total weighted flux cannot be distinguished from zero, the bounded interval is withheld. `paired_block_flux_uncertainty` uses contemporaneous product fluxes and assumes weak correlation between the blocks. For independent size ensembles, add `options.size_study.tolerance.selectivity` to compare like-for-like fractions.
 
 For a controlled synthetic lattice with no MD or representative periodic-frame parent, bind an open MKM task using `spatial_from_task`, its exact system reference and named reservoir products. Supply an explicit lattice with matching source, `network.evidence_kind="synthetic"` and a complete map of lattice site types to MKM site pools. Complete the example with the site states in `site_types` and the elementary-step mappings in `rules`. The bridge restores the standard-state rates and applies reservoir activities once. This route tests kinetic agreement on caller-defined sites. An MD-linked geometry still requires its verified frame and particle map.
 

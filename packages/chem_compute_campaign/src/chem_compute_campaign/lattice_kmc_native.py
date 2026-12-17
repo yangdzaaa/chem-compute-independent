@@ -10,17 +10,27 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import suppress
+from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter, ValidationError
 
 from .kinetic_handoff import Input
 from .lattice_kmc_backends import input_receipt, native_runtime, probe_backends
+from .lattice_kmc_diagnostics import (
+    DiagnosticHistory,
+    competition_report,
+    prepare_diagnostics,
+    record_event,
+)
 from .lattice_kmc_interactions import compile_interactions, corrected_rate
-from .lattice_kmc_model import Model, PeriodicLattice, Seconds, compile_model, digest
+from .lattice_kmc_model import Model, PeriodicLattice, Positive, Seconds, compile_model, digest
 from .lattice_kmc_observables import Layout, Residence, aggregate_window, window_values
 from .lattice_kmc_products import selectivity_report
 from .lattice_kmc_sampling import Sampling, block_errors
@@ -34,6 +44,10 @@ MAX_PROCESSES = 256
 MAX_REPLICAS = 8
 MAX_EVENTS_PER_REPLICA = 20_000
 TIMEOUT_S = 90
+_ARTIFACT_LIMIT = 12 * 1024 * 1024
+_CACHE_ENTRIES = 2
+_CACHE_LOCK = Lock()
+_BUILDS = OrderedDict()
 _WORKER = Path(__file__).with_name("lattice_kmc_native_worker.py").resolve()
 
 
@@ -51,6 +65,38 @@ class NativeCheckpoint(Input):
     xml_sha256: str
     replicas: list[NativePrefix] = Field(min_length=1, max_length=MAX_REPLICAS)
     payload_sha256: str
+
+
+NativeEvent = tuple[Positive, Annotated[int, Field(ge=0, lt=MAX_PROCESSES)]]
+
+
+class NativeTrace(Input):
+    events: list[NativeEvent] = Field(max_length=MAX_EVENTS_PER_REPLICA)
+    crossing: NativeEvent | None
+    reason: Literal["absorbed", "event_budget", "horizon"]
+    state: list[str] = Field(min_length=1, max_length=MAX_SITES)
+
+
+_TRACES = TypeAdapter(Annotated[list[NativeTrace], Field(min_length=1, max_length=MAX_REPLICAS)])
+
+
+@dataclass(frozen=True)
+class BuildArtifact:
+    files: tuple[tuple[str, bytes], ...]
+    sha256: str
+
+    def restore(self, root):
+        root.mkdir()
+        for name, data in self.files:
+            (root / name).write_bytes(data)
+
+
+@dataclass(frozen=True)
+class NativeObservations:
+    seed: int
+    time_s: float
+    counts: list[list[int]]
+    diagnostics: DiagnosticHistory | None
 
 
 def _catalog(model, compiled, interactions):
@@ -96,6 +142,7 @@ def _catalog(model, compiled, interactions):
                     "conditions": (*zip(instance.sites, map(names.get, before), strict=True), *context),
                     "actions": (*zip(instance.sites, map(names.get, after), strict=True), *context),
                     "rate": value, "rule_index": instance.rule_index, "reverse": reverse,
+                    "embedding": embedding,
                 })
     if not rows:
         raise ValueError("lattice_native_catalog_has_no_positive_rates")
@@ -138,6 +185,81 @@ def _log_tail(path):
         return " ".join(stream.read(768).decode("utf-8", "replace").split())
 
 
+def _runtime_signature(command, interpreter):
+    def identity(name):
+        path = Path(name)
+        if not path.is_file():
+            return (name,)
+        stat = path.stat()
+        return (name, str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    return (
+        identity(command), identity(interpreter), identity(_WORKER),
+        tuple(os.environ.get(key) for key in (
+            "PATH", "CC", "FC", "CFLAGS", "FFLAGS", "LDFLAGS", "SDKROOT",
+            "F2PY_FCOMPILER", "MACOSX_DEPLOYMENT_TARGET",
+        )),
+    )
+
+
+def _compiled_artifact(command, directory, deadline):
+    _stage([command, "export", "-b", "local_smart", "model.xml", "build"], directory, "build", deadline)
+    build = directory / "build"
+    settings = build / "kmc_settings.py"
+    binaries = tuple(build.glob("kmc_model*.so"))
+    if not settings.is_file() or len(binaries) != 1:
+        raise ValueError(f"lattice_native_build_output_missing:{_log_tail(directory / 'build.log')}")
+    paths = (settings, binaries[0])
+    if any(path.is_symlink() for path in paths):
+        raise ValueError("lattice_native_build_output_not_regular")
+    if sum(path.stat().st_size for path in paths) > _ARTIFACT_LIMIT:
+        return None
+    files = tuple((path.name, path.read_bytes()) for path in paths)
+    return BuildArtifact(files, digest([
+        [name, hashlib.sha256(data).hexdigest()] for name, data in files
+    ]))
+
+
+def _drop_build(key, future):
+    with _CACHE_LOCK:
+        if _BUILDS.get(key) is future:
+            del _BUILDS[key]
+
+
+def _get_build(key, command, work, deadline):
+    with _CACHE_LOCK:
+        future = _BUILDS.get(key)
+        owner = future is None
+        if owner:
+            _BUILDS[key] = future = Future()
+        _BUILDS.move_to_end(key)
+    if owner:
+        try:
+            artifact = _compiled_artifact(command, work, deadline)
+        except BaseException as exc:
+            future.set_exception(exc)
+            _drop_build(key, future)
+            raise
+        future.set_result(artifact)
+        with _CACHE_LOCK:
+            if artifact is None:
+                _BUILDS.pop(key, None)
+            while len(_BUILDS) > _CACHE_ENTRIES:
+                oldest = next((name for name, job in _BUILDS.items() if job.done()), None)
+                if oldest is None:
+                    break
+                _BUILDS.pop(oldest)
+        return artifact, future, False
+    try:
+        artifact = future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except TimeoutError as exc:
+        raise ValueError("lattice_native_build_wait_timeout") from exc
+    if artifact is None:
+        return _compiled_artifact(command, work, deadline), future, False
+    artifact.restore(work / "build")
+    return artifact, future, True
+
+
 def _load_prefix(raw, backend, fingerprint, model, horizon):
     if raw is None:
         return None
@@ -164,12 +286,21 @@ def _read_json(path, maximum):
         raise ValueError("lattice_native_output_unreadable") from exc
 
 
-def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling, layout):
-    events, crossing, reason = raw["events"], raw["crossing"], raw["reason"]
-    if len(events) > budget or reason not in {"absorbed", "event_budget", "horizon"}:
-        raise ValueError("lattice_native_invalid_termination")
+def _read_traces(path):
+    try:
+        if path.stat().st_size > 8_000_000:
+            raise ValueError("lattice_native_output_size_limit")
+        return _TRACES.validate_json(path.read_bytes())
+    except (OSError, ValidationError) as exc:
+        raise ValueError("lattice_native_trajectory_invalid") from exc
+
+
+def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling, layout,
+                seed, diagnostics):
+    events, crossing, reason = raw.events, raw.crossing, raw.reason
     if (
-        (reason == "absorbed") != (crossing is None)
+        len(events) > budget
+        or (reason == "absorbed") != (crossing is None)
         or (reason == "event_budget" and len(events) != budget)
         or (crossing and (crossing[0] >= horizon) != (reason == "horizon"))
     ):
@@ -187,13 +318,19 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
     residence = Residence(layout, compiled, state)
     integrals = [[0.0] * layout.size for _ in range(sampling.row_count)]
     counts = [[0] * (2 * len(compiled.rates)) for _ in range(sampling.row_count)]
+    history = DiagnosticHistory(
+        first=[None] * sampling.row_count, local_matches=[[] for _ in range(sampling.row_count)],
+    ) if diagnostics[0] else None
     clock = 0.0
 
+    def enabled(process):
+        return all(names[state[site]] == name for site, name in process["conditions"])
+
     def matched_process(index):
-        if type(index) is not int or not 0 <= index < len(catalog):
+        if index >= len(catalog):
             raise ValueError("lattice_native_invalid_process_index")
         process = catalog[index]
-        if any(names[state[site]] != name for site, name in process["conditions"]):
+        if not enabled(process):
             raise ValueError("lattice_native_process_condition_mismatch")
         return process
 
@@ -203,7 +340,13 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
         process = matched_process(index)
         for row, duration in sampling.spans(clock, event_time):
             residence.accumulate(integrals[row], duration)
-        for row in sampling.count_rows(event_time):
+        windows = sampling.count_rows(event_time)
+        if history is not None:
+            record_event(
+                history, windows, event_time, compiled.instances[process["embedding"]],
+                not process["reverse"], state, compiled, diagnostics,
+            )
+        for row in windows:
             counts[row][2 * process["rule_index"] + process["reverse"]] += 1
         sites, updated = zip(*process["actions"], strict=True)
         residence.update(sites, tuple(lookup[value] for value in updated))
@@ -218,7 +361,9 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
             raise ValueError("lattice_native_invalid_event_time")
         for site, name in matched_process(index)["actions"]:
             final_state[site] = name
-    if final_state != raw["state"]:
+    elif any(map(enabled, catalog)):
+        raise ValueError("lattice_native_absorption_readback_mismatch")
+    if final_state != raw.state:
         raise ValueError("lattice_native_final_state_readback_mismatch")
     observed_seconds = dict(sampling.spans(0.0, observed))
     values = [
@@ -226,23 +371,24 @@ def _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling
         for i, integral in enumerate(integrals)
     ]
     metadata = {
-        "trajectory_time_s": observed, "stop_reason": reason, "events_total": len(events),
+        "seed": seed, "trajectory_time_s": observed, "stop_reason": reason, "events_total": len(events),
         "events_this_call": len(events) - previous_count,
         "absorbed_at_s": clock if reason == "absorbed" else None,
     }
     record = {"time_s": observed, "events": len(events), "trace_sha256": digest(events)}
-    return values, metadata, record
+    return values, metadata, record, NativeObservations(seed, observed, counts, history)
 
 
-def _windows(model, controls, compiled, layout, sampling, observations):
+def _windows(model, controls, compiled, layout, sampling, observations, diagnostics):
     windows = {}
     row_limit = controls.row_limit if controls.detail == "compact" else None
     definition = controls.selectivity
+    competition = controls.diagnostics.competition if controls.diagnostics is not None else None
     for index, name in enumerate(("equilibration", "production")):
         start, end = sampling.windows()[index]
         duration = end - start
         eligible = [
-            values[index] for values, metadata, _ in observations
+            values[index] for values, metadata, _, _ in observations
             if duration and metadata["trajectory_time_s"] >= end
         ]
         usable = eligible if len(eligible) == len(observations) else []
@@ -258,6 +404,11 @@ def _windows(model, controls, compiled, layout, sampling, observations):
                 selectivity_report(definition, usable)
                 if usable else {"status": "incomplete" if duration else "not_requested"}
             )
+        if duration and competition is not None:
+            result["competition"] = competition_report(
+                competition, [row[3] for row in observations], [row[1] for row in observations],
+                sampling, index, compiled, diagnostics,
+            )
         if name == "production" and sampling.boundaries:
             result["block_sampling"] = {
                 "status": "complete" if usable else "incomplete",
@@ -265,7 +416,7 @@ def _windows(model, controls, compiled, layout, sampling, observations):
             }
             if usable:
                 block_errors(
-                    result, [values[2:] for values, _, _ in observations], compiled, definition,
+                    result, [row[0][2:] for row in observations], compiled, definition,
                     row_offset=controls.row_offset,
                 )
         windows[name] = result
@@ -273,9 +424,13 @@ def _windows(model, controls, compiled, layout, sampling, observations):
 
 
 def run_native_lattice(model: Model, controls, raw_checkpoint):
+    if model.network is not None and model.network.potential_protocol is not None:
+        raise ValueError("lattice_native_potential_protocol_requires_internal_backend")
+    diagnostics = controls.diagnostics
     if (
         controls.rate_study is not None or controls.size_study is not None
-        or controls.diagnostics is not None or controls.sampling_tolerance is not None
+        or (diagnostics is not None and (diagnostics.coordination or diagnostics.local_flux))
+        or controls.sampling_tolerance is not None
         or controls.rate_update != "local" or model.track_exposure or controls.detail == "replicas"
     ):
         raise ValueError("lattice_native_unsupported_analysis_use_internal")
@@ -313,6 +468,7 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
         raise ValueError("lattice_native_evidence_root_must_be_outside_repository")
     compiled = compile_model(model)
     interactions = compile_interactions(model, compiled)
+    prepared_diagnostics = prepare_diagnostics(model, compiled, diagnostics)
     names, catalog, initial = _catalog(model, compiled, interactions)
     sampling, layout = Sampling.build(model), Layout.build(model, compiled)
     if controls.selectivity is not None:
@@ -339,21 +495,33 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
         xml_sha = hashlib.sha256((work / "model.xml").read_bytes()).hexdigest()
         if checkpoint and (checkpoint.backend_version, checkpoint.xml_sha256) != (version, xml_sha):
             raise ValueError("lattice_native_checkpoint_backend_mismatch")
-        _stage([command, "export", "-b", "local_smart", "model.xml", "build"], work, "build", deadline)
+        export_finished = time.monotonic()
+        key = (backend, version, xml_sha, _runtime_signature(command, interpreter))
+        artifact, build_future, build_reused = _get_build(key, command, work, deadline)
+        build_finished = time.monotonic()
         build = work / "build"
-        if not (build / "kmc_settings.py").is_file() or not tuple(build.glob("kmc_model*.so")):
-            raise ValueError(f"lattice_native_build_output_missing:{_log_tail(work / 'build.log')}")
         output = work / "trajectory.json"
-        _stage([interpreter, "-I", _WORKER, "execute", backend, payload, output], build, "run", deadline)
-        rows = _read_json(output, 8_000_000)
-    if not isinstance(rows, list) or len(rows) != len(model.seeds):
+        try:
+            _stage([interpreter, "-I", _WORKER, "execute", backend, payload, output], build, "run", deadline)
+            rows = _read_traces(output)
+        except ValueError:
+            _drop_build(key, build_future)
+            raise
+    if len(rows) != len(model.seeds):
         raise ValueError("lattice_native_replica_readback_mismatch")
     observations = [
-        _read_trace(raw, prefix, horizon, budget, names, catalog, compiled, sampling, layout)
-        for raw, prefix, budget in zip(rows, prefixes, budgets, strict=True)
+        _read_trace(
+            raw, prefix, horizon, budget, names, catalog, compiled, sampling, layout, seed,
+            prepared_diagnostics,
+        )
+        for raw, prefix, budget, seed in zip(rows, prefixes, budgets, model.seeds, strict=True)
     ]
-    finished = all(metadata["trajectory_time_s"] == model.end_time_s for _, metadata, _ in observations)
+    readback_finished = time.monotonic()
+    finished = all(row[1]["trajectory_time_s"] == model.end_time_s for row in observations)
     capabilities = probe_backends() if controls.backend_probe else None
+    indices = range(len(model.rules))
+    if controls.detail == "compact":
+        indices = indices[controls.row_offset : controls.row_offset + controls.row_limit]
     result = {
         "contract_version": NATIVE_CONTRACT, "status": "complete" if finished else "partial",
         "source_mode": "native_execution", "scientific_qualification": "not_evaluated",
@@ -364,36 +532,54 @@ def run_native_lattice(model: Model, controls, raw_checkpoint):
         ),
         "native_receipt": {
             "model_xml_sha256": xml_sha, "event_catalog_sha256": digest(catalog),
-            "readback_sha256": digest(rows), "native_process_count": len(catalog),
+            "readback_sha256": digest([row.model_dump(mode="json") for row in rows]),
+            "native_process_count": len(catalog),
+            "build_reused": build_reused,
+            "build_artifact_sha256": artifact.sha256 if artifact else None,
+            "elapsed_s": {
+                "export": export_finished - (deadline - TIMEOUT_S),
+                "build": build_finished - export_finished,
+                "execution_and_readback": readback_finished - build_finished,
+            },
             "readback_verified": True, "checkpoint_method": "same-backend event prefix replay",
         },
         "chemical_balance": compiled.chemistry_report,
         "local_detailed_balance": interactions.report if interactions else None,
         "rates": [
             {
-                "rule_id": rule.id, "forward_s_inv": rate.forward, "reverse_s_inv": rate.reverse,
-                "orientation": rule.orientation, "reservoir_change_forward": rate.reservoir_change,
-                "provenance": rate.provenance,
+                "rule_id": model.rules[index].id,
+                "pathway": model.rules[index].pathway,
+                "forward_s_inv": compiled.rates[index].forward,
+                "reverse_s_inv": compiled.rates[index].reverse,
+                "orientation": model.rules[index].orientation,
+                "reservoir_change_forward": compiled.rates[index].reservoir_change,
+                "provenance": compiled.rates[index].provenance,
             }
-            for rule, rate in zip(model.rules, compiled.rates, strict=True)
+            for index in indices
         ],
         "lattice": {"source": lattice.source, "site_count": site_count, "edge_count": len(compiled.edges)},
         "normalization": {
             "time_unit": "s", "rate_unit": "s^-1 per matching assignment",
             "tof_site_count": compiled.tof_site_count, "window_endpoint_convention": "[start, end)",
         },
-        "replicas": [
-            {**metadata, "seed": seed} for seed, (_, metadata, _) in zip(model.seeds, observations, strict=True)
-        ],
-        "windows": _windows(model, controls, compiled, layout, sampling, observations),
+        "replicas": [row[1] for row in observations],
+        "windows": _windows(model, controls, compiled, layout, sampling, observations, prepared_diagnostics),
     }
+    if controls.detail == "compact":
+        result.update(
+            rate_row_count=len(model.rules), row_offset=controls.row_offset, row_limit=controls.row_limit
+        )
+        if interactions is not None:
+            report = result["local_detailed_balance"]
+            report["rule_row_count"] = len(report["rules"])
+            report["rules"] = [report["rules"][index] for index in indices]
     if capabilities is not None:
         result["backend_capabilities"] = capabilities
     if not finished or controls.include_checkpoint:
         saved = {
             "contract_version": NATIVE_CHECKPOINT, "backend": backend, "backend_version": version,
             "input_sha256": fingerprint, "xml_sha256": xml_sha,
-            "replicas": [record for _, _, record in observations],
+            "replicas": [row[2] for row in observations],
         }
         result["checkpoint"] = {**saved, "payload_sha256": digest(saved)}
     return result

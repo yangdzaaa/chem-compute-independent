@@ -108,6 +108,17 @@ def test_spatial_fixed_potential_skill_through_stdio():
         assert upstream["reverse_barrier_ev"] == pytest.approx(0.77)
         assert rate["forward_s_inv"] == pytest.approx(0.35 * upstream["forward_s_inv"])
         assert rate["reverse_s_inv"] == pytest.approx(upstream["reverse_s_inv"])
+        mkm_task = {
+            **args["task"], "task_id": "mean-field-at-same-point",
+            "handoff": {
+                **handoff["document"]["network"]["document"],
+                "potential_response": grid,
+            },
+        }
+        mean = call_mcp_tool(process, tool, {"task": mkm_task}, 5)["required_followups"][0]
+        [mean_rate] = mean["rates"]
+        assert upstream["forward_s_inv"] == mean_rate["forward_s_inv"]
+        assert upstream["reverse_s_inv"] == mean_rate["reverse_s_inv"]
 
         handoff["checkpoint"] = result["checkpoint"]
         grid["potential_v"] = 0.15
@@ -120,6 +131,227 @@ def test_spatial_fixed_potential_skill_through_stdio():
         outside = call_mcp_tool(process, tool, args, 4)
         assert outside["status"] == "BLOCK"
         assert "potential_outside_sampled_grid_or_reference_missing" in outside["caveats"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_spatial_potential_protocol_mcp_resume_and_independent_ctmc(tmp_path):
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_potential_protocol")
+    handoff = args["task"]["handoff"]
+    handoff["document"]["seeds"] = list(range(128))
+    stages = handoff["document"]["network"]["potential_protocol"]["stages"]
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        discovered = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "compute", "tool": tool, "detail": "full",
+        }, 2)
+        assert discovered["tools"][0]["inputSchema"]["required"] == ["task"]
+        response = call_mcp_tool(
+            process, tool, {"task": {"task_family": "microkinetics", "schema": "lattice_kmc"}}, 3
+        )
+        assert "potential_protocol" in response["schema"]["document"]["$defs"]["NetworkBinding"]["properties"]
+        first = call_mcp_tool(process, tool, args, 4)
+        assert first["status"] == "partial", first["caveats"]
+        partial = first["required_followups"][0]
+        assert all(row["events_total"] == 0 for row in partial["replicas"])
+        assert all(row["absorbed_at_s"] is None for row in partial["replicas"])
+        handoff["options"].pop("stop_time_s")
+        handoff["checkpoint"] = partial["checkpoint"]
+        stages[1]["potential_v"] = 0.3
+        outside = call_mcp_tool(process, tool, args, 5)
+        assert outside["status"] == "BLOCK"
+        assert "lattice_potential_stage_failed:1:potential_outside" in outside["caveats"][0]
+        stages[1]["potential_v"] = 0.15
+        stale = call_mcp_tool(process, tool, args, 6)
+        assert stale["status"] == "BLOCK"
+        assert "lattice_checkpoint_model_mismatch" in stale["caveats"]
+        stages[1]["potential_v"] = 0.1
+        handoff["options"]["stop_time_s"] = 1.21
+        midway = call_mcp_tool(process, tool, args, 7)["required_followups"][0]
+        handoff["checkpoint"] = midway["checkpoint"]
+        handoff["options"].pop("stop_time_s")
+        resumed = call_mcp_tool(process, tool, args, 8)
+        assert resumed["status"] == "ok", resumed["caveats"]
+        result = resumed["required_followups"][0]
+        del handoff["checkpoint"]
+        handoff["options"]["rate_update"] = "full"
+        whole = call_mcp_tool(process, tool, args, 9)["required_followups"][0]
+        assert result["checkpoint"] == whole["checkpoint"]
+        assert result["windows"] == whole["windows"]
+        assert result["scientific_qualification"] == "not_evaluated"
+        assert result["potential_protocol"]["production_conditions"] == "driven"
+        p = integral = first_hazard = 0.0
+        kbt = 8.617333262145e-5 * 300
+        prefactor = 1.380649e-23 * 300 / 6.62607015e-34
+        for observed, duration, activity, barrier, reverse in zip(
+            result["potential_protocol"]["stages"], (0.5, 1, 1), (0, 0.35, 0.12),
+            (0.76, 0.74, 0.72), (0.76, 0.77, 0.78), strict=True,
+        ):
+            f = activity * prefactor * math.exp(-barrier / kbt)
+            r = prefactor * math.exp(-reverse / kbt)
+            [report] = observed["rates"]
+            assert report["forward_s_inv"] == pytest.approx(f, rel=1e-10)
+            assert report["reverse_s_inv"] == pytest.approx(r, rel=1e-10)
+            first_hazard += f * duration
+            equilibrium = f / (f + r)
+            decay = math.exp(-(f + r) * duration)
+            integral += equilibrium * duration + (p - equilibrium) * (1 - decay) / (f + r)
+            p = equilibrium + (p - equilibrium) * decay
+        production = result["windows"]["production"]
+        [coverage] = [row for row in production["coverage"] if row["state"] == "C"]
+        assert coverage["mean"] == pytest.approx(integral / 2.5, abs=0.07)
+        adsorption, desorption = production["competition"]["channels"]
+        assert adsorption["rate_status"] == "enabled"
+        assert adsorption["cumulative_incidence"][-1]["probability"] == pytest.approx(
+            -math.expm1(-first_hazard), abs=0.12,
+        )
+        assert desorption["cumulative_incidence"][-1]["probability"] == 0
+        assert result["normalization"]["time_unit"] == "s"
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_spatial_potential_samples_and_sizes_preserve_reference_grid(tmp_path):
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_potential_protocol")
+    handoff = args["task"]["handoff"]
+    document = handoff["document"]
+    document["lattice"] = {
+        "mode": "periodic", "source": "synthetic 1D cell", "shape": [4], "periodic": [True],
+        "basis": [{"id": "a", "site_type": "A", "initial": "*"}],
+    }
+    original = document["network"]["document"]
+    sampled = deepcopy(original)
+    sampled["steps"][0]["forward_barrier_ev"] += 0.06
+    override = deepcopy(document["network"]["potential_response"])
+    for point in override["points"]:
+        point["transition_ev"]["ads"] += 0.06
+        point["evidence"] = "constructed sampled saddle"
+    handoff["options"].pop("stop_time_s")
+    handoff["options"].update(
+        size_study={
+            "larger": [{"shape": [8], "seeds": [11, 12, 13, 14]}],
+            "tolerance": {"coverage": 0.15, "pair_probability": 0.15, "tof_per_site_s": 1.0},
+        },
+        rate_study={
+            "seed_design": "common", "site_type": "A", "state": "C", "exposure_rule": "adsorb",
+            "advance_samples": ["reference"],
+            "samples": {
+                "reference": {"network": original, "source": "constructed reference"},
+                "slow": {"network": sampled, "source": "constructed sampled saddle"},
+            },
+        },
+    )
+    study = handoff["options"]["rate_study"]
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(process)
+        missing = call_mcp_tool(process, tool, args, 1)
+        assert missing["status"] == "BLOCK"
+        assert "lattice_rate_sample_requires_matching_potential_energy_grid:slow" in missing["caveats"]
+        study["samples"]["slow"]["potential_response"] = override
+        partial = call_mcp_tool(process, tool, args, 2)
+        assert partial["status"] == "partial", partial["caveats"]
+        handoff["checkpoint"] = partial["required_followups"][0]["checkpoint"]
+        study["advance_samples"] = ["slow"]
+        override["potential_scale"] = "incompatible scale"
+        invalid = call_mcp_tool(process, tool, args, 3)
+        assert invalid["status"] == "BLOCK"
+        assert "lattice_rate_sample_potential_context_mismatch:slow" in invalid["caveats"]
+        override["potential_scale"] = "synthetic scale"
+        recovered = call_mcp_tool(process, tool, args, 4)
+        assert recovered["status"] == "ok", recovered["caveats"]
+        report = recovered["required_followups"][0]["rate_study"]
+        assert [row["shape"] for row in report["sizes"]] == [[4], [8]]
+        for size in report["sizes"]:
+            reference, slow = size["samples"]
+            assert reference["seeds"] == slow["seeds"]
+            assert reference["events_this_call"] == 0
+            assert slow["events_this_call"] > 0
+            assert reference["potential_response_sha256"] != slow["potential_response_sha256"]
+            assert size["variation"]["sample_comparisons"][0]["coverage_difference"] < 0
+        del handoff["checkpoint"]
+        del study["advance_samples"]
+        whole = call_mcp_tool(process, tool, args, 5)["required_followups"][0]
+        assert whole["checkpoint"] == recovered["required_followups"][0]["checkpoint"]
+        assert [r["variation"] for r in whole["rate_study"]["sizes"]] == [
+            r["variation"] for r in report["sizes"]
+        ]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_spatial_potential_pair_interaction_and_local_balance(tmp_path):
+    import numpy as np
+    from scipy.linalg import expm
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_potential_protocol")
+    handoff = args["task"]["handoff"]
+    document = handoff["document"]
+    kbt = 8.617333262145e-5 * 300
+    reference = 0.35
+    document["seeds"] = list(range(128))
+    document["lattice"]["sites"].append({"id": "b", "site_type": "A", "initial": "*"})
+    document["lattice"]["edges"] = [{"sites": ["a", "b"], "directed": True}]
+    document["network"]["document"]["species"]["C(g)"]["activity"] = reference
+    document["thermodynamics"] = {
+        "temperature_k": 300, "reference_state": "1bar", "source": "synthetic",
+        "pair_energies": [{
+            "edge_kind": "nearest",
+            "endpoints": [{"site_type": "A", "state": "C"}] * 2,
+            "energy_ev": kbt,
+        }],
+    }
+    document["rules"][0]["local_balance"] = {
+        "source": "analytic", "delta_omega_ev": -kbt * math.log(reference),
+    }
+    handoff["options"].pop("stop_time_s")
+    handoff["options"]["detail"] = "summary"
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    try:
+        initialize_mcp(process)
+        run = call_mcp_tool(process, tool, args, 1)
+        assert run["status"] == "ok", run["caveats"]
+        report = run["required_followups"][0]
+        assert report["local_detailed_balance"]["scope"] == "initial_stage"
+        stages = report["potential_protocol"]["stages"]
+        distribution = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        for stage, activity, shift in zip(stages, (reference, 0.35, 0.12), (0, -0.03, -0.06), strict=True):
+            [row] = stage["rates"]
+            if shift:
+                balance = row["potential_response"]["local_balance_at_stage"]
+                assert balance["base_log_residual"] == pytest.approx(0, abs=1e-10)
+                assert balance["delta_omega_ev"] == pytest.approx(shift - kbt * math.log(activity))
+            generator = np.zeros((6, 6))
+            for idx in range(4):
+                for bit in (1, 2):
+                    occupied = idx & bit
+                    neighbor = int(bool(idx & (3 ^ bit)))
+                    rate = (
+                        row["reverse_s_inv"] * math.exp(0.5 * neighbor) if occupied
+                        else row["forward_s_inv"] * math.exp(-0.5 * neighbor)
+                    )
+                    generator[idx, idx ^ bit] = rate
+                    generator[idx, idx] -= rate
+            generator[:4, 4] = [0, 0.5, 0.5, 1]
+            generator[3, 5] = 1
+            distribution = distribution @ expm((stage["end_s"] - stage["start_s"]) * generator)
+        window = report["windows"]["production"]
+        [covered] = [row for row in window["coverage"] if row["state"] == "C"]
+        [double] = [row for row in window["pairs"] if row["left_state"] == row["right_state"] == "C"]
+        assert covered["mean"] == pytest.approx(distribution[4] / 2.5, abs=0.055)
+        assert double["probability"]["mean"] == pytest.approx(distribution[5] / 2.5, abs=0.055)
+        document["network"]["potential_protocol"]["stages"][1]["reservoir_activities"]["C(g)"] = 0
+        broken = call_mcp_tool(process, tool, args, 2)
+        assert broken["status"] == "BLOCK"
+        assert "lattice_potential_stage_balance_requires_positive_rates" in broken["caveats"][0]
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -180,9 +412,11 @@ def test_native_spatial_skill_through_stdio(tmp_path, backend):
         assert first["status"] == "partial", first["caveats"]
         report = first["required_followups"][0]
         assert report["native_receipt"]["native_process_count"] == 20
+        assert report["native_receipt"]["build_reused"] is False
         assert report["input_receipt"]["requested_backend"] == backend
         saved = report["checkpoint"]
         assert report["windows"]["production"]["sampling_status"] == "incomplete"
+        assert report["windows"]["production"]["competition"]["status"] == "incomplete"
         handoff["options"].pop("stop_time_s")
         handoff["checkpoint"] = dict(saved, payload_sha256="bad")
         corrupt = call_mcp_tool(process, tool, args, 6)
@@ -211,6 +445,7 @@ def test_native_spatial_skill_through_stdio(tmp_path, backend):
         assert result["normalization"]["tof_site_count"] == 4
         assert all(row["status"] == "checked" for row in result["local_detailed_balance"]["rules"])
         assert result["native_receipt"]["readback_verified"]
+        assert result["native_receipt"]["build_reused"] is False
         assert result["normalization"]["time_unit"] == "s"
         assert all(
             row["events_total"] == row["events_this_call"] + prefix["events"]
@@ -221,6 +456,21 @@ def test_native_spatial_skill_through_stdio(tmp_path, backend):
         assert result["checkpoint"] == whole["checkpoint"]
         assert result["windows"] == whole["windows"]
         assert result["native_receipt"]["readback_sha256"] == whole["native_receipt"]["readback_sha256"]
+        assert whole["native_receipt"]["build_reused"] is True
+        assert whole["native_receipt"]["build_artifact_sha256"] == result["native_receipt"]["build_artifact_sha256"]
+        competition = result["windows"]["production"]["competition"]
+        assert competition["status"] == "complete"
+        assert competition["outcomes"] == {"hit": 4}
+        assert sum(row["cumulative_incidence"][-1]["probability"] for row in competition["channels"]) == 1
+        original_options = handoff["options"].copy()
+        handoff["options"].update(detail="compact", row_offset=1, row_limit=1)
+        compact = call_mcp_tool(process, tool, args, 4)["required_followups"][0]
+        assert compact["rate_row_count"] == 3
+        assert compact["rates"] == result["rates"][1:2]
+        assert compact["windows"]["production"]["pairs"] == result["windows"]["production"]["pairs"][1:2]
+        assert compact["windows"]["production"]["competition"] == competition
+        assert compact["native_receipt"]["build_reused"] is True
+        handoff["options"] = original_options
         handoff["options"]["backend"] = "internal"
         internal = call_mcp_tool(process, tool, args, 3)["required_followups"][0]
         partition = 4 + 2 / math.e

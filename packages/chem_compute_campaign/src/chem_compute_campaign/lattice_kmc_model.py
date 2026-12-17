@@ -9,7 +9,7 @@ from itertools import product
 from typing import Annotated, Literal
 
 from ase.formula import Formula
-from pydantic import Field
+from pydantic import Field, model_serializer
 
 from .kinetic_conditions import PotentialResponse, potential_response
 from .kinetic_handoff import Input, Name
@@ -138,6 +138,20 @@ class Rule(Input):
     local_balance: LocalBalance | None = None
 
 
+class LatticePotentialStage(Input):
+    end_time_s: Positive
+    potential_v: float
+    reservoir_activities: dict[Name, Annotated[float, Field(ge=0)]] = Field(
+        default_factory=dict,
+        description="Absolute dimensionless activities for this stage; omitted reservoirs use the reference.",
+    )
+
+
+class LatticePotentialProtocol(Input):
+    stages: list[LatticePotentialStage] = Field(min_length=2, max_length=32)
+    evidence: Name
+
+
 class NetworkBinding(Input):
     document: OpenNetwork
     source: Name
@@ -146,6 +160,17 @@ class NetworkBinding(Input):
     potential_response: PotentialResponse | None = Field(
         default=None, description="Grand-energy grid on the unshifted open network."
     )
+    potential_protocol: LatticePotentialProtocol | None = Field(
+        default=None,
+        description="Piecewise-constant potential on one trajectory, with absolute end times in s.",
+    )
+
+    @model_serializer(mode="wrap")
+    def serialize_protocol(self, handler):
+        data = handler(self)
+        if self.potential_protocol is None:
+            data.pop("potential_protocol", None)
+        return data
 
 
 class Composition(Input):
