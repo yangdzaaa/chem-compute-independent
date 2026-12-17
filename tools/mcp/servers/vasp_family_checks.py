@@ -517,6 +517,19 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
 
+    if "surface_phase_diagram" in arguments:
+        from chem_compute_vasp.surface_phase import review_surface_phase_diagram
+
+        if (arguments["task_family"] != "slab" or "series_directories" in arguments
+                or is_remote_backend(arguments.get("backend"))
+                or arguments.get("mode", "acceptance") != "acceptance"):
+            raise ValueError("surface_phase_diagram_requires_local_slab_acceptance")
+        try:
+            return review_surface_phase_diagram(arguments["surface_phase_diagram"])
+        except ValueError as exc:
+            return {"status": "needs_attention", "blockers": [str(exc)],
+                    "scientific_qualification_status": "not_evaluated", "can_promote_to_success": False}
+
     if "phonon_force_series" in arguments:
         from chem_compute_vasp.modeling.phonon_force_series import inspect_force_series
 

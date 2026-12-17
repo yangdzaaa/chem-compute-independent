@@ -30,6 +30,32 @@ def _magnetic_axis_review_schema() -> JsonDict:
     }
 
 
+def _surface_phase_schema() -> JsonDict:
+    refs = {name: {"type": "string", "minLength": 1}
+            for name in ("reference_ref", "method_ref", "solvent_ref", "surface_ref")}
+    point = {"potential_v": {"type": "number"}, "ph": {"type": "number"}}
+    scale = {"enum": ["SHE", "RHE"]}
+    temperature = {"type": "number", "exclusiveMinimum": 0}
+    bounds = {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}
+    baseline = {**refs, **point, "potential_scale": scale, "temperature_k": temperature}
+    phase = {
+        **refs, "temperature_k": temperature, "id": {"type": "string", "minLength": 1},
+        "source_ref": {"type": "string", "minLength": 1}, "energy_model": {"const": "fixed_charge_che"},
+        "reference_surface_free_energy_ev": {"type": "number"},
+        "exposed_area_angstrom2": {"type": "number", "exclusiveMinimum": 0},
+        "electrons_consumed": {"type": "integer"}, "protons_consumed": {"type": "integer"},
+    }
+    return object_schema({
+        "baseline": object_schema(baseline, required=list(baseline)),
+        "potential_scale": scale, "potential_bounds_v": bounds, "ph_bounds": bounds,
+        "tie_tolerance_ev_per_angstrom2": {"type": "number", "minimum": 0},
+        "phases": {"type": "array", "minItems": 2, "maxItems": 32,
+                   "items": object_schema(phase, required=list(phase))},
+        "conditions": {"type": "array", "maxItems": 128, "items": object_schema(point, required=list(point))},
+    }, required=["baseline", "potential_scale", "potential_bounds_v", "ph_bounds",
+                 "tie_tolerance_ev_per_angstrom2", "phases"])
+
+
 def vasp_submit_chain_schema_properties(_handlers: dict[str, Any]) -> JsonDict:
     return {
         **adsorption_policy_schema_properties(),
@@ -431,6 +457,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "description": "Reviewed INCAR tag values. Compare the plan to collected INCAR in preflight and to executed OUTCAR echoes in acceptance.",
                     },
                     "compare_magnetic_axes": _magnetic_axis_review_schema(),
+                    "surface_phase_diagram": {
+                        **_surface_phase_schema(),
+                        "description": "Compare declared fixed-charge CHE surface free energies with one reviewed reference and normalization. Return stable boundary segments and minima.",
+                    },
                     "phonon_force_series": {
                         "type": "object", "additionalProperties": False,
                         "description": "Replay generated local static VASP displacements and analyze collected forces with phonopy.",

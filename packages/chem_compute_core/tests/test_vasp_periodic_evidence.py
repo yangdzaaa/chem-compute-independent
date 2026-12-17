@@ -92,6 +92,41 @@ def test_empty_artifacts_do_not_prove_execution(tmp_path, family):
     assert "execution_evidence_incomplete" in check(tmp_path, family)["blockers"]
 
 
+def test_surface_phase_che_stdio(public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="surface_phase_che")
+    spec = example["arguments"]["surface_phase_diagram"]
+    clean = spec["phases"][0]
+    protonated = dict(clean, id="protonated", source_ref="reviewed:gibbs-H", protons_consumed=1)
+    high = dict(protonated, id="higher", source_ref="reviewed:gibbs-high", reference_surface_free_energy_ev=1)
+    spec["phases"] += [protonated, high]
+    spec["conditions"] += [{"potential_v": 0, "ph": 7}, {"potential_v": -2, "ph": 7}]
+    result = public_vasp_route(example)
+    assert result["status"] == "review", result
+    assert [row.get("lowest_phase_ids") for row in result["conditions"]] == [
+        ["reduced"], ["clean", "protonated"], ["clean", "reduced", "protonated"], None,
+    ]
+    edges = {tuple(row["phases"]): row["endpoints"] for row in result["boundaries"]}
+    assert len(edges) == 3
+    for endpoints in edges.values():
+        assert any(point["potential_v"] == pytest.approx(0) and point["ph"] == pytest.approx(7) for point in endpoints)
+    assert sorted(point["ph"] for point in edges["clean", "reduced"]) == pytest.approx([7, 14])
+    assert sorted(point["potential_v"] for point in edges["clean", "protonated"]) == pytest.approx([0, 1])
+    nernst = 8.617333262145e-5 * 300 * 2.302585092994046
+    assert min(point["potential_v"] for point in edges["reduced", "protonated"]) == pytest.approx(-7 * nernst)
+    spec["potential_scale"] = "RHE"
+    spec["conditions"] = [{"potential_v": 7 * nernst, "ph": 7}]
+    assert public_vasp_route(example)["conditions"][0]["lowest_phase_ids"] == ["clean", "reduced", "protonated"]
+    protonated["solvent_ref"] = "implicit-water"
+    assert public_vasp_route(example)["blockers"] == ["surface_phase_incompatible_reference:protonated"]
+    protonated["solvent_ref"] = clean["solvent_ref"]
+    protonated["temperature_k"] = 310
+    assert public_vasp_route(example)["blockers"] == ["surface_phase_incompatible_reference:protonated"]
+    protonated["temperature_k"] = 300
+    assert public_vasp_route(example)["status"] == "review"
+
+
 def test_explicit_water_candidate(tmp_path):
     write_minimal_vasp_input_set(tmp_path)
     assert "no_water_geometry_candidates" in check(tmp_path, "explicit_water", mode="preflight")["blockers"]
