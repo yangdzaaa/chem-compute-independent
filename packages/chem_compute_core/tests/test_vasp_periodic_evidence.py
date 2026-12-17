@@ -975,18 +975,37 @@ def test_charge_envelope_stdio(tmp_path, route, public_vasp_route):
     assert verified()["blockers"] == ["defect_dielectric_tensor_mismatch"]
     dielectric["response"] = "electronic_plus_ionic"
     assert verified()["charge_envelope"]["dielectric_reference"] == response
-    scan["finite_size_evidence"] = {
-        "correction_model": "freysoldt-extended-v1", "source_ref": "fnv:1",
-        "dielectric_tensor": [[5, 0, 0], [0, 5, 0], [0, 0, 5]],
-        "cell_lengths_angstrom": [10, 10, 20],
-    }
+    finite_size = example["arguments"]["charge_scan"]["finite_size_evidence"]
+    scan["finite_size_evidence"] = finite_size
     scan["states"]["neutral"].update(correction_terms_ev=[0], correction_evidence_refs=["fnv:1"])
+    scan["states"]["plus"].update(correction_terms_ev=[.1, .1], correction_evidence_refs=["fnv:1", "far-field:plus"])
     checked = verified()
     assert "charge_envelope" in checked, checked
     assert checked["charge_envelope"]["finite_size_evidence"]["status"] == "declared_and_bound"
+    aligned = checked["charge_envelope"]["finite_size_evidence"]["potential_alignment"]
+    assert aligned["states"]["plus"]["alignment_term_ev"] == pytest.approx(.1)
+    assert checked["charge_envelope"]["transitions"][0]["above_vbm_ev"] == pytest.approx(.7)
+    alignment = finite_size["potential_alignment"]["states"]["plus"]
+    alignment["delta_v_ev"] = -.1
+    assert verified()["blockers"] == ["potential_alignment_term_mismatch:plus"]
+    alignment["delta_v_ev"] = .1
+    finite_size["cell_lengths_angstrom"] = [5, 5, 10]
+    assert verified()["blockers"] == ["finite_size_correction_supercell_lengths_mismatch"]
+    finite_size["cell_lengths_angstrom"] = [5, 5, 5]
+    finite_size["dielectric_tensor"][2][2] = 8
+    assert verified()["blockers"] == ["finite_size_correction_dielectric_reference_mismatch"]
+    finite_size["dielectric_tensor"][2][2] = 9
     scan["finite_size_evidence"]["source_ref"] = "missing:correction"
     assert verified()["blockers"] == ["finite_size_correction_reference_missing:plus"]
     scan["finite_size_evidence"]["source_ref"] = "fnv:1"
+    scan["phase_constraints"][0]["relation"] = "equal"
+    assert verified()["charge_envelope"]["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([1.3, 1.3])
+    for path in (zero / "POSCAR", zero / "bulk/POSCAR"):
+        path.write_text(path.read_text().replace("0 0 5", "1 0 5", 1))
+    assert verified()["blockers"] == ["charge_state_supercell_mismatch:neutral"]
+    for path in (zero / "POSCAR", zero / "bulk/POSCAR"):
+        path.write_text(path.read_text().replace("1 0 5", "0 0 5", 1))
+    assert "charge_envelope" in verified()
     del scan["dielectric_reference"]
     del scan["band_edge_evidence"]
     del scan["phase_constraints"]

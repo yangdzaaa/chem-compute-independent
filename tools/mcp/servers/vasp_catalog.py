@@ -466,7 +466,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             },
                             "finite_size_evidence": {
                                 "type": "object", "additionalProperties": False,
-                                "description": "Bind a finite-size correction model to every charge state. The dielectric tensor and supercell lengths are evidence metadata.",
+                                "description": "Bind the finite-size correction model, dielectric response and observed supercell lengths to the charge series.",
                                 "properties": {
                                     "correction_model": {"type": "string", "minLength": 1},
                                     "source_ref": {"type": "string", "minLength": 1},
@@ -475,16 +475,35 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                                                                    "items": {"type": "number"}}},
                                     "cell_lengths_angstrom": {"type": "array", "minItems": 3, "maxItems": 3,
                                                               "items": {"type": "number", "exclusiveMinimum": 0}},
+                                    "potential_alignment": {
+                                        "type": "object", "additionalProperties": False,
+                                        "description": "Check an already listed q times delta_v_ev term for every charged state. Does not add a correction.",
+                                        "required": ["reference_ref", "tolerance_ev", "states"],
+                                        "properties": {
+                                            "reference_ref": {"type": "string", "minLength": 1},
+                                            "tolerance_ev": {"type": "number", "minimum": 0},
+                                            "states": {"type": "object", "minProperties": 1, "additionalProperties": {
+                                                "type": "object", "additionalProperties": False,
+                                                "required": ["delta_v_ev", "correction_term_index", "source_ref"],
+                                                "properties": {
+                                                    "delta_v_ev": {"type": "number"},
+                                                    "correction_term_index": {"type": "integer", "minimum": 0},
+                                                    "source_ref": {"type": "string", "minLength": 1},
+                                                },
+                                            }},
+                                        },
+                                    },
                                 },
                                 "required": ["correction_model", "source_ref", "dielectric_tensor",
                                              "cell_lengths_angstrom"],
                             },
                             "phase_constraints": {
                                 "type": "array", "minItems": 1, "maxItems": 128,
-                                "description": "Each competing phase requires sum(coefficients * chemical potentials) <= upper_ev.",
+                                "description": "Constrain sum(coefficients * chemical potentials) <= upper_ev, or require equality using relation=equal for host equilibrium.",
                                 "items": {"type":"object","additionalProperties":False,
                                           "properties":{"coefficients":{"type":"object","additionalProperties":{"type":"number"}},
-                                                        "upper_ev":{"type":"number"}, "reference":{"type":"string","minLength":1}},
+                                                        "upper_ev":{"type":"number"}, "reference":{"type":"string","minLength":1},
+                                                        "relation":{"enum":["at_most","equal"]}},
                                           "required":["coefficients","upper_ev","reference"]},
                             },
                             "chemical_bounds_ev": {"type": "object", "additionalProperties": {

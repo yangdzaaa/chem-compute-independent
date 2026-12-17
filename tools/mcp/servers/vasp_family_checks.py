@@ -174,6 +174,8 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
 
 
 def _charge_envelope(rows, scan, refs, root: Path):
+    import numpy as np
+
     gap = scan["band_gap_ev"]
     if (not 0 < gap < math.inf or not scan["band_edge_ref"].strip()
             or not 0 <= refs["fermi_level_ev"] <= gap):
@@ -184,6 +186,7 @@ def _charge_envelope(rows, scan, refs, root: Path):
         raise ValueError("chemical_potential_outside_bounds")
     lines = []
     reference = None
+    lattice = None
     for row in rows:
         report = row["details"]["formation"]
         key = (
@@ -192,6 +195,10 @@ def _charge_envelope(rows, scan, refs, root: Path):
         )
         if reference is not None and reference != key:
             raise ValueError("different_defect_reference_or_composition")
+        observed_lattice = report["supercell_lattice_angstrom"]
+        if lattice is not None and not np.allclose(lattice, observed_lattice, rtol=0, atol=1e-7):
+            raise ValueError("charge_state_supercell_mismatch:" + row["label"])
+        lattice = observed_lattice
         reference = key
         q = report["reference_inputs"]["charge_state"]
         if any(line["q"] == q for line in lines):
@@ -206,7 +213,9 @@ def _charge_envelope(rows, scan, refs, root: Path):
     if evidence:
         _check_defect_band_edges(rows, evidence, refs["pristine_directory"], gap, refs["valence_band_max_ev"])
     dielectric = _defect_dielectric_reference(root, scan["dielectric_reference"]) if "dielectric_reference" in scan else None
-    finite_size = _finite_size_evidence(rows, scan["finite_size_evidence"]) if "finite_size_evidence" in scan else None
+    finite_size = _finite_size_evidence(rows, scan["finite_size_evidence"], lattice, dielectric, scan) if (
+        "finite_size_evidence" in scan
+    ) else None
     hull = []
     for line in sorted(lines, key=lambda r: -r["q"]):
         while hull:
@@ -227,19 +236,27 @@ def _charge_envelope(rows, scan, refs, root: Path):
     if phases:
         from scipy.optimize import linprog
 
-        matrix, limits = [], []
+        inequalities, limits, equalities, targets = [], [], [], []
         for phase in phases:
             c = phase["coefficients"]
-            if not c or not set(c) <= set(mu) or not phase["reference"].strip():
+            if (not c or not any(c.values()) or not set(c) <= set(mu) or not phase["reference"].strip()
+                    or not all(map(math.isfinite, [phase["upper_ev"], *c.values()]))):
                 raise ValueError("invalid_phase_constraint")
-            matrix.append([c.get(s,0) for s in mu])
+            coefficients = [c.get(s, 0) for s in mu]
             limit = phase["upper_ev"] - sum(c[s]*mu[s] for s in c)
-            if limit < -1e-9:
+            equal = phase.get("relation") == "equal"
+            if (abs(limit) if equal else -limit) > 1e-9:
                 raise ValueError("reference_outside_phase_region:" + phase["reference"])
-            limits.append(limit)
+            if equal:
+                equalities.append(coefficients)
+                targets.append(limit)
+            else:
+                inequalities.append(coefficients)
+                limits.append(limit)
         shifts = []
         for sign in (1,-1):
-            fit = linprog([-sign*reference[1][s] for s in mu], A_ub=matrix, b_ub=limits,
+            fit = linprog([-sign*reference[1][s] for s in mu], A_ub=inequalities or None, b_ub=limits or None,
+                          A_eq=equalities or None, b_eq=targets or None,
                           bounds=[(bounds[s][0]-mu[s],bounds[s][1]-mu[s]) for s in mu])
             if not fit.success:
                 raise ValueError("phase_region_optimization_failed")
@@ -257,7 +274,7 @@ def _charge_envelope(rows, scan, refs, root: Path):
                 correction_verified=False)
 
 
-def _finite_size_evidence(rows, spec: JsonDict) -> JsonDict:
+def _finite_size_evidence(rows, spec: JsonDict, lattice, dielectric, scan) -> JsonDict:
     import numpy as np
 
     tensor = np.asarray(spec["dielectric_tensor"], dtype=float)
@@ -272,11 +289,42 @@ def _finite_size_evidence(rows, spec: JsonDict) -> JsonDict:
         refs = row["details"]["formation"]["reference_inputs"].get("correction_evidence_refs", ())
         if spec["source_ref"] not in refs:
             raise ValueError("finite_size_correction_reference_missing:" + row["label"])
-    return {
-        "status": "declared_and_bound", "correction_model": spec["correction_model"],
-        "source_ref": spec["source_ref"], "dielectric_tensor": tensor.tolist(),
-        "cell_lengths_angstrom": lengths.tolist(), "scope": "all_charge_states_in_series",
+    if not np.allclose(lengths, np.linalg.norm(lattice, axis=1), rtol=0, atol=1e-6):
+        raise ValueError("finite_size_correction_supercell_lengths_mismatch")
+    if dielectric and not np.allclose(tensor, dielectric["tensor"], rtol=0,
+                                     atol=scan["dielectric_reference"]["absolute_tolerance"]):
+        raise ValueError("finite_size_correction_dielectric_reference_mismatch")
+    alignment = _defect_alignment_terms(rows, spec["potential_alignment"]) if "potential_alignment" in spec else None
+    report = dict(spec, status="declared_and_bound", dielectric_tensor=tensor.tolist(),
+                  cell_lengths_angstrom=lengths.tolist(), scope="all_charge_states_in_series")
+    if alignment is not None:
+        report["potential_alignment"] = alignment
+    return report
+
+
+def _defect_alignment_terms(rows, spec: JsonDict) -> JsonDict:
+    """Bind separately listed q*DeltaV terms without reapplying the correction."""
+    by_label = {
+        row["label"]: row["details"]["formation"]["reference_inputs"]
+        for row in rows if row["details"]["formation"]["reference_inputs"]["charge_state"]
     }
+    evidence = spec["states"]
+    if not spec["reference_ref"].strip() or evidence.keys() != by_label.keys():
+        raise ValueError("potential_alignment_requires_all_charged_states")
+    if not 0 <= spec["tolerance_ev"] < math.inf:
+        raise ValueError("potential_alignment_tolerance_invalid")
+    result = {}
+    for label, params in by_label.items():
+        item = evidence[label]
+        term = params["charge_state"] * item["delta_v_ev"]
+        index = item["correction_term_index"]
+        if (not math.isfinite(term) or not item["source_ref"].strip()
+                or not 0 <= index < len(params["correction_terms_ev"])
+                or params["correction_evidence_refs"][index] != item["source_ref"]
+                or not math.isclose(term, params["correction_terms_ev"][index], rel_tol=0, abs_tol=spec["tolerance_ev"])):
+            raise ValueError("potential_alignment_term_mismatch:" + label)
+        result[label] = dict(item, alignment_term_ev=term)
+    return {**spec, "states": result, "status": "matches_declared_external_terms"}
 
 
 def _defect_dielectric_reference(root: Path, spec: JsonDict) -> JsonDict:
@@ -1353,6 +1401,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
                 for role, entries in sorted(potential_signatures.items())]
     digest = hashlib.sha256(settings[1] + repr((sorted(settings[0].items()), identity)).encode())
     return dict(report, sources=sources, atom_count_deltas=deltas, reference_inputs=args,
+                supercell_lattice_angstrom=np.asarray(cell).tolist(),
                 method_sha256=digest.hexdigest(),
                 correction_verified=False, normalization="per_defect_supercell")
 
