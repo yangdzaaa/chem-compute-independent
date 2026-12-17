@@ -270,6 +270,12 @@ QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个�
 {"server":"reaction-profile","tool":"reaction_profile_isotope_rates","arguments":{"molecular":{},"pairs":[{"numerator":"light","denominator":"heavy"}]}}
 ```
 
+默认 `rate_model="classical_eyring"`，不会隐式加入隧穿。需要低阶 Wigner 估计时显式设 `rate_model="wigner"`。该模式只接受每个 TS 恰好一个已映射的负虚频，并限制 `abs(nu_imag) <= 1000 cm^-1` 且 `h*c*abs(nu_imag)/(k*T) <= 2`。修正因子为 `1 + (h*c*abs(nu_imag)/(k*T))^2/24`，超出任一边界、缺少虚频或多 TS 构象时比较项会阻断。Wigner 结果仍是低阶近似，不能代替 IRC 后的隧道模型或实验 KIE。
+
+```json mcp=reaction_profile_isotope_rates case=irc_isotopes_wigner
+{"server":"reaction-profile","tool":"reaction_profile_isotope_rates","arguments":{"molecular":{},"rate_model":"wigner","wigner_max_imaginary_cm1":1000,"wigner_max_dimensionless_frequency":2,"pairs":[{"numerator":"light","denominator":"heavy"}]}}
+```
+
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 
 ### 末段失败与逐步复核
