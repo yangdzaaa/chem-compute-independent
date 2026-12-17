@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import re
+import runpy
 import shlex
 import subprocess
 import sys
@@ -23,7 +24,9 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PYTHON = (3, 12)
-_REQUIREMENT_NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[[^]]+\])?(?:[<>=!~].*)?$")
+_REQUIREMENT_NAME = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[([^]]+)\])?(?:[<>=!~].*)?$"
+)
 _STORAGE_ERRNOS = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
 
 
@@ -37,8 +40,60 @@ def _requirement_names(path: Path) -> list[str]:
             continue
         match = _REQUIREMENT_NAME.match(line)
         if match:
-            names.append(match.group(1))
+            name, extras = match.groups()
+            names.append(name)
+            if (
+                name.casefold() == "psycopg"
+                and extras
+                and "pool" in {item.strip().casefold() for item in extras.split(",")}
+            ):
+                names.append("psycopg-pool")
     return sorted(dict.fromkeys(names), key=str.casefold)
+
+
+def _trusted_manager_link(launch: Path) -> tuple[Path, str, dict[str, Any]] | None:
+    """Recognize one direct link to our generated, manifest-checking manager."""
+    try:
+        link_target = launch.parent / launch.readlink()
+        manager_root = link_target.parent.resolve(strict=True)
+        if manager_root != Path(os.path.abspath(link_target.parent)):
+            return None
+        target = manager_root / link_target.name
+        if (
+            target.name != "launch_active.py"
+            or target.is_symlink() or target.is_junction() or not target.is_file()
+            or manager_root.is_relative_to(ROOT)
+            or launch.parent.is_relative_to(manager_root)
+        ):
+            return None
+        state_path = manager_root / "active-release.json"
+        if state_path.is_symlink() or state_path.is_junction() or not state_path.is_file():
+            return None
+        state = json.loads(state_path.read_bytes())
+        current = state["current"]
+        release = Path(current["release"])
+        python = Path(current["python"])
+        if (
+            state.get("version") != "chem.compute.active-release.v1"
+            or not release.is_absolute() or not python.is_absolute()
+            or release.resolve(strict=True) != release or not release.is_dir()
+            or release.is_relative_to(ROOT)
+            or manager_root.is_relative_to(release)
+            or launch.parent.is_relative_to(release)
+            or not re.fullmatch(r"[a-f0-9]{32}", current["release_id"])
+            or not re.fullmatch(r"[a-f0-9]{64}", current["manifest_sha256"])
+        ):
+            return None
+        manager = runpy.run_path(str(ROOT / "tools/mcp/manage_portable_mcp.py"))
+        launcher_sources = manager["_manager_launcher_sources"]
+        expected, _ = launcher_sources()
+        if target.read_text(encoding="utf-8") != expected:
+            return None
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return None
+    binding = {key: current[key] for key in ("release", "python", "release_id", "manifest_sha256")}
+    verification_source, _ = launcher_sources(binding=binding)
+    return target, verification_source, binding
 
 
 def _distribution_status(name: str) -> dict[str, Any]:
@@ -404,12 +459,24 @@ def verify_install(install_root: Path) -> dict[str, Any]:
     manager_launcher = install_root / "launch_active.py"
     launch = install_root / "launch.py"
     layout = "portable_release"
+    trusted_manager = _trusted_manager_link(launch) if not root_is_link and launch.is_symlink() else None
+    if trusted_manager is not None:
+        launch = trusted_manager[0]
+        layout = "registered_manager_symlink"
     if not root_is_link and not (launch.exists() or launch.is_symlink()) and (
         manager_launcher.is_file() or manager_launcher.is_symlink() or manager_launcher.is_junction()
     ):
         launch = manager_launcher
         layout = "manager"
-    unsafe = root_is_link or launch.is_symlink() or launch.is_junction()
+    unsafe = (
+        root_is_link
+        or launch.is_symlink()
+        or launch.is_junction()
+        or (
+            (install_root / "launch.py").is_symlink()
+            and trusted_manager is None
+        )
+    )
     if unsafe or not launch.is_file():
         return {
             "schema_version": "chem.compute.codex_install_verify.v1",
@@ -435,8 +502,17 @@ def verify_install(install_root: Path) -> dict[str, Any]:
             with launch.open(encoding="utf-8", errors="replace") as stream:
                 if stream.readline().rstrip() == "# chem.compute.portable-manager-entry.v1":
                     layout = "registered_manager"
+        launcher_args = [str(launch), "--verify-install"]
+        if trusted_manager is not None:
+            # Run the checked template without reopening the linked launcher as code.
+            launcher_args = [
+                "-c",
+                "import sys\n__file__ = sys.argv[1]\n"
+                "sys.argv = sys.argv[1:]\n" + trusted_manager[1],
+                *launcher_args,
+            ]
         result = subprocess.run(
-            [sys.executable, "-I", str(launch), "--verify-install"],
+            [sys.executable, "-I", *launcher_args],
             cwd=install_root,
             capture_output=True,
             text=True,
@@ -484,6 +560,21 @@ def verify_install(install_root: Path) -> dict[str, Any]:
     else:
         output_error = "verification_output_missing"
 
+    if trusted_manager is not None:
+        binding = trusted_manager[2]
+        if _trusted_manager_link(install_root / "launch.py") != trusted_manager or (
+            result.returncode == 0
+            and (
+                launcher is None
+                or launcher.get("release_root") != binding["release"]
+                or launcher.get("release_id") != binding["release_id"]
+                or launcher.get("manifest_sha256") != binding["manifest_sha256"]
+                or launcher.get("installed_integrity_verified") is not True
+            )
+        ):
+            output_error = "manager_registered_binding_changed"
+            launcher = None
+
     launcher_ok = bool(launcher and launcher.get("status") == "ok")
     legacy_installed_integrity = bool(launcher_ok and isinstance(launcher.get("verified_files"), int))
     manifest_verified = launcher.get("manifest_integrity_verified") if launcher else None
@@ -525,9 +616,12 @@ def verify_install(install_root: Path) -> dict[str, Any]:
         else "检查安装清单、文件哈希和运行依赖; 需要确认 Codex 握手时运行 portable_install_smoke.py.",
         "codex_config_changed": False,
     }
+    if trusted_manager is not None:
+        payload["registered_manager_root"] = str(launch.parent)
+        payload["registered_launcher_path"] = str(install_root / "launch.py")
     if payload["error_code"] in {
         "manifest_launcher_release_mismatch", "portable_release_unavailable",
-        "manager_launcher_release_mismatch", "manager_active_binding_invalid",
+        "manager_launcher_release_mismatch", "manager_active_binding_invalid", "manager_registered_binding_changed",
     }:
         payload["repair_hint"] = (
             "核对当前入口与发行目录。升级完成后在新进程验证。若发行标识不同请从可信源重新安装。"
@@ -545,6 +639,8 @@ def verify_install(install_root: Path) -> dict[str, Any]:
             dependency=name,
             repair_hint="用该发行实际绑定的 Python 检查锁定核心依赖。缺失或导入失败修复后重新运行 verify。",
         )
+        if name == "psycopg_pool":
+            payload["dependency_distribution"] = "psycopg-pool"
     if launcher is not None:
         payload["launcher"] = launcher
         if launcher.get("affected_file"):

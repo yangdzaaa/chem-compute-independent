@@ -615,6 +615,45 @@ def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict
             "当前发行目录的内容已更换。使用独立发行目录重新启用。",
         )
     launcher = path.with_name("launch_active.py")
+    source, supported = _manager_launcher_sources()
+    if not launcher.exists():
+        _replace_text(launcher, source, prefix=".launcher-")
+    else:
+        installed_source = launcher.read_text(encoding="utf-8")
+        if installed_source != source:
+            if installed_source not in supported:
+                raise _manager_failure(
+                    "active_launcher_modified",
+                    "恢复 manager launch_active.py, 或使用新的隔离 manager root.",
+                )
+            _replace_text(launcher, source, prefix=".launcher-")
+
+    if "source_commit" in verification:
+        with _transition_lock(release_root.with_name(f".{release_root.name}.install-lock")):
+            manifest_path = release_root / "install-manifest.json"
+            manifest, digest = _load_manifest(manifest_path, release_root.name)
+            if (
+                current.get("release_id", manifest.get("release_id")) != manifest.get("release_id")
+                or current.get("manifest_sha256", digest) != digest
+            ):
+                raise _manager_failure(
+                    "active_release_changed_during_verification",
+                    "发行目录在验证期间变化。核对路径后重新执行 activate。",
+                )
+            pin_release(release_root)
+    if previous.get("current") == current:
+        return _success_state(previous)
+    state = {
+        "version": "chem.compute.active-release.v1",
+        "current": current,
+        "previous": previous.get("previous") if same_target else previous.get("current"),
+    }
+    _replace_text(path, json.dumps(state, indent=2), prefix=".activate-")
+    return _success_state(state)
+
+
+def _manager_launcher_sources(*, binding: dict[str, Any] | None = None) -> tuple[str, set[str]]:
+    """Provide the current platform template and known sources eligible for refresh."""
     launcher_header = """from pathlib import Path
 import json, os, sys
 root=Path(__file__).resolve().parent
@@ -709,41 +748,14 @@ if "manifest_sha256" in state:
     }
     source += checks + identity + argv
     posix_source, windows_source = source + posix_tail, source + windows_tail
-    source = windows_source if os.name == "nt" else posix_source
-    if not launcher.exists():
-        _replace_text(launcher, source, prefix=".launcher-")
-    else:
-        installed_source = launcher.read_text(encoding="utf-8")
-        if installed_source != source:
-            if installed_source not in {legacy_source, legacy_windows, posix_source, windows_source, *prior}:
-                raise _manager_failure(
-                    "active_launcher_modified",
-                    "恢复 manager launch_active.py, 或使用新的隔离 manager root.",
-                )
-            _replace_text(launcher, source, prefix=".launcher-")
-
-    if "source_commit" in verification:
-        with _transition_lock(release_root.with_name(f".{release_root.name}.install-lock")):
-            manifest_path = release_root / "install-manifest.json"
-            manifest, digest = _load_manifest(manifest_path, release_root.name)
-            if (
-                current.get("release_id", manifest.get("release_id")) != manifest.get("release_id")
-                or current.get("manifest_sha256", digest) != digest
-            ):
-                raise _manager_failure(
-                    "active_release_changed_during_verification",
-                    "发行目录在验证期间变化。核对路径后重新执行 activate。",
-                )
-            pin_release(release_root)
-    if previous.get("current") == current:
-        return _success_state(previous)
-    state = {
-        "version": "chem.compute.active-release.v1",
-        "current": current,
-        "previous": previous.get("previous") if same_target else previous.get("current"),
-    }
-    _replace_text(path, json.dumps(state, indent=2), prefix=".activate-")
-    return _success_state(state)
+    current_source = windows_source if os.name == "nt" else posix_source
+    if binding is not None:
+        current_source = current_source.replace(
+            'state = json.loads((root / "active-release.json").read_bytes())["current"]',
+            f"state = {binding!r}",
+            1,
+        )
+    return current_source, {legacy_source, legacy_windows, posix_source, windows_source, *prior}
 
 
 def pin_release(release: Path) -> None:

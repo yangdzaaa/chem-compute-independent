@@ -308,6 +308,42 @@ def test_install_integrity_is_separate_from_dependency_and_readonly_checks(tmp_p
         assert code == 2 and missing["installed_integrity_verified"]
         assert missing["error_code"] == "runtime_dependency_missing"
         assert missing["missing_dependency"] == "mcp"
+
+        missing_pool = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                """
+import runpy
+import sys
+from importlib.abc import MetaPathFinder
+
+class MissingPool(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] == "psycopg_pool":
+            raise ModuleNotFoundError("fixture missing psycopg_pool", name=fullname)
+
+sys.meta_path.insert(0, MissingPool())
+sys.argv = [sys.argv[1], "--verify-install"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+""",
+                str(launcher),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        pool_reply = json.loads(missing_pool.stdout)
+        assert missing_pool.returncode == 2
+        assert pool_reply["error_code"] == "runtime_dependency_missing"
+        assert pool_reply["missing_dependency"] == "psycopg_pool"
+        assert pool_reply["installed_integrity_verified"] is True
+        restored = subprocess.run(
+            [sys.executable, "-I", str(launcher), "--verify-install"],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        assert json.loads(restored.stdout)["runtime_imports_verified"] is True
     finally:
         asset.chmod(mode)
 
