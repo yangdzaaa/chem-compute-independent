@@ -235,6 +235,7 @@ class SampleReplay(Input):
     condition_ids: list[Name] = Field(min_length=1, max_length=8)
     max_samples: int = Field(default=8, ge=2, le=32)
     max_holdout_weighted_rmse: Positive
+    require_training_marginal_support: bool = False
     lattice: (
         ReplayLattice | Annotated[list[ReplayLattice], Field(min_length=1, max_length=8)] | None
     ) = None

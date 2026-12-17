@@ -190,6 +190,12 @@ def test_fit_replay_blocks_poor_holdout_hidden_by_pooled_score(problem, tmp_path
     bad["observations"] = bad["observations"][:1]
     bad["observations"][0]["value"] += 5 * bad["observations"][0]["noise"]["sigma"]
     problem["conditions"].append(bad)
+    settings = skill_example(
+        "chem-reaction-kinetics",
+        "chem_compute_campaign_plan_followups",
+        case="fit-bootstrap-holdout",
+    )["task"]["handoff"]["document"]["settings"]
+    problem["settings"].update(settings)
     problem["output"] = {"detail": "summary"}
     fit = task("fit", dict(document=problem, model="fit_kinetics", max_forward_solves=5000))
     forward = task(
@@ -230,6 +236,9 @@ def test_fit_replay_blocks_poor_holdout_hidden_by_pooled_score(problem, tmp_path
         assert result["details"]["forward"]["caveats"] == [
             "fit_replay_requires_each_holdout_condition_to_pass"
         ]
+        assert result["details"]["fit"]["required_followups"][0]["sample_replay"]["status"] == (
+            "independent_validation_or_local_fit_unresolved"
+        )
         # Revised held-out evidence leaves the training estimate unchanged.
         bad["observations"][0]["value"] -= 5 * bad["observations"][0]["noise"]["sigma"]
         fixed = call_mcp_tool(
@@ -239,6 +248,9 @@ def test_fit_replay_blocks_poor_holdout_hidden_by_pooled_score(problem, tmp_path
             5,
         )
         assert fixed["status"] == "ok", fixed
+        assert (
+            fixed["details"]["fit"]["required_followups"][0]["sample_replay"]["status"] == "sampled"
+        )
         accepted = fixed["details"]["forward"]["required_followups"][0]["fit_evidence"]
         assert accepted["scientific_qualification"] == "not_assessed"
         assert accepted["data_origin_verified"] is False
@@ -766,6 +778,23 @@ def test_common_window_classical_md_and_delayed_aimd(tmp_path, monkeypatch):
         )
         assert same["details"]["compare"]["caveats"] == [
             "MD_comparison_requires_distinct_source_evidence"
+        ]
+        mismatched_identity = deepcopy(members[1])
+        mismatched_identity["handoff"]["local_activity"]["identity_ref"] = (
+            "different marker mapping"
+        )
+        mismatch = call_mcp_tool(
+            process,
+            call,
+            dict(
+                task=dict(
+                    envelope, since_token=baseline["snapshot_token"], changes=[mismatched_identity]
+                )
+            ),
+            14,
+        )
+        assert mismatch["details"]["compare"]["caveats"] == [
+            "MD_comparison_window_activity_model_or_network_mismatch"
         ]
         changed = deepcopy(members[1])
         changed["handoff"]["local_activity"]["support_window"]["time_ps"] = [1, 3]
@@ -1777,7 +1806,12 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         )
         short = deepcopy(spatial)
         short["handoff"]["options"]["event_budget"] = 1
-        durable["items"] = [short, mean, parent, molecule]
+        controls = (
+            [dict(observation(f"resume-unrelated-{i}"), system_ref=system_ref) for i in range(1079)]
+            if mode == "xtc"
+            else []
+        )
+        durable.update(items=[short, mean, parent, molecule, *controls], summary_limit=8)
         paused = call_mcp_tool(process, call, dict(task=durable), 10)
         assert paused["pending"] == 1 and paused["failed"] == 0
         token = paused["snapshot_token"]
@@ -1789,6 +1823,8 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
             11,
         )
         assert resumed["status"] == "ok", resumed["details"]["spatial"].get("caveats")
+        assert resumed["reused"] >= len(controls)
+        assert resumed["solver_invocations"] <= 3
         assert (
             resumed["details"]["spatial"]["required_followups"][0]["mean_field_comparison"]
             == compared

@@ -149,3 +149,130 @@ def test_sites_and_periodic_images():
     assert [r["site_particle_id"] for r in rows] == [91, 91, 92, 92]
     assert rows[0]["joint_fraction"] == 1.0
     assert rows[-1]["joint_fraction"] == 0.0 and rows[-1]["selectivity"] is None
+
+
+def test_clipped_exposure_windows_covariance_and_gap_stdio(tmp_path, monkeypatch):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_bridge_workflows import _md_receipt, task
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    call = "chem_compute_campaign_plan_followups"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=call, detail="full"),
+            2,
+        )["tools"][0]["inputSchema"]
+        md = _md_receipt(process, tmp_path, irregular=True, double=True)
+        data = example(md)
+        fragment = skill_example("chem-reaction-kinetics", call, case="local-exposure-gaps")
+        exposure = fragment["task"]["handoff"]["local_activity"]["exposure"]
+        data["local_activity"]["exposure"] = exposure
+        data["time_s"] = 5e-12
+        args = {"task": task("windows", data)}
+        result = call_mcp_tool(process, call, args, 6)
+        assert result["status"] == "ok", result
+        report = result["required_followups"][0]
+        assert report["temporal_weighting"] == "elapsed_time_left_hold"
+        assert (
+            report["solver_integrations"] == 9
+        )  # Ten clipped spans, one pair with equal activity.
+        first, second = report["strata"]
+        assert first["duration_s"] == pytest.approx(2e-12, abs=1e-22)
+        assert second["duration_s"] == pytest.approx(3e-12, abs=1e-22)
+        assert first["joint_fraction"] == pytest.approx(0.625)
+        assert first["paired_window_uncertainty"]["covariance"] is None
+        assert first["paired_window_uncertainty"]["reason"] == "too_few_groups"
+        assert first["activity"] == first["concentration_mol_L"]
+        assert (
+            report["clocks"][0]["correlation"]["C"]["status"]
+            == "irregular_grid_correlation_unassessed"
+        )
+        exposure["max_sample_gap_ps"] = 1.5
+        assert call_mcp_tool(process, call, args, 7)["caveats"] == [
+            "local_exposure_window_contains_unresolved_gap"
+        ]
+        exposure["max_sample_gap_ps"] = 2
+        assert call_mcp_tool(process, call, args, 8) == result
+        activity = data["local_activity"]
+        activity["weighting"] = "elapsed_time"
+        explicit = call_mcp_tool(process, call, args, 11)["required_followups"][0]
+        assert explicit["strata"] == report["strata"]
+        md["stream_request"] = {"detail": "density"}
+        assert call_mcp_tool(process, call, args, 12)["caveats"] == [
+            "exposure_windows_require_complete_coordinates"
+        ]
+        md.pop("stream_request")
+        activity["weighting"] = "sampled_frames"
+        data["local_activity"].pop("exposure")
+        data["local_activity"]["standard_mol_L"] = 2.0
+        assert call_mcp_tool(process, call, args, 9)["caveats"] == [
+            "MD_molar_activity_requires_matching_concentration_standard"
+        ]
+        data["local_activity"]["standard_mol_L"] = 1.0
+        assert call_mcp_tool(process, call, args, 10)["status"] == "ok"
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_exposure_covariance_has_signed_selectivity_cross_terms(multi):
+    import numpy as np
+
+    data = example(multi)
+    exposure = data["local_activity"]["exposure"]
+    exposure["paired_covariance"] = True
+    rows = plan(data, "microkinetics")["required_followups"][0]["strata"]
+    row = rows[-1]
+    report = row["paired_window_uncertainty"]
+    covariance = np.asarray(report["covariance"])
+    i, j = [report["fields"].index(f"selectivity:{k}") for k in ("COout", "NH3out")]
+    expected = row["selectivity_sem"]["COout"] ** 2
+    assert expected > 0
+    np.testing.assert_allclose(
+        covariance[np.ix_([i, j], [i, j])], [[expected, -expected], [-expected, expected]]
+    )
+    flux = report["fields"].index("net_flux_per_site_s:tsC")
+    assert covariance[flux, flux] == pytest.approx(row["flux_sem_per_site_s"]["tsC"] ** 2)
+
+    for step in data["steps"]:
+        step["forward_barrier_ev"] = 0.65
+    slow = plan(data, "microkinetics")["required_followups"][0]["strata"][-1]
+    evidence = slow["selectivity_evidence"]
+    assert evidence["status"] == "unresolved_denominator"
+    assert 0 < evidence["denominator_per_site_s"] < sum(evidence["resolution_per_site_s"].values())
+    assert not slow["paired_window_uncertainty"]["selectivity_included"]
+    assert "selectivity_sem" not in slow
+
+
+def test_multiple_boundaries_in_one_saved_interval():
+    import numpy as np
+    from chem_compute_campaign.joint_exposure import _window_intervals
+
+    times = np.asarray([0, 1, 3, 5, 8])
+    first, last, windows = _window_intervals(times, [1.5, 1.75, 2.5, 4, 7], 3)
+    assert (first, last) == (1, 4)
+    assert [interval for interval, _ in windows] == [
+        slice(0, 1),
+        slice(0, 1),
+        slice(0, 2),
+        slice(1, 3),
+    ]
+    for (_, spans), expected in zip(windows, ([0.25], [0.75], [0.5, 1], [1, 2]), strict=True):
+        assert spans * 1e12 == pytest.approx(expected)
+
+
+def test_activity_span_merging_preserves_a_short_activity_excursion():
+    import numpy as np
+    from chem_compute_campaign.joint_exposure import _constant_activity_spans
+
+    activities = np.asarray([[1, 4]] * 2000 + [[1, 3]] + [[1, 4]] * 3000)
+    durations = np.full(len(activities), 1e-12)
+    durations[2000] = 5e-13
+    merged, spans = _constant_activity_spans(activities, durations)
+    np.testing.assert_array_equal(merged, [[1, 4], [1, 3], [1, 4]])
+    assert spans == pytest.approx([2e-9, 5e-13, 3e-9], abs=1e-22)

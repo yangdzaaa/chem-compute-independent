@@ -140,6 +140,23 @@ Supply the species, reservoirs and reaction steps for the energy table when usin
 }
 ```
 
+Use `molecular_thermal.conformer_ensemble=true` to transfer a complete stationary conformer ensemble onto the explicitly aligned electronic energy of one source conformer. Supply the producer report (or its molecular batch dependency), the matching temperature case, the required environment and the anchor SHA-256. When several source conformers use the same file digest, add the producer's `segment_index` to identify the anchor. The members need distinct verified stationary identities, a common charge, multiplicity and electronic method, and matching mapped isotope identity where present. Inspect `isotope_evidence_status` before using the result for isotope-specific predictions. The ensemble Gibbs contribution relative to the anchor is reported separately. Declare a repeated conformer's multiplicity through its degeneracy in the producer input. Independent H/S evidence remains required for those quantities. Rebind to a matching producer case when the temperature changes.
+
+```json mcp=chem_compute_campaign_plan_followups case=molecular-conformer-reservoir
+{
+  "task": {
+    "task_id": "molecular-ensemble-condition", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "molecular_thermal": {
+        "conformer_ensemble": true, "species": "reactant", "formula": "CHO",
+        "required_environment": "gas", "method_profile": "test",
+        "aligned_electronic_ev": -0.2, "alignment_ref": "synthetic matched electronic energy"
+      }
+    }
+  }
+}
+```
+
 Supply the complete species and reaction steps for the pools in this review fragment.
 
 ```json mcp=chem_compute_campaign_plan_followups case=stiff-steady-review
@@ -213,7 +230,7 @@ On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.c
 
 To retain a bounded collection of integrations, set `output.forward_cache_entries` and request a checkpoint. For a revised fit, `output.reuse_forward_cache_only=true` reuses matching solver inputs and starts a new optimizer run. The cache requires a matching runtime and checksum. Clear the cache-only flag when resuming the revised fit's checkpoint. Compare `forward_solves` and `reused_forward_solves` to audit reuse.
 
-For an updated measurement document, pass the previous v4 checkpoint and set `output.reuse_unchanged_fit_units=true`. Changes confined to holdout data preserve training work and refresh affected validation rows. Changes to training data require a refit and can reuse matching forward integrations. Previous holdout IDs and groups remain reserved for holdout across a chain of revisions. Compare `reused_revision_units` and `forward_solves`. If a revision pauses, pass the newly returned checkpoint with the revised document to resume pending work. If restoration reports a corrupt or incompatible checkpoint, retrieve a verified checkpoint or restart from the document.
+For an updated measurement document, pass the previous v4 checkpoint and set `output.reuse_unchanged_fit_units=true`. Changes confined to holdout data preserve training work and refresh affected validation rows. Changes to `settings.sample_replay` also preserve training work. A changed lattice mapping or production window reruns the affected spatial predictions. Changes to training data require a refit and can reuse matching forward integrations. Previous holdout IDs and groups remain reserved for holdout across a chain of revisions. Compare `reused_revision_units` and `forward_solves`. If a revision pauses, pass the newly returned checkpoint with the revised document to resume pending work. If restoration reports a corrupt or incompatible checkpoint, retrieve a verified checkpoint or restart from the document.
 
 For research provide independently sourced holdout groups, a consistent network and energy standard state, each condition's temperature and reservoir activity or pressure standard, and both potential references and pH for CHE. Keep the exact observation order in a symmetric positive definite `observation_correlation` with a unit diagonal. The matrix describes standardized errors in the declared linear or natural-log spaces within a condition. State the TOF denominator and sampling window. Check provenance, `independent_validation`, `sensitivity`, parameter bounds, and `profiles`. A lower objective found in a profile requires reconsidering the main fit before replay. Read pointwise coverage and complete-condition joint checks under `holdout_interval_check` as diagnostics under the declared error model. A training-only example leaves independent validation absent and scientific qualification `not_assessed`.
 
@@ -227,7 +244,26 @@ For a budgeted portfolio, set candidate costs and `experiment_design.portfolio`.
 
 For a temperature model, add a transition-state shift with `entropy_reference_temperature_k` to the corresponding temperature-independent energy shift. Its fitted coefficient represents −T_ref ΔS in eV. `compare_constant_barrier` fits the nested zero-entropy model on the same training data and scores both models on the same holdouts. Inspect the temperature range, rank, entropy uncertainty and holdout intervals. A single training temperature cannot distinguish a pair of enthalpic and entropic terms with identical targets. `joint_profiles` fixes several parameters together on caller-supplied grid points and retains each failed or converged fit. The χ² threshold applies to the sampled points. Read `joint_profile_comparison` alongside group bootstrap failure counts and marginal intervals.
 
-To propagate converged bootstrap samples, set `settings.sample_replay` with known condition IDs, a sample count limit and a holdout weighted-RMSE limit. Inspect nonlinear empirical quantiles alongside the local intervals. Supply one lattice mapping or a list keyed by condition ID in `sample_replay.lattice`. Each mapping needs a lattice document with open-network rate rules, the site-pool mapping, the event budget and named net products. The sample networks bind the fitted rates. `lattice_uncertainty` reports between-parameter sample spread and conditional replica estimator variance. Enable `independent_sample_streams` to estimate a descriptive between-parameter variance after correcting for replica uncertainty where both components are available. Forward and lattice rankings use their separately reported observation windows. Finite-sample reversals and marginal extrapolation flags require sampling and applicability review. A partial lattice receipt contains a `resume_handoff` for the direct kMC operation.
+To propagate converged bootstrap samples, set `settings.sample_replay` with known condition IDs, a sample count limit and a holdout weighted-RMSE limit. The pooled score and each independently held-out condition must meet the limit. An unresolved replay needs revised model or holdout evidence. Inspect nonlinear empirical quantiles alongside the local intervals. Supply one lattice mapping or a list keyed by condition ID in `sample_replay.lattice`. Each mapping needs a lattice document with open-network rate rules, the site-pool mapping, the event budget and named net products. Set `independent_sample_streams` to generate separate kMC simulations even for repeated draws of an identical rate network. `lattice_uncertainty` compares distinct networks, averages repeated independent simulations within each network, and reports `conditional_simulation_estimates`. The correction for replica uncertainty requires known conditional errors and disjoint recorded seeds. Forward and lattice rankings use their separately reported observation windows. Finite-sample reversals and marginal extrapolation flags require sampling and applicability review. A partial lattice receipt contains a `resume_handoff` for the direct kMC operation.
+
+Apply this fragment to a fit document with an existing condition `low` and independent holdout measurements. The optional `require_training_marginal_support` withholds replay outside the measured marginal ranges or where a comparison axis lacks training evidence. For mapped kMC, `lattice_extrapolation` assesses the end of the lattice trajectory against measured horizons separately. If only the lattice horizon is outside support, the forward samples remain available. Rebind to a supported time window or extend the independent measurement coverage. Marginal checks leave joint support unassessed.
+
+```json mcp=chem_compute_campaign_plan_followups case=fit-bootstrap-holdout
+{
+  "task": {
+    "handoff": {
+      "model": "fit_kinetics",
+      "document": {"settings": {
+        "bootstrap_replicates": 4,
+        "sample_replay": {
+          "condition_ids": ["low"], "max_samples": 4, "max_holdout_weighted_rmse": 3.0,
+          "require_training_marginal_support": true
+        }
+      }}
+    }
+  }
+}
+```
 
 For forward replay use a `bridge_batch` with the fit as a dependency and the child `fit_from_task` binding the exact fit task, condition and validation error limit. The weighted RMSE limit applies to the aggregate and each independent held-out condition, using its declared measurement error model. The bridge also requires full local parameter rank with a stable finite-difference check. Inspect `validation_weighted_rmse_by_condition` before accepting the prediction. A passing synthetic validation leaves scientific qualification unassessed. Resolve the held-out discrepancy or provide suitable independent observations before replay. Spatial kMC inference additionally requires a supported site mapping, event rules and a sampling assessment.
 
@@ -325,6 +361,26 @@ For paired source estimates, set `local_activity.retain_paired_replays=true` on 
 ```
 
 Set `local_activity.verify_marker_molecules=true` when each marker must represent one chemically assigned molecule. Supply the upstream molecule partition, complete checked coordinates and signed atom charges for ionic markers. The bridge checks one marker per mapped molecule, elemental composition and mapped charge against the kinetic reservoir. This identifies composition and charge at the supplied topology, with molecular connectivity and isomer assignment still tied to the producer evidence. Correct the upstream molecule or species mapping on a mismatch.
+
+For time-evolving site-cylinder exposures whose reporting boundaries fall between saved frames, set `exposure.max_sample_gap_ps` to a justified maximum interval. The solver integrates each intersecting left-held sample in physical seconds and continues the surface state across reporting boundaries. Use complete coordinates. A gap larger than the limit or a boundary outside trajectory support blocks the result. On irregular grids the frame-index correlation has no reported effective spacing. With `paired_covariance=true`, each window reports the covariance of the named concentrations, activities, co-occupancy, net reaction fluxes and production estimates. Inspect `selectivity_evidence` for unresolved total net production relative to the numerical resolution accumulated over the integrations. Selectivity enters the covariance only when each paired omission has a resolved denominator. At least three independently justified groups are required. The `solution-1M` standard state requires `standard_mol_L=1`. Gas standard states require separate activity evidence. For cross-source comparisons, bind the same verified marker identity reference across both conditions.
+
+Adjacent spans with identical activities share an integration inside each reporting window. `solver_integrations` counts the integrations across all sites, replicas and windows. The gap check and time weights still use the original saved frames.
+
+```json mcp=chem_compute_campaign_plan_followups case=local-exposure-gaps
+{
+  "task": {
+    "handoff": {
+      "local_activity": {
+        "exposure": {
+          "site_particle_ids": [1], "radius_nm": 1.5, "boundaries_ps": [1.5, 3.5, 6.5],
+          "interpolation": "left_hold", "sampling_ref": "isolated irregular trajectory example",
+          "max_sample_gap_ps": 2.0, "paired_covariance": true
+        }
+      }
+    }
+  }
+}
+```
 
 ```json mcp=chem_compute_campaign_plan_followups case=verify-marker-molecules
 {"task": {"handoff": {"local_activity": {"verify_marker_molecules": true}}}}

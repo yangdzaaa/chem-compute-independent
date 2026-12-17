@@ -989,9 +989,169 @@ def test_source_molecular_enthalpy_receipt_without_copy(tmp_path, monkeypatch):
         ]
         del handoff["enthalpy_evidence"]
         assert call_mcp_tool(process, campaign, request, 6) == reply
+        _check_molecular_ensemble_temperatures(process, campaign, tool, args, receipt, project)
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def _check_molecular_ensemble_temperatures(process, campaign, tool, args, ambient, project):
+    import math
+    from copy import deepcopy
+
+    import numpy as np
+    from _mcp_test_helpers import call_mcp_tool, skill_example
+    from scipy.constants import Avogadro, Boltzmann, elementary_charge, physical_constants
+    from test_open_kinetics import competition
+
+    config = deepcopy(args)
+    spec = config["parameters"]["cases"][0]
+    spec["id"] = "warmer"
+    spec["parameters"]["temperature_k"] = 315.0
+    for path in project.glob("*.out"):
+        text = path.read_text()
+        if "Temperature 298.15 Kelvin." in text:
+            path.write_text(
+                text.replace("Temperature 298.15 Kelvin.", "Temperature 315.00 Kelvin.")
+            )
+    reply = call_mcp_tool(
+        process,
+        "chem_compute_call_tool",
+        dict(server="visualization", tool=tool, arguments=config),
+        7,
+    )
+    assert reply["status"] == "ok", reply.get("result")
+    warmer = reply["result"]["result"]
+    fragment = skill_example(
+        "chem-reaction-kinetics", campaign, case="molecular-conformer-reservoir"
+    )
+    options = fragment["task"]["handoff"]["molecular_thermal"]
+    checked = []
+    for i, source in enumerate((ambient, warmer)):
+        (run,) = source["runs"]
+        t = run["conditions"]["temperature_k"]
+        members = [r for r in run["conformers"] if r["species"] == "reactant"]
+        anchor, other = members
+        network = competition.__wrapped__()
+        network["species"]["reactant"] = dict(network["species"].pop("CO"), formula="CHO")
+        network["species"]["CO*"]["formula"] = "CHO"
+        network["steps"][0]["reactants"] = {"reactant": 1, "*": 1}
+        del network["species"]["reactant"]["g_ev"]
+        for row in [*network["species"].values(), *network["steps"]]:
+            row.update(temperature_k=t, reference_state="solution-1M")
+        network["molecular_thermal"] = dict(
+            options,
+            report=source,
+            case_id=run["id"],
+            sha256=anchor["sha256"],
+            segment_index=anchor["segment_index"],
+        )
+        ha_kj = physical_constants["Hartree energy"][0] * Avogadro / 1000
+        if i == 1:
+            physical_ledger = {}
+            for state in run["conformers"]:
+                digest, segment = state["sha256"], str(state["segment_index"])
+                enthalpy = run["enthalpy_evidence"][digest][segment]["value"] * ha_kj
+                gibbs = state["g_hartree"] * ha_kj
+                common = dict(
+                    source_sha256=digest,
+                    temperature_k=t,
+                    reference_state="1M",
+                    evidence_ref="constructed thermal closure reference",
+                )
+                physical_ledger.setdefault(digest, {})[segment] = dict(
+                    gibbs=dict(common, kind="standard_gibbs", unit="kJ/mol", value=gibbs),
+                    entropy=dict(
+                        common,
+                        kind="standard_entropy",
+                        unit="J/mol/K",
+                        value=1000 * (enthalpy - gibbs) / t,
+                    ),
+                )
+            network["molecular_thermal"]["gibbs_entropy_evidence"] = physical_ledger
+        task = dict(fragment["task"], handoff=network)
+        prediction = call_mcp_tool(process, campaign, dict(task=task), 8 + i)
+        assert prediction["status"] == "ok", prediction.get("caveats")
+        result = prediction["required_followups"][0]
+        aligned = result["molecular_thermal"]
+        assert len(aligned["conformer_ensemble"]) == 2
+        assert aligned["segment_index"] == anchor["segment_index"]
+        assert aligned["isotope_evidence_status"] == "not_verified"
+        assert {row["stationary_identity"] for row in aligned["conformer_ensemble"]} == {
+            row["stationary_identity"] for row in members
+        }
+        ha = physical_constants["Hartree energy in eV"][0]
+        base = anchor["electronic_hartree"]
+        kt = Boltzmann * t / elementary_charge
+        correction = (anchor["g_hartree"] - base) * ha - kt * math.log(
+            anchor["degeneracy"]
+            + other["degeneracy"] * math.exp(-(other["g_hartree"] - anchor["g_hartree"]) * ha / kt)
+        )
+        assert sum(aligned["components_ev"].values()) == pytest.approx(correction, abs=2e-10)
+        assert aligned["standard_gibbs_ev"] == pytest.approx(
+            options["aligned_electronic_ev"] + correction, abs=2e-10
+        )
+        probabilities = np.asarray(
+            [
+                row["degeneracy"] * math.exp(-(row["g_hartree"] - anchor["g_hartree"]) * ha / kt)
+                for row in members
+            ]
+        )
+        enthalpies = [
+            run["enthalpy_evidence"][row["sha256"]][str(row["segment_index"])]["value"]
+            for row in members
+        ]
+        expected_h = (
+            options["aligned_electronic_ev"]
+            + (np.average(enthalpies, weights=probabilities) - base) * ha
+        )
+        assert aligned["standard_enthalpy_ev"] == pytest.approx(expected_h, abs=2e-10)
+        entropy = aligned["standard_entropy_ev_per_k"]
+        if i == 0:
+            assert entropy is None
+        else:
+            assert aligned["standard_gibbs_ev"] == pytest.approx(
+                expected_h - t * entropy, abs=2e-10
+            )
+        rate = result["rates"][0]
+        assert math.log(rate["forward_s_inv"] / rate["reverse_s_inv"]) == pytest.approx(
+            -rate["reaction_ev"] / kt
+        )
+        checked.append((task, prediction))
+    assert (
+        checked[0][1]["required_followups"][0]["molecular_thermal"]["sha256"]
+        != (checked[1][1]["required_followups"][0]["molecular_thermal"]["sha256"])
+    )
+    task, prediction = checked[1]
+    binding = task["handoff"]["molecular_thermal"]
+    binding["conformer_ensemble"] = False
+    assert call_mcp_tool(process, campaign, dict(task=task), 10)["caveats"] == [
+        "molecular_reference_or_species_mismatch"
+    ]
+    binding["conformer_ensemble"] = True
+    source = binding["report"]
+    binding.update(report=ambient, case_id="ambient")
+    assert call_mcp_tool(process, campaign, dict(task=task), 11)["caveats"] == [
+        "molecular_reference_or_species_mismatch"
+    ]
+    binding.update(report=source, case_id="warmer")
+    assert call_mcp_tool(process, campaign, dict(task=task), 12) == prediction
+    binding["report"] = deepcopy(source)
+    first, second = [
+        row for row in binding["report"]["runs"][0]["conformers"] if row["species"] == "reactant"
+    ]
+    second["stationary_identity"] = first["stationary_identity"]
+    assert call_mcp_tool(process, campaign, dict(task=task), 13)["caveats"] == [
+        "molecular_ensemble_requires_distinct_stationary_sources_and_environment"
+    ]
+    binding["report"] = source
+    segment = binding["segment_index"]
+    binding["segment_index"] += 1
+    assert call_mcp_tool(process, campaign, dict(task=task), 14)["caveats"] == [
+        "molecular_reference_or_species_mismatch"
+    ]
+    binding["segment_index"] = segment
+    assert call_mcp_tool(process, campaign, dict(task=task), 15) == prediction
 
 
 @pytest.mark.parametrize("integrated", [False, True])
