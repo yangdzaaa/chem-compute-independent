@@ -670,6 +670,8 @@ def field_observation(path, options, *, stamp=None, cache=None):
     from chem_compute_vasp.electronic_field import grid_sections, open_grid, read_grid_header
 
     if path.name == "DDEC6_even_tempered_net_atomic_charges.xyz":
+        if "components" in options:
+            raise ValueError("components_require_volumetric_grid")
         lines = path.read_text().splitlines()
         n = int(lines[0])
         atoms = []
@@ -695,32 +697,33 @@ def field_observation(path, options, *, stamp=None, cache=None):
     if not charge and name not in {"LOCPOT", "ELFCAR"}:
         raise ValueError("unsupported_field")
     component = options.get("component", "total")
+    multi = "components" in options
+    if multi and ({"component", "vacuum_fraction", "fermi_ev"} & options.keys()):
+        raise ValueError("choose_single_field_or_components")
+    requested = sorted(options["components"]) if multi else [component]
     axis_name = options.get("axis", "c")
     axis = "abc".index(axis_name)
     slice_index = options.get("slice_index_0based")
     def reduce():
         with open_grid(path) as stream:
             structure, shape = read_grid_header(stream)
-            profile, plane, count = grid_sections(
-                stream, shape, axis, slice_index, component,
+            sections, count = grid_sections(
+                stream, shape, axis, slice_index, requested,
                 field="charge" if charge else "elf" if name == "ELFCAR" else "potential",
             )
         if stamp is not None:
             unchanged([(path, stamp)])
         return {
-            "shape": list(shape), "profile": profile.tolist(),
-            "plane": plane.tolist() if plane is not None else None, "count": count,
+            "shape": list(shape), "sections": sections, "count": count,
             "lattice": structure.lattice.matrix.tolist(), "volume": structure.volume,
         }
 
     if cache is None:
         reduced = reduce()
     else:
-        key = ["field_sections.v1", name, options["source"]["source_sha256"].lower(), axis, slice_index, component]
+        key = ["field_sections.v2", name, options["source"]["source_sha256"].lower(), axis, slice_index, requested]
         reduced = json.loads(cache.get(key, lambda: json.dumps(reduce(), allow_nan=False)))
     shape = reduced["shape"]
-    profile = np.asarray(reduced["profile"])
-    plane = reduced["plane"]
     count = reduced["count"]
     frac = np.arange(shape[axis]) / shape[axis]
     lattice = np.asarray(reduced["lattice"])
@@ -731,7 +734,6 @@ def field_observation(path, options, *, stamp=None, cache=None):
         normal = -normal
     result = {
         "shape": list(shape),
-        "component": component,
         "axis": axis_name,
         "fractional_axis": frac.tolist(),
         "normal_cartesian": normal.tolist(),
@@ -742,20 +744,61 @@ def field_observation(path, options, *, stamp=None, cache=None):
     }
     if axis_name == "c":
         result["fractional_c"] = result["fractional_axis"]
-    if charge:
-        result.update(integral_e=float(profile.mean()), unit="e/angstrom^3")
+    def selected_section(section, component_name):
+        profile = np.asarray(section["profile"])
+        plane = section["plane"]
+        details = {"unit": "dimensionless"}
+        if charge:
+            if component_name == "total":
+                details.update(integral_e=float(profile.mean()), unit="e/angstrom^3")
+            else:
+                details.update(integral_mu_b=float(profile.mean()), unit="mu_B/angstrom^3")
+            profile = profile / reduced["volume"]
+            if plane is not None:
+                plane = (np.asarray(plane) / reduced["volume"]).tolist()
+        if name == "LOCPOT":
+            details["unit"] = "eV"
+        details["planar_average"] = profile.tolist()
+        if plane is not None:
+            details["slice"] = {
+                "index_0based": slice_index, "fractional_axis": float(frac[slice_index]),
+                "axes": ["abc"[i] for i in axes], "values": plane,
+            }
+        return details
+
+    sections = reduced["sections"]
+    if multi:
+        result["component_results"] = {
+            name: selected_section(sections[name], name) if name in sections else {"reason": "component_unavailable"}
+            for name in options["components"]
+        }
+        if not sections:
+            raise ValueError("component_unavailable")
+        if len(sections) != len(requested):
+            result["status"] = "partial"
+        if cache is not None:
+            result["disk_hits"] = cache.hits
         if name == "CHGDIFF":
             result["derivation_verified"] = False
-        profile = profile / reduced["volume"]
-        if plane is not None:
-            plane = (np.asarray(plane) / reduced["volume"]).tolist()
+        result.pop("unit")
+        return result
+    if component not in sections:
+        raise ValueError("component_unavailable")
+    result["component"] = component
+    result.update(selected_section(sections[component], component))
+    if charge:
+        if name == "CHGDIFF":
+            result["derivation_verified"] = False
+        if component != "total":
+            # Keep the existing scalar alias. The signed magnetization integral is in mu_B.
+            result["integral_e"] = result["integral_mu_b"]
     if name == "LOCPOT":
         result.update(unit="eV")
         if "vacuum_fraction" in options or "fermi_ev" in options:
             if "vacuum_fraction" not in options or "fermi_ev" not in options or axis_name != "c":
                 raise ValueError("work_function_requires_c_axis_window_and_fermi")
             lo, hi = options["vacuum_fraction"]
-            points = profile[(frac >= lo) & (frac < hi)]
+            points = np.asarray(result["planar_average"])[(frac >= lo) & (frac < hi)]
             if not 0 <= lo < hi <= 1 or len(points) < 2 or count != 1:
                 raise ValueError("scalar_vacuum_window_requires_two_planes")
             vacuum = float(points.mean())
@@ -765,12 +808,6 @@ def field_observation(path, options, *, stamp=None, cache=None):
                 work_function_ev=vacuum - options["fermi_ev"],
                 plateau_verified=False,
             )
-    result["planar_average"] = profile.tolist()
-    if plane is not None:
-        result["slice"] = {
-            "index_0based": slice_index, "fractional_axis": float(frac[slice_index]),
-            "axes": ["abc"[i] for i in axes], "values": plane,
-        }
     if cache is not None:
         result["disk_hits"] = cache.hits
     return result

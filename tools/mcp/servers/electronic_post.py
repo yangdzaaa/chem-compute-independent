@@ -720,6 +720,14 @@ def tools() -> list[ToolSpec]:
                                 "type": "string",
                                 "enum": ["total", "spin_up", "spin_down", "diff", "diff_x", "diff_y", "diff_z"],
                             },
+                            "components": {
+                                "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": True,
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["total", "spin_up", "spin_down", "diff", "diff_x", "diff_y", "diff_z"],
+                                },
+                                "description": "Reduce several native components in one pass. Omit component, fermi_ev and vacuum_fraction.",
+                            },
                             "axis": {"type": "string", "enum": ["a", "b", "c"]},
                             "slice_index_0based": {"type": "integer", "minimum": 0},
                             "persistent_cache": {"type": "boolean"},

@@ -515,6 +515,7 @@ def test_grid_slice_skill_example_stdio(tmp_path):
         selected = run(5)
         assert np.allclose(selected["slice"]["values"], spin[:, 1] / volume)
         assert selected["integral_e"] == pytest.approx(spin.mean())
+        assert selected["integral_mu_b"] == pytest.approx(spin.mean())
         write(gzip.compress(data.replace("\n3 4 2\n", "\n3 4 1\n", 2).encode(), mtime=0))
         assert run(6)["status"] == "blocked"
         write(payload[:-4])
@@ -527,6 +528,25 @@ def test_grid_slice_skill_example_stdio(tmp_path):
         server = start_mcp_server("compute", env_overrides=env)
         initialize_mcp(server)
         assert run(9) == restored
+        multi = skill_example("chem-vasp-real-compute-runbook", "critic2_run_and_parse", case="grid_components")
+        previous_options = args["observation"]
+        args["observation"] = dict(multi["observation"], source=previous_options["source"])
+        observed = run(90)
+        spin_section = observed["component_results"]["diff"]
+        assert spin_section["integral_mu_b"] == pytest.approx(spin.mean())
+        assert spin_section["slice"] == selected["slice"]
+        assert np.allclose(observed["component_results"]["total"]["slice"]["values"], charge[:, 1] / volume)
+        args["observation"]["components"].reverse()
+        assert run(91)["disk_hits"] == 1
+        args["observation"]["components"].append("diff_x")
+        partial = run(92)
+        assert partial["status"] == "partial"
+        assert partial["component_results"]["diff_x"] == {"reason": "component_unavailable"}
+        write(payload[:-4])
+        assert run(93)["reason"] == "compressed_grid_corrupt_or_truncated"
+        write(payload)
+        assert run(94)["component_results"] == partial["component_results"]
+        args["observation"] = previous_options
         potential = tmp_path / "LOCPOT"
         potential.write_text(header + " ".join(["5"] * int(np.prod(shape))) + "\n")
         args["observation"].update(

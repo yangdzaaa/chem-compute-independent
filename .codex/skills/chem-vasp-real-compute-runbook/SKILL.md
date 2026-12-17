@@ -704,6 +704,22 @@ Supply `workdir` and the grid's `observation.source`. Slices use native samples 
 
 Native SOC CHGCAR can include real and imaginary PAW augmentation and a numeric trailer between mesh blocks. The grid reader validates that layout and reports the selected signed mesh, excluding the augmentation records and trailer from the voxel integral.
 
+```json mcp=critic2_run_and_parse case=grid_components
+{
+  "workdir": "/path/to/slab",
+  "parse_only": true,
+  "observation": {
+    "source": {"id": "density", "path": "CHGCAR.gz", "source_sha256": "<source-sha256>"},
+    "axis": "b",
+    "slice_index_0based": 1,
+    "persistent_cache": true,
+    "components": ["total", "diff"]
+  }
+}
+```
+
+Request components together to compute the same plane and profile in a single grid pass. `component_results` carries a density in e/Å³ and integral in electrons for `total`, or a signed density in μB/Å³ and integral in μB for native magnetization. The older scalar `integral_e` alias for signed magnetization carries the same value as `integral_mu_b`. For SOC, select the reported `diff_x`, `diff_y` and `diff_z` meshes and establish the spin frame separately. An absent component has an explicit reason while the available profiles are retained. A damaged gzip invalidates the pass. Recover the complete file with its current digest. Repeat the same selection in any order to reuse the verified reductions.
+
 With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, charge neutrality tolerance in electrons, and maximum planar charge density at the slab cut in e/Å³. Read the signed first moment along the oriented slab normal in e·Å. Its sign uses physical charge, the negative of the VASP electron population difference. A missing grid, charged difference or cut through appreciable charge leaves the dipole unavailable. Check the selected branch before comparing different slab orientations.
 
 ```json mcp=sumo_band_dos_render case=charge_dipole
