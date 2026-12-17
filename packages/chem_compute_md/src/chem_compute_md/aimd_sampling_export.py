@@ -918,6 +918,8 @@ def export_aimd_frames(
         raise ValueError("frame_page requires a selection without destination or event_page")
     if cache_selection and frame_page is None:
         raise ValueError("cache_selection requires frame_page")
+    if request.static_steps is not None and (event_page is not None or feedback is not None or prior_event_manifests):
+        raise ValueError("static_steps excludes event and feedback selection")
     clip_files = []
     with trajectory_snapshot(
         store_path,
@@ -926,7 +928,9 @@ def export_aimd_frames(
         recheck_sources=frame_page is not None,
     ) as connection:
         metadata = trajectory_metadata(
-            connection, extent=event_page is None and request.minimum_spacing_fs is None
+            connection, extent=(
+                request.static_steps is None and event_page is None and request.minimum_spacing_fs is None
+            )
         )
         result, entries, previous = _representatives(
             connection,
@@ -1029,13 +1033,27 @@ def _representatives(
     feedback_evidence,
     prior_event_manifests,
 ):
+    if request.static_steps is not None:
+        entries = []
+        for step in sorted(request.static_steps):
+            row = connection.execute("SELECT time_fs, scf FROM frames WHERE step=?", (step,)).fetchone()
+            if row is None:
+                raise ValueError(f"static geometry step {step} is not committed")
+            if row["scf"] not in {"unknown", "converged"} or (
+                request.converged_only and row["scf"] != "converged"
+            ):
+                raise ValueError(f"static geometry step {step} lacks the required SCF evidence")
+            entries.append(dict(step=step, time_fs=row["time_fs"]))
+        return dict(
+            status="ok", selection_basis="explicit_static_steps", candidate_rows_scanned=len(entries)
+        ), entries, None
     cached = None
     if frame_page is not None:
         offset, limit = frame_page
         evidence = _digest(
             [
                 SELECTION_PAGE_SCHEMA,
-                request.model_dump(mode="json"),
+                request.model_dump(mode="json", exclude={"static_steps"}),
                 feedback_evidence if feedback_evidence is not None else (feedback, disagreement),
                 sorted(prior_event_manifests),
                 metadata["segments"],

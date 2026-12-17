@@ -1,0 +1,808 @@
+"""Verify the local AIMD wire interface and idempotent execution with isolated engine stubs."""
+
+import asyncio
+import hashlib
+import os
+import sys
+from copy import deepcopy
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ase.io import read
+from ase.units import Hartree
+from mcp.client.stdio import stdio_client
+from packages.chem_compute_core.tests._mcp_test_helpers import (
+    ROOT,
+    portable_test_binding,
+    router_stdio_parameters,
+    skill_example,
+)
+from packages.chem_compute_md.tests.test_aimd_mcp import _call, _ok
+from packages.chem_compute_md.tests.test_aimd_pwscf_mcp import _HEADER, _RESULTS
+
+from mcp import ClientSession
+
+TOOL = "md_engine_aimd_run"
+CP_LOG = """
+ CP2K| version string: CP2K version 2025.1
+ GLOBAL| Run type ENERGY_FORCE
+ *** SCF run converged ***
+ ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -1.12
+ ATOMIC FORCES in [a.u.]
+   1    1 H   0.001 0.0 0.0
+   2    1 H  -0.001 0.0 0.0
+ SUM OF ATOMIC FORCES
+ STRESS| Analytical stress tensor [GPa]
+ STRESS| x 1 0 0
+ STRESS| y 0 2 0
+ STRESS| z 0 0 3
+ **** **** ******  **  PROGRAM ENDED AT 00:00
+"""
+
+
+def _file(path, text):
+    path.write_text(text)
+    return dict(path=path.name, sha256=hashlib.sha256(text.encode()).hexdigest())
+
+
+def _example(tmp, case, tool=TOOL):
+    binding = portable_test_binding()
+    skills = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
+    skill = "chem-md-real-compute-runbook"
+    copy = tmp / skill
+    copy.mkdir(exist_ok=True)
+    if not (copy / "SKILL.md").exists():
+        (copy / "SKILL.md").symlink_to(skills / skill / "references" / "cases.md")
+    return skill_example(skill, tool, case=case, skills_root=tmp)
+
+
+async def _engine(client, parameters):
+    response = await client.call_tool(
+        "chem_compute_call_tool", dict(server="md-engine", tool=TOOL, arguments=parameters)
+    )
+    return response.structuredContent
+
+
+def _stub(directory, engine, version, stdout, *, code=""):
+    filename = "cp2k" if engine == "cp2k" else "pw.x"
+    target = directory / filename
+    target.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1] in {'--version', '-help'}:\n"
+        f"    print({version!r})\n"
+        "    raise SystemExit(0)\n"
+        "assert sys.argv[2] == 'aimd.in' and os.environ['OMP_NUM_THREADS'] == '1'\n"
+        f"{code}\n"
+        f"print({stdout!r}, flush=True)\n"
+    )
+    target.chmod(0o700)
+    return target
+
+
+def _cp2k_protocol(project, payload):
+    protocol = payload["protocol"]
+    protocol["method"].update(
+        basis=_file(project / "basis", "H DZVP-MOLOPT-GTH\n"),
+        potential=_file(project / "potential", "H GTH-PBE-q1\n"),
+    )
+    return protocol
+
+
+@pytest.mark.parametrize("engine", ["cp2k", "qe"])
+@pytest.mark.parametrize("task", ["single_point", "md", "optimization"])
+def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
+    root = tmp_path.resolve()
+    project = root / "project"
+    project.mkdir()
+    binaries = root / "bin"
+    binaries.mkdir()
+    prepare = _example(root, "local-aimd-prepare")
+    observe = _example(root, "local-aimd-status")
+    prepare["project_root"] = observe["project_root"] = str(project)
+    protocol = prepare["protocol"]
+    if engine == "cp2k":
+        _cp2k_protocol(project, prepare)
+        log = CP_LOG
+        version = "CP2K version 2025.1"
+    else:
+        protocol.update(
+            expected_version="7.4.1",
+            method_ref="qe-pbe-oh",
+            geometry=dict(
+                symbols=["O", "H"],
+                positions_angstrom=[[0, 0, 0], [1.587531625, 0, 0]],
+                cell_angstrom=[[5.291772083, 0, 0], [0, 5.291772083, 0], [0, 0, 5.291772083]],
+            ),
+            method=dict(
+                engine="qe",
+                cutoff_ry=30,
+                density_cutoff_ry=120,
+                kinds={
+                    symbol: dict(
+                        potential=_file(
+                            project / f"{symbol}.upf",
+                            f'<PP_HEADER element="{symbol}" functional="PBE"/>\n',
+                        ),
+                        mass_amu=mass,
+                    )
+                    for symbol, mass in [("O", 16), ("H", 1)]
+                },
+            ),
+        )
+        log = (
+            _HEADER
+            + (
+                "PseudoPot. # 1 for O read from file:\n./O.upf\n"
+                "PseudoPot. # 2 for H read from file:\n./H.upf\n"
+            )
+            + _RESULTS
+            + "\n JOB DONE.\n"
+        )
+        version = "Program PWSCF v.7.4.1"
+    protocol["task"] = task
+    steps = 1
+    program = ""
+    if task != "single_point":
+        protocol["steps"] = steps
+        if task == "md":
+            protocol.update(timestep_fs=0.5, temperature_k=100)
+        if engine == "cp2k":
+            log, program = _cp_motion(task, 0, steps)
+        else:
+            marker = " Entering Dynamics: iteration = 1\n" if task == "md" else ""
+            updated = "\nATOMIC_POSITIONS (crystal)\nO 0 0 0\nH .29 0 0\n\n"
+            log = log.replace(" JOB DONE.", marker + updated + _RESULTS + "\n JOB DONE.")
+
+    async def exercise(client):
+        servers = (await client.call_tool("chem_compute_list_servers", {})).structuredContent
+        assert "md-engine" in servers["servers"]
+        catalog = (
+            await client.call_tool(
+                "chem_compute_list_tools",
+                dict(
+                    selections={"md-engine": [TOOL], "md-analysis": ["md_analysis_aimd"]},
+                    detail="full",
+                ),
+            )
+        ).structuredContent
+        native = next(item for item in catalog["tools"] if item["name"] == TOOL)
+        assert native["annotations"]["readOnlyHint"] is False
+        assert set(native["inputSchema"]["discriminator"]["mapping"]) == {
+            "prepare",
+            "run",
+            "status",
+        }
+        outside = root / "outside"
+        outside.write_text("outside")
+        bad = deepcopy(prepare)
+        if engine == "cp2k":
+            bad_artifact = bad["protocol"]["method"]["basis"]
+        else:
+            bad_artifact = bad["protocol"]["method"]["kinds"]["O"]["potential"]
+        bad_artifact["path"] = str(outside)
+        assert "source_path_outside_project" in (await _engine(client, bad))["result"]["diagnostic"]
+        bad_artifact["path"] = os.path.relpath(outside, project)
+        assert "traversal" in (await _engine(client, bad))["result"]["diagnostic"]
+        plan = _ok(await _engine(client, prepare))
+        assert not plan["executable_available"]
+        run = prepare | dict(
+            operation="run",
+            run_id=observe["run_id"],
+            execute=True,
+            expected_input_sha256=plan["input_sha256"],
+        )
+        assert (await _engine(client, run))["result"]["blockers"] == [
+            "local_aimd_executable_not_found"
+        ]
+        _stub(binaries, engine, "Engine with wrong version", log)
+        wrong_version = (await _engine(client, run))["result"]
+        assert wrong_version["failure"] == "engine_version_unverified_or_conflicting"
+        assert not wrong_version["execution_performed"]
+        assert (
+            wrong_version["output_artifacts"]["version.log"]["sha256"]
+            == hashlib.sha256(b"Engine with wrong version\n").hexdigest()
+        )
+        assert (await _engine(client, run))["result"]["reused"]
+        _stub(binaries, engine, version, log, code=program)
+        retry = run | dict(attempt=2, previous_receipt_sha256=wrong_version["receipt_sha256"])
+        wrong = await _engine(client, retry | {"previous_receipt_sha256": "0" * 64})
+        assert "verified failed attempt receipt" in wrong["result"]["diagnostic"]
+        result = _ok(await _engine(client, retry))
+        assert result["state"] == "finished" and result["exit_code"] == 0 and not result["reused"]
+        observed = _ok(await _engine(client, observe | {"attempt": 2}))
+        assert observed["receipt_sha256"] == result["receipt_sha256"]
+        assert _ok(await _engine(client, retry))["reused"]
+        staged = project / ("basis" if engine == "cp2k" else "O.upf")
+        staged.unlink()
+        replay = _ok(await _engine(client, retry))
+        assert replay["reused"] and replay["receipt_sha256"] == result["receipt_sha256"]
+        altered = deepcopy(retry)
+        altered["protocol"]["method_ref"] += "-changed"
+        assert "binds different input" in (await _engine(client, altered))["result"]["diagnostic"]
+        attempt = Path(result["attempt_path"])
+        inspection = result["inspect_request"].copy()
+        operation = inspection.pop("operation")
+        assert (
+            _ok(await _call(client, attempt, operation, **inspection))["log"]["state"]
+            == "termination_seen"
+        )
+        segment = result["ingest_segment"]
+        ingest = _ok(
+            await _call(
+                client, attempt, "ingest", execute=True, store_path="test.db", segments=[segment]
+            )
+        )
+        expected_count = 1 if task == "single_point" else 2
+        assert ingest["frame_count"] == result["parsed_trajectory"]["frame_count"] == expected_count
+        frame = _ok(await _call(client, attempt, "frame", store_path="test.db", step=0))
+        assert frame["scf"] == "converged"
+        assert frame["forces_ev_per_angstrom"] is not None
+        assert frame["stress_ev_per_angstrom3"] is not None
+        if engine == "cp2k":
+            assert frame["thermo"]["potential_ev"] == pytest.approx(-1.12 * Hartree)
+        static = _example(root, "local-aimd-static-step", tool="md_analysis_aimd")
+        static_request = static["request"]
+        static_request.update(store_path="test.db", destination="static")
+        static_request["options"].update(static_steps=[0], static_geometry_format=engine)
+        static_operation = static_request.pop("operation")
+        proposed = _ok(
+            await _call(
+                client, attempt, static_operation, execute=static["execute"], **static_request
+            )
+        )
+        assert proposed["frames"][0]["static_geometry"]["engine"] == engine
+        assert proposed["selection_basis"] == "explicit_static_steps"
+        missing = await _call(
+            client,
+            attempt,
+            "select",
+            store_path="test.db",
+            execute=True,
+            destination="invalid-static",
+            options=dict(static_steps=[123], static_geometry_format=engine, converged_only=True),
+        )
+        assert "not committed" in missing["result"]["message"]
+        assert not (attempt / "invalid-static").exists()
+        stdout = attempt / "stdout.log"
+        stdout.write_text(stdout.read_text() + "\nchanged\n")
+        stale = (await _engine(client, observe | {"attempt": 2}))["result"]
+        assert stale["state"] == "evidence_changed" and "ingest_segment" not in stale
+
+    async def run():
+        settings = router_stdio_parameters(
+            project, PATH=str(binaries), CHEM_COMPUTE_EVIDENCE_ROOT=str(root)
+        )
+        async with stdio_client(settings) as stream, ClientSession(*stream) as client:
+            await client.initialize()
+            await exercise(client)
+
+    asyncio.run(run())
+
+
+def test_native_qe_small_molecule_through_stdio(tmp_path):
+    pw = os.environ.get("CHEM_COMPUTE_TEST_PW_X")
+    pseudo = os.environ.get("CHEM_COMPUTE_TEST_H_UPF")
+    if not pw or not pseudo:
+        pytest.skip("set the native pw.x and public H UPF paths for an isolated integration check")
+    project = tmp_path.resolve()
+    target = project / "H.upf"
+    target.write_bytes(Path(pseudo).read_bytes())
+    template = _example(project, "local-aimd-prepare")
+    template["project_root"] = str(project)
+    template["protocol"].update(
+        expected_version=os.environ.get("CHEM_COMPUTE_TEST_QE_VERSION", "7.6"),
+        method_ref="qe-pbe-public-pslibrary-h2",
+        geometry=dict(
+            symbols=["H", "H"],
+            positions_angstrom=[[2.5, 3, 3], [3.45, 3, 3]],
+            cell_angstrom=[[6, 0, 0], [0, 6, 0], [0, 0, 6]],
+        ),
+        method=dict(
+            engine="qe",
+            cutoff_ry=35,
+            density_cutoff_ry=280,
+            kinds={
+                "H": dict(
+                    mass_amu=1.008,
+                    potential=dict(
+                        path=target.name, sha256=hashlib.sha256(target.read_bytes()).hexdigest()
+                    ),
+                )
+            },
+        ),
+    )
+
+    async def run():
+        settings = router_stdio_parameters(
+            project, PATH=str(Path(pw).parent) + os.pathsep + os.defpath
+        )
+        async with stdio_client(settings) as stream, ClientSession(*stream) as client:
+            await client.initialize()
+            await client.call_tool("chem_compute_list_servers", {})
+            catalog = await client.call_tool(
+                "chem_compute_list_tools",
+                dict(
+                    selections={"md-engine": [TOOL], "md-analysis": ["md_analysis_aimd"]},
+                    detail="full",
+                ),
+            )
+            assert len(catalog.structuredContent["tools"]) == 2
+            for task in ("single_point", "md", "optimization"):
+                prepare = deepcopy(template)
+                prepare["protocol"]["task"] = task
+                if task == "md":
+                    prepare["protocol"].update(steps=2, timestep_fs=0.5, temperature_k=100)
+                elif task == "optimization":
+                    prepare["protocol"]["steps"] = 15
+                plan = _ok(await _engine(client, prepare))
+                assert plan["executable_available"]
+                call = prepare | dict(
+                    operation="run",
+                    run_id=task,
+                    execute=True,
+                    expected_input_sha256=plan["input_sha256"],
+                )
+                reply = await _engine(client, call)
+                result = reply["result"]
+                assert result["state"] == "finished", _native_diagnostic(result)
+                assert result["exit_code"] == 0
+                attempt = Path(result["attempt_path"])
+                segment = result["ingest_segment"]
+                ingested = _ok(
+                    await _call(
+                        client,
+                        attempt,
+                        "ingest",
+                        execute=True,
+                        store_path="qe.db",
+                        segments=[segment],
+                    )
+                )
+                assert ingested["frame_count"] >= (1 if task == "single_point" else 2)
+                frame = _ok(await _call(client, attempt, "frame", store_path="qe.db", step=0))
+                atoms = read(attempt / "stdout.log", format="espresso-out", index=0)
+                assert frame["scf"] == "converged"
+                np.testing.assert_allclose(
+                    frame["forces_ev_per_angstrom"], atoms.get_forces(), atol=1e-10
+                )
+                np.testing.assert_allclose(
+                    frame["stress_ev_per_angstrom3"], atoms.get_stress(), atol=1e-10
+                )
+                assert frame["thermo"]["potential_ev"] == pytest.approx(
+                    atoms.get_potential_energy()
+                )
+                if task == "optimization":
+                    assert result["inspection"]["log"]["optimization_termination"] == "converged"
+                    await _native_static_label(client, template, result, step=1)
+
+    asyncio.run(run())
+
+
+def test_native_cp2k_small_molecule_through_stdio(tmp_path):
+    cp2k = os.environ.get("CHEM_COMPUTE_TEST_CP2K")
+    data = os.environ.get("CHEM_COMPUTE_TEST_CP2K_DATA")
+    if not cp2k or not data:
+        pytest.skip("set the native CP2K and its data directory for an isolated integration check")
+    project = tmp_path.resolve()
+    template = _example(project, "local-aimd-prepare")
+    template["project_root"] = str(project)
+    protocol = template["protocol"]
+    protocol["expected_version"] = os.environ.get("CHEM_COMPUTE_TEST_CP2K_VERSION", "7.1")
+    protocol["geometry"]["positions_angstrom"][1][0] = 0.95
+    for field, name in [("basis", "BASIS_MOLOPT"), ("potential", "GTH_POTENTIALS")]:
+        sample = (Path(data) / name).read_bytes()
+        (project / name).write_bytes(sample)
+        protocol["method"][field] = dict(path=name, sha256=hashlib.sha256(sample).hexdigest())
+
+    async def run():
+        settings = router_stdio_parameters(
+            project, PATH=str(Path(cp2k).parent) + os.pathsep + os.defpath
+        )
+        async with stdio_client(settings) as stream, ClientSession(*stream) as client:
+            await client.initialize()
+            await client.call_tool("chem_compute_list_servers", {})
+            await client.call_tool(
+                "chem_compute_list_tools",
+                dict(
+                    selections={"md-engine": [TOOL], "md-analysis": ["md_analysis_aimd"]},
+                    detail="full",
+                ),
+            )
+
+            async def calculate(run_id, task, continuation=None, **adjustments):
+                ready = deepcopy(template)
+                if continuation is not None:
+                    ready["continuation"] = continuation
+                ready["protocol"].update(task=task, **adjustments)
+                plan = _ok(await _engine(client, ready))
+                assert plan["executable_available"]
+                response = await _engine(
+                    client,
+                    ready
+                    | dict(
+                        operation="run",
+                        run_id=run_id,
+                        execute=True,
+                        expected_input_sha256=plan["input_sha256"],
+                    ),
+                )
+                result = response["result"]
+                assert result["state"] == "finished", _native_diagnostic(result)
+                return result
+
+            result = await calculate("cp2k-sp", "single_point")
+            attempt = Path(result["attempt_path"])
+            _ok(
+                await _call(
+                    client,
+                    attempt,
+                    "ingest",
+                    execute=True,
+                    store_path="cp2k.db",
+                    segments=[result["ingest_segment"]],
+                )
+            )
+            frame = _ok(await _call(client, attempt, "frame", store_path="cp2k.db", step=0))
+            assert frame["scf"] == "converged"
+            assert np.isfinite(frame["stress_ev_per_angstrom3"]).all()
+            assert np.linalg.norm(frame["forces_ev_per_angstrom"]) > 1e-3
+            forces = np.asarray(frame["forces_ev_per_angstrom"])
+            np.testing.assert_allclose(forces.sum(axis=0), 0, atol=0.002)
+
+            energies = []
+            for suffix, offset in [("minus", -0.001), ("plus", 0.001)]:
+                geometry = deepcopy(protocol["geometry"])
+                geometry["positions_angstrom"][1][0] += offset
+                perturbed = await calculate("cp2k-" + suffix, "single_point", geometry=geometry)
+                attempt = Path(perturbed["attempt_path"])
+                _ok(
+                    await _call(
+                        client,
+                        attempt,
+                        "ingest",
+                        execute=True,
+                        store_path="check.db",
+                        segments=[perturbed["ingest_segment"]],
+                    )
+                )
+                value = _ok(await _call(client, attempt, "frame", store_path="check.db", step=0))
+                energies.append(value["thermo"]["potential_ev"])
+            assert forces[1, 0] == pytest.approx(-(energies[1] - energies[0]) / 0.002, abs=0.12)
+            for task, options in [
+                ("md", dict(steps=2, timestep_fs=0.5, temperature_k=100)),
+                ("optimization", dict(steps=10)),
+            ]:
+                moved = await calculate("cp2k-" + task, task, **options)
+                assert moved["parsed_trajectory"]["frame_count"] >= 2
+                attempt = Path(moved["attempt_path"])
+                ingest = _ok(
+                    await _call(
+                        client,
+                        attempt,
+                        "ingest",
+                        execute=True,
+                        store_path="cp2k.db",
+                        segments=[moved["ingest_segment"]],
+                    )
+                )
+                assert ingest["frame_count"] == moved["parsed_trajectory"]["frame_count"]
+                tail = _ok(
+                    await _call(
+                        client,
+                        attempt,
+                        "frame",
+                        store_path="cp2k.db",
+                        step=moved["parsed_trajectory"]["last_native_step"],
+                    )
+                )
+                atoms = read(attempt / moved["ingest_segment"]["path"], format="xyz", index=-1)
+                np.testing.assert_allclose(tail["positions_angstrom"], atoms.positions, atol=1e-10)
+                if task == "md":
+                    assert moved["checkpoint"]["native_step"] == 2
+                    child = await calculate(
+                        "cp2k-md-resume",
+                        "md",
+                        continuation=dict(run_id="cp2k-md", receipt_sha256=moved["receipt_sha256"]),
+                        **options,
+                    )
+                    assert child["parsed_trajectory"]["first_native_step"] in (2, 3)
+                    assert child["parsed_trajectory"]["last_native_step"] == 4
+                    assert child["checkpoint"]["time_fs"] == 2
+                    combined = _ok(
+                        await _call(
+                            client,
+                            attempt.parent.parent,
+                            "ingest",
+                            execute=True,
+                            store_path="stitched.db",
+                            segments=[_absolute_segment(moved), _absolute_segment(child)],
+                        )
+                    )
+                    assert combined["frame_count"] == 5
+                else:
+                    assert moved["inspection"]["log"]["optimization_termination"] == "converged"
+                    assert moved["parsed_trajectory"]["scf"]["converged"] >= 1
+                    await _native_static_label(client, template, moved, step=1)
+
+    asyncio.run(run())
+
+
+def _native_diagnostic(result):
+    path = Path(result["attempt_path"])
+    logs = {
+        name: (path / name).read_text(errors="replace")[-2000:]
+        for name in ("version.log", "version.err", "stdout.log", "stdout.err")
+        if (path / name).is_file()
+    }
+    return {
+        "diagnostic": result.get("diagnostic"),
+        "failure": result.get("failure"),
+        "inspection": result.get("inspection", {}).get("log"),
+        "logs": logs,
+    }
+
+
+def _absolute_segment(run):
+    path = Path(run["attempt_path"])
+    return {
+        key: str(path / value) if key == "path" or key.endswith("_path") else value
+        for key, value in run["ingest_segment"].items()
+    }
+
+
+async def _native_static_label(client, template, run, *, step):
+    from chem_compute_ml.mlp_fitting_data import labeled_frames_from_extxyz
+
+    attempt = Path(run["attempt_path"])
+    analysis_root = attempt.parent.parent
+    source_store = "reference.db"
+    _ok(
+        await _call(
+            client,
+            analysis_root,
+            "ingest",
+            execute=True,
+            store_path=source_store,
+            segments=[_absolute_segment(run)],
+        )
+    )
+    protocol = deepcopy(template["protocol"])
+    engine = protocol["method"]["engine"]
+    chosen = _ok(
+        await _call(
+            client,
+            analysis_root,
+            "select",
+            store_path=source_store,
+            execute=True,
+            destination="selected",
+            options=dict(static_steps=[step], static_geometry_format=engine, converged_only=True),
+        )
+    )
+    frame = _ok(await _call(client, analysis_root, "frame", store_path=source_store, step=step))
+    geometry = dict(
+        symbols=frame["symbols"],
+        cell_angstrom=frame["cell_angstrom"],
+        positions_angstrom=frame["positions_angstrom"],
+    )
+    protocol.update(task="single_point", geometry=geometry)
+    ready = template | {"protocol": protocol}
+    plan = _ok(await _engine(client, ready))
+    label = _ok(
+        await _engine(
+            client,
+            ready
+            | dict(
+                operation="run",
+                run_id=engine + "-static-label",
+                execute=True,
+                expected_input_sha256=plan["input_sha256"],
+            ),
+        )
+    )
+    _ok(
+        await _call(
+            client,
+            analysis_root,
+            "ingest",
+            execute=True,
+            store_path="label.db",
+            segments=[_absolute_segment(label)],
+        )
+    )
+    row = chosen["frames"][0]
+    args = dict(
+        store_path=source_store,
+        execute=True,
+        destination="labels",
+        method_ref=protocol["method_ref"],
+        energy_kind="potential_ev",
+        selection_manifest_path=chosen["manifest_path"],
+        selection_manifest_sha256=chosen["manifest_sha256"],
+        labels=[
+            dict(
+                frame_id=row["frame_id"],
+                label_step=0,
+                label_store_path="label.db",
+                source_to_label_atom_index=list(range(len(geometry["symbols"]))),
+            )
+        ],
+        mlp_backfill=dict(split="train", energy_reference=protocol["method_ref"]),
+    )
+    bound = _ok(await _call(client, analysis_root, "bind", **args))
+    binding = bound["mlp_bindings"][row["filename"]]
+    frames = labeled_frames_from_extxyz(
+        (analysis_root / "labels" / row["filename"]).read_text(),
+        binding["source"]["source_sha256"],
+        [binding],
+    )
+    assert frames[0]["trajectory_id"] == run["ingest_segment"]["trajectory_id"]
+    assert frames[0]["source"]["evidence_kind"] == "native"
+
+
+def _cp_motion(task, first, last):
+    header = CP_LOG.split(" *** SCF run", 1)[0]
+    evaluation = " *** SCF run" + CP_LOG.split(" *** SCF run", 1)[1].split(" ****", 1)[0]
+    xyz, forces, log = [], [], [header.replace("ENERGY_FORCE", "MD" if task == "md" else "GEO_OPT")]
+    for step in range(first, last + 1):
+        time = step / 2
+        title = f"2\ni = {step}, time = {time}, E = -1.12\n"
+        xyz.append(title + f"H 0 0 0\nH {0.74 + step * 0.01} 0 0\n")
+        forces.append(title + "H 0.001 0 0\nH -0.001 0 0\n")
+        if task == "optimization":
+            log.append(f" OPTIMIZATION STEP: {step}\n")
+        log.append(evaluation)
+        if task == "md":
+            log.append(
+                f" MD| Step number {step}\n MD| Time [fs] {time}\n MD| Potential energy [hartree] -1.12\n"
+            )
+    checkpoint = (
+        f"STEP_START_VAL {last}\nTIME_START_VAL [fs] {last / 2}\n&COORD\n"
+        f"H 0 0 0\nH {0.74 + last * 0.01} 0 0\n&END COORD\n"
+        "&VELOCITY\n0.001 0 0\n-0.001 0 0\n&END VELOCITY\n"
+    )
+    program = (
+        f"Path('aimd-pos-1.xyz').write_text({''.join(xyz)!r})\n"
+        f"Path('aimd-frc-1.xyz').write_text({''.join(forces)!r})\n"
+        f"Path('aimd-1.restart').write_text({checkpoint!r})\n"
+    )
+    if task == "optimization":
+        log.append(" *** GEOMETRY OPTIMIZATION COMPLETED ***\n")
+    return "".join(log) + " PROGRAM ENDED AT 00:00\n", program
+
+
+def test_cp2k_checkpoint_lineage_and_concurrent_recovery(tmp_path):
+    project = tmp_path.resolve()
+    binaries = project / "bin"
+    binaries.mkdir()
+    prepare = _example(project, "local-aimd-prepare")
+    prepare["project_root"] = str(project)
+    protocol = _cp2k_protocol(project, prepare)
+    protocol.update(task="md", steps=1, timestep_fs=0.5, temperature_k=100, timeout_seconds=4)
+    first_log, first_outputs = _cp_motion("md", 0, 1)
+    second_log, second_outputs = _cp_motion("md", 1, 2)
+    binary = _stub(
+        binaries,
+        "cp2k",
+        "CP2K version 2025.1",
+        "",
+        code=(
+            "import time\n"
+            "if Path('parent.restart').exists():\n"
+            "    assert 'RESTART_COUNTERS .TRUE.' in Path('aimd.in').read_text()\n"
+            + "".join(f"    {line}\n" for line in second_outputs.splitlines())
+            + f"    print({second_log!r})\n"
+            "else:\n"
+            + "".join(f"    {line}\n" for line in first_outputs.splitlines())
+            + f"    print({first_log!r}, flush=True)\n"
+            "    time.sleep(0.25)\n"
+        ),
+    )
+    settings = router_stdio_parameters(project, PATH=str(binaries))
+
+    async def run():
+        async with (
+            stdio_client(settings) as left,
+            ClientSession(*left) as first,
+            stdio_client(settings) as right,
+            ClientSession(*right) as second,
+        ):
+            await first.initialize()
+            await second.initialize()
+            await first.call_tool(
+                "chem_compute_list_tools", dict(server="md-engine", tool=TOOL, detail="full")
+            )
+            plan = _ok(await _engine(first, prepare))
+            start = prepare | dict(
+                operation="run",
+                run_id="parent",
+                execute=True,
+                expected_input_sha256=plan["input_sha256"],
+            )
+            pair = await asyncio.gather(_engine(first, start), _engine(second, start))
+            assert sorted(item["result"]["reused"] for item in pair) == [False, True]
+            parent = next(item["result"] for item in pair if not item["result"]["reused"])
+            assert parent["state"] == "finished"
+            assert parent["checkpoint"]["native_step"] == 1
+            assert parent["checkpoint"]["time_fs"] == 0.5
+            ref = dict(run_id="parent", receipt_sha256=parent["receipt_sha256"])
+            continuation = prepare | {"continuation": ref}
+            plan = _ok(await _engine(first, continuation))
+            assert plan["continuation"]["native_step"] == 1
+            resume = continuation | dict(
+                operation="run",
+                run_id="child",
+                execute=True,
+                expected_input_sha256=plan["input_sha256"],
+            )
+            changed = deepcopy(continuation)
+            changed["protocol"]["timestep_fs"] = 1
+            assert (
+                "same physical protocol" in (await _engine(first, changed))["result"]["diagnostic"]
+            )
+            child = _ok(await _engine(first, resume))
+            assert child["parsed_trajectory"]["first_native_step"] == 1
+            assert child["parsed_trajectory"]["last_native_step"] == 2
+            assert child["checkpoint"]["native_step"] == 2
+            assert (
+                child["ingest_segment"]["trajectory_id"]
+                == parent["ingest_segment"]["trajectory_id"]
+            )
+            assert child["ingest_segment"]["trajectory_id"].endswith("/parent")
+            original = binary.read_bytes()
+            binary.write_bytes(original + b"\n# Executable replaced\n")
+            different_engine = (await _engine(first, resume | {"run_id": "different"}))["result"]
+            assert different_engine["failure"] == "checkpoint_executable_changed"
+            binary.write_bytes(original)
+            checkpoint = Path(parent["attempt_path"]) / parent["checkpoint"]["filename"]
+            checkpoint.write_text(checkpoint.read_text().replace("0.75", "0.79"))
+            denied = (await _engine(first, continuation))["result"]
+            assert "pinned checkpoint" in denied["diagnostic"]
+
+    asyncio.run(run())
+
+
+def test_local_aimd_timeout_retains_receipt_and_requires_explicit_retry(tmp_path):
+    project = tmp_path.resolve()
+    binaries = project / "bin"
+    binaries.mkdir()
+    prepare = _example(project, "local-aimd-prepare")
+    prepare["project_root"] = str(project)
+    _cp2k_protocol(project, prepare)["timeout_seconds"] = 1
+    _stub(binaries, "cp2k", "CP2K version 2025.1", CP_LOG, code="import time\ntime.sleep(20)")
+
+    async def run():
+        settings = router_stdio_parameters(project, PATH=str(binaries))
+        async with stdio_client(settings) as stream, ClientSession(*stream) as client:
+            await client.initialize()
+            await client.call_tool(
+                "chem_compute_list_tools", dict(server="md-engine", tool=TOOL, detail="full")
+            )
+            ready = _ok(await _engine(client, prepare))
+            start = prepare | dict(
+                operation="run",
+                run_id="timeout",
+                execute=True,
+                expected_input_sha256=ready["input_sha256"],
+            )
+            failed = (await _engine(client, start))["result"]
+            assert failed["state"] == "failed" and failed["failure"] == "timeout"
+            assert (await _engine(client, start))["result"]["reused"]
+            _stub(
+                binaries,
+                "cp2k",
+                "CP2K version 2025.1",
+                CP_LOG,
+                code="with open('overflow', 'wb') as stream: stream.write(b'x' * (17 << 20))",
+            )
+            bounded = (await _engine(client, start | {"run_id": "file-limit"}))["result"]
+            assert bounded["state"] == "failed"
+            assert (Path(bounded["attempt_path"]) / "overflow").stat().st_size <= 16 << 20
+            _stub(binaries, "cp2k", "CP2K version 2025.1", CP_LOG)
+            retry = start | dict(attempt=2, previous_receipt_sha256=failed["receipt_sha256"])
+            assert _ok(await _engine(client, retry))["state"] == "finished"
+
+    asyncio.run(run())
