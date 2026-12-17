@@ -29,6 +29,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"fragment_energies","engine":"orca","source_path":"dimer.out","parameters":{"complex_energy_kind":"uncorrected_electronic","complex":{"source":"dimer.out","energy":-1.1,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":1,"atom_indices":[0,1],"atomnos":[1,1],"xyz_angstrom":[[0,0,0],[0,0,0.74]]},"fragments":[{"label":"A","frozen":{"source":"A.out","energy":-0.5,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":2,"atom_indices":[0],"atomnos":[1],"xyz_angstrom":[[0,0,0]]}},{"label":"B","frozen":{"source":"B.out","energy":-0.5,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":2,"atom_indices":[1],"atomnos":[1],"xyz_angstrom":[[0,0,0.74]]}}]}}}
 ```
 
+复用该示例读取 Gaussian 计数器校正时，将 `engine` 改为 `gaussian` 并引用独立 CP 输出。该段如包含 route，则核对方法、基组、溶剂和 `Counterpoise=N`。当只保留数值摘录时，结果只具有总能对照的证据。发现方法或片段数冲突时回查原段，禁止混入另一套 BSSE。
+
 相关能量用 `output_summaries` 选择与输入回显一致的级别，方法取自有效指令。MP2 和 RI-MP2 核对 `MP2 TOTAL ENERGY`，CCSD 和 DLPNO-CCSD(T) 核对各自打印总能及耦合簇收敛，并与末行总能交叉确认。若另有色散或其他能量项使两者不一致，先核对最终能量组成。单根 CASSCF 需明确活性电子数、轨道数和收敛根。多根或 NEVPT2 的根列表可用 `import` 后查看 `data.printed_electronic.multireference`，其能量以 Hartree 保留。核对失败后修正级别或回收完整日志。[ORCA 耦合簇手册](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/mdci.html) · [ORCA NEVPT2 手册](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/NEVPT2.html)
 
 ```json mcp=visualization_molecular_analysis case=correlated_totals
@@ -39,6 +41,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 同位素反应按[分子自由能与 IRC 核验](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)检查两条路径。恢复末态前核对原输入、引用的坐标文件和回收输出的身份。预览新任务，检查来源和原子顺序，保留父任务。
 
+`printed_electronic.multireference.root_inventory` 核对各打印块的多重度和根数。`root_inventory_mismatch` 时回查输入与完整 CASSCF 结果。仅打印了部分设置时，`observed` 表示保留了观测清单。ORCA 紧凑摘要也保留 `energy_selection`。追加了无作业边界的频率、相关能或热化学行时，按 `ambiguous_restart_after_termination` 回查独立输出后重试。读取合并文件时，可用段内起止行与摘要核对所选作业。
+
 末态恢复需要能绑定父输入的单作业输出。若出现 `orca_final_geometry_requires_single_job_output`，先查各段的输入与坐标证据，再用核对过的几何新建输入。复合输出的末段可能属于另一个计算任务。
 
 用 Gaussian 技能中的 `thermal_reference` 示例时可将 `engine` 改为 `orca`，填写 ORCA 输出。热化学段如同时打印电子能、内能和焓增量，会核对它们与所选电子能及总焓的一致性。电子参考冲突时修复所选频率段。仅焓不一致时回查 `enthalpy_reason`，已核对的 G 仍可用于自由能比较。ORCA 旧输出明确打印 Grimme QRRHO 振动熵时，须去掉外加准谐或受阻转子替换，或改用确认采用 RRHO 的频率输出。[ORCA 4.2 热化学输出](https://github.com/cclib/cclib-data/blob/master/ORCA/ORCA4.2/dvb_raman.out)
@@ -46,6 +50,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 使用本机 Multiwfn 比较两份波函数的原子电荷时，先查已注册的分析入口及其能力。在支持 `operation="multiwfn"` 的分析服务中选 `family="crosscheck"`，提供 `parameters.sources`、相同电荷定义和 `charge_comparisons`。每对用从零开始的 `left`、`right` 标识来源，用 `right_atom_map` 指定左侧原子在右侧的对应索引。仅解释 `status="compared"` 的逐原子 `delta_e`，总差为零仍可能发生局部电荷重排。电荷表要求连续的一基原子序号。提交电子数、自旋或几何证据时，电荷元素还需与波函数顺序一致。映射重复、元素不符或来源变更时，先重新核对坐标与摘要。
 
 使用 `source_descriptor.sourceRevision` 绑定单份波函数。相同输入和有效产物可通过 `analysis_reused` 确认复用。计算 Mayer 键级可用 `family="wavefunction"`、`native_operation="run"` 和 `parameters={"kind":"bond-orders","method":"mayer"}`，并验证来源的电子布居和原子顺序。
+
+分析附件需保留实际格式后缀。复制同格式、同摘要的材料可以复用结果。后缀变更时按新格式重读，失败时回查附件格式及摘要。
 
 ```json mcp=visualization_molecular_analysis case=native_charges
 {"project_root":"/path/to/project","operation":"multiwfn","family":"wavefunction","native_operation":"run","source_path":"water.fchk","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"kind":"charges","method":"hirshfeld"}}

@@ -3,6 +3,7 @@
 import re
 
 from .family_evidence import NUMBER, finite_numbers
+from .log_segments import RESULT_LINE
 
 COMPOSITE_METHODS = (
     "CBS-APNO", "CBS-QB3", "G3MP2B3", "G3B3", "G4MP2", "W1BD", "G4", "G3",
@@ -11,7 +12,7 @@ _METHOD = re.compile(
     r"(?i)(?<![\w-])(?P<method>"
     + "|".join((*COMPOSITE_METHODS, r"(?:RO|R|U)?MP(?:[23]|4(?:\((?:SDTQ|SDQ|DQ)\))?)",
                 r"CCSD(?:\(T\))?", "CASSCF", "CASPT2", "NEVPT2"))
-    + r")(?=\s|/|\(|=|$)"
+    + r")(?=\s|/|=|$|\(\d+\s*,)"
 )
 _ACTIVE_SPACE = re.compile(r"(?i)\bCASSCF\s*\(\s*(\d+)\s*,\s*(\d+)(?=[,\s)])")
 _MP_TOTAL = re.compile(rf"^[ \t]*(?:E[23]\s*=\s*{NUMBER}\s+)?E((?:RO|R|U)?MP[23])\s*=\s*({NUMBER})[ \t\r]*$")
@@ -48,8 +49,10 @@ class ElectronicSummary:
         self.composite = {}
         self.duplicate_composite = False
         self.composite_conditions = None
+        self.composite_thermal_method = None
         self.terminated = False
         self.post_termination_energy = False
+        self.results_after_termination = False
         self.section = None
         self.charges = {}
         self.columns = []
@@ -57,11 +60,14 @@ class ElectronicSummary:
         self.complete = False
 
     def consume(self, line):
+        if self.terminated and RESULT_LINE.match(line):
+            self.results_after_termination = True
         if "SCF Done:" in line or line.lstrip().startswith("#"):
             self.energies.clear()
             self.energy_labels.clear()
             self.composite.clear()
             self.composite_conditions = None
+            self.composite_thermal_method = None
         if any(marker in line for marker in ENERGY_MARKERS):
             self.consume_correlated(line)
         if _NORMAL_END.match(line):
@@ -116,11 +122,13 @@ class ElectronicSummary:
                     self.composite[match[1].upper()].update(self.composite_conditions)
                     if match[3] is not None and (thermal := finite_numbers(match[3])):
                         self.composite[match[1].upper()]["internal_energy_hartree"] = thermal[0]
+                        self.composite_thermal_method = match[1].upper()
             return
         elif match := _COMPOSITE_THERMAL.match(line):
             if self.terminated:
                 self.post_termination_energy = True
-            elif (total := self.composite.get(match[1].upper())) is not None and "temperature_kelvin" in total:
+            elif match[1].upper() == self.composite_thermal_method:
+                total = self.composite[self.composite_thermal_method]
                 thermal = finite_numbers(f"{match[2]} {match[3]}")
                 if len(thermal) == 2 and "gibbs_hartree" not in total:
                     total["enthalpy_hartree"], total["gibbs_hartree"] = thermal
@@ -129,6 +137,9 @@ class ElectronicSummary:
             return
         elif match := _COMPOSITE_CONDITIONS.match(line):
             values = finite_numbers(f"{match[1]} {match[2]}")
+            # A new temperature/pressure line opens another thermal block. A
+            # subsequent H/G pair must have its own 0 K and internal energies.
+            self.composite_conditions = self.composite_thermal_method = None
             if not self.terminated and len(values) == 2 and min(values) > 0:
                 self.composite_conditions = dict(temperature_kelvin=values[0], pressure_atm=values[1])
             return

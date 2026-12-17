@@ -514,7 +514,7 @@ class GaussianLogScanner:
         """Consume a segment already delimited by the progress reader."""
         lines = text.splitlines(keepends=True)
         self.boundary.line_number += len(lines)
-        if self.electronic.section or any(
+        if self.electronic.section or self.electronic.terminated or any(
             marker in text for marker in (
                 "#", "SCF Done:", *ENERGY_MARKERS, "Summary of Natural Population Analysis",
                 "Wiberg bond index matrix", "Normal termination of Gaussian",
@@ -577,6 +577,8 @@ class GaussianLogScanner:
         current.update(self.metadata.result())
         current["family_evidence"] = self.family.result()
         current["printed_electronic"] = self.electronic.result()
+        if self.electronic.results_after_termination:
+            current["results_after_termination"] = True
         current["geometry_convergence"] = self.geometry.result()
         if current["normal_termination"] and not current["error_termination"]:
             current.update(failure_class="none", error_markers=[])

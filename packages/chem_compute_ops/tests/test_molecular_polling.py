@@ -50,6 +50,32 @@ def test_poll_40913(poll):
     assert b["progress"] == run(refresh=True)["progress"]
 
 
+@pytest.mark.parametrize(
+    "engine,base,late",
+    [
+        ("gaussian", "SCF Done: E(RHF) = -1\nNormal termination of Gaussian\n", " Frequencies -- 100\n"),
+        ("gaussian", "SCF Done: E(RHF) = -1\nNormal termination of Gaussian\n", " BSSE energy = 0.003\n"),
+        ("orca", "FINAL SINGLE POINT ENERGY -1\n****ORCA TERMINATED NORMALLY****\n", "VIBRATIONAL FREQUENCIES\n"),
+        ("orca", "FINAL SINGLE POINT ENERGY -1\n****ORCA TERMINATED NORMALLY****\n", " E(CCSD(T)) ... -2\n"),
+    ],
+)
+def test_append_unscoped_results_revokes_accepted_energy(poll, engine, base, late):
+    path, run, _ = poll
+    path.write_text(base)
+    assert run(engine)["energy_hartree"] == -1
+    with path.open("a") as stream:
+        stream.write(late)
+    appended = run(engine)
+    cold = run(engine, refresh=True)
+    assert appended["io"]["mode"] == "append"
+    assert appended["io"]["parsed_bytes"] == len(late)
+    assert appended["status"] == cold["status"] == "blocked"
+    assert appended["reason"] == cold["reason"] == "ambiguous_restart_after_termination"
+    assert "energy_hartree" not in appended
+    path.write_text(base)
+    assert run(engine)["energy_hartree"] == -1
+
+
 def test_writer_during_verified_read(poll, monkeypatch):
     import hashlib
 

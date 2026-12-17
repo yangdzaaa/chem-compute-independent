@@ -285,6 +285,13 @@ def test_composite_barrier(application, engine):
     result = service.execute(args)["result"]
     assert result["status"] == "complete", result["conformers"]
     assert result["conformers"][-1]["electronic_shift_hartree"] == pytest.approx(-0.3)
+    if engine == "gaussian":
+        point = root / "sp-ts.out"
+        original = point.read_text()
+        point.write_text("#p MP2/def2-TZVP SP\n-----\n" + original.replace("def2-TZVP", "STO-3G"))
+        wrong_basis = service.execute(args)["result"]
+        assert wrong_basis["conformers"][-1]["reason"] == "method_or_basis_not_confirmed"
+        point.write_text(original)
     spin = (
         " S**2 before annihilation     0.7600, after     0.7500\n"
         if engine == "gaussian"

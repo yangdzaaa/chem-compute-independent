@@ -52,6 +52,8 @@ def _recovery(result, reason):
         return [dict(action=action, roles=[role], source=source)]
     if reason == "irc_endpoint_assignment_mismatch" or reason.endswith("_endpoint_not_unique"):
         return [dict(action="verify_endpoint_geometries_and_atom_maps", roles=list(ROLES))]
+    if reason in {"irc_energy_scope_mismatch", "irc_layer_model_mismatch"}:
+        return [dict(action="verify_shared_energy_scope_and_layer_model", roles=list(ROLES))]
     return []
 
 
@@ -247,6 +249,16 @@ def _match(params, read, result):
             if sorted(sorted(edge) for edge in edges) != records[role]["bonds"]:
                 raise ValueError(role + "_expected_connectivity_mismatch")
     result.pop("failed_source")
+    scopes = {record.get("energy_scope", "molecular") for record in records.values()}
+    if len(scopes) != 1:
+        raise ValueError("irc_energy_scope_mismatch")
+    scope = scopes.pop()
+    if scope == "oniom":
+        models = {record.get("layer_model", "").casefold() for record in records.values()}
+        if len(models) != 1 or not next(iter(models)):
+            raise ValueError("irc_layer_model_mismatch")
+        result["layer_model"] = records["forward"]["layer_model"]
+    result["energy_scope"] = scope
     if len({(rec["sha256"], rec["segment"]["segment_index"], rec.get("path_direction"))
             for rec in records.values()}) != 4:
         raise ValueError("independent_sources_required")

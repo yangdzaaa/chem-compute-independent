@@ -90,9 +90,9 @@ def material_identity(value):
     """Retain content revisions and scientific settings without temporary paths."""
     if isinstance(value, dict):
         return {
-            key: material_identity(item)
+            key: Path(item).suffix.casefold() if key in {"path", "sourcePath"} and isinstance(item, str)
+            else material_identity(item)
             for key, item in value.items()
-            if key not in {"path", "sourcePath"}
         }
     if isinstance(value, list):
         return [material_identity(item) for item in value]

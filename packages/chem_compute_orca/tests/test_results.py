@@ -3,10 +3,11 @@ from __future__ import annotations
 import io
 import json
 from datetime import timedelta
+from hashlib import sha256
 from types import SimpleNamespace
 
 from chem_compute_orca.inputs import audit_input
-from chem_compute_orca.results import assess_output, input_binding, parse_output
+from chem_compute_orca.results import assess_output, current_segment, input_binding, parse_output
 
 # Synthetic format witnesses, not real software execution evidence.
 OUTPUT = """Program Version 6.1.0
@@ -129,6 +130,16 @@ def test_current_job_never_borrows_earlier_frequencies_or_termination(tmp_path):
         assert not parsed["normal_termination"]
         assert not parsed["optimization_converged"]
         assert parsed["ir_spectrum"]["points"] == []
+
+
+def test_current_segment_keeps_line_spans_and_digest_after_restart():
+    first = "Program Version 6.1.0\r\nenergy\r\n****ORCA TERMINATED NORMALLY****\r\n"
+    second = "JOB NUMBER 2\r\nenergy\r\npartial"
+    for index, expected in enumerate((first, second)):
+        segment, evidence = current_segment(first + second, index)
+        assert segment == expected
+        assert (evidence["start_line"], evidence["end_line"]) == (1 + index * 3, 3 + index * 3)
+        assert evidence["segment_sha256"] == sha256(expected.encode()).hexdigest()
 
 
 def test_output_integrity_and_minimum_checks_are_separate(tmp_path):

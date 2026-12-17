@@ -781,6 +781,22 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
             if phase == 0:
                 first = call(4)
                 assert [row["energy_hartree"] for row in first["rows"]] == [-2, -3]
+                assert [row["energy_selection"]["kind"] for row in first["rows"]] == [
+                    "scf_reference", "final_electronic",
+                ]
+                for name, late in (
+                    ("poll.log", " Frequencies -- 47\n"),
+                    ("poll.out", " E(CCSD(T)) ... -3.5\n"),
+                ):
+                    path = project / name
+                    original = path.read_bytes()
+                    with path.open("ab") as writer:
+                        writer.write(late.encode())
+                    row = next(row for row in call(50)["rows"] if row["path"] == name)
+                    assert row["reason"] == "ambiguous_restart_after_termination"
+                    assert "energy_hartree" not in row and row["io"]["parsed_bytes"] == len(late)
+                    path.write_bytes(original)
+                    assert next(row for row in call(51)["rows"] if row["path"] == name)["status"] == "available"
                 p["page"]["after"] = first["page"]["next"]
                 last = call(5)
                 assert last["page"]["next"] is None
@@ -863,6 +879,25 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
         accepted = run(4)
         assert accepted["status"] == "matched" and not accepted["scientifically_qualified"]
         assert accepted["assignment"] == p["expected_assignment"]
+        if engine == "gaussian":
+            path = project / p["sources"]["product"]["path"]
+            original = path.read_bytes()
+            layer = (
+                "ONIOM: gridpoint 1 method: low system: model energy: -2.0\n"
+                "ONIOM: gridpoint 2 method: high system: model energy: -3.0\n"
+                "ONIOM: gridpoint 3 method: low system: real energy: -5.0\n"
+                "ONIOM: extrapolated energy = -6.0\n"
+            )
+            modified = b"#p ONIOM(HF/STO-3G:UFF)\n-----\n" + original.replace(
+                b"Normal termination", layer.encode() + b"Normal termination",
+            )
+            path.write_bytes(modified)
+            p["sources"]["product"]["expected_sha256"] = hashlib.sha256(modified).hexdigest()
+            blocked = run(23)
+            assert blocked["blockers"] == ["irc_energy_scope_mismatch"], blocked
+            assert blocked["recovery"][0]["action"] == "verify_shared_energy_scope_and_layer_model"
+            path.write_bytes(original)
+            p["sources"]["product"]["expected_sha256"] = hashlib.sha256(original).hexdigest()
         p["expected_assignment"] = {"forward": "reactant", "reverse": "product"}
         mismatch = run(5)
         assert mismatch["blockers"] == ["irc_endpoint_assignment_mismatch"]
@@ -1083,6 +1118,9 @@ def test_correlated_evidence_skill_through_source_stdio(tmp_path):
         assert first["rows"][1]["printed_electronic"]["multireference"]["active_occupations"]["occupations_e"] == [
             1.875, 0.125,
         ]
+        assert first["rows"][1]["printed_electronic"]["multireference"]["root_inventory"] == {
+            "status": "matched", "blocks": [{"block": 0, "multiplicity": 1, "root_count": 1}],
+        }
         exported = {
             "project_root": str(project), "operation": "export_data",
             "document": first, "output_path": "correlated.xlsx", "format": "xlsx",
@@ -1140,8 +1178,11 @@ def test_correlated_evidence_skill_through_source_stdio(tmp_path):
 
         row = composite_row(13)
         assert row["energy_hartree"] == -1878.384375
+        assert row["energy_selection"]["kind"] == "composite_0k_with_zpve"
         printed = row["printed_electronic"]["composite_totals"]["G4"]
         assert printed["gibbs_hartree"] == -1878.413067 and printed["temperature_kelvin"] == 298.15
+        composite.write_text(g4_log.replace(" G4 Enthalpy", " Temperature= 350 Pressure= 1\n G4 Enthalpy"))
+        assert "gibbs_hartree" not in composite_row(16)["printed_electronic"]["composite_totals"]["G4"]
         composite.write_text(g4_log.replace("#p G4 SP", "#p HF/STO-3G SP", 1))
         assert composite_row(14)["reason"] == "gaussian_method_not_confirmed"
         composite.write_text(g4_log)

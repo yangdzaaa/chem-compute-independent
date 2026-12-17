@@ -9,6 +9,7 @@ from typing import Any
 
 from chem_compute_orca.electronic_methods import (
     CORRELATED_METHODS,
+    RESULT_LINE,
     STREAM_MARKER,
     active_occupations,
     casscf_states,
@@ -27,14 +28,9 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v22"
+VERSION = "orca.scientific-reader.v23"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
-_POST_END_RESULT = re.compile(
-    r"(?im)^[ \t]*(?:FINAL SINGLE POINT ENERGY|VIBRATIONAL FREQUENCIES|IR SPECTRUM|RAMAN SPECTRUM|"
-    r"ABSORPTION SPECTRUM|CHEMICAL SHIELDING SUMMARY|ELECTRONIC G-MATRIX|g\(tot\)|Raw HFC matrix|A\(Tot\))"
-)
-
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),
     "pressure_atm": ("Pressure", "atm"),
@@ -91,6 +87,8 @@ def _accepted_energy(segment, level, route):
 
     if level not in {*CORRELATED_METHODS, "CASSCF", "FINAL"}:
         raise ValueError("unsupported_orca_total")
+    if (ending := _NORMAL_END.search(segment)) and RESULT_LINE.search(segment, ending.end()):
+        raise ValueError("ambiguous_restart_after_termination")
     methods = echoed_methods(segment, route) if level != "FINAL" else {}
     if level in CORRELATED_METHODS and (
         methods["correlated_methods"] != [level] or methods["multireference_methods"]
@@ -148,6 +146,13 @@ def _summary(segment, route, selected, tag, source, include_evidence, *, origina
                   route=route, printed_electronic=printed_electronic(segment))
     if energy_evidence is not None:
         result["printed_electronic"]["energy_evidence"] = energy_evidence
+    result["energy_selection"] = dict(
+        kind="final_electronic" if energy_evidence is None else (
+            "casscf_root_electronic" if energy_evidence["method"] == "CASSCF" else "correlated_electronic"
+        ),
+        unit="hartree",
+        label="FINAL SINGLE POINT ENERGY" if energy_evidence is None else energy_evidence["label"],
+    )
     if energy_evidence and energy_evidence["method"] == "CASSCF":
         result["printed_electronic"]["multireference"] = multireference_evidence(segment, route)
     if include_evidence:
@@ -191,7 +196,9 @@ class _SummaryStream:
                 self.tags.add(tag)
             if self.observations is not None:
                 self.observations.consume(line if self.credit_start is None else "\n")
-            if _REVIEW_MARKER.search(line) or (self.observations is not None and THERMAL_LINE.search(line)):
+            if _REVIEW_MARKER.search(line) or RESULT_LINE.match(line) or (
+                self.observations is not None and THERMAL_LINE.search(line)
+            ):
                 self.review_lines.append(line)
                 self.mayer = self.mayer or stripped.casefold().startswith("mayer bond orders")
             elif self.mayer:
@@ -235,7 +242,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         ending = _NORMAL_END.search(segment)
         if ending is None or re.search(r"error termination|SCF NOT CONVERGED", segment, re.I):
             raise ValueError("complete_orca_output_required")
-        if _POST_END_RESULT.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
+        if RESULT_LINE.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
             raise ValueError("orca_spectral_data_after_termination")
         return segment, source, printed_vibrations(segment)
     if summary_level is not None:
