@@ -20,6 +20,8 @@ XGBoost、LightGBM 和 CatBoost 的局部解释用 `local_attribution="native_tr
 
 默认精简排序返回近边界间隔和候选数。需要近边界候选的有序 ID 时，设置 `include_ranking_boundary_members=true` 并沿用 `expected_analysis_sha256`。详情有自己的页摘要，导出时绑定详情页的摘要。
 
+局部 SHAP 或路径贡献较多时使用 `local_offset` 和 `local_limit`，响应中的 `local_page` 与总体 `analysis_sha256` 绑定。分组误差、效果和候选池沿用各自的页游标。需要跨 MCP 进程复用不可变分析时设置 `cache_scope="cross_process"`，并确保当前进程使用同一 `CHEM_COMPUTE_EVIDENCE_ROOT`。首次响应给出 `cross_process_miss`，后续进程返回 `cross_process_hit`。缓存只保存完整分析，不保存页视图。损坏、超限或不完整 JSON 会被丢弃并重算，失败项不会写入缓存。模型、数据、单位、参考态和留组摘要仍在分析哈希中校核。
+
 固定多个已导出的最终模型时，在 `candidate_explanation.multi_model_ranking.models` 中为每个目标提供唯一名称、完整 `artifact`、`expected_artifact_sha256` 和 `direction`。候选必须使用相同的有序特征列和单位定义。响应保留每个目标的 target、label reference、unit、selected features、leave-out 轴、域状态及最多 32 个 boosting 局部贡献，随机森林可对整个候选池重建路径贡献。`objective_conflicts` 给出共同候选的排名相关、次序冲突和 Top-k 重叠，`pareto_front_ids` 只在每个目标的已声明方向上做非支配排序，不进行不同物理单位的加权合成。`target_reference_conflict`、`outside_objective_support` 和 `single_objective_only` 都保留可用目标的结果及失败原因。跨金属、材料或母体的解释仍通过主请求的 `comparison_holdouts` 和各自调参回执验证，`stability.holdout_axes` 用于核对模型是否来自相同留组协议。模型内贡献属于拟合模型行为，目标间冲突需要共同参考态和独立标签解释。多目标排序的适用性上限是候选池和训练域内的模型诊断，不能代替多目标实验或 DFT 资格。
 
 ## review:R15 · 数据泄漏与特征预处理

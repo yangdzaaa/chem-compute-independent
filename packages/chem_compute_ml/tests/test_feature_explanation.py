@@ -451,6 +451,27 @@ def test_group_error_pages_reconstruct_weighted_model_and_baseline_scores():
         )
 
 
+def test_local_contribution_pages_preserve_analysis_pin():
+    batch = regression()
+    options = request(
+        batch,
+        local_sample_ids=["test-00-CO", "test-01-CO"],
+        ablate=False,
+        local_limit=1,
+        show_cache_status=True,
+    )
+    first = explanation.explain_grouped_regression(options)
+    assert first["local_page"] == dict(total=2, offset=0, returned=1, next_offset=1)
+    second = explanation.explain_grouped_regression(dict(
+        options,
+        local_offset=1,
+        expected_analysis_sha256=first["analysis_sha256"],
+    ))
+    assert second["local_page"] == dict(total=2, offset=1, returned=1, next_offset=None)
+    assert second["local"][0]["sample_id"] == "test-01-CO"
+    assert second["analysis_sha256"] == first["analysis_sha256"]
+
+
 def test_leave_one_metal_out_records_disagreement_and_non_exchangeable_groups():
     batch = regression(explicit=False)
     batch["leave_out_by"] = "element"

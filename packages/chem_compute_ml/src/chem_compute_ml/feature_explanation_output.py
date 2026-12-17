@@ -20,6 +20,17 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
         raise ValueError("unknown_explanation_detail_fold")
     primary_detail = request.detail_fold if request.detail_holdout is None else None
     report = _project_section(analysis, request, detail_fold=primary_detail)
+    if "local" in report:
+        local = report["local"]
+        start = request.local_offset
+        stop = start + request.local_limit
+        report["local"] = local[start:stop]
+        report["local_page"] = dict(
+            total=len(local),
+            offset=start,
+            returned=len(report["local"]),
+            next_offset=stop if stop < len(local) else None,
+        )
     if "group_errors" in report:
         groups = report["group_errors"]
         records = groups["records"]
