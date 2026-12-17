@@ -233,6 +233,8 @@ class Hazard:
         return tree.compiled.instances[node - tree.base], index, tree.sums[node]
 
     def terminal_zero_elapsed(self, elapsed):
+        if any(opening > elapsed for _, _, opening, _ in self.channels):
+            return None
         if any(closing > elapsed for _, _, _, closing in self.channels):
             return None
         return max((closing for _, _, _, closing in self.channels), default=0.)

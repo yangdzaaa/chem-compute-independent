@@ -114,6 +114,7 @@ class ReplicaCheckpoint(Input):
     exposure: list[list[Seconds]] = Field(min_length=2, max_length=66)
     first_hits: list[list[Seconds | None]] = Field(min_length=2, max_length=66)
     event_count: Count
+    inventory_event_count: Count = 0
     rng_state: str
     rng_increment: str
     diagnostics: DiagnosticHistory | None = None
@@ -301,6 +302,7 @@ def _initial_record(seed, initial, compiled, layout, sampling, tracked):
         exposure=[[0.0] * len(tracked) for _ in range(sampling.row_count)],
         first_hits=[[None] * len(tracked) for _ in range(sampling.row_count)],
         event_count=0,
+        inventory_event_count=0,
         rng_state=format(bits["state"], "032x"),
         rng_increment=format(bits["inc"], "032x"),
         inventory={},
@@ -382,8 +384,10 @@ def _checkpoint_payload(checkpoint):
     for record in payload["replicas"]:
         if record["diagnostics"] is None:
             record.pop("diagnostics")
-        if checkpoint.contract_version == CHECKPOINT_VERSION and not record["inventory_feed"]:
-            record.pop("inventory_feed")
+        if checkpoint.contract_version == CHECKPOINT_VERSION:
+            record.pop("inventory_event_count", None)
+            if not record["inventory_feed"]:
+                record.pop("inventory_feed")
     return payload
 
 
@@ -464,7 +468,8 @@ def _check_inventory_checkpoint(record, model, compiled, anchor):
         record.inventory.keys() != model.inventory.keys()
         or record.inventory_feed.keys() != model.inventory.keys()
         or record.inventory_time_s != anchor
-        or len(record.inventory_events) != min(record.event_count, TRACE_LIMIT)
+        or record.inventory_event_count > record.event_count
+        or len(record.inventory_events) != min(record.inventory_event_count, TRACE_LIMIT)
         or any(not 0 <= amount <= (model.inventory[name].capacity or math.inf)
                for name, amount in record.inventory.items())
     ):
@@ -517,7 +522,7 @@ def _inventory_event(
         ):
             raise ValueError(f"lattice_inventory_event_outside_bounds:{name}")
         after[name] = max(0., amount) if cap is None else min(cap, max(0., amount))
-    if index < TRACE_LIMIT:
+    if channel.changes and index < TRACE_LIMIT:
         available = [
             {
                 "rule_id": model.rules[column // 2].id,
@@ -540,6 +545,8 @@ def _inventory_event(
             ),
             "available_events": available,
         })
+    if channel.changes:
+        record.inventory_event_count += 1
     account_feed(before, time)
     record.inventory.update(after)
 
@@ -653,7 +660,7 @@ def _advance(
         if phase:
             instance, direction, coefficient = phase.choose(elapsed, uniform, trees)
             forward = direction % 2 == 0
-            event_index = record.event_count + used
+            event_index = record.inventory_event_count
             _inventory_event(
                 record, model, compiled, phase, event_index, event_time, elapsed,
                 instance, direction, coefficient, account_feed,
@@ -721,9 +728,9 @@ def _advance(
         inventory_metadata = {
             "inventory": amounts,
             "inventory_balance": _inventory_balance(record, model, compiled, amounts, feed),
-            "inventory_event_count": record.event_count,
+            "inventory_event_count": record.inventory_event_count,
             "inventory_trace_count": len(record.inventory_events),
-            "inventory_trace_truncated": record.event_count > len(record.inventory_events),
+            "inventory_trace_truncated": record.inventory_event_count > len(record.inventory_events),
             **({"inventory_events": record.inventory_events} if options.detail == "replicas" else {}),
         }
     return (
@@ -1158,9 +1165,9 @@ def _run_single(
             "offset": request.offset,
             "events": record.inventory_events[request.offset:stop],
             "next_offset": stop if stop < len(record.inventory_events) else None,
-            "total_events": record.event_count,
+            "total_events": record.inventory_event_count,
             "retained_events": len(record.inventory_events),
-            "trace_truncated": record.event_count > len(record.inventory_events),
+            "trace_truncated": record.inventory_event_count > len(record.inventory_events),
         }
     if controls.inventory_audit:
         from .bridge_inventory import audit_inventory_trace
