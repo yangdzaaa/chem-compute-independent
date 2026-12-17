@@ -61,6 +61,10 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
                         block=block,
                         atom_indices=list(event.atoms),
                         atom_symbols=[symbols[i] for i in event.atoms],
+                        confirmation_source={
+                            key: row[key]
+                            for key in ("step", "time_fs", "segment", "native_step", "source_frame")
+                        },
                         distance_angstrom=distance,
                         second_atom_image_shift=image,
                     )
@@ -184,9 +188,9 @@ def collect_interface_events(rows, conditions, interface, symbols, pbc, converge
             block += 1
         if unavailable:
             continue
-        source = dict(
-            step=row["step"], time_fs=time, segment=row["segment"], native_step=row["native_step"]
-        )
+        source = {
+            key: row[key] for key in ("step", "time_fs", "segment", "native_step", "source_frame")
+        }
         structure = json.loads(row["structure"])
         for tracker in trackers:
             tracker.frame(source, structure, block)

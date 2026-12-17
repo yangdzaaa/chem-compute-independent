@@ -356,14 +356,44 @@ def _log_at(companions, segment, step):
     return companions["log"].at(step)
 
 
+def indexed_velocity(segment, row, ordered_symbols, step):
+    _, symbols, vectors, metadata = row
+    if symbols != ordered_symbols:
+        raise TrajectorySourceError(
+            "companion_atom_order_conflict",
+            "velocity atom order disagrees with the trajectory",
+            path=segment.velocity_path,
+            step=step,
+        )
+    if "time" not in metadata:
+        raise ValueError("velocity companion requires an explicit physical time")
+    factor = {
+        "angstrom/fs": 1.0,
+        "angstrom/ps": 0.001,
+        "bohr/atomic_time": units.Bohr / (units.AUT / units.fs),
+        "m/s": 1e-5,
+    }[segment.velocity_unit]
+    converted = vectors * factor
+    if not np.isfinite(converted).all():
+        raise ValueError("nonfinite indexed velocity")
+    return _number(metadata["time"]), converted
+
+
 def _attach_indexed_evidence(frame, segment, companions):
     step = frame.native_step
     if segment.format != "cp2k_xyz":
         force_row = _companion_at(companions, segment, "force", step, required=True)
         if force_row is not None:
             _, symbols, vectors, metadata = force_row
-            if symbols != frame.symbols or "time" not in metadata:
-                raise ValueError("VASP force companion requires ordered elements and physical time")
+            if symbols != frame.symbols:
+                raise TrajectorySourceError(
+                    "companion_atom_order_conflict",
+                    "VASP force companion atom order disagrees",
+                    path=companions["force"].path,
+                    step=step,
+                )
+            if "time" not in metadata:
+                raise ValueError("VASP force companion requires physical time")
             frame.time_fs = _check_time(
                 frame.time_fs, _number(metadata["time"]), companions["force"].path, step
             )
@@ -372,27 +402,19 @@ def _attach_indexed_evidence(frame, segment, companions):
             if frame.forces is not None and not np.allclose(
                 frame.forces, vectors, rtol=0, atol=2e-5
             ):
-                raise ValueError("VASP force companion disagrees with native forces")
+                raise TrajectorySourceError(
+                    "companion_force_conflict",
+                    "VASP force companion disagrees with native forces",
+                    path=companions["force"].path,
+                    step=step,
+                )
             if frame.forces is None:
                 frame.forces = vectors
                 frame.force_source = "indexed_xyz"
     row = _companion_at(companions, segment, "velocity", step, required=True)
     if row is not None:
-        _, symbols, vectors, metadata = row
-        if symbols != frame.symbols:
-            raise ValueError("velocity atom order disagrees with the trajectory")
-        if "time" not in metadata:
-            raise ValueError("velocity companion requires an explicit physical time")
-        frame.time_fs = _check_time(
-            frame.time_fs, _number(metadata["time"]), companions["velocity"].path, step
-        )
-        factor = {
-            "angstrom/fs": 1.0,
-            "angstrom/ps": 0.001,
-            "bohr/atomic_time": units.Bohr / (units.AUT / units.fs),
-            "m/s": 1e-5,
-        }[segment.velocity_unit]
-        frame.velocities = vectors * factor
+        velocity_time, frame.velocities = indexed_velocity(segment, row, frame.symbols, step)
+        frame.time_fs = _check_time(frame.time_fs, velocity_time, segment.velocity_path, step)
         frame.velocity_source = "indexed_xyz"
     row = _companion_at(companions, segment, "time", step, required=True)
     if row is not None:
@@ -404,7 +426,12 @@ def _attach_indexed_evidence(frame, segment, companions):
         sign = -1 if segment.stress_sign == "pressure_positive" else 1
         converted = np.asarray(stress) * _PRESSURE_FACTORS[segment.stress_unit] * sign
         if frame.stress is not None and not np.allclose(frame.stress, converted, rtol=0, atol=1e-6):
-            raise ValueError("stress CSV disagrees with native stress")
+            raise TrajectorySourceError(
+                "companion_stress_conflict",
+                "stress CSV disagrees with native stress",
+                path=companions["stress"].path,
+                step=step,
+            )
         if frame.stress is None:
             frame.stress, frame.stress_source = converted, "stress_csv"
     hydrostatic = None
@@ -418,7 +445,12 @@ def _attach_indexed_evidence(frame, segment, companions):
         scalar = pressure * _PRESSURE_FACTORS[segment.pressure_unit] / units.GPa
         if segment.pressure_kind == "hydrostatic_stress":
             if hydrostatic is not None and abs(hydrostatic - scalar) > 0.002:
-                raise ValueError("hydrostatic pressure CSV disagrees with tensor trace")
+                raise TrajectorySourceError(
+                    "companion_stress_conflict",
+                    "hydrostatic pressure CSV disagrees with tensor trace",
+                    path=companions["pressure"].path,
+                    step=step,
+                )
             frame.thermo["reported_hydrostatic_pressure_gpa"] = scalar
         else:
             frame.thermo["reported_thermodynamic_pressure_gpa"] = scalar
@@ -576,7 +608,7 @@ def _cp2k_table(path: Path, *, cell: bool, growing: bool = False, cursor=None):
             if cursor is not None:
                 cursor["offset"] = handle.tell()
             if cell:
-                yield int(step), (row[0], np.asarray(row[1:10]).reshape(3, 3))
+                yield int(step), (row[0], np.asarray(row[1:10]).reshape(3, 3), row[10])
             else:
                 time, kinetic, temperature, potential, conserved, _elapsed = row
                 yield (
@@ -701,8 +733,15 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
         thermo = {"potential_ev": _number(metadata["e"]) * units.Hartree} if "e" in metadata else {}
         if "cell" in companions:
             cell_row = _companion_at(companions, segment, "cell", step, required=True)
-            cell_time, cell = cell_row
+            cell_time, cell, reported_volume = cell_row
             time = _check_time(time, cell_time, companions["cell"].path, step)
+            if not math.isclose(np.linalg.det(cell), reported_volume, rel_tol=2e-6, abs_tol=1e-8):
+                raise TrajectorySourceError(
+                    "companion_cell_volume_conflict",
+                    "CP2K cell volume disagrees with lattice vectors",
+                    path=companions["cell"].path,
+                    step=step,
+                )
         else:
             cell = np.asarray(segment.fixed_cell_angstrom, dtype=float)
         energy_row = _companion_at(
@@ -711,7 +750,13 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
         if energy_row is not None:
             energy_time, terms = energy_row
             time = _check_time(time, energy_time, companions["thermo"].path, step)
-            _check_energy(thermo.get("potential_ev"), terms["potential_ev"], 3e-6)
+            _check_energy(
+                thermo.get("potential_ev"),
+                terms["potential_ev"],
+                3e-6,
+                companions["thermo"].path,
+                step,
+            )
             thermo.update(terms)
         force_row = _companion_at(
             companions, segment, "force", step, required=segment.pause_on_companion_conflict
@@ -720,12 +765,21 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
         if force_row is not None:
             _, force_symbols, components, force_metadata = force_row
             if force_symbols != symbols:
-                raise ValueError(f"CP2K force atom order differs at step {step}")
+                raise TrajectorySourceError(
+                    "companion_atom_order_conflict",
+                    "CP2K force atom order differs",
+                    path=companions["force"].path,
+                    step=step,
+                )
             force_time = _number(force_metadata["time"]) if "time" in force_metadata else None
             time = _check_time(time, force_time, companions["force"].path, step)
             if "e" in force_metadata:
                 _check_energy(
-                    thermo.get("potential_ev"), _number(force_metadata["e"]) * units.Hartree, 3e-6
+                    thermo.get("potential_ev"),
+                    _number(force_metadata["e"]) * units.Hartree,
+                    3e-6,
+                    companions["force"].path,
+                    step,
                 )
             forces = components * force_scale
             force_source = "indexed_xyz"
@@ -737,7 +791,7 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
             time = _check_time(time, log_row["time_fs"], companions["log"].path, step)
             log_energy = log_row["potential_hartree"] * units.Hartree
             native_energy = thermo.get("potential_ev")
-            _check_energy(native_energy, log_energy, 3e-6)
+            _check_energy(native_energy, log_energy, 3e-6, companions["log"].path, step)
             calculation_mode = log_row["calculation_mode"]
             if native_energy is not None:
                 status = log_row["scf_status"]
@@ -747,12 +801,22 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
                 if native_forces:
                     ids, labels, xyz = zip(*native_forces, strict=True)
                     if ids != tuple(range(1, len(symbols) + 1)) or labels != symbols:
-                        raise ValueError(f"CP2K log force atom order differs at step {step}")
+                        raise TrajectorySourceError(
+                            "companion_atom_order_conflict",
+                            "CP2K log force atom order differs",
+                            path=companions["log"].path,
+                            step=step,
+                        )
                     log_forces = np.asarray(xyz) * units.Hartree / units.Bohr
                     if forces is not None and not np.allclose(
                         forces, log_forces, rtol=0, atol=2e-5
                     ):
-                        raise ValueError(f"CP2K native force artifacts disagree at step {step}")
+                        raise TrajectorySourceError(
+                            "companion_force_conflict",
+                            "CP2K native force artifacts disagree",
+                            path=companions["log"].path,
+                            step=step,
+                        )
                     if forces is None:
                         forces = log_forces
                         force_source = "cp2k_log"
@@ -773,27 +837,47 @@ def _cp2k_frames(segment: Segment, companions, cursor=None) -> Iterator[SourceFr
         )
 
 
-def _check_energy(first, second, atol):
+def _check_energy(first, second, atol, path, step):
     if first is not None and second is not None and abs(first - second) > atol:
-        raise ValueError("native companions disagree on aligned energy")
+        raise TrajectorySourceError(
+            "companion_energy_conflict",
+            "native companions disagree on aligned energy",
+            path=path,
+            step=step,
+        )
 
 
 def _vasp_log_alignment(frame, log, segment):
     reference = frame.thermo.get(
         "vasp_scf_free_energy_ev", frame.thermo.get("electronic_free_energy_ev")
     )
-    _check_energy(reference, log["energy_ev"], 0.002)
+    _check_energy(reference, log["energy_ev"], 0.002, segment.log_path, frame.native_step)
     if log["position_force_rows"] is not None:
         rows = np.asarray(log["position_force_rows"])
         if rows.shape != (len(frame.symbols), 6):
-            raise ValueError("OUTCAR position/force block atom count differs from the trajectory")
+            raise TrajectorySourceError(
+                "companion_atom_order_conflict",
+                "OUTCAR position/force atom count differs",
+                path=segment.log_path,
+                step=frame.native_step,
+            )
         _, distances = find_mic(rows[:, :3] - frame.positions, frame.cell, segment.pbc)
         if np.max(distances) > 3e-5:
-            raise ValueError("OUTCAR atom positions disagree with the trajectory frame")
+            raise TrajectorySourceError(
+                "companion_atom_order_conflict",
+                "OUTCAR atom positions disagree with the trajectory frame",
+                path=segment.log_path,
+                step=frame.native_step,
+            )
         if frame.forces is not None and not np.allclose(
             frame.forces, rows[:, 3:], rtol=0, atol=2e-5
         ):
-            raise ValueError("OUTCAR and trajectory forces disagree")
+            raise TrajectorySourceError(
+                "companion_force_conflict",
+                "OUTCAR and trajectory forces disagree",
+                path=segment.log_path,
+                step=frame.native_step,
+            )
         if frame.forces is None:
             frame.forces = rows[:, 3:]
             frame.force_source = "vasp_outcar"
@@ -802,7 +886,12 @@ def _vasp_log_alignment(frame, log, segment):
             if frame.stress is not None and not np.allclose(
                 frame.stress, stress, rtol=0, atol=1e-6
             ):
-                raise ValueError("OUTCAR stress disagrees with vasprun.xml stress")
+                raise TrajectorySourceError(
+                    "companion_stress_conflict",
+                    "OUTCAR stress disagrees with vasprun.xml stress",
+                    path=segment.log_path,
+                    step=frame.native_step,
+                )
             if frame.stress is None:
                 frame.stress, frame.stress_source = stress, "vasp_outcar"
         if reference is None and log["energy_ev"] is not None:
@@ -839,7 +928,9 @@ def _contcar_velocities(path):
         return atoms, velocities * units.fs
 
 
-def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[SourceFrame]:
+def read_frames(
+    segment: Segment, audit: dict, *, resume=None, late_velocity=None
+) -> Iterator[SourceFrame]:
     """Yield complete ordered frames and update companion counts after exhaustion."""
     track = (segment.allow_partial_tail or resume is not None) and segment.paths().keys() <= {
         "path",
@@ -934,6 +1025,7 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
         for name, companion in companions.items():
             companion.cursor = cursors.get(name)
         if resume:
+            resume_streams = resume["streams"].copy()
             for name, companion in companions.items():
                 state = resume["streams"][name]
                 companion.previous = state["last_consumed_step"]
@@ -941,18 +1033,37 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                 companion.skipped = state["skipped"]
                 if name in segment.sparse_companions or name == "log":
                     companion.consumed = False
-                    try:
-                        companion.advance()
-                    except TrajectorySourceError as exc:
-                        if not growing or exc.code != "incomplete_companion_tail":
+                    while True:
+                        try:
+                            companion.advance()
+                        except TrajectorySourceError as exc:
+                            if growing and exc.code == "incomplete_companion_tail":
+                                break
+                            if exc.code == "companion_step_reset" and exc.step <= previous:
+                                raise TrajectorySourceError(
+                                    SPARSE_BACKFILL,
+                                    "nonmonotone companion row in the committed frame range",
+                                    path=companion.path,
+                                    step=exc.step,
+                                ) from exc
                             raise
-                    if companion.current is not None and companion.current[0] <= previous:
-                        raise TrajectorySourceError(
-                            SPARSE_BACKFILL,
-                            "late sparse companion row falls within the committed frame range",
-                            path=companion.path,
-                            step=companion.current[0],
-                        )
+                        if companion.current is None or companion.current[0] > previous:
+                            break
+                        step, row = companion.current
+                        if (
+                            name != "velocity"
+                            or late_velocity is None
+                            or not late_velocity(step, row)
+                        ):
+                            raise TrajectorySourceError(
+                                SPARSE_BACKFILL,
+                                "late sparse companion row falls within the committed frame range",
+                                path=companion.path,
+                                step=step,
+                            )
+                        companion.matched += 1
+                    resume_streams[name] = companion.checkpoint(cursors[name])
+            audit["_resume_cursor"] = dict(last_native_step=previous, streams=resume_streams)
         for frame in frames:
             step = frame.native_step
             if step < 0 or (previous is not None and step <= previous):
@@ -988,12 +1099,20 @@ def read_frames(segment: Segment, audit: dict, *, resume=None) -> Iterator[Sourc
                                 min(candidates, key=lambda value: abs(value - free_energy)),
                                 free_energy,
                                 0.002,
+                                companions["thermo"].path,
+                                step,
                             )
                         if free_energy is not None:
                             row["vasp_oszicar_f_ev"] = free_energy
                         kinetic = frame.thermo.get("kinetic_ev")
                         if kinetic is not None:
-                            _check_energy(kinetic, row.pop("kinetic_ev", None), 0.002)
+                            _check_energy(
+                                kinetic,
+                                row.pop("kinetic_ev", None),
+                                0.002,
+                                companions["thermo"].path,
+                                step,
+                            )
                     frame.thermo.update(row)
                     if segment.format == "vasp_xdatcar":
                         frame.calculation_mode = "md"

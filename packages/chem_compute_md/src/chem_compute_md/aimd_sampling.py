@@ -12,6 +12,7 @@ import numpy as np
 from ase import units
 from ase.data import atomic_masses, atomic_numbers
 
+from .aimd_lag import LagCorrelation
 from .aimd_models import SamplingOptions
 from .aimd_sampling_interface import InterfaceAnalysis, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
@@ -25,6 +26,8 @@ OBSERVABLE_UNITS = dict(
     interface_oxygen_count="count",
     surface_coordination_sum="count",
     interfacial_water_count="count",
+    interface_oxygen_per_angstrom2="1/angstrom^2",
+    interfacial_water_per_angstrom2="1/angstrom^2",
     volume_angstrom3="angstrom^3",
     hydrostatic_pressure_from_stress_gpa="GPa",
     reported_hydrostatic_pressure_gpa="GPa",
@@ -55,6 +58,21 @@ def frame_observables(thermo: dict, volume: float | None) -> dict:
         reported_hydrostatic_pressure_gpa=thermo.get("reported_hydrostatic_pressure_gpa"),
         reported_thermodynamic_pressure_gpa=thermo.get("reported_thermodynamic_pressure_gpa"),
     )
+
+
+def _energy_bases(thermo, values):
+    if thermo.get("potential_ev") is not None:
+        potential = "cp2k_potential"
+    elif thermo.get("vasp_xml_free_energy_ev") is not None:
+        potential = "vasp_xml_electronic_free_energy_without_pstress_volume_term"
+    else:
+        potential = "vasp_oszicar_f" if values["potential_ev"] is not None else None
+    extended = None
+    if values["extended_conserved_ev"] is not None:
+        extended = (
+            "cp2k_conserved" if thermo.get("cp2k_conserved_ev") is not None else "vasp_oszicar_e"
+        )
+    return potential, extended
 
 
 class _Moments:
@@ -260,12 +278,14 @@ def analyze_aimd_trajectory(
                 "velocity_total_ev",
             }
             or request.ensemble == "NPT"
+            or (request.ensemble == "NVE" and metadata["variable_cell"])
             or request.nve_kinetic_source == "velocities"
             or request.kinetic_degrees_of_freedom is not None
+            or request.dynamics_context is not None
             or request.frozen_atoms
             or request.pressure_tensor_statistics
         )
-        fields = "step, time_fs, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
+        fields = "step, time_fs, segment, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
         if needs_geometry:
             fields += ", structure"
         rows = connection.execute(
@@ -284,8 +304,21 @@ def _analyze(metadata, request, rows, geometry):
         masses[atom] = mass
     dof = request.kinetic_degrees_of_freedom
     frozen = _indices(request.frozen_atoms, metadata["symbols"])
-    if dof is not None and dof > 3 * (natoms - len(frozen)):
+    active_dof = 3 * (natoms - len(frozen))
+    if dof is not None and dof > active_dof:
         raise ValueError("kinetic degrees of freedom exceed 3N for active atoms")
+    context = request.dynamics_context
+    accounted_dof = None
+    if context is not None and None not in (
+        context.constraint_dof_beyond_frozen,
+        context.removed_com_dof,
+    ):
+        accounted_dof = active_dof - context.constraint_dof_beyond_frozen - context.removed_com_dof
+        if accounted_dof < 1 or dof not in (None, accounted_dof):
+            raise ValueError(
+                "constraint and COM degrees of freedom disagree with active kinetic DOF"
+            )
+        dof = accounted_dof
     total_mass_density_factor = float(masses.sum() * units._amu * 1e27)
     kinetic_masses = masses * (0.5 / units.fs**2)
     kinetic_masses[frozen] = 0
@@ -307,6 +340,11 @@ def _analyze(metadata, request, rows, geometry):
     moments = {name: _Moments() for name in OBSERVABLE_UNITS}
     block = _Moments()
     correlation = _Correlation(request.maximum_lag_frames)
+    physical_lags = (
+        LagCorrelation(request.correlation_lag_edges_fs)
+        if request.correlation_lag_edges_fs
+        else None
+    )
     uncertainty = (
         _BlockMeans(request.uncertainty_block_frames) if request.uncertainty_block_frames else None
     )
@@ -320,11 +358,17 @@ def _analyze(metadata, request, rows, geometry):
     reset_interface = False
     velocity_origins = Counter()
     stress_origins = Counter()
+    potential_origins, extended_origins = Counter(), Counter()
+    calculation_modes = Counter()
+    modes_by_segment = {item["index"]: item["calculation_mode"] for item in metadata["segments"]}
     previous_velocity_origin = None
+    previous_potential_origin = previous_extended_origin = None
     velocity_observable = request.observable in {"velocity_temperature_k", "velocity_total_ev"}
 
     def end_sampling_block():
         correlation.end_block()
+        if physical_lags is not None:
+            physical_lags.end_block()
         if uncertainty is not None:
             uncertainty.end()
 
@@ -357,6 +401,12 @@ def _analyze(metadata, request, rows, geometry):
             end_sampling_block()
         elif previous_time is not None and time is not None:
             interval = time - previous_time
+            if (
+                physical_lags is not None
+                and request.max_correlation_interval_fs is not None
+                and interval > request.max_correlation_interval_fs
+            ):
+                physical_lags.end_block()
             if uniform_interval is None:
                 uniform_interval = interval
             elif abs(interval - uniform_interval) > max(
@@ -367,6 +417,8 @@ def _analyze(metadata, request, rows, geometry):
                 nonuniform = True
         elif previous_step is not None:
             nonuniform = True
+            if physical_lags is not None:
+                physical_lags.end_block()
         thermo = json.loads(row["thermo"])
         cell = None
         if geometry:
@@ -380,6 +432,25 @@ def _analyze(metadata, request, rows, geometry):
                 volume = float(np.linalg.det(cell))
                 last_cell = cell
         values = frame_observables(thermo, volume)
+        potential_origin, extended_origin = _energy_bases(thermo, values)
+        if potential_origin is not None:
+            potential_origins[potential_origin] += 1
+            if previous_potential_origin not in (None, potential_origin):
+                if drift_key in {"nve_total_ev", "velocity_total_ev"}:
+                    finish_block(block)
+                    block = _Moments()
+                if request.observable in {"potential_ev", "nve_total_ev", "velocity_total_ev"}:
+                    end_sampling_block()
+            previous_potential_origin = potential_origin
+        if extended_origin is not None:
+            extended_origins[extended_origin] += 1
+            if previous_extended_origin not in (None, extended_origin):
+                if drift_key == "extended_conserved_ev":
+                    finish_block(block)
+                    block = _Moments()
+                if request.observable == "extended_conserved_ev":
+                    end_sampling_block()
+            previous_extended_origin = extended_origin
         if volume is not None and all(metadata["pbc"]):
             values["mass_density_g_cm3"] = total_mass_density_factor / volume
         if geometry and (velocities := structure.get("velocities_angstrom_per_fs")) is not None:
@@ -426,10 +497,13 @@ def _analyze(metadata, request, rows, geometry):
             end_sampling_block()
         else:
             correlation.add(value)
+            if physical_lags is not None:
+                physical_lags.add(time, value)
             if uncertainty is not None:
                 uncertainty.add(value)
         if first is None:
             first = step
+        calculation_modes[modes_by_segment[row["segment"]]] += 1
         last, previous_step, previous_time = step, step, time
         n += 1
         time_observations += int(time is not None)
@@ -440,10 +514,31 @@ def _analyze(metadata, request, rows, geometry):
             raise ValueError("analysis window contains no frames meeting the SCF evidence policy")
         raise ValueError("analysis window contains no frames")
     finish_block(block)
-    sampling = correlation.result(None if nonuniform else uniform_interval)
+    mixed_potential, mixed_extended = len(potential_origins) > 1, len(extended_origins) > 1
+    mixed_energy_observables = set()
+    if mixed_potential:
+        mixed_energy_observables.update(("potential_ev", "nve_total_ev", "velocity_total_ev"))
+    if mixed_extended:
+        mixed_energy_observables.add("extended_conserved_ev")
+    mixed_observable = request.observable in mixed_energy_observables
+    mixed_velocity = velocity_observable and len(velocity_origins) > 1
+    sampling_interval = (
+        None if nonuniform or mixed_observable or mixed_velocity else uniform_interval
+    )
+    sampling = correlation.result(sampling_interval)
+    if mixed_observable:
+        sampling["reason"] = "mixed_energy_definitions"
+    elif mixed_velocity:
+        sampling["reason"] = "mixed_velocity_sources"
+    if physical_lags is not None:
+        sampling["physical_lag_correlation"] = (
+            dict(status="unknown", reason=sampling["reason"])
+            if mixed_observable or mixed_velocity
+            else physical_lags.report()
+        )
     if uncertainty is not None:
         sampling["uncertainty"] = uncertainty.report(
-            None if nonuniform else uniform_interval,
+            sampling_interval,
             not velocity_observable or len(velocity_origins) == 1,
         )
     temperature = moments["temperature_k"]
@@ -456,6 +551,15 @@ def _analyze(metadata, request, rows, geometry):
     temp_limit = request.temperature_tolerance_k
     pressure = moments["reported_thermodynamic_pressure_gpa"]
     density = moments["mass_density_g_cm3"]
+    known_non_md = bool({"single_point", "ionic_steps", "mixed"} & calculation_modes.keys())
+    if known_non_md:
+        drift_applicability = "source_contains_non_md_or_mixed_calculation_modes"
+    elif request.ensemble == "NVE" and variable_cell:
+        drift_applicability = "fixed_cell_nve_energy_drift_requires_constant_cell"
+    elif drift_key is None:
+        drift_applicability = "conserved_energy_definition_not_declared"
+    else:
+        drift_applicability = "conditional_on_declared_dynamics_and_energy_definition"
 
     def within(stats, target, tolerance):
         if (
@@ -464,6 +568,9 @@ def _analyze(metadata, request, rows, geometry):
             and tolerance is not None
             and not excluded
             and not gaps
+            and not nonuniform
+            and uniform_interval is not None
+            and not known_non_md
         ):
             return abs(stats.mean - target) <= tolerance
         return None
@@ -495,8 +602,34 @@ def _analyze(metadata, request, rows, geometry):
         )
         if tensor is not None
         else None,
-        observables={key: stats.report() for key, stats in moments.items()},
+        observables={
+            key: (
+                dict(
+                    observations=stats.n,
+                    mean=None,
+                    sample_sd=None,
+                    status="mixed_energy_definitions",
+                )
+                if key in mixed_energy_observables
+                else stats.report()
+            )
+            for key, stats in moments.items()
+        },
+        energy_basis_counts=dict(
+            potential=dict(potential_origins), extended=dict(extended_origins)
+        ),
         ensemble_health=dict(
+            dynamics_context=context.model_dump(mode="json") if context is not None else None,
+            dynamics_evidence="caller_declared" if context is not None else "not_supplied",
+            kinetic_dof_basis=(
+                "active_cartesian_minus_declared_constraints_and_com"
+                if accounted_dof is not None
+                else "caller_declared"
+                if dof is not None
+                else None
+            ),
+            window_mean_weighting="equal_per_saved_frame",
+            source_calculation_mode_counts=dict(calculation_modes),
             temperature_target_applicable=request.ensemble in {"NVT", "NPT"},
             mean_temperature_offset_k=mean_offset,
             temperature_within_limit=(
@@ -505,6 +638,7 @@ def _analyze(metadata, request, rows, geometry):
                 else None
             ),
             drift_energy=drift_key,
+            drift_applicability=drift_applicability,
             worst_block_drift_ev_per_atom_ps=drift,
             fitted_drift_blocks=drift_blocks,
             drift_within_limit=(
@@ -516,6 +650,8 @@ def _analyze(metadata, request, rows, geometry):
                 and not excluded
                 and time_observations == n
                 and moments[drift_key].n == n
+                and drift_key not in mixed_energy_observables
+                and drift_applicability == "conditional_on_declared_dynamics_and_energy_definition"
                 and (drift_key != "velocity_total_ev" or len(velocity_origins) == 1)
                 else None
             ),

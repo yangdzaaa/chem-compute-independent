@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 import numpy as np
 from ase.data import atomic_masses, atomic_numbers
 
+from .aimd_lag import ObservedLagPairs
 from .aimd_models import DisplacementOptions
 from .aimd_sampling_interface import _distances, _indices
 from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
@@ -41,16 +42,66 @@ def _endpoint(row):
     }
 
 
-def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
+class _LagMSD:
+    """Accumulate observed lag bins without joining across trajectory gaps."""
+
+    def __init__(self, edges, groups, natoms):
+        self.edges = np.asarray(edges)
+        self.groups = groups
+        self.history = ObservedLagPairs(edges, natoms, "msd")
+        self.pairs = np.zeros(len(edges) - 1, dtype=np.int64)
+        self.lag_sum = np.zeros(len(self.pairs))
+        self.msd_sum = {name: np.zeros(len(self.pairs)) for name in groups}
+
+    def end_block(self):
+        self.history.clear()
+
+    def add(self, time, displacement):
+        observed = self.history.append(time, displacement.copy())
+        if observed is not None:
+            bins, lags, origins = observed
+            self.pairs += np.bincount(bins, minlength=len(self.pairs))
+            self.lag_sum += np.bincount(bins, weights=lags, minlength=len(self.pairs))
+            squared = np.square(displacement - origins).sum(axis=2)
+            for name, atoms in self.groups.items():
+                self.msd_sum[name] += np.bincount(
+                    bins, weights=squared[:, atoms].mean(axis=1), minlength=len(self.pairs)
+                )
+
+    def report(self):
+        return dict(
+            weighting="equal_weight_per_observed_pair_within_each_contiguous_block",
+            diffusion_coefficient_status="not_evaluated",
+            bins=[
+                dict(
+                    lag_interval_fs=self.edges[index : index + 2].tolist(),
+                    pairs=int(count),
+                    mean_observed_lag_fs=float(self.lag_sum[index] / count) if count else None,
+                    element_msd_angstrom2={
+                        name: float(values[index] / count) if count else None
+                        for name, values in self.msd_sum.items()
+                    },
+                )
+                for index, count in enumerate(self.pairs)
+            ],
+        )
+
+
+def _measure(rows, request, active, symbols, pbc, molecules, masses, surface, reference, weights):
     check_cell = _cell_checks(pbc)
     remove_affine = request.coordinate_frame == "remove_cell_affine"
     groups = defaultdict(list)
     for offset, atom in enumerate(active):
         groups[symbols[atom]].append(offset)
+    msd = (
+        _LagMSD(request.msd_lag_edges_fs, groups, len(active)) if request.msd_lag_edges_fs else None
+    )
+    observed_atoms = np.concatenate((active, reference))
     exclusions, affinity = Counter(), defaultdict(Counter)
     anchors = np.array([indices[0] for indices, _ in molecules.values()], dtype=int)
     previous = first_row = last_row = None
     total = np.zeros((len(active), 3))
+    drift = np.zeros(3)
     blocks = []
     block_count = used_intervals = intervals = 0
     maximum_span = 0.0
@@ -69,6 +120,11 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
                         last=_endpoint(last_row),
                         duration_fs=span,
                         intervals=intervals,
+                        **(
+                            {"reference_displacement_angstrom": drift.tolist()}
+                            if len(reference)
+                            else {}
+                        ),
                         elements={
                             name: dict(
                                 atoms=len(indices),
@@ -91,8 +147,11 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
                     )
                 )
         total.fill(0)
+        drift.fill(0)
         affinity.clear()
         intervals = 0
+        if msd is not None:
+            msd.end_block()
 
     for row in rows:
         step, time = row["step"], row["time_fs"]
@@ -106,7 +165,7 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
         frame = json.loads(row["structure"])
         xyz = np.asarray(frame["positions_angstrom"])
         cell = np.asarray(frame["cell_angstrom"])
-        point = (step, time, xyz[active], cell)
+        point = (step, time, xyz[observed_atoms], cell)
         change, reason = None, None
         if previous is not None:
             dt = time - previous[1]
@@ -132,9 +191,16 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
             finish()
             first_row = row
         else:
-            total += change
+            active_change = change[: len(active)]
+            if len(reference):
+                shift = np.average(change[len(active) :], axis=0, weights=weights)
+                drift += shift
+                active_change = active_change - shift
+            total += active_change
             intervals += 1
             used_intervals += 1
+        if msd is not None:
+            msd.add(time, total)
         if len(surface):
             for name, (_, distances) in zip(
                 molecules, _distances(xyz, cell, pbc, anchors, surface), strict=True
@@ -158,6 +224,7 @@ def _measure(rows, request, active, symbols, pbc, molecules, masses, surface):
         contiguous_intervals=used_intervals,
         max_observed_block_duration_fs=maximum_span,
         exclusions=dict(exclusions),
+        **({"lag_msd": msd.report()} if msd is not None else {}),
     )
 
 
@@ -177,16 +244,31 @@ def analyze_aimd_displacement(store_path, options, *, check_source=None):
                 "surface reference atoms must be excluded from active displacement atoms"
             )
         molecules = _molecules(request, active, symbols)
+        reference = _indices(request.drift_reference_atoms, symbols)
+        if np.intersect1d(active, reference).size:
+            raise ValueError(
+                "drift reference atoms must be disjoint from active displacement atoms"
+            )
+        observed = set(active) | set(reference)
         if any(
-            index not in active or mass <= 0 for index, mass in request.mass_overrides_amu.items()
+            index not in observed or mass <= 0 for index, mass in request.mass_overrides_amu.items()
         ):
-            raise ValueError("mass overrides require positive masses for active atoms")
-        masses = np.array(
-            [
-                request.mass_overrides_amu.get(atom, atomic_masses[atomic_numbers[symbols[atom]]])
-                for atom in active
-            ]
-        )
+            raise ValueError(
+                "mass overrides require positive masses for active or drift reference atoms"
+            )
+
+        def masses_for(indices):
+            return np.array(
+                [
+                    request.mass_overrides_amu.get(
+                        atom, atomic_masses[atomic_numbers[symbols[atom]]]
+                    )
+                    for atom in indices
+                ]
+            )
+
+        masses = masses_for(active)
+        weights = masses_for(reference)
         rows = connection.execute(
             "SELECT step, time_fs, segment, native_step, source_frame, structure, scf, gap_before "
             "FROM frames WHERE step BETWEEN ? AND ? ORDER BY step",
@@ -205,6 +287,26 @@ def analyze_aimd_displacement(store_path, options, *, check_source=None):
                 )
                 for name, (indices, offsets) in molecules.items()
             },
+            **(
+                {
+                    "drift_reference": dict(
+                        atom_indices=reference.tolist(), masses_amu=weights.tolist()
+                    )
+                }
+                if len(reference)
+                else {}
+            ),
             source_segments=meta["segments"],
-            **_measure(rows, request, active, symbols, meta["pbc"], molecules, masses, surface),
+            **_measure(
+                rows,
+                request,
+                active,
+                symbols,
+                meta["pbc"],
+                molecules,
+                masses,
+                surface,
+                reference,
+                weights,
+            ),
         )

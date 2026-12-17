@@ -160,17 +160,33 @@ class SelectionFeedback(BaseModel):
     )
 
 
+class PriorEventSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    manifest_path: PathText
+    manifest_sha256: Digest
+
+
 class Select(EvidenceRequest):
     operation: Literal["select"]
     options: SelectionOptions
     feedback: SelectionFeedback | None = None
+    prior_event_selections: list[PriorEventSelection] = Field(
+        default_factory=list,
+        max_length=8,
+        description="Pinned selection bundles whose exact event observations are excluded as replay.",
+    )
     event_page: EventPage | None = Field(
         default=None,
         description="Read event windows without sampling or publishing representative frames.",
     )
     frame_page: EventPage | None = Field(
         default=None,
-        description="Return a page of representative frames from a pinned read-only selection.",
+        description="Page representative frames by ordinal with a pinned evidence fingerprint.",
+    )
+    cache_selection: bool = Field(
+        default=False,
+        description="With execute=true and frame_page, materialize or repair the selection in the AIMD store.",
     )
     destination: PathText | None = Field(
         default=None, description="New project-local bundle directory."
@@ -719,6 +735,10 @@ def _bounded_response(operation, result):
         "manifest_path",
         "manifest_sha256",
         "scientific_qualification",
+        "evidence_sha256",
+        "selection_cache",
+        "selected_frame_count",
+        "frame_page",
     )
     return {key: response[key] for key in keys if key in response} | {
         "detail_truncated": True,
@@ -730,17 +750,17 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
     """Run one validated operation inside the project-local file boundary."""
     try:
         operation = REQUEST.validate_python(arguments["request"])
-        writes = isinstance(operation, (Ingest, ExportWindow)) or (
-            isinstance(operation, (Select, Bind)) and operation.destination is not None
+        writes = (
+            isinstance(operation, (Ingest, ExportWindow))
+            or (isinstance(operation, (Select, Bind)) and operation.destination is not None)
+            or (isinstance(operation, Select) and operation.cache_selection)
         )
         if writes != (arguments.get("execute") is True):
             raise ValueError("write_operations_require_execute_true_and_reads_require_false")
         store = paths.store(operation.store_path, create=isinstance(operation, Ingest))
         result = _execute(operation, paths, store)
         if isinstance(operation, EvidenceRequest) and (
-            not isinstance(operation, Select)
-            or operation.event_page is not None
-            or operation.frame_page is not None
+            not isinstance(operation, Select) or operation.event_page is not None
         ):
             options = operation.options.model_dump(
                 mode="json",
@@ -754,7 +774,10 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
                 },
             )
             if isinstance(operation, Select):
-                options["page_kind"] = "events" if operation.event_page is not None else "frames"
+                options["page_kind"] = "events"
+                options["prior_event_manifests"] = sorted(
+                    item.manifest_sha256 for item in operation.prior_event_selections
+                )
                 options["feedback"] = (
                     operation.feedback.model_dump(mode="json") if operation.feedback else None
                 )
@@ -809,6 +832,7 @@ def _execute(operation, paths, store):
         aimd_dft_label_from_store,
         export_aimd_frames,
         export_aimd_window,
+        prior_event_observations,
     )
     from .aimd_trajectory import (
         get_aimd_frame,
@@ -921,16 +945,31 @@ def _execute(operation, paths, store):
                 "expected_evidence_sha256 requires event_page or frame_page for select"
             )
         if frame_page is not None and (page is not None or operation.destination is not None):
-            raise ValueError("frame_page requires a read-only selection without event_page")
+            raise ValueError("frame_page requires a selection without destination or event_page")
+        if operation.cache_selection and frame_page is None:
+            raise ValueError("cache_selection requires frame_page")
         if page is not None and (
             operation.destination is not None
             or operation.feedback is not None
+            or operation.options.retry_only
             or operation.options.event_clip_max_frames is not None
             or (operation.options.pair_event is None and operation.options.interface_event is None)
         ):
             raise ValueError("event_page requires an event filter and read-only selection options")
         feedback = None
         retry_disagreement = None
+        prior_events = {}
+        if operation.prior_event_selections and not (
+            operation.options.pair_event or operation.options.interface_event
+        ):
+            raise ValueError("prior event selections require an event filter")
+        for item in operation.prior_event_selections:
+            if item.manifest_sha256 in prior_events:
+                raise ValueError("prior event selections require distinct manifest hashes")
+            bundle = _load_pinned_manifest(
+                paths, item.manifest_path, item.manifest_sha256, "prior_event"
+            )
+            prior_events[item.manifest_sha256] = prior_event_observations(bundle)
         if operation.feedback is not None:
             spec = operation.feedback
             selection = _load_pinned_manifest(
@@ -947,7 +986,7 @@ def _execute(operation, paths, store):
                     source_ref=scores.source_ref,
                     scores={item.step: item.score_ev_per_angstrom for item in scores.scores},
                 )
-        return export_aimd_frames(
+        result = export_aimd_frames(
             store,
             operation.options.model_dump(),
             paths.destination(operation.destination),
@@ -957,7 +996,16 @@ def _execute(operation, paths, store):
             retry_disagreement=retry_disagreement,
             event_page=(page.offset, page.limit) if page is not None else None,
             frame_page=(frame_page.offset, frame_page.limit) if frame_page is not None else None,
+            cache_selection=operation.cache_selection,
+            expected_evidence_sha256=operation.expected_evidence_sha256 if frame_page else None,
+            feedback_evidence=operation.feedback.model_dump(mode="json")
+            if operation.feedback
+            else None,
+            prior_event_manifests=prior_events,
         )
+        if result.get("selection_cache") == "materialized":
+            result["files_written"] = True
+        return result
     if isinstance(operation, Label):
         return aimd_dft_label_from_store(
             store,

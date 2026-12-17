@@ -1,6 +1,8 @@
 import hashlib
 import json
+import sqlite3
 from itertools import product
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -48,6 +50,58 @@ def _store(tmp_path, geometries, *, energies=None, steps=None, trajectory_id=Non
     receipt = ingest_aimd_trajectory(store, [spec])
     assert receipt["frame_count"] == count, receipt
     return store
+
+
+def test_select_page_cache_rolls_back_when_source_changes_during_materialization(
+    tmp_path, monkeypatch
+):
+    from chem_compute_md import aimd_sampling_export
+
+    store = _store(tmp_path, [[("H", [x, 0, 0])] for x in range(4)])
+    options = {"minimum_spacing_fs": 1, "per_stratum": 4}
+    source = tmp_path / "run-pos-1.xyz"
+    contents = source.read_bytes()
+    select = aimd_sampling_export._selection
+
+    def change_source(*args, **kwargs):
+        selected = select(*args, **kwargs)
+        source.write_bytes(contents + b"\n")
+        return selected
+
+    with monkeypatch.context() as patch:
+        patch.setattr(aimd_sampling_export, "_selection", change_source)
+        with pytest.raises(ValueError, match="source changed while reading"):
+            export_aimd_frames(
+                store, options, frame_page=(0, 1), cache_selection=True, check_source=Path
+            )
+    with sqlite3.connect(store) as database:
+        assert (
+            database.execute(
+                "SELECT name FROM sqlite_schema WHERE name='aimd_selection_cache'"
+            ).fetchone()
+            is None
+        )
+    source.write_bytes(contents)
+    first = export_aimd_frames(
+        store, options, frame_page=(0, 1), cache_selection=True, check_source=Path
+    )
+    for seed in range(1, 5):
+        export_aimd_frames(store, options | {"seed": seed}, frame_page=(0, 1), cache_selection=True)
+    with sqlite3.connect(store) as database:
+        assert (
+            database.execute(
+                "SELECT COUNT(*) FROM aimd_selection_cache WHERE ordinal=-1"
+            ).fetchone()[0]
+            == 4
+        )
+    outside_retention = export_aimd_frames(
+        store,
+        options,
+        frame_page=(0, 1),
+        expected_evidence_sha256=first["evidence_sha256"],
+    )
+    assert outside_retention["selection_cache"] == "uncached"
+    assert outside_retention["frames"] == first["frames"]
 
 
 def test_feedback_excludes_accepted_environments_and_reports_missing_retry(tmp_path):
