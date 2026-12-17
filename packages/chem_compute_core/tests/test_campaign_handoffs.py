@@ -521,3 +521,179 @@ def test_catmap_export_readback_is_data_only_and_digest_bound(tmp_path):
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def test_catmap_reference_comparison_matches_steady_coverage_and_flux(tmp_path):
+    from copy import deepcopy
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_open_kinetics import competition
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="catmap-data-export")
+    task = args["task"]
+    net = competition.__wrapped__()
+    for name in ("N2", "N2*"):
+        net["species"].pop(name)
+    net["initial"].pop("N2*")
+    net["steps"] = net["steps"][:1]
+    net.update(time_s=50.0, sample_times_s=[25.0, 50.0])
+    export = task["handoff"]["catmap_export"]
+    export.update(
+        temperature_k=300.0,
+        pressure_bar=2.0,
+        gas_partial_pressures_bar={"CO": 2.0},
+        species_names=["*", "CO*", "CO"],
+        coverage_species=["CO*"],
+        steps=[dict(id="tsC", reactants={"CO": 1, "*": 1}, products={"CO*": 1},
+                    forward_barrier_ev=0.76, reverse_barrier_ev=0.76, evidence="analytic")],
+    )
+    process = start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+                                  "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        listing = call_mcp_tool(process, "chem_compute_list_tools",
+            {"server": "chem-compute", "tool": tool, "detail": "full"}, 2)
+        assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
+        discovery = {"task": dict(task, handoff={"catmap_schema": "readback"})}
+        assert "comparison" in call_mcp_tool(process, tool, discovery, 3)[
+            "required_followups"
+        ][0]["properties"]
+        exported = call_mcp_tool(process, tool, args, 4)["required_followups"][0]
+        receipt = {k: exported[k] for k in ("payload", "payload_sha256")}
+        receipt["result"] = dict(
+            source_version="analytic_fixture", source_sha256="1" * 64,
+            points=[dict(descriptor=[-0.2], coverage={"CO*": 2 / 3},
+                         net_gas_flux_per_site_s={"CO": 0.0})],
+        )
+        receipt["comparison"] = dict(network=net, flux_tolerance_per_site_s=5e-8)
+        read = {"task": dict(task, handoff={"catmap_readback": receipt})}
+        verified = call_mcp_tool(process, tool, read, 5)["required_followups"][0]
+        row = verified["comparison"]
+        assert row["status"] == "compared" and row["flow_status"] == "within_tolerance"
+        assert row["coverage_external_minus_internal"]["CO*"] == pytest.approx(0, abs=1e-10)
+        wrong = deepcopy(verified["result"])
+        receipt["result"] = wrong
+        wrong["points"][0]["coverage"]["CO*"] = 0.1
+        failed = call_mcp_tool(process, tool, read, 6)["required_followups"][0]
+        assert failed["comparison"]["status"] == "external_steady_state_unresolved"
+        receipt["result"] = verified["result"]
+        net["species"]["CO"]["standard_pressure_bar"] = 2.0
+        failed = call_mcp_tool(process, tool, read, 7)["required_followups"][0]
+        assert failed["readback"]["evaluated_points"] == 1
+        assert failed["comparison"]["status"] == "condition_mismatch"
+        net["species"]["CO"]["standard_pressure_bar"] = 1.0
+        assert call_mcp_tool(process, tool, read, 8)["required_followups"][0] == verified
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_native_catmap_dissociative_adsorption_replay(tmp_path, monkeypatch):
+    """Run only the local, source-authored fixture when CatMAP is importable."""
+    import math
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from chem_compute_campaign.kinetics_inference_forward import digest
+
+    catmap = pytest.importorskip("catmap")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "fixture.mkm").write_text(
+        "rxn_expressions = ['2*_s + H2_g <-> H-H_s + *_s -> 2H_s']\n"
+        "surface_names = ['fixture']\n"
+        "descriptor_names = ['temperature', 'logPressure']\n"
+        "descriptor_ranges = [[300, 330], [-0.2, 0.2]]\n"
+        "resolution = 2\n"
+        "temperature = 300\n"
+        "species_definitions = {'H2_g': {'pressure': 1.0, 'concentration': 1.0}, "
+        "'s': {'site_names': ['111'], 'total': 1}}\n"
+        "input_file = 'energies.txt'\n"
+        "gas_thermo_mode = 'frozen_gas'\n"
+        "adsorbate_thermo_mode = 'frozen_adsorbate'\n"
+        "scaler = 'ThermodynamicScaler'\n"
+        "tolerance = 1e-13\n"
+    )
+    (tmp_path / "energies.txt").write_text(
+        "surface_name\tsite_name\tspecies_name\tformation_energy\tfrequencies\treference\n"
+        "None\tgas\tH2\t0.0\t[]\tfixture\n"
+        "fixture\t111\tH\t0.0\t[]\tfixture\n"
+        "fixture\t111\tH-H\t0.76\t[]\tfixture\n"
+    )
+    model = catmap.ReactionModel(setup_file="fixture.mkm")
+    model.output_variables = ["coverage", "turnover_frequency"]
+    model.run(recalculate=True)
+    coverage = {tuple(map(float, point)): float(values[0]) for point, values in model.coverage_map}
+    turnover = {
+        tuple(map(float, point)): float(values[0]) for point, values in model.turnover_frequency_map
+    }
+    assert len(coverage) == len(turnover) == 4
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="catmap-data-export")
+    task = args["task"]
+    process = start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+                                  "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        listing = call_mcp_tool(process, "chem_compute_list_tools",
+            {"server": "chem-compute", "tool": tool, "detail": "full"}, 2)
+        assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
+        for index, (point, fraction) in enumerate(sorted(coverage.items()), 3):
+            temperature, log_pressure = point
+            pressure = 10**log_pressure
+            assert fraction == pytest.approx(math.sqrt(pressure) / (1 + math.sqrt(pressure)))
+            species = {
+                name: dict(formula=formula, sites=sites, charge=0, g_ev=0.0,
+                           evidence="frozen synthetic formation energy", **boundary)
+                for name, formula, sites, boundary in (
+                    ("H2_g", "H2", {}, dict(pressure_bar=pressure, standard_pressure_bar=1.0)),
+                    ("H_s", "H", {"M": 1}, {}),
+                    ("s", "", {"M": 1}, {}),
+                )
+            }
+            context = dict(temperature_k=temperature, method_profile="frozen_fixture",
+                           reference_state="1 bar", unit="eV")
+            for row in species.values():
+                row.update(context)
+            step = dict(
+                id="dissociation", reactants={"H2_g": 1, "s": 2}, products={"H_s": 2},
+                forward_barrier_ev=0.76, reverse_barrier_ev=0.76, evidence="frozen fixture",
+            )
+            net = dict(
+                model="open", pools={"M": 1}, initial={"s": 1.0, "H_s": 0.0}, species=species,
+                steps=[dict(context, ts=step["id"], reactants=step["reactants"],
+                            products=step["products"], forward_barrier_ev=0.76, imaginary_modes=1,
+                            connectivity_evidence="synthetic dissociation")],
+                time_s=30.0, sample_times_s=[20.0, 30.0], residual_tolerance_s_inv=1e-8,
+            )
+            task["handoff"]["catmap_export"].update(
+                temperature_k=temperature, pressure_bar=pressure, gas_partial_pressures_bar={"H2_g": pressure},
+                descriptor_names=list(model.descriptor_names), descriptor_values=[list(point)],
+                barrier_reference_descriptor=list(point), species_names=list(species),
+                coverage_species=["H_s"], steps=[step],
+            )
+            reply = call_mcp_tool(process, tool, args, 2 * index)
+            assert reply["status"] == "ok", reply
+            export = reply["required_followups"][0]
+            points = [dict(descriptor=list(point), coverage={"H_s": fraction},
+                           net_gas_flux_per_site_s={"H2_g": turnover[point]})]
+            receipt = {k: export[k] for k in ("payload", "payload_sha256")}
+            receipt.update(
+                result=dict(source_version=catmap.__version__, source_sha256=digest(points), points=points),
+                comparison=dict(network=net, flux_tolerance_per_site_s=1e-7),
+            )
+            result = call_mcp_tool(process, tool,
+                {"task": dict(task, handoff={"catmap_readback": receipt})}, 2 * index + 1)
+            assert result["status"] == "ok", result
+            compared = result["required_followups"][0]["comparison"]
+            assert compared["status"] == "compared", compared
+            assert compared["flow_status"] == "within_tolerance"
+            assert compared["coverage_external_minus_internal"]["H_s"] == pytest.approx(0, abs=1e-9)
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

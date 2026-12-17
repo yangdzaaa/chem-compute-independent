@@ -1303,7 +1303,7 @@ def _bindings(prepared):
             reservoirs={
                 name: {
                     k: row[k]
-                    for k in ("activity", "pressure_bar", "standard_pressure_bar")
+                    for k in ("activity", "pressure_bar", "standard_pressure_bar", "ideal_solution")
                     if k in row
                 }
                 for name, row in item.network["species"].items()

@@ -369,7 +369,7 @@ def potential_protocol(data, solve):
                 for name, row in film.items()
             }
         receipts.append(dict(start_s=start, end_s=end, **evidence, prediction=result))
-    return dict(
+    result = dict(
         type="open_potential_protocol",
         kind="prediction",
         time_s=elapsed,
@@ -381,6 +381,27 @@ def potential_protocol(data, solve):
             for name in receipts[0]["prediction"]["yield_per_site"]
         },
     )
+    if film:
+        result["film_inventory"] = {}
+        for name, first in receipts[0]["prediction"]["film_boundary"].items():
+            last = receipts[-1]["prediction"]["film_boundary"][name]
+            start_inventory = first["initial_activity"] * first["amount_per_site_per_activity"]
+            final_inventory = last["inventory_per_site"]
+            bulk = math.fsum(
+                row["prediction"]["film_boundary"][name]["integrated_bulk_influx_per_site"]
+                for row in receipts
+            )
+            surface_exchange = result["yield_per_site"][name]
+            result["film_inventory"][name] = dict(
+                initial_inventory_per_site=start_inventory,
+                final_inventory_per_site=final_inventory,
+                integrated_bulk_influx_per_site=bulk,
+                reaction_exchange_per_site=surface_exchange,
+                closure_error_per_site=math.fsum(
+                    (final_inventory, -start_inventory, -bulk, -surface_exchange)
+                ),
+            )
+    return result
 
 
 class Review(Input):
