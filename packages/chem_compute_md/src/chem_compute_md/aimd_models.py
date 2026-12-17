@@ -619,9 +619,9 @@ class SelectionOptions(SamplingWindow):
         default=False,
         description="Give before, observation and after their own sampling strata.",
     )
-    static_geometry_format: Literal["vasp", "cp2k"] | None = Field(
+    static_geometry_format: Literal["vasp", "cp2k", "qe"] | None = Field(
         default=None,
-        description="Additionally publish engine-ready static geometry with the selected frames.",
+        description="Also publish VASP POSCAR, CP2K Cartesian XYZ, or QE explicit-cell geometry cards.",
     )
     event_clip_max_frames: int | None = Field(
         default=None,

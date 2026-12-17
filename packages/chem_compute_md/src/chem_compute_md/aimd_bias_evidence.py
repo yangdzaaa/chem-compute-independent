@@ -14,10 +14,12 @@ from scipy.integrate import cumulative_trapezoid
 
 from .aimd_models import BlueMoon, Umbrella
 from .aimd_sampling_events import pair_geometry
-from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
+from .aimd_trajectory import _fingerprint, trajectory_metadata, trajectory_snapshot
+from .trajectory_sources import _colvar_segment
 
 _HEADER = ["step", "time_fs", "cv"]
 _MAX_ROWS = 4096
+_MAX_BYTES = 1024 * 1024
 _ENERGY_FACTORS = {
     "kJ/mol": 1.0,
     "eV": units.mol / units.kJ,
@@ -27,8 +29,8 @@ _ENERGY_FACTORS = {
 
 def _read_bias(path, digest, method, window):
     with path.open("rb") as stream:
-        contents = stream.read(1024 * 1024 + 1)
-    if len(contents) > 1024 * 1024 or hashlib.sha256(contents).hexdigest() != digest:
+        contents = stream.read(_MAX_BYTES + 1)
+    if len(contents) > _MAX_BYTES or hashlib.sha256(contents).hexdigest() != digest:
         raise ValueError("bias evidence hash or byte budget mismatch")
     columns = {
         "blue_moon": ["lambda", "metric_weight", "metric_correction"],
@@ -50,6 +52,25 @@ def _read_bias(path, digest, method, window):
         previous_step, previous_time = step, values[0]
         if window[0] <= step <= window[1]:
             yield step, values
+
+
+def _read_colvar(path, digest, colvar, window):
+    stamp = _fingerprint(path)
+    if stamp[2] > _MAX_BYTES:
+        raise ValueError("bias evidence hash or byte budget mismatch")
+    columns = ["time", colvar.cv_field, colvar.rbias_field]
+    rows, observed_hash = _colvar_segment({"time_unit": colvar.time_unit}, path, columns)
+    if observed_hash != digest or _fingerprint(path) != stamp:
+        raise ValueError("COLVAR hash mismatch or source changed during read")
+    if len(rows) > _MAX_ROWS:
+        raise ValueError("bias evidence exceeds 4096 rows")
+    for ordinal, (time_ps, cv, rbias) in enumerate(rows):
+        step = colvar.first_step + ordinal * colvar.step_interval
+        time_fs = float(time_ps) * 1000 + colvar.time_offset_fs
+        if step > 2**63 - 1 or not math.isfinite(time_fs):
+            raise ValueError("COLVAR time or derived step exceeds the supported range")
+        if window[0] <= step <= window[1]:
+            yield step, (time_fs, float(cv), float(rbias))
 
 
 def _observation(connection, metadata, options, step, values):
@@ -85,19 +106,26 @@ def _observation(connection, metadata, options, step, values):
     return terms, frame["segment"]
 
 
-def aimd_bias_evidence(store, path, digest, options, *, check_source):
+def aimd_bias_evidence(store, path, digest, options, *, check_source, colvar=None):
     """Audit supplied bias terms and emit inputs accepted by the existing PMF tool."""
     with trajectory_snapshot(store, check_source=check_source, recheck_sources=True) as connection:
-        return _bias_statistics(connection, trajectory_metadata(connection, extent=False), path, digest, options)
+        return _bias_statistics(
+            connection, trajectory_metadata(connection, extent=False), path, digest, options, colvar=colvar
+        )
 
 
-def _bias_statistics(connection, metadata, path, digest, options):
+def _bias_statistics(connection, metadata, path, digest, options, *, colvar=None):
     method = options.method
     factor = _ENERGY_FACTORS[options.energy_unit]
     rows = []
     observed_segments = set()
     previous_step = None
-    for step, values in _read_bias(path, digest, method, options.sql_args()):
+    window = options.sql_args()
+    observations = (
+        _read_colvar(path, digest, colvar, window)
+        if colvar is not None else _read_bias(path, digest, method, window)
+    )
+    for step, values in observations:
         terms, segment = _observation(connection, metadata, options, step, values)
         observed_segments.add(segment)
         if (
@@ -129,9 +157,11 @@ def _bias_statistics(connection, metadata, path, digest, options):
                     f"umbrella bias disagrees with the declared harmonic window at step {step}"
                 )
             rows.append((time, cv))
-        else:
+        elif colvar is None:
             bias, offset = terms
             rows.append((time, cv, (bias - offset) * factor))
+        else:
+            rows.append((time, cv, terms[0] * factor))
     if len(rows) < 2:
         raise ValueError("bias evidence requires at least two aligned observations")
     if not np.isfinite(rows).all():
@@ -143,7 +173,7 @@ def _bias_statistics(connection, metadata, path, digest, options):
             "bias evidence requires uniform observation cadence for equal-frame weighting"
         )
     result = dict(
-        evidence_kind="caller_normalized_bias_terms",
+        evidence_kind="plumed_colvar_rbias" if colvar is not None else "caller_normalized_bias_terms",
         path=str(path),
         sha256=digest,
         observations=len(rows),
@@ -161,6 +191,8 @@ def _bias_statistics(connection, metadata, path, digest, options):
         observed_segment_indices=sorted(observed_segments),
         atom_order_sha256=_digest([metadata["symbols"], metadata["pbc"]]),
     )
+    if colvar is not None:
+        result["colvar"] = colvar.model_dump(mode="json")
     if isinstance(method, BlueMoon):
         data = np.asarray(rows)
         weight = data[:, 2] / data[:, 2].max()

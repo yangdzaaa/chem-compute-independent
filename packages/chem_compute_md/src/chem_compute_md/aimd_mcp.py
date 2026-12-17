@@ -73,6 +73,10 @@ class EngineRunInspection(BaseModel):
     engine: Literal["cp2k", "qe"]
     input_path: PathText
     output_path: PathText | None = None
+    log_mode: Literal["excerpt", "full"] = Field(
+        default="excerpt",
+        description="Read the first and last 256 KiB, or stream and hash a stable stdout in full.",
+    )
     artifacts: dict[PathText, PathText] = Field(
         default_factory=dict,
         max_length=32,
@@ -130,12 +134,38 @@ class Analyze(Request):
     detail: WireDetail = "summary"
 
 
+class BiasColvar(BaseModel):
+    model_config = Request.model_config
+
+    cv_field: str = Field(min_length=1, max_length=128, pattern=r"^[^\s]+$")
+    rbias_field: str = Field(min_length=1, max_length=128, pattern=r"^(?:[^\s]+\.)?rbias$")
+    time_unit: Literal["fs", "ps", "ns"]
+    first_step: Step = Field(description="Global trajectory step of the first COLVAR row.")
+    step_interval: int = Field(ge=1, le=2**63 - 1, description="Global step increment per COLVAR row.")
+    time_offset_fs: float = Field(default=0, description="Add to COLVAR time after conversion to fs.")
+
+    @model_validator(mode="after")
+    def distinct_columns(self) -> BiasColvar:
+        if self.cv_field in {"time", self.rbias_field}:
+            raise ValueError("COLVAR time, CV and rbias fields must be distinct")
+        return self
+
+
 class BiasEvidence(Request):
     operation: Literal["bias_evidence"]
     observation_path: PathText
     observation_sha256: Digest
     options: BiasOptions
+    colvar: BiasColvar | None = Field(
+        default=None, description="Read native PLUMED COLVAR rbias for well-tempered metadynamics."
+    )
     detail: WireDetail = "summary"
+
+    @model_validator(mode="after")
+    def colvar_method(self) -> BiasEvidence:
+        if self.colvar is not None and self.options.method.kind != "well_tempered_metadynamics":
+            raise ValueError("native COLVAR rbias requires well_tempered_metadynamics")
+        return self
 
 
 class BlueMoonWindow(Request):
@@ -905,6 +935,7 @@ def _execute(operation, paths, store):
             paths.file(operation.output_path) if operation.output_path is not None else None,
             {name: paths.file(path) for name, path in operation.artifacts.items()},
             operation.expected_version,
+            log_mode=operation.log_mode,
         )
 
     if isinstance(operation, RingPolymer):
@@ -1017,6 +1048,7 @@ def _execute(operation, paths, store):
             operation.observation_sha256,
             operation.options,
             check_source=paths.file,
+            colvar=operation.colvar,
         )
     if isinstance(operation, Displacement):
         from .aimd_displacement import analyze_aimd_displacement

@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from copy import deepcopy
 
 import pytest
 from ase import units
@@ -72,6 +73,69 @@ def test_blue_moon_integration_checks_window_sources_and_units(tmp_path):
             assert all(item["metric_weight_ess"] == pytest.approx(16 / 6) for item in profile["windows"])
             assert len({item["evidence_sha256"] for item in profile["windows"]}) == 2
             assert profile == _ok(await _example(client, example))
+
+    asyncio.run(run())
+
+
+def test_plumed_rbias_save_grid_failure_and_pmf_handoff(tmp_path):
+    project = tmp_path.resolve()
+    sample = skill_example("chem-md-real-compute-runbook", TOOL, case="plumed-rbias-evidence")
+    sample["project_root"] = str(project)
+    request = sample["request"]
+    (project / "pos.xyz").write_text(
+        "".join(f"2\ni={step}, time={step}, E=-2\nO 7.5 0 0\nH 0.5 0 0\n" for step in range(5))
+    )
+    (project / "run.out").write_text(
+        "".join(
+            " *** SCF run converged ***\n ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -2\n"
+            f" MD| Step number {step}\n MD| Time [fs] {step}\n MD| Potential energy [hartree] -2\n"
+            for step in range(5)
+        )
+    )
+    path = project / "COLVAR"
+    header = "#! FIELDS time metad.bias distance metad.rbias\n"
+    body = header + "0.000 5 0.1 2\n0.002 8 0.1 2\n0.004 9 0.1 2\n"
+
+    def update(content):
+        path.write_text(content)
+        request["observation_sha256"] = hashlib.sha256(content.encode()).hexdigest()
+
+    async def run():
+        async with _router(project) as client:
+            schemas = await _discover(client)
+            assert schemas[TOOL]["$defs"]["BiasColvar"]["properties"]["time_unit"]["enum"] == [
+                "fs", "ps", "ns"
+            ]
+            _ok(await _call(
+                client, project, "ingest", store_path=request["store_path"], execute=True,
+                segments=[dict(
+                    format="cp2k_xyz", path="pos.xyz", log_path="run.out", expected_last_step=4,
+                    fixed_cell_angstrom=[[8, 0, 0], [0, 8, 0], [0, 0, 8]], time_offset_fs=100,
+                )],
+            ))
+            update(body)
+            wrong = deepcopy(sample)
+            wrong["request"]["colvar"]["step_interval"] = 1
+            assert "step/time is not aligned" in (await _example(client, wrong))["result"]["message"]
+            wrong["request"]["colvar"]["rbias_field"] = "metad.bias"
+            assert (await _example(client, wrong))["status"] in {"blocked", "error"}
+            update(body.replace("0.004 9 0.1 2", "0.004 9 0.1"))
+            assert "incomplete record" in (await _example(client, sample))["result"]["message"]
+            update(body)
+            aligned = _ok(await _example(client, sample))
+            assert aligned["evidence_kind"] == "plumed_colvar_rbias"
+            assert aligned["observed_time_fs"] == [100, 104]
+            assert aligned["metadynamics"]["rbias_kj_mol"] == [2, 2, 2]
+            pmf = await client.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-analysis", tool="md_analysis_bias", arguments=dict(
+                    edges=[0.05, 0.11, 0.15], temperature_k=300, cv_unit="nm",
+                    metadynamics=aligned["metadynamics"],
+                )),
+            )
+            assert _ok(pmf.structuredContent)["weight_ess"] == pytest.approx(3)
+            path.write_text(body.replace("0.004 9 0.1 2", "0.004 9 0.1 3"))
+            assert "COLVAR hash mismatch" in (await _example(client, sample))["result"]["message"]
 
     asyncio.run(run())
 

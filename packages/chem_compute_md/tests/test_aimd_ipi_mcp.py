@@ -74,7 +74,18 @@ def test_ipi_centroid_mixed_units_truncated_tail_and_complete_readback(tmp_path)
             frames = read(project / "centroids/centroids.extxyz", index=":")
             assert [frame.info["aimd_time_fs"] for frame in frames] == [0, 1, 2, 3]
             assert [frame.positions[0, 0] for frame in frames] == pytest.approx([10, 1.5, 1.5, 2], abs=2e-5)
+            request["destination"] = None
+            request["options"]["first_step"] = 3
+            request["options"]["last_step"] = 3
+            payload["execute"] = False
+            windowed = _ok(await _example(client, payload))
+            assert windowed["frame_count"] == 1
+            assert windowed["first"]["step"] == 3
+            assert windowed["decoded_bead_frames"] == [1, 1]
+            assert windowed["source_artifacts"] == result["source_artifacts"]
             assert all(frame.calc is None for frame in frames)
+            request["destination"] = "centroids"
+            payload["execute"] = True
             assert (await _example(client, payload))["result"]["blockers"] == ["destination_already_exists"]
 
     asyncio.run(run())
@@ -154,5 +165,33 @@ def test_ipi_centroid_uses_ase_minimum_image_for_triclinic_boundary(tmp_path):
             centroid = read(project / "triclinic-centroid/centroids.extxyz")
             # Four consecutive images are 0.95, 1.00, 1.05 and 0.98 times b.
             assert centroid.positions[0] == pytest.approx(0.995 * cell[1], abs=2e-5)
+
+    asyncio.run(run())
+
+
+def test_ipi_long_stream_decodes_only_the_requested_centroid_window(tmp_path):
+    project = tmp_path.resolve()
+    bead_paths = [project / f"long-{bead}.xyz" for bead in range(2)]
+    frame_count = 2000
+    for bead, path in enumerate(bead_paths):
+        path.write_text("".join(_bead(step, bead, 1 + bead) for step in range(frame_count)))
+    payload = skill_example("chem-md-real-compute-runbook", TOOL, case="ipi-centroid")
+    payload["project_root"] = str(project)
+    payload["request"]["bead_paths"] = [path.name for path in bead_paths]
+    payload["request"]["options"].update(
+        first_saved_step=0, first_time_fs=0, timestep_fs=0.5, first_step=1998, last_step=1998,
+        save_stride=1, max_link_distance_angstrom=2,
+    )
+
+    async def run():
+        async with _router(project) as client:
+            await _discover(client)
+            reply = await _example(client, payload)
+            assert reply["status"] == "ok", reply["result"]["error"]["message"]
+            result = _ok(reply)
+            assert result["frame_count"] == 1
+            assert result["first"]["step"] == 1998
+            assert result["decoded_bead_frames"] == [1, 1]
+            assert result["units"] == {"positions": "angstrom", "cell": "angstrom", "time": "fs"}
 
     asyncio.run(run())

@@ -97,10 +97,11 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
     native = prefix + _RESULTS + "\n JOB DONE.\n"
     (project / "md.pwi").write_text(_INPUT.replace("MODE", "md"))
     (project / "md.pwo").write_text(prefix)
-    (project / "label.pwi").write_text(_INPUT.replace("MODE", "scf"))
     (project / "label.pwo").write_text(_HEADER + _RESULTS + "\n JOB DONE.\n")
     sample = skill_example("chem-md-real-compute-runbook", TOOL, case="pwscf-replay")
     sample["project_root"] = str(project)
+    static = skill_example("chem-md-real-compute-runbook", TOOL, case="qe-static-geometry")
+    static["project_root"] = str(project)
 
     async def run():
         async with _router(project) as client:
@@ -108,6 +109,7 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
             assert (
                 "qe_pw_output" in schemas[TOOL]["$defs"]["Segment"]["properties"]["format"]["enum"]
             )
+            assert "colvar" in schemas[TOOL]["$defs"]["BiasEvidence"]["properties"]
             rejected = await _example(client, sample)
             assert rejected["result"]["error"]["code"] == "qe_output_unusable"
             assert "JOB DONE" in rejected["result"]["error"]["message"]
@@ -127,20 +129,19 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
             assert a["stress_ev_per_angstrom3"] == pytest.approx(
                 [-x * 1e-6 * u.Ry / u.Bohr**3 for x in (10, 30, 20, 3, 2, 1)]
             )
-            chosen = _ok(
-                await _call(
-                    client,
-                    project,
-                    "select",
-                    store_path="qe.db",
-                    execute=True,
-                    destination="selected",
-                    options=dict(
-                        first_step=0, last_step=0, minimum_spacing_fs=1, converged_only=True
-                    ),
-                )
-            )
+            chosen = _ok(await _example(client, static))
             frame = chosen["frames"][0]
+            geometry = frame["static_geometry"]
+            assert geometry["required_run_type"] == "calculation='scf', ibrav=0"
+            assert geometry["atom_order"] == "same_as_selection"
+            cards = (project / "selected" / geometry["filename"]).read_bytes()
+            assert chosen["file_sha256"][geometry["filename"]] == hashlib.sha256(cards).hexdigest()
+            control = _INPUT.split("CELL_PARAMETERS", 1)[0].replace("MODE", "scf")
+            label_input = control + cards.decode() + "K_POINTS gamma\n"
+            (project / "label.pwi").write_text(label_input)
+            ase_frame = read(StringIO(label_input), format="espresso-in")
+            assert ase_frame.get_chemical_symbols() == a["symbols"]
+            assert ase_frame.positions.tolist() == a["positions_angstrom"]
             spec = dict(
                 format="qe_pw_output",
                 path="label.pwo",
@@ -200,13 +201,13 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
             ]
             assert not list((project / "rejected-training").glob("*.extxyz"))
             binding = grounded["mlp_bindings"][frame["filename"]]
-            read = labeled_frames_from_extxyz(
+            labels_read = labeled_frames_from_extxyz(
                 (project / "training" / frame["filename"]).read_text(),
                 binding["source"]["source_sha256"],
                 [binding],
             )
-            assert read[0]["trajectory_id"] == "qe-test"
-            assert read[0]["source"]["evidence_kind"] == "synthetic"
+            assert labels_read[0]["trajectory_id"] == "qe-test"
+            assert labels_read[0]["source"]["evidence_kind"] == "synthetic"
             assert grounded["label_stores_read"] == 1
             feedback = dict(
                 selection_manifest_path="selected/manifest.json",

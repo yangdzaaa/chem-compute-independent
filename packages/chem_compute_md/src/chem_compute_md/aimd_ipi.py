@@ -22,6 +22,7 @@ _TITLE = re.compile(
 )
 _LENGTH = {"angstrom": 1.0, "atomic_unit": units.Bohr, "bohr": units.Bohr}
 _MAX_FRAME_ATOMS = 50_000
+_MAX_FRAME_BYTES = 512 * 1024
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,22 @@ class BeadFrame:
     positions: np.ndarray
 
 
-def _frames(handle, path, bead, bead_count, incomplete_tails):
+def _coordinate_rows(handle, count):
+    lines, byte_count = [], 0
+    for _ in range(count):
+        row = handle.readline()
+        if not row.endswith("\n"):
+            raise EOFError("incomplete i-PI coordinate row")
+        byte_count += len(row.encode("utf-8"))
+        if byte_count > _MAX_FRAME_BYTES:
+            raise ValueError("i-PI coordinate frame exceeds the 512 KiB safety budget")
+        lines.append(row)
+    yield from lines
+
+
+def _frames(handle, path, bead, bead_count, incomplete_tails, window, grid, decoded):
+    lower, upper = window
+    anchor, stride = grid
     previous = -1
     while size := handle.readline():
         try:
@@ -49,6 +65,15 @@ def _frames(handle, path, bead, bead_count, incomplete_tails):
             step, recorded_bead = int(raw_step), int(raw_bead)
             if recorded_bead != bead or step <= previous or step > 2**63 - 1:
                 raise ValueError("i-PI bead identity or monotone step order disagrees with the manifest")
+            if step > upper:
+                return
+            if step < anchor or (step - anchor) % stride:
+                raise ValueError("i-PI step disagrees with the declared save grid")
+            previous = step
+            if step < lower:
+                for _ in _coordinate_rows(handle, count):
+                    pass
+                continue
             lengths = list(map(float, cell.split()))
             if (
                 len(lengths) != 6 or not all(math.isfinite(value) for value in lengths)
@@ -61,10 +86,7 @@ def _frames(handle, path, bead, bead_count, incomplete_tails):
             lengths[:3] = [value * _LENGTH[cell_unit] for value in lengths[:3]]
             lattice = Cell.fromcellpar(lengths).array
             positions, symbols = [], []
-            for _ in range(count):
-                line = handle.readline()
-                if not line.endswith("\n"):
-                    raise EOFError("incomplete i-PI coordinate row")
+            for line in _coordinate_rows(handle, count):
                 symbol, x, y, z = line.split()
                 if symbol not in atomic_numbers or symbol == "X":
                     raise ValueError("invalid i-PI element label")
@@ -78,8 +100,8 @@ def _frames(handle, path, bead, bead_count, incomplete_tails):
             return
         except (ValueError, AssertionError, np.linalg.LinAlgError) as exc:
             raise TrajectorySourceError("ipi_invalid_bead_frame", str(exc), path=path) from exc
+        decoded[bead] += 1
         yield BeadFrame(step, tuple(symbols), lattice, xyz)
-        previous = step
 
 
 def _centroid(beads, options):
@@ -122,10 +144,14 @@ def centroid_trajectory(paths, options, destination):
     atoms_written = 0
     lower, upper = options.sql_args()
     anchor, stride = options.first_saved_step, options.save_stride
+    decoded = [0] * len(paths)
     next_step = anchor + max(0, (lower - anchor + stride - 1) // stride) * stride
     with ExitStack() as stack:
         streams = [
-            _frames(stack.enter_context(path.open()), path, bead, len(paths), incomplete_tails)
+            _frames(
+                stack.enter_context(path.open()), path, bead, len(paths), incomplete_tails,
+                (lower, upper), (anchor, stride), decoded,
+            )
             for bead, path in enumerate(paths)
         ]
         heads = [next(stream, None) for stream in streams]
@@ -133,41 +159,36 @@ def centroid_trajectory(paths, options, destination):
         symbols = None
         while any(head is not None for head in heads):
             step = min(head.step for head in heads if head is not None)
-            if step > upper:
-                break
             present = [i for i, head in enumerate(heads) if head is not None and head.step == step]
-            if step < anchor or (step - anchor) % stride:
-                raise ValueError("i-PI step disagrees with the declared save grid")
-            if step >= lower:
-                if step > next_step:
-                    rejected["all_beads_missing"] += (step - next_step) // stride
-                next_step = step + stride
-                if len(present) == len(paths):
-                    centroid, reason = _centroid(heads, options)
-                    if symbols is not None and heads[0].symbols != symbols:
-                        reason = "trajectory_atom_order_changed"
-                    if reason is None:
-                        symbols = heads[0].symbols
-                        atoms_written += len(symbols)
-                        if atoms_written > _MAX_FRAME_ATOMS or len(observed) >= options.max_frames:
-                            raise ValueError("centroid geometry budget exceeded; narrow the requested step window")
-                        time = options.first_time_fs + (step - anchor) * options.timestep_fs
-                        if not math.isfinite(time) or (observed and time <= observed[-1]["time_fs"]):
-                            raise ValueError("i-PI timestep does not give finite, distinct frame times")
-                        if not np.isfinite(centroid).all():
-                            raise ValueError("nonfinite i-PI centroid")
-                        if destination is not None:
-                            frames.append(
-                                Atoms(symbols, positions=centroid, cell=heads[0].cell, pbc=options.pbc,
-                                      info=dict(aimd_step=step, aimd_time_fs=time))
-                            )
-                        observed.append(dict(step=step, time_fs=time))
-                    else:
-                        rejected[reason] += 1
+            if step > next_step:
+                rejected["all_beads_missing"] += (step - next_step) // stride
+            next_step = step + stride
+            if len(present) == len(paths):
+                centroid, reason = _centroid(heads, options)
+                if symbols is not None and heads[0].symbols != symbols:
+                    reason = "trajectory_atom_order_changed"
+                if reason is None:
+                    symbols = heads[0].symbols
+                    atoms_written += len(symbols)
+                    if atoms_written > _MAX_FRAME_ATOMS or len(observed) >= options.max_frames:
+                        raise ValueError("centroid geometry budget exceeded; narrow the requested step window")
+                    time = options.first_time_fs + (step - anchor) * options.timestep_fs
+                    if not math.isfinite(time) or (observed and time <= observed[-1]["time_fs"]):
+                        raise ValueError("i-PI timestep does not give finite, distinct frame times")
+                    if not np.isfinite(centroid).all():
+                        raise ValueError("nonfinite i-PI centroid")
+                    if destination is not None:
+                        frames.append(
+                            Atoms(symbols, positions=centroid, cell=heads[0].cell, pbc=options.pbc,
+                                  info=dict(aimd_step=step, aimd_time_fs=time))
+                        )
+                    observed.append(dict(step=step, time_fs=time))
                 else:
-                    rejected["missing_beads"] += 1
-                    if len(missing) < 32:
-                        missing.append(dict(step=step, bead_indices=sorted(set(range(len(paths))) - set(present))))
+                    rejected[reason] += 1
+            else:
+                rejected["missing_beads"] += 1
+                if len(missing) < 32:
+                    missing.append(dict(step=step, bead_indices=sorted(set(range(len(paths))) - set(present))))
             for bead in present:
                 heads[bead] = next(streams[bead], None)
         if options.last_step is not None and next_step <= upper:
@@ -183,6 +204,7 @@ def centroid_trajectory(paths, options, destination):
         rejected_steps=dict(rejected),
         missing_examples=missing,
         truncated_bead_tails=incomplete_tails,
+        decoded_bead_frames=decoded,
         centroid_basis="minimum_image_closed_ring" if options.max_link_distance_angstrom is not None else "caller_declared_unwrapped_beads",
         source_artifacts=[item[0] for item in receipts],
         units={"positions": "angstrom", "cell": "angstrom", "time": "fs"},

@@ -26,7 +26,7 @@ def test_qe_inspection_bounded_tail_and_staged_pseudo_recovery(tmp_path):
         "     /recorded/pseudos/O.upf\n"
         "     PseudoPot. # 2 for H read from file: /recorded/pseudos/H.upf\n"
     )
-    prefix = start + "     iterative diagonalization\n" * 18000
+    prefix = start + "     iterative diagonalization\n" * 180000
     output.write_text(prefix + "     Entering Dynamics: iteration = 17\n     JOB DONE.")
     payload = skill_example("chem-md-real-compute-runbook", TOOL, case="inspect-qe-run")
     payload["project_root"] = str(project)
@@ -35,7 +35,10 @@ def test_qe_inspection_bounded_tail_and_staged_pseudo_recovery(tmp_path):
     async def run():
         async with _router(project) as client:
             schemas = await _discover(client)
-            assert schemas[TOOL]["$defs"]["EngineRunInspection"]["properties"]["engine"]["enum"] == ["cp2k", "qe"]
+            properties = schemas[TOOL]["$defs"]["EngineRunInspection"]["properties"]
+            assert properties["engine"]["enum"] == ["cp2k", "qe"]
+            assert properties["log_mode"]["default"] == "excerpt"
+            assert properties["log_mode"]["enum"] == ["excerpt", "full"]
             artifacts = request.pop("artifacts")
             missing = (await _example(client, payload))["result"]
             assert missing["blockers"] == [
@@ -59,6 +62,27 @@ def test_qe_inspection_bounded_tail_and_staged_pseudo_recovery(tmp_path):
             assert not excerpt["files_written"]
             assert excerpt["log"]["exit_code"] is None
 
+            request["log_mode"] = "full"
+            split = len(prefix) // 2
+            split = prefix.index("\n", split) + 1
+            fatal = prefix[:split] + "Error in routine electrons:\n" + prefix[split:]
+            output.write_text(fatal + "     JOB DONE.\n")
+            rejected = (await _example(client, payload))["result"]
+            assert rejected["blockers"] == ["engine_log_error_seen"]
+            assert rejected["log"]["state"] == "error_seen"
+            assert rejected["log"]["whole_file_sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
+            duplicate = "     PseudoPot. # 1 for O read from file: /wrong/O-v2.upf\n"
+            output.write_text(prefix[:split] + duplicate + prefix[split:] + "     JOB DONE.\n")
+            rejected = (await _example(client, payload))["result"]
+            assert rejected["blockers"] == ["qe_input_output_pseudopotential_name_conflict"]
+            assert rejected["log"]["conflicting_pseudopotential_labels"] == ["O"]
+            output.write_text(prefix + "     Entering Dynamics: iteration = 17\n     JOB DONE.\n")
+            checked = _ok(await _example(client, payload))
+            assert checked["log"]["last_reported_tail_step"] == 17
+            assert checked["log"]["bytes_read"] == checked["log"]["file_bytes"]
+            assert checked["log"]["state"] == "termination_seen"
+
+            request.pop("log_mode")
             output.write_text(start + "     JOB DONE.\n")
             checked = _ok(await _example(client, payload))
             assert checked["log"]["state"] == "termination_seen"
@@ -87,7 +111,7 @@ def test_cp2k_restart_dependency_and_version_are_explicit(tmp_path):
     (project / "potential").write_text("constructed potential bytes\n")
     stdout = project / "run.out"
     head = " CP2K| version string: CP2K version 2025.1\n GLOBAL| Run type MD\n"
-    stdout.write_text(head + " MD| Step number 12\n [ABORT]\n")
+    stdout.write_text(head + " MD| Step number 12\n [ABORT]\n PROGRAM ENDED AT 00:00\n")
     args = dict(
         engine="cp2k", input_path="run.inp", output_path="run.out", expected_version="2025.1",
         artifacts={"md-1.restart": "restart", "GTH_POTENTIALS": "potential"},
