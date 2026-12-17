@@ -280,6 +280,11 @@ def cantera_surface_transient(data):
             raise ValueError(f"cantera_surface_steady_solver_failed:{exc}") from exc
     final_rates = _rates(surface, gas)
     final = dict(zip(surface.species_names, surface.coverages.tolist(), strict=True))
+    gas_driven_flux = {
+        name: value
+        for name, value in final_rates["gas_species_net_production"].items()
+        if abs(value) > max(np.finfo(float).eps, config.steady_tolerance_s_inv * surface.site_density)
+    }
     return {
         "type": "cantera_surface_transient",
         "kind": "prediction",
@@ -319,6 +324,15 @@ def cantera_surface_transient(data):
             {name: surface.kinetics_species_index(name) for name in config.selectivity_products},
         ),
         "selectivity_basis": "molar_net_interface_gas_production",
+        "non_equilibrium": {
+            "status": "reservoir_driven" if gas_driven_flux else "net_flux_unresolved",
+            "gas_net_interface_fluxes": gas_driven_flux,
+            "interpretation": (
+                "fixed gas reservoirs drive an open surface network"
+                if gas_driven_flux
+                else "no gas-phase net interface production resolved at the requested scale"
+            ),
+        },
         "steady": {
             "requested": config.steady_state,
             "status": (

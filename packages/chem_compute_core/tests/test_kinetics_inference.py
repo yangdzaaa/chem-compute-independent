@@ -1364,7 +1364,9 @@ def test_native_cantera_mapped_fit_and_held_out_validation(problem, tmp_path):
             results[-1]["endpoint"]["reservoir_production_per_site_s"], abs=5e-9
         )
         batch = skill_example("chem-reaction-kinetics", tool, case="cantera-compare-conditions")
-        compare = batch["task"]["handoff"]["cantera_compare"]
+        batch["task"].update(task_id="cantera-compare", gate_status="PASS")
+        compare = {"detail": "summary", "conditions": []}
+        batch["task"]["handoff"] = {"cantera_compare": compare}
         missing_pressure = deepcopy(mapped)
         missing_pressure["network"]["species"]["A"].pop("pressure_bar")
         missing_pressure["network"]["species"]["A"].pop("standard_pressure_bar")

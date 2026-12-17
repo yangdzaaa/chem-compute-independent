@@ -195,6 +195,19 @@ def catmap_readback(data):
             evaluated_points=len(seen),
             missing_points=len(expected - seen),
         )
+        fluxes = [
+            value
+            for row in receipt.result.points
+            if row.net_gas_flux_per_site_s is not None
+            for value in row.net_gas_flux_per_site_s.values()
+        ]
+        canonical["readback"]["non_equilibrium"] = {
+            "status": "reservoir_driven" if any(abs(value) > 1e-14 for value in fluxes)
+            else "net_flux_unresolved",
+            "positive_flux_points": sum(value > 1e-14 for value in fluxes),
+            "negative_flux_points": sum(value < -1e-14 for value in fluxes),
+            "flux_unit": "per_reference_site_s",
+        }
     if receipt.comparison is not None:
         point = (
             next(
