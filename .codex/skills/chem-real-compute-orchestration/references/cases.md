@@ -10,6 +10,10 @@
 
 把共享洁净基底和一次性模型加载保留为独立的任务系统，设置 `cost_only=true` 使其仍计入资源统计和工作流费用。候选资格指标的分母仅包含候选系统。使用 `paired.overhead_system_ids` 引用这些系统，按 `shared` 或 A/B/C 归属，同一系统只引用一次。共享费用尚未摊给各层时，配对报告保留资源差值并暂缓给出工作流优先建议。需要端到端成本时，为各方案分别列出 `efficiency.workflows[].stages`，每个方案内共享步骤只列一次。以报告的 DFT CPU·h、MLIP CPU·h、GPU·h、模型加载秒及明确币种的费用为单位。
 
+`overhead_allocation` 可为每个 overhead 组提供实际受益权重。报告同时给出 `none`、`equal` 和 `usage` 三种敏感性方案。每种方案均保留来源上下界、每臂分配和守恒标记。未闭合的来源只给出下界，缺少任一受益方的 usage 权重会继续阻止优先级判定。权重是比例，不是额外资源，所有分摊下界和完整上界都必须回到原始账单。
+
+none, equal, and usage allocation are exercised by the paired-retry-overhead MCP case. Set overhead_allocation.shared.usage to {A:1,B:2,C:1} to report arm shares and bill conservation. Omitting a beneficiary keeps the unallocated lower bound, makes the upper bound unknown, and sets conserved=false.
+
 ML 选样回填使用 `mlip_compare_model_agreement` 的原始 `paired` 与 `paired_sha256`。传入更新过的、通过设计哈希复核的筛选回执，再与已有的 DFT 尝试回执配对。按 `screen_sha256` 读去重后的 `paired.screening`。池级召回上下界、错淘区间和标准误保留原标签覆盖和抽样假设。跨池差值需共同参照和可支持的联合误差模型。遇到哈希错配时重新读取原回执或按原抽样设计回填，检查母结构与方法身份后重试。排序或较低初始力本身不足以证明科学通过或节省。 [AdsorbML 对照设计](https://arxiv.org/html/2211.16486v3) · [分层抽样](https://online.stat.psu.edu/stat506/Lesson06) · [Slurm 计费字段](https://slurm.schedmd.com/sacct.html)
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=paired-retry-overhead

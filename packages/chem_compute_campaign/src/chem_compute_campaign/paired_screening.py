@@ -254,6 +254,87 @@ def _summarize_overhead(systems, index, closed):
     return result
 
 
+def _overhead_sensitivity(overhead, plan):
+    """Allocate independent overhead rows under explicit equal, usage, and none bases."""
+    allocation = plan.get("overhead_allocation", {})
+    if not overhead:
+        return {}, True
+    if not isinstance(allocation, dict):
+        return {}, False
+    modes = ("none", "equal", "usage")
+    metrics = _RESOURCE_METRICS
+    output = {mode: {} for mode in modes}
+    complete = True
+    for kind, entry in overhead.items():
+        beneficiaries = ("A", "B", "C") if kind == "shared" else (kind,)
+        spec = allocation.get(kind)
+        if not isinstance(spec, dict):
+            complete = False
+            continue
+        usage = spec.get("usage")
+        if not isinstance(usage, dict):
+            complete = False
+            usage = {}
+        if set(usage) - set(beneficiaries) or any(
+            type(value) not in (int, float) or value <= 0 for value in usage.values()
+        ):
+            raise ValueError("invalid_paired_overhead_usage")
+        if set(usage) != set(beneficiaries):
+            complete = False
+        for mode in modes:
+            output[mode].setdefault(kind, {})
+            for metric in metrics:
+                lower, upper = entry["cost_bounds"][metric]
+                if mode == "none":
+                    weights = {}
+                elif mode == "equal":
+                    weights = {arm: 1.0 for arm in beneficiaries}
+                else:
+                    weights = usage
+                usage_complete = mode != "usage" or set(weights) == set(beneficiaries)
+                total_weight = sum(weights.values()) if usage_complete else 0
+                shares = {
+                    arm: [
+                        lower * weight / total_weight if total_weight else 0,
+                        None
+                        if upper is None or not usage_complete
+                        else upper * weight / total_weight,
+                    ]
+                    for arm, weight in weights.items()
+                }
+                unallocated = (
+                    [lower, upper]
+                    if mode == "none"
+                    else [lower, None]
+                    if not usage_complete
+                    else [0, 0]
+                )
+                output[mode][kind][metric] = {
+                    "source_bounds": [lower, upper],
+                    "shares": shares,
+                    "unallocated_bounds": unallocated,
+                    "allocated_bounds": [
+                        sum(bounds[0] for bounds in shares.values()),
+                        None
+                        if upper is None or not usage_complete
+                        else sum(bounds[1] for bounds in shares.values()),
+                    ],
+                    "conserved": usage_complete
+                    and (
+                        sum(bounds[0] for bounds in shares.values())
+                        + (lower if mode == "none" else 0)
+                        == lower
+                        and (
+                            upper is None
+                            or sum(bounds[1] for bounds in shares.values())
+                            + (upper if mode == "none" else 0)
+                            == upper
+                        )
+                    ),
+                }
+    return output, complete
+
+
 def _join_tasks(plan, tasks):
     groups = defaultdict(list)
     overhead_rows = defaultdict(list)
@@ -441,16 +522,25 @@ def evaluate_pairs(plan, tasks=()):
             **exported,
             **{
                 k: plan[k]
-                for k in ("from_tasks", "limits", "closed", "overhead_system_ids")
+                for k in (
+                    "from_tasks",
+                    "limits",
+                    "closed",
+                    "overhead_system_ids",
+                    "overhead_allocation",
+                )
                 if k in plan
             },
         }
     screening = _screen_receipts(plan.get("runs", []))
     overhead = {}
+    overhead_sensitivity = {}
+    overhead_allocation_complete = True
     joined = frozenset()
     if plan.get("from_tasks"):
         plan = dict(plan, closed=plan.get("closed") is True)
         plan["runs"], overhead, joined = _join_tasks(plan, tasks)
+        overhead_sensitivity, overhead_allocation_complete = _overhead_sensitivity(overhead, plan)
     elif "overhead_system_ids" in plan:
         _overhead_index(plan)
     limits = plan.get("limits", {})
@@ -622,7 +712,10 @@ def evaluate_pairs(plan, tasks=()):
                     ("development_split", split != "test"),
                     ("observation_window_open", not plan.get("closed", True)),
                     ("partial_sampled_roster", population != len(ids)),
-                    ("unallocated_workflow_overhead", bool(overhead)),
+                    (
+                        "unallocated_workflow_overhead",
+                        bool(overhead) and not overhead_allocation_complete,
+                    ),
                     ("missing_arm_runs", len(pairs) != len(ids)),
                     (
                         "mixed_dft_cost_basis",
@@ -688,6 +781,8 @@ def evaluate_pairs(plan, tasks=()):
         "comparisons": comparisons,
         "runs": list(runs.values()),
         **({"overhead": overhead} if overhead else {}),
+        **({"overhead_sensitivity": overhead_sensitivity} if overhead_sensitivity else {}),
+        **({"overhead_allocation_complete": overhead_allocation_complete} if overhead else {}),
         **({"screening": screening} if screening else {}),
         "missing": [[i, k] for i in selected for k in "ABC" if (i, k) not in runs],
         "interval_assumption": (
