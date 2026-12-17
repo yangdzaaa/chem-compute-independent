@@ -29,6 +29,79 @@ Step = Annotated[int, Field(strict=True, ge=0, le=2000)]
 RngWord = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 
 
+class RelaxationSettings(MlpInput):
+    geometry: MlpGeometry
+    electronic_state: MlpElectronicState | None = None
+    fixed_indices: tuple[AtomIndex, ...] = Field(default=(), max_length=127)
+    steps: Annotated[int, Field(strict=True, ge=0, le=50)]
+    fmax_ev_per_angstrom: Annotated[FiniteFloat, Field(gt=0, le=1)]
+    max_step_angstrom: Annotated[FiniteFloat, Field(gt=0, le=0.2)]
+
+
+def relax_mlp_geometry(settings, artifact, model_sha256):
+    """Run a bounded fixed-cell ASE FIRE relaxation with a fitted model."""
+    import numpy as np
+    from ase.constraints import FixAtoms
+    from ase.optimize import FIRE
+
+    try:
+        spec = RelaxationSettings.model_validate(settings)
+        atoms = spec.geometry.to_ase()
+        n = len(atoms)
+        if len(set(spec.fixed_indices)) != len(spec.fixed_indices) or any(
+            index >= n for index in spec.fixed_indices
+        ):
+            raise MlpError("invalid_fixed_indices")
+        if len(spec.fixed_indices) == n:
+            raise MlpError("no_mobile_atoms")
+        payload = PotentialArtifact.model_validate(artifact)
+        if spec.electronic_state != payload.electronic_state:
+            raise MlpError("relaxation_electronic_state_mismatch")
+        atoms.calc = load_mlp_calculator(payload, model_sha256)
+        if spec.fixed_indices:
+            atoms.set_constraint(FixAtoms(indices=spec.fixed_indices))
+
+        def snapshot(step):
+            active = atoms.get_forces()
+            return {
+                "step": step,
+                "geometry": MlpGeometry.from_ase(atoms).model_dump(mode="json"),
+                "geometry_sha256": geometry_key(atoms),
+                "energy_ev": float(atoms.get_potential_energy()),
+                "raw_forces_ev_per_angstrom": atoms.get_forces(apply_constraint=False).tolist(),
+                "active_fmax_ev_per_angstrom": float(np.linalg.norm(active, axis=1).max()),
+            }
+
+        first = final = snapshot(0)
+    except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
+        return _failure(exc, "relaxation_setup")
+    stop = None
+    try:
+        with FIRE(atoms, logfile=None, maxstep=spec.max_step_angstrom) as optimizer:
+            for _ in optimizer.irun(fmax=spec.fmax_ev_per_angstrom, steps=spec.steps):
+                if optimizer.nsteps:
+                    final = snapshot(optimizer.nsteps)
+    except (ValueError, RuntimeError, OverflowError, FloatingPointError) as exc:
+        stop = _failure(exc, "relaxation_step")
+    converged = stop is None and final["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
+    return {
+        "status": "stopped" if stop else "ok" if converged else "partial",
+        "stop": stop,
+        "converged": converged,
+        "completed_steps": final["step"],
+        "optimizer": "ase.FIRE",
+        "cell_mode": "fixed",
+        "fixed_indices": list(spec.fixed_indices),
+        "electronic_state": spec.electronic_state.model_dump(mode="json") if spec.electronic_state else None,
+        "model_sha256": model_sha256,
+        "runtime_versions": payload.runtime_versions,
+        "initial_active_fmax_ev_per_angstrom": first["active_fmax_ev_per_angstrom"],
+        "final_active_fmax_ev_per_angstrom": final["active_fmax_ev_per_angstrom"],
+        "frames": [final],
+        "scientific_qualification": "not_assessed",
+    }
+
+
 class DynamicsRequest(MlpInput):
     trajectory_id: Name
     parent_id: Name

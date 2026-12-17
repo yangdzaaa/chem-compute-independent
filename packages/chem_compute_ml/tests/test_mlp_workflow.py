@@ -561,6 +561,58 @@ async def _wire_flow(project, evidence, import_req):
             "recovery_boundary": "completed_training_stage",
             "interruption_before_boundary": "restart_full_optimization",
         }
+        epoch_example = helper["skill_example"](
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="epoch_checkpoint"
+        )["request"]
+        epoch_request = {**epoch_example, **fit_request, "checkpoint_every_epochs": 2}
+        checkpoint = await _kill_after_weight_publication(
+            server, project, evidence, epoch_request, prefix="mlp-fit-epoch-"
+        )
+        original = checkpoint.read_bytes()
+        try:
+            checkpoint.write_bytes(original[:-10])
+            assert (await call(epoch_request))["code"] == "invalid_mlp_json"
+        finally:
+            checkpoint.write_bytes(original)
+        resumed_fit = await call(epoch_request)
+        assert resumed_fit["status"] == "ok", resumed_fit
+        assert resumed_fit["training_recovery"]["resumed_epochs"] == 2
+        assert resumed_fit["model_sha256"] == fit["model_sha256"]
+        assert resumed_fit["epoch_weighted_mse"] == fit["epoch_weighted_mse"]
+        assert resumed_fit["validation"]["metrics"] == fit["validation"]["metrics"]
+        assert resumed_fit["optimizer_checkpoint"]["path"].endswith("-004.json")
+        relaxation_request = helper["skill_example"](
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="relax_fitted"
+        )["request"]
+        relaxation_request["model"] = model
+        relaxation = await call(relaxation_request)
+        assert relaxation["status"] in {"ok", "partial"}, relaxation
+        final_page = await call(
+            {"operation": "inspect", "receipt": relaxation["receipt"], "section": "frames"},
+            inspect=True,
+        )
+        final_geometry = final_page["value"]["items"][0]["geometry"]
+        assert final_geometry["cell_angstrom"] == relaxation_request["settings"]["geometry"]["cell_angstrom"]
+        assert final_geometry["positions_angstrom"][0] == [0, 0, 0]
+        assert len(final_page["value"]["items"][0]["raw_forces_ev_per_angstrom"]) == 2
+        handoff = _dynamics(model, "nvt")
+        handoff["settings"].update(geometry=final_geometry, fixed_indices=[0], trajectory_id="relaxed-seed")
+        assert (await call(handoff))["status"] == "ok"
+        denied_relax = {
+            **relaxation_request,
+            "settings": {**relaxation_request["settings"], "fixed_indices": [0, 1]},
+        }
+        assert (await call(denied_relax))["code"] == "no_mobile_atoms"
+        assert (await call(relaxation_request))["reused"]
+        scoring = await call({
+            "operation": "score",
+            "model": model,
+            "electronic_state": STATE,
+            "geometries": [final_geometry, {**final_geometry, "positions_angstrom": final_geometry["positions_angstrom"][::-1],
+                          "species": final_geometry["species"][::-1]}, final_geometry],
+        })
+        assert (scoring["loads"], scoring["evaluated_frames"], scoring["reused_frames"]) == (1, 2, 1)
+        assert scoring["device"] == "cpu"
 
         validation_input = _import(
             project,
@@ -1163,6 +1215,15 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert dataset_protected["manifest"]["excluded_protected_holdout"] >= 3
         assert dataset_protected["manifest"]["comparison"]["selected_event_frames"] == 0
+        direct_protection = await call({
+            **event_request,
+            "known_labels": [calibration_labels["receipt"]],
+            "aimd_events": [
+                {**row, "metal_group": "dataset-only-metal"} for row in event_request["aimd_events"]
+            ],
+        })
+        assert direct_protection["manifest"]["excluded_protected_holdout"] >= 3
+        assert direct_protection["manifest"]["comparison"]["selected_event_frames"] == 0
         mixed = {"schema_version": AIMD_SCHEMA, "frames": merging}
         partial = _import(
             project,
@@ -1867,7 +1928,9 @@ async def _check_force_reuse(client, call, project, evidence, request, baseline,
     assert denied["code"] == "relabel_comparison_models_must_be_distinct_and_match_state"
 
 
-async def _kill_after_weight_publication(server, project, evidence, request):
+async def _kill_after_weight_publication(
+    server, project, evidence, request, *, prefix="mlp-training-"
+):
     from mcp.client.stdio import stdio_client
 
     from mcp import ClientSession, StdioServerParameters
@@ -1880,7 +1943,7 @@ from chem_compute_ml import mlp_workflow
 original = mlp_workflow.publish_new_bytes
 def publish(path, payload, **kwargs):
     written = original(path, payload, **kwargs)
-    if path.name.startswith("mlp-training-"):
+    if path.name.startswith(os.environ["MLP_TEST_KILL_PREFIX"]):
         os.kill(os.getpid(), signal.SIGKILL)
     return written
 mlp_workflow.publish_new_bytes = publish
@@ -1889,9 +1952,10 @@ sys.path.insert(0, str(Path(sys.argv[0]).parent))
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
     fault = StdioServerParameters(
-        command=server.command, args=["-c", injected, *server.args], cwd=server.cwd, env=server.env
+        command=server.command, args=["-c", injected, *server.args], cwd=server.cwd,
+        env={**server.env, "MLP_TEST_KILL_PREFIX": prefix},
     )
-    before = set(evidence.glob("mlp-training-*.json"))
+    before = set(evidence.glob(f"{prefix}*.json"))
     async with stdio_client(fault) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()
         available = await client.call_tool("chem_compute_list_servers", {"compact": True})
@@ -1914,11 +1978,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     },
                 },
             )
-    new_checkpoints = set(evidence.glob("mlp-training-*.json")) - before
+    new_checkpoints = set(evidence.glob(f"{prefix}*.json")) - before
     assert len(new_checkpoints) == 1
     checkpoint = new_checkpoints.pop()
-    assert json.loads(checkpoint.read_bytes())["result"]["training_completed"]
-    assert not (evidence / checkpoint.name.replace("mlp-training-", "mlp-fit-")).exists()
+    envelope = json.loads(checkpoint.read_bytes())
+    if prefix == "mlp-training-":
+        assert envelope["result"]["training_completed"]
+    else:
+        assert envelope["operation"] == "fit_epoch" and envelope["epoch"] == 2
+    assert not (evidence / f"mlp-fit-{envelope['request_sha256']}.json").exists()
+    return checkpoint
 
 
 async def _read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail, fit):
