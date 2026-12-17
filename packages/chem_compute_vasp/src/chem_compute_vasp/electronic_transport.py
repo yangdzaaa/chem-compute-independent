@@ -1,0 +1,129 @@
+"""Read Wannier90 BoltzWann transport tables on their native (mu, T) grid."""
+
+import math
+import re
+from itertools import product
+from pathlib import Path
+
+from chem_compute_vasp.electronic_native import numbers, spectral_lines
+
+_SYMMETRIC = ("xx", "xy", "yy", "xz", "yz", "zz")
+_FULL = tuple(a + b for a, b in product("xyz", repeat=2))
+_TABLES = {
+    "conductivity": ("ElCond", _SYMMETRIC, "S/m"),
+    "seebeck": ("Seebeck", _FULL, "V/K"),
+    "heat_current_coefficient": ("Kappa", _SYMMETRIC, "W/(m K)"),
+}
+
+
+def output_table(path, quantity):
+    prefix, axes, unit = _TABLES[quantity]
+    header = ["#", "Mu(eV)", "Temp(K)", *(f"{prefix}_{axis}" for axis in axes)]
+    found_header = False
+    records = {}
+    with spectral_lines(path) as rows:
+        for fields in rows:
+            if fields[0] == "#":
+                found_header |= fields == header
+                continue
+            if not found_header or len(fields) != len(axes) + 2 or len(records) >= 100000:
+                raise ValueError("invalid_boltzwann_header_or_row:" + quantity)
+            mu, temperature, *values = numbers(fields)
+            coordinate = (mu, temperature)
+            if temperature <= 0 or coordinate in records:
+                raise ValueError("invalid_or_repeated_boltzwann_coordinate:" + quantity)
+            records[coordinate] = values
+    if not records:
+        raise ValueError("boltzwann_table_missing:" + quantity)
+    return records, list(axes), unit
+
+
+def run_controls(path):
+    """Bind the output chemical-potential and temperature grids to postw90's log."""
+    names = {
+        "Relaxation Time (fs)": "tau_fs",
+        "Minimum Value of Chemical Potential (eV)": "mu_min",
+        "Maximum Value of Chemical Potential (eV)": "mu_max",
+        "Step size for Chemical Potential (eV)": "mu_step",
+        "Minimum Value of Temperature (K)": "temperature_min",
+        "Maximum Value of Temperature (K)": "temperature_max",
+        "Step size for Temperature (K)": "temperature_step",
+    }
+    values = {}
+    with spectral_lines(path) as rows:
+        for fields in rows:
+            line = " ".join(fields)
+            if match := re.fullmatch(r"\|\s*(.*?)\s*:\s*(\S+)\s*\|", line):
+                label, token = match.groups()
+                if label in names:
+                    name = names[label]
+                    value = numbers([token])[0]
+                    if values.setdefault(name, value) != value:
+                        raise ValueError("conflicting_boltzwann_setting:" + name)
+            if match := re.fullmatch(r"Relaxation time \(fs\):\s*(\S+)", line, re.I):
+                values["tau_fs_precise"] = numbers([match[1]])[0]
+    return values
+
+
+def transport(path, item):
+    if not path.name.removesuffix(".gz").endswith(".wpout"):
+        raise ValueError("boltzwann_wpout_required")
+    controls = run_controls(path)
+    tau = controls.get("tau_fs_precise", controls.get("tau_fs"))
+    if tau is None or tau <= 0:
+        raise ValueError("boltzwann_relaxation_time_missing")
+    if "tau_fs" in controls and not math.isclose(tau, controls["tau_fs"], abs_tol=0.00051, rel_tol=0):
+        raise ValueError("boltzwann_relaxation_time_conflict")
+
+    def grid(prefix):
+        try:
+            lo, hi, step = (controls[f"{prefix}_{key}"] for key in ("min", "max", "step"))
+        except KeyError as exc:
+            raise ValueError("boltzwann_grid_controls_missing:" + prefix) from exc
+        if step <= 0 or lo > hi or (hi - lo) / step >= 100000:
+            raise ValueError("invalid_boltzwann_grid_controls:" + prefix)
+        return lo, step, int((hi - lo) / step + 0.5) + 1
+
+    mu, dmu, nmu = grid("mu")
+    temperature, dt, nt = grid("temperature")
+    if temperature <= 0 or nmu * nt > 100000:
+        raise ValueError("invalid_boltzwann_grid_controls")
+    tables = {}
+    issues = {}
+    common = None
+    for quantity, reference in item["transport_tables"].items():
+        try:
+            records, axes, unit = output_table(Path(reference["path"]), quantity)
+        except (OSError, ValueError) as exc:
+            issues[quantity] = str(exc)
+            continue
+        if len(records) != nmu * nt or any(
+            not math.isclose(x, mu + i * dmu, rel_tol=0, abs_tol=5e-4 * (i + 1))
+            or not math.isclose(t, temperature + j * dt, rel_tol=0, abs_tol=5e-4 * (j + 1))
+            for ((x, t), (i, j)) in zip(sorted(records), product(range(nmu), range(nt)), strict=True)
+        ):
+            issues[quantity] = "boltzwann_grid_incomplete_or_inconsistent"
+            continue
+        if common is not None and records.keys() != common:
+            issues[quantity] = "boltzwann_table_coordinate_mismatch"
+            continue
+        common = records.keys()
+        tables[quantity] = {
+            "axes": axes, "unit": unit, "source_sha256": reference["source_sha256"],
+            "values": [records[key] for key in sorted(records)],
+        }
+    ordered = sorted(common or ())
+    return {
+        "response_status": "partial" if issues or set(tables) != set(_TABLES) else "observed",
+        "backend": "Wannier90 BoltzWann",
+        "relaxation_time_model": "constant",
+        "relaxation_time_fs": tau,
+        "chemical_potential_reference": "native Wannier Hamiltonian energy zero",
+        "carrier_concentration": None,
+        "carrier_concentration_reason": "chemical_potential_grid_does_not_establish_carrier_concentration",
+        "open_circuit_thermal_conductivity_computed": False,
+        "coordinates": [{"chemical_potential_ev": x, "temperature_k": t} for x, t in ordered],
+        "table_rows": len(ordered),
+        "transport": tables,
+        "issues": issues | {q: "boltzwann_companion_missing" for q in _TABLES if q not in item["transport_tables"]},
+    }

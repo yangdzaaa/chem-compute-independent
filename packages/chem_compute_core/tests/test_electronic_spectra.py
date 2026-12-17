@@ -525,6 +525,7 @@ def test_static_response_skill_example_stdio(tmp_path):
         assert record["method_evidence"]["effective_flags"] == {"LEPSILON": True, "IBRION": 8, "LRPA": False}
         assert record["dielectric"]["ion_clamped"]["tensor"][2][2] == 6
         assert record["dielectric"]["ionic_contribution"]["tensor"][2][2] == 3
+        assert record["dielectric"]["relaxed_ion_sum"]["tensor"][2][2] == 9
         charges = record["born_effective_charges"]
         assert charges["acoustic_sum_residual"] == [[0] * 3] * 3
         assert [atom["symbol"] for atom in charges["atoms"]] == ["Na", "Cl"]
@@ -549,6 +550,116 @@ def test_static_response_skill_example_stdio(tmp_path):
     finally:
         server.kill()
         server.wait()
+
+
+def test_piezoelectric_skill_example_stdio(tmp_path):
+    import gzip
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="piezoelectric_outcar")
+    args["workdir"] = str(tmp_path)
+    sample = args["analysis_batch"]["samples"][0]
+    table = (
+        "vasp.6.4.3\n"
+        "PIEZOELECTRIC TENSOR for field in x, y, z (C/m^2)\n"
+        "XX YY ZZ XY YZ XZ\n----\nx 1 2 3 4 5 6\ny 2 3 4 5 6 7\nz 3 4 5 6 7 8\n"
+        "PIEZOELECTRIC TENSOR IONIC CONTR for field in x, y, z (C/m^2)\n"
+        "XX YY ZZ XY YZ XZ\n----\nx 0 0 0 0 0 1\ny 0 0 0 0 1 0\nz 0 0 0 1 0 0\n"
+    )
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    proc = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(proc)
+        assert "electronic-post" in call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(proc, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        assert sample["kind"] in schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]["kind"]["enum"]
+
+        def run(index, contents):
+            data = gzip.compress(contents.encode(), mtime=0)
+            (tmp_path / sample["path"]).write_bytes(data)
+            sample["source_sha256"] = hashlib.sha256(data).hexdigest()
+            return call_mcp_tool(proc, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)["result"]
+
+        valid = run(4, table)["records"][0]
+        assert valid["piezoelectric"]["ion_clamped"][0] == [1, 2, 3, 4, 5, 6]
+        assert valid["piezoelectric"]["ionic"][0][-1] == 1
+        partial = run(5, table.rsplit("\nz ", 1)[0])
+        assert partial["status"] == "partial"
+        assert partial["records"][0]["issues"]["ionic"] == "incomplete_piezoelectric_tensor"
+        legacy = run(6, table.replace("6.4.3", "5.4.4"))
+        assert "sign" in legacy["records"][0]["issues"]
+        assert run(7, table)["records"][0] == valid
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_boltzwann_skill_example_stdio(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="boltzwann_tables")
+    args["workdir"] = str(tmp_path)
+    sample = args["analysis_batch"]["samples"][0]
+
+    def bind(reference, content):
+        data = content.encode()
+        (tmp_path / reference["path"]).write_bytes(data)
+        reference["source_sha256"] = hashlib.sha256(data).hexdigest()
+
+    bind(sample, """| Relaxation Time (fs) : 10 |
+| Minimum Value of Chemical Potential (eV) : 1 |
+| Maximum Value of Chemical Potential (eV) : 1 |
+| Step size for Chemical Potential (eV) : .2 |
+| Minimum Value of Temperature (K) : 300 |
+| Maximum Value of Temperature (K) : 350 |
+| Step size for Temperature (K) : 50 |
+""")
+    tables = sample["transport_tables"]
+    sigma = "# Mu(eV) Temp(K) ElCond_xx ElCond_xy ElCond_yy ElCond_xz ElCond_yz ElCond_zz\n"
+    seebeck = "# Mu(eV) Temp(K) Seebeck_xx Seebeck_xy Seebeck_xz Seebeck_yx Seebeck_yy Seebeck_yz Seebeck_zx Seebeck_zy Seebeck_zz\n"
+    heat = "# Mu(eV) Temp(K) Kappa_xx Kappa_xy Kappa_yy Kappa_xz Kappa_yz Kappa_zz\n"
+    rows = "1 300 1 2 3 4 5 6\n1 350 7 8 9 10 11 12\n"
+    bind(tables["conductivity"], sigma + rows)
+    bind(tables["seebeck"], seebeck + "1 300 1 2 3 4 5 6 7 8 9\n1 350 9 8 7 6 5 4 3 2 1\n")
+    bind(tables["heat_current_coefficient"], heat + rows)
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    proc = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(proc)
+        assert "electronic-post" in call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(proc, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        assert "transport_tables" in schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]
+
+        def run(index):
+            return call_mcp_tool(proc, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)["result"]
+
+        good = run(4)["records"][0]
+        assert good["transport"]["conductivity"]["values"][1] == [7, 8, 9, 10, 11, 12]
+        assert good["relaxation_time_fs"] == 10
+        assert good["carrier_concentration"] is None
+        assert good["coordinates"][1] == {"chemical_potential_ev": 1, "temperature_k": 350}
+        bind(tables["conductivity"], sigma + rows.splitlines()[0])
+        partial = run(5)
+        assert partial["status"] == "partial"
+        assert "conductivity" in partial["records"][0]["issues"]
+        assert partial["records"][0]["transport"]["seebeck"] == good["transport"]["seebeck"]
+        bind(tables["conductivity"], sigma + rows)
+        assert run(6)["records"][0] == good
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 def test_many_body_input_skill_example_stdio(tmp_path):

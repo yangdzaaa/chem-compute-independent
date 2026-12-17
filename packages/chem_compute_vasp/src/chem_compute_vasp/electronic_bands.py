@@ -683,13 +683,15 @@ def bands(path, item):
 @lru_cache(maxsize=8)
 def parsed(path, digest, recipe, stamps):
     from chem_compute_vasp.electronic_many_body_input import many_body_input
-    from chem_compute_vasp.electronic_response import static_response
+    from chem_compute_vasp.electronic_response import piezoelectric, static_response
     from chem_compute_vasp.electronic_spectra import bse, gw, optics, wannier
+    from chem_compute_vasp.electronic_transport import transport
 
     item = json.loads(recipe)
     reader = {
         "bands": bands, "optics": optics, "gw": gw, "bse": bse, "dfpt": static_response,
-        "wannier_eig": wannier, "many_body_input": many_body_input,
+        "wannier_eig": wannier, "many_body_input": many_body_input, "piezoelectric": piezoelectric,
+        "boltzwann": transport,
     }[
         item.get("kind", "bands")
     ]
@@ -716,13 +718,22 @@ def batch(root, options, *, cache=None):
                 raise ValueError("gw_iteration_requires_gw")
             if ("input_context" in item) != (kind == "many_body_input"):
                 raise ValueError("input_context_requires_many_body_input")
+            if ("transport_tables" in item) != (kind == "boltzwann"):
+                raise ValueError("transport_tables_require_boltzwann")
             stamps = (
                 verified_file(
                     root, item, 1_000_000 if kind == "many_body_input" else 512_000_000,
-                    incremental=options.get("incremental", False),
+                    incremental=cache is not None or options.get("incremental", False),
                 ),
             )
             path = stamps[0][0]
+            if kind == "boltzwann":
+                tables = {}
+                for quantity, source in item["transport_tables"].items():
+                    companion = verified_file(root, source, 32_000_000, incremental=cache is not None)
+                    stamps += (companion,)
+                    tables[quantity] = {**source, "path": str(companion[0])}
+                item = {**item, "transport_tables": tables}
             if kind == "many_body_input":
                 for role, artifact in item["input_context"].get("artifacts", {}).items():
                     if role not in ("wavecar", "waveder", "screened_kernel"):
@@ -760,7 +771,7 @@ def batch(root, options, *, cache=None):
 
             version = "analysis_optics.v2" if item.get("kind") in {"optics", "bse"} else "analysis.v7"
             if item.get("kind") == "dfpt":
-                version = "analysis_static_response.v1"
+                version = "analysis_static_response.v2"
             elif item.get("kind") in {"gw", "bse"}:
                 version = "analysis_many_body.v1"
             raw = (
@@ -789,10 +800,13 @@ def batch(root, options, *, cache=None):
                     "epsilon_imag",
                     "absorption_cm_inverse",
                     "eigenvalues_ev",
+                    "coordinates",
                 ):
                     data.pop(field, None)
                 if data.get("born_effective_charges"):
                     data["born_effective_charges"].pop("atoms")
+                for table in data.get("transport", {}).values():
+                    table.pop("values")
             if item.get("kind", "bands") == "bands":
                 actions = []
                 if data.get("reference_warning"):

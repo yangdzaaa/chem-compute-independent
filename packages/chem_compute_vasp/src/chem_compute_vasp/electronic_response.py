@@ -175,7 +175,7 @@ def static_response(path, item):
                 }
     if not dielectric and born is None:
         raise ValueError("static_response_tensors_missing_or_unreadable")
-    return {
+    result = {
         "response_status": "partial" if issues else "observed",
         "vasp_version": target.version,
         "calculation_1based": target.frames,
@@ -188,4 +188,78 @@ def static_response(path, item):
         "born_effective_charges": born,
         "issues": issues,
         "recovery": "inspect the effective flags and recover the complete final response calculation" if issues else None,
+    }
+    electronic = dielectric.get("ion_clamped") or dielectric.get("ion_clamped_dft")
+    ionic = dielectric.get("ionic_contribution")
+    if electronic and ionic and method != "unverified" and "ion_clamped" not in issues:
+        dielectric["relaxed_ion_sum"] = {
+            "tensor": [
+                [a + b for a, b in zip(left, right, strict=True)]
+                for left, right in zip(electronic["tensor"], ionic["tensor"], strict=True)
+            ],
+            "unit": "1", "source_keys": [electronic["xml_key"], ionic["xml_key"]],
+        }
+    return result
+
+
+def piezoelectric(path, item):
+    from chem_compute_vasp.electronic_native import numbers, spectral_lines
+
+    order = ("xx", "yy", "zz", "xy", "yz", "zx")
+    tensors = {}
+    issues = {}
+    active = version = indices = None
+    with spectral_lines(path) as lines:
+        for fields in lines:
+            line = " ".join(fields)
+            if match := re.match(r"vasp\.(\d+\.\d+(?:\.\d+)?)\b", line, re.I):
+                if version and version != match[1]:
+                    raise ValueError("conflicting_piezoelectric_version")
+                version = match[1]
+            if line.startswith("PIEZOELECTRIC TENSOR"):
+                kind = "ionic" if "IONIC CONTR" in line else "ion_clamped"
+                if "excluding" in line.casefold():
+                    kind += "_excluding_local_fields"
+                if kind in tensors:
+                    issues[kind] = "repeated_piezoelectric_tensor"
+                tensors[kind] = []
+                indices = None
+                active = kind if re.search(r"\(C/m\^2\)", line, re.I) else None
+                if active is None:
+                    issues[kind] = "piezoelectric_unit_unverified"
+                continue
+            if active is None:
+                continue
+            columns = tuple(v.casefold().replace("xz", "zx").replace("yx", "xy").replace("zy", "yz") for v in fields)
+            if set(columns) == set(order) and len(columns) == 6:
+                indices = [columns.index(v) for v in order]
+                continue
+            if all(c == "-" for c in line):
+                continue
+            rows = tensors[active]
+            if indices is None or fields[0] != "xyz"[len(rows)] or len(fields) != 7:
+                issues[active] = "incomplete_piezoelectric_tensor"
+                active = None
+                continue
+            try:
+                native = numbers(fields[1:])
+                rows.append([native[i] for i in indices])
+            except ValueError:
+                issues[active] = "invalid_piezoelectric_row_or_axes"
+                active = None
+            if len(rows) == 3:
+                active = None
+    if not tensors:
+        raise ValueError("piezoelectric_tensor_missing")
+    if version is None or tuple(map(int, version.split("."))) <= (5, 4, 4):
+        issues["sign"] = "piezoelectric_sign_requires_version_or_patch_evidence"
+    for name, rows in tensors.items():
+        if len(rows) != 3:
+            issues.setdefault(name, "incomplete_piezoelectric_tensor")
+    return {
+        "response_status": "partial" if issues else "observed",
+        "vasp_version": version,
+        "piezoelectric": {k: v for k, v in tensors.items() if k not in issues},
+        "unit": "C/m^2", "field_axes": ["x", "y", "z"], "stress_axes": list(order),
+        "issues": issues,
     }

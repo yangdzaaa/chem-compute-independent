@@ -151,8 +151,8 @@ def analysis_schema():
         scf=source_schema(),
         kind={
             "type": "string",
-            "enum": ["bands", "optics", "gw", "bse", "dfpt", "wannier_eig", "many_body_input"],
-            "description": "Default bands. XML for bands, optics, BSE and dfpt. OUTCAR for GW, .eig for Wannier, INCAR for many_body_input.",
+            "enum": ["bands", "optics", "gw", "bse", "dfpt", "piezoelectric", "wannier_eig", "many_body_input", "boltzwann"],
+            "description": "Default bands. XML for bands, optics, BSE and dfpt. OUTCAR for GW and piezoelectric, .eig for Wannier, .wpout for BoltzWann and INCAR for many_body_input.",
         },
         response={
             "type": "string",
@@ -174,6 +174,9 @@ def analysis_schema():
             "type": "integer", "minimum": 1,
             "description": "GW only. Select the numbered QP iteration as printed by VASP.",
         },
+        transport_tables=object_schema({
+            "conductivity": source_schema(), "seebeck": source_schema(), "heat_current_coefficient": source_schema(),
+        }),
         input_context=object_schema(
             {
                 "vasp_version": {"type": "string", "pattern": r"^\d+\.\d+(?:\.\d+[a-z]?)?$"},

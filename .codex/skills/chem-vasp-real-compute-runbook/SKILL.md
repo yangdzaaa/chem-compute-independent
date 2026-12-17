@@ -637,7 +637,36 @@ When the XML contains several dielectric responses, select the exact comment, su
 }
 ```
 
-Use an XML from a static electric-response calculation. Effective `LEPSILON` identifies DFPT, and effective `LCALCEPS` identifies finite electric fields. Each dimensionless dielectric matrix retains its native XML key. Keep the ion-clamped, ionic, independent-particle and explicitly local-field-excluded responses separate. Born tensors are in units of elementary charge and follow the XML atom sequence and Cartesian component order. The acoustic sum residual is the uncorrected tensor sum over atoms. Check its magnitude against convergence before using the tensors. Only the final calculation frame supplies static tensors. Restore the complete final response XML and its digest after truncation, invalid tensors or an atom-count mismatch. For a missing ionic term, check `IBRION` and whether the intended run included ionic response. [VASP LEPSILON](https://vasp.at/wiki/LEPSILON) · [VASP LCALCEPS](https://vasp.at/wiki/LCALCEPS)
+Use an XML from a static electric-response calculation. Effective `LEPSILON` identifies DFPT, and effective `LCALCEPS` identifies finite electric fields. Each dimensionless dielectric matrix retains its native XML key. The relaxed-ion sum combines compatible electronic and ionic terms from the final frame. Born tensors are in units of elementary charge and follow the XML atom sequence and Cartesian component order. The acoustic sum residual is the uncorrected tensor sum over atoms. Check its magnitude against convergence before using the tensors. Restore the complete final response XML and its digest after truncation, invalid tensors or an atom-count mismatch. For a missing ionic term, check `IBRION` and whether the intended run included ionic response. [VASP LEPSILON](https://vasp.at/wiki/LEPSILON) · [VASP LCALCEPS](https://vasp.at/wiki/LCALCEPS)
+
+```json mcp=sumo_band_dos_render case=piezoelectric_outcar
+{
+  "workdir": "/path/to/response",
+  "parse_only": true,
+  "analysis_batch": {"samples": [{
+    "kind": "piezoelectric", "id": "piezo", "path": "OUTCAR.gz", "source_sha256": "<source-sha256>"
+  }]}
+}
+```
+
+Read the printed piezoelectric stress tensors in C/m². The field rows are Cartesian x, y, z and the stress columns are xx, yy, zz, xy, yz, zx. Ion-clamped and ionic terms retain their output headings. Recover a complete table with axis headers after truncation. VASP 5.4.4 and older require patch evidence before interpreting the sign. [VASP LCALCEPS](https://vasp.at/wiki/LCALCEPS)
+
+```json mcp=sumo_band_dos_render case=boltzwann_tables
+{
+  "workdir": "/path/to/wannier",
+  "parse_only": true,
+  "analysis_batch": {"detail": true, "samples": [{
+    "kind": "boltzwann", "id": "silicon", "path": "Si.wpout", "source_sha256": "<log-sha256>",
+    "transport_tables": {
+      "conductivity": {"id": "sigma", "path": "Si_elcond.dat", "source_sha256": "<conductivity-sha256>"},
+      "seebeck": {"id": "seebeck", "path": "Si_seebeck.dat", "source_sha256": "<seebeck-sha256>"},
+      "heat_current_coefficient": {"id": "k", "path": "Si_kappa.dat", "source_sha256": "<heat-current-sha256>"}
+    }
+  }]}
+}
+```
+
+Read the tables produced by `postw90` with BoltzWann. Chemical potential is in eV on the native Wannier Hamiltonian reference, temperature is in kelvin, and the constant relaxation time comes from the log in fs. Carrier concentration requires a separate DOS, electron count and volume reference. The native K tensor contributes to open-circuit electronic thermal conductivity, which also requires the Seebeck and conductivity tensors. Keep the coordinate and axis arrays when handing off table values. Recover the complete, same-run log and tables if the printed grids or requested digests disagree. [Wannier90 BoltzWann](https://wannier90.readthedocs.io/en/latest/user_guide/postw90/boltzwann/)
 
 Use `observation_page` to inspect a bounded page of feature observations. Optional `samples` and `features` narrow the page in batch and matrix order. Use the returned `next_offset` and `manifest_sha256` as `offset` and `expected_manifest_sha256` for continuation. If the manifest changes, restart at the first page after checking the paths and missing columns in `dataset_summary.recovery`. For a failed pair, `dataset_summary.pairs.recovery` locates its clean and adsorbed XML inputs. With `paired_groups=true`, the summary also lists eligible columns within each group. Missing values stay empty and carry their reason. Omit `observation_page` and set `detail=true` to retrieve the strict feature matrix for training.
 
