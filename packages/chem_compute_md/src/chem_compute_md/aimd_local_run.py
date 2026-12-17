@@ -122,7 +122,7 @@ class PreparedInput(Parameters):
         default=None,
         description=(
             "Resume a verified local fixed-cell CP2K or QE MD checkpoint in a new run ID. "
-            "NVE and CP2K CSVR require native integrator state. QE thermostat state is not resumable."
+            "NVE and CP2K CSVR/Nose-Hoover require native integrator state. QE thermostat state is not resumable."
         ),
     )
 
@@ -214,7 +214,7 @@ def _plan(project, request, check_path):
         artifacts.update(restart_artifacts)
         if protocol.method.engine == "cp2k":
             restart_input = _RESTART_INPUT
-            if protocol.thermostat == "csvr":
+            if protocol.thermostat in {"csvr", "nose_hoover"}:
                 restart_input = restart_input.replace(
                     "  RESTART_COUNTERS .TRUE.\n",
                     "  RESTART_COUNTERS .TRUE.\n  RESTART_THERMOSTAT .TRUE.\n",
@@ -398,7 +398,7 @@ def _continuation(project, request):
             raise ValueError("QE thermostat state is unavailable in the native restart evidence")
         artifacts = _read_qe_restart(path, checkpoint, stage=isinstance(request, Run))
     else:
-        if protocol.thermostat == "csvr" and checkpoint.get("thermostat_state") != "exact":
+        if protocol.thermostat in {"csvr", "nose_hoover"} and checkpoint.get("thermostat_state") != "exact":
             raise ValueError("CP2K thermostat state is unavailable in the native restart evidence")
         data = _read(path / _CHECKPOINT, _LIMIT)
         if _digest(data) != checkpoint["sha256"]:
@@ -681,8 +681,8 @@ def _checkpoint(path, protocol, last):
         r"^[ \t]*RESTART_THERMOSTAT[ \t]+([TF])\s*$", text, re.M | re.I
     )
     thermostat_state = "not_applicable"
-    if protocol.thermostat == "csvr":
-        has_csvr_state = bool(
+    if protocol.thermostat in {"csvr", "nose_hoover"}:
+        has_thermostat_state = bool(
             re.search(r"^[ \t]*&THERMOSTAT\s*$", text, re.M | re.I)
             and re.search(r"^[ \t]*&RESTART_AVERAGES\s*$", text, re.M | re.I)
         )
@@ -699,8 +699,8 @@ def _checkpoint(path, protocol, last):
                 abs_tol=1e-6,
             )
         ):
-            has_csvr_state = False
-        if not has_csvr_state and (
+            has_thermostat_state = False
+        if not has_thermostat_state and (
             restart_thermostat is None or restart_thermostat[1].upper() != "T"
         ):
             return None
@@ -966,6 +966,25 @@ def _execute(path, request, executable, deck, artifacts, input_hash, parent, req
     result = outcome | dict(inspection=inspection, inspect_request=inspect_request)
     if qe_status is not None:
         result["native_exit_status"] = qe_status
+    if engine == "cp2k" and protocol.thermostat in {"csvr", "nose_hoover"}:
+        reported = (inspection.get("log") or {}).get("thermostat_type")
+        expected = {
+            "csvr": "csvr",
+            "nose_hoover": "nose-hoover",
+        }[protocol.thermostat]
+        if reported is not None and expected not in reported.casefold().replace("_", "-"):
+            return _publish(
+                path,
+                result
+                | dict(
+                    status="partial",
+                    state="output_unverified",
+                    diagnostic=(
+                        f"CP2K requested {protocol.thermostat}, "
+                        f"native log reported {reported}"
+                    ),
+                ),
+            )
     if segment is None:
         return _publish(
             path,

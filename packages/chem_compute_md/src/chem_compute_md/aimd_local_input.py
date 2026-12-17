@@ -90,7 +90,7 @@ class Protocol(Parameters):
     geometry: Geometry
     task: Literal["single_point", "md", "optimization"]
     ensemble: Literal["NVE", "NVT"] = "NVE"
-    thermostat: Literal["none", "csvr", "berendsen"] = "none"
+    thermostat: Literal["none", "csvr", "nose_hoover", "berendsen"] = "none"
     thermostat_tau_fs: float | None = Field(default=None, gt=0, le=1e6)
     steps: int | None = Field(default=None, ge=1, le=20)
     timestep_fs: float | None = Field(default=None, ge=0.1, le=1)
@@ -120,8 +120,8 @@ class Protocol(Parameters):
             raise ValueError("NVT requires an explicit thermostat")
         if self.thermostat_tau_fs is not None and self.thermostat == "none":
             raise ValueError("thermostat_tau_fs requires a thermostat")
-        if self.method.engine == "cp2k" and self.thermostat not in {"none", "csvr"}:
-            raise ValueError("CP2K local AIMD supports only CSVR thermostat evidence")
+        if self.method.engine == "cp2k" and self.thermostat not in {"none", "csvr", "nose_hoover"}:
+            raise ValueError("CP2K local AIMD supports only CSVR or Nose-Hoover thermostat evidence")
         if self.method.engine == "qe" and self.thermostat not in {"none", "berendsen"}:
             raise ValueError("QE local AIMD supports only Berendsen thermostat evidence")
         if self.method.engine == "qe" and self.thermostat_tau_fs is not None:
@@ -160,12 +160,13 @@ def _cp2k(protocol, atoms):
             f"  &MD\n    ENSEMBLE {protocol.ensemble}\n    STEPS {protocol.steps}\n"
             f"    TIMESTEP [fs] {protocol.timestep_fs}\n    TEMPERATURE {protocol.temperature_k}\n  &END MD\n"
         )
-        if protocol.thermostat == "csvr":
+        if protocol.thermostat in {"csvr", "nose_hoover"}:
+            thermostat_section = "CSVR" if protocol.thermostat == "csvr" else "NOSE"
             integrator = integrator.replace(
                 "  &END MD\n",
-                "    &THERMOSTAT\n      &CSVR\n"
+                f"    &THERMOSTAT\n      &{thermostat_section}\n"
                 f"        TIMECON [fs] {protocol.thermostat_tau_fs or 100}\n"
-                "      &END CSVR\n    &END THERMOSTAT\n  &END MD\n",
+                f"      &END {thermostat_section}\n    &END THERMOSTAT\n  &END MD\n",
             )
     elif protocol.task == "optimization":
         integrator = (

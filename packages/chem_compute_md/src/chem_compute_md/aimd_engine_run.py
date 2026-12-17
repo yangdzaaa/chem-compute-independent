@@ -13,6 +13,9 @@ from .aimd_trajectory_logs import _CP_RUN_TYPE, _CP_STEP
 _LOG_WINDOW = 256 * 1024
 _CP2K_VERSION = re.compile(r"^\s*CP2K\|\s+version string:\s+CP2K version\s+(\S+)")
 _CP2K_ENDED = re.compile(r"^(?:\*+\s+)*PROGRAM ENDED AT\s+\S")
+_CP2K_THERMOSTAT = re.compile(
+    r"^\s*THERMOSTAT\|\s+Type of thermostat\s+(.+?)\s*$", re.I
+)
 _QE_PSEUDO = re.compile(r"^\s*PseudoPot\.\s*#\s*\d+\s+for\s+(\S+)\s+read from file:\s*(.*)$")
 
 
@@ -41,7 +44,7 @@ def _stream_lines(handle, digest):
 
 
 def _log_evidence(engine, head, tail=None):
-    version = mode = last_step = pending_pseudo = None
+    version = mode = last_step = pending_pseudo = thermostat_type = None
     version_count = 0
     error_seen = terminated = False
     optimization = "unverified"
@@ -60,6 +63,8 @@ def _log_evidence(engine, head, tail=None):
                     mode = mode or match[1].upper()
                 if match := _CP_STEP.match(line):
                     last_step = int(match[1])
+                if match := _CP2K_THERMOSTAT.match(line):
+                    thermostat_type = match[1].strip()
                 error_seen |= "[ABORT]" in signal
                 terminated |= bool(_CP2K_ENDED.match(signal))
                 if "GEOMETRY OPTIMIZATION COMPLETED" in signal and signal.startswith("*"):
@@ -95,6 +100,7 @@ def _log_evidence(engine, head, tail=None):
     return dict(
         version=version if version_count == 1 else None,
         mode=mode,
+        thermostat_type=thermostat_type,
         last_reported_tail_step=last_step,
         reported_pseudopotential_filenames=pseudos,
         conflicting_pseudopotential_labels=sorted(conflicts),

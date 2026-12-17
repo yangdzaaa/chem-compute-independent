@@ -819,7 +819,7 @@ def test_native_cp2k_small_molecule_through_stdio(tmp_path):
                 "cp2k-nvt",
                 "md",
                 ensemble="NVT",
-                thermostat="csvr",
+                thermostat="nose_hoover",
                 thermostat_tau_fs=25,
                 steps=2,
                 timestep_fs=0.5,
@@ -831,7 +831,7 @@ def test_native_cp2k_small_molecule_through_stdio(tmp_path):
                 "md",
                 continuation=dict(run_id="cp2k-nvt", receipt_sha256=nvt["receipt_sha256"]),
                 ensemble="NVT",
-                thermostat="csvr",
+                thermostat="nose_hoover",
                 thermostat_tau_fs=25,
                 steps=1,
                 timestep_fs=0.5,
@@ -1114,6 +1114,7 @@ def test_cp2k_thermostat_requires_native_restart_state(tmp_path):
         timeout_seconds=4,
     )
     log, outputs = _cp_motion("md", 0, 1)
+    log = " THERMOSTAT| Type of thermostat                               Nose-Hoover-Chains\n" + log
     code = "".join(f"{line}\n" for line in outputs.splitlines())
     _stub(binaries, "cp2k", "CP2K version 2025.1", "", code=code + f"print({log!r})\n")
 
@@ -1124,15 +1125,16 @@ def test_cp2k_thermostat_requires_native_restart_state(tmp_path):
             plan = _ok(await _engine(client, prepare))
             assert "ENSEMBLE NVT" in plan["input_text"]
             assert "&CSVR" in plan["input_text"]
-            result = _ok(await _engine(
+            response = await _engine(
                 client,
                 prepare | dict(
                     operation="run", run_id="nvt", execute=True,
                     expected_input_sha256=plan["input_sha256"],
                 ),
-            ))
-            assert result["state"] == "finished"
-            assert result["checkpoint"] is None
+            )
+            assert response["status"] == "partial"
+            result = response["result"]
+            assert "requested csvr" in result["diagnostic"]
             continuation = prepare | {
                 "continuation": dict(run_id="nvt", receipt_sha256=result["receipt_sha256"])
             }
