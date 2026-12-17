@@ -98,7 +98,11 @@ def compare_runtime_files(source_root: Path, installed_root: Path) -> dict[str, 
 
 
 def probe_new_process(
-    installed_root: Path, python_executable: str | None = None, *, include_origin: bool = False,
+    installed_root: Path,
+    python_executable: str | None = None,
+    *,
+    include_origin: bool = False,
+    include_binding: bool = False,
 ) -> dict[str, Any]:
     """Import the installed router in a fresh process and return its metadata."""
     installed_root = installed_root.resolve()
@@ -167,6 +171,29 @@ def probe_new_process(
     payload["status"] = "ok"
     if include_origin and "runtime_root" not in payload and launch_probe[0] == "-c":
         payload["runtime_root"] = str(runtime)
+    if include_binding:
+        manager_root = installed_root if (installed_root / "active-release.json").is_file() else None
+        registered = installed_root / "launch.py"
+        if manager_root is None and registered.is_symlink():
+            try:
+                manager_root = registered.resolve(strict=True).parent
+            except (OSError, RuntimeError):
+                manager_root = None
+        if manager_root is not None:
+            state_path = manager_root / "active-release.json"
+            try:
+                state = json.loads(state_path.read_bytes())
+                current = state["current"]
+                if state.get("version") == "chem.compute.active-release.v1":
+                    payload["active_binding"] = {
+                        "manager_root": str(manager_root),
+                        "release": current["release"],
+                        "python": current["python"],
+                        "release_id": current.get("release_id"),
+                        "manifest_sha256": current.get("manifest_sha256"),
+                    }
+            except (OSError, UnicodeError, ValueError, TypeError, KeyError):
+                payload["active_binding_error"] = "active_release_binding_unreadable"
     return payload
 
 
@@ -178,8 +205,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("installed_root", type=Path, help="release, manager, registered root, or installed tools/mcp")
     parser.add_argument("--python", dest="python_executable", default=None)
     args = parser.parse_args(argv)
-    source_process = probe_new_process(args.source_root, args.python_executable, include_origin=True)
-    installed_process = probe_new_process(args.installed_root, args.python_executable, include_origin=True)
+    source_process = probe_new_process(
+        args.source_root, args.python_executable, include_origin=True, include_binding=True
+    )
+    installed_process = probe_new_process(
+        args.installed_root, args.python_executable, include_origin=True, include_binding=True
+    )
     source_path = source_process.get("runtime_root")
     installed_path = installed_process.get("runtime_root")
     if source_path and installed_path:

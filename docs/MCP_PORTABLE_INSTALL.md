@@ -273,6 +273,11 @@ python /absolute/path/release/manage.py rollback --manager-root /absolute/path/m
 此测试启动源码 stdio，从实时工具目录取得 schema 并检查 Skill 示例绑定。
 例如 `supported-intervals` 的构造矩阵沿用示例中的候选 ID，避免把区间上下文绑定到其他样本。
 
+`tools/mcp/runtime_parity.py` 的命令行模式会额外读取 manager 的当前绑定，
+报告活动发行、解释器和清单摘要。它与新进程的 `server_version` 一起用于区分
+已经切换的活动发行和仍持有旧 schema 的在途会话。旧会话继续完成当前请求，后续新进程
+应使用 manager 当前绑定并重新发现完整 schema。
+
 ## 项目和远程配置
 
 这些变量在 MCP 客户端环境中设置，不需要写进源码。项目目录必须存在，证据目录必须在开发仓库和安装目录之外。
