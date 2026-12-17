@@ -1,9 +1,113 @@
+import json
 from copy import deepcopy
 from hashlib import sha256
 
 from _mcp_router_helpers import load_mcp_module
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from _mcp_test_helpers import (
+    ROOT,
+    call_mcp_tool,
+    initialize_mcp,
+    portable_test_binding,
+    skill_example,
+    start_mcp_server,
+)
 from pytest import approx
+
+
+def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
+    binding = portable_test_binding()
+    skills = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
+    cases = skills / "chem-real-compute-orchestration/references/cases.md"
+    tool = "chem_compute_campaign_evidence_matrix"
+    marker = f"```json mcp={tool} case=paired-retry-overhead\n"
+    args = json.loads(cases.read_text(encoding="utf-8").split(marker, 1)[1].split("```", 1)[0])
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process, "chem_compute_list_tools", dict(server="compute", tool=tool, detail="full"), 2
+        )
+        assert schema["tools"][0]["inputSchema"]["properties"]["paired"]["properties"]["from_tasks"]
+        result = call_mcp_tool(process, tool, args, 3)
+        assert result["status"] == "ok", result
+        efficiency = result["efficiency"]
+        assert efficiency["C_valid"]["rate_bounds"] == [1, 1]
+        assert efficiency["P_first"]["bounds"] == [0.5, 0.5]
+        assert efficiency["cost_only_systems"] == 2
+        assert efficiency["costs"]["dft_core_hours"]["sum"] == 10
+        workflow = efficiency["workflows"][0]
+        assert workflow["dft_core_hours_bounds"] == [6, 6]
+        assert workflow["gpu_hours_bounds"] == [0.5, None]
+        assert workflow["incomplete"] == []
+        paired = result["paired"]
+        assert paired["version"] == "paired-dft.v2"
+        branch = next(row for row in paired["runs"] if row["arm"] == "B")
+        assert (branch["state"], branch["acceptance_attempt"], branch["result_id"]) == (
+            "FAILED",
+            2,
+            "r-b",
+        )
+        comparison = paired["comparisons"][0]
+        assert "unallocated_workflow_overhead" in comparison["decision_reasons"]
+        assert comparison["metrics"]["first_force"]["delta"] == 1
+        assert comparison["metrics"]["scf_iterations"]["delta"] == -5
+        assert comparison["metrics"]["ionic_steps"]["delta"] == 0
+        assert comparison["metrics"]["accepted"]["delta"] == 0
+        assert comparison["arm_summary"]["B"]["dft_core_hours_bounds"] == [4, 4]
+        overhead = paired["overhead"]
+        assert overhead["shared"]["cost_bounds"]["dft_core_hours"] == [2, 2]
+        assert overhead["B"]["cost_bounds"]["mlip_cpu_hours"] == [1, 1]
+        assert overhead["B"]["cost_bounds"]["gpu_hours"] == [0.5, 0.5]
+        assert overhead["B"]["cost_bounds"]["model_load_s"] == [18, 18]
+        assert paired["missing"] == [["pair", "C"]]
+
+        review = args["tasks"][2]
+        review.update(acceptance_withdrawn=True, withdrawal_source_ref="withdrawn-review")
+        withdrawn = call_mcp_tool(process, tool, args, 4)["paired"]["comparisons"][0]
+        assert withdrawn["metrics"]["accepted"]["delta"] is None
+        assert withdrawn["metrics"]["accepted"]["roster_bounds"] == [-1, 0]
+        assert withdrawn["arm_summary"]["B"]["dft_core_hours_bounds"] == [4, 4]
+        review.pop("acceptance_withdrawn")
+        review.pop("withdrawal_source_ref")
+        args["paired"]["overhead_system_ids"]["B"].append("clean-slab")
+        assert call_mcp_tool(process, tool, args, 5)["reason"] == "duplicate_paired_overhead_system"
+        args["paired"]["overhead_system_ids"]["B"].pop()
+        assert call_mcp_tool(process, tool, args, 6)["paired"] == paired
+        args["tasks"][-1]["state"] = "RUNNING"
+        open_result = call_mcp_tool(process, tool, args, 7)
+        assert open_result["paired"]["overhead"]["B"]["cost_bounds"]["gpu_hours"] == [0.5, None]
+        assert open_result["efficiency"]["C_valid"]["rate_bounds"] == [1, 1]
+        assert open_result["efficiency"]["dft_core_hours_per_valid"] is None
+        args["tasks"][-1]["state"] = "COMPLETED"
+        args["paired"]["overhead_system_ids"]["B"] = ["unknown"]
+        assert call_mcp_tool(process, tool, args, 8)["reason"] == "missing_paired_overhead_system"
+        args["paired"]["overhead_system_ids"]["B"] = ["model-start"]
+        replay = args["tasks"][3]
+        replay.update(
+            state="COMPLETED",
+            result_id="r-b",
+            accepted=True,
+            acceptance_withdrawn=True,
+            withdrawal_source_ref="retracted-duplicate",
+        )
+        revoked = call_mcp_tool(process, tool, args, 9)
+        assert revoked["efficiency"]["C_valid"]["lower"] == 1
+        assert revoked["paired"]["comparisons"][0]["metrics"]["accepted"]["roster_bounds"] == [
+            -1,
+            0,
+        ]
+        assert revoked["efficiency"]["costs"]["dft_core_hours"]["sum"] == 10
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_finite_roster_stratified_variance_matches_hand_calculation():
@@ -28,9 +132,244 @@ def test_finite_roster_stratified_variance_matches_hand_calculation():
         standard_error=12**0.5 / 5,
         stratification_dimensions=["metal"],
     )
-    assert _sampled_delta(pairs[:1], "dft_core_hours", {("Cu",): (3, 2)}, ("metal",))[
-        "delta"
-    ] is None
+    assert (
+        _sampled_delta(pairs[:1], "dft_core_hours", {("Cu",): (3, 2)}, ("metal",))["delta"] is None
+    )
+
+
+def test_pair_draw_keeps_holdout_populations_separate_and_uses_frozen_labels():
+    from test_bridge_replay import matrix
+
+    rows = [
+        dict(
+            pair_id=str(i),
+            parent_id=f"p{i}",
+            initial_hash=f"hash-{i}",
+            metal="Cu" if i < 4 else "Ag",
+            facet="111",
+            adsorbate="NO",
+            model_version="design-model",
+            dft_settings_hash="pbe",
+            acceptance_rule="intact",
+            environment="host",
+            dft_resource_profile="8-cpu-no-gpu",
+            clean_reference_sha256="f" * 64,
+        )
+        for i in range(5)
+    ]
+    plan = dict(
+        origins=rows, holdout_metals=["Cu"], stratify_by=["model_version"], seed=6, per_stratum=1
+    )
+    design = matrix(paired=plan)["paired"]["design"]
+    assert matrix(paired=dict(plan, origins=list(reversed(rows))))["paired"]["design"] == design
+    assert {row["split"]: row["inclusion_probability"] for row in design} == {
+        "test": 0.25,
+        "development": 1.0,
+    }
+    plan["runs"] = [
+        dict(
+            row,
+            arm=arm,
+            model_version="actual-arm-model",
+            dft_core_hours=cost,
+            accepted=arm == "A" or row["metal"] == "Ag",
+        )
+        for row in design
+        for arm, cost in (("A", 2), ("B", 1 if row["metal"] == "Cu" else 8))
+    ]
+    report = matrix(paired=plan)["paired"]
+    contrasts = {
+        row["split"]: row
+        for row in report["comparisons"]
+        if row["metal"] is None and row["arm"] == "B"
+    }
+    test = contrasts["test"]["metrics"]
+    development = contrasts["development"]["metrics"]
+    assert test["dft_core_hours"]["finite_roster"]["population"] == 4
+    assert test["dft_core_hours"]["finite_roster"]["delta"] == -1
+    assert test["accepted"]["roster_bounds"] == [-1, 0.5]
+    assert development["dft_core_hours"]["finite_roster"]["population"] == 1
+    assert development["dft_core_hours"]["finite_roster"]["delta"] == 6
+    assert development["accepted"]["roster_bounds"] == [0, 0]
+    assert "partial_sampled_roster" in contrasts["test"]["decision_reasons"]
+    plan["runs"][0]["clean_reference_sha256"] = "e" * 64
+    assert matrix(paired=plan)["reason"] == "unmatched_clean_reference"
+    plan["runs"][0]["clean_reference_sha256"] = "f" * 64
+    for row in rows:
+        row.pop("dft_resource_profile")
+    plan["runs"][0]["dft_resource_profile"] = "16-cpu-no-gpu"
+    assert matrix(paired=plan)["reason"] == "unmatched_dft_resource_profile"
+
+
+def test_trial_priority_withheld_for_mixed_dft_cost_basis():
+    from test_bridge_replay import matrix
+
+    origins = [
+        dict(
+            pair_id=str(i),
+            parent_id=f"p{i}",
+            initial_hash=f"f{i}",
+            metal="Cu",
+            facet="111",
+            adsorbate="NO",
+            dft_settings_hash="settings",
+            acceptance_rule="intact",
+            environment="same-build",
+        )
+        for i in range(2)
+    ]
+    runs = [
+        dict(
+            origin,
+            arm=arm,
+            hardware="same-cpu",
+            accepted=True,
+            identity_retained=True,
+            top_k_recall=1,
+            false_elimination_rate=0,
+            dft_core_hours=hours,
+            result_id=origin["pair_id"],
+        )
+        for origin in origins
+        for arm, hours in (("A", 4), ("B", 2))
+    ]
+    plan = dict(
+        origins=origins,
+        holdout_metals=["Cu"],
+        runs=runs,
+        limits=dict(
+            min_recall=1, max_false_elimination=0, max_acceptance_loss=0, max_identity_loss=0
+        ),
+    )
+    assert matrix(paired=plan)["paired"]["comparisons"][0]["decision"] == "prioritize_height_test"
+    for row in runs[2:]:
+        row["hardware"] = "different-cpu"
+    comparison = matrix(paired=plan)["paired"]["comparisons"][0]
+    assert comparison["metrics"]["dft_core_hours"]["delta"] == -2
+    assert comparison["decision"] == "insufficient_evidence"
+    assert comparison["decision_reasons"] == ["mixed_dft_cost_basis"]
+
+
+def test_paired_ml_relabel_preserves_screen_uncertainty_stdio(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "packages/chem_compute_ml/tests"))
+    from chem_compute_ml.aligned_validation import digest
+    from test_aligned_frames import paired_case
+
+    tool = "chem_compute_campaign_evidence_matrix"
+    args = skill_example(
+        "chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="paired"
+    )
+    frames = paired_case()
+    args["arguments"].update(aligned_frames=frames["aligned_frames"])
+    plan = args["arguments"]["pair_plan"]
+    plan.update(arms={"B": "m1"})
+    plan.pop("budget_comparisons")
+    missing = [row for row in frames["aligned_frames"] if row["candidate_id"] == "2"]
+    references = [row.pop("dft") for row in missing]
+    for row in missing:
+        row["reference_pending"] = True
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        for request_id, server, name in ((2, "compute", tool), (3, "mlip", args["tool"])):
+            schema = call_mcp_tool(
+                process,
+                "chem_compute_list_tools",
+                dict(server=server, tool=name, detail="full"),
+                request_id,
+            )
+            assert schema["tools"][0]["inputSchema"]
+        before = call_mcp_tool(process, "chem_compute_call_tool", args, 4)["result"]["aligned"]
+        audit = before["screening"][0]
+        assert audit["top_k_recall"] is None and audit["false_elimination_bounds"][
+            "upper"
+        ] == approx(2 / 3)
+        plan["expected_design_sha256"] = {
+            audit["comparison_group"]: {"B": audit["design_sha256"]},
+        }
+
+        def replay(export, request_id):
+            return call_mcp_tool(
+                process,
+                tool,
+                {"paired": {k: export[k] for k in ("paired", "paired_sha256")}},
+                request_id,
+            )
+
+        early = replay(before, 5)["paired"]
+        assert len(early["screening"]) == 1
+        observed = early["screening"][digest(audit)]
+        assert observed["pool_top_k_recall"] is None
+        assert observed["false_elimination_bounds"] == audit["false_elimination_bounds"]
+        for row, reference in zip(missing, references, strict=True):
+            row["dft"] = reference
+            row.pop("reference_pending")
+        after = call_mcp_tool(process, "chem_compute_call_tool", args, 6)["result"]["aligned"]
+        verified = after["screening"][0]
+        assert verified["design_pinned"] and verified["status"] == "census"
+        final = replay(after, 7)["paired"]
+        observed = final["screening"][digest(verified)]
+        assert observed["pool_false_elimination_rate"] == approx(2 / 3)
+        assert all(row["decision"] == "insufficient_evidence" for row in final["comparisons"])
+        assert final["causal_savings"] is None
+
+        altered = deepcopy(after)
+        altered["paired"]["runs"][0]["pool_false_elimination_rate"] = 0
+        assert replay(altered, 8)["reason"] == "paired_export_hash_mismatch"
+        altered["paired_sha256"] = digest(altered["paired"])
+        assert replay(altered, 9)["reason"] == "paired_screen_evidence_hash_mismatch"
+        assert replay(after, 10)["paired"] == final
+
+        args["arguments"]["aligned_frames"] = candidates = [
+            row for row in frames["aligned_frames"] if row["ml"]["weight_ref"] == "m1"
+        ]
+        for i in range(3, 6):
+            candidate = deepcopy(candidates[0])
+            candidate.update(
+                candidate_id=str(i), pair_id=str(i), parent_id=str(i), initial_hash=str(i) * 64
+            )
+            candidate["ml"]["energy_ev"] = candidate["dft"]["energy_ev"] = i
+            candidates.append(candidate)
+        for row in candidates[1:]:
+            row["dft"].pop("valid")
+        plan.pop("expected_design_sha256")
+        plan.update(sampling="stratified_srswor", draw=dict(seed=2, rejected_per_stratum=2))
+        drawn = call_mcp_tool(process, "chem_compute_call_tool", args, 11)["result"]["aligned"]
+        audit = drawn["screening"][0]
+        assert [row["inclusion_probability"] for row in audit["draw"]] == [0.4, 0.4]
+        plan["expected_design_sha256"] = {audit["comparison_group"]: {"B": audit["design_sha256"]}}
+        for i, row in enumerate(audit["draw"]):
+            candidates[int(row["candidate_id"])]["dft"]["valid"] = bool(i)
+        sampled = call_mcp_tool(process, "chem_compute_call_tool", args, 12)["result"]["aligned"]
+        report = sampled["screening"][0]
+        assert report["design_pinned"] and report["false_elimination_rate"] == approx(5 / 7)
+        projected = replay(sampled, 13)["paired"]["screening"][digest(report)]
+        assert projected["screening_standard_error"] == approx(
+            (25 * 0.6 * (2 / 7) ** 2 / 4) ** 0.5 / 3.5
+        )
+        assert projected["pool_top_k_recall"] is None
+        assert projected["false_elimination_interval"] == report["false_elimination_interval"]
+
+        inject = deepcopy(after["paired"])
+        inject["from_tasks"] = True
+        row = dict(inject["runs"][0], accepted=True)
+        row.pop("evidence_sha256")
+        inject["runs"][0] = row
+        assert (
+            call_mcp_tool(process, tool, {"paired": inject}, 14)["reason"]
+            == "unbound_paired_task_evidence"
+        )
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
 
 
 def test_accounting_observations_stdio(tmp_path):
