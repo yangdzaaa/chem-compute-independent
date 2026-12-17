@@ -516,5 +516,51 @@ async def _handle_sdk_call_tool(
 
 async def run_sdk_mcp_server(server: str) -> None:
     load_tools = partial(dispatch_tools, server, build_tools)
-    handler = partial(_handle_sdk_call_tool, local_batch_limiter=anyio.CapacityLimiter(4))
+    active_batches = anyio.CapacityLimiter(4)
+    admitted_batches = anyio.CapacityLimiter(8)
+
+    async def handler(app, route, tools, name, arguments):
+        is_batch = (
+            route == "compute"
+            and arguments is not None
+            and "batch" in arguments
+            and normalize_tool_call_name(route, name, tools) == "chem_compute_call_tool"
+        )
+        if not is_batch:
+            return await _handle_sdk_call_tool(app, route, tools, name, arguments)
+        try:
+            admitted_batches.acquire_nowait()
+        except anyio.WouldBlock:
+            return mcp_error_call_result(
+                {
+                    "requested_tool": name,
+                    "canonical_tool": "chem_compute_call_tool",
+                    "compatibility_alias_used": name != "chem_compute_call_tool",
+                    "handler_executed": False,
+                    "call_status": "error",
+                    "result_status": "failed",
+                    "payload": None,
+                    "error": canonical_mcp_error(
+                        code="local_batch_busy",
+                        message="Retry the batch after an outstanding batch finishes.",
+                        retryable=True,
+                        details={
+                            "max_active_batches": active_batches.total_tokens,
+                            "max_admitted_batches": admitted_batches.total_tokens,
+                        },
+                    ),
+                }
+            )
+        try:
+            return await _handle_sdk_call_tool(
+                app,
+                route,
+                tools,
+                name,
+                arguments,
+                local_batch_limiter=active_batches,
+            )
+        finally:
+            admitted_batches.release()
+
     await serve_sdk_mcp(server, load_tools, handler, runtime_server_version())
