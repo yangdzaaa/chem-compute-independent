@@ -1,0 +1,251 @@
+"""Source MCP and real subprocess recovery on a dedicated project authority."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, mcp_notification, skill_example
+from jsonschema import validate
+
+REPO = Path(__file__).resolve().parents[3]
+SUBMIT = "chem_compute_project_submit"
+RECONCILE = "chem_compute_project_reconcile"
+STATUS = "chem_compute_project_status"
+COLLECT = "chem_compute_project_collect"
+ANALYZE = "chem_compute_project_analyze"
+RECOVER = "chem_compute_project_recover"
+PREPARE = "chem_compute_project_prepare"
+
+_SERVER = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import chem_mcp_server, mcp_router_catalog
+from chem_compute_ops import project_task_store
+from chem_compute_ops.postgresql_durable_state_store import PostgresqlDurableStateStore
+
+def no_remote(**_):
+    raise AssertionError("an isolated local project must never call SSH")
+
+save = project_task_store.save_task_event
+mode = sys.argv[2]
+def injected(arguments, **event):
+    if event['action'] != 'submit' or not event['result'].get('local_run_id'):
+        return save(arguments, **event)
+    if mode == 'crash':
+        os._exit(73)
+    if mode == 'disconnect':
+        from contextlib import contextmanager
+        import psycopg
+        original = PostgresqlDurableStateStore._connect
+        @contextmanager
+        def disconnected(store):
+            with original(store) as connection:
+                backend = connection.info.backend_pid
+                with psycopg.connect(store.dsn, autocommit=True) as control:
+                    assert control.execute('select pg_terminate_backend(%s)', (backend,)).fetchone()[0]
+                yield connection
+        PostgresqlDurableStateStore._connect = disconnected
+        try:
+            return save(arguments, **event)
+        finally:
+            PostgresqlDurableStateStore._connect = original
+    return save(arguments, **event)
+
+project_task_store.save_task_event = injected
+mcp_router_catalog.run_remote_process = no_remote
+raise SystemExit(chem_mcp_server.main([]))
+"""
+
+_SOLVER = """
+import os, pathlib, sys, time
+root = pathlib.Path(os.environ["CHEM_TEST_SOLVER_DIR"])
+assert pathlib.Path(sys.argv[1]).read_text().startswith("! HF STO-3G SP")
+with (root / "invocations").open("a") as stream:
+    stream.write(str(os.getpid()) + "\\n")
+print("Program Version 6.1.0", flush=True)
+print("FINAL SINGLE POINT ENERGY -75.123", end="", flush=True)
+(root / "running").touch()
+for _ in range(400):
+    if (root / "release").exists():
+        break
+    time.sleep(0.025)
+else:
+    raise SystemExit(80)
+if (root / "fail").exists():
+    raise SystemExit(42)
+print("456", flush=True)
+print("****ORCA TERMINATED NORMALLY****", flush=True)
+"""
+
+
+@contextmanager
+def _server(env, mode="normal"):
+    with subprocess.Popen(
+        [sys.executable, "-c", _SERVER, str(REPO / "tools/mcp"), mode],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    ) as process:
+        try:
+            initialize_mcp(process)
+            yield process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=10)
+
+
+def _wait_for(check, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if value := check():
+            return value
+        time.sleep(0.03)
+    pytest.fail("local process did not reach expected state")
+
+
+@pytest.fixture
+def native_case(tmp_path):
+    if os.name != "posix":
+        pytest.skip("local ORCA process port requires POSIX")
+    dsn = os.getenv("CHEM_COMPUTE_TEST_DURABLE_STATE_DSN")
+    if not dsn:
+        pytest.skip("requires dedicated PostgreSQL test database")
+    destination = urlsplit(dsn)
+    assert (destination.hostname, destination.port, destination.path) == ("localhost", 54329, "/chem_compute_test")
+    from chem_compute_ops.postgresql_durable_state_store import PostgresqlDurableStateStore
+    from psycopg import connect, sql
+
+    schema = "test_local_native_" + uuid.uuid4().hex[:12]
+    PostgresqlDurableStateStore(dsn=dsn, schema=schema)
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "water.inp").write_text(
+        "! HF STO-3G SP\n%maxcore 64\n* xyz 0 1\nO 0 0 0\nH 0 0 0.95\nH 0.9 0 -0.3\n*\n"
+    )
+    exe = tmp_path / "controlled-orca"
+    exe.write_text(f"#!{sys.executable}\n{_SOLVER}")
+    exe.chmod(0o700)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    env = {**os.environ, "CHEM_COMPUTE_PROJECT_ROOT": str(root), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+           "CHEM_COMPUTE_EXECUTION_MODE": "assist", "CHEM_COMPUTE_TASK_AUTHORITY_DSN": dsn,
+           "CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA": schema, "CHEM_TEST_SOLVER_DIR": str(tmp_path),
+           "CHEM_COMPUTE_LOCAL_ORCA_EXECUTABLE": str(exe)}
+    try:
+        yield tmp_path, root, env
+    finally:
+        (tmp_path / "release").touch()
+        with connect(dsn) as connection:
+            connection.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
+
+
+def _discover(process, names):
+    assert "local-runtime" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+    result = call_mcp_tool(process, "chem_compute_list_tools", {
+        "server": "chem-compute", "tools": names, "detail": "full",
+    }, 3)
+    assert result["status"] == "ok", result
+    schemas = {row["name"]: row["inputSchema"] for row in result["tools"]}
+    assert set(schemas) == set(names)
+    return schemas
+
+
+@pytest.mark.parametrize("fault", ["normal", "disconnect", "crash", "solver_failed", "timeout", "truncated"])
+def test_native_local_run_reconciles_without_redispatch(native_case, fault, monkeypatch):
+    directory, _root, env = native_case
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", env["CHEM_COMPUTE_EVIDENCE_ROOT"])
+    submit = skill_example("chem-real-compute-orchestration", SUBMIT, case="local_orca_checked_input")
+    reconcile = skill_example("chem-real-compute-orchestration", RECONCILE, case="local_orca_lost_reply")
+    context = {"task_id": submit["task_id"], "engine": "orca", "backend": "local",
+               "receipt_detail": "full", "execute": True}
+    prepare = {**context, "input_path": "water.inp", "task_family": "single_point",
+               "resources": {"nodes": 1, "ntasks": 1, "mem": "256M", "partition": "local",
+                             "walltime": "00:00:02" if fault == "timeout" else "00:00:10"}}
+    if fault == "solver_failed":
+        (directory / "fail").touch()
+    if fault == "truncated":
+        # A controlled executable claims exit success with no native end marker.
+        path = Path(env["CHEM_COMPUTE_LOCAL_ORCA_EXECUTABLE"])
+        path.write_text(path.read_text().replace('print("****ORCA TERMINATED NORMALLY****", flush=True)', "pass"))
+    with _server(env, fault) as process:
+        schemas = _discover(process, [PREPARE, SUBMIT, RECONCILE, STATUS, COLLECT, ANALYZE, RECOVER])
+        for name, example in ((SUBMIT, submit), (RECONCILE, reconcile), (PREPARE, prepare)):
+            validate(example, schemas[name])
+        applied = call_mcp_tool(process, PREPARE, prepare, 4)
+        assert applied["status"] == "prepared", applied
+        workdir = Path(applied["workdir"])
+        if fault == "crash":
+            mcp_notification(process, {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                                       "params": {"name": SUBMIT, "arguments": submit}})
+            assert process.wait(timeout=15) == 73
+        else:
+            submitted = call_mcp_tool(process, SUBMIT, {**submit, "receipt_detail": "full"}, 5)
+            assert submitted["status"] == ("uncertain" if fault == "disconnect" else "submitted"), submitted
+            assert submitted["local_run_id"] and not submitted.get("job_id")
+            if fault != "disconnect":
+                from chem_compute_ops.project_task_store import task_directory
+
+                task_files, _ = task_directory({**context, "project_root": str(_root), "task_id": submit["task_id"]})
+                assert not (task_files / "submit-reservation").exists()
+            if fault == "disconnect":
+                assert submitted["persistence_status"] == "failed"
+                assert submitted["next_action"] == "reconcile"
+
+    _wait_for((directory / "running").exists)
+    with _server(env) as first, _server(env) as second:
+        if fault != "timeout":
+            running = call_mcp_tool(first, RECONCILE, reconcile, 8)
+            assert running["status"] == "running", running
+            assert running["persistence_status"] == "saved"
+            assert running["local_pid"] == int((directory / "invocations").read_text())
+            blocked = call_mcp_tool(first, COLLECT, {**context, "artifact_names": ["water.out"]}, 9)
+            assert "completed_local_run_required" in blocked["blockers"], blocked
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                duplicate = [workers.submit(
+                    call_mcp_tool, server, SUBMIT, {**submit, "receipt_detail": "full"}, 10,
+                ) for server in (first, second)]
+                assert all(item.result()["submission_reused"] for item in duplicate)
+            assert len((directory / "invocations").read_text().splitlines()) == 1
+            (directory / "release").touch()
+        expected = {"solver_failed": "failed", "timeout": "timeout"}.get(fault, "completed")
+
+        def observed():
+            result = call_mcp_tool(first, STATUS, context, 11)
+            return result if result["status"] == expected else None
+
+        complete = _wait_for(observed)
+        assert complete["local_terminal_confirmed"] is True
+        assert not complete.get("scheduler_terminal_confirmed")
+        if fault in {"solver_failed", "timeout"}:
+            assert complete["exit_code"] == (42 if fault == "solver_failed" else -9)
+            blocked = call_mcp_tool(first, COLLECT, {**context, "artifact_names": ["water.out"]}, 12)
+            assert "completed_local_run_required" in blocked["blockers"]
+            return
+        assert complete["exit_code"] == 0
+        output = workdir / "water.out"
+        verified = output.read_bytes()
+        output.write_bytes(verified[:-1])
+        changed = call_mcp_tool(first, COLLECT, {**context, "artifact_names": ["water.out"]}, 13)
+        assert changed["blockers"] == ["local_run_output_identity_changed:water.out"], changed
+        output.write_bytes(verified)
+        collected = call_mcp_tool(first, COLLECT, {**context, "artifact_names": ["water.out"]}, 14)
+        assert collected["status"] == "collected", collected
+        assert collected["output_identity"]["water.out"]["sha256"] == hashlib.sha256(verified).hexdigest()
+        parsed = call_mcp_tool(first, ANALYZE, context, 15)
+        assert parsed["status"] in {"analyzed", "blocked"}, parsed
+        assert parsed.get("scientific_qualification_passed") is not True
+        if fault != "truncated":
+            assert parsed["status"] == "analyzed", parsed
+            assert "-75.123456" in str(parsed["analysis_result"])
+        else:
+            assert (parsed.get("analysis_result") or {}).get("quality", {}).get("status") != "pass"
+        assert len((directory / "invocations").read_text().splitlines()) == 1
