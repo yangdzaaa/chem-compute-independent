@@ -388,6 +388,7 @@ def _md_receipt(
     two_surface_sites=False,
     isolate_seed_two=False,
     delayed_aimd=False,
+    mlp=False,
 ):
     top = workdir / "top.gro"
     top.write_text(
@@ -423,9 +424,14 @@ def _md_receipt(
         from ase.io import write
 
         top = path = workdir / "trajectory.extxyz"
-        write(
-            path, [Atoms("PtCN", positions=frame * 10, cell=[50] * 3, pbc=True) for frame in coords]
-        )
+        if mlp:
+            page = _mlp_geometry_page(process, workdir, coords)
+            path.write_bytes(page["value"]["extxyz"].encode())
+        else:
+            write(
+                path,
+                [Atoms("PtCN", positions=frame * 10, cell=[50] * 3, pbc=True) for frame in coords],
+            )
         source_options["aimd"] = dict(frame_interval_fs=2.0, first_step=10, step_interval=2)
         if delayed_aimd:
             source_options["aimd"].update(first_time_ps=1.0, frame_interval_fs=1000.0)
@@ -505,6 +511,7 @@ def _md_receipt(
         surface=surface,
         carbon=[1],
         nitrogen=[2],
+        **({"mlp_trajectory": page} if mlp else {}),
         **({"charge_mapping": example["charge_profile"]} if double else {}),
         **(
             dict(replica_paths=[[str(path)], [str(second)]], independent_replicas_ref="fixture")
@@ -512,6 +519,70 @@ def _md_receipt(
             else {}
         ),
     )
+
+
+def _mlp_geometry_page(process, workdir, coords):
+    from chem_compute_ml.mlp_fitting_data import digest, json_bytes
+
+    tool = {"server": "ml-train", "tool": "mlp_read_receipt"}
+    schema = call_mcp_tool(process, "chem_compute_list_tools", dict(tool, detail="full"), 75)
+    assert schema["tools"][0]["inputSchema"]
+    case = skill_example(
+        "chem-real-compute-orchestration",
+        "chem_compute_campaign_plan_followups",
+        case="mlp-trajectory-source",
+    )["task"]["handoff"]["md_analysis"]["mlp_trajectory"]
+    frames = [
+        dict(
+            step=10 + i * 2,
+            time_fs=i * 2.0,
+            geometry=dict(
+                species=["Pt", "C", "N"],
+                positions_angstrom=(frame * 10).tolist(),
+                cell_angstrom=(50 * np.eye(3)).tolist(),
+                pbc=[True] * 3,
+            ),
+            momenta_ase=[[0.0] * 3] * 3,
+            potential_energy_ev=-i * 0.01,
+            fixed_indices=[],
+        )
+        for i, frame in enumerate(coords)
+    ]
+    result = dict(
+        status="ok",
+        trajectory_id="controlled-md",
+        parent_id="controlled-Pt",
+        model_sha256="a" * 64,
+        frames=frames,
+    )
+    raw = json_bytes(
+        dict(
+            version="chem.compute.ml.mlp-workflow.v1",
+            operation="dynamics",
+            request_sha256="b" * 64,
+            result=result,
+            result_sha256=digest(result),
+        )
+    )
+    file = workdir / "mlp-dynamics-fixture.json"
+    file.write_bytes(raw)
+    from hashlib import sha256
+
+    ref = dict(path=str(file), sha256=sha256(raw).hexdigest())
+    response = call_mcp_tool(
+        process,
+        "chem_compute_call_tool",
+        dict(
+            tool,
+            arguments=dict(
+                project_root=str(workdir),
+                request=dict(operation="inspect", section=case["section"], receipt=ref, limit=6),
+            ),
+        ),
+        76,
+    )
+    assert not response["error"], response
+    return response["result"]
 
 
 def _spatial_task(predictor, frame):
@@ -1624,7 +1695,7 @@ def test_energy_parents_withhold_conflicting_evidence(multi, tmp_path, monkeypat
     ]
 
 
-@pytest.mark.parametrize("mode", ["xtc", "aimd", "double_irregular"])
+@pytest.mark.parametrize("mode", ["xtc", "aimd", "mlp", "double_irregular"])
 def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     process = start_mcp_server("compute")
@@ -1646,14 +1717,15 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         md = _md_receipt(
             process,
             tmp_path,
-            mode == "aimd",
+            mode in {"aimd", "mlp"},
             irregular=double,
             double=double,
             two_surface_sites=mode == "xtc",
+            mlp=mode == "mlp",
         )
         parent = task("frame", request(md), "md_interface")
         view = call_mcp_tool(process, call, dict(task=parent), 5)
-        assert view["status"] == "ok", view
+        assert view["status"] == "ok", view["caveats"]
         vasp = view["required_followups"][0]["vasp"]
         parent["handoff"]["vasp_result"] = assessment(vasp)
         net = linked(md, vasp)
@@ -1706,6 +1778,47 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         assert compared["window_s"] == [2.0, 20.0]
         assert set(compared["kmc_flux_per_site_s"]) == {"Cout", "Nout"}
         assert compared["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
+        if mode == "mlp":
+            identity = compared["mlp_trajectory"]
+            assert identity["source_receipt"] == md["mlp_trajectory"]["receipt"]
+            assert identity["trajectory_id"] == "controlled-md"
+            assert (
+                identity["sampled_frames"] == 6
+                and identity["evidence_kind"] == "unlabeled_geometry"
+            )
+            changed = deepcopy(options)
+            parent_page = changed["items"][2]["handoff"]["md_analysis"]["mlp_trajectory"]
+            parent_page["value"]["extxyz"] += "\n"
+            blocked = call_mcp_tool(process, call, dict(task=changed), 77)
+            assert blocked["details"]["mean"]["caveats"] == [
+                "dependency_failed_or_missing:['frame']"
+            ]
+            assert next(row["reason"] for row in blocked["rows"] if row["task_id"] == "frame") == (
+                "MLP_trajectory_page_digest_mismatch"
+            )
+            parent_page["value"]["extxyz"] = md["mlp_trajectory"]["value"]["extxyz"]
+            parent_page["value"]["next_offset"] = 6
+            truncated = call_mcp_tool(process, call, dict(task=changed), 79)
+            assert next(
+                row["reason"] for row in truncated["rows"] if row["task_id"] == "frame"
+            ) == ("MLP_requires_complete_trajectory_page_and_receipt_identity")
+            parent_page["value"]["next_offset"] = None
+            assert (
+                call_mcp_tool(process, call, dict(task=changed), 78)["details"] == result["details"]
+            )
+        if mode == "xtc":
+            short = deepcopy(options)
+            short_spatial, short_mean = short["items"][:2]
+            short_mean["handoff"].update(time_s=2e-12, sample_times_s=[])
+            short_spatial["handoff"]["document"].update(equilibration_s=0, end_time_s=2.5e-12)
+            blocked = call_mcp_tool(process, call, dict(task=short), 70)
+            assert blocked["details"]["mean"]["status"] == "ok"
+            assert blocked["details"]["spatial"]["caveats"] == [
+                "spatial_bridge_requires_matching_time_window"
+            ]
+            short_spatial["handoff"]["document"]["end_time_s"] = 2e-12
+            recovered = call_mcp_tool(process, call, dict(task=short), 71)
+            assert recovered["status"] == "ok", recovered["details"]["spatial"]
         expected_occupied = (5 / 8 + 3 / 9) / 2 if double else 2 / 3
         assert compared["joint_exposure"]["occupied_fraction"] == pytest.approx(expected_occupied)
         joint_error = compared["joint_exposure"]["uncertainty"]
@@ -2622,6 +2735,11 @@ def test_spatial_single_window_selectivity_exposes_sparse_denominator():
     paired = defined["kmc_window_selectivity"]["conditional_simulation_ratio_evidence"]
     assert paired["P"]["status"] == "bounded"
     assert paired["P"]["paired_standard_error"] == pytest.approx(1 / (4 * np.sqrt(3)))
+    np.testing.assert_allclose(
+        defined["kmc_window_selectivity"]["conditional_simulation_covariance"],
+        np.array([[1, -1], [-1, 1]]) / 48,
+    )
+    assert selectivity["conditional_simulation_covariance"] is None
     assert defined["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
 
 
@@ -2644,3 +2762,23 @@ def test_spatial_selectivity_covariance_uses_product_row_jacobian():
     assert report["status"] == "first_order_at_mean_product_flux"
     np.testing.assert_allclose(report["conditional_simulation_covariance"], expected)
     np.testing.assert_allclose(report["parameter_covariance"], expected)
+
+
+def test_spatial_design_selectivity_contrast_preserves_draw_pairing():
+    from chem_compute_campaign.bridge_spatial import _contrast_selectivity
+
+    before = np.array([[1, 3], [2, 2], [3, 1]], dtype=float)
+    after = before[:, ::-1] + [1, 0]
+    variance = np.array([[1, -1], [-1, 1]]) / 100
+    contrast = _contrast_selectivity(before, after, ["P", "Q"], variance, variance)
+    assert contrast["difference"] == pytest.approx({"P": 0.1, "Q": -0.1})
+    signed = np.array([[1, -1], [-1, 1]])
+    np.testing.assert_allclose(contrast["observed_covariance"], signed * (1 / 4 + 1 / 5) ** 2)
+    noise = (1 / 4**2 + 1 / 5**2) / 100
+    np.testing.assert_allclose(contrast["conditional_simulation_covariance"], signed * noise)
+    np.testing.assert_allclose(
+        contrast["estimated_parameter_covariance"], signed * ((1 / 4 + 1 / 5) ** 2 - noise)
+    )
+    assert _contrast_selectivity(
+        before, np.array([[0, 0], [0, 0], [2, 2]]), ["P", "Q"], variance, variance
+    ) == {"status": "unresolved_selectivity_denominator"}

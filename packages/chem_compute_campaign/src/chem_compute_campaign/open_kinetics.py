@@ -495,6 +495,8 @@ def _profile_transient(data):
     streamed = "stream_request" in analysis
     elapsed = None
     aligned = None
+    if streamed and "mlp_trajectory" in analysis:
+        raise ValueError("MLP_trajectory_requires_complete_profile_coordinates")
     if streamed and cfg.exposure:
         raise ValueError("exposure_windows_require_complete_coordinates")
     if cfg.weighting == "elapsed_time" and streamed:
@@ -1004,7 +1006,17 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
         result = open_transient(request, integrate_flux=integrate_flux, linearize=linearize)
         for rate in result.get("rates", []):
             if rate["ts"] in evidence:
-                rate["neb_evidence"] = evidence[rate["ts"]]
+                channel = evidence[rate["ts"]]
+                rate["neb_evidence"] = channel
+                rate.update(
+                    channel.get(
+                        "network_enthalpy",
+                        dict(
+                            reaction_enthalpy_kj_mol=None,
+                            reaction_enthalpy_status="independent_enthalpy_evidence_unavailable",
+                        ),
+                    )
+                )
         if "strata" in result:
             result["neb_evidence"] = evidence
         return result

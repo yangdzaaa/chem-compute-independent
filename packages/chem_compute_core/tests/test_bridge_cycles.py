@@ -337,6 +337,16 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         reverse_grid = reverse_evidence["thermal_grid"]
         assert reverse_grid["rows"] == grid["rows"]
         assert reverse_evidence["enthalpy"] == step["neb_evidence"]["enthalpy"]
+        assert reverse_rate["reaction_enthalpy_kj_mol"] == -step["reaction_enthalpy_kj_mol"]
+        assert (
+            reverse_rate["forward_activation_enthalpy_kj_mol"]
+            == (step["reverse_activation_enthalpy_kj_mol"])
+        )
+        assert (
+            reverse_rate["reverse_activation_enthalpy_kj_mol"]
+            == (step["forward_activation_enthalpy_kj_mol"])
+        )
+        assert reverse_rate["reaction_enthalpy_status"] == "source_bound"
         for forward, reverse in zip(
             grid["network_tst"]["rows"], reverse_grid["network_tst"]["rows"], strict=True
         ):
@@ -645,6 +655,16 @@ def _check_actual_sources_to_spatial(process, campaign, periodic_domain, periodi
     assert compared["geometry_basis"] == "caller_synthetic_sites"
     assert compared["molecular_source"]["sha256"] == conformer["sha256"]
     assert compared["neb_qualifications"] == {"diffusion": periodic["qualification_id"]}
+    enthalpy = compared["reaction_enthalpy_conditions"]["diffusion"]
+    source_rate = next(row for row in fitted["rates"] if row["ts"] == "diffusion")
+    assert enthalpy == {
+        "temperature_k": 300,
+        "reference_state": source_rate["reference_state"],
+        "reaction_enthalpy_status": "source_bound",
+        "reaction_enthalpy_kj_mol": source_rate["reaction_enthalpy_kj_mol"],
+        "reactant_activities": {},
+        "product_activities": {},
+    }
     hartree_ev = physical_constants["Hartree energy in eV"][0]
     expected_g = -2.0 + (conformer["g_hartree"] - conformer["electronic_hartree"]) * hartree_ev
     assert fitted["species"]["product"]["g_ev"] == pytest.approx(expected_g, abs=1e-8)

@@ -6,6 +6,7 @@ import math
 import os
 import stat
 from collections import Counter
+from io import StringIO
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -17,6 +18,7 @@ from scipy.signal import correlate
 from .bridge_md_elapsed import (
     block_evidence,
     charge_evidence,
+    check_window_duration,
     matching_values,
     residence_entries,
     snap_time_boundaries,
@@ -583,6 +585,7 @@ class Analysis(Input):
         start, end = bounds
         if not times[0] <= start < end <= times[-1]:
             raise ValueError("MD_window_outside_replica_support")
+        check_window_duration(window, bounds)
         overlap = np.maximum(0, np.minimum(times[1:], end) - np.maximum(times[:-1], start))
         if np.any((overlap > 0) & (np.diff(times) > max_gap)):
             raise ValueError("MD_window_contains_unresolved_gap")
@@ -700,6 +703,7 @@ class Analysis(Input):
 def checked_runs(data, **checks):
     request = dict(data)
     expected = request.pop("input_sha256", None)
+    mlp_page = request.pop("mlp_trajectory", None)
     runs, source = _checked_runs(request, **checks)
     joint_runs = [run for run in runs if run.result.joint_blocks is not None]
     if joint_runs:
@@ -737,7 +741,112 @@ def checked_runs(data, **checks):
         source.update(
             input_identity_checked=True, input_sha256=expected, input_resolved_paths=resolved
         )
+    if "mlp_trajectory" in data:
+        if (
+            len(runs) != 1
+            or runs[0].result.source_format != "extxyz"
+            or not source["input_identity_checked"]
+        ):
+            raise ValueError("MLP_trajectory_requires_one_verified_extxyz_source")
+        source["mlp_trajectory"] = _bind_mlp_trajectory(mlp_page, runs[0], expected)
     return runs, source
+
+
+def _bind_mlp_trajectory(page, run, expected):
+    """Bind a complete producer geometry page to a verified trajectory input."""
+    from ase.io import iread
+
+    def digest(value):
+        return (
+            isinstance(value, str)
+            and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value)
+        )
+
+    if not isinstance(page, dict) or (
+        page.get("status") != "ok"
+        or page.get("section") != "trajectory_extxyz"
+        or page.get("operation") != "dynamics"
+        or page.get("integrity_scope") != "receipt"
+    ):
+        raise ValueError("MLP_requires_dynamics_trajectory_receipt")
+    ref, value = page.get("receipt"), page.get("value")
+    if (
+        not isinstance(ref, dict)
+        or not isinstance(ref.get("path"), str)
+        or not ref["path"]
+        or not digest(ref.get("sha256"))
+        or not digest(page.get("request_sha256"))
+        or not isinstance(value, dict)
+        or type(value.get("offset")) is not int
+        or value["offset"] != 0
+        or "next_offset" not in value
+        or value["next_offset"] is not None
+        or type(value.get("total")) is not int
+        or not 2 <= value["total"] <= 128
+        or not isinstance(value.get("extxyz"), str)
+    ):
+        raise ValueError("MLP_requires_complete_trajectory_page_and_receipt_identity")
+    raw = value["extxyz"]
+    trajectory_sha = hashlib.sha256(raw.encode()).hexdigest()
+    if expected[run.topology] != trajectory_sha:
+        raise ValueError("MLP_trajectory_page_digest_mismatch")
+    grid = run.result.declared_time_grid
+    if not grid:
+        raise ValueError("MLP_trajectory_requires_time_and_step_grid")
+    snapshots = run.result.snapshots
+    if not all(isinstance(row, SegmentSnapshot) for row in snapshots):
+        raise ValueError("MLP_trajectory_requires_complete_profile_coordinates")
+    frames = {row.source_frame: row for row in snapshots}
+    if len(frames) != run.result.frames or min(frames) < 0:
+        raise ValueError("MLP_trajectory_requires_complete_profile_coordinates")
+    provenance = None
+    count = 0
+    for count, atoms in enumerate(iread(StringIO(raw), format="extxyz"), 1):
+        info = atoms.info
+        names = ("trajectory_id", "parent_id", "model_sha256")
+        identity = {name: info.get(name) for name in names}
+        step, time = info.get("md_step"), info.get("time_fs")
+        if (
+            not all(isinstance(identity[name], str) and identity[name] for name in names)
+            or not digest(identity["model_sha256"])
+            or (provenance is not None and identity != provenance)
+            or info.get("label_status") != "unlabeled"
+            or not isinstance(step, (int, np.integer))
+            or isinstance(step, (bool, np.bool_))
+            or step != grid["first_step"] + (count - 1) * grid["step_interval"]
+            or not isinstance(time, (int, float, np.integer, np.floating))
+            or isinstance(time, (bool, np.bool_))
+            or not math.isclose(
+                time,
+                1000 * grid.get("first_time_ps", 0.0) + (count - 1) * grid["frame_interval_fs"],
+                abs_tol=1e-7,
+                rel_tol=0,
+            )
+        ):
+            raise ValueError("MLP_trajectory_identity_or_native_grid_mismatch")
+        if frame := frames.get(count - 1):
+            cell = atoms.cell.array
+            if (
+                atoms.get_chemical_symbols() != run.symbols
+                or not atoms.pbc.all()
+                or not np.allclose(cell, np.asarray(frame.cell()) * 10, atol=1e-6, rtol=0)
+            ):
+                raise ValueError("MLP_trajectory_profile_geometry_mismatch")
+            shift = (np.asarray(frame.xyz_nm) * 10 - atoms.positions) @ np.linalg.inv(cell)
+            if not np.allclose(shift, np.rint(shift), atol=1e-6, rtol=0):
+                raise ValueError("MLP_trajectory_profile_geometry_mismatch")
+        provenance = identity
+    if count != value["total"] or max(frames) >= count:
+        raise ValueError("MLP_trajectory_page_count_mismatch")
+    return dict(
+        provenance,
+        source_receipt={key: ref[key] for key in ("path", "sha256")},
+        request_sha256=page["request_sha256"],
+        trajectory_sha256=trajectory_sha,
+        sampled_frames=count,
+        evidence_kind="unlabeled_geometry",
+    )
 
 
 def md_replica(data, seed):

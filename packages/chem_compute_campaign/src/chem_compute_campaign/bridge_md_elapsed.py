@@ -24,12 +24,18 @@ def native_boundaries(boundaries, seeds, offsets):
     if common.ndim != 1 or not np.all(np.isfinite(common)) or not np.all(np.diff(common) > 0):
         raise ValueError("MD_common_time_boundaries_must_be_finite_and_strictly_increasing")
     native = [[value + by_seed.get(seed, 0.0) for value in common] for seed in seeds]
-    if any(
-        not np.all(np.isfinite(values)) or not np.all(np.diff(values) > 0)
-        for values in native
-    ):
+    if any(not np.all(np.isfinite(values)) or not np.all(np.diff(values) > 0) for values in native):
         raise ValueError("MD_native_time_boundaries_must_be_finite_and_strictly_increasing")
+    for window in native:
+        check_window_duration(common, window)
     return native
+
+
+def check_window_duration(common, native):
+    # A clock offset may change the origin. A coarse time coordinate must not
+    # stretch or compress a bin when that origin is translated or snapped.
+    if not np.allclose(np.diff(common), np.diff(native), atol=0.0, rtol=1e-9):
+        raise ValueError("MD_native_clock_cannot_resolve_common_window_duration")
 
 
 def snap_time_boundaries(times, boundaries):

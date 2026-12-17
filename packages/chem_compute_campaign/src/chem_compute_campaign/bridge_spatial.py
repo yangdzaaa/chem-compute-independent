@@ -107,11 +107,29 @@ def bind_spatial(item, prediction):
     if any(row.get("coverage_barrier") is not None for row in prediction["rates"]):
         raise ValueError("coverage_dependent_barrier_requires_explicit_spatial_interactions")
     start, end = document["equilibration_s"], document["end_time_s"]
-    if not 0 <= start < end or not _same(end, prediction["time_s"]):
+    if not 0 <= start < end or end != prediction["time_s"]:
         raise ValueError("spatial_bridge_requires_matching_time_window")
     window, resolution = window_production(prediction, start)
     network = resolved_open_network(prediction)
     mapped = dict(document, network=dict(context, document=network, source=binding["mapping_ref"]))
+    activities = prediction["reservoir_activities"]
+    reaction_conditions = {
+        row["ts"]: dict(
+            temperature_k=row["temperature_k"],
+            reference_state=row["reference_state"],
+            reaction_enthalpy_status=row["reaction_enthalpy_status"],
+            reaction_enthalpy_kj_mol=row.get("reaction_enthalpy_kj_mol"),
+            **{
+                key: {name: activities[name] for name in row[side] if name in activities}
+                for key, side in (
+                    ("reactant_activities", "reactants"),
+                    ("product_activities", "products"),
+                )
+            },
+        )
+        for row in prediction["rates"]
+        if "reaction_enthalpy_status" in row
+    }
     evidence = dict(
         particle_ids=particles,
         frame_ref=frame,
@@ -139,13 +157,15 @@ def bind_spatial(item, prediction):
             (
                 row
                 for row in prediction.get("uncertainty", {}).get("time_window_production_sem", [])
-                if _same(row["start_s"], start) and _same(row["end_s"], end)
+                if row["start_s"] == start and row["end_s"] == end
             ),
             None,
         ),
     )
     if not source:
         evidence["geometry_basis"] = "caller_synthetic_sites"
+    if reaction_conditions:
+        evidence["reaction_enthalpy_conditions"] = reaction_conditions
     if molecular := prediction.get("molecular_thermal"):
         evidence["molecular_source"] = {
             key: molecular[key] for key in ("analysis_id", "sha256", "conditions", "alignment_ref")
@@ -168,6 +188,8 @@ def bind_spatial(item, prediction):
         }
     if "aimd_evidence" in prediction:
         evidence["aimd_evidence"] = prediction["aimd_evidence"]
+    if "mlp_trajectory" in source:
+        evidence["mlp_trajectory"] = source["mlp_trajectory"]
     return dict(handoff, document=mapped), evidence
 
 
@@ -223,6 +245,13 @@ def compare_spatial(result, evidence):
             selection,
             conditional_simulation_ratio_evidence=(
                 dict(zip(products, ratio_evidence, strict=True))
+                if ratio_evidence is not None
+                else None
+            ),
+            conditional_simulation_covariance=(
+                _selectivity_covariance(selection, ratio_evidence, simulation_covariance, None)[
+                    "conditional_simulation_covariance"
+                ]
                 if ratio_evidence is not None
                 else None
             ),
@@ -475,6 +504,11 @@ def _noise_adjusted_covariance(rows, noise):
     return observed, remainder
 
 
+def _selectivity_gradient(selection):
+    shares = np.array(list(selection["values"].values()))
+    return (np.eye(len(shares)) - shares[:, None]) / selection["denominator_per_site_s"]
+
+
 def _selectivity_covariance(selection, ratios, noise, parameter):
     if not ratios or any(row["status"] != "bounded" for row in ratios):
         return dict(
@@ -482,8 +516,7 @@ def _selectivity_covariance(selection, ratios, noise, parameter):
             conditional_simulation_covariance=None,
             parameter_covariance=None,
         )
-    shares = np.array(list(selection["values"].values()))
-    gradient = (np.eye(len(shares)) - shares[:, None]) / selection["denominator_per_site_s"]
+    gradient = _selectivity_gradient(selection)
     return dict(
         status="first_order_at_mean_product_flux",
         conditional_simulation_covariance=(gradient @ noise @ gradient.T).tolist(),
@@ -524,7 +557,8 @@ def _contrast_designs(groups):
                 if any(covariance is None for covariance in (*cov_a, *cov_b)):
                     joint = {"joint_variance": dict(status="requires_paired_replica_fluxes")}
                 else:
-                    conditional = (np.asarray(cov_a) + np.asarray(cov_b)).mean(0)
+                    noise_a, noise_b = np.asarray(cov_a).mean(0), np.asarray(cov_b).mean(0)
+                    conditional = noise_a + noise_b
                     _, remainder = _noise_adjusted_covariance(delta, conditional)
                     joint = {
                         "joint_variance": dict(
@@ -535,6 +569,7 @@ def _contrast_designs(groups):
                             estimated_parameter_covariance_per_site_s2=remainder.tolist()
                             if remainder is not None
                             else None,
+                            selectivity=_contrast_selectivity(a, b, products, noise_a, noise_b),
                         )
                     }
             rows.append(
@@ -559,3 +594,34 @@ def _contrast_designs(groups):
                 )
             )
     return result
+
+
+def _contrast_selectivity(a, b, products, noise_a, noise_b):
+    selections = [
+        net_product_selectivity(
+            dict(zip(products, values.mean(0), strict=True)), products, dict.fromkeys(products, 0.0)
+        )
+        for values in (a, b)
+    ]
+    for values, selection in zip((a, b), selections, strict=True):
+        shares = selection["values"]
+        ratios = paired_ratio_evidence(
+            values, [1.0] * len(products), shares.values() if shares is not None else None
+        )
+        if not ratios or any(row["status"] != "bounded" for row in ratios):
+            return dict(status="unresolved_selectivity_denominator")
+    grad_a, grad_b = map(_selectivity_gradient, selections)
+    noise = grad_a @ noise_a @ grad_a.T + grad_b @ noise_b @ grad_b.T
+    paired_rows = (b - b.mean(0)) @ grad_b.T - (a - a.mean(0)) @ grad_a.T
+    observed, remainder = _noise_adjusted_covariance(paired_rows, noise)
+    return dict(
+        status="estimated" if remainder is not None else "unresolved_below_simulation_noise",
+        basis="difference_of_ratios_at_mean_product_flux",
+        difference={
+            product: selections[1]["values"][product] - selections[0]["values"][product]
+            for product in products
+        },
+        observed_covariance=observed.tolist(),
+        conditional_simulation_covariance=noise.tolist(),
+        estimated_parameter_covariance=remainder.tolist() if remainder is not None else None,
+    )
