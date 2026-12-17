@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import runpy
 import shutil
 import sqlite3
 import stat
@@ -21,6 +22,8 @@ from uuid import uuid4
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_LOCK_SUFFIX = ".runtime-lock.sqlite3"
+REDIRECT_MARKER = "# chem.compute.portable-manager-entry.v1"
+MANAGED_RELEASE_MARKER = ".chem-compute-managed-release"
 WORKBENCH_ASSETS = (
     "analysis.html",
     "analysis.js",
@@ -38,6 +41,8 @@ WORKBENCH_ASSETS = (
 LAUNCHER = """from pathlib import Path
 import contextlib
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import runpy
@@ -99,6 +104,8 @@ if not isinstance(files, dict) or not files or "launch.py" not in files:
     fail("manifest_invalid_file_manifest", manifest_verified=True)
 if manifest.get("release_id") != expected_release_id:
     fail("manifest_launcher_release_mismatch")
+if os.environ.pop("CHEM_COMPUTE_EXPECTED_RELEASE_ID", expected_release_id) != expected_release_id:
+    fail("manager_launcher_release_mismatch", manifest_verified=True)
 
 # A read transaction excludes a cooperating installer until this server exits.
 lock_path = root.with_name("." + root.name + runtime_lock_suffix)
@@ -129,6 +136,8 @@ if not verify_mode or (not files_only and lock_path.exists()):
 
 runtime_files = {}
 hash_buffer = memoryview(bytearray(256 * 1024))
+verified_bytes = 0
+generated_caches = 0
 @cache
 def safe_parent(path):
     return path.resolve(strict=True) == path
@@ -160,6 +169,7 @@ for relative, expected in files.items():
         matches = False
     if not matches:
         fail("installed_file_integrity_failed", manifest_verified=True, relative=relative)
+    verified_bytes += size
     if relative.endswith(".py"):
         if relative.startswith("tools/mcp/"):
             runtime_files[relative] = expected["sha256"]
@@ -190,8 +200,18 @@ try:
                     pending.append(entry.path)
                 elif entry.name.lower().endswith((".py", ".pyc", ".pyo", ".so", ".pyd")):
                     relative = Path(entry.path).relative_to(root).as_posix()
-                    if relative not in files:
-                        fail("installed_file_not_in_manifest", manifest_verified=True, relative=relative)
+                    if relative in files:
+                        continue
+                    if entry.name.lower().endswith((".pyc", ".pyo")):
+                        try:
+                            source = Path(importlib.util.source_from_cache(entry.path))
+                            source_relative = source.relative_to(root).as_posix()
+                        except (NotImplementedError, ValueError, OSError):
+                            source_relative = None
+                        if source_relative in files and source.is_file():
+                            generated_caches += 1
+                            continue
+                    fail("installed_file_not_in_manifest", manifest_verified=True, relative=relative)
 except (OSError, RuntimeError, ValueError):
     fail("installed_file_inventory_unavailable", manifest_verified=True)
 
@@ -234,6 +254,7 @@ if verify_mode:
         raise SystemExit(2)
     print(json.dumps({
         "status": "ok",
+        "release_root": str(root),
         "source_commit": manifest.get("source_commit"),
         "source_tree_dirty": manifest.get("source_tree_dirty"),
         "release_id": expected_release_id,
@@ -248,6 +269,8 @@ if verify_mode:
         "runtime_handshake_verified": False,
         "runtime_handshake_status": "not_checked",
         "verified_files": len(files),
+        "verified_bytes": verified_bytes,
+        "ignored_generated_caches": generated_caches,
     }))
     raise SystemExit(0)
 
@@ -258,6 +281,20 @@ os.environ["CHEM_COMPUTE_REPO_ROOT"] = str(root)
 os.environ.pop("CHEM_COMPUTE_SOURCE_COMMIT", None)
 # Keep installed code immutable across starts and prevent cache files from outliving a release.
 sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+# Isolated Python ignores that environment flag. Installed imports still compile
+# from the verified source, even if an external child wrote a matching cache.
+source_loader = importlib.machinery.SourceFileLoader
+original_get_code = source_loader.get_code
+release_prefix = str(root) + os.sep
+
+def verified_source_code(loader, fullname):
+    filename = loader.get_filename(fullname)
+    if filename.startswith(release_prefix):
+        return loader.source_to_code(loader.get_data(filename), filename)
+    return original_get_code(loader, fullname)
+
+source_loader.get_code = verified_source_code
 sys.path[:0] = [str(root / "tools" / "mcp"), str(root)] + [str(p) for p in package_dirs]
 from runtime_parity import remember_verified_runtime
 remember_verified_runtime(root / "tools" / "mcp", root / "packages", runtime_files)
@@ -540,6 +577,120 @@ def _verify_candidate(root: Path) -> None:
         )
 
 
+def registered_manager_launcher(launcher: Path) -> Path | None:
+    """Parse a generated registration entrypoint without executing it."""
+    if launcher.is_symlink():
+        raise ValueError("portable_manager_redirect_unsafe")
+    if not launcher.is_file():
+        return None
+    with launcher.open(encoding="utf-8") as handle:
+        if handle.readline().rstrip() != REDIRECT_MARKER:
+            return None
+        target = json.loads(handle.readline().removeprefix("# "))
+    manager_launch = Path(target)
+    if not manager_launch.is_absolute() or manager_launch.name != "launch_active.py":
+        raise ValueError("portable_manager_redirect_invalid")
+    return manager_launch
+
+
+def _snapshot_existing_release(root: Path, destination: Path) -> None:
+    manifest_path = root / "install-manifest.json"
+    if manifest_path.is_symlink():
+        raise ValueError("portable_migration_manifest_unsafe")
+    raw = manifest_path.read_bytes()
+    manifest = json.loads(raw)
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, dict) or "launch.py" not in files:
+        raise ValueError("portable_migration_manifest_invalid")
+    for relative, expected in files.items():
+        source = root / relative
+        if (
+            not isinstance(expected, dict)
+            or not source.is_relative_to(root)
+            or source.relative_to(root).as_posix() != relative
+            or source.resolve(strict=True) != source or not source.is_file()
+        ):
+            raise ValueError(f"portable_migration_unsafe:{relative}")
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        found = _file_record(target)
+        size = found["bytes"]
+        if found["sha256"] != expected.get("sha256") or size != expected.get("bytes", size):
+            raise ValueError(f"portable_migration_integrity_failed:{relative}")
+    (destination / "install-manifest.json").write_bytes(raw)
+
+
+def migrate_to_manager(install_root: Path, manager_root: Path, releases_root: Path) -> dict:
+    """Switch future launches at a registered path while keeping its active code in place."""
+    root = _destination(install_root)
+    manager = _destination(manager_root)
+    releases = _destination(releases_root)
+    locations = (root, manager, releases)
+    if any(a.is_relative_to(b) for a in locations for b in locations if a != b) or len(set(locations)) != 3:
+        raise ValueError("portable_migration_requires_separate_roots")
+
+    manage = runpy.run_path(str(SOURCE_ROOT / "tools" / "mcp" / "manage_portable_mcp.py"))
+    launch = root / "launch.py"
+    target = manager / "launch_active.py"
+    with _install_lock(root):
+        if launch.is_symlink():
+            raise ValueError("portable_migration_requires_plain_install")
+        if redirect := registered_manager_launcher(launch):
+            if redirect != target:
+                raise ValueError("portable_migration_already_redirected")
+            state = manage["_read_state"](manager / "active-release.json")
+            current = state.get("current", {})
+            if (
+                not target.is_file() or not isinstance(current, dict)
+                or not isinstance(current.get("release"), str)
+                or not isinstance(current.get("python"), str)
+            ):
+                raise ValueError("portable_existing_manager_invalid")
+            verified = manage["diagnose"](Path(current["release"]), Path(current["python"]))
+            if verified["status"] != "ok" or (
+                current.get("release_id")
+                and verified.get("probe_output", {}).get("release_id") != current["release_id"]
+            ):
+                raise ValueError("portable_existing_manager_invalid")
+            return {
+                "status": "already_migrated", "manager_root": str(manager),
+                "registered_launcher": str(launch), "current": current["release"],
+            }
+        if not root.is_dir() or launch.is_symlink() or (root / MANAGED_RELEASE_MARKER).exists():
+            raise ValueError("portable_migration_requires_plain_install")
+        if manager.exists() or releases.exists():
+            raise ValueError("portable_migration_roots_must_be_new")
+        # The old process keeps resolving imports at the original root. Copy only
+        # the verified payload to create a separate rollback target.
+        releases.mkdir(parents=True)
+        previous = releases / "previous"
+        current = releases / "current"
+        try:
+            _snapshot_existing_release(root, previous)
+            install(current)
+            manage["activate"](manager, previous, Path(sys.executable))
+            state = manage["activate"](manager, current, Path(sys.executable))
+            if state["previous"]["release"] != str(previous):
+                raise ValueError("portable_migration_rollback_unverified")
+            source = (
+                f"{REDIRECT_MARKER}\n# {json.dumps(str(target))}\n"
+                "import os, subprocess, sys\n"
+                f"args = [sys.executable, '-I', {str(target)!r}, *sys.argv[1:]]\n"
+                "if os.name != 'nt':\n    os.execv(sys.executable, args)\n"
+                "raise SystemExit(subprocess.run(args, check=False).returncode)\n"
+            )
+            manage["_replace_text"](launch, source, prefix=".portable-redirect-")
+        except Exception as exc:
+            # Keep complete candidates for diagnosis. The registered entrypoint
+            # changes only after both release paths and rollback have verified.
+            raise ValueError(f"portable_migration_incomplete:{manager}:{releases}:{exc}") from exc
+    return {
+        "status": "migrated", "manager_root": str(manager),
+        "registered_launcher": str(launch), "current": str(current), "previous": str(previous),
+    }
+
+
 def recovery_candidates(root: Path) -> list[Path]:
     """List only same-parent backup directories without following links."""
     prefix = f".{root.name}.backup-"
@@ -706,6 +857,10 @@ def _replace_managed_install(root: Path) -> Path:
         return _publish_new(root, root)
     if not root.is_dir():
         raise ValueError("install_root_must_be_directory")
+    if registered_manager_launcher(root / "launch.py") or (root / MANAGED_RELEASE_MARKER).exists():
+        raise ValueError("install_managed_release_requires_manager")
+    if (root / "active-release.json").exists() or (root / "launch_active.py").exists():
+        raise ValueError("install_root_is_manager")
     if not (root / "install-manifest.json").is_file() or not (root / "launch.py").is_file():
         raise ValueError("install_root_not_managed_chem_compute_install")
 

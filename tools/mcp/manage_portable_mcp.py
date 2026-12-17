@@ -10,12 +10,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from functools import cache, wraps
 from pathlib import Path
 from typing import Any
 
 MANIFEST_SCHEMA = "chem.compute.portable-install.v1"
 ERROR_SCHEMA = "chem.compute.portable_manager_error.v1"
+MANAGED_RELEASE_MARKER = ".chem-compute-managed-release"
+LOCK_OPEN_FLAGS = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
 
 
 class ManagerFailure(ValueError):
@@ -383,7 +386,7 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
 
 
 def state_path(root: Path) -> Path:
-    if root.is_symlink() or not root.is_absolute():
+    if root.is_symlink() or root.is_junction() or not root.is_absolute():
         raise ValueError("manager_root_must_be_absolute_non_symlink")
     if any((parent / "docs" / "ARCHITECTURE_MAP.md").is_file() for parent in [root, *root.parents]):
         raise ValueError("manager_root_must_be_outside_source_repository")
@@ -394,22 +397,61 @@ def state_path(root: Path) -> Path:
     return path
 
 
+@contextmanager
+def _transition_lock(lock: Path):
+    if lock.is_symlink() or lock.is_junction() or (lock.exists() and not lock.is_file()):
+        raise _manager_failure("activation_lock_unsafe", "检查保留的锁路径后重试。")
+    with os.fdopen(os.open(lock, LOCK_OPEN_FLAGS, 0o600), "r+b") as stream:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise _manager_failure(
+                "activation_in_progress", "等当前 activate/rollback 完成后重试。"
+            ) from exc
+        except OSError as exc:
+            if sys.platform != "win32" or exc.errno != 13:
+                raise
+            raise _manager_failure(
+                "activation_in_progress", "等当前 activate/rollback 完成后重试。"
+            ) from exc
+        yield
+
+
 def serialized_activation(handler):
     @wraps(handler)
     def call(root: Path, *args, **kwargs):
         path = state_path(root)
-        lock = path.parent / ".activation-lock"
-        try:
-            lock.mkdir()
-        except FileExistsError as exc:
-            raise _manager_failure(
-                "activation_in_progress",
-                "确认另一个 activate/rollback 操作结束后再重试; 不要删除仍在使用的锁目录.",
-            ) from exc
-        try:
-            return handler(root, *args, **kwargs)
-        finally:
-            lock.rmdir()
+        with _transition_lock(path.parent / ".activation.lock"):
+            legacy = path.parent / ".activation-lock"
+            owner = legacy / "portable-manager-v2"
+            # The OS lock excludes current managers. Keep the legacy directory
+            # during the transition so older manage.py cannot publish concurrently.
+            try:
+                legacy.mkdir()
+            except FileExistsError as exc:
+                if (
+                    legacy.is_symlink() or legacy.is_junction() or not legacy.is_dir()
+                    or list(legacy.iterdir()) != [owner]
+                    or owner.is_symlink() or not owner.is_file()
+                    or owner.read_bytes() != b"chem.compute.manager.os-lock.v1\n"
+                ):
+                    raise _manager_failure(
+                        "activation_legacy_lock_present",
+                        "确认旧版 manager 已退出。保留锁目录备份后重试。",
+                    ) from exc
+            try:
+                owner.write_bytes(b"chem.compute.manager.os-lock.v1\n")
+                return handler(root, *args, **kwargs)
+            finally:
+                owner.unlink(missing_ok=True)
+                legacy.rmdir()
 
     return call
 
@@ -468,8 +510,10 @@ def _replace_text(path: Path, text: str, *, prefix: str) -> None:
         Path(name).unlink(missing_ok=True)
 
 
-def _activate(root: Path, release: Path, python: Path) -> dict:
+def _activate(root: Path, release: Path, python: Path, *, expected_release_id: str | None = None) -> dict:
     path = state_path(root)
+    if release.resolve() == root.resolve() or root.resolve().is_relative_to(release.resolve()):
+        raise ValueError("active_release_contains_manager")
     verification = diagnose(release, python)
     if verification["status"] != "ok":
         raise ManagerFailure(
@@ -485,6 +529,24 @@ def _activate(root: Path, release: Path, python: Path) -> dict:
         )
     previous = _read_state(path, missing_ok=True)
     current = {"release": verification["release"], "python": str(python.absolute())}
+    if release_id := verification.get("probe_output", {}).get("release_id"):
+        current["release_id"] = release_id
+    if expected_release_id and current.get("release_id") != expected_release_id:
+        raise _manager_failure(
+            "rollback_release_identity_mismatch",
+            "核对原发行标识。恢复已知的上一发行后重试。",
+        )
+    current_before = previous.get("current") or {}
+    if not isinstance(current_before, dict):
+        raise _manager_failure(
+            "active_state_invalid_shape", "保留当前状态文件并复核已知发行目录。"
+        )
+    same_target = all(current_before.get(field) == current[field] for field in ("release", "python"))
+    if same_target and current_before.get("release_id") not in (None, current.get("release_id")):
+        raise _manager_failure(
+            "active_release_identity_mismatch",
+            "当前发行目录的内容已更换。使用独立发行目录重新启用。",
+        )
     launcher = root / "launch_active.py"
     launcher_header = """from pathlib import Path
 import json, os, sys
@@ -494,35 +556,78 @@ python=Path(state["python"])
 launch=Path(state["release"])/"launch.py"
 """
     legacy_source = launcher_header + 'os.execv(str(python),[str(python),"-I",str(launch),*sys.argv[1:]])\n'
-    source = legacy_source
-    if os.name == "nt":
-        # subprocess quotes Windows arguments and keeps the launcher attached to stdio.
-        source = launcher_header + (
-            'import subprocess\n'
-            'args = [str(python), "-I", str(launch), *sys.argv[1:]]\n'
-            'raise SystemExit(subprocess.run(args, check=False).returncode)\n'
-        )
+    legacy_windows = launcher_header + (
+        'import subprocess\n'
+        'args = [str(python), "-I", str(launch), *sys.argv[1:]]\n'
+        'raise SystemExit(subprocess.run(args, check=False).returncode)\n'
+    )
+    source = """from pathlib import Path
+import json, os, sys
+root = Path(__file__).resolve().parent
+try:
+    state = json.loads((root / "active-release.json").read_bytes())["current"]
+    python = Path(state["python"])
+    release = Path(state["release"])
+    launch = release / "launch.py"
+    if not python.is_absolute() or not release.is_absolute() or not launch.is_file():
+        raise ValueError("missing active release or interpreter")
+except (OSError, ValueError, TypeError, KeyError):
+    if sys.argv[1:] == ["--verify-install"]:
+        print(json.dumps({"status": "failed", "error_code": "manager_active_binding_invalid"}))
+    else:
+        print("manager_active_binding_invalid: diagnose the intended release and activate it", file=sys.stderr)
+    raise SystemExit(2) from None
+if release_id := state.get("release_id"):
+    os.environ["CHEM_COMPUTE_EXPECTED_RELEASE_ID"] = release_id
+else:
+    os.environ.pop("CHEM_COMPUTE_EXPECTED_RELEASE_ID", None)
+args = [str(python), "-I", str(launch), *sys.argv[1:]]
+"""
+    posix_source = source + 'os.execv(str(python), args)\n'
+    windows_source = source + (
+        'import subprocess\nraise SystemExit(subprocess.run(args, check=False).returncode)\n'
+    )
+    source = windows_source if os.name == "nt" else posix_source
     if not launcher.exists():
         _replace_text(launcher, source, prefix=".launcher-")
     else:
         installed_source = launcher.read_text(encoding="utf-8")
         if installed_source != source:
-            if installed_source != legacy_source:
+            if installed_source not in {legacy_source, legacy_windows, posix_source, windows_source}:
                 raise _manager_failure(
                     "active_launcher_modified",
                     "恢复 manager launch_active.py, 或使用新的隔离 manager root.",
                 )
             _replace_text(launcher, source, prefix=".launcher-")
 
+    release_root = Path(verification["release"])
+    if "source_commit" in verification:
+        with _transition_lock(release_root.with_name(f".{release_root.name}.install-lock")):
+            expected = verification.get("probe_output", {}).get("release_id")
+            manifest = _load_manifest(release_root / "install-manifest.json", release_root.name)
+            if expected and manifest.get("release_id") != expected:
+                raise _manager_failure(
+                    "active_release_changed_during_verification",
+                    "发行目录在验证期间变化。核对路径后重新执行 activate。",
+                )
+            pin_release(release_root)
     if previous.get("current") == current:
         return _success_state(previous)
     state = {
         "version": "chem.compute.active-release.v1",
         "current": current,
-        "previous": previous.get("current"),
+        "previous": previous.get("previous") if same_target else previous.get("current"),
     }
     _replace_text(path, json.dumps(state, indent=2), prefix=".activate-")
     return _success_state(state)
+
+
+def pin_release(release: Path) -> None:
+    marker = release / MANAGED_RELEASE_MARKER
+    if marker.is_symlink():
+        raise ValueError("managed_release_marker_unsafe")
+    if not marker.exists():
+        _replace_text(marker, "chem.compute.managed-release.v1\n", prefix=".release-marker-")
 
 
 @serialized_activation
@@ -540,7 +645,10 @@ def rollback(root: Path) -> dict:
             "previous_release_invalid",
             "检查 active-release.json 的 previous.release 和 previous.python 字段。",
         )
-    return _activate(root, Path(previous["release"]), Path(previous["python"]))
+    return _activate(
+        root, Path(previous["release"]), Path(previous["python"]),
+        expected_release_id=previous.get("release_id"),
+    )
 
 
 def _unexpected_os_failure(operation: str, exc: OSError) -> dict[str, Any]:
