@@ -338,7 +338,7 @@ def _static_comparison(rows, axes=None):
             if vector.shape != (3,) or not np.isfinite(vector).all() or np.linalg.norm(vector) == 0:
                 raise ValueError("mae_requires_explicit_finite_spin_axis")
             vector /= np.linalg.norm(vector)
-            if any(abs(np.dot(vector, prior)) > 1 - 1e-8 for prior in axis_vectors):
+            if any(np.dot(vector, prior) > 1 - 1e-8 for prior in axis_vectors):
                 raise ValueError("duplicate_mae_spin_axis")
             axis_vectors.append(vector)
             if row["mode"] != "preflight":
