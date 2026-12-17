@@ -1938,6 +1938,36 @@ def test_steady_film_observation_requires_separate_activity_drift_tolerance(prob
     assert check["max_film_activity_drift"] > check["film_activity_drift_tolerance"]
 
 
+def test_dynamic_replay_extrapolation_tracks_initials_and_interaction_coefficients(problem):
+    from chem_compute_campaign.kinetics_inference_replay import condition_coordinates, extrapolation
+
+    for row in problem["conditions"]:
+        row["network"]["lateral_interactions"] = dict(
+            model="quadratic_mean_field",
+            interactions_ev_per_amount={"X*": {"X*": 0.02}},
+            evidence="synthetic same pair free energy",
+        )
+        row["network"]["steps"][0]["coverage_barrier"] = dict(
+            reference_amount_per_site={"X*": 0.1},
+            slope_ev_per_amount={"X*": 0.03},
+            evidence="synthetic shared saddle correction",
+        )
+    held = problem["conditions"][-1]["network"]
+    held["initial"].update({"*": 0.5, "X*": 0.3})
+    held["lateral_interactions"]["interactions_ev_per_amount"]["X*"]["X*"] = 0.04
+    held["steps"][0]["coverage_barrier"]["slope_ev_per_amount"]["X*"] = 0.06
+    spec, _ = bind_inference_document(problem)
+    prepared = forward.prepare(spec)
+    training = [prepared["low"], prepared["high"]]
+    report = extrapolation(prepared["withheld"], training)
+    assert report["status"] == "outside_marginal_training_range"
+    assert report["outside"]["lateral/X*/X*"] == dict(value=0.04, training_range=[0.02, 0.02])
+    assert report["outside"]["initial/X*"]["value"] == 0.3
+    assert report["outside"]["coverage_barrier/ads/slope_ev_per_amount/X*"]["value"] == 0.06
+    assert condition_coordinates(prepared["withheld"])["activity/A"] == 0.75
+    assert report["joint_support_assessed"] is False
+
+
 def test_memo_only_refit_reuses_error_independent_solves_and_recomputes_changed_rates(problem):
     problem["settings"].update(starts=1, cross_validate=False)
     problem["output"] = dict(detail="full", include_checkpoint=True, forward_cache_entries=64)

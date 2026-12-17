@@ -96,6 +96,7 @@ def test_ideal_solution_uses_declared_standard_state_and_replays(competition):
     assert solved["species"]["CO"]["ideal_solution"] == feed["ideal_solution"]
     assert solved["coverage"] == reference["coverage"]
     resolved = resolved_open_network(solved)
+    assert resolved["species"]["CO"]["ideal_solution"] == feed["ideal_solution"]
     assert open_transient(resolved)["coverage"] == solved["coverage"]
     feed["activity"] = 2.0
     assert "exclusive_concentration" in repr(plan(competition, "microkinetics")["caveats"])
@@ -196,6 +197,16 @@ def test_stdio_interacting_film_against_independent_radau(competition):
         )
         del matrix["CO*"]["N2*"]
         assert call_mcp_tool(process, tool, arguments, 6)["required_followups"][0] == result
+        competition.update(condition_sweep={}, page=dict(limit=1))
+        summary = call_mcp_tool(process, tool, arguments, 7)["required_followups"][0]
+        assert summary["evaluated_conditions"] == 1 and summary["failed_conditions"] == 0
+        assert summary["scientific_qualification"] == "not_evaluated"
+        compact = summary["conditions"][0]["prediction"]
+        assert compact["film_activities"] == {"CO": result["film_boundary"]["CO"]["activity"]}
+        competition["page"]["detail"] = "full"
+        detail = call_mcp_tool(process, tool, arguments, 8)["required_followups"][0]
+        assert detail["conditions"][0]["prediction"] == result
+        del competition["condition_sweep"], competition["page"]
     finally:
         process.terminate()
         process.wait(timeout=10)

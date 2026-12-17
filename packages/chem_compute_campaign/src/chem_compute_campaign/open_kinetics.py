@@ -131,13 +131,13 @@ def resolved_open_network(prediction):
         raise ValueError("dynamic_interactions_or_film_require_explicit_downstream_rate_model")
     species = dict(prediction["species"])
     for name, activity in prediction["reservoir_activities"].items():
-        species[name] = dict(
-            species[name],
-            activity=activity,
-            pressure_bar=None,
-            standard_pressure_bar=None,
-        )
-        species[name].pop("ideal_solution", None)
+        if species[name].get("ideal_solution") is None:
+            species[name] = dict(
+                species[name],
+                activity=activity,
+                pressure_bar=None,
+                standard_pressure_bar=None,
+            )
     return dict(
         model="open",
         pools=prediction["pools"],

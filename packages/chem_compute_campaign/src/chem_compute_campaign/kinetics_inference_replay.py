@@ -9,7 +9,6 @@ from scipy.constants import Boltzmann, elementary_charge
 
 from . import lattice_kmc, lattice_kmc_model, lattice_kmc_products
 from .kinetics_inference_forward import PredictionError, digest, fitted_network, predict
-from .open_kinetics import Species
 
 
 def lattice_source_sha256():
@@ -29,14 +28,35 @@ def condition_coordinates(entry):
     }
     values.update(
         {
-            f"activity/{name}": Species.model_validate(row).reservoir()
-            for name, row in network["species"].items()
-            if not row["sites"]
+            f"activity/{name}": row.reservoir()
+            for name, row in entry.specification.network.species.items()
+            if not row.sites
         }
     )
     for name, row in (network.get("film_boundary") or {}).items():
         for field in ("initial_activity", "exchange_s_inv", "amount_per_site_per_activity"):
             values[f"film/{name}/{field}"] = row[field]
+    for label in ("initial", "pools"):
+        values.update({f"{label}/{name}": amount for name, amount in network[label].items()})
+    lateral = network.get("lateral_interactions")
+    if lateral:
+        values.update(
+            {
+                f"lateral/{name}/{other}": coefficient
+                for name, row in lateral["interactions_ev_per_amount"].items()
+                for other, coefficient in row.items()
+            }
+        )
+    for step in network["steps"]:
+        coverage = step.get("coverage_barrier")
+        if coverage:
+            for field in ("reference_amount_per_site", "slope_ev_per_amount"):
+                values.update(
+                    {
+                        f"coverage_barrier/{step['ts']}/{field}/{name}": amount
+                        for name, amount in coverage[field].items()
+                    }
+                )
     che = entry.che_evidence
     if che is not None:
         nernst = Boltzmann * che["temperature_k"] / elementary_charge * math.log(10)

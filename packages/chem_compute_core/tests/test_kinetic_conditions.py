@@ -1,4 +1,11 @@
+import json
 import math
+import time
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from tracemalloc import get_traced_memory
+from tracemalloc import start as start_tracing
+from tracemalloc import stop as stop_tracing
 
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -174,6 +181,7 @@ def test_stdio_electrochemical_sweep_temperature_failure_and_restart():
         assert "condition_sweep" in _discover_mkm(process, "condition_sweep")["required"]
         first = call_mcp_tool(process, CAMPAIGN, args, 5)["required_followups"][0]
         assert first["total_conditions"] == 12 and first["attempted_conditions"] == 2
+        assert first["evaluated_conditions"] == 2 and first["failed_conditions"] == 0
         assert [row["index"] for row in first["conditions"]] == [0, 1]
         for row in first["conditions"]:
             expected = _adsorption_exact(0.0, row["potential_v"], row["ph"], 290.0, 0.01)
@@ -188,6 +196,7 @@ def test_stdio_electrochemical_sweep_temperature_failure_and_restart():
         data["page"] = dict(limit=6, cursor=first["next_cursor"])
         continued = call_mcp_tool(process, CAMPAIGN, args, 5)["required_followups"][0]
         assert [row["index"] for row in continued["conditions"]] == list(range(2, 8))
+        assert continued["evaluated_conditions"] == 4 and continued["failed_conditions"] == 2
         assert [row["index"] for row in continued["conditions"] if row["status"] == "failed"] == [
             4,
             5,
@@ -256,6 +265,134 @@ def test_sweep_materializes_only_requested_slice_with_over_ten_thousand_conditio
     result = condition_sweep(data, count)
     assert result["attempted_conditions"] == 1 and result["next_cursor"] is None
     assert len(calls) == 3
+
+
+def test_stdio_large_sweep_two_readers_and_summary_detail_equivalence(tmp_path):
+    arguments = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-grid")
+    data = redox(voltage=0.0)
+    data.update(arguments["task"]["handoff"])
+    arguments["task"]["handoff"] = data
+    data["time_s"] = 0.004
+    data["condition_sweep"] = dict(
+        potentials_v=[i * 0.0005 for i in range(101)],
+        ph_values=[i * 0.01 for i in range(100)],
+    )
+    data["page"] = dict(offset=10_000, limit=2)
+    original = deepcopy(arguments)
+
+    def reader(index):
+        root = tmp_path / str(index)
+        root.mkdir()
+        project, evidence = root / "project", root / "evidence"
+        project.mkdir()
+        evidence.mkdir()
+        process = start_mcp_server(
+            "compute",
+            env_overrides={
+                "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+            },
+        )
+        own = deepcopy(arguments)
+        durations = {}
+        try:
+            _discover_mkm(process, "condition_sweep")
+            for number, label in enumerate(("cold", "repeat"), 5):
+                started = time.perf_counter()
+                result = call_mcp_tool(process, CAMPAIGN, own, number)["required_followups"][0]
+                durations[label] = time.perf_counter() - started
+                if label == "cold":
+                    cold = result
+                else:
+                    assert result == cold
+            assert result["total_conditions"] == 10_100
+            own["task"]["handoff"]["page"] = dict(offset=10_000, limit=1, detail="full")
+            full = call_mcp_tool(process, CAMPAIGN, own, 7)["required_followups"][0]
+            for name, value in cold["conditions"][0]["prediction"].items():
+                assert full["conditions"][0]["prediction"][name] == value
+            assert len(json.dumps(full)) > len(json.dumps(cold))
+            own["task"]["handoff"]["page"] = dict(cursor=cold["next_cursor"], limit=2)
+            resumed = call_mcp_tool(process, CAMPAIGN, own, 8)["required_followups"][0]
+            assert [row["index"] for row in resumed["conditions"]] == [10_002, 10_003]
+            own["task"]["handoff"]["che"]["potential_reference_v"] = 0.01
+            rejected = call_mcp_tool(process, CAMPAIGN, own, 9)
+            assert rejected["status"] == "BLOCK"
+            assert "cursor_does_not_match_input_grid" in repr(rejected["caveats"])
+            return cold, {
+                "reader": index,
+                "seconds": durations,
+                "argument_bytes": len(json.dumps(arguments).encode()),
+                "summary_bytes": len(json.dumps(cold).encode()),
+                "full_one_condition_bytes": len(json.dumps(full).encode()),
+            }
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(reader, range(2)))
+    assert arguments == original
+    assert results[0][0] == results[1][0]
+    print(json.dumps({"synthetic_grid_conditions": 10_100, "readers": [row[1] for row in results]}))
+
+
+def test_sweep_memory_is_independent_of_cartesian_product_size():
+    from chem_compute_campaign.kinetic_sweep import condition_sweep
+
+    data = redox(voltage=0.0)
+    data["condition_sweep"] = dict(
+        potentials_v=[i * 0.0005 for i in range(101)], ph_values=[i * 0.01 for i in range(100)]
+    )
+    data["page"] = dict(offset=10_000, limit=1)
+    seen = []
+
+    def evaluate(document):
+        seen.append(document["che"]["potential_v"])
+        return dict(
+            coverage={},
+            reservoir_production_per_site_s={},
+            residual_s_inv=0.0,
+            residual_resolution_s_inv=1e-14,
+            residual_within_tolerance=True,
+            steady_window="not_evaluated",
+        )
+
+    condition_sweep(data, evaluate)
+    seen.clear()
+    start_tracing()
+    try:
+        started = time.perf_counter()
+        result = condition_sweep(data, evaluate)
+        elapsed = time.perf_counter() - started
+        _, peak = get_traced_memory()
+    finally:
+        stop_tracing()
+    assert result["total_conditions"] == 10_100 and seen == [0.05]
+    assert peak < 2_000_000
+    print(
+        json.dumps(
+            {
+                "grid_conditions": 10_100,
+                "page_limit": 1,
+                "peak_python_bytes": peak,
+                "page_preparation_seconds": elapsed,
+            }
+        )
+    )
+
+
+def test_potential_protocol_rejects_late_invalid_times_before_integration():
+    from chem_compute_campaign.kinetic_conditions import potential_protocol
+
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-step")
+    data = redox()
+    del data["time_s"]
+    data.update(args["task"]["handoff"])
+    data["potential_protocol"]["stages"][-1]["sample_times_s"] = [0.0, 0.1]
+    calls = []
+    with pytest.raises(ValueError, match="ordered_sample_times_within_duration"):
+        potential_protocol(data, lambda request: calls.append(request))
+    assert calls == []
 
 
 def test_control(competition):

@@ -176,6 +176,11 @@ def condition_sweep(data, solve):
                     )
                 }
             )
+            if page.detail == "summary" and prediction.get("film_boundary"):
+                row["prediction"]["film_activities"] = {
+                    name: boundary["activity"]
+                    for name, boundary in prediction["film_boundary"].items()
+                }
         except (ValueError, ArithmeticError) as exc:
             row.update(status="failed", reason=str(exc))
         rows.append(row)
@@ -196,7 +201,10 @@ def condition_sweep(data, solve):
         total_conditions=total,
         offset=start,
         attempted_conditions=len(rows),
+        evaluated_conditions=sum(row["status"] == "evaluated" for row in rows),
+        failed_conditions=sum(row["status"] == "failed" for row in rows),
         normalization="per_reference_site",
+        scientific_qualification="not_evaluated",
         conditions=rows,
         next_cursor=cursor.model_dump() if cursor else None,
     )

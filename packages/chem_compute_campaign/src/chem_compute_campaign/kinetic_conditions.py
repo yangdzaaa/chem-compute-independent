@@ -247,6 +247,13 @@ class PotentialStage(Input):
         default_factory=list, max_length=100
     )
 
+    @model_validator(mode="after")
+    def validate_times(self):
+        times = self.sample_times_s
+        if times and (times != sorted(set(times)) or times[-1] > self.duration_s):
+            raise ValueError("potential_stage_requires_ordered_sample_times_within_duration")
+        return self
+
 
 class PotentialProtocol(Input):
     stages: list[PotentialStage] = Field(min_length=2, max_length=64)
