@@ -11,7 +11,11 @@ from xml.etree.ElementTree import ParseError
 
 import numpy as np
 
-from chem_compute_vasp.modeling.phonon import PhononAnalysisRequest, analyze_phonon_force_set
+from chem_compute_vasp.modeling.phonon import (
+    PhononAnalysisRequest,
+    PhononDisplacementRequest,
+    analyze_phonon_force_set,
+)
 from chem_compute_vasp.modeling.specialized import (
     SPECIALIZED_POLICY,
     _static_xml_name,
@@ -23,7 +27,23 @@ from chem_compute_vasp.modeling.specialized import (
 
 
 def inspect_force_series(root, spec, *, preflight, reuse, workers):
+    result = _inspect_single_force_series(root, spec, preflight=preflight, reuse=reuse, workers=workers)
+    comparison = spec.get("convergence")
+    if comparison:
+        result["convergence"] = _compare_force_series(root, spec, result, comparison, preflight, reuse, workers)
+        if result["convergence"]["status"] == "needs_attention":
+            result["status"] = "needs_attention"
+    return result
+
+
+def _inspect_single_force_series(root, spec, *, preflight, reuse, workers):
     request = spec["modeling_request"]
+    model = PhononDisplacementRequest.model_validate(request)
+    size = len(model.source_structure.species)
+    if round(np.linalg.det(model.supercell_matrix)) * size > 512:
+        raise ValueError("phonon_force_series_supercell_exceeds_512_atoms")
+    if int(np.prod(spec["mesh"])) * 3 * size > 262_144:
+        raise ValueError("phonon_force_series_mesh_exceeds_262144_mode_values")
     parameters = {
         "policy": SPECIALIZED_POLICY, "mesh": spec["mesh"], "temperatures_k": spec["temperatures_k"],
         "imaginary_frequency_tolerance_cm1": spec["imaginary_frequency_tolerance_cm1"],
@@ -99,6 +119,88 @@ def inspect_force_series(root, spec, *, preflight, reuse, workers):
     if result.imaginary_frequency_count:
         report["blockers"].append("phonon_force_series_imaginary_modes")
     return dict(report, status="needs_attention" if report["blockers"] else "ok")
+
+
+def _compare_force_series(root, spec, primary, comparison, preflight, reuse, workers):
+    """Change one phonon axis at a time while retaining the common model and temperatures."""
+    base_matrix = np.asarray(spec["modeling_request"]["supercell_matrix"])
+    results = {}
+    options = dict(preflight=preflight, reuse=reuse, workers=workers)
+    for point in comparison["points"]:
+        label = point["id"]
+        if not label.strip() or label in results:
+            raise ValueError("phonon_convergence_duplicate_or_empty_id")
+        matrix = np.asarray(point.get("supercell_matrix", base_matrix))
+        mesh = point.get("mesh", spec["mesh"])
+        changed_matrix = not np.array_equal(matrix, base_matrix)
+        changed_mesh = mesh != spec["mesh"]
+        try:
+            if changed_matrix == changed_mesh:
+                raise ValueError("phonon_convergence_requires_one_changed_axis")
+            if changed_matrix:
+                subdirectory = Path(point["directory"])
+                directory = (root / subdirectory).resolve()
+                if subdirectory.is_absolute() or directory == root or not directory.is_relative_to(root):
+                    raise ValueError("phonon_convergence_requires_distinct_supercell_directory")
+                # Reciprocal length/mesh comparisons below use corresponding basis axes only.
+                if any(not np.array_equal(m, np.diag(np.diag(m))) for m in (base_matrix, matrix)):
+                    raise ValueError("phonon_convergence_supercell_comparison_requires_diagonal_matrices")
+            else:
+                if "directory" in point:
+                    raise ValueError("phonon_mesh_comparison_requires_same_force_set")
+                directory = root
+            task = dict(spec, mesh=mesh, modeling_request=dict(
+                spec["modeling_request"], supercell_matrix=matrix.tolist(),
+            ))
+            result = _inspect_single_force_series(directory, task, **options)
+            row = {"axis": "supercell" if changed_matrix else "phonon_mesh", "workdir": str(directory),
+                   "supercell_matrix": matrix.tolist(), "mesh": mesh, "status": result["status"],
+                   "blockers": result["blockers"], "retry_points": result.get("retry_points", [])}
+            if preflight:
+                row["points"] = result["points"] if changed_matrix else []
+            elif primary["status"] == result["status"] == "ok":
+                _compare_thermal_values(primary, result, spec, comparison, matrix, base_matrix, row)
+            elif result["status"] == "ok":
+                row.update(status="needs_attention", blockers=["phonon_convergence_primary_incomplete"])
+        except (OSError, ValueError, TypeError, KeyError, ParseError) as exc:
+            row = {"status": "needs_attention", "blockers": [str(exc)]}
+        results[label] = row
+    return {"status": "ok" if all(row["status"] == "ok" for row in results.values()) else "needs_attention",
+            "scope": "finite_pairwise_difference", "scientific_qualification_status": "not_evaluated",
+            "points": results}
+
+
+def _compare_thermal_values(primary, result, spec, comparison, matrix, base_matrix, row):
+    settings = primary["fixed_settings"]
+    compared = result["fixed_settings"]
+    allowed = {"mesh"} if row["axis"] == "supercell" else set()
+    if any(settings[tag] != compared[tag] for tag in settings.keys() - allowed):
+        raise ValueError("phonon_convergence_effective_method_mismatch")
+    if allowed:
+        tolerance = comparison["electronic_spacing_tolerance_inv_angstrom"]
+        if not 0 <= tolerance < np.inf:
+            raise ValueError("phonon_convergence_invalid_electronic_spacing_tolerance")
+        lattice = np.asarray(spec["modeling_request"]["source_structure"]["lattice_angstrom"])
+
+        def spacing(transform, mesh):
+            reciprocal = 2 * np.pi * np.linalg.inv(transform @ lattice).T
+            return np.linalg.norm(reciprocal, axis=1) / mesh
+
+        difference = np.abs(spacing(matrix, compared["mesh"]) - spacing(base_matrix, settings["mesh"]))
+        if np.any(difference > tolerance):
+            raise ValueError("phonon_convergence_electronic_sampling_not_comparable")
+        row["electronic_spacing_difference_inv_angstrom"] = difference.tolist()
+    a, b = primary["analysis"], result["analysis"]
+    if a["thermal_temperatures_k"] != b["thermal_temperatures_k"]:
+        raise ValueError("phonon_convergence_temperature_grid_mismatch")
+    delta = np.abs(np.asarray(a["free_energy_kj_per_mol"]) - b["free_energy_kj_per_mol"])
+    tolerance = comparison["free_energy_tolerance_kj_per_mol"]
+    if not np.isfinite(delta).all() or not 0 < tolerance < np.inf:
+        raise ValueError("phonon_convergence_invalid_free_energy_comparison")
+    row.update(temperatures_k=a["thermal_temperatures_k"], absolute_free_energy_change_kj_per_mol=delta.tolist(),
+               within_pair_tolerance=bool(max(delta) <= tolerance))
+    if not row["within_pair_tolerance"]:
+        row.update(status="needs_attention", blockers=["phonon_convergence_pair_tolerance_exceeded"])
 
 
 def _force_series_cache():

@@ -677,9 +677,15 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
             if result["harmonic_barriers"]["status"] != "review":
                 return result
             if "frequency_structures" in corrections:
-                _bind_frequency_structures(request, result, corrections["frequency_structures"])
+                failures = _bind_frequency_structures(request, result, corrections["frequency_structures"])
+                if failures:
+                    result["harmonic_barriers"] = _frequency_artifact_recovery(result["harmonic_barriers"], failures)
+                    return result
             if "frequency_input_sha256" in corrections:
-                _check_frequency_inputs(result["harmonic_barriers"], corrections["frequency_input_sha256"])
+                failures = _check_frequency_inputs(result["harmonic_barriers"], corrections["frequency_input_sha256"])
+                if failures:
+                    result["harmonic_barriers"] = _frequency_artifact_recovery(result["harmonic_barriers"], failures)
+                    return result
             if "fixed_cell_enthalpy" in corrections:
                 _bind_neb_enthalpy(result, corrections)
             if "direction" in corrections:
@@ -701,32 +707,58 @@ def _bind_frequency_structures(request, result, locations):
     candidates = {"initial": request.observation.images[0], "transition": peak,
                   "final": request.observation.images[-1]}
     harmonic = result["harmonic_barriers"]
+    failures = {}
     for state, image in candidates.items():
         path = Path(locations[state])
-        if path.is_symlink() or not path.is_file() or image.structure is None:
-            raise ValueError("frequency_geometry_missing:" + state)
-        raw = path.read_bytes()
-        fingerprint = parse_neb_structure_fingerprint(raw.decode("utf-8"), source_file=image.structure.source_file)
-        if fingerprint != image.structure:
-            raise ValueError("frequency_geometry_mismatch:" + state)
-        harmonic["states"][state]["frequency_poscar_sha256"] = hashlib.sha256(raw).hexdigest()
-    harmonic["state_frequency_binding"] = "observed_frequency_poscar"
+        try:
+            if path.is_symlink() or image.structure is None:
+                raise OSError("missing frequency geometry")
+            raw = path.read_bytes()
+            fingerprint = parse_neb_structure_fingerprint(raw.decode("utf-8"), source_file=image.structure.source_file)
+            if fingerprint != image.structure:
+                raise ValueError("frequency_geometry_mismatch")
+        except (OSError, ValueError) as exc:
+            reason = "frequency_geometry_missing" if isinstance(exc, OSError) else "frequency_geometry_mismatch"
+            failures[state] = [{"reason": reason + ":" + state, "path": str(path), "artifact": "POSCAR"}]
+        else:
+            harmonic["states"][state]["frequency_poscar_sha256"] = hashlib.sha256(raw).hexdigest()
+    if not failures:
+        harmonic["state_frequency_binding"] = "observed_frequency_poscar"
+    return failures
 
 
 def _check_frequency_inputs(harmonic, expected):
     if harmonic["state_frequency_binding"] != "observed_frequency_poscar":
         raise ValueError("frequency_inputs_require_bound_geometry")
+    failures = {}
     for role, state in harmonic["states"].items():
         for name, digest in {
             **expected[role], "POSCAR": state["frequency_poscar_sha256"],
         }.items():
             path = Path(state["outcar"]).with_name(name)
-            if path.is_symlink() or not path.is_file():
-                raise ValueError(f"frequency_input_missing:{role}:{name}")
-            with path.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                    raise ValueError(f"frequency_input_mismatch:{role}:{name}")
-    harmonic["frequency_input_binding"] = "collected_files_match_declared_sha256"
+            try:
+                if path.is_symlink() or not path.is_file():
+                    raise OSError("missing frequency input")
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                        raise ValueError("frequency_input_mismatch")
+            except (OSError, ValueError) as exc:
+                reason = "frequency_input_missing" if isinstance(exc, OSError) else "frequency_input_mismatch"
+                failures.setdefault(role, []).append({"reason": f"{reason}:{role}:{name}",
+                                                      "path": str(path), "artifact": name,
+                                                      "expected_sha256": digest})
+    if not failures:
+        harmonic["frequency_input_binding"] = "collected_files_match_declared_sha256"
+    return failures
+
+
+def _frequency_artifact_recovery(harmonic, failures):
+    return {
+        "status": "unavailable", "reason": next(iter(failures.values()))[0]["reason"],
+        "ready_frequency_states": [role for role in harmonic["states"] if role not in failures],
+        "retry_frequency_artifacts": failures,
+        **({"frequency_replay": harmonic["frequency_replay"]} if "frequency_replay" in harmonic else {}),
+    }
 
 
 def _frequency_replay(path, reuse, identity, compute):

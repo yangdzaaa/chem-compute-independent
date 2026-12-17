@@ -482,7 +482,15 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         binding["initial"]["frequency_poscar_sha256"] = hashlib.sha256(Path(structures[0]).read_bytes()).hexdigest()
         assert run()["endpoint_comparison"]["status"] == "review"
         correction["frequency_structures"]["initial"] = structures[-1]
-        assert run()["harmonic_barriers"]["reason"] == "frequency_geometry_mismatch:initial"
+        original_final_geometry = correction["frequency_structures"]["final"]
+        correction["frequency_structures"]["final"] = str(tmp_path / "missing-final-poscar")
+        mismatch = run()["harmonic_barriers"]
+        assert mismatch["reason"] == "frequency_geometry_mismatch:initial"
+        assert mismatch["ready_frequency_states"] == ["transition"]
+        assert mismatch["retry_frequency_artifacts"]["initial"][0]["path"] == structures[-1]
+        assert mismatch["retry_frequency_artifacts"]["final"][0]["reason"] == "frequency_geometry_missing:final"
+        assert "forward" not in mismatch
+        correction["frequency_structures"]["final"] = original_final_geometry
         correction["frequency_structures"]["initial"] = structures[0]
         binding["initial"]["frequency_poscar_sha256"] = "0" * 64
         assert "endpoint_frequency_geometry_mismatch:initial" in run()["endpoint_comparison"]["blockers"]
@@ -552,7 +560,17 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         method = final_freq.parent / "INCAR"
         original_method = method.read_bytes()
         method.write_bytes(b"ENCUT=450\nIBRION=5\n")
-        assert run()["harmonic_barriers"]["reason"] == "frequency_input_mismatch:final:INCAR"
+        transition_kpoints = Path(correction["transition_outcar"]).with_name("KPOINTS")
+        original_kpoints = transition_kpoints.read_bytes()
+        transition_kpoints.unlink()
+        mismatch = run()["harmonic_barriers"]
+        assert mismatch["reason"] == "frequency_input_missing:transition:KPOINTS"
+        assert mismatch["ready_frequency_states"] == ["initial"]
+        final_artifact, = mismatch["retry_frequency_artifacts"]["final"]
+        assert final_artifact["reason"] == "frequency_input_mismatch:final:INCAR"
+        assert final_artifact["expected_sha256"] == method_inputs["final"]["INCAR"]
+        assert all(row["reused"] for row in mismatch["frequency_replay"].values())
+        transition_kpoints.write_bytes(original_kpoints)
         method.write_bytes(original_method)
         assert run()["harmonic_barriers"]["frequency_input_binding"] == "collected_files_match_declared_sha256"
         original_final = final_freq.read_bytes()

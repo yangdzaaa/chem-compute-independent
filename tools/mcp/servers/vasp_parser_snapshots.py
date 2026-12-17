@@ -314,6 +314,30 @@ def _save_page(page: JsonDict) -> tuple[str, int]:
     return reference, len(raw)
 
 
+def _edit_page_entries(entries, clean_ids, patch):
+    edits = patch.get("upsert_entries", [])
+    removed = set(patch.get("remove_ids", []))
+    by_id = {item["id"]: item for item in edits}
+    existing = {item["id"] for item in entries}
+    if len(by_id) != len(edits) or removed & by_id.keys() or not removed <= existing:
+        raise ValueError("observation_page_invalid_edits")
+    changed_entries = []
+    for item in entries:
+        item_id = item["id"]
+        if item_id in removed:
+            continue
+        replacement = by_id.pop(item_id, None)
+        if replacement is not None and replacement["path"] != item["path"]:
+            clean_ids.discard(item_id)
+            changed_entries.append(replacement)
+        else:
+            changed_entries.append(item)
+    changed_entries.extend(by_id.values())
+    if not changed_entries:
+        raise ValueError("observation_page_cannot_remove_all_entries")
+    return changed_entries
+
+
 def live_observation_page(arguments: JsonDict) -> JsonDict:
     from mcp_operation_values import ordered_local_reads
 
@@ -339,6 +363,10 @@ def live_observation_page(arguments: JsonDict) -> JsonDict:
             entries, prior_clean = saved["entries"], set(saved["clean_ids"])
         else:
             entries = page["entries"]
+        if edit := page.get("edit_entries"):
+            if not old_ref:
+                raise ValueError("observation_page_edits_require_page_ref")
+            entries = _edit_page_entries(entries, prior_clean, edit)
         if retain and len(entries) > limit:
             raise ValueError("observation_page_ref_requires_single_persistent_page")
         if len({entry["id"] for entry in entries}) != len(entries):

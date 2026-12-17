@@ -310,6 +310,19 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "retain": {"type": "boolean", "description": "Save one page in the private evidence root and return a page_ref. Up to 500 entries, offset zero."},
                             "page_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$",
                                          "description": "Poll a saved page without resending entries. Reuse the original parser options."},
+                            "edit_entries": {
+                                "type": "object", "minProperties": 1, "additionalProperties": False,
+                                "description": "With page_ref, remove existing IDs and add or replace paths. Unchanged IDs keep their observations.",
+                                "properties": {
+                                    "remove_ids": {"type": "array", "minItems": 1, "maxItems": 500, "uniqueItems": True,
+                                                   "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+                                    "upsert_entries": {"type": "array", "minItems": 1, "maxItems": 500,
+                                                       "items": object_schema({
+                                                           "id": {"type": "string", "minLength": 1, "maxLength": 256},
+                                                           "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                                       }, required=["id", "path"])},
+                                },
+                            },
                         },
                     },
                     "backend": {"type": "string"},
@@ -473,6 +486,21 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                                                "items": {"type": "number", "minimum": 0}},
                             "imaginary_frequency_tolerance_cm1": {"type": "number", "exclusiveMinimum": 0},
+                            "convergence": object_schema({
+                                "free_energy_tolerance_kj_per_mol": {"type": "number", "exclusiveMinimum": 0},
+                                "electronic_spacing_tolerance_inv_angstrom": {"type": "number", "minimum": 0},
+                                "points": {"type": "array", "minItems": 1, "maxItems": 6,
+                                           "items": object_schema({
+                                               "id": {"type": "string", "minLength": 1},
+                                               "directory": {"type": "string", "minLength": 1},
+                                               "supercell_matrix": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                                    "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                                              "items": {"type": "integer"}}},
+                                               "mesh": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                        "items": {"type": "integer", "minimum": 1, "maximum": 128}},
+                                           }, required=["id"])},
+                            }, required=["free_energy_tolerance_kj_per_mol",
+                                         "electronic_spacing_tolerance_inv_angstrom", "points"]),
                         },
                     },
                     "charge_scan": {
