@@ -113,12 +113,14 @@ def _monitor_engine(arguments):
     """Read a native local AIMD attempt through the existing MD state reader."""
     if str(arguments.get("engine") or "md").lower() != "md":
         return {"status": "blocked", "blockers": ["project_monitor_engine_not_supported"]}
-    run_id = arguments.get("aimd_run_id") or arguments.get("run_id")
+    run_id = arguments.get("aimd_run_id")
     if not run_id:
         return {"status": "blocked", "blockers": ["aimd_run_id_required"]}
-    from servers.md_engine import md_engine_aimd_run
+    from servers.md_engine import tools as md_tools
 
-    return md_engine_aimd_run({
+    # The adapter re-exports the engine module. Only its registered tools are public.
+    status_reader = next(tool.handler for tool in md_tools() if tool.name == "md_engine_aimd_run")
+    return status_reader({
         "operation": "status",
         "project_root": arguments["project_root"],
         "run_id": run_id,

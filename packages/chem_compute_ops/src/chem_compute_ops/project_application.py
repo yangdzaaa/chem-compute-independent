@@ -177,7 +177,7 @@ class ProjectApplication:
         if not isinstance(progress, dict):
             return {"status": "unknown", "evidence": []}
         evidence: list[dict[str, Any]] = []
-        for key in ("converged", "optimization_converged", "irc_converged", "normal_termination"):
+        for key in ("converged", "optimization_converged", "irc_converged"):
             value = progress.get(key)
             if isinstance(value, bool):
                 evidence.append({"name": key, "value": value})
@@ -200,7 +200,8 @@ class ProjectApplication:
         if engine == "vasp":
             return {"status": "blocked", "blockers": ["project_monitor_non_vasp_only"],
                     "next_action": "status", "retry_permitted": False}
-        if engine == "md" and (arguments.get("aimd_run_id") or arguments.get("run_id")):
+        aimd_run_id = arguments.get("aimd_run_id") if engine == "md" else None
+        if aimd_run_id:
             observed = self._normalize_aimd_observation(
                 task_integrations().monitor_engine({**arguments, "engine": "md"})
             )
@@ -216,7 +217,7 @@ class ProjectApplication:
             lifecycle = "uncertain" if observed.get("submission_uncertain") else "blocked"
         elif local_status in {"starting", "running"} or raw_status in {"submitted", "pending", "running"}:
             lifecycle = "running"
-        elif terminal and raw_status in {"completed", "failed", "cancelled", "timeout"}:
+        elif terminal and raw_status in {"completed", "stopped", "failed", "cancelled", "timeout"}:
             lifecycle = raw_status
         elif terminal:
             lifecycle = "completed"
@@ -257,16 +258,24 @@ class ProjectApplication:
             "requires_explicit_new_task_id": True,
             "source_preserved": True,
         }
-        if engine == "md" and (arguments.get("aimd_run_id") or arguments.get("run_id")):
+        if aimd_run_id:
             recovery = {
                 "tool": "md_engine_aimd_run",
-                "required_fields": ["operation=run", "project_root", "run_id", "protocol",
-                                     "expected_input_sha256", "continuation.receipt_sha256"],
-                "continuation": {"run_id": arguments.get("aimd_run_id") or arguments.get("run_id"),
-                                  "receipt_sha256": observed.get("receipt_sha256")},
                 "requires_new_run_id": True,
                 "source_preserved": True,
             }
+            checkpoint = observed.get("checkpoint")
+            if (lifecycle in {"completed", "stopped"} and observed.get("task") == "md"
+                    and observed.get("receipt_sha256") and checkpoint
+                    and checkpoint.get("thermostat_state") != "unavailable"):
+                recovery["continuation"] = {
+                    "run_id": aimd_run_id,
+                    "attempt": arguments.get("aimd_attempt", 1),
+                    "receipt_sha256": observed["receipt_sha256"],
+                }
+                recovery["required_fields"] = ["operation=prepare", "project_root", "protocol", "continuation"]
+                if lifecycle == "stopped":
+                    next_action = "prepare"
         return {
             **observed,
             "monitor": {
@@ -298,7 +307,9 @@ class ProjectApplication:
             lifecycle = "blocked"
         elif state in {"exit_unconfirmed", "start_unconfirmed"}:
             lifecycle = "running"
-        elif raw_status == "ok" and state in {"finished", "stopped"}:
+        elif state == "stopped" and raw_status in {"partial", "ok"}:
+            lifecycle = "stopped"
+        elif raw_status == "ok" and state == "finished":
             lifecycle = "completed"
         elif raw_status == "failed" or state == "failed":
             lifecycle = "failed"
@@ -309,24 +320,23 @@ class ProjectApplication:
         step = observed.get("last_reported_tail_step")
         if step is None:
             trajectory = observed.get("parsed_trajectory") or {}
-            step = trajectory.get("last_native_step") or trajectory.get("last_step")
-        progress = {"latest_valid_step": step} if isinstance(step, int) and step >= 0 else {}
+            step = trajectory.get("last_native_step", trajectory.get("last_step"))
+        progress = {"latest_valid_step": step} if type(step) is int and step >= 0 else {}
         if observed.get("parsed_trajectory"):
             progress["parsed_trajectory"] = observed["parsed_trajectory"]
-        convergence = "converged" if lifecycle == "completed" else "unknown"
         failure = observed.get("failure") or observed.get("diagnostic")
         result = {
             **observed,
             "status": lifecycle,
             "local_process_status": lifecycle,
-            "local_terminal_confirmed": lifecycle in {"completed", "failed"},
+            "local_terminal_confirmed": lifecycle in {"completed", "failed", "stopped"},
             "progress": progress,
             "observed_at": observed.get("observed_at"),
             "monitor_snapshot": {
-                "engine": (observed.get("inspection") or {}).get("engine") or "md",
+                "engine": observed.get("engine") or (observed.get("inspection") or {}).get("engine") or "md",
                 "state": state or raw_status,
                 "latest_valid_step": progress.get("latest_valid_step"),
-                "convergence": {"status": convergence, "evidence": ["native_aimd_receipt"]},
+                "convergence": ProjectApplication._convergence_summary(progress),
                 "checkpoint": observed.get("checkpoint"),
             },
         }

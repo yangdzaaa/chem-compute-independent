@@ -163,6 +163,23 @@ def _discover(process, names):
     return schemas
 
 
+def test_project_monitor_reads_local_aimd_attempt_via_skill(native_case):
+    _, root, env = native_case
+    example = skill_example("chem-real-compute-orchestration", MONITOR, case="local_cp2k_snapshot")
+    request = {**example, "project_root": str(root), "aimd_attempt": 2}
+    namespace = "aimd-" + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:24]
+    folder = Path(env["CHEM_COMPUTE_EVIDENCE_ROOT"]) / namespace / request["aimd_run_id"] / "attempt-2"
+    folder.mkdir(parents=True)
+    (folder / "started.json").write_text(json.dumps({"engine": "cp2k", "input_sha256": "a" * 64}))
+    with _server(env) as process:
+        validate(request, _discover(process, [MONITOR])[MONITOR])
+        result = call_mcp_tool(process, MONITOR, request, 4)
+    assert result.get("state") == "exit_unconfirmed", json.dumps(result, default=str)
+    assert result["monitor"]["convergence"]["status"] == "unknown"
+    assert result["next_action"] == "monitor"
+    assert "continuation" not in result["recovery"]
+
+
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_irc_next_skill_runs_directional_recovery_and_kinetics(native_case, engine, monkeypatch):
     import math

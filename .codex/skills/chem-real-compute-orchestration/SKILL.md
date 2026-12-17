@@ -169,9 +169,13 @@ For the existing local CP2K or Quantum ESPRESSO AIMD runner, pass
 native `md_engine_aimd_run(operation="status")` reader once and reports the
 bounded tail step, receipt state, checkpoint identity and output-verification
 diagnostic. `exit_unconfirmed` remains a live or uncertain process state. A
-finished receipt exposes a continuation card that requires a new run ID and the
-verified receipt SHA-256. The monitor does not infer convergence from an exit
-code alone.
+finished or deliberately stopped MD attempt with a usable checkpoint exposes
+`recovery.continuation`. Pass it unchanged (including the attempt number)
+to `md_engine_aimd_run` with `operation=prepare` and the same physical protocol.
+Use the resulting input digest and a new run ID for an authorized run.
+If the card is absent, inspect the checkpoint diagnostic and the process state.
+QE thermostat state cannot be resumed here. A stopped segment is partial.
+Normal termination alone leaves numerical convergence unknown.
 
 ```json mcp=chem_compute_project_monitor case=one_shot_non_vasp_monitor
 {

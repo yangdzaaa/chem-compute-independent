@@ -526,6 +526,31 @@ def test_one_shot_monitor_normalizes_local_cp2k_snapshot_and_recovery(applicatio
     assert observed["next_action"] == "monitor"
     assert observed["recovery"]["tool"] == "md_engine_aimd_run"
     assert observed["recovery"]["requires_new_run_id"] is True
+    assert "continuation" not in observed["recovery"]
+    for state, status, lifecycle in (("finished", "ok", "completed"), ("stopped", "partial", "stopped")):
+        snapshot = {"status": status, "state": state, "engine": "qe", "task": "md",
+                    "parsed_trajectory": {"last_native_step": 0}, "receipt_sha256": "a" * 64,
+                    "checkpoint": {"sha256": "b" * 64}}
+        with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _args, data=snapshot: data)):
+            observed = app.call("monitor", {**arguments, "aimd_attempt": 2})
+        assert observed["monitor"]["lifecycle"] == lifecycle
+        assert observed["monitor"]["latest_valid_step"]["value"] == 0
+        assert observed["monitor_snapshot"]["convergence"] == observed["monitor"]["convergence"]
+        assert observed["monitor"]["convergence"]["status"] == "unknown"
+        assert observed["recovery"]["continuation"] == {
+            "run_id": "cp2k-md", "attempt": 2, "receipt_sha256": "a" * 64}
+        assert observed["monitor"]["process"]["terminal_confirmed"] is True
+    snapshot["checkpoint"] = None
+    with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _args: snapshot)):
+        observed = app.call("monitor", arguments)
+    assert "continuation" not in observed["recovery"]
+
+
+def test_monitor_requires_explicit_convergence_markers():
+    summary = ProjectApplication._convergence_summary
+    assert summary({"normal_termination": True})["status"] == "unknown"
+    assert summary({"normal_termination": True, "optimization_converged": False})["status"] == "not_converged"
+    assert summary({"parsed": {"irc_converged": True}})["status"] == "converged"
 
 
 def test_historical_unbound_job_keeps_observed_facts_without_mutation_actions(application):
