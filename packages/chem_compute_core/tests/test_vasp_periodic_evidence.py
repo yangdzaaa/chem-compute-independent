@@ -339,6 +339,61 @@ def test_configurational_free_energy_stdio(tmp_path):
         process.wait()
 
 
+def test_phono3py_transport_hdf5_stdio(tmp_path):
+    import h5py
+    import numpy as np
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="phono3py_transport")
+    path = tmp_path / "kappa-m111.hdf5"
+    with h5py.File(path, "w") as handle:
+        handle["temperature"] = [300.0, 600.0]
+        handle["mesh"] = [11, 11, 11]
+        handle["kappa"] = np.asarray([[10, 11, 12, 1, 2, 3], [5, 6, 7, .5, 1, 1.5]])
+        handle["gamma"] = np.asarray([.1, .2])
+    arguments = {**example["arguments"], "workdir": str(tmp_path)}
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": example["tool"], "detail": "full",
+        })
+        assert "phono3py" in schema["tools"][0]["inputSchema"]["properties"]
+        response = call_mcp_tool(process, "chem_compute_call_tool", {
+            **example, "arguments": {
+                **arguments,
+                "phono3py": {
+                    "kappa_file": path.name, "thermal_conductivity_unit": "W/m/K",
+                    "expected_mesh": [11, 11, 11], "expected_temperature_k": [300, 600],
+                },
+            },
+        })
+        assert response["call_status"] == "ok", response
+        report = response["result"]["phono3py"]
+        assert report["status"] == "review"
+        assert report["kappa_tensors_w_m_k"][0] == [[10, 3, 2], [3, 11, 1], [2, 1, 12]]
+        assert report["scattering_rate_dataset_present"]
+        broken = call_mcp_tool(process, "chem_compute_call_tool", {
+            **example, "arguments": {
+                **arguments,
+                "phono3py": {"kappa_file": path.name, "thermal_conductivity_unit": "eV"},
+            },
+        })
+        assert broken["call_status"] == "error"
+        path.write_bytes(path.read_bytes()[:-8])
+        corrupted = call_mcp_tool(process, "chem_compute_call_tool", {
+            **example, "arguments": {
+                **arguments,
+                "phono3py": {"kappa_file": path.name, "thermal_conductivity_unit": "W/m/K"},
+            },
+        })
+        assert corrupted["result"]["phono3py"]["status"] == "unavailable"
+    finally:
+        process.kill()
+        process.wait()
+
+
 def test_elastic_tensor_stdio(tmp_path, route):
     out = tmp_path / "OUTCAR"
     axes = ["XX", "YY", "ZZ", "XY", "YZ", "ZX"]
@@ -844,6 +899,18 @@ def test_charge_envelope_stdio(tmp_path, route, public_vasp_route):
     assert verified()["blockers"] == ["defect_dielectric_tensor_mismatch"]
     dielectric["response"] = "electronic_plus_ionic"
     assert verified()["charge_envelope"]["dielectric_reference"] == response
+    scan["finite_size_evidence"] = {
+        "correction_model": "freysoldt-extended-v1", "source_ref": "fnv:1",
+        "dielectric_tensor": [[5, 0, 0], [0, 5, 0], [0, 0, 5]],
+        "cell_lengths_angstrom": [10, 10, 20],
+    }
+    scan["states"]["neutral"].update(correction_terms_ev=[0], correction_evidence_refs=["fnv:1"])
+    checked = verified()
+    assert "charge_envelope" in checked, checked
+    assert checked["charge_envelope"]["finite_size_evidence"]["status"] == "declared_and_bound"
+    scan["finite_size_evidence"]["source_ref"] = "missing:correction"
+    assert verified()["blockers"] == ["finite_size_correction_reference_missing:plus"]
+    scan["finite_size_evidence"]["source_ref"] = "fnv:1"
     del scan["dielectric_reference"]
     del scan["band_edge_evidence"]
     del scan["phase_constraints"]

@@ -206,6 +206,7 @@ def _charge_envelope(rows, scan, refs, root: Path):
     if evidence:
         _check_defect_band_edges(rows, evidence, refs["pristine_directory"], gap, refs["valence_band_max_ev"])
     dielectric = _defect_dielectric_reference(root, scan["dielectric_reference"]) if "dielectric_reference" in scan else None
+    finite_size = _finite_size_evidence(rows, scan["finite_size_evidence"]) if "finite_size_evidence" in scan else None
     hull = []
     for line in sorted(lines, key=lambda r: -r["q"]):
         while hull:
@@ -252,7 +253,30 @@ def _charge_envelope(rows, scan, refs, root: Path):
                 band_edge_evidence_status="matched_pristine_eigenval" if evidence else "declared_reference",
                 correction_evidence_status="declared_external_terms",
                 **({"dielectric_reference": dielectric} if dielectric is not None else {}),
+                **({"finite_size_evidence": finite_size} if finite_size is not None else {}),
                 correction_verified=False)
+
+
+def _finite_size_evidence(rows, spec: JsonDict) -> JsonDict:
+    import numpy as np
+
+    tensor = np.asarray(spec["dielectric_tensor"], dtype=float)
+    lengths = np.asarray(spec["cell_lengths_angstrom"], dtype=float)
+    if (tensor.shape != (3, 3) or not np.isfinite(tensor).all()
+            or not np.allclose(tensor, tensor.T, atol=1e-8, rtol=0)
+            or np.linalg.eigvalsh(tensor).min() <= 0
+            or lengths.shape != (3,) or not np.isfinite(lengths).all() or np.any(lengths <= 0)
+            or not spec["correction_model"].strip() or not spec["source_ref"].strip()):
+        raise ValueError("finite_size_correction_evidence_invalid")
+    for row in rows:
+        refs = row["details"]["formation"]["reference_inputs"].get("correction_evidence_refs", ())
+        if spec["source_ref"] not in refs:
+            raise ValueError("finite_size_correction_reference_missing:" + row["label"])
+    return {
+        "status": "declared_and_bound", "correction_model": spec["correction_model"],
+        "source_ref": spec["source_ref"], "dielectric_tensor": tensor.tolist(),
+        "cell_lengths_angstrom": lengths.tolist(), "scope": "all_charge_states_in_series",
+    }
 
 
 def _defect_dielectric_reference(root: Path, spec: JsonDict) -> JsonDict:
