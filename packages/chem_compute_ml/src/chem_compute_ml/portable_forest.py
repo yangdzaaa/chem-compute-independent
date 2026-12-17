@@ -40,6 +40,12 @@ _VIEW_FIELDS = {
 _CACHE = RegressionCache()
 
 
+class _PredictionPoolMismatch(ValueError):
+    def __init__(self, actual):
+        super().__init__("prediction_pool_digest_mismatch")
+        self.actual = actual
+
+
 class _PredictionView(_Record):
     compact: bool = False
     page_offset: int = Field(default=0, ge=0)
@@ -99,7 +105,7 @@ def export(model, result, batch, spec):
             format="grouped_rf_json_v1", preprocessing="ordered_float32",
             versions=versions(), trees=_forest_nodes(model, selected),
         )
-    elif family == "pysr":
+    elif family in ("pysr", "sissopp"):
         import json
 
         from chem_compute_ml.symbolic_regression import evaluate_formula
@@ -110,14 +116,15 @@ def export(model, result, batch, spec):
             evaluate_formula(formula, values, model.selected, model.target),
         ):
             raise ValueError("symbolic_reload_drift")
+        formula_format = f"grouped_{family}_formula_v1"
         result["reload"] = dict(
-            identical_predictions=True, checked_rows=len(values), format="grouped_pysr_formula_v1",
+            identical_predictions=True, checked_rows=len(values), format=formula_format,
             preprocessing="ordered selected columns in declared units", persisted=False,
         )
         if not batch.export_model:
             return
         model_fields = dict(
-            format="grouped_pysr_formula_v1", preprocessing="ordered_numeric",
+            format=formula_format, preprocessing="ordered_numeric",
             versions=versions(), model_family=family, symbolic=model.report,
         )
     else:
@@ -396,7 +403,15 @@ def predict(raw, *, cache=None):
             field: value for field, value in raw.items()
             if field not in _VIEW_FIELDS and field != "artifact"
         })
-        analysis, checksum, status = cache.resolve(key, compute, view.cache_policy)
+        try:
+            analysis, checksum, status = cache.resolve(key, compute, view.cache_policy)
+        except _PredictionPoolMismatch as exc:
+            if view.expected_pool_sha256 is not None and view.expected_pool_sha256 != exc.actual:
+                raise
+            # A simultaneous caller may have supplied a stale cursor for this
+            # pool. Its failure must not block a request that can score the pool.
+            analysis = compute()
+            checksum, status = digest(analysis), "bypassed"
     return _page_prediction(analysis, view, status, checksum)
 
 
@@ -468,13 +483,13 @@ def _predict(request, *, bind_pool):
     ):
         raise ValueError("prediction_dataset_version_mismatch")
     forest = artifact.get("format") == "grouped_rf_json_v1"
-    symbolic = artifact.get("format") == "grouped_pysr_formula_v1"
     family = artifact.get("model_family")
+    symbolic = family in ("pysr", "sissopp") and artifact.get("format") == f"grouped_{family}_formula_v1"
     expected_versions = versions()
     if forest and artifact.get("preprocessing") == "ordered_float32":
         if request.local_sample_ids:
             raise ValueError("forest_local_attribution_requires_feature_explanation")
-    elif symbolic and family == "pysr" and artifact.get("preprocessing") == "ordered_numeric":
+    elif symbolic and artifact.get("preprocessing") == "ordered_numeric":
         if request.local_sample_ids:
             raise ValueError("symbolic_replay_has_explicit_formula")
     elif (
@@ -555,6 +570,8 @@ def _predict(request, *, bind_pool):
         digest([request.expected_sha256, ids, values, provenance, candidate_context, request.grid_rows])
         if bind_pool else None
     )
+    if request.expected_pool_sha256 is not None and request.expected_pool_sha256 != pool_sha:
+        raise _PredictionPoolMismatch(pool_sha)
     if request.grid_rows:
         if not provenance:
             raise ValueError("grid_requires_matrix")

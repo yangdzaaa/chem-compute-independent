@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from importlib.metadata import version
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -86,6 +87,31 @@ def _check_header(family, payload):
             != "RMSE"
         ):
             raise ValueError("invalid_catboost_regression_header")
+        return obj
+
+
+def _restore_catboost_values(model, data):
+    import numpy as np
+
+    # CatBoost 1.2.10's JSON reader can change binary64 leaf values by one ULP
+    # even when its writer's decimal strings round-trip through Python.
+    # Restore them with CatBoost's public numeric setter for both scores and SHAP.
+    trees = data["oblivious_trees"]
+    counts = model.get_tree_leaf_counts()
+    if len(trees) != len(counts):
+        raise ValueError("invalid_catboost_leaf_values")
+    leaves = []
+    for tree, count in zip(trees, counts, strict=True):
+        values = tree["leaf_values"]
+        if len(values) != count or any(type(v) not in (int, float) or not isfinite(v) for v in values):
+            raise ValueError("invalid_catboost_leaf_values")
+        leaves.extend(values)
+    scale, bias = data["scale_and_bias"]
+    (intercept,) = bias
+    if any(type(v) not in (int, float) or not isfinite(v) for v in (scale, intercept)):
+        raise ValueError("invalid_catboost_scale_and_bias")
+    model.set_leaf_values(np.asarray(leaves, dtype=np.float64))
+    model.set_scale_and_bias(scale, intercept)
 
 
 def load_booster(family, payload, *, columns):
@@ -93,7 +119,7 @@ def load_booster(family, payload, *, columns):
     if not isinstance(payload, str) or not payload or len(payload.encode()) > MAX_MODEL_BYTES:
         raise ValueError("invalid_native_model_payload")
     try:
-        _check_header(family, payload)
+        document = _check_header(family, payload)
     except (AttributeError, TypeError, RecursionError, json.JSONDecodeError) as exc:
         raise ValueError("invalid_native_model_payload") from exc
     try:
@@ -116,6 +142,7 @@ def load_booster(family, payload, *, columns):
                 path = Path(directory) / "model.json"
                 path.write_text(payload)
                 model = CatBoostRegressor().load_model(str(path), format="json")
+            _restore_catboost_values(model, document)
             width = len(model.feature_names_)
     except (ImportError, OSError) as exc:
         raise ValueError(f"model_family_unavailable:{family}") from exc

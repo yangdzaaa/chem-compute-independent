@@ -11,11 +11,14 @@ from pydantic import Field, model_validator
 
 from chem_compute_ml.grouped_regression import (
     Column,
+    GroupedRegression,
     LabelEvidence,
     ModelFamily,
+    SissoppOptions,
     SymbolicOptions,
     TuningOptions,
     _Record,
+    fit_request,
 )
 from chem_compute_ml.regression_acquisition import AcquisitionFeedback, bind_feedback
 
@@ -100,6 +103,7 @@ class MatrixRegression(_Record):
         default="random_forest", exclude_if=lambda value: value == "random_forest"
     )
     symbolic: SymbolicOptions | None = Field(default=None, exclude_if=lambda value: value is None)
+    sissopp: SissoppOptions | None = Field(default=None, exclude_if=lambda value: value is None)
     export_bayesian_reference: bool = Field(default=False, exclude_if=lambda value: not value)
     tuning: TuningOptions | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -655,8 +659,9 @@ def convert(raw, *, partial_from=None, partial_labels=False):
         )
         batch, info = convert(request, partial_from=start)
         old_count = len(previous["rows"])
+        parent = fit_request(GroupedRegression.model_validate(previous))
         info["feedback"] = bind_feedback(
-            previous, batch["rows"][old_count:], info["provenance"][old_count:], raw["feedback"]
+            parent, batch["rows"][old_count:], info["provenance"][old_count:], raw["feedback"]
         )
         info["feedback"]["partial_from"] = start
         return batch, info
