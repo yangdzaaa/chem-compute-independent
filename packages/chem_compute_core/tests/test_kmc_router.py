@@ -84,6 +84,47 @@ def test_spatial_kmc_stdio_resume():
         process.wait()
 
 
+def test_spatial_fixed_potential_skill_through_stdio():
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_fixed_potential")
+    handoff = args["task"]["handoff"]
+    grid = handoff["document"]["network"]["potential_response"]
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        response = call_mcp_tool(process, tool, args, 1)
+        assert response["status"] == "ok"
+        result = response["required_followups"][0]
+        assert result["scientific_qualification"] == "not_evaluated"
+        [rate] = result["rates"]
+        potential = rate["provenance"]["potential_response"]
+        receipt = result["input_receipt"]
+        assert potential["interpolation_bracket_v"] == [0, 0.2]
+        assert potential["constant_potential_verified"] is False
+        assert receipt["potential_response_sha256"] == potential["input_sha256"]
+        assert receipt["potential_energy_point_sources"] == [p["evidence"] for p in grid["points"]]
+        upstream = rate["provenance"]["upstream_rate"]
+        assert upstream["forward_barrier_ev"] == pytest.approx(0.74)
+        assert upstream["reverse_barrier_ev"] == pytest.approx(0.77)
+        assert rate["forward_s_inv"] == pytest.approx(0.35 * upstream["forward_s_inv"])
+        assert rate["reverse_s_inv"] == pytest.approx(upstream["reverse_s_inv"])
+
+        handoff["checkpoint"] = result["checkpoint"]
+        grid["potential_v"] = 0.15
+        stale = call_mcp_tool(process, tool, args, 2)
+        assert stale["status"] == "BLOCK"
+        assert "lattice_checkpoint_model_mismatch" in stale["caveats"]
+        del handoff["checkpoint"]
+        assert call_mcp_tool(process, tool, args, 3)["status"] == "ok"
+        grid["potential_v"] = 0.3
+        outside = call_mcp_tool(process, tool, args, 4)
+        assert outside["status"] == "BLOCK"
+        assert "potential_outside_sampled_grid_or_reference_missing" in outside["caveats"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_kmc_blocks_incomplete_dependency_and_invalid_requests():
     plan = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_plan_followups
     task = _task()
