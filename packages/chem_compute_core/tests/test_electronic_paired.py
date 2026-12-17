@@ -548,6 +548,12 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         trace = handoff["source_readback"]["1"]
         training_row = next(row for row in request["rows"] if row["sample_id"] == "1")
         assert trace["feature_source_sha256"] == training_row["source_sha256"]
+        binding = json.dumps(trace["feature_source_basis"], sort_keys=True, allow_nan=False).encode()
+        assert hashlib.sha256(binding).hexdigest() == training_row["source_sha256"]
+        assert trace["feature_source_basis"]["ordered_features"] == [signal, "work_function.upper"]
+        assert trace["holdout_group"] == {"field": "material_id", "value": training_row["material_id"]}
+        assert len({entry["isolated"]["source_sha256"] for entry in handoff["source_readback"].values()}) == 1
+        assert all(feature["source"] == "paired_electronic:" + handoff["recipe_sha256"] for feature in request["features"])
         assert trace["feature_sources"] == {signal: "bader", "work_function.upper": "locpot"}
         for role in ("clean", "adsorbed", "isolated"):
             reference = trace[role]
@@ -559,6 +565,36 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         terms = trace["energy_terms_ev"]
         assert terms["adsorbed"] - terms["clean"] - terms["isolated"] == pytest.approx(training_row["label"])
         assert "energy_terms_ev" not in training_row
+        config["paired_training"]["features"].reverse()
+        reordered = run()["paired_changes"]["training_handoff"]
+        assert reordered["status"] == "ready"
+        assert reordered["source_readback"]["1"]["feature_source_sha256"] != trace["feature_source_sha256"]
+        config["paired_training"]["features"].reverse()
+        # Exercise the handoff guard even when upstream identity checks are modeled as passed.
+        pair_module = load_mcp_module("servers.electronic_pairs")
+        conflicting = copy.deepcopy(paired)
+        conflicting["records"]["2"]["clean_sha256"] = conflicting["records"]["1"]["clean_sha256"]
+        provenance = []
+        labels = []
+        for row in request["rows"]:
+            key = row["sample_id"]
+            bound = handoff["source_readback"][key]
+            pair = conflicting["records"][key]
+            labels.append(dict(row, source_sha256=pair["adsorbed_sha256"]))
+            provenance.append({
+                "sample_id": key,
+                "reason": None,
+                "clean": dict(bound["clean"], source_sha256=pair["clean_sha256"]),
+                "isolated": bound["isolated"],
+                "terms_ev": list(bound["energy_terms_ev"].values()),
+            })
+        cross_group = pair_module.training_handoff(
+            conflicting,
+            {"ml_handoff": {"labels": labels, "target": request["target"], "blockers": []}, "observations": provenance},
+            config["paired_training"], config, args["dos_batch"],
+        )
+        assert "1:2:cross_group_slab_source_reused" in cross_group["blockers"]
+        assert cross_group["regression"] is None
         fitted = ml(request)
         assert "receipt" in fitted, repr(fitted)
         receipt = fitted["receipt"]

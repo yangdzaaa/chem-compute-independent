@@ -995,6 +995,8 @@ def training_handoff(paired, analysis, options, config, batch):
     conventions = {}
     contexts = set()
     methods = set()
+    group_key = options.get("leave_out_by") or "parent_id"
+    grouped_slab_sources = {}
     for label in labels["labels"]:
         key = label["sample_id"]
         pair = records.get(key)
@@ -1053,11 +1055,17 @@ def training_handoff(paired, analysis, options, config, batch):
             blockers.append(f"{key}:paired_feature_convention_mismatch")
         conventions = definitions
         binding = {
+            "contract": "paired_electronic_source.v2",
             "clean": pair["clean_sha256"],
             "adsorbed": pair["adsorbed_sha256"],
             "clean_companions": pair["clean_hashes"],
             "adsorbed_companions": pair["adsorbed_hashes"],
             "values": dict(zip(requested, values, strict=True)),
+            "ordered_features": requested,
+            "definitions": definitions,
+            "energy_zero_ev": {name: pair["changes"][name].get("zero_ev") for name in requested},
+            "method_sha256": pair["method_sha256"],
+            "pair_context": [pair["facet"], pair["adsorbate"], pair["site"]],
             "clean_structure": pair["clean_structure_sha256"],
             "clean_to_adsorbed": pair["clean_to_adsorbed"],
             "sites": [pair["clean_atoms"], pair["adsorbed_atoms"]],
@@ -1067,9 +1075,16 @@ def training_handoff(paired, analysis, options, config, batch):
         if "adsorbed_origin_shift_fractional" in pair:
             binding["adsorbed_origin_shift_fractional"] = pair["adsorbed_origin_shift_fractional"]
         binding_sha256 = pair_digest(binding)
+        group = label.get(group_key)
+        for digest in (pair["clean_sha256"].lower(), pair["adsorbed_sha256"].lower()):
+            prior_group, prior_sample = grouped_slab_sources.setdefault(digest, (group, key))
+            if group != prior_group:
+                blockers.append(f"{prior_sample}:{key}:cross_group_slab_source_reused")
         rows.append({**label, "values": values, "source_sha256": binding_sha256})
         readback[key] = {
             "feature_source_sha256": binding_sha256,
+            "feature_source_basis": binding,
+            "holdout_group": {"field": group_key, "value": group},
             "feature_sources": {name: records[key]["changes"][name]["source_component"] for name in requested},
             "adsorbed": {"path": pair["adsorbed_xml_path"], "source_sha256": pair["adsorbed_sha256"]},
             "clean": {"path": pair["clean_xml_path"], "source_sha256": pair["clean_sha256"]},
@@ -1090,7 +1105,6 @@ def training_handoff(paired, analysis, options, config, batch):
         blockers.append("mixed_pair_methods")
     materials = {row["material_id"] for row in rows}
     leave_out = options.get("leave_out_by")
-    group_key = leave_out or "parent_id"
     for i, row in enumerate(rows):
         for other in rows[:i]:
             if row.get(group_key) == other.get(group_key):
@@ -1129,12 +1143,14 @@ def training_handoff(paired, analysis, options, config, batch):
         "moment_threshold_mu_b": config.get("moment_threshold_mu_b", 0.001),
         "paired_duplicate_tolerance": {"absolute": PAIR_DUPLICATE_ABS_TOL, "relative": PAIR_DUPLICATE_REL_TOL},
     }
+    recipe_sha256 = pair_digest(recipe)
     target = labels["target"]
     return {
         "status": "blocked" if blockers else "ready",
         "blockers": sorted(set(blockers)),
         "paired_csv_sha256": paired["sha256"],
         "recipe": recipe,
+        "recipe_sha256": recipe_sha256,
         "source_readback": readback if not blockers else {},
         "regression": None
         if blockers
@@ -1144,7 +1160,7 @@ def training_handoff(paired, analysis, options, config, batch):
                 {
                     "name": name,
                     "unit": conventions[name]["unit"],
-                    "source": "paired_electronic:" + pair_digest(recipe),
+                    "source": "paired_electronic:" + recipe_sha256,
                 }
                 for name in requested
             ],
