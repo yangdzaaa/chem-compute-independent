@@ -1258,7 +1258,11 @@ def test_pair_group_skill_example_stdio(tmp_path):
         ads_poscar.write_bytes(shifted)
         ads["evidence"]["structure"]["sha256"] = hashlib.sha256(shifted).hexdigest()
         assert run(24)["paired_changes"]["errors"]["1"] == "mapped_displacement_exceeded"
-        pair_entry.update(origin_example["dataset"]["files"]["1"]["pair"])
+        origin_sample = origin_example["dataset"]["files"]["1"]
+        config["files"]["1"]["directory"] = str(tmp_path / "1")
+        pair_entry.update(
+            dict(origin_sample["pair"], directory=pair_entry["directory"], site=pair_entry["site"])
+        )
         registered = run(25)["paired_changes"]["records"]["1"]
         assert registered["adsorbed_origin_shift_fractional"] == [-0.25, 0, 0]
         assert registered["shifts_angstrom"] == [0]
