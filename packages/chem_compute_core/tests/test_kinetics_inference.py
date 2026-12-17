@@ -1212,6 +1212,139 @@ def test_batch_repeated_conditions_resume_to_identical_fit(problem):
     assert resumed["independent_validation"] == cold["independent_validation"]
 
 
+def test_native_cantera_mapped_fit_and_held_out_validation(problem, tmp_path):
+    pytest.importorskip("cantera")
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="cantera-mapped-open")
+    mapped = args["task"]["handoff"]["cantera_mapped"]
+    results = []
+    problem["settings"].update(starts=1, cross_validate=True, holdout_intervals=True)
+    for row in problem["conditions"]:
+        net = row["network"]
+        net["pools"]["M"] = 1.0
+        net["initial"]["*"] = 1.0 - net["initial"]["X*"]
+        net.update(time_s=1.0, sample_times_s=[0.0, 0.25])
+        for product in ("B", "C"):
+            data = net["species"][product]
+            data.update(pressure_bar=data.pop("activity"), standard_pressure_bar=1.0)
+
+    spec, _ = bind_inference_document(problem)
+    prepared = forward.prepare(spec)
+    offsets = np.array([TRUTH[p.id] for p in spec.parameters])
+    process = start_mcp_server(
+        "compute",
+        env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+                       "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)},
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        listing = call_mcp_tool(process, "chem_compute_list_tools",
+            {"server": "chem-compute", "tool": tool, "detail": "full"}, 2)
+        assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
+        schema = {"task": dict(args["task"], handoff={"cantera_schema": "mapped"})}
+        fields = call_mcp_tool(process, tool, schema, 3)["required_followups"][0]["properties"]
+        assert "network" in fields and "site_density_ref" in fields
+        mapped["selectivity_products"] = ["B", "C"]
+        for i, row in enumerate(problem["conditions"], 4):
+            mapped["network"] = forward.fitted_network(prepared[row["id"]], spec.parameters, offsets)
+            response = call_mcp_tool(process, tool, args, i)
+            assert response["status"] == "ok", response
+            native = response["required_followups"][0]
+            row["source"] = dict(
+                kind="synthetic",
+                ref=f"Cantera {native['cantera_version']} on the synthetic reversible network",
+                sha256=forward.digest(native),
+            )
+            assert native["comparison"]["max_abs_coverage_difference"] < 5e-8
+            assert native["comparison"]["max_abs_reservoir_flux_difference_per_site_s"] < 5e-8
+            assert native["comparison"]["max_relative_reverse_rate_difference"] < 2e-9
+            init = native["history"][0]["coverage"]
+            assert init == pytest.approx(row["network"]["initial"])
+            endpoint = native["endpoint"]
+            assert sum(endpoint["selectivity"].values()) == pytest.approx(1.0)
+            net = mapped["network"]
+            kt = Boltzmann * native["temperature_k"] / elementary_charge
+            prefactor = Boltzmann * native["temperature_k"] / Planck
+            k_forward = [
+                prefactor * math.exp(-step["forward_barrier_ev"] / kt) for step in net["steps"]
+            ]
+            g = net["species"]["X*"]["g_ev"]
+            k_reverse = [
+                k * math.exp(sign * g / kt)
+                for k, sign in zip(k_forward, (1, -1, -1), strict=True)
+            ]
+            a, b, c = [net["species"][name]["pressure_bar"] for name in ("A", "B", "C")]
+            on = a * k_forward[0] + b * k_reverse[1] + c * k_reverse[2]
+            off = k_reverse[0] + k_forward[1] + k_forward[2]
+            equilibrium = on / (on + off)
+            for snapshot in native["history"]:
+                expected = equilibrium + (init["X*"] - equilibrium) * math.exp(
+                    -(on + off) * snapshot["time_s"]
+                )
+                assert snapshot["coverage"]["X*"] == pytest.approx(expected, abs=5e-9)
+                flux = k_forward[1] * expected - b * k_reverse[1] * (1 - expected)
+                assert snapshot["reservoir_production_per_site_s"]["B"] == pytest.approx(
+                    flux, abs=5e-9
+                )
+                assert math.fsum(snapshot["coverage"].values()) == pytest.approx(1.0)
+            sens = native["sensitivity"]["coverage_per_ev"]["X*"]
+            duration = endpoint["time_s"]
+            kd = -(a * k_forward[0] + k_reverse[0]) / kt
+            eqd = (-a * k_forward[0] / kt - equilibrium * kd) / (on + off)
+            decay = math.exp(-(on + off) * duration)
+            analytic_derivative = eqd * (1 - decay) - (
+                init["X*"] - equilibrium
+            ) * duration * kd * decay
+            assert sens == pytest.approx(analytic_derivative, rel=3e-5, abs=1e-6)
+            row["observations"] = [
+                observed("early", COVERAGE, native["history"][1]["coverage"]["X*"], end=0.25),
+                observed("endpoint", COVERAGE, endpoint["coverage"]["X*"]),
+                observed("product", FLUX_B, endpoint["reservoir_production_per_site_s"]["B"]),
+            ]
+            results.append(native)
+        mapped["network"]["che"] = {"potential_v": 0.2}
+        blocked = call_mcp_tool(process, tool, args, 7)
+        assert blocked["status"] == "BLOCK"
+        assert "extra_forbidden" in repr(blocked["caveats"])
+        del mapped["network"]["che"]
+        assert call_mcp_tool(process, tool, args, 8)["required_followups"][0] == results[-1]
+        changed = deepcopy(args)
+        scaled = changed["task"]["handoff"]["cantera_mapped"]
+        scaled["site_density_mol_cm2"] *= 7
+        scaled["network"]["species"]["A"]["pressure_bar"] *= 0.6
+        scaled["network"]["species"]["A"]["standard_pressure_bar"] *= 0.6
+        scaled.pop("sensitivity")
+        rescaled = call_mcp_tool(process, tool, changed, 10)["required_followups"][0]
+        assert rescaled["network_sha256"] != results[-1]["network_sha256"]
+        assert rescaled["gas_pressure_pa"] != results[-1]["gas_pressure_pa"]
+        assert rescaled["endpoint"]["coverage"] == pytest.approx(
+            results[-1]["endpoint"]["coverage"], abs=5e-9
+        )
+        assert rescaled["endpoint"]["reservoir_production_per_site_s"] == pytest.approx(
+            results[-1]["endpoint"]["reservoir_production_per_site_s"], abs=5e-9
+        )
+        fit = {"task": dict(args["task"], handoff=dict(
+            model="fit_kinetics", document=problem, max_forward_solves=4000,
+        ))}
+        response = call_mcp_tool(process, tool, fit, 9)
+        assert response["status"] == "ok", response
+        result = response["required_followups"][0]
+        assert result["parameter_values_ev"] == pytest.approx(TRUTH, abs=2e-8)
+        assert result["independent_validation"]["status"] == "complete"
+        assert result["independent_validation"]["metrics"]["weighted_rmse"] < 2e-5
+        assert any(
+            row["source"].get("sha256") == problem["conditions"][-1]["source"]["sha256"]
+            for row in result["input_conditions"]
+        )
+        assert result["scientific_qualification"] == "not_assessed"
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_mixed_coverage_and_flux_share_trajectory_and_resume(problem):
     problem["settings"].update(starts=1, cross_validate=False)
     row = problem["conditions"][0]
