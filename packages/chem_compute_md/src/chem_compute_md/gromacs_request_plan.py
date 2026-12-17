@@ -218,6 +218,8 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
                 artifact_names.extend(
                     f"r{seed}_production.{ext}" for ext in ("tpr", "cpt", "gro", suffix)
                 )
+                if replica.get("dhdl_path"):
+                    artifact_names.append(replica["dhdl_path"])
     invalid_artifacts = [name for name in artifact_names if not _SAFE_BASENAME_RE.fullmatch(name)]
     if invalid_artifacts:
         blockers.append("gromacs_artifact_name_invalid")

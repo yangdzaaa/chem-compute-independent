@@ -43,6 +43,7 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 
 - Apply the user's latest resource/action authorization, including explicit changes to an earlier scope. Update the MCP record with a new `authorization_create_project_lease` ID, keep the old execution record, and explicitly pass its returned `lease_path` as `project_lease_path`; do not let an obsolete ticket override the user or request the same permission again. Keep unchanged constraints and actual backend limits; an agent-selected default is not a permanent user cap.
 - Call `md_engine_gromacs_run(operation="submit", execute=true)` for an authorized TPR or structured `pipeline`. A pipeline requires staged GRO/TOP basenames, four MDP texts, independent seeds and `expected_input_identity` SHA-256 values for all staged inputs. The scheduler script verifies inputs, runs `grompp` on the compute node and reports each seed's exit code. Use a new `deffnm` for a deliberate continuation after reconciling the previous launch. A seed mapped to `complete` must pass the saved stage and trajectory hash checks. Use `operation="collect"` with the pipeline and launch name to collect the per-seed results and artifact hashes.
+- `failure_diagnosis` 中的 `gromacs_grompp_warnings_rejected` 表示原生预处理警告超限。回收当前作业的 Slurm stderr，定位第一条警告及对应 MDP，修正其设置后按已有阶段检查点恢复。
 - The runner also accepts AMBER `INPCRD/RST7 + PRMTOP/PARM7` pairs. Supply matching files from the same preparation. The coordinate format has no atom names, so `atom_mapping` records positional correspondence and the particle count check. Preview reports the periodic box, residue and system charges, constraints and content hashes. Keep the original parameterization records for the charge method and force-field version. Use GRO/TOP for Packmol region and molecule-order checks. [OpenMM AMBER application guide](https://docs.openmm.org/latest/userguide/application/02_running_sims.html) [ParmEd source](https://github.com/ParmEd/ParmEd)
 - `md_engine_lammps_protocol_preview` checks the limited linear deck format used by the project adapter. For project preparation use `parameters.lammps_protocol`, an `input_file` deck and explicit `input_paths` for data or restart inputs. A restart declares its first step. Use the resulting native time-grid contract with the collected thermo log and trajectory. The remote module probes check executable availability.
 
@@ -384,7 +385,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `method=ti` 可对 `lambda` 和 `dudlambda_kj_mol` 均值积分。需要误差估计时，改传包含实际时间和同步导数的 `ti_windows`。用每窗的 `time_range_ps` 裁去热化段，用 `max_sample_gap_ps` 拒绝穿越记录空档的积分。每窗按物理时长分块，边界内插后计算时间均值，再传播各窗方差。区间假定窗口彼此独立、块足够长，且不含积分离散误差。时间回退或分块样本不足时，修正窗口输入。只提供窗口均值时省略 `blocks`。以下非均匀示例的积分为 3 kJ/mol。
 
-GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。每个窗口显式给出 lambda 和时间、dH/dlambda 列号，时间单位默认为 ps。注释和 Grace 头会跳过，dH/dlambda 按 kJ/mol 读取。该入口只负责解析和 TI 时间分块，仍需用原始 `dhdl` 头、温度、平衡区间和独立窗口证据复核。下例使用两个隔离的 XVG 文件。
+GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值列的 TI 导出，每个窗口显式给出 `lambda`、`time_column`、`dudlambda_column` 和 `time_unit`，默认列号为 0 和 1，时间单位为 ps，导数按 kJ/mol 读取。下例使用两份构造的单导数列文件。
 
 ```json mcp=md_analysis_free_energy case=gromacs_dhdl_ti
 {
@@ -395,6 +396,26 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。每个窗口显�
     {"path": "lambda0.dhdl.xvg", "lambda": 0},
     {"path": "lambda1.dhdl.xvg", "lambda": 1}
   ]
+}
+```
+
+在已授权的集群工作区为每个 λ 窗准备独立的运行目录。生产 MDP 声明 `free-energy=yes`、`init-lambda-state`、λ 序列及 `nstdhdl`。分阶段入口在预览中返回 `alchemical_output`，按种子保存 `r<seed>_production.dhdl.xvg`，并与 EDR 一同列入回收清单。已有 TPR 的单任务可在 `artifact_names` 显式追加 `<deffnm>.dhdl.xvg`。提交前核对输出间隔及 `calc-lambda-neighbors`。计算停止时查看阶段日志、Slurm stderr 和已回收的产物，修正首个失败阶段后依现有检查点规则恢复。
+
+从集群回收原始 XVG 后，给出 `gromacs_lambda_states` 和各文件的 `state_index`。状态索引按 GROMACS 运行输入顺序，向量数值和分量顺序与 XVG 显示的标签一致。工具核对温度、采样态和外态列，并保留文件 SHA-256 和实际时间范围。原生标记的单分量导数可接 TI。BAR 需要每对相邻窗两个方向的外态能量列，返回逐对估计和区间，跨窗总误差需另评共享样本的协方差。MBAR 需要每个采样窗都能回评所有状态，通常使用 `calc-lambda-neighbors=-1`。同温、同系综和相同压强设定下，每帧共同的能量基线在态间相消。核对集群各窗的拓扑、热力学条件和重启来源。 [GROMACS 2022 MDP 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
+
+以 `time_range_ps` 裁去平衡段。均匀采样可选 `gromacs_decorrelate`，按每个副本中相关性最强的已记录导数或能量差下采样。查看 `sampling`，有需要时启用 `include_sample_indices` 回查原始数值行。独立的 MBAR 重复窗须提供不同 `replica_id`。同一重复的续算应先合并为连续、单调的 XVG。回退、重复时间点或记录断档时，核对检查点与时间，重导后再试。可用回收清单的 `expected_sha256` 和已核实的 `expected_last_time_ps` 检出文件替换和截短。查看 `missing_state_indices` 补缺窗，查看 `missing_target_indices` 补外态回评。纯回评态可显式列入 `gromacs_unsampled_target_indices`，以 `gromacs_dhdl.result_state_indices` 映射矩阵行列。
+
+```json mcp=md_analysis_free_energy case=gromacs_dhdl_native_mbar
+{
+  "method": "mbar",
+  "temperature_k": 300,
+  "gromacs_lambda_states": [[0], [0.5], [1]],
+  "gromacs_dhdl_windows": [
+    {"path": "lambda0.dhdl.xvg", "state_index": 0, "time_range_ps": [1, 6]},
+    {"path": "lambda1.dhdl.xvg", "state_index": 1, "time_range_ps": [1, 6]},
+    {"path": "lambda2.dhdl.xvg", "state_index": 2, "time_range_ps": [1, 6]}
+  ],
+  "include_sample_indices": true
 }
 ```
 
@@ -710,7 +731,7 @@ OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个�
         "em": "integrator=steep\nnsteps=30\nemtol=100",
         "nvt": "integrator=md\nnsteps=100\ndt=0.002\ntcoupl=v-rescale\ngen-vel=yes",
         "npt": "integrator=md\nnsteps=100\ndt=0.002\ninit-step=100\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes",
-        "production": "integrator=md\nnsteps=103\ndt=0.002\ninit-step=200\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes\nnstxout-compressed=10\ncompressed-x-grps=Solvent\nnstxout=10"
+        "production": "integrator=md\nnsteps=103\ndt=0.002\ninit-step=200\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes\nnstxout-compressed=10\ncompressed-x-grps=Solvent\nnstxout=10\nfree-energy=yes\nfep-lambdas=0 0.5 1\ninit-lambda-state=1\ncalc-lambda-neighbors=-1\nnstdhdl=10"
       }
     }
   }

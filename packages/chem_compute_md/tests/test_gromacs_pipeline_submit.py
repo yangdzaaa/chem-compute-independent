@@ -166,6 +166,8 @@ def test_source_stdio_pipeline(tmp_path):
             assert follow["expected_last_step"] == 303
             assert follow["max_interval_ps"] == 0.02 and follow["sampling_tick_ps"] == 0.002
             assert "step_interval" not in follow
+            assert checked["pipeline"]["alchemical_output"]["state_index"] == 1
+            assert checked["pipeline"]["replicas"][0]["dhdl_path"] == "r17_production.dhdl.xvg"
             assert follow["step_clock"] == dict(dt_ps=0.002, origin_ps=0, max_step_gap=10)
             assert follow["paths"] == ["r17_production.trr"]
             assert "test -s r17_production.trr" in checked["pipeline"]["replicas"][0]["bash"]

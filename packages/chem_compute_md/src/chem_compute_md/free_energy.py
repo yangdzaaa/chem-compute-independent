@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from itertools import pairwise
 
 import numpy as np
 from scipy.optimize import brentq
@@ -234,6 +235,10 @@ def _read_gromacs_dhdl_windows(windows):
         raise ValueError("gromacs_dhdl_windows requires 2-128 lambda windows")
     parsed = []
     for window in windows:
+        if "lambda" not in window or {
+            "replica_id", "expected_sha256", "expected_last_time_ps"
+        }.intersection(window):
+            raise ValueError("Column-based DHDL TI requires a scalar lambda per window")
         path = window["path"]
         column = window.get("dudlambda_column", 1)
         time_column = window.get("time_column", 0)
@@ -241,24 +246,30 @@ def _read_gromacs_dhdl_windows(windows):
         if type(column) is not int or type(time_column) is not int or time_unit not in {"ps", "fs"}:
             raise ValueError("GROMACS dhdl columns must be integers and time_unit must be ps or fs")
         times, derivatives = [], []
-        with open(path, encoding="utf-8") as stream:
-            for line in stream:
-                line = line.strip()
-                if not line or line[0] in "#@":
-                    continue
-                fields = line.split()
-                if max(column, time_column) >= len(fields):
-                    raise ValueError(f"GROMACS dhdl row has no requested column: {path}")
-                try:
+        try:
+            with open(path, encoding="utf-8") as stream:
+                for line in stream:
+                    line = line.strip()
+                    if not line or line[0] in "#@":
+                        continue
+                    fields = line.split()
+                    if max(column, time_column) >= len(fields):
+                        raise ValueError(f"GROMACS dhdl row has no requested column: {path}")
+                    if len(times) >= 250_000:
+                        raise ValueError("GROMACS dhdl exceeds the local 250000 row limit")
                     times.append(float(fields[time_column]) * (0.001 if time_unit == "fs" else 1))
                     derivatives.append(float(fields[column]))
-                except ValueError as exc:
-                    raise ValueError(f"invalid GROMACS dhdl numeric row in {path}") from exc
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ValueError(f"GROMACS dhdl {path}: {exc}") from exc
         parsed.append(
             dict(
                 **{"lambda": window["lambda"]},
                 time_ps=times,
                 dudlambda_kj_mol=derivatives,
+                **{
+                    key: window[key] for key in ("time_range_ps", "max_sample_gap_ps")
+                    if key in window
+                },
             )
         )
     return parsed
@@ -285,12 +296,235 @@ def _decorrelated_indices(observable, start):
     )
 
 
+def _native_dhdl_sampling(window, required, *, decorrelate):
+    start, stop = window.source["time_range_ps"]
+    indices = np.flatnonzero((window.time_ps >= start) & (window.time_ps <= stop))
+    selected_time = window.time_ps[indices]
+    missing = sorted(set(required) - window.differences_kj_mol.keys())
+    if missing:
+        raise FreeEnergyIdentifiabilityError(
+            "GROMACS window lacks required foreign-state energies",
+            dict(
+                status="missing_foreign_state_energies",
+                state_index=window.state,
+                missing_target_indices=missing,
+                suggestion="Export the missing foreign-state energies or widen calc-lambda-neighbors.",
+            ),
+        )
+    if not decorrelate:
+        return indices, dict(status="not_decorrelated", retained_sample_count=len(indices))
+    steps = np.diff(selected_time)
+    if not np.allclose(steps, np.median(steps), rtol=1e-5, atol=0):
+        raise ValueError("DHDL decorrelation requires uniformly spaced samples in each replica")
+    observables = {
+        f"delta_h_to_state_{target}": window.differences_kj_mol[target][indices]
+        for target in required
+        if target != window.state
+    }
+    if window.derivative_kj_mol is not None:
+        observables["dudlambda"] = window.derivative_kj_mol[indices]
+    if not observables:
+        raise ValueError("DHDL decorrelation needs a derivative or a foreign-state energy")
+    # Use the most correlated observed series to thin the common sample columns.
+    samples = [
+        (name, *_decorrelated_indices(values, 0)) for name, values in observables.items()
+    ]
+    name, subset, diagnostics = max(
+        samples,
+        key=lambda item: (
+            item[2]["statistical_inefficiency"], item[2]["status"] != "constant_observable"
+        ),
+    )
+    return indices[subset], diagnostics | dict(observable=name)
+
+
+def _gromacs_bar(windows, groups, temperature, blocks):
+    pairs = []
+    for lower, upper in pairwise(windows):
+        forward = lower.differences_kj_mol[upper.state][groups[id(lower)]]
+        reverse = upper.differences_kj_mol[lower.state][groups[id(upper)]]
+        try:
+            result = estimate(dict(
+                method="bar", temperature_k=temperature, blocks=blocks,
+                forward_delta_u_kj_mol=forward, reverse_delta_u_kj_mol=reverse,
+            ))
+        except ValueError as exc:
+            if "overlap" not in str(exc):
+                raise
+            raise FreeEnergyIdentifiabilityError(
+                str(exc),
+                dict(
+                    status="disconnected_bar_pair", state_indices=[lower.state, upper.state],
+                    suggestion="Add an equilibrated intermediate window and export both directions.",
+                ),
+            ) from exc
+        pairs.append(dict(state_indices=[lower.state, upper.state], **result))
+    return dict(
+        method="bar", temperature_k=temperature, units="kJ/mol",
+        delta_kj_mol=math.fsum(pair["delta_kj_mol"] for pair in pairs), pairs=pairs,
+        uncertainty=dict(status="pair_intervals_only", ci95_kj_mol=None),
+        scientific_qualification_passed=False,
+        limitations="Adjacent BAR pairs share samples in intermediate windows. Pair intervals alone do not determine the total interval.",
+    )
+
+
+def estimate_gromacs_dhdl(spec):
+    from .gromacs_dhdl import _MAX_MATRIX_CELLS, read_dhdl_window
+
+    temperature = float(spec["temperature_k"])
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature_k must be positive")
+    states = [tuple(vector) for vector in spec["gromacs_lambda_states"]]
+    if (
+        not 2 <= len(states) <= 128
+        or len(set(states)) != len(states)
+        or not 1 <= len(states[0]) <= 8
+        or any(
+            len(state) != len(states[0]) or not all(0 <= value <= 1 for value in state)
+            for state in states
+        )
+    ):
+        raise ValueError("gromacs_lambda_states must list distinct, equally sized vectors in [0, 1]")
+    method = spec["method"]
+    entries = spec["gromacs_dhdl_windows"]
+    if not 2 <= len(entries) <= 128 or any("state_index" not in entry for entry in entries):
+        raise ValueError("Provide 2-128 native XVG windows identified by state_index")
+    if method not in {"ti", "bar", "mbar"}:
+        raise ValueError("Native DHDL supports TI, BAR and MBAR")
+    if "minimum_sampled_overlap" in spec and method != "mbar":
+        raise ValueError("minimum_sampled_overlap applies to MBAR")
+    if "include_sample_indices" in spec and method == "ti":
+        raise ValueError("include_sample_indices applies to BAR or MBAR")
+    target_states = set(spec.get("gromacs_unsampled_target_indices", ()))
+    if target_states - set(range(len(states))) or (target_states and method != "mbar"):
+        raise ValueError("Only MBAR accepts declared unsampled target indices from the lambda list")
+    forbidden = {
+        "sample_counts", "reduced_potentials", "decorrelation_observables",
+        "equilibration_start_indices", "forward_delta_u_kj_mol", "reverse_delta_u_kj_mol",
+        "ti_windows", "lambda", "dudlambda_kj_mol", "decorrelate_work",
+    }
+    if forbidden.intersection(spec):
+        raise ValueError("Use native GROMACS windows without separate estimator input arrays")
+    decorrelate = spec.get("gromacs_decorrelate", False)
+    blocks = spec.get("blocks")
+    if decorrelate and (method == "ti" or blocks is not None):
+        raise ValueError("DHDL thinning applies to BAR or MBAR without raw time blocks")
+    windows, file_ids, digests = [], set(), set()
+    budget = _MAX_MATRIX_CELLS
+    for entry in entries:
+        window = read_dhdl_window(entry, states, temperature, width_budget=budget)
+        budget -= window.source["cells_read"]
+        file_id = window.source.pop("file_identity")
+        digest = window.source["sha256"]
+        if file_id in file_ids or digest in digests:
+            raise ValueError("DHDL windows must refer to distinct source outputs")
+        if windows and window.components != windows[0].components:
+            raise ValueError("GROMACS XVG lambda component names and order differ between windows")
+        windows.append(window)
+        file_ids.add(file_id)
+        digests.add(digest)
+    windows.sort(key=lambda window: window.state)
+    sampled = sorted(set(range(len(states))) - target_states)
+    present = {window.state for window in windows}
+    if len(sampled) < 2 or present & target_states:
+        raise ValueError("Declare at least two sampled states and provide windows only for sampled states")
+    if missing := sorted(set(sampled) - present):
+        raise FreeEnergyIdentifiabilityError(
+            "GROMACS lambda schedule has missing sampled windows",
+            dict(
+                status="missing_sampled_windows", missing_state_indices=missing,
+                lambda_vectors=[list(states[index]) for index in missing],
+                suggestion="Collect or run the listed sampled windows before combining them.",
+            ),
+        )
+    if len(present) < len(windows):
+        if method != "mbar":
+            raise ValueError("DHDL TI and BAR expect one file per sampled state")
+        replica_keys = {(window.state, window.source["replica_id"]) for window in windows}
+        if len(replica_keys) != len(windows) or any(
+            not window.source["replica_id"] for window in windows
+            if sum(other.state == window.state for other in windows) > 1
+        ):
+            raise ValueError("Repeated MBAR windows require distinct replica_id values within each state")
+    if method == "ti":
+        if len(states[0]) != 1 or any(window.derivative_kj_mol is None for window in windows):
+            raise ValueError("Native DHDL TI requires a scalar lambda and an identified derivative column")
+        result = estimate(dict(
+            method="ti", temperature_k=temperature, blocks=blocks,
+            ti_windows=[
+                {
+                    "lambda": states[window.state][0],
+                    "time_ps": window.time_ps,
+                    "dudlambda_kj_mol": window.derivative_kj_mol,
+                    "time_range_ps": window.source["time_range_ps"],
+                }
+                for window in windows
+            ],
+        ))
+        row_order = None
+    else:
+        row_order = sampled + sorted(target_states)
+        indices = {}
+        for window in windows:
+            required = row_order
+            if method == "bar":
+                required = range(max(0, window.state - 1), min(len(states), window.state + 2))
+            indices[id(window)], diagnostics = _native_dhdl_sampling(
+                window, required, decorrelate=decorrelate
+            )
+            window.source["sampling"] = diagnostics
+            if spec.get("include_sample_indices", False):
+                start, _ = window.source["time_range_ps"]
+                first_local_row = np.searchsorted(window.time_ps, start)
+                window.source["selected_xvg_rows"] = (
+                    indices[id(window)] - first_local_row + window.source["first_xvg_row"]
+                ).tolist()
+        if method == "bar":
+            result = _gromacs_bar(windows, indices, temperature, blocks)
+        else:
+            if len(row_order) * sum(map(len, indices.values())) > _MAX_MATRIX_CELLS:
+                raise ValueError("DHDL reduced potential matrix exceeds the local cell limit")
+            counts = [sum(len(indices[id(w)]) for w in windows if w.state == s) for s in sampled]
+            reduced = np.concatenate([
+                np.vstack([window.differences_kj_mol[index][indices[id(window)]] for index in row_order])
+                for window in windows
+            ], axis=1) / (R_KJ_MOL_K * temperature)
+            try:
+                result = mbar_delta(dict(
+                    method="mbar", temperature_k=temperature, blocks=blocks,
+                    reduced_potentials=reduced, sample_counts=counts,
+                    minimum_sampled_overlap=spec.get("minimum_sampled_overlap", 0),
+                ))
+            except FreeEnergyIdentifiabilityError as exc:
+                diagnostic = exc.diagnostic
+                diagnostic["sampled_state_indices"] = sampled
+                if "sampled_components" in diagnostic:
+                    diagnostic["sampled_components"] = [
+                        [sampled[index] for index in component]
+                        for component in diagnostic["sampled_components"]
+                    ]
+                raise
+    result["gromacs_dhdl"] = dict(
+        lambda_components=list(windows[0].components),
+        lambda_states=[list(state) for state in states], result_state_indices=row_order,
+        energy_unit="kJ/mol",
+        reference="Foreign-state Delta H relative to each sample's native state under a common ensemble",
+        windows=[window.source for window in windows],
+    )
+    return result
+
+
 def estimate(spec):
     temperature = float(spec["temperature_k"])
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("temperature_k must be positive")
     beta = 1 / (R_KJ_MOL_K * temperature)
     method = spec.get("method", "bar")
+    if (
+        {"gromacs_decorrelate", "gromacs_unsampled_target_indices"}.intersection(spec)
+        or ("gromacs_dhdl_windows" in spec and method != "ti")
+    ):
+        raise ValueError("Use gromacs_lambda_states for native XVG options")
     blocks = spec.get("blocks")
     mbar_options = {
         "reduced_potentials",
@@ -412,6 +646,9 @@ def mbar_delta(spec):
         "ti_windows",
         "lambda",
         "dudlambda_kj_mol",
+        "gromacs_dhdl_windows",
+        "gromacs_decorrelate",
+        "gromacs_unsampled_target_indices",
     }.intersection(spec):
         raise ValueError("MBAR uses state reduced potentials. Remove work or TI options.")
     try:
@@ -492,6 +729,10 @@ def mbar_delta(spec):
             pair_overlap > cutoff, directed=False, return_labels=False
         ) == 1
 
+    def components(cutoff):
+        count, memberships = connected_components(pair_overlap > cutoff, directed=False)
+        return [np.flatnonzero(memberships == index).tolist() for index in range(count)]
+
     if threshold > 0 and not connected(threshold):
         raise FreeEnergyIdentifiabilityError(
             "MBAR sampled states are disconnected at the supplied overlap threshold",
@@ -500,6 +741,7 @@ def mbar_delta(spec):
                 minimum_pair_overlap=min_pair_overlap,
                 requested_threshold=threshold,
                 sampled_state_count=len(counts),
+                sampled_components=components(threshold),
                 suggestion="Check adjacent windows and add equilibrated intermediate lambda windows.",
             ),
         )
@@ -511,6 +753,7 @@ def mbar_delta(spec):
                 minimum_pair_overlap=min_pair_overlap,
                 numerical_floor=numerical_floor,
                 sampled_state_count=len(counts),
+                sampled_components=components(numerical_floor),
                 suggestion="Add equilibrated intermediate lambda windows and rerun overlap diagnostics.",
             ),
         )
