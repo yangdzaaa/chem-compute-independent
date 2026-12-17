@@ -379,6 +379,8 @@ def _neb_request(**changes):
     final = deepcopy(GEOMETRY)
     initial["positions_angstrom"][1][0] = 2.2
     final["positions_angstrom"][1][0] = 2.8
+    initial["positions_angstrom"][1][1] = 0.1
+    final["positions_angstrom"][1][1] = 0.1
     return {
         "trajectory_id": "neb-pair",
         "parent_id": "neb-parent",
@@ -386,7 +388,7 @@ def _neb_request(**changes):
         "final": final,
         "internal_images": 3,
         "steps": 6,
-        "fmax_ev_per_angstrom": 1e-12,
+        "fmax_ev_per_angstrom": 1e-5,
         "max_step_angstrom": 0.01,
         "candidate_count": 2,
         "fixed_indices": [0],
@@ -394,14 +396,24 @@ def _neb_request(**changes):
     }
 
 
-def _analytic_neb(request, steps, checkpoint=None):
+class DoubleWell(HarmonicPair):
+    def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+        Calculator.calculate(self, atoms, properties, system_changes)
+        x, y, _ = self.atoms.positions[1] - self.atoms.positions[0]
+        x = (x - 2.5) / 0.3
+        force = np.array([-4 * x * (x * x - 1) / 0.3, -3 * y, 0])
+        self.results = {"energy": (x * x - 1) ** 2 + 1.5 * y * y, "forces": np.array([-force, force])}
+
+
+def _analytic_neb(request, steps, checkpoint=None, calculator=None):
     return _run_neb(
         NebRequest.model_validate(request),
-        HarmonicPair(),
+        DoubleWell() if calculator is None else calculator,
         "b" * 64,
         {"ase": "fixture"},
         segment_steps=steps,
         checkpoint=checkpoint,
+        checkpoint_sha256=digest(checkpoint) if checkpoint is not None else None,
     )
 
 
@@ -412,16 +424,50 @@ def test_neb_path_checkpoint_and_candidate_identity():
     resumed = _analytic_neb(request, 3, first["checkpoint"])
     assert whole["status"] == resumed["status"] == "ok"
     assert whole["checkpoint"] == resumed["checkpoint"]
+    automatic = _analytic_neb(request, None, first["checkpoint"])
+    assert automatic["checkpoint"] == whole["checkpoint"]
+    assert _analytic_neb(request, None, whole["checkpoint"])["completed_steps"] == 0
     assert whole["path"] == resumed["path"]
     assert whole["path_sha256"] == digest(whole["path"])
     assert len(whole["path"]) == 5
     assert whole["path"][0]["geometry"] == request["initial"]
     assert whole["path"][-1]["geometry"] == request["final"]
-    assert whole["candidate_count"] == 2
-    assert {row["selection_reason"] for row in whole["relabel_candidates"]} <= {
-        "neb_barrier_neighborhood", "neb_force_peak",
-    }
-    assert all(row["label_status"] == "unlabeled" for row in whole["relabel_candidates"])
+    assert whole["completed_steps"] == 6
+    assert whole["accepted_band_image_evaluations"] == 5 + 6 * 3
+    assert [row["geometry"] for row in whole["path"][1:-1]] != [
+        row["geometry"] for row in first["path"][1:-1]
+    ]
+    assert len(whole["relabel_candidates"]) == 2
+    assert "neb_energy_peak" in whole["relabel_candidates"][0]["triggers"]
+    assert "neb_raw_force_peak" in whole["relabel_candidates"][1]["triggers"]
+
+
+def test_neb_known_barrier_and_stays_converged():
+    request = _neb_request(climb=True)
+    for endpoint in ("initial", "final"):
+        request[endpoint]["positions_angstrom"][1][1] = 0
+    band = _analytic_neb(request, 3)
+    assert band["converged"] and band["completed_steps"] == 0
+    assert band["barrier_ev"] == pytest.approx(1.0, abs=1e-12)
+    assert band["peak_interior"] and band["peak_image"] == 2
+    assert _analytic_neb(request, 3, band["checkpoint"])["checkpoint"] == band["checkpoint"]
+
+
+def test_neb_restores_last_evaluated_band_after_bad_trial():
+    class RejectTrial(DoubleWell):
+        def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+            if atoms.positions[1][1] < 0.099:
+                raise MlpError("trial_outside_test_domain")
+            super().calculate(atoms, properties, system_changes)
+
+    stopped = _analytic_neb(_neb_request(), 4, calculator=RejectTrial())
+    assert stopped["status"] == "stopped"
+    assert stopped["stop"]["rejected_step"] == stopped["end_step"] + 1
+    assert stopped["checkpoint"]["internal_positions"] == [
+        row["geometry"]["positions_angstrom"] for row in stopped["path"][1:-1]
+    ]
+    recovered = _analytic_neb(_neb_request(), 3, stopped["checkpoint"])
+    assert recovered["checkpoint"] == _analytic_neb(_neb_request(), 3)["checkpoint"]
 
 
 def test_neb_rejects_endpoint_and_checkpoint_tampering():
@@ -431,7 +477,7 @@ def test_neb_rejects_endpoint_and_checkpoint_tampering():
         NebRequest.model_validate(mismatch)
     first = _analytic_neb(_neb_request(), 2)
     broken = deepcopy(first["checkpoint"])
-    broken["images"][1]["positions_angstrom"][1][0] += 0.01
+    broken["internal_positions"][1][1][0] += 0.01
     with pytest.raises(MlpError, match="neb_checkpoint_digest_mismatch"):
         _run_neb(
             NebRequest.model_validate(_neb_request()),
@@ -439,5 +485,6 @@ def test_neb_rejects_endpoint_and_checkpoint_tampering():
             "b" * 64,
             {"ase": "fixture"},
             segment_steps=1,
-            checkpoint={**broken, "_sha256": first["checkpoint_sha256"]},
+            checkpoint=broken,
+            checkpoint_sha256=first["checkpoint_sha256"],
         )

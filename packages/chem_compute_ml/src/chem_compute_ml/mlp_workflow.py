@@ -73,7 +73,13 @@ from chem_compute_ml.mlp_fitting_data import (
     labeled_frames_from_extxyz,
     mace_label_extxyz,
 )
+from chem_compute_ml.mlp_neb import VERSION as NEB_VERSION
 from chem_compute_ml.mlp_neb import NebRequest, run_mlp_neb
+from chem_compute_ml.mlp_registered import (
+    RegisteredMlpModel,
+    registered_binding,
+    run_registered_segment,
+)
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
 OPERATION_REVISION = 14
@@ -219,7 +225,7 @@ class TrajectoryFrameRef(MlpInput):
 class DynamicsOperation(MlpInput):
     operation: Literal["dynamics"]
     settings: DynamicsRequest
-    model: ModelRef
+    model: ModelRef | RegisteredMlpModel
     steps: Annotated[int, Field(strict=True, ge=1, le=500)]
     previous: FileRef | None = None
     restart_mode: Literal["continue", "fork"] = "continue"
@@ -234,7 +240,7 @@ class DynamicsOperation(MlpInput):
 class NebOperation(MlpInput):
     operation: Literal["neb"]
     settings: NebRequest
-    model: ModelRef
+    model: ModelRef | RegisteredMlpModel
     steps: Annotated[int, Field(strict=True, ge=1, le=100)] | None = None
     previous: FileRef | None = None
 
@@ -257,7 +263,9 @@ class AimdEventRef(MlpInput):
 class PlanOperation(MlpInput):
     operation: Literal["plan_relabel"]
     segments: tuple[FileRef, ...] = Field(default=(), max_length=8)
-    neb_paths: tuple[FileRef, ...] = Field(default=(), max_length=4)
+    neb_paths: tuple[FileRef, ...] = Field(
+        default=(), max_length=4, exclude_if=lambda value: not value,
+    )
     budget: RelabelBudget
     previous_plans: tuple[FileRef, ...] = Field(default=(), max_length=8)
     known_labels: tuple[FileRef, ...] = Field(default=(), max_length=8)
@@ -488,7 +496,7 @@ def _source_refs(operation):
             yield reference
     for key in ("model", "initial"):
         model = getattr(operation, key, None)
-        if model is not None:
+        if isinstance(model, ModelRef):
             yield model.receipt
     yield from getattr(operation, "neb_paths", ())
     frames = getattr(operation, "frames", None)
@@ -711,6 +719,7 @@ def _perform(
     dataset_identities=None,
     selected_frames=None,
     dataset_holdout=None,
+    registered=None,
 ):
     match operation:
         case AimdOperation():
@@ -840,12 +849,12 @@ def _perform(
                         "stop": result["stop"],
                     }
                     previous, previous_sha = None, None
-            segment = run_mlp_dynamics(
-                operation.settings,
-                *_model(operation.model, receipts),
-                segment_steps=operation.steps,
-                checkpoint=previous,
-                checkpoint_sha256=previous_sha,
+            segment = (
+                run_registered_segment(operation, registered, previous, previous_sha)
+                if registered is not None else run_mlp_dynamics(
+                    operation.settings, *_model(operation.model, receipts),
+                    segment_steps=operation.steps, checkpoint=previous, checkpoint_sha256=previous_sha,
+                )
             )
             return {**segment, "forked_from": fork} if fork is not None else segment
         case NebOperation():
@@ -855,6 +864,8 @@ def _perform(
                 previous_result = _result_envelope(receipts[operation.previous], "neb")
                 previous = previous_result["checkpoint"]
                 previous_sha = previous_result["checkpoint_sha256"]
+            if registered is not None:
+                return run_registered_segment(operation, registered, previous, previous_sha)
             return run_mlp_neb(
                 operation.settings,
                 *_model(operation.model, receipts),
@@ -929,9 +940,6 @@ def _perform(
             segments = [
                 _result_envelope(receipts[ref], "dynamics") for ref in operation.segments
             ]
-            segments.extend(
-                _result_envelope(receipts[ref], "neb") for ref in operation.neb_paths
-            )
             manifest = plan_relabel_candidates(
                 segments,
                 operation.budget,
@@ -956,6 +964,7 @@ def _perform(
                     dataset_identities(ref)
                     for ref in dict.fromkeys(operation.known_datasets)
                 ],
+                neb_bands=[_result_envelope(receipts[ref], "neb") for ref in operation.neb_paths],
             )
             if operation.retry_feedback is not None:
                 selected = {row["frame_id"] for row in manifest["frames"]}
@@ -985,7 +994,7 @@ def _runtime(operation, sources, decoded):
     models = (
         operation.comparison_models or () if isinstance(operation, PlanOperation)
         else (operation.model,) if isinstance(
-            operation, (ScoreOperation, EvaluateOperation, DynamicsOperation, RelaxOperation)
+            operation, (ScoreOperation, EvaluateOperation, DynamicsOperation, NebOperation, RelaxOperation)
         ) else ()
     )
     names = {"numpy", "ase"}
@@ -994,6 +1003,8 @@ def _runtime(operation, sources, decoded):
         names.update(mlp_sevennet.SEVENNET_VERSIONS if operation.settings.backend == "sevennet"
                      else ("chgnet",))
     for model in models:
+        if not isinstance(model, ModelRef):
+            continue
         if model.receipt not in decoded:
             decoded[model.receipt] = _decode(sources[model.receipt])
         artifact, _ = _model(model, decoded)
@@ -1024,6 +1035,8 @@ def _summary(result):
         "changed_identities",
     }
     summary = {name: value for name, value in result.items() if name not in hidden}
+    if result.get("path_version") == NEB_VERSION:
+        summary["path_count"] = len(summary.pop("path"))
     for name in ("frames", "records", "relabel_candidates"):
         if name in result:
             summary[f"{name}_count"] = len(result[name])
@@ -1307,7 +1320,19 @@ def run_mlp_workflow(arguments, *, project: Path):
                 dataset_holdout = (groups, keys)
                 request_data["frames"]["holdout_sha256"] = digest([sorted(groups), sorted(keys)])
         source_read_seconds = perf_counter() - started
-        runtime = _runtime(operation, sources, decoded)
+        registered = None
+        if isinstance(getattr(operation, "model", None), RegisteredMlpModel):
+            settings = operation.settings
+            geometry = settings.initial if isinstance(operation, NebOperation) else settings.geometry
+            registered = registered_binding(operation.model, settings, geometry)
+            request_data["registered_model_identity"] = registered[1]
+        if isinstance(operation, NebOperation) or (
+            isinstance(operation, PlanOperation) and operation.neb_paths
+        ):
+            request_data["neb_version"] = NEB_VERSION
+        runtime = (
+            registered[1]["runtime_versions"] if registered else _runtime(operation, sources, decoded)
+        )
         frames = getattr(operation, "frames", None)
         ase_files = {ref.file_ref() for ref in frames.ase_labels} if frames else set()
         if ase_files and ase_files & {ref.file_ref() for ref in frames.imports}:
@@ -1408,6 +1433,7 @@ def run_mlp_workflow(arguments, *, project: Path):
                         dataset_identities=lambda ref: dataset_loader(ref, None, identities_only=True),
                         selected_frames=selected_frames,
                         dataset_holdout=dataset_holdout,
+                        registered=registered,
                     )
                 if (
                     result["status"] in {"blocked", "failed"}
