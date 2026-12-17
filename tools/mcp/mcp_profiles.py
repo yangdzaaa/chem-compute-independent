@@ -330,6 +330,7 @@ MCP_DISCOVERY_STAGE_TOOLS = {
             "mlip_compare_model_agreement",
             "mlip_collect_batch_results",
             "reaction_profile_energy_table",
+            "reaction_profile_isotope_rates",
             "reaction_profile_from_gaussian_gates",
             "reaction_profile_missing_nodes",
             "reaction_profile_plot_data",

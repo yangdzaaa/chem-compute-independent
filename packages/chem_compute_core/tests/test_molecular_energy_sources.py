@@ -1,3 +1,4 @@
+import pytest
 from _mcp_router_helpers import load_mcp_module
 
 
@@ -29,3 +30,13 @@ def test_layer_selection_and_incomparable_references():
     assert table(cp, oniom)["status"] == "BLOCK"
     assert table({**ordinary, "energy_scope": "qmmm"})["status"] == "BLOCK"
     assert table({**ordinary, "family_evidence": {"oniom_gridpoints": []}})["status"] == "BLOCK"
+
+
+def test_isotope_rate_tool_is_registered_and_requires_complete_cycles():
+    reaction_profile = load_mcp_module("servers.reaction_profile")
+    names = {tool.name for tool in reaction_profile.tools()}
+    assert "reaction_profile_isotope_rates" in names
+    with pytest.raises(ValueError, match="molecular_cycles_report_required"):
+        reaction_profile.reaction_profile_isotope_rates(
+            {"molecular": {"schema_version": "molecular.reaction.v1"}, "pairs": []}
+        )
