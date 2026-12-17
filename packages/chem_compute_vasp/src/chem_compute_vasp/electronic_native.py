@@ -57,6 +57,17 @@ def selected_ions(options, structure, count):
     return set(ids)
 
 
+def verify_orbital_selection(orbitals):
+    labels = {label.lower().replace("_", "") for label in orbitals}
+    if len(labels) != len(orbitals) or (
+        len(labels) > 1 and labels.intersection({"tot", "total", "ldos"})
+    ) or any(
+        shell in labels and any(label != shell and label.startswith(shell) for label in labels)
+        for shell in ("p", "d", "f")
+    ):
+        raise ValueError("doscar_overlapping_orbital_selections")
+
+
 def doscar_table(path, options, structure=None):
     """Read total DOS or sum selected ion and orbital columns on the native grid."""
     if path.name.removesuffix(".gz") != "DOSCAR":
@@ -93,7 +104,13 @@ def _doscar_table(lines, options, structure):
     if not (np.diff(axis) > 0).all():
         raise ValueError("doscar_energy_grid_invalid")
     projection = options.get("projection")
-    channels = {"scalar": total[:, 1]} if width == 3 else {"up": total[:, 1], "down": total[:, 2]}
+    cell = {"scalar": total[:, 1]} if width == 3 else {
+        "up": total[:, 1], "down": total[:, 2], "sum": total[:, 1] + total[:, 2],
+    }
+    cumulative = {"scalar": total[:, 2]} if width == 3 else {
+        "up": total[:, 3], "down": total[:, 4], "sum": total[:, 3] + total[:, 4],
+    }
+    channels = dict(cell)
     chosen = []
     mode = None
     selected = set()
@@ -112,6 +129,7 @@ def _doscar_table(lines, options, structure):
         orbitals = projection["orbitals"]
         if len(set(basis)) != len(basis) or set(orbitals).difference(basis):
             raise ValueError("doscar_orbital_labels_missing_or_ambiguous")
+        verify_orbital_selection(orbitals)
         labels = {
             "scalar": ["scalar"], "collinear": ["up", "down"],
             "noncollinear": ["charge", "mx", "my", "mz"],
@@ -140,13 +158,17 @@ def _doscar_table(lines, options, structure):
         channels = {label: sums[:, i] for i, label in enumerate(labels)}
     if next(lines, None) is not None:
         raise ValueError("doscar_unexpected_extra_table")
-    if "up" in channels:
+    if "up" in channels and "sum" not in channels:
         channels["sum"] = channels["up"] + channels["down"]
     return {
         "ion_count": atoms,
         "fermi_ev": fermi,
         "energy_ev": (axis - fermi).tolist(),
         "density_states_per_ev": {name: values.tolist() for name, values in channels.items()},
+        **({
+            "_cell_dos": {name: values.tolist() for name, values in cell.items()} if projection else None,
+            "_cell_integrated_dos": {name: values.tolist() for name, values in cumulative.items()},
+        } if options.get("normalization_check") else {}),
         "atoms_1based": chosen,
         "declared_spin_mode": mode,
         "spin_axes_verified": False,

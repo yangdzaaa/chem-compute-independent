@@ -452,6 +452,18 @@ def test_optical_window_skill_example_stdio(tmp_path):
         finally:
             other.kill()
             other.wait()
+        sample["photon_window_ev"] = [.25, 1.5]
+        columns = "".join(f"<field>{field}</field>" for field in ("energy", "XX", "YY", "ZZ", "YX", "ZY", "XZ"))
+        annotated = xml.replace("<array><set>", f"<array>{columns}<set>").replace("Normal", "Normal ! title")
+        write(gzip.compress(annotated.encode()))
+        checked = run(12)["records"][0]
+        assert checked["algorithm"] == "Normal"
+        assert checked["epsilon_imag"] == record["epsilon_imag"]
+        assert checked["method_evidence"] == record["method_evidence"]
+        write(gzip.compress(annotated.replace("<field>YX</field>", "<field>YQ</field>").encode()))
+        assert run(13)["errors"][0]["reason"] == "invalid_dielectric_tensor_columns"
+        write(payload)
+        assert run(14)["records"][0] == record
     finally:
         server.kill()
         server.wait()

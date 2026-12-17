@@ -715,6 +715,10 @@ def test_doscar_xml_comparison_skill_stdio(tmp_path):
 
         result = run(4)
         assert result["xml_comparison"]["channels"]["scalar"]["doscar_minus_xml_states"] == pytest.approx(0)
+        norm = result["normalization_check"]
+        assert norm["channels"]["scalar"]["total_states"] == pytest.approx(1)
+        assert norm["channels"]["scalar"]["tabulated_total_delta_states"] == pytest.approx(1)
+        assert norm["channels"]["scalar"]["dos_minus_tabulated_states"] == pytest.approx(0)
         assert not result["same_run_verified"]
         args["doscar"]["source"] = source("DOSCAR", doscar.replace("3 0 1", "3 0.1 1"))
         assert run(5)["reason"] == "doscar_xml_fermi_mismatch"
@@ -739,8 +743,21 @@ def test_doscar_xml_comparison_skill_stdio(tmp_path):
         assert zero["xml_comparison"]["channels"]["scalar"] == {
             "status": "compared", "reason": None, "xml_states": 0, "doscar_states": 0, "doscar_minus_xml_states": 0,
         }
+        norm = zero["normalization_check"]["channels"]["scalar"]
+        assert norm["selected_states"] == 0
+        assert norm["selected_fraction_of_total"] == 0
+        options["window_ev"] = [-2, .5]
+        uncovered = run(81)
+        assert uncovered["normalization_check"]["channels"]["scalar"]["reason"] == "window_outside_grid"
+        options["window_ev"] = [-.5, .5]
         options["compare_xml"]["source"] = source("vasprun.xml", content.replace('name="LSORBIT">F', 'name="LSORBIT">T'))
         assert run(9)["reason"] == "noncollinear_not_supported"
+        options.pop("compare_xml")
+        options["source"] = source("DOSCAR", doscar.replace("1 1 0 0", "1 1 1 0", 1) + "1 -1 3 0 1\n-1 1 1\n0 1 1\n1 1 1\n")
+        options["projection"].update(orbital_columns=["d", "dxy"], orbitals=["d", "dxy"])
+        assert run(10)["reason"] == "doscar_overlapping_orbital_selections"
+        options["projection"]["orbitals"] = ["dxy"]
+        assert run(11)["normalization_check"]["channels"]["scalar"]["selected_fraction_of_total"] == pytest.approx(1)
     finally:
         server.kill()
         server.wait()
