@@ -8,7 +8,7 @@ from itertools import chain
 
 from .aimd_trajectory import _json
 
-SELECTION_PAGE_SCHEMA = "chem.compute.md.aimd-selection-page.v1"
+SELECTION_PAGE_SCHEMA = "chem.compute.md.aimd-selection-page.v2"
 MAX_SNAPSHOTS = 4
 MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
 

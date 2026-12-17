@@ -139,6 +139,7 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
                 "inspect",
                 "frame",
                 "analyze",
+                "bias_evidence",
                 "vibrations",
                 "displacement",
                 "export_window",

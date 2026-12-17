@@ -40,7 +40,9 @@ OBSERVABLE_UNITS = dict(
 
 
 def frame_observables(thermo: dict, volume: float | None) -> dict:
-    potential = thermo.get("potential_ev", thermo.get("electronic_free_energy_ev"))
+    potential = thermo.get(
+        "potential_ev", thermo.get("electronic_free_energy_ev", thermo.get("qe_total_energy_ev"))
+    )
     kinetic = thermo.get("kinetic_ev")
     extended = thermo.get("cp2k_conserved_ev")
     if extended is None and all(
@@ -61,7 +63,15 @@ def frame_observables(thermo: dict, volume: float | None) -> dict:
 
 
 def _energy_bases(thermo, values):
-    if thermo.get("potential_ev") is not None:
+    if thermo.get("qe_total_energy_ev") is not None:
+        potential = (
+            "qe_pwscf_fixed_occupation_total_energy"
+            if "potential_ev" in thermo
+            else "qe_pwscf_free_energy_with_smearing"
+            if "electronic_free_energy_ev" in thermo
+            else "qe_pwscf_printed_total_energy_occupation_basis_unresolved"
+        )
+    elif thermo.get("potential_ev") is not None:
         potential = "cp2k_potential"
     elif thermo.get("vasp_xml_free_energy_ev") is not None:
         potential = "vasp_xml_electronic_free_energy_without_pstress_volume_term"
