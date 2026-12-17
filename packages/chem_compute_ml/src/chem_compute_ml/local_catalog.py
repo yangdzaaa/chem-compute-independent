@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -142,6 +143,8 @@ def select_local_model(
             "mattersim": "mattersim-v1.0.0-5M",
             "matgl": "m3gnet-mp-2021.2.8-pes",
         }
+        if model in {"nequip", "allegro"}:
+            raise ValueError("local_deployed_model_requires_explicit_weight_ref")
         if model and model not in {"mace", *defaults}:
             raise ValueError("selected_model_has_no_material_default")
         reference_level = arguments.get("reference_level")
@@ -194,6 +197,31 @@ def select_local_model(
                 metadata["implemented_species"]
             ):
                 raise ValueError("local_model_elements_not_supported")
+    if recipe["model_id"] in {"nequip", "allegro"}:
+        metadata = recipe.get("metadata", {})
+        mapping = arguments.get("species_to_type_name") or recipe.get("species_to_type_name")
+        if mapping is None:
+            mapping = metadata.get("species_to_type_name")
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError("local_nequip_species_mapping_required")
+        if any(
+            not isinstance(symbol, str) or not symbol
+            or not isinstance(type_name, str) or not type_name
+            for symbol, type_name in mapping.items()
+        ):
+            raise ValueError("local_nequip_species_mapping_invalid")
+        if symbols and not set(symbols) <= set(mapping):
+            raise ValueError("local_nequip_species_mapping_incomplete")
+        recipe["species_to_type_name"] = dict(mapping)
+        for field in ("energy_units_to_eV", "length_units_to_A"):
+            value = arguments.get(field, recipe.get(field, metadata.get(field)))
+            if (
+                type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+            ):
+                raise ValueError(f"local_nequip_{field}_invalid")
+            if field == "length_units_to_A" and value != 1.0:
+                raise ValueError("local_nequip_length_units_must_be_angstrom")
+            recipe[field] = float(value)
     if kind == "molecule" and recipe["model_id"] in {"chgnet", "sevennet", "mattersim", "matgl"}:
         raise ValueError("material_model_not_selected_for_molecule")
     if kind == "material" and (recipe["variant"] in {"off", "omol", "polar", "orbmol"}):

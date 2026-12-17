@@ -36,12 +36,12 @@ FAMILY_SPECS = {
     },
     "nequip": {
         "distribution": "nequip",
-        "worker_support": "package_only_unregistered_worker",
+        "worker_support": "local_worker_score_relax_deployed_only",
         "native_units": "package-defined, verify with the selected NequIP calculator",
     },
     "allegro": {
         "distribution": "nequip-allegro",
-        "worker_support": "package_only_unregistered_worker",
+        "worker_support": "local_worker_score_relax_deployed_only",
         "native_units": "package-defined, verify with the selected Allegro calculator",
     },
 }

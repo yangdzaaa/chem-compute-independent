@@ -118,3 +118,61 @@ def test_orb_worker_imports_nested_modules_without_parent_reexports(
         "model": model, "atoms_adapter": adapter, "device": "cpu", "edge_method": "knn_scipy",
     }]
     assert worker_runtime == ([3], ["orb-models"])
+
+
+@pytest.mark.parametrize(
+    ("model_id", "distribution"),
+    [("nequip", "nequip"), ("allegro", "nequip-allegro")],
+)
+def test_deployed_nequip_family_uses_explicit_species_and_units(
+    monkeypatch, worker_runtime, model_id, distribution
+):
+    parent = _module(monkeypatch, "nequip", __path__=[])
+    calculator = object()
+    calls = []
+
+    class Loader:
+        def __new__(cls, **kwargs):
+            calls.append(kwargs)
+            return calculator
+
+    _module(monkeypatch, "nequip.ase", NequIPCalculator=Loader)
+    _module(
+        monkeypatch, "nequip.scripts.deploy", TYPE_NAMES_KEY="type_names", R_MAX_KEY="r_max",
+        load_deployed_model=lambda **kwargs: ("model", {"type_names": "Si O", "r_max": "4.5"}),
+    )
+    _module(monkeypatch, "nequip.data.transforms", TypeMapper=lambda **kwargs: kwargs)
+    assert not hasattr(parent, "ase")
+
+    result, package_version = local_worker._calculator({
+        "model_id": model_id,
+        "weights_path": "/fixture/deployed.pth",
+        "device": "cpu",
+        "species_to_type_name": {"Si": "Si", "O": "O"},
+        "energy_units_to_eV": 2.0,
+        "length_units_to_A": 1.0,
+    })
+
+    assert result is calculator
+    assert package_version == "fixture-version"
+    assert calls == [{
+        "model": "model",
+        "device": "cpu",
+        "r_max": 4.5,
+        "transform": {
+            "chemical_symbol_to_type": {"Si": 0, "O": 1}, "type_names": ["Si", "O"],
+        },
+        "energy_units_to_eV": 2.0,
+        "length_units_to_A": 1.0,
+    }]
+    assert worker_runtime == ([3], [distribution])
+
+
+def test_deployed_nequip_family_rejects_implicit_species_mapping(monkeypatch, worker_runtime):
+    _module(monkeypatch, "nequip", __path__=[])
+    with pytest.raises(ValueError, match="local_mlip_species_mapping_required"):
+        local_worker._calculator({
+            "model_id": "nequip",
+            "weights_path": "/fixture/deployed.pth",
+            "device": "cpu",
+        })
