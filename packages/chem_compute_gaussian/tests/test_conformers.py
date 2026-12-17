@@ -71,6 +71,8 @@ def test_native_search_deduplicates_rotations_and_preserves_gaussian_state(nativ
     result = conformers.prepare_conformers({**request, "dry_run": False, "gaussian_route": "#p HF/3-21G Opt"})
     assert result["status"] == "ok"
     assert result["generated_count"] == 2 and result["retained_count"] == 1
+    assert result["clusters"] == [{"candidate_index": 0, "native_frame_index": 0, "observed_members": 2}]
+    assert result["unassigned_after_limit"] == 0 and result["ensemble_source"]["engine"] == "crest"
     assert len(result["stages"]) == 2
     from pathlib import Path
 
@@ -78,6 +80,24 @@ def test_native_search_deduplicates_rotations_and_preserves_gaussian_state(nativ
     assert "--uhf" in calls[0] and calls[0][calls[0].index("--uhf") + 1] == "0"
     assert conformers.prepare_conformers(request)["status"] == "failed"
     assert len(calls) == 2
+
+
+def test_conformer_cap_still_validates_later_frames(native_installation, monkeypatch):
+    request, atoms = native_installation
+
+    def run(command, *, cwd, **kwargs):
+        if "--opt" in command:
+            write(cwd / "xtbopt.xyz", atoms)
+            stdout = "GEOMETRY OPTIMIZATION CONVERGED"
+        else:
+            write(cwd / "crest_conformers.xyz", [atoms, atoms[[1, 0, 2]]])
+            stdout = "CREST terminated normally."
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    result = conformers.prepare_conformers({**request, "dry_run": False, "top_k": 1})
+    assert result["status"] == "failed"
+    assert result["blockers"] == ["native_conformer_changed_atom_order_or_composition"]
 
 
 def test_xtb_only_does_not_require_a_crest_installation(native_installation, monkeypatch):
