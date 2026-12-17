@@ -474,6 +474,19 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         if plan.diversity_weight and len(selected) < plan.count:
             distances = np.linalg.norm(normalized - normalized[indices[key]], axis=1)
             novelty = distances if len(selected) == 1 else np.minimum(novelty, distances)
+    random_remaining = plan.budget
+    random_groups = set()
+    random_selected = []
+    pool_digest = digest([row.model_dump() | links[row.sample_id] for row in plan.rows])
+    for key in sorted(eligible, key=lambda item: digest([pool_digest, item])):
+        group, identity = eligible[key]
+        if group in random_groups or identity["cost"] > random_remaining:
+            continue
+        random_selected.append(key)
+        random_groups.add(group)
+        random_remaining -= identity["cost"]
+        if len(random_selected) == plan.count:
+            break
     result = dict(
         method=(
             "pareto_tree_disagreement_and_diversity_v1" if has_spread
@@ -489,6 +502,12 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         excluded=dict(unavailable),
         cost=plan.budget - remaining,
         cost_unit=plan.cost_unit,
+        random_baseline=dict(
+            selected=random_selected,
+            count=len(random_selected),
+            cost=plan.budget - random_remaining,
+            scope="Deterministic hash-order feasible sample with the same group and cost constraints.",
+        ),
         uncertainty_basis=(
             "Tree prediction spread is a heuristic." if has_spread else "unavailable"
         ),
