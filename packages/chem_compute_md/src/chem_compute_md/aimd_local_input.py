@@ -89,6 +89,9 @@ class Protocol(Parameters):
     method_ref: Annotated[str, Field(min_length=1, max_length=128)]
     geometry: Geometry
     task: Literal["single_point", "md", "optimization"]
+    ensemble: Literal["NVE", "NVT"] = "NVE"
+    thermostat: Literal["none", "csvr", "berendsen"] = "none"
+    thermostat_tau_fs: float | None = Field(default=None, gt=0, le=1e6)
     steps: int | None = Field(default=None, ge=1, le=20)
     timestep_fs: float | None = Field(default=None, ge=0.1, le=1)
     temperature_k: float | None = Field(default=None, gt=0, le=1000)
@@ -109,12 +112,28 @@ class Protocol(Parameters):
             raise ValueError("supply timestep_fs for MD only")
         if (self.temperature_k is None) != (self.task != "md"):
             raise ValueError("supply temperature_k for MD only")
+        if self.task != "md" and (self.ensemble != "NVE" or self.thermostat != "none"):
+            raise ValueError("ensemble and thermostat apply only to MD")
+        if self.ensemble == "NVE" and self.thermostat != "none":
+            raise ValueError("NVE cannot declare a thermostat")
+        if self.ensemble == "NVT" and self.thermostat == "none":
+            raise ValueError("NVT requires an explicit thermostat")
+        if self.thermostat_tau_fs is not None and self.thermostat == "none":
+            raise ValueError("thermostat_tau_fs requires a thermostat")
+        if self.method.engine == "cp2k" and self.thermostat not in {"none", "csvr"}:
+            raise ValueError("CP2K local AIMD supports only CSVR thermostat evidence")
+        if self.method.engine == "qe" and self.thermostat not in {"none", "berendsen"}:
+            raise ValueError("QE local AIMD supports only Berendsen thermostat evidence")
+        if self.method.engine == "qe" and self.thermostat_tau_fs is not None:
+            raise ValueError("QE Berendsen input does not expose a verified thermostat time constant")
         if self.initial_velocities_angstrom_fs is not None and (
             self.task != "md"
             or self.method.engine != "qe"
             or len(self.initial_velocities_angstrom_fs) != len(self.geometry.symbols)
         ):
             raise ValueError("explicit initial velocities require one vector per atom for QE MD")
+        if self.initial_velocities_angstrom_fs is not None and self.thermostat != "none":
+            raise ValueError("explicit QE velocities cannot be combined with a thermostat")
         return self
 
 
@@ -138,9 +157,16 @@ def _cp2k(protocol, atoms):
     section = run_type
     if protocol.task == "md":
         integrator = (
-            f"  &MD\n    ENSEMBLE NVE\n    STEPS {protocol.steps}\n"
+            f"  &MD\n    ENSEMBLE {protocol.ensemble}\n    STEPS {protocol.steps}\n"
             f"    TIMESTEP [fs] {protocol.timestep_fs}\n    TEMPERATURE {protocol.temperature_k}\n  &END MD\n"
         )
+        if protocol.thermostat == "csvr":
+            integrator = integrator.replace(
+                "  &END MD\n",
+                "    &THERMOSTAT\n      &CSVR\n"
+                f"        TIMECON [fs] {protocol.thermostat_tau_fs or 100}\n"
+                "      &END CSVR\n    &END THERMOSTAT\n  &END MD\n",
+            )
     elif protocol.task == "optimization":
         integrator = (
             f"  &GEO_OPT\n    OPTIMIZER BFGS\n    MAX_ITER {protocol.steps}\n  &END GEO_OPT\n"
@@ -222,7 +248,13 @@ def _qe(protocol, atoms, *, restart):
         control["nstep"] = protocol.steps
     if protocol.task == "md":
         control["dt"] = protocol.timestep_fs / RY_TIME_FS
-        ions = dict(ion_dynamics="verlet", ion_temperature="initial", tempw=protocol.temperature_k)
+        ions = dict(
+            ion_dynamics="verlet",
+            ion_temperature=(
+                "berendsen" if protocol.thermostat == "berendsen" else "initial"
+            ),
+            tempw=protocol.temperature_k,
+        )
         if protocol.initial_velocities_angstrom_fs is not None:
             ions["ion_temperature"] = "not_controlled"
             if not restart:

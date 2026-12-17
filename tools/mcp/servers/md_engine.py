@@ -21,7 +21,7 @@ def tools() -> list[ToolSpec]:
             name="md_engine_aimd_run",
             description=(
                 "Prepare, start once, observe or resume bounded local CP2K Quickstep or Quantum ESPRESSO "
-                "PWscf single-point, NVE MD or fixed-cell optimization. Execute with a prepared "
+                "PWscf single-point, NVE/NVT MD or fixed-cell optimization. Execute with a prepared "
                 "input hash and immutable attempt ID. Supports controlled PWscf MD stop. "
                 "Results hand off to md_analysis_aimd."
             ),

@@ -288,6 +288,8 @@ def integrate_blue_moon(windows, *, check_source):
         schema_version="chem.compute.md.blue-moon-profile.v1",
         cv_unit=sampling[0],
         gradient_unit=f"kJ/mol/{sampling[0]}",
+        gradient_definition="constraint_multiplier_with_metric_correction",
+        ordinary_mean_force_comparison="not_provided",
         temperature_k=sampling[1],
         method_ref=sampling[2],
         coordinate_atom_indices=sampling[3],

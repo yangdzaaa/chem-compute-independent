@@ -210,7 +210,13 @@ def _plan(project, request, check_path):
         parent, restart_artifacts = _continuation(project, request)
         artifacts.update(restart_artifacts)
         if protocol.method.engine == "cp2k":
-            deck += _RESTART_INPUT
+            restart_input = _RESTART_INPUT
+            if protocol.thermostat == "csvr":
+                restart_input = restart_input.replace(
+                    "  RESTART_COUNTERS .TRUE.\n",
+                    "  RESTART_COUNTERS .TRUE.\n  RESTART_THERMOSTAT .TRUE.\n",
+                )
+            deck += restart_input
             digests["parent.restart"] = parent["sha256"]
         else:
             digests.update({name: receipt["sha256"] for name, receipt in parent["files"].items()})
@@ -351,6 +357,9 @@ def _physics_identity(protocol):
                 version=protocol.expected_version,
                 method_ref=protocol.method_ref,
                 timestep_fs=protocol.timestep_fs,
+                ensemble=protocol.ensemble,
+                thermostat=protocol.thermostat,
+                thermostat_tau_fs=protocol.thermostat_tau_fs,
                 **(
                     {"initial_velocities_angstrom_fs": protocol.initial_velocities_angstrom_fs}
                     if protocol.initial_velocities_angstrom_fs is not None
@@ -365,7 +374,7 @@ def _continuation(project, request):
     protocol, reference = request.protocol, request.continuation
     engine = protocol.method.engine
     if protocol.task != "md":
-        raise ValueError("only fixed-cell NVE MD continuation is supported")
+        raise ValueError("only fixed-cell MD continuation is supported")
     if isinstance(request, Run) and reference.run_id == request.run_id:
         raise ValueError("AIMD continuation requires a new run ID")
     path = _attempt(project, reference)
@@ -382,8 +391,12 @@ def _continuation(project, request):
             "AIMD continuation requires a pinned checkpoint and the same physical protocol"
         )
     if engine == "qe":
+        if protocol.ensemble != "NVE":
+            raise ValueError("QE thermostat state is unavailable in the native restart evidence")
         artifacts = _read_qe_restart(path, checkpoint, stage=isinstance(request, Run))
     else:
+        if protocol.thermostat == "csvr" and checkpoint.get("thermostat_state") != "exact":
+            raise ValueError("CP2K thermostat state is unavailable in the native restart evidence")
         data = _read(path / _CHECKPOINT, _LIMIT)
         if _digest(data) != checkpoint["sha256"]:
             raise ValueError("CP2K checkpoint changed")
@@ -661,6 +674,36 @@ def _checkpoint(path, protocol, last):
             re.M | re.S | re.I,
         )
     }
+    restart_thermostat = re.search(
+        r"^[ \t]*RESTART_THERMOSTAT[ \t]+([TF])\s*$", text, re.M | re.I
+    )
+    thermostat_state = "not_applicable"
+    if protocol.thermostat == "csvr":
+        has_csvr_state = bool(
+            re.search(r"^[ \t]*&THERMOSTAT\s*$", text, re.M | re.I)
+            and re.search(r"^[ \t]*&RESTART_AVERAGES\s*$", text, re.M | re.I)
+        )
+        timecon = re.search(
+            r"^[ \t]*TIMECON(?:\s+\[[^]]+\])?\s+(\S+)", text, re.M | re.I
+        )
+        if (
+            timecon is None
+            or protocol.thermostat_tau_fs is None
+            or not math.isclose(
+                float(timecon[1].replace("D", "E").replace("d", "e")),
+                protocol.thermostat_tau_fs,
+                rel_tol=1e-6,
+                abs_tol=1e-6,
+            )
+        ):
+            has_csvr_state = False
+        if not has_csvr_state and (
+            restart_thermostat is None or restart_thermostat[1].upper() != "T"
+        ):
+            return None
+        thermostat_state = "exact"
+    elif protocol.ensemble == "NVT":
+        return None
     if (
         steps != [str(last.native_step)]
         or len(times) != 1
@@ -686,6 +729,7 @@ def _checkpoint(path, protocol, last):
         filename=path.name,
         positions_angstrom=last.positions.tolist(),
         potential_ev=last.thermo["potential_ev"],
+        thermostat_state=thermostat_state,
     )
 
 
@@ -746,6 +790,7 @@ def _qe_checkpoint(path, protocol, last, status, parent):
         time_fs=step * protocol.timestep_fs,
         positions_angstrom=next_positions.tolist(),
         velocity_state="two_native_position_verlet_levels",
+        thermostat_state="unavailable" if protocol.thermostat != "none" else "not_applicable",
         files=files,
     )
 

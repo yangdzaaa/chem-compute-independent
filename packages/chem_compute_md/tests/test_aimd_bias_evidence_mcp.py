@@ -68,6 +68,8 @@ def test_blue_moon_integration_checks_window_sources_and_units(tmp_path):
 
             profile = _ok(await _example(client, example))
             assert profile["gradient_unit"] == "kJ/mol/angstrom"
+            assert profile["gradient_definition"] == "constraint_multiplier_with_metric_correction"
+            assert profile["ordinary_mean_force_comparison"] == "not_provided"
             assert [item["gradient"] for item in profile["windows"]] == pytest.approx([3, 5])
             assert [item["relative_free_energy_kj_mol"] for item in profile["windows"]] == pytest.approx([0, 4])
             assert all(item["metric_weight_ess"] == pytest.approx(16 / 6) for item in profile["windows"])

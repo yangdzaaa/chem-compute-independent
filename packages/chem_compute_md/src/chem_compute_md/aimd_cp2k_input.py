@@ -20,7 +20,7 @@ def input_evidence(path):
     if len(raw) > 1024 * 1024:
         raise ValueError("CP2K input exceeds the metadata inspection budget")
     values, sections, dependencies = {}, [], {}
-    constraints, bias = set(), set()
+    constraints, bias, thermostat = set(), set(), {}
     for line in raw.decode("utf-8").splitlines():
         if line.lstrip().startswith("@"):
             return dict(
@@ -49,6 +49,10 @@ def input_evidence(path):
                 bias.add("/".join(sections[1:]))
         elif sections == ["MOTION", "FREE_ENERGY", "METADYN"] and name == "USE_PLUMED":
             _set(values, name, args)
+        elif sections[:3] == ["MOTION", "MD", "THERMOSTAT"]:
+            thermostat.setdefault("kind", sections[-1])
+            if name == "TIMECON":
+                _set(thermostat, name, args)
         elif sections == ["GLOBAL"] and name in {"RUN_TYPE", "PROJECT", "PROJECT_NAME"}:
             _set(values, "RUN_TYPE" if name == "RUN_TYPE" else "PROJECT", args)
         elif sections == ["MOTION", "MD"] and name in {"TIMESTEP", "ENSEMBLE"}:
@@ -83,6 +87,7 @@ def input_evidence(path):
             constraint_sections=sorted(constraints),
             bias_sections=sorted(bias),
             use_plumed=_first(values, "USE_PLUMED"),
+            **({"thermostat": thermostat} if thermostat else {}),
         ),
         declared_dependencies=dependencies,
         output_identity="checked_only_against_available_native_time_and_run_type",
@@ -90,7 +95,7 @@ def input_evidence(path):
 
 
 def _set(values, name, args):
-    if not args or len(args) > (2 if name == "TIMESTEP" else 1):
+    if not args or len(args) > (2 if name in {"TIMESTEP", "TIMECON"} else 1):
         raise ValueError(f"invalid CP2K input {name}")
     prior = values.setdefault(name, args)
     if prior != args:

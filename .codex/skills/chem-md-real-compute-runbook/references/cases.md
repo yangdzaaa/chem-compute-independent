@@ -1,5 +1,29 @@
 # MD 运行案例与历史审阅笔记
 
+```json mcp=md_engine_aimd_run case=local-qe-nvt-prepare
+{
+  "project_root": "/absolute/project",
+  "operation": "prepare",
+  "protocol": {
+    "task": "md", "ensemble": "NVT", "thermostat": "berendsen",
+    "steps": 2, "timestep_fs": 0.5, "temperature_k": 100,
+    "expected_version": "7.6", "method_ref": "qe-berendsen-h2",
+    "geometry": {
+      "symbols": ["H", "H"],
+      "positions_angstrom": [[2.5, 3, 3], [3.45, 3, 3]],
+      "cell_angstrom": [[6, 0, 0], [0, 6, 0], [0, 0, 6]]
+    },
+    "method": {
+      "engine": "qe", "cutoff_ry": 35, "density_cutoff_ry": 280,
+      "kinds": {"H": {"mass_amu": 1.008, "potential": {
+        "path": "H.upf",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }}}
+    }
+  }
+}
+```
+
 ## 本机 CP2K Quickstep 与 Quantum ESPRESSO PWscf
 
 在 `md-engine` 发现 `md_engine_aimd_run` 和完整 schema。用 `prepare` 检查结构及计算协议。素材须位于项目目录内，以 SHA-256 指定基组、CP2K 势文件或每元素的 QE UPF 文件。准备结果中的 `input_text` 可核对固定的 PBE、Γ 点、周期、闭壳层方法和打印设置。单点用 `task="single_point"`，MD 用 `"md"` 并传 `steps`、`timestep_fs` 和 `temperature_k`，固定晶胞优化用 `"optimization"` 和 `steps`。这里的温度用于 NVE 的初始速度。小体系、单线程和最多 20 步用于验收与故障诊断。基组、赝势、截断、电子态及采样适用性须按科研目标核对。
@@ -80,7 +104,11 @@
 
 运行回执将进程退出码、全日志检查和科学资格分别记录。用 `attempt_path` 作分析项目根，把 `inspect_request` 交给 `md_analysis_aimd`。核对输出摘要后，将 `ingest_segment` 放入 `ingest.segments`，以新项目内缓存执行导入。用 `frame` 查力、应力、单位和 SCF 证据。PWscf 重启片段必须带 `qe_xml_path`，因为 stdout 的开头坐标可能仍是旧输入。XML 的 `step` 与 stdout 的能量、力和拉伸为正的规范化应力相互核查。只对已完成力评估的帧做选帧与标注。优化看 `inspection.log.optimization_termination`，并核对末态收敛判据。CP2K BFGS 将优化步的 SCF 和应力与其原生能量行对齐。短 MD 可核验连续性和字段配对，平衡和采样充分性须单独判断。 [CP2K 2025.1 TRAJECTORY](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/TRAJECTORY.html) · [QE Dynamics](https://github.com/QEF/q-e/blob/master/PW/src/dynamics_module.f90)
 
+原生短轨可将 `ensemble="NVT"` 与 `thermostat="csvr"`（CP2K）或 `thermostat="berendsen"`（QE）显式写入协议。CP2K 可声明 `thermostat_tau_fs`，QE 这条输入路径不接受未经核实的控温时间常数。回执会保留目标温度、控温器和检查点状态。NVE 检查点的速度和位置可精确续接。CP2K 只有在原生 restart 中出现完整 CSVR 状态和 `RESTART_AVERAGES` 时才标为恒温器状态可恢复。QE 的本地位置 Verlet 文件没有恒温器内部变量，因此 NVT 续接会拒绝并报告缺证。重新从末态启动是新轨迹，不能拼成精确恒温时间序列。短 NVT 只证明引擎输入和输出配对，不证明热化或系综采样资格。
+
 `inspection.input.sampling_declarations` 和导入后的伴随证据会保留字面约束与偏置声明。CP2K 报告 `CONSTRAINT`、`RESTRAINT`、`METADYN` 和 `USE_PLUMED`。PWscf 报告 `CONSTRAINTS` 卡、固定笛卡尔分量所涉及的原子和离子动力学设置。波函数、电荷和轨迹的恢复验证限本机单 rank 固定胞 NVE；变胞、外部偏置、约束积分器、硬停机和不同二进制须分别验证。自由能与偏置分析仍需时间对齐的观测量和适用的再加权证据。 [QE INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
+
+Blue Moon 返回的 `gradient_definition="constraint_multiplier_with_metric_correction"` 表示窗口梯度包含约束乘子和几何度量修正。它不是普通无约束平均力。返回 `ordinary_mean_force_comparison="not_provided"` 时，只能解释窗口内的约束自由能差，不能声称已与普通平均力交叉验证。每个窗口仍需独立轨迹、SCF、坐标、约束观测量和原子顺序证据。
 
 已知要复算的优化步可用 `static_steps` 精确导出，即使原输出没有物理时间。选择前用 `frame` 核对步号、SCF 和原子顺序，避免把优化帧当作 MD 样本。SCF 证据不足时先改选有证据的步或重新回收源日志。
 
