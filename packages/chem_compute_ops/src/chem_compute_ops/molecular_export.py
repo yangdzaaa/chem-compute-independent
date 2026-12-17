@@ -255,6 +255,8 @@ def molecular_sheets(book, document):
                     "g_iso",
                     "native_links",
                     "g_principal",
+                    "hyperfine_couplings",
+                    "soc",
                     "direction",
                     "g_effective",
                     "microwave_ghz",

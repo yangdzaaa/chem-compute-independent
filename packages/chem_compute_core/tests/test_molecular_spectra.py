@@ -150,6 +150,18 @@ def test_epr_directions():
         magnetic(tutorial.replace("iso= 2.0026213", "iso= 2.1026213"), dict(kind="epr", microwave_ghz=9.5), False)
 
 
+def test_epr_preserves_printed_hyperfine_and_soc_units():
+    from chem_compute_core.molecular_spectra import magnetic
+
+    text = ORCA.replace(
+        " CHEMICAL SHIELDING SUMMARY",
+        " A(iso) = 12.5 MHz\n Spin-orbit coupling constant: 33.0 cm-1\n CHEMICAL SHIELDING SUMMARY",
+    )
+    row = magnetic(text, dict(kind="epr", microwave_ghz=9.5), False)[0]
+    assert row["hyperfine_couplings"] == [{"value": 12.5, "unit": "MHz"}]
+    assert row["soc"] == {"value": 33.0, "unit": "cm-1"}
+
+
 def test_sampling():
     from chem_compute_core.molecular_spectra import batch
     from chem_compute_gaussian.scientific_reader import VERSION, read_scientific

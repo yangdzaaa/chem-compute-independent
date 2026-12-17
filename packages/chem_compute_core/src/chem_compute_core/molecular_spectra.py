@@ -37,6 +37,22 @@ def magnetic(text, s, gaussian):
         if len(matches) != 1 or not finite(freq) or freq <= 0 or num(matches[0]) <= 0:
             raise ValueError("single_printed_g_iso_and_positive_microwave_ghz_required")
         g = num(matches[0])
+        properties = {}
+        couplings = []
+        for match in re.finditer(
+            rf"(?im)^\s*(?:A\(iso\)|Aiso|hyperfine(?: coupling)?(?: constant)?)"
+            rf"\s*(?:\[[^\]]+\])?\s*[:=]?\s*({N})\s*(MHz|mT|T|cm-?1)?\s*$",
+            text,
+        ):
+            couplings.append({"value": num(match[1]), "unit": (match[2] or "MHz")})
+        if couplings:
+            properties["hyperfine_couplings"] = couplings
+        soc = re.search(
+            rf"(?im)^\s*(?:spin[- ]orbit coupling|SOC)\s*(?:constant)?\s*[:=]\s*({N})\s*(cm-?1|MHz)?\s*$",
+            text,
+        )
+        if soc:
+            properties["soc"] = {"value": num(soc[1]), "unit": soc[2] or "cm-1"}
         pattern = rf"(?im)^[ \t]*(?:g\(tot\)|g principal values\s*[:=])\s+({N})\s+({N})\s+({N})"
         tensors = re.findall(pattern, text)
         principal = None
@@ -65,6 +81,7 @@ def magnetic(text, s, gaussian):
                         microwave_ghz=freq,
                         x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * geff),
                         model="principal frame, Zeeman only",
+                        **properties,
                     )
                 )
             return lines
@@ -75,6 +92,7 @@ def magnetic(text, s, gaussian):
                 microwave_ghz=freq,
                 x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * g),
                 model="isotropic resonance without hyperfine",
+                **properties,
             )
         ]
     if (
