@@ -38,6 +38,33 @@ class BayesianSelection(_Record):
     noise_variance: float = Field(default=0.01, ge=1e-5, le=1)
 
 
+class AcquisitionConstraints(_Record):
+    """Hard candidate constraints evaluated before Pareto ranking or GP scoring."""
+
+    max_cost: int | None = Field(default=None, ge=1)
+    min_prediction: float | None = None
+    max_prediction: float | None = None
+    max_tree_std: float | None = Field(default=None, ge=0)
+    require_inside_domain: bool = False
+    allowed_elements: list[str] = Field(default_factory=list, max_length=128)
+    allowed_species: list[str] = Field(default_factory=list, max_length=128)
+    allowed_material_classes: list[str] = Field(default_factory=list, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_bounds(self):
+        if (
+            self.min_prediction is not None
+            and self.max_prediction is not None
+            and self.min_prediction > self.max_prediction
+        ):
+            raise ValueError("acquisition_prediction_constraint_bounds_reversed")
+        for field in ("allowed_elements", "allowed_species", "allowed_material_classes"):
+            values = getattr(self, field)
+            if len(values) != len(set(values)):
+                raise ValueError(f"acquisition_duplicate_constraint_values:{field}")
+        return self
+
+
 class Acquisition(_Record):
     rows: list[AcquisitionRow] = Field(min_length=1)
     count: int = Field(ge=1)
@@ -45,6 +72,9 @@ class Acquisition(_Record):
     cost_unit: str
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
+    constraints: AcquisitionConstraints | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     predicted_at: str | None = None
     selection_mode: Literal["greedy", "pareto", "bayesian"] = Field(
         default="greedy", exclude_if=lambda value: value == "greedy"
@@ -253,7 +283,7 @@ def _bayesian_scores(artifact, options, keys, vectors, costs):
     )
 
 
-def propose(request, predictions, input_links, domain, scale, center, vectors, context):
+def propose(request, predictions, input_links, domain, scale, center, vectors, context, *, outcomes=None):
     import numpy as np
 
     from chem_compute_ml.matrix_regression import candidate_metadata_matches, digest
@@ -277,6 +307,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     seen = {field: set(values) for field, values in artifact["seen"].items()}
     held_out = set(artifact.get("held_out_categories", []))
     category = artifact.get("leave_out_by")
+    constraints = plan.constraints
     by_vector = dict(zip(by_id, vectors, strict=True))
     eligible, unavailable = {}, Counter()
     protected_groups = set()
@@ -307,6 +338,37 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             protected_groups.add(group)
         elif plan.outside == "exclude" and domains[key]["status"] != "inside":
             unavailable["outside_or_unverified"] += 1
+        elif constraints and constraints.max_cost is not None and row.cost > constraints.max_cost:
+            unavailable["constraint_max_cost"] += 1
+        elif constraints and constraints.min_prediction is not None and (
+            by_id[key]["prediction"] < constraints.min_prediction
+        ):
+            unavailable["constraint_min_prediction"] += 1
+        elif constraints and constraints.max_prediction is not None and (
+            by_id[key]["prediction"] > constraints.max_prediction
+        ):
+            unavailable["constraint_max_prediction"] += 1
+        elif constraints and constraints.max_tree_std is not None and (
+            by_id[key].get("tree_std") is None
+            or by_id[key]["tree_std"] > constraints.max_tree_std
+        ):
+            unavailable["constraint_max_tree_std"] += 1
+        elif constraints and constraints.require_inside_domain and domains[key]["status"] != "inside":
+            unavailable["constraint_outside_domain"] += 1
+        elif constraints and constraints.allowed_elements and (
+            row.element not in constraints.allowed_elements
+        ):
+            unavailable["constraint_element"] += 1
+        elif constraints and constraints.allowed_species and (
+            row.species not in constraints.allowed_species
+        ):
+            unavailable["constraint_species"] += 1
+        elif constraints and constraints.allowed_material_classes and (
+            row.material_class not in constraints.allowed_material_classes
+        ):
+            unavailable["constraint_material_class"] += 1
+        elif outcomes is not None and outcomes["excluded"].get(key):
+            unavailable.update(outcomes["excluded"][key])
         else:
             eligible[key] = (group, identity)
     for key, (group, _) in list(eligible.items()):
@@ -325,7 +387,15 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         if len(feasible) != len(eligible):
             unavailable["over_initial_budget"] += len(eligible) - len(feasible)
         eligible = feasible
-    if pareto:
+    if outcomes is not None:
+        objective_values = [outcomes["values"][key] for key in eligible]
+        ranks = _pareto_ranks(list(eligible), objective_values)
+        if plan.front_verification and objective_values:
+            verification = _verify_front(
+                plan.front_verification, objective_values,
+                {i for i, key in enumerate(eligible) if ranks[key] == 0},
+            )
+    elif pareto:
         if "tree_std" in plan.objectives and any(
             by_id[key].get("tree_std") is None for key in eligible
         ):
@@ -350,12 +420,14 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
 
     # Rank by tree disagreement, then favor descriptor distance from the chosen batch.
     has_spread = all(by_id[key].get("tree_std") is not None for key in eligible)
-    if not pareto and not bayesian and not has_spread:
+    if outcomes is None and not pareto and not bayesian and not has_spread:
         raise ValueError("acquisition_requires_ensemble_uncertainty")
     spreads = {key: by_id[key].get("tree_std") or 0.0 for key in eligible}
     maximum = max(spreads.values(), default=0) or 1
     bayes_report = None
-    if bayesian:
+    if outcomes is not None:
+        priorities = dict.fromkeys(eligible, 0.0)
+    elif bayesian:
         priorities, bayes_report = _bayesian_scores(
             artifact, plan.bayesian, list(eligible), by_vector,
             {key: identity["cost"] for key, (_, identity) in eligible.items()},
@@ -366,6 +438,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     remaining = plan.budget
     selected_groups = set()
     novelty = np.zeros(len(indices))
+    chosen_descriptors = set()
 
     def score(key):
         distance = float(novelty[indices[key]])
@@ -377,7 +450,9 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         pool = [
             key
             for key, (group, row) in eligible.items()
-            if group not in selected_groups and row["cost"] <= remaining
+            if group not in selected_groups and row["cost"] <= remaining and (
+                outcomes is None or tuple(by_vector[key]) not in chosen_descriptors
+            )
         ]
         if not pool:
             break
@@ -388,6 +463,8 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             **({"pareto_rank": ranks[key]} if pareto else {}),
         ))
         selected_groups.add(group)
+        if outcomes is not None:
+            chosen_descriptors.add(tuple(by_vector[key]))
         remaining -= identity["cost"]
         if plan.diversity_weight and len(selected) < plan.count:
             distances = np.linalg.norm(normalized - normalized[indices[key]], axis=1)
@@ -416,7 +493,17 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             else "Deterministic budget selection. Inclusion probabilities are unavailable."
         ),
     )
-    if pareto:
+    if outcomes is not None:
+        result.update(
+            method="multiobjective_pareto_v1",
+            selection_mode="pareto",
+            pareto_front_ids=sorted(key for key, rank in ranks.items() if rank == 0),
+            front_verification=verification,
+            excluded_candidate_count=len(plan.rows) - len(eligible),
+            repeated_descriptor_candidates=len(eligible) - len({tuple(by_vector[key]) for key in eligible}),
+            uncertainty_basis="Per-target marginal intervals when supported.",
+        )
+    elif pareto:
         result.update(selection_mode=plan.selection_mode, objectives=plan.objectives,
                       pareto_front_ids=sorted(key for key, rank in ranks.items() if rank == 0))
         if plan.front_verification:
@@ -444,7 +531,7 @@ class AcquisitionFeedback(_Record):
     expected_plan_sha256: str = Field(pattern="^[0-9a-f]{64}$")
     expected_artifact_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     outcomes: list[FeedbackOutcome] = Field(default_factory=list)
-    new_batches: int = Field(default=1, ge=1)
+    new_batches: int = Field(default=1, ge=0)
     previous: AcquisitionFeedback | None = None
 
 
@@ -459,6 +546,7 @@ def bind_feedback(previous, incoming, provenance, raw):
             "pareto_tree_disagreement_and_diversity_v1",
             "pareto_prediction_cost_and_diversity_v1",
             "botorch_log_ei_cost_and_diversity_v1",
+            "multiobjective_pareto_v1",
         )
         or digest(plan) != feedback.expected_plan_sha256
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256
@@ -476,9 +564,11 @@ def bind_feedback(previous, incoming, provenance, raw):
         raise ValueError("acquisition_artifact_version_mismatch")
     selected = {r["sample_id"]: r for r in plan["selected"]}
     ids = [r["sample_id"] for r in incoming]
-    if not ids or len(ids) != len(set(ids)) or not set(ids) <= selected.keys():
+    if len(ids) != len(set(ids)) or not set(ids) <= selected.keys():
         raise ValueError("acquisition_feedback_sample_mismatch")
     outcomes = {row.sample_id: row for row in feedback.outcomes}
+    if not ids and not outcomes:
+        raise ValueError("acquisition_feedback_requires_labels_or_outcomes")
     if len(outcomes) != len(feedback.outcomes) or not outcomes.keys() <= selected.keys():
         raise ValueError("acquisition_feedback_outcome_identity_mismatch")
     for key, outcome in outcomes.items():
@@ -519,5 +609,9 @@ def bind_feedback(previous, incoming, provenance, raw):
         pending=sorted(selected.keys() - set(ids) - failed.keys()),
         failed=failed,
         running=sorted(key for key, row in outcomes.items() if row.status == "running"),
+        statuses={
+            key: outcome.status for key, outcome in sorted(outcomes.items())
+        },
+        completed=sorted(ids),
         holdout_reused=bool(model.coverage),
     )

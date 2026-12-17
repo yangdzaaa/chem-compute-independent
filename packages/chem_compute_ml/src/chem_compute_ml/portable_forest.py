@@ -473,7 +473,7 @@ def _qualify_intervals(request, predictions, domains, metadata, provenance, cali
         }
 
 
-def _predict(request, *, bind_pool):
+def _predict(request, *, bind_pool, prepared_matrix=None):
     import numpy as np
 
     artifact = request.artifact
@@ -524,7 +524,9 @@ def _predict(request, *, bind_pool):
             request.datasets if request.datasets is not None else [request.dataset] * len(matrices)
         )
         for matrix, data in zip(matrices, datasets, strict=True):
-            features, spec, vectors = electronic_features(matrix, data)
+            features, spec, vectors = (
+                prepared_matrix if prepared_matrix is not None else electronic_features(matrix, data)
+            )
             if artifact["features"] != features or artifact["matrix_spec"] != spec:
                 raise ValueError("preprocessing_mismatch")
             ids.extend(matrix.samples)

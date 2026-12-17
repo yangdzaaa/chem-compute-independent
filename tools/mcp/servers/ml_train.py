@@ -36,6 +36,12 @@ from chem_compute_ml.mlp_workflow import (
     inspect_mlp_workflow,
     run_mlp_workflow,
 )
+from chem_compute_ml.multiobjective_regression import (
+    MultiobjectiveFit,
+    MultiobjectivePredict,
+    fit_multiobjective,
+    predict_multiobjective,
+)
 from chem_compute_ml.portable_forest import PredictGrouped, predict
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationRequest,
@@ -245,6 +251,9 @@ def tools() -> list[ToolSpec]:
                 " For acquisition.selection_mode=bayesian set acquisition.bayesian.direction. The artifact must opt in via export_bayesian_reference, which includes train-only descriptors and labels for representative groups."
                 " For a subsequent fit supply feedback with the selected plan, its trusted digest,"
                 " and new labelled additional_batches. Preserve the original split and request."
+                " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
+                " predict_multiobjective_v1 scores one common pool and ranks target objectives with explicit thresholds, costs and optional supported interval endpoints. "
+                " Verify the Pareto front with BoTorch or Optuna and resume feedback using its plan digest. "
                 " compact=true omits individual predictions in screening and acquisition summaries."
             ),
             input_schema=_evaluation_schema(),
@@ -383,7 +392,10 @@ def _evaluation_schema() -> JsonDict:
     schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
     props = schema["properties"]
     variants = [props["request"]]
-    for model in (GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation):
+    for model in (
+        GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation,
+        MultiobjectiveFit, MultiobjectivePredict,
+    ):
         regression = _dataset_schema("request", model)
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])
@@ -575,6 +587,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "matrix_regression_v1",
             "predict_grouped_v1",
             "feature_explanation_v1",
+            "multiobjective_matrix_v1",
+            "predict_multiobjective_v1",
         ):
             if scope is not None:
                 raise ValueError("inline_regression_does_not_read_artifacts")
@@ -594,7 +608,14 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         prediction_executed=True,
                         independent_validation=False,
                     )
-                if operation == "matrix_regression_v1":
+                if operation == "predict_multiobjective_v1":
+                    return _preview_result(
+                        operation, mode, receipt=predict_multiobjective(raw),
+                        prediction_executed=True, independent_validation=False,
+                    )
+                if operation == "multiobjective_matrix_v1":
+                    receipt = fit_multiobjective(raw)
+                elif operation == "matrix_regression_v1":
                     batch, matrix = convert(raw)
                     receipt = dict(
                         grouped_regression(batch, matrix_spec=matrix["spec"]), matrix=matrix

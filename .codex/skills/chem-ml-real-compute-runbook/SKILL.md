@@ -832,6 +832,50 @@ Check the live schema for each operation. A source checkout can support options 
 
 - Set `acquisition.selection_mode="pareto"` with at least two explicit directions in `acquisition.objectives` from `prediction`, `tree_std` and `cost`. The local selector ranks non-dominated fronts in the feasible candidate pool of up to 10,000 records. It protects holdouts, applies the chosen support filter and picks one candidate per connected group within budget. It returns the initial front and each selected row's rank. With up to 512 rows, opt into `front_verification="botorch"` or `"optuna"` to recompute the initial front. If the optional verifier is unavailable, retry without verification or use the other installed verifier. Tree spread is a heuristic. The returned plan can be reused for label feedback.
 
+- Use `multiobjective_matrix_v1` for two to four measured responses, such as an energy and a charge transfer. Supply a `targets` list of matrix regression requests with distinct target names. For the initial fit, keep the same descriptors, sample identities, split and holdout axis in all targets. GroupKFold requires equal ordered rows across targets. Use a common `leave_out_by` axis for staggered label arrival so the same category remains held out even when target membership differs. Each target retains its own label method, reference, unit and residual calibration. Declare `blind_objectives` with each target's direction to compare the predicted and measured point fronts on the shared test pool. Inspect the independent group count, precision and recall alongside the training-median baseline.
+
+```json mcp=ml_train_evaluate_predictions case=multiobjective-fit
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "multiobjective_matrix_v1",
+    "targets": [],
+    "blind_objectives": {"energy": "minimize", "charge_transfer": "maximize"}
+  }
+}
+```
+
+- Use `predict_multiobjective_v1` with the returned bundle and its independently retained SHA-256. Replace the empty matrix and rows in the example. The selection applies thresholds in each target's native unit, then ranks eligible responses by Pareto dominance. `score="conservative"` uses the upper bound for minimization and the lower bound for maximization. For a threshold the whole interval must satisfy the bound. Supply that target's per-ID `interval_contexts` and check excluded counts for unsupported domains, reference mismatches and missing intervals. Per-target coverage is marginal. The BoTorch comparison verifies membership of the deterministic front. The declared cost covers the candidate's evaluation package. Selection uses these costs, descriptor diversity and at most one candidate per connected group or exact descriptor vector. [BoTorch Pareto utilities](https://botorch.readthedocs.io/en/stable/utils.html#module-botorch.utils.multi_objective.pareto)
+
+```json mcp=ml_train_evaluate_predictions case=multiobjective-selection
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "predict_multiobjective_v1",
+    "bundle": {},
+    "expected_bundle_sha256": "<retained bundle SHA-256>",
+    "feature_matrix": {},
+    "selection": {
+      "rows": [],
+      "count": 2,
+      "budget": 4,
+      "cost_unit": "core-hour",
+      "diversity_weight": 0.2,
+      "outside": "explore",
+      "front_verification": "botorch",
+      "objectives": {
+        "energy": {"direction": "minimize"},
+        "charge_transfer": {"direction": "maximize", "minimum": 0.1}
+      }
+    }
+  }
+}
+```
+
+- For partial feedback, pass `feedback.plan`, `feedback.expected_plan_sha256` and a per-target `new_batches` count plus any `outcomes`. Append only completed labels with matching source and candidate identities in that target's `additional_batches`. Use a zero count and failed or pending statuses for targets awaiting labels. Replay cumulative results from the original round when a delayed label arrives. Use `feedback.previous` when moving to a later plan. The original calibration and test groups remain frozen. Use `compact=false` with `page_offset`, `page_size` and the retained `expected_plan_sha256` to inspect candidate diagnostics. With `cache_policy="use"`, these pages reuse model evaluations within the active server process.
+
+- The single-target route also accepts `acquisition.constraints` for cost, target bounds, tree spread, descriptor support and chemistry categories. A tree-spread constraint requires an ensemble spread for each eligible candidate. A feedback request with `new_batches=0` can record failed, running or pending outcomes before any labels arrive.
+
 - For a Bayesian budget, fit an identity-bound matrix with `export_model=true` and `export_bayesian_reference=true`. The artifact then contains one representative descriptor and its observed label per connected training group, from 4 to 256 groups. Keep it within the training data's sharing scope. The fixed RBF Gaussian process uses standardized labels and explicit length scale and noise variance. BoTorch computes single-candidate log expected improvement. Selection applies cost, group protections and descriptor diversity without updating the posterior mid-batch. Use the existing feedback plan to add verified labels and fit the next round. The GP score is a prioritization heuristic and supplies no empirical interval coverage. If BoTorch or its training reference is unavailable, select an explicit Pareto plan using prediction and cost.
 
 ```json mcp=ml_train_evaluate_predictions case=bayesian-acquisition

@@ -650,7 +650,7 @@ def convert(raw, *, partial_from=None, partial_labels=False):
         previous, prior_info = convert(
             {
                 **request,
-                "additional_batches": batches[: -feedback.new_batches],
+                "additional_batches": batches[: len(batches) - feedback.new_batches],
                 "feedback": raw["feedback"].get("previous"),
             }
         )

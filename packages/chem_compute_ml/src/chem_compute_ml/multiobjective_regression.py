@@ -1,0 +1,383 @@
+"""Train and acquire material candidates with several measured responses."""
+
+from collections import Counter
+from types import SimpleNamespace
+from typing import ClassVar, Literal
+
+from pydantic import Field, model_validator
+
+from chem_compute_ml.grouped_regression import (
+    GroupedRegression,
+    _check_groups,
+    _Record,
+    grouped_regression,
+    timestamp,
+)
+from chem_compute_ml.matrix_regression import (
+    DescriptorMatrix,
+    MatrixRegression,
+    convert,
+    digest,
+    electronic_features,
+)
+from chem_compute_ml.portable_forest import IntervalContext, PredictGrouped, _predict
+from chem_compute_ml.regression_acquisition import (
+    AcquisitionConstraints,
+    AcquisitionRow,
+    FeedbackOutcome,
+    _pareto_ranks,
+    propose,
+)
+from chem_compute_ml.regression_cache import RegressionCache
+from chem_compute_ml.split_calibration import components
+
+_IDENTITY = (
+    "sample_id", "source_sha256", "task_id", "values", "material_id", "parent_id",
+    "rotation_group", "split", "element", "species", "material_class",
+)
+_HASH = r"^[a-f0-9]{64}$"
+_CACHE = RegressionCache()
+
+
+class MultiobjectiveFeedback(_Record):
+    plan: dict
+    expected_plan_sha256: str = Field(pattern=_HASH)
+    outcomes: dict[str, list[FeedbackOutcome]] = Field(default_factory=dict)
+    new_batches: dict[str, int] = Field(default_factory=dict)
+    previous: "MultiobjectiveFeedback | None" = None
+
+
+class MultiobjectiveFit(_Record):
+    operation: Literal["multiobjective_matrix_v1"]
+    targets: list[MatrixRegression] = Field(min_length=2, max_length=4)
+    feedback: MultiobjectiveFeedback | None = None
+    detail: bool = False
+    blind_objectives: dict[str, Literal["minimize", "maximize"]] = Field(default_factory=dict)
+
+
+class Objective(_Record):
+    direction: Literal["minimize", "maximize"]
+    score: Literal["point", "conservative"] = "point"
+    minimum: float | None = None
+    maximum: float | None = None
+
+    @model_validator(mode="after")
+    def ordered_bounds(self):
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("multiobjective_reversed_bounds")
+        return self
+
+
+class MultiobjectiveSelection(_Record):
+    rows: list[AcquisitionRow] = Field(min_length=1, max_length=10000)
+    count: int = Field(ge=1, le=128)
+    budget: int = Field(ge=1)
+    cost_unit: str
+    diversity_weight: float = Field(ge=0, le=1)
+    outside: Literal["explore", "exclude"]
+    predicted_at: str | None = None
+    max_cost: int | None = Field(default=None, ge=1)
+    include_cost_in_front: bool = False
+    front_verification: Literal["botorch", "optuna"] | None = None
+    objectives: dict[str, Objective]
+
+    @model_validator(mode="after")
+    def check_limits(self):
+        if self.front_verification and len(self.rows) > 512:
+            raise ValueError("acquisition_external_front_maximum_512_rows")
+        if self.include_cost_in_front and any(row.cost > 2**53 for row in self.rows):
+            raise ValueError("acquisition_pareto_cost_exceeds_exact_float_range")
+        return self
+
+    @property
+    def constraints(self):
+        return AcquisitionConstraints(max_cost=self.max_cost) if self.max_cost is not None else None
+
+    selection_mode: ClassVar[str] = "pareto"
+    bayesian: ClassVar[None] = None
+
+
+class MultiobjectivePredict(_Record):
+    operation: Literal["predict_multiobjective_v1"]
+    bundle: dict
+    expected_bundle_sha256: str = Field(pattern=_HASH)
+    feature_matrix: DescriptorMatrix
+    dataset: dict | None = None
+    selection: MultiobjectiveSelection
+    interval_contexts: dict[str, dict[str, IntervalContext]] = Field(default_factory=dict)
+    page_offset: int = Field(default=0, ge=0)
+    page_size: int = Field(default=64, ge=1, le=512)
+    expected_plan_sha256: str | None = Field(default=None, pattern=_HASH)
+    compact: bool = True
+    cache_policy: Literal["bypass", "use", "refresh", "discard"] = "bypass"
+
+
+def _identity(rows):
+    return {row.sample_id: {key: getattr(row, key) for key in _IDENTITY} for row in rows}
+
+
+def _objective_feedback(feedback, names):
+    plan = {key: value for key, value in feedback.plan.items() if key != "plan_sha256"}
+    if (
+        plan.get("method") != "multiobjective_pareto_v1"
+        or digest(plan) != feedback.expected_plan_sha256
+        or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256
+        or set(plan.get("targets", {})) != names
+        or set(feedback.outcomes) - names
+        or set(feedback.new_batches) - names
+    ):
+        raise ValueError("multiobjective_feedback_plan_mismatch")
+    selected_ids = {row["sample_id"] for row in plan["selected"]}
+    projected = {}
+    previous = _objective_feedback(feedback.previous, names) if feedback.previous else {}
+    for key in sorted(names):
+        proof = plan["targets"][key]
+        batch_count = feedback.new_batches.get(key, 0)
+        target_outcomes = feedback.outcomes.get(key, [])
+        if batch_count < 0 or len(target_outcomes) > len(selected_ids):
+            raise ValueError(f"multiobjective_invalid_target_feedback:{key}")
+        target_plan = dict(
+            method=plan["method"], parameters={"predicted_at": plan["parameters"]["predicted_at"]},
+            selected=plan["selected"], **proof,
+        )
+        checksum = digest(target_plan)
+        projected[key] = dict(
+            plan=target_plan | {"plan_sha256": checksum}, expected_plan_sha256=checksum,
+            expected_artifact_sha256=proof["artifact_sha256"],
+            outcomes=[row.model_dump() for row in target_outcomes],
+            new_batches=batch_count,
+            previous=previous.get(key),
+        )
+    return projected
+
+
+def fit_multiobjective(raw):
+    request = MultiobjectiveFit.model_validate(raw)
+    names = {item.target.name for item in request.targets}
+    if len({name.casefold() for name in names}) != len(request.targets):
+        raise ValueError("multiobjective_duplicate_target")
+    if request.blind_objectives and request.blind_objectives.keys() != names:
+        raise ValueError("multiobjective_blind_requires_all_directions")
+    projected = _objective_feedback(request.feedback, names) if request.feedback else {}
+    inputs, membership, protected = {}, {}, None
+    configuration = None
+    for item, original in zip(request.targets, raw["targets"], strict=True):
+        key = item.target.name
+        if item.feedback and request.feedback:
+            raise ValueError("multiobjective_conflicting_feedback")
+        # Matrix fingerprints bind exact upstream JSON, including explicit nulls.
+        payload = dict(original, export_model=True)
+        target_feedback = projected.get(key)
+        if target_feedback:
+            if not target_feedback["new_batches"] and not target_feedback["outcomes"]:
+                raise ValueError(f"multiobjective_feedback_missing_target_status:{key}")
+            # The existing binding checks matrix values, identity, split and label timing.
+            payload["feedback"] = target_feedback
+        batch_raw, matrix = convert(payload)
+        batch = GroupedRegression.model_validate(batch_raw)
+        if not matrix["spec"].get("compatibility_policy") or any(
+            not (row.task_id and row.source_sha256 and row.rotation_group) for row in batch.rows
+        ):
+            raise ValueError(f"multiobjective_missing_matrix_identity:{key}")
+        identity = _identity(batch.rows)
+        held = {sample: row for sample, row in identity.items() if row["split"] in ("calibration", "test")}
+        current = (matrix["spec"], batch.leave_out_by, batch.folds, batch.coverage is not None)
+        if configuration is not None and (current != configuration or held != protected):
+            raise ValueError(f"multiobjective_incompatible_holdout_or_descriptors:{key}")
+        configuration, protected = current, held
+        if not request.feedback and membership and membership != identity:
+            raise ValueError(f"multiobjective_initial_labels_must_align:{key}")
+        if membership and batch.leave_out_by is None and list(membership) != list(identity):
+            raise ValueError(f"multiobjective_group_kfold_requires_same_order_and_membership:{key}")
+        for sample, row in identity.items():
+            if membership.setdefault(sample, row) != row:
+                raise ValueError(f"multiobjective_shared_sample_identity_mismatch:{sample}")
+        inputs[key] = (batch_raw, matrix, len(identity))
+    shared = [SimpleNamespace(**row) for row in membership.values()]
+    _check_groups(shared, configuration[1])
+    components(shared)
+
+    summary, models, blind = {}, {}, {}
+    for key, (batch, matrix, count) in inputs.items():
+        receipt = grouped_regression(
+            batch, matrix_spec=matrix["spec"], include_test_predictions=bool(request.blind_objectives),
+        )
+        if request.blind_objectives:
+            blind[key] = {row["sample_id"]: row for row in receipt.get("test_predictions", [])}
+        models[key] = dict(artifact=receipt["artifact"], sha256=receipt["artifact_sha256"])
+        summary[key] = {
+            field: receipt[field] for field in ("metrics", "baseline", "test_metrics", "test_strata", "symbolic")
+            if field in receipt
+        } | dict(unit=receipt["request"]["target"]["unit"], labelled=count, missing=len(membership) - count)
+        if request.detail:
+            summary[key]["folds"] = receipt["folds"]
+            summary[key]["calibration"] = receipt.get("calibration")
+        if "feedback" in matrix:
+            summary[key]["feedback"] = matrix["feedback"]
+    bundle = dict(
+        schema="chem.ml.multiobjective.v1", models=models,
+        membership_sha256=digest(membership), holdout_sha256=digest(protected),
+    )
+    result = dict(bundle=bundle, bundle_sha256=digest(bundle), targets=summary)
+    if request.blind_objectives:
+        result["blind_front"] = _blind_front(request.blind_objectives, blind, shared)
+    return result
+
+
+def _blind_front(directions, predictions, rows):
+    test = [row for row in rows if row.split == "test"]
+    identities = [row.sample_id for row in test]
+    group_count = len(set(components(test)))
+    if group_count < 2:
+        return dict(status="insufficient_blind_groups", rows=len(test), groups=group_count)
+    if any(set(identities) != by_id.keys() for by_id in predictions.values()):
+        raise ValueError("multiobjective_blind_prediction_identity_mismatch")
+    fronts = {}
+    for field in ("prediction", "baseline_prediction", "label"):
+        values = [
+            [predictions[key][sample][field] * (1 if direction == "minimize" else -1)
+             for key, direction in directions.items()]
+            for sample in identities
+        ]
+        ranks = _pareto_ranks(identities, values)
+        fronts[field] = {sample for sample, rank in ranks.items() if rank == 0}
+    reference = fronts["label"]
+    return dict(
+        status="descriptive", rows=len(test), groups=group_count, objectives=directions,
+        measured_front=sorted(reference), predicted_front=sorted(fronts["prediction"]),
+        baseline_front=sorted(fronts["baseline_prediction"]),
+        recall=len(fronts["prediction"] & reference) / len(reference),
+        precision=len(fronts["prediction"] & reference) / len(fronts["prediction"]),
+        baseline_recall=len(fronts["baseline_prediction"] & reference) / len(reference),
+        baseline_precision=len(fronts["baseline_prediction"] & reference) / len(fronts["baseline_prediction"]),
+        scope="Point Pareto front on the supplied independent test pool. The median baseline ties all rows.",
+    )
+
+
+def _objective_values(objectives, scored):
+    values, excluded = {}, {}
+    for sample, predictions in scored.items():
+        values[sample], excluded[sample] = [], []
+        for name, options in objectives.items():
+            row = predictions[name]
+            lower, upper = row.get("lower"), row.get("upper")
+            if options.score == "conservative" and (lower is None or upper is None):
+                excluded[sample].append(f"{name}:interval_unavailable")
+                continue
+            low = lower if options.score == "conservative" else row["prediction"]
+            high = upper if options.score == "conservative" else row["prediction"]
+            if options.minimum is not None and low < options.minimum:
+                excluded[sample].append(f"{name}:below_minimum")
+            if options.maximum is not None and high > options.maximum:
+                excluded[sample].append(f"{name}:above_maximum")
+            values[sample].append(high if options.direction == "minimize" else -low)
+    return values, excluded
+
+
+def _predict_pool(request):
+    import numpy as np
+
+    if request.bundle.get("schema") != "chem.ml.multiobjective.v1":
+        raise ValueError("multiobjective_bundle_schema_mismatch")
+    models, selection = request.bundle["models"], request.selection
+    if (
+        not 2 <= len(models) <= 4 or models.keys() != selection.objectives.keys()
+        or request.interval_contexts.keys() - models.keys()
+    ):
+        raise ValueError("multiobjective_unknown_or_missing_objective")
+    features, spec, vectors = electronic_features(request.feature_matrix, request.dataset)
+    ids = list(request.feature_matrix.samples)
+    if len(selection.rows) != len(ids) or {row.sample_id for row in selection.rows} != set(ids):
+        raise ValueError("acquisition_candidate_set_mismatch")
+    metadata = request.dataset["sample_metadata"] if request.dataset is not None else {}
+    scored = {key: {} for key in ids}
+    proofs, sources, seen, held = {}, {}, {}, set()
+    domains = {}
+    for key in sorted(models):
+        item = models[key]
+        artifact = item["artifact"]
+        if artifact["target"]["name"] != key or artifact["features"] != features or artifact["matrix_spec"] != spec:
+            raise ValueError(f"multiobjective_artifact_target_or_descriptors_mismatch:{key}")
+        category = artifact["leave_out_by"]
+        if sources and category != sources["leave_out_by"]:
+            raise ValueError("multiobjective_artifact_holdout_axis_mismatch")
+        held.update(artifact["held_out_categories"])
+        for field, identifiers in artifact["seen"].items():
+            seen.setdefault(field, set()).update(identifiers)
+        sources = artifact
+        if digest(artifact) != item["sha256"]:
+            raise ValueError(f"multiobjective_artifact_digest_mismatch:{key}")
+        model_request = PredictGrouped(
+            operation="predict_grouped_v1", artifact=artifact, expected_sha256=item["sha256"],
+            feature_matrix=request.feature_matrix, dataset=request.dataset, interval_policy="supported_only",
+            interval_contexts=request.interval_contexts.get(key, {}),
+        )
+        result = _predict(model_request, bind_pool=False, prepared_matrix=(features, spec, vectors))
+        if not artifact["identity_bound"]:
+            raise ValueError(f"multiobjective_missing_matrix_identity:{key}")
+        cutoff = artifact["dataset_version"]["training_and_calibration_latest"]
+        if selection.predicted_at is not None and (
+            cutoff is None or timestamp(selection.predicted_at) < timestamp(cutoff)
+        ):
+            raise ValueError(f"acquisition_prediction_predates_training_or_calibration:{key}")
+        proofs[key] = dict(
+            artifact_sha256=item["sha256"], parent_request_sha256=artifact["request_sha256"],
+            dataset_sha256=artifact["dataset_version"]["sha256"],
+        )
+        for row in result["predictions"]:
+            scored[row["sample_id"]][key] = row
+        for row in result["domain"]:
+            sample = row["sample_id"]
+            if sample not in domains or row["status"] != "inside":
+                domains[sample] = row
+    scores, excluded = _objective_values(dict(sorted(selection.objectives.items())), scored)
+    if selection.include_cost_in_front:
+        for row in selection.rows:
+            scores[row.sample_id].append(row.cost)
+    domain_spec = sources["feature_domain"]
+    template = sources | {"seen": seen, "held_out_categories": sorted(held)}
+    plan = propose(
+        SimpleNamespace(acquisition=selection, artifact=template, expected_sha256=request.expected_bundle_sha256),
+        [{"sample_id": sample} for sample in ids], result["input_links"], list(domains.values()),
+        np.asarray(domain_spec["scale"]), np.asarray(domain_spec["center"]), np.asarray(vectors), metadata,
+        outcomes={"values": scores, "excluded": excluded},
+    )
+    plan.pop("plan_sha256")
+    plan["targets"] = proofs
+    plan["units"] = {key: model["artifact"]["target"]["unit"] for key, model in models.items()}
+    plan["selection_shortfall"] = selection.count - len(plan["selected"])
+    chosen = {row["sample_id"] for row in plan["selected"]}
+    plan["selected_predictions"] = {key: value for key, value in scored.items() if key in chosen}
+    plan["candidate_analysis_sha256"] = digest([ids, scored, excluded])
+    plan["plan_sha256"] = digest(plan)
+    return dict(plan=plan, ids=ids, scored=scored, excluded=excluded)
+
+
+def predict_multiobjective(raw):
+    request = MultiobjectivePredict.model_validate(raw)
+    if digest(request.bundle) != request.expected_bundle_sha256:
+        raise ValueError("multiobjective_bundle_digest_mismatch")
+    if request.cache_policy == "bypass":
+        analysis = _predict_pool(request)
+        status = None
+    else:
+        view = {"bundle", "page_offset", "page_size", "expected_plan_sha256", "compact", "cache_policy"}
+        key = digest({name: value for name, value in raw.items() if name not in view})
+        analysis, _, status = _CACHE.resolve(key, lambda: _predict_pool(request), request.cache_policy)
+    plan, ids, scored, excluded = (analysis[name] for name in ("plan", "ids", "scored", "excluded"))
+    if request.expected_plan_sha256 and request.expected_plan_sha256 != plan["plan_sha256"]:
+        raise ValueError("multiobjective_prediction_plan_mismatch")
+    response = dict(plan=plan, candidate_count=len(ids))
+    if status is not None:
+        response["cache_status"] = status
+    if not request.compact:
+        start, end = request.page_offset, request.page_offset + request.page_size
+        if start >= len(ids):
+            raise ValueError("multiobjective_page_offset_out_of_range")
+        reasons = Counter(reason for errors in excluded.values() for reason in errors)
+        response.update(
+            candidates=[dict(sample_id=key, predictions=scored[key], diagnostics=excluded[key]) for key in ids[start:end]],
+            page=dict(offset=start, next_offset=end if end < len(ids) else None),
+            constraint_diagnostics=dict(reasons),
+        )
+    return response
