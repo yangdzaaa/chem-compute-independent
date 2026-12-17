@@ -22,8 +22,10 @@ def _xml(atoms, forces):
                 + "</crystal>" + vectors("positions", atoms.get_scaled_positions()) + "</structure>")
 
     species = atoms.get_chemical_symbols()
-    types = "".join(f"<rc><c>1</c><c>{s}</c><c>1</c><c>1</c><c>PAW_PBE {s}</c></rc>" for s in species)
-    symbols = "".join(f"<rc><c>{s}</c><c>{i}</c></rc>" for i, s in enumerate(species, 1))
+    species_types = list(dict.fromkeys(species))
+    types = "".join(f"<rc><c>{species.count(s)}</c><c>{s}</c><c>1</c><c>1</c><c>PAW_PBE {s}</c></rc>"
+                    for s in species_types)
+    symbols = "".join(f"<rc><c>{s}</c><c>{species_types.index(s) + 1}</c></rc>" for s in species)
     energy = "<energy>" + "".join(
         f'<i name="{name}">-10</i>' for name in ("e_0_energy", "e_fr_energy", "e_wo_entrp")
     ) + "</energy>"
@@ -42,37 +44,82 @@ def _xml(atoms, forces):
     )
 
 
-def _write_point(root, point, forces_sign=1):
+def _write_point(root, point, forces_sign=1, *, reference=None):
     directory = root / point["id"]
     directory.mkdir(exist_ok=True)
     for name in ("POSCAR", "CONTCAR"):
         (directory / name).write_text(point["poscar"])
     atoms = read_vasp(StringIO(point["poscar"]))
     coordinates = atoms.get_scaled_positions()
-    delta = coordinates - [[0, 0, 0], [.5, .5, .5]]
+    equilibrium = [[0, 0, 0], [.5, .5, .5]] if reference is None else reference
+    delta = coordinates - equilibrium
     displacement = (delta - np.rint(delta)) @ atoms.cell
-    difference = displacement[0] - displacement[1]
-    forces = forces_sign * np.array([-difference, difference])
+    na = np.flatnonzero(atoms.numbers == 11)
+    cl = np.flatnonzero(atoms.numbers == 17)
+    difference = displacement[na] - displacement[cl]
+    forces = np.zeros_like(displacement)
+    forces[na], forces[cl] = -forces_sign * difference, forces_sign * difference
+    if len(atoms) == 4:
+        # Spring copies in adjacent cells to give FC2 a dispersive branch.
+        for indices in (na, cl):
+            first, second = indices
+            spring = 0.3 * (displacement[first] - displacement[second])
+            forces[first] -= spring
+            forces[second] += spring
+    if reference is not None:
+        forces += [0.001, -0.002, 0.002]
     (directory / "INCAR").write_text("NSW=0;IBRION=-1;ENCUT=400\n")
     (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n")
     (directory / "POTCAR").write_text("fixture potentials\n")
     (directory / "OUTCAR").write_text("vasp.6.test\nGeneral timing and accounting informations\n")
     (directory / "vasprun.xml").write_text(_xml(atoms, forces))
+    return forces
 
 
-@pytest.mark.parametrize("transport", [False, True])
-def test_native_force_series_stdio(tmp_path, monkeypatch, transport):
+def _direct_lbte(root, spec, harmonic_forces, transport_forces):
+    from phono3py import Phono3py
+    from phonopy import Phonopy
+    from phonopy.interface.vasp import read_vasp as phonopy_read_vasp
+
+    cell = phonopy_read_vasp(root / "POSCAR")
+    cell.masses = spec["masses_amu"]
+    harmonic = Phonopy(cell, spec["harmonic_supercell_matrix"], primitive_matrix=np.eye(3), calculator="vasp")
+    harmonic.generate_displacements(distance=spec["displacement_angstrom"], is_plusminus="auto")
+    harmonic.produce_force_constants(harmonic_forces, show_drift=False)
+    harmonic.symmetrize_force_constants(show_drift=False)
+    engine = Phono3py(cell, spec["supercell_matrix"], primitive_matrix=np.eye(3), calculator="vasp",
+                      phonon_supercell_matrix=spec["harmonic_supercell_matrix"],
+                      cutoff_frequency=spec["rta"]["cutoff_frequency_thz"])
+    engine.generate_displacements(distance=spec["displacement_angstrom"], is_plusminus=True)
+    engine.forces = transport_forces
+    engine.produce_fc3(symmetrize_fc3r=True)
+    engine.fc2 = harmonic.force_constants
+    engine.mesh_numbers = spec["mesh"]
+    engine.sigmas = [spec["rta"]["sigma_thz"]]
+    engine.init_phph_interaction()
+    engine.run_thermal_conductivity(is_LBTE=True, temperatures=spec["rta"]["temperatures_k"],
+                                    boundary_mfp=spec["rta"]["boundary_mfp_micrometre"])
+    return engine.thermal_conductivity.kappa[0]
+
+
+@pytest.mark.parametrize("method", ["harmonic", "rta", "lbte"])
+def test_native_force_series_stdio(tmp_path, monkeypatch, method, record_property):
+    transport = method != "harmonic"
     if transport:
         pytest.importorskip("phono3py")
     repo = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(repo / "packages/chem_compute_core/tests"))
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
-    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="phonon_native_force_series")
+    case = "phonon_native_separate_cells" if method == "lbte" else "phonon_native_force_series"
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case=case)
     example["arguments"]["workdir"] = str(tmp_path)
     spec = example["arguments"]["native_force_series"]
     if not transport:
         spec.pop("rta")
+    if method == "lbte":
+        spec["mesh"] = [3, 3, 3]
+        spec["rta"].update(boundary_mfp_micrometre=.01, comparison_meshes=[[4, 4, 4]])
     spec["masses_amu"] = [20, 40]
     (tmp_path / "POSCAR").write_text("CsCl geometry\n1\n4 0 0\n0 4 0\n0 0 4\nNa Cl\n1 1\nDirect\n0 0 0\n.5 .5 .5\n")
     evidence = tmp_path / "evidence"
@@ -99,6 +146,101 @@ def test_native_force_series_stdio(tmp_path, monkeypatch, transport):
         assert plan["status"] == "planned", plan
         spec.update(operation="solve", plan_sha256=plan["plan_sha256"])
         spec["reuse_observations"] = True
+        if method == "lbte":
+            def write_series(points):
+                ref = read_vasp(StringIO(points[-1]["poscar"])).get_scaled_positions()
+                forces = np.array([_write_point(tmp_path, point, reference=ref) for point in points])
+                return forces[:-1] - forces[-1]
+
+            harmonic_forces = write_series(plan["harmonic_points"])
+            partial = run()
+            assert partial["status"] == "incomplete", partial
+            assert partial["harmonic"]["thermal_status"] == "review"
+            missing = partial["retry_points"][plan["points"][0]["id"]]["input_bundle_arguments"]
+            assert missing["poscar_content"] == plan["points"][0]["poscar"]
+            assert missing["incar_overrides"] == {"NSW": 0, "IBRION": -1}
+            transport_forces = write_series(plan["points"])
+            solved = run()
+            assert solved["status"] == "review", (solved.get("reason"), solved.get("transport_reason"),
+                                                    solved.get("transport_mesh_comparison"))
+            assert solved["harmonic_residual_forces"]["max_atom_force_ev_per_angstrom"] == pytest.approx(.003)
+            assert solved["residual_forces"]["max_atom_force_ev_per_angstrom"] == pytest.approx(.003)
+            assert solved["harmonic_force_replay"]["reviewed_artifact_size_bytes"] == 0
+            assert solved["force_replay"]["reviewed_artifact_size_bytes"] > 0
+            spacings = solved["electronic_mesh_spacing_inv_angstrom_by_series"]
+            assert spacings["fc2"] != spacings["fc3"]
+            assert spacings["fc3"] == pytest.approx([np.pi / 2] * 3)
+            record_property("lbte_cold_source_size_bytes", solved["force_replay"]["reviewed_artifact_size_bytes"])
+            assert solved["harmonic"]["fc2_shape"] == [4, 4, 3, 3]
+            assert solved["fc3_shape"] == [2, 2, 2, 3, 3, 3]
+            path, = solved["harmonic"]["dispersion"]["segments"]
+            assert path["distance_inv_angstrom"] == pytest.approx([0, np.pi/8, np.pi/4])
+            assert path["qpoints_reduced"] == [[0, 0, 0], [.25, 0, 0], [.5, 0, 0]]
+            lbte = solved["lbte"]
+            assert lbte["temperature_k"] == [300, 600]
+            comparison = solved["transport_mesh_comparison"]["rows"][0]
+            assert np.isfinite(comparison["max_tensor_spectral_difference_w_m_k"])
+            assert comparison["within_tolerance"] == (
+                comparison["max_tensor_spectral_difference_w_m_k"] <= spec["rta"]["comparison_tolerance_w_m_k"]
+            )
+            assert lbte["primitive_cell"]["primitive_volume_angstrom3"] == pytest.approx(64)
+            readback = {"workdir": str(evidence), "phono3py": {
+                **lbte["readback_arguments"], "select_temperature_k": [600], "cartesian_direction": [0, 0, 1],
+            }}
+            selected = run(readback)["phono3py"]
+            assert selected["temperature_k"] == [600]
+            assert selected["primitive_cell"] == lbte["primitive_cell"]
+            assert selected["directional_kappa_w_m_k"] == pytest.approx([lbte["kappa_tensors_w_m_k"][1][2][2]])
+            readback["phono3py"]["solver"] = "rta"
+            assert run(readback)["phono3py"]["kappa_dataset"] == "kappa_RTA"
+            readback["phono3py"]["primitive_cell"] = {
+                **readback["phono3py"]["primitive_cell"], "volume_angstrom3": 63,
+            }
+            assert run(readback)["phono3py"]["reason"] == "phono3py_primitive_volume_mismatch"
+            binding = readback["phono3py"]["primitive_cell"]
+            substitute = (evidence / binding["phono3py_yaml"]).read_bytes().replace(b'"mass": 20.0', b'"mass": 25.0')
+            (evidence / "substitute.yaml").write_bytes(substitute)
+            binding.update(phono3py_yaml="substitute.yaml", yaml_sha256=hashlib.sha256(substitute).hexdigest(),
+                           volume_angstrom3=64)
+            assert run(readback)["phono3py"]["reason"] == "phono3py_native_primitive_binding_mismatch"
+            tensors = np.asarray(lbte["kappa_tensors_w_m_k"])
+            assert np.linalg.norm(tensors) > .01
+            direct = _direct_lbte(tmp_path, spec, harmonic_forces, transport_forces)
+            voigt = tensors[:, [0, 1, 2, 1, 0, 0], [0, 1, 2, 2, 2, 1]]
+            np.testing.assert_allclose(voigt, direct, rtol=1e-8, atol=1e-9)
+            unit = np.asarray([1, 1, 0]) / np.sqrt(2)
+            assert lbte["directional_kappa_w_m_k"] == pytest.approx(unit @ tensors @ unit)
+            other = run({"workdir": str(evidence), "phono3py": comparison["readback_arguments"]})["phono3py"]
+            # The per-temperature matrix 2-norm equals its largest singular value.
+            difference = np.asarray(other["kappa_tensors_w_m_k"]) - tensors
+            expected = max(np.linalg.norm(matrix, ord=2) for matrix in difference)
+            assert comparison["max_tensor_spectral_difference_w_m_k"] == pytest.approx(expected)
+            repeat = run()
+            assert repeat["force_replay"]["reviewed_artifact_size_bytes"] == 0
+            assert repeat["lbte"]["source_sha256"] == lbte["source_sha256"]
+            spec["rta"]["comparison_meshes"] = [[3, 2, 2]]
+            failed_comparison = run()
+            assert failed_comparison["status"] == "partial"
+            assert "Grid symmetry is broken" in failed_comparison["transport_mesh_comparison"]["rows"][0]["reason"]
+            assert failed_comparison["lbte"]["source_sha256"] == lbte["source_sha256"]
+            assert failed_comparison["harmonic"] == solved["harmonic"]
+            changed_dir = tmp_path / plan["points"][-1]["id"]
+            incar, xml = changed_dir / "INCAR", changed_dir / "vasprun.xml"
+            original_incar, original_xml = incar.read_text(), xml.read_text()
+            incar.write_text(original_incar.replace("ENCUT=400", "ENCUT=500"))
+            xml.write_text(original_xml.replace('name="ENCUT">400', 'name="ENCUT">500'))
+            mismatched = run()
+            assert mismatched["status"] == "blocked"
+            assert mismatched["reason"] == "phonon_displacement_effective_method_mismatch"
+            assert mismatched["harmonic"] == solved["harmonic"]
+            assert mismatched["force_replay"]["reused_points"] == [point["id"] for point in plan["points"][:-1]]
+            incar.write_text(original_incar)
+            xml.write_text(original_xml)
+            spec["rta"]["comparison_meshes"] = [[4, 4, 4]]
+            recovered = run()
+            assert recovered["lbte"]["source_sha256"] == lbte["source_sha256"]
+            assert recovered["force_replay"]["reviewed_artifact_size_bytes"] < solved["force_replay"]["reviewed_artifact_size_bytes"]
+            return
         for point in plan["points"]:
             _write_point(tmp_path, point)
         last = tmp_path / plan["points"][-1]["id"] / "vasprun.xml"
@@ -162,11 +304,26 @@ def test_native_force_series_stdio(tmp_path, monkeypatch, transport):
             assert run()["rta"]["source_sha256"] == rta["source_sha256"]
         born = tmp_path / "BORN"
         born.write_text("default\n2 0 0 0 2 0 0 0 2\n1 0 0 0 1 0 0 0 1\n-1 0 0 0 -1 0 0 0 -1\n")
-        spec.update(born_file="BORN", born_sha256="0" * 64)
+        spec["born_file"] = "BORN"
+        assert run()["reason"] == "phonon_born_requires_file_and_digest"
+        spec["born_sha256"] = "0" * 64
         assert run()["reason"] == "phonon_born_source_digest_mismatch"
         spec["born_sha256"] = hashlib.sha256(born.read_bytes()).hexdigest()
         if not transport:
-            assert run()["nac"]["status"] == "applied"
+            spec["q_path"] = [{"start": [0, 0, 0], "end": end, "points": 3}
+                              for end in ([.5, 0, 0], [0, .5, 0])]
+            nac = run()
+            assert nac["nac"]["status"] == "applied"
+            x, y = nac["harmonic"]["dispersion"]["segments"]
+            from phonopy.physical_units import get_calculator_physical_units
+
+            factor = get_calculator_physical_units("vasp").nac_factor
+            lo = optical * np.sqrt(1 + 4 * np.pi * factor / (2 * 64))
+            assert x["frequencies_thz"][0][-3:] == pytest.approx([optical, optical, lo], rel=1e-5)
+            assert y["frequencies_thz"][0] == pytest.approx(x["frequencies_thz"][0], abs=1e-7)
+            born.write_text("default\n")
+            spec["born_sha256"] = hashlib.sha256(born.read_bytes()).hexdigest()
+            assert run()["reason"] == "phonon_born_file_invalid"
             spec.pop("born_file")
             spec.pop("born_sha256")
             for point in plan["points"]:
