@@ -1341,13 +1341,28 @@ def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monke
         energy["target"]["name"] = "energy"
         charge = deepcopy(energy)
         charge["target"] = dict(name="charge_transfer", unit="1", source="fixture population analysis")
+        for row in energy["labels"]:
+            row["label_evidence"] = dict(
+                kind="mlp", method="fixture MLP energy head", unit="eV",
+                artifact_sha256="a" * 64, observation_id=row["sample_id"],
+            )
         for row in charge["labels"]:
             row.update(label=(row["label"] + 1.0) / 10, reference="clean partition", settings_hash="population")
+            row["label_evidence"] = dict(
+                kind="electronic_structure", method="fixture population analysis", unit="1",
+                artifact_sha256="b" * 64, observation_id=row["sample_id"],
+            )
         fit_request = skill_example("chem-ml-real-compute-runbook", tool, case="multiobjective-fit")["request"]
         fit_request["targets"] = [energy, charge]
         fitted = receipt(fit_request)
         assert fitted["blind_front"]["groups"] == 2
         assert fitted["blind_front"]["measured_front"] == ["s7", "s8"]
+        assert fitted["blind_interval_coverage"]["groups"] == 2
+        assert fitted["targets"]["energy"]["interval_summary"]["calibration_groups"] == 3
+        assert fitted["bundle"]["models"]["energy"]["artifact"]["label_provenance"]["kind"] == "mlp"
+        wrong_unit = deepcopy(fit_request)
+        wrong_unit["targets"][0]["labels"][2]["label_evidence"]["unit"] = "eV/atom"
+        assert "mixed_label_provenance_or_target_unit" in invoke(wrong_unit)["message"]
         leaked = deepcopy(fit_request)
         leaked["targets"][1]["labels"][-1]["parent_id"] = "changed"
         assert "multiobjective_incompatible_holdout" in invoke(leaked)["message"]
@@ -1400,12 +1415,41 @@ def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monke
         exported["csv"] = stream.getvalue()
         exported["sha256"] = hashlib.sha256(exported["csv"].encode()).hexdigest()
         assert "duplicate_feature_vector:s11" in invoke(repeated)["message"]
+        comparison = receipt(dict(energy, trees=16))
+        alternate = dict(artifact=comparison["artifact"], sha256=comparison["artifact_sha256"])
+        disagreement_query = dict(query, disagreement=dict(target="energy", comparison=alternate))
+        with_gaps = receipt(disagreement_query)
+        standalone = receipt(dict(
+            operation="predict_grouped_v1", artifact=alternate["artifact"],
+            expected_sha256=alternate["sha256"], feature_matrix=pool,
+        ))
+        for row, reference in zip(with_gaps["candidates"], standalone["predictions"], strict=True):
+            assert row["model_disagreement"] == abs(
+                row["predictions"]["energy"]["prediction"] - reference["prediction"]
+            )
+        assert with_gaps["plan"]["disagreement"]["unit"] == "eV"
+        assert with_gaps["plan"]["pareto_front_ids"] == plan["pareto_front_ids"]
+        assert with_gaps["plan"]["plan_sha256"] != plan["plan_sha256"]
+        incompatible = dict(
+            disagreement_query, disagreement=dict(
+                target="energy", comparison=fitted["bundle"]["models"]["charge_transfer"],
+            ),
+        )
+        assert "multiobjective_disagreement_incompatible_models" in invoke(incompatible)["message"]
+        server.terminate()
+        server.wait(timeout=10)
+        server = start_mcp_server("compute", env_overrides=options)
+        initialize_mcp(server)
+        replayed = receipt(disagreement_query)
+        assert replayed["cache_status"] == "miss"
+        assert replayed["plan"] == with_gaps["plan"]
         first, second = plan["selected"]
         key = first["sample_id"]
         label = dict(
             energy["labels"][0], label=1.2, sample_id=key, source_sha256=first["source_sha256"],
             task_id=first["task_id"], material_id=key, parent_id=key, rotation_group=key,
         )
+        label["label_evidence"] = dict(energy["labels"][0]["label_evidence"], observation_id=key)
         followup = deepcopy(fit_request)
         followup["targets"][0]["additional_batches"] = [dict(feature_matrix=pool, labels=[label])]
         followup["feedback"] = dict(
@@ -1423,7 +1467,10 @@ def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monke
         assert updated["bundle"]["models"]["charge_transfer"] == fitted["bundle"]["models"]["charge_transfer"]
         later = deepcopy(followup)
         later["targets"][1]["additional_batches"] = [dict(
-            feature_matrix=pool, labels=[dict(label, label=0.28, reference="clean partition", settings_hash="population")],
+            feature_matrix=pool, labels=[dict(
+                label, label=0.28, reference="clean partition", settings_hash="population",
+                label_evidence=dict(charge["labels"][0]["label_evidence"], observation_id=key),
+            )],
         )]
         later["feedback"]["new_batches"]["charge_transfer"] = 1
         later["feedback"]["outcomes"]["charge_transfer"][0] = dict(sample_id=key, status="completed")
@@ -1456,6 +1503,91 @@ def test_multiobjective_conservative_constraints_use_both_interval_endpoints():
         "valid": [], "straddles": ["energy:above_maximum", "charge:below_minimum"],
         "missing": ["energy:interval_unavailable"],
     }
+
+
+def test_multiobjective_all_target_coverage_uses_whole_groups():
+    from types import SimpleNamespace
+
+    from chem_compute_ml.multiobjective_regression import _blind_interval_coverage
+
+    rows = [
+        SimpleNamespace(sample_id=sample, parent_id=parent, split="test")
+        for sample, parent in (("a", "first"), ("b", "first"), ("c", "second"))
+    ]
+    predictions = {
+        "energy": {"a": {"covered": True}, "b": {"covered": False}, "c": {"covered": True}},
+        "charge": {"a": {"covered": True}, "b": {"covered": True}, "c": {"covered": True}},
+    }
+    assert _blind_interval_coverage(predictions, rows)["covered_groups"] == 1
+    predictions["charge"]["c"].clear()
+    assert _blind_interval_coverage(predictions, rows) == {
+        "status": "missing_target_intervals", "groups": 2, "missing_targets": ["charge"],
+    }
+
+
+def test_multiobjective_tuning_checkpoint_identifies_target_and_preserves_blind_fit(tmp_path, monkeypatch):
+    pytest.importorskip("optuna", exc_type=ImportError)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "ml_train_evaluate_predictions"
+    options = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    request = skill_example("chem-ml-real-compute-runbook", tool, case="multiobjective-fit")["request"]
+    energy, charge = training(), training()
+    energy["target"]["name"] = "energy"
+    charge["target"].update(name="charge_transfer", unit="1")
+    for row in charge["labels"]:
+        row["label"] = (row["label"] + 1) / 10
+    charge["tuning"] = dict(n_trials=2, seed=13, search_space={"max_depth": [3]})
+    request["targets"] = [energy, charge]
+    request["detail"] = True
+    paused = deepcopy(request)
+    paused["targets"][1]["tuning"]["timeout_seconds"] = 1e-12
+
+    def invoke(server, data, serial):
+        return call_mcp_tool(server, "chem_compute_call_tool", dict(
+            server="ml-train", tool=tool, arguments=dict(project_root=str(tmp_path), request=data),
+        ), serial)["result"]
+
+    server = start_mcp_server("compute", env_overrides=options)
+    try:
+        initialize_mcp(server)
+        response = invoke(server, paused, 2)
+        assert response["status"] == "partial", response
+        partial = response["receipt"]
+        assert partial["target"] == "charge_transfer"
+        finished = invoke(server, request, 3)
+        assert finished["status"] == "ok", finished
+        original = finished["receipt"]
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+    resumed = deepcopy(request)
+    completed = original["targets"]["charge_transfer"]
+    assert sum(len(study["trials"]) for study in completed["tuning_checkpoint"].values()) == 6
+    resumed["targets"][1]["tuning"].update(
+        resume=completed["tuning_checkpoint"], expected_resume_sha256=completed["tuning_checkpoint_sha256"],
+    )
+    server = start_mcp_server("compute", env_overrides=options)
+    try:
+        initialize_mcp(server)
+        recovered = invoke(server, resumed, 2)
+        assert recovered["status"] == "ok", recovered
+        assert original["bundle_sha256"] == recovered["receipt"]["bundle_sha256"]
+        assert recovered["receipt"]["targets"]["charge_transfer"]["tuning_work"]["inner_fits"] == 0
+        changed = deepcopy(resumed)
+        changed["targets"][1]["labels"][-1]["label"] += 10
+        result = invoke(server, changed, 3)
+        assert result["status"] == "ok", result
+        blind = result["receipt"]
+        assert blind["targets"]["charge_transfer"]["test_metrics"] != original["targets"]["charge_transfer"]["test_metrics"]
+        assert blind["bundle"]["models"]["charge_transfer"]["artifact"]["tuning"] == (
+            original["bundle"]["models"]["charge_transfer"]["artifact"]["tuning"]
+        )
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
 
 
 def test_bayesian_skill_log_ei_budget_and_feedback(tmp_path, monkeypatch):

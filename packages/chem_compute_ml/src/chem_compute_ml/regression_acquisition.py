@@ -425,8 +425,11 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     spreads = {key: by_id[key].get("tree_std") or 0.0 for key in eligible}
     maximum = max(spreads.values(), default=0) or 1
     bayes_report = None
+    gaps = {}
     if outcomes is not None:
-        priorities = dict.fromkeys(eligible, 0.0)
+        gaps = outcomes.get("disagreement", {})
+        max_gap = max((gaps.get(key, 0.0) for key in eligible), default=0.0) or 1.0
+        priorities = {key: gaps.get(key, 0.0) / max_gap for key in eligible}
     elif bayesian:
         priorities, bayes_report = _bayesian_scores(
             artifact, plan.bayesian, list(eligible), by_vector,
@@ -462,6 +465,8 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             identity, acquisition_score=score(key), domain=domains[key]["status"],
             **({"pareto_rank": ranks[key]} if pareto else {}),
         ))
+        if key in gaps:
+            selected[-1]["model_disagreement"] = gaps[key]
         selected_groups.add(group)
         if outcomes is not None:
             chosen_descriptors.add(tuple(by_vector[key]))

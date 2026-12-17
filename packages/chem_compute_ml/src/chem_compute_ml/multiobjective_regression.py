@@ -8,6 +8,7 @@ from pydantic import Field, model_validator
 
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
+    TuningInterrupted,
     _check_groups,
     _Record,
     grouped_regression,
@@ -53,6 +54,12 @@ class MultiobjectiveFit(_Record):
     feedback: MultiobjectiveFeedback | None = None
     detail: bool = False
     blind_objectives: dict[str, Literal["minimize", "maximize"]] = Field(default_factory=dict)
+
+
+class MultiobjectiveTuningInterrupted(TuningInterrupted):
+    def __init__(self, target, cause):
+        super().__init__(cause.checkpoint, cause.work, str(cause))
+        self.target = target
 
 
 class Objective(_Record):
@@ -110,6 +117,17 @@ class MultiobjectivePredict(_Record):
     expected_plan_sha256: str | None = Field(default=None, pattern=_HASH)
     compact: bool = True
     cache_policy: Literal["bypass", "use", "refresh", "discard"] = "bypass"
+    disagreement: "Disagreement | None" = None
+
+
+class ModelReference(_Record):
+    artifact: dict
+    sha256: str = Field(pattern=_HASH)
+
+
+class Disagreement(_Record):
+    target: str
+    comparison: ModelReference
 
 
 def _identity(rows):
@@ -199,9 +217,12 @@ def fit_multiobjective(raw):
 
     summary, models, blind = {}, {}, {}
     for key, (batch, matrix, count) in inputs.items():
-        receipt = grouped_regression(
-            batch, matrix_spec=matrix["spec"], include_test_predictions=bool(request.blind_objectives),
-        )
+        try:
+            receipt = grouped_regression(
+                batch, matrix_spec=matrix["spec"], include_test_predictions=bool(request.blind_objectives),
+            )
+        except TuningInterrupted as exc:
+            raise MultiobjectiveTuningInterrupted(key, exc) from exc
         if request.blind_objectives:
             blind[key] = {row["sample_id"]: row for row in receipt.get("test_predictions", [])}
         models[key] = dict(artifact=receipt["artifact"], sha256=receipt["artifact_sha256"])
@@ -209,9 +230,20 @@ def fit_multiobjective(raw):
             field: receipt[field] for field in ("metrics", "baseline", "test_metrics", "test_strata", "symbolic")
             if field in receipt
         } | dict(unit=receipt["request"]["target"]["unit"], labelled=count, missing=len(membership) - count)
+        if calibration := receipt.get("calibration"):
+            summary[key]["interval_summary"] = {
+                field: calibration[field]
+                for field in ("status", "nominal", "radius", "calibration_groups", "test_groups",
+                              "group_coverage", "group_coverage_interval", "mean_width")
+                if field in calibration
+            }
         if request.detail:
             summary[key]["folds"] = receipt["folds"]
             summary[key]["calibration"] = receipt.get("calibration")
+            if "tuning_checkpoint" in receipt:
+                summary[key]["tuning_checkpoint"] = receipt["tuning_checkpoint"]
+                summary[key]["tuning_checkpoint_sha256"] = receipt["tuning_checkpoint_sha256"]
+                summary[key]["tuning_work"] = receipt["tuning_work"]
         if "feedback" in matrix:
             summary[key]["feedback"] = matrix["feedback"]
     bundle = dict(
@@ -221,7 +253,31 @@ def fit_multiobjective(raw):
     result = dict(bundle=bundle, bundle_sha256=digest(bundle), targets=summary)
     if request.blind_objectives:
         result["blind_front"] = _blind_front(request.blind_objectives, blind, shared)
+        result["blind_interval_coverage"] = _blind_interval_coverage(blind, shared)
     return result
+
+
+def _blind_interval_coverage(predictions, rows):
+    test = [row for row in rows if row.split == "test"]
+    groups = components(test)
+    covered = dict.fromkeys(groups, True)
+    group_count = len(covered)
+    if group_count < 2:
+        return dict(status="insufficient_blind_groups", groups=group_count)
+    missing = sorted(
+        target for target, samples in predictions.items()
+        if any("covered" not in samples.get(row.sample_id, {}) for row in test)
+    )
+    if missing:
+        return dict(status="missing_target_intervals", groups=group_count, missing_targets=missing)
+    for group, row in zip(groups, test, strict=True):
+        covered[group] &= all(samples[row.sample_id]["covered"] for samples in predictions.values())
+    covered_count = sum(covered.values())
+    return dict(
+        status="descriptive", groups=group_count, covered_groups=covered_count,
+        coverage=covered_count / group_count,
+        scope="Observed coverage of all targets and rows in each shared blind group.",
+    )
 
 
 def _blind_front(directions, predictions, rows):
@@ -290,6 +346,23 @@ def _predict_pool(request):
     if len(selection.rows) != len(ids) or {row.sample_id for row in selection.rows} != set(ids):
         raise ValueError("acquisition_candidate_set_mismatch")
     metadata = request.dataset["sample_metadata"] if request.dataset is not None else {}
+    comparison = request.disagreement
+    alternative = None
+    if comparison is not None:
+        if comparison.target not in models:
+            raise ValueError("multiobjective_disagreement_unknown_target")
+        alternative = comparison.comparison.artifact
+        primary = models[comparison.target]
+        if digest(alternative) != comparison.comparison.sha256:
+            raise ValueError("multiobjective_disagreement_digest_mismatch")
+        if comparison.comparison.sha256 == primary["sha256"]:
+            raise ValueError("multiobjective_disagreement_requires_distinct_models")
+        comparable = (
+            "target", "features", "matrix_spec", "dataset_version", "label_context",
+            "label_provenance", "leave_out_by", "identity_bound",
+        )
+        if not all(alternative.get(field) == primary["artifact"].get(field) for field in comparable):
+            raise ValueError("multiobjective_disagreement_incompatible_models")
     scored = {key: {} for key in ids}
     proofs, sources, seen, held = {}, {}, {}, set()
     domains = {}
@@ -331,6 +404,21 @@ def _predict_pool(request):
             if sample not in domains or row["status"] != "inside":
                 domains[sample] = row
     scores, excluded = _objective_values(dict(sorted(selection.objectives.items())), scored)
+    disagreement = {}
+    if alternative is not None:
+        compared = _predict(
+            PredictGrouped(
+                operation="predict_grouped_v1", artifact=alternative,
+                expected_sha256=comparison.comparison.sha256, feature_matrix=request.feature_matrix,
+                dataset=request.dataset, interval_policy="supported_only",
+            ), bind_pool=False, prepared_matrix=(features, spec, vectors),
+        )
+        for row in compared["predictions"]:
+            sample = row["sample_id"]
+            gap = abs(scored[sample][comparison.target]["prediction"] - row["prediction"])
+            if not np.isfinite(gap):
+                raise ValueError("multiobjective_nonfinite_disagreement")
+            disagreement[sample] = gap
     if selection.include_cost_in_front:
         for row in selection.rows:
             scores[row.sample_id].append(row.cost)
@@ -340,7 +428,7 @@ def _predict_pool(request):
         SimpleNamespace(acquisition=selection, artifact=template, expected_sha256=request.expected_bundle_sha256),
         [{"sample_id": sample} for sample in ids], result["input_links"], list(domains.values()),
         np.asarray(domain_spec["scale"]), np.asarray(domain_spec["center"]), np.asarray(vectors), metadata,
-        outcomes={"values": scores, "excluded": excluded},
+        outcomes={"values": scores, "excluded": excluded, "disagreement": disagreement},
     )
     plan.pop("plan_sha256")
     plan["targets"] = proofs
@@ -348,9 +436,15 @@ def _predict_pool(request):
     plan["selection_shortfall"] = selection.count - len(plan["selected"])
     chosen = {row["sample_id"] for row in plan["selected"]}
     plan["selected_predictions"] = {key: value for key, value in scored.items() if key in chosen}
-    plan["candidate_analysis_sha256"] = digest([ids, scored, excluded])
+    if comparison is not None:
+        plan["disagreement"] = dict(
+            target=comparison.target, unit=plan["units"][comparison.target],
+            alternative_sha256=comparison.comparison.sha256,
+            scope="Absolute same-target prediction gap. Used within Pareto fronts.",
+        )
+    plan["candidate_analysis_sha256"] = digest([ids, scored, excluded, disagreement])
     plan["plan_sha256"] = digest(plan)
-    return dict(plan=plan, ids=ids, scored=scored, excluded=excluded)
+    return dict(plan=plan, ids=ids, scored=scored, excluded=excluded, disagreement=disagreement)
 
 
 def predict_multiobjective(raw):
@@ -376,7 +470,11 @@ def predict_multiobjective(raw):
             raise ValueError("multiobjective_page_offset_out_of_range")
         reasons = Counter(reason for errors in excluded.values() for reason in errors)
         response.update(
-            candidates=[dict(sample_id=key, predictions=scored[key], diagnostics=excluded[key]) for key in ids[start:end]],
+            candidates=[
+                dict(sample_id=key, predictions=scored[key], diagnostics=excluded[key])
+                | ({"model_disagreement": analysis["disagreement"][key]} if request.disagreement else {})
+                for key in ids[start:end]
+            ],
             page=dict(offset=start, next_offset=end if end < len(ids) else None),
             constraint_diagnostics=dict(reasons),
         )
