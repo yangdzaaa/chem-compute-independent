@@ -10,10 +10,10 @@ from typing import Any
 from cclib.parser import FChk, Gaussian
 from chem_compute_core.molecular_analysis import scientific_json
 
-from chem_compute_gaussian.electronic_summary import route_methods
+from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_methods
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v20"
+VERSION = "gaussian.scientific-reader.v21"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -62,13 +62,21 @@ def _accepted_energy(parsed, level):
     elif "oniom_gridpoints" in family:
         energies = {"ONIOM": family.get("oniom_extrapolated_energy_hartree")} if family.get("oniom_layers_complete") else {}
     else:
-        energies = {**parsed["printed_electronic"]["correlated_total_hartree"], "SCF": parsed["last_scf_energy_hartree"]}
+        electronic = parsed["printed_electronic"]
+        energies = {**electronic["correlated_total_hartree"], "SCF": parsed["last_scf_energy_hartree"]}
+        energies.update({method: data["energy_0k_hartree"]
+                         for method, data in electronic["composite_totals"].items()})
+        energies["MP4"] = energies.get("MP4(SDTQ)")
     route = parsed.get("route_metadata") or {}
-    requested = str(level).upper()
-    methods = {str(method).upper() for method in route_methods(route.get("route_line", ""))["methods"]}
-    normalized = re.sub(r"^(?:RO|R|U)(?=MP)", "", requested)
-    if methods and requested != "SCF" and normalized not in methods and requested not in methods:
-        raise ValueError("gaussian_method_not_confirmed")
+    if level in {*COMPOSITE_METHODS, "MP2", "MP3", "MP4", "MP4(DQ)", "MP4(SDQ)", "MP4(SDTQ)", "CCSD", "CCSD(T)"}:
+        methods = {re.sub(r"^(?:RO|R|U)(?=MP)", "", method)
+                   for method in route_methods(route.get("route_line") or "")["methods"]}
+        if level == "MP4":
+            methods = {"MP4" if method == "MP4(SDTQ)" else method for method in methods}
+        elif level == "MP4(SDTQ)":
+            methods = {level if method == "MP4" else method for method in methods}
+        if (route.get("route_line") or level not in {"MP2", "CCSD", "CCSD(T)"}) and methods != {level}:
+            raise ValueError("gaussian_method_not_confirmed")
     if energies.get(level) is None:
         raise ValueError("requested_gaussian_total_unavailable")
     return energies[level]
@@ -188,6 +196,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             raise ValueError("complete_gaussian_output_required")
         energy = _accepted_energy(parsed, summary_level)
         if irc_role == "single_point":
+            if summary_level in COMPOSITE_METHODS:
+                raise ValueError("gaussian_composite_0k_already_includes_zero_point_energy")
             from .irc import endpoint_record
 
             return {

@@ -2,7 +2,7 @@
 
 import re
 
-from .electronic_summary import ElectronicSummary
+from .electronic_summary import ENERGY_MARKERS, ElectronicSummary
 from .family_evidence import (
     IRC_COMPLETION,
     IRC_STEP,
@@ -65,7 +65,7 @@ def advance(state, raw):
                 history.append(values[0])
                 del history[:-5]
                 p["energy_count"] = p.get("energy_count", 0) + 1
-        elif "MP2" in line or "CCSD" in line:
+        elif any(marker in line for marker in ENERGY_MARKERS):
             electronic.terminated = p["termination"] == "normal"
             electronic.consume_correlated(line)
             if electronic.post_termination_energy:

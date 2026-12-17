@@ -114,12 +114,13 @@ def test_gaussian_composite_and_mp4_totals_are_route_bound(application):
     ]}}
     row = service.execute(request)["result"]["rows"][0]
     assert row["energy_hartree"] == -40.123456
-    assert row["printed_electronic"]["correlated_total_labels"]["G4"] == "G4(0 K)"
+    assert row["printed_electronic"]["composite_totals"]["G4"]["label"] == "G4(0 K)"
 
     path.write_text(
         "#p MP4/cc-pVTZ SP\n-----\n"
         " SCF Done: E(RHF) = -40.0 A.U.\n"
-        " EUMP4 = -40.234567\n"
+        " E4(DQ)= -0.0100D+00 UMP4(DQ)= -40.123456D+00\n"
+        " E4(SDTQ)= -0.0200D+00 UMP4(SDTQ)= -40.234567D+00\n"
         " Normal termination of Gaussian 16\n"
     )
     request["parameters"]["sources"][0].update(level="MP4")

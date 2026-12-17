@@ -11,7 +11,11 @@ from typing import Any
 from chem_compute_core.file_output import write_new_text
 from chem_compute_core.log_stream import scan_text_log
 
-from chem_compute_gaussian.electronic_summary import ElectronicSummary, route_methods
+from chem_compute_gaussian.electronic_summary import (
+    ENERGY_MARKERS,
+    ElectronicSummary,
+    route_methods,
+)
 from chem_compute_gaussian.family_evidence import (
     FamilyEvidenceScanner,
     family_blockers,
@@ -512,7 +516,7 @@ class GaussianLogScanner:
         self.boundary.line_number += len(lines)
         if self.electronic.section or any(
             marker in text for marker in (
-                "SCF Done:", "MP2", "CCSD", "Summary of Natural Population Analysis",
+                "#", "SCF Done:", *ENERGY_MARKERS, "Summary of Natural Population Analysis",
                 "Wiberg bond index matrix", "Normal termination of Gaussian",
             )
         ):

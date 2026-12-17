@@ -256,7 +256,6 @@ def molecular_sheets(book, document):
                     "native_links",
                     "g_principal",
                     "hyperfine_couplings",
-                    "soc",
                     "direction",
                     "g_effective",
                     "microwave_ghz",
@@ -417,6 +416,7 @@ def molecular_sheets(book, document):
             printed = row.get("printed_electronic", {})
             output_rows.append(dict(
                 row, output=index, evidence=compact_evidence(evidence) or None,
+                composite_thermochemistry=printed.get("composite_totals", {}).get(row["level"]),
                 correlated_energy_evidence=printed.get("energy_evidence") or (
                     {"label": printed["correlated_total_labels"][row["level"]], "method": row["level"]}
                     if row.get("level") in printed.get("correlated_total_labels", {}) else None
@@ -463,6 +463,7 @@ def molecular_sheets(book, document):
                 "level",
                 "energy_hartree",
                 "correlated_energy_evidence",
+                "composite_thermochemistry",
                 "status",
                 "reason",
                 "sha256",

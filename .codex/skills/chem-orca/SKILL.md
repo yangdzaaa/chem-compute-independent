@@ -35,6 +35,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"sources":[{"engine":"orca","path":"triples.out","level":"DLPNO-CCSD(T)"},{"engine":"orca","path":"casscf.out","level":"CASSCF"}]}}}
 ```
 
+`printed_electronic.multireference.active_occupations` 读取最后一次打印迭代的 `N(occ)`。`observed` 表示占据数条目和电子和与请求相符。多根作业的这一列属于优化用活性空间，逐根性质仍需根专属计算。单根汇总发现占据数冲突时会阻断该行。旧版缺最终占据表时保留缺证原因，回查完整输出或重新打印。[ORCA 活性空间诊断](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/CASSCF.html#monitoring-the-active-space)
+
 同位素反应按[分子自由能与 IRC 核验](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)检查两条路径。恢复末态前核对原输入、引用的坐标文件和回收输出的身份。预览新任务，检查来源和原子顺序，保留父任务。
 
 末态恢复需要能绑定父输入的单作业输出。若出现 `orca_final_geometry_requires_single_job_output`，先查各段的输入与坐标证据，再用核对过的几何新建输入。复合输出的末段可能属于另一个计算任务。
@@ -50,6 +52,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 ```
 
 把 Multiwfn 电荷作为 NMR 归属旁证时，先保留 `multiwfn` 分析报告。加入 `native_assignments`，用光谱输出、波函数与报告的摘要锁定三份材料。零基 `index` 选谱线，一基 `source_index` 选 Multiwfn 原子。元素和原子序号须与 NMR 位点对应，报告会记录原有荷电定义和 e 值。坐标映射仍须由使用者核对，标签按手工归属保留。文件修订发生变化时先复核对应关系。NMR 回包同时保留打印的屏蔽各向异性 ppm。EPR 各向主值与各向同性迹有冲突时，先回查本段张量，即使只请求了各向同性线。[ORCA EPR 输出](https://www.faccts.de/docs/orca/6.1/tutorials/spec/EPR.html)
+
+用 [五谱示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核) 回查 ORCA EPR 的 `hyperfine_couplings`。每个原始核编号保留 `A(Tot)` 主值和 `A(iso)`，单位取自 `Raw HFC matrix (all values in MHz)`。若主值迹冲突，回查同一段每核的完整原始表。绘制的 mT 谱线仍为 Zeeman 近似，耦合值亦可在 XLSX 的 Sticks 页回查。[ORCA 超精细耦合示例](https://www.faccts.de/docs/orca/6.1/tutorials/spec/EPR.html)
 
 ```json mcp=visualization_molecular_analysis case=pinned_nmr_charge
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"water-nmr.out","kind":"nmr","method":"B3LYP","basis":"def2-SVP","fwhm":0.1,"element":"H","reference_name":"TMS","reference_ppm":31,"reference_method":"B3LYP","reference_basis":"def2-SVP","expected_sha256":"<日志摘要>","wavefunction_path":"water.fchk","wavefunction_sha256":"<波函数摘要>","assignment_evidence":"同源有序原子","native_assignments":[{"result_path":"water-charges.json","result_sha256":"<报告摘要>","index":0,"source_index":2}]}]}}}
