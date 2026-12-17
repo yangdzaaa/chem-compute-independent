@@ -2,9 +2,9 @@
 
 import hashlib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
-from math import isfinite, sqrt
+from math import fsum, isclose, isfinite, sqrt
 from random import Random
 from statistics import mean, variance
 
@@ -163,7 +163,7 @@ def _sampled_delta(pairs, field, strata, dimensions, stratum_by_pair=None):
     )
 
 
-def _arm_summary(rows, closed):
+def _arm_summary(rows, closed, population):
     accepted = _outcomes([r.get("accepted") for r in rows], closed)
     identity = _outcomes([r.get("identity_retained") for r in rows], closed)
     costs = _stats(rows, "dft_core_hours")
@@ -180,6 +180,10 @@ def _arm_summary(rows, closed):
     unique = len(set(results)) if all(results) else None
     return {
         "acceptance": accepted,
+        "roster_acceptance_bounds": [
+            accepted["yes"] / population,
+            (population - accepted["n"] + accepted["yes"] + accepted["pending"]) / population,
+        ],
         "identity_retained": identity,
         "unique_valid": unique,
         "dft_core_hours": costs,
@@ -257,82 +261,118 @@ def _summarize_overhead(systems, index, closed):
 def _overhead_sensitivity(overhead, plan):
     """Allocate independent overhead rows under explicit equal, usage, and none bases."""
     allocation = plan.get("overhead_allocation", {})
+    if not isinstance(allocation, dict) or set(allocation) - set(overhead):
+        raise ValueError("invalid_paired_overhead_allocation")
     if not overhead:
         return {}, True
-    if not isinstance(allocation, dict):
-        return {}, False
     modes = ("none", "equal", "usage")
-    metrics = _RESOURCE_METRICS
     output = {mode: {} for mode in modes}
     complete = True
     for kind, entry in overhead.items():
         beneficiaries = ("A", "B", "C") if kind == "shared" else (kind,)
-        spec = allocation.get(kind)
-        if not isinstance(spec, dict):
-            complete = False
-            continue
-        usage = spec.get("usage")
-        if not isinstance(usage, dict):
-            complete = False
-            usage = {}
+        spec = allocation.get(kind, {})
+        if not isinstance(spec, dict) or not isinstance(usage := spec.get("usage", {}), dict):
+            raise ValueError("invalid_paired_overhead_usage")
         if set(usage) - set(beneficiaries) or any(
-            type(value) not in (int, float) or value <= 0 for value in usage.values()
+            type(value) not in (int, float) or not 0 < value < float("inf")
+            for value in usage.values()
         ):
             raise ValueError("invalid_paired_overhead_usage")
-        if set(usage) != set(beneficiaries):
-            complete = False
-        for mode in modes:
-            output[mode].setdefault(kind, {})
-            for metric in metrics:
-                lower, upper = entry["cost_bounds"][metric]
-                if mode == "none":
-                    weights = {}
-                elif mode == "equal":
-                    weights = {arm: 1.0 for arm in beneficiaries}
-                else:
-                    weights = usage
-                usage_complete = mode != "usage" or set(weights) == set(beneficiaries)
-                total_weight = sum(weights.values()) if usage_complete else 0
-                shares = {
-                    arm: [
-                        lower * weight / total_weight if total_weight else 0,
-                        None
-                        if upper is None or not usage_complete
-                        else upper * weight / total_weight,
-                    ]
-                    for arm, weight in weights.items()
-                }
-                unallocated = (
-                    [lower, upper]
-                    if mode == "none"
-                    else [lower, None]
-                    if not usage_complete
-                    else [0, 0]
-                )
-                output[mode][kind][metric] = {
-                    "source_bounds": [lower, upper],
-                    "shares": shares,
-                    "unallocated_bounds": unallocated,
-                    "allocated_bounds": [
-                        sum(bounds[0] for bounds in shares.values()),
-                        None
-                        if upper is None or not usage_complete
-                        else sum(bounds[1] for bounds in shares.values()),
-                    ],
-                    "conserved": usage_complete
-                    and (
-                        sum(bounds[0] for bounds in shares.values())
-                        + (lower if mode == "none" else 0)
-                        == lower
-                        and (
-                            upper is None
-                            or sum(bounds[1] for bounds in shares.values())
-                            + (upper if mode == "none" else 0)
-                            == upper
-                        )
-                    ),
-                }
+        usage_complete = set(usage) == set(beneficiaries)
+        # Scaling first avoids overflow in the denominator for large finite weights.
+        scale = max(usage.values(), default=1)
+        weights = {arm: weight / scale for arm, weight in usage.items()}
+        total_weight = fsum(weights.values())
+        fractions = {
+            "none": {},
+            "equal": dict.fromkeys(beneficiaries, 1 / len(beneficiaries)),
+            "usage": {arm: weight / total_weight for arm, weight in weights.items()}
+            if usage_complete
+            else dict.fromkeys(usage),
+        }
+        for mode, shares in fractions.items():
+            output[mode][kind] = {
+                metric: _allocate_bounds(bounds, mode, shares, usage_complete)
+                for metric, bounds in entry["cost_bounds"].items()
+            }
+        complete &= all(entry["conserved"] for entry in output["usage"][kind].values())
     return output, complete
+
+
+def _allocate_bounds(bounds, mode, fractions, usage_complete):
+    if mode == "none":
+        return dict(
+            source_bounds=bounds,
+            shares={},
+            unallocated_bounds=bounds,
+            allocated_bounds=[0, 0],
+            conserved=True,
+        )
+    if mode == "usage" and not usage_complete:
+        return dict(
+            source_bounds=bounds,
+            shares={arm: [0, None] for arm in fractions},
+            unallocated_bounds=[bounds[0], None],
+            allocated_bounds=[0, None],
+            conserved=False,
+        )
+    shares = {arm: [None, None] for arm in fractions}
+    largest = max(fractions, key=fractions.get)
+    for i, end in enumerate(bounds):
+        if end is None:
+            continue
+        for arm, fraction in fractions.items():
+            shares[arm][i] = end * fraction
+        total = sum(share[i] for share in shares.values())
+        if not isclose(total, end):
+            shares[largest][i] = max(
+                0, end - sum(share[i] for arm, share in shares.items() if arm != largest)
+            )
+    allocated = [
+        sum(share[i] for share in shares.values()) if end is not None else None
+        for i, end in enumerate(bounds)
+    ]
+    if any(total is not None and not isfinite(total) for total in allocated):
+        raise ValueError("paired_overhead_allocation_overflow")
+    return dict(
+        source_bounds=bounds,
+        shares=shares,
+        unallocated_bounds=[0, 0],
+        allocated_bounds=allocated,
+        conserved=all(end is None or isclose(allocated[i], end) for i, end in enumerate(bounds)),
+    )
+
+
+def _dft_cost_sensitivity(sensitivity, summaries, arm, full_scope):
+    """Apply campaign shares only where the comparison covers their beneficiary roster."""
+    result = {}
+    for mode, by_group in sensitivity.items():
+        result[mode] = {}
+        for key in ("A", arm):
+            lower, upper = summaries[key]["dft_core_hours_bounds"]
+            exact_per_valid = summaries[key]["dft_core_hours_per_unique_valid"]
+            for kind in ("shared", key):
+                if kind not in by_group:
+                    continue
+                ledger = by_group[kind]["dft_core_hours"]
+                share = ledger["shares"].get(key)
+                if share is None:
+                    share = [0, 0] if ledger["conserved"] else [0, None]
+                if full_scope:
+                    lower += share[0]
+                if upper is not None:
+                    upper = upper + share[1] if share[1] is not None else None
+            if not isfinite(lower) or (upper is not None and not isfinite(upper)):
+                raise ValueError("paired_dft_cost_sum_overflow")
+            result[mode][key] = dict(
+                dft_core_hours_bounds=[lower, upper],
+                dft_core_hours_per_unique_valid=(
+                    upper / summaries[key]["unique_valid"]
+                    if exact_per_valid is not None and upper is not None and lower == upper
+                    else None
+                ),
+            )
+    return result
 
 
 def _join_tasks(plan, tasks):
@@ -429,19 +469,59 @@ def _join_tasks(plan, tasks):
     return merged + list(metadata.values()), overhead, frozenset(groups)
 
 
-def _binary_roster_bounds(ids, runs, arm, field, population):
-    direct = _outcomes((runs.get((i, "A"), {}).get(field) for i in ids), False)
-    alternative = _outcomes((runs.get((i, arm), {}).get(field) for i in ids), False)
-    unobserved = population - len(ids)
-    yes_difference = alternative["yes"] - direct["yes"]
-    return [
-        (yes_difference - direct["pending"] - unobserved) / population,
-        (yes_difference + alternative["pending"] + unobserved) / population,
-    ]
+def _binary_roster_bounds(ids, runs, arm, field, parent_by_pair, parent_sizes, population):
+    # Begin with every member unresolved, including the unsampled members.
+    # An observed outcome fixes one side of that arm's [0, 1] interval.
+    adjustments = defaultdict(lambda: [0, 0])
+    for pid in ids:
+        direct = runs.get((pid, "A"), {}).get(field)
+        alternative = runs.get((pid, arm), {}).get(field)
+        bounds = adjustments[parent_by_pair[pid]]
+        bounds[0] += (direct is False) + (alternative is True)
+        bounds[1] += (direct is True) + (alternative is False)
+    return {
+        "roster_bounds": [
+            (sum(bounds[0] for bounds in adjustments.values()) - population) / population,
+            (population - sum(bounds[1] for bounds in adjustments.values())) / population,
+        ],
+        "parent_roster_bounds": [
+            fsum(bounds[0] / parent_sizes[parent] for parent, bounds in adjustments.items())
+            / len(parent_sizes)
+            - 1,
+            1
+            - fsum(bounds[1] / parent_sizes[parent] for parent, bounds in adjustments.items())
+            / len(parent_sizes),
+        ],
+        "roster_parents": len(parent_sizes),
+    }
 
 
 def _receipt_digest(receipt):
     return hashlib.sha256(json.dumps(receipt, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _finite_pool_bounds(summary):
+    bounds = {}
+    for metric, field in (
+        ("top_k_recall", "top_k_recall_bounds"),
+        ("false_elimination_rate", "false_elimination_bounds"),
+    ):
+        point = summary["pool_" + metric]
+        interval = summary[field]
+        if interval is not None and not isinstance(interval, dict):
+            raise ValueError("invalid_paired_screen_bounds")
+        if interval is not None:
+            endpoints = [interval.get("lower"), interval.get("upper")]
+        elif point is not None and summary["screening_status"] == "census":
+            endpoints = [point, point]
+        else:
+            continue
+        if any(type(x) not in (int, float) or not 0 <= x <= 1 for x in endpoints):
+            raise ValueError("invalid_paired_screen_bounds")
+        if endpoints[0] > endpoints[1]:
+            raise ValueError("invalid_paired_screen_bounds")
+        bounds[metric] = endpoints
+    return bounds
 
 
 def _screen_receipts(runs):
@@ -473,10 +553,53 @@ def _screen_receipts(runs):
         }
         if screens.setdefault(screen, summary) != summary:
             raise ValueError("conflicting_paired_screen_summary")
+    for summary in screens.values():
+        summary["finite_pool_bounds"] = _finite_pool_bounds(summary)
     return screens
 
 
-def _trial_decision(pairs, metrics, summaries, arm, limits, blockers):
+def _screening_decision_blockers(pairs, screens, limits):
+    if not all(key in limits for key in _RELIABILITY_LIMITS):
+        return []
+    compared_screens = {b.get("screen_sha256") for _, b in pairs} - {None}
+    for screen in compared_screens:
+        bounds = screens.get(screen, {}).get("finite_pool_bounds", {})
+        recall = bounds.get("top_k_recall")
+        eliminated = bounds.get("false_elimination_rate")
+        if (
+            recall is None
+            or eliminated is None
+            or recall[0] < limits["min_recall"]
+            or eliminated[1] > limits["max_false_elimination"]
+        ):
+            return ["screening_pool_limits_unresolved_or_exceeded"]
+    return []
+
+
+def _comparison_groups(roster, selected, parent_unit):
+    def scopes(row):
+        split, metal, facet, adsorbate = (row[k] for k in ("split", *_BASE_STRATA))
+        yield split, metal, facet, adsorbate
+        yield split, None, None, None
+        if len(metal_strata[metal]) > 1:
+            yield split, metal, None, None
+
+    metal_strata = defaultdict(set)
+    for row in roster.values():
+        metal_strata[row["metal"]].add((row["facet"], row["adsorbate"]))
+    parent_by_pair = {pid: parent_unit(row["parent_id"]) for pid, row in roster.items()}
+    groups = defaultdict(list)
+    parent_sizes = defaultdict(Counter)
+    for pid, row in roster.items():
+        for scope in scopes(row):
+            parent_sizes[scope][parent_by_pair[pid]] += 1
+    for pid, row in selected.items():
+        for scope in scopes(row):
+            groups[scope].append(pid)
+    return groups, parent_by_pair, parent_sizes
+
+
+def _trial_decision(pairs, metrics, summaries, costs, arm, limits, blockers):
     if not all(key in limits for key in _RELIABILITY_LIMITS):
         blockers.append("missing_reliability_limits")
     if not all(summaries[key]["unique_valid"] for key in ("A", arm)):
@@ -500,8 +623,8 @@ def _trial_decision(pairs, metrics, summaries, arm, limits, blockers):
         or metrics["identity_retained"]["parent_mean_t95"][0] < -limits["max_identity_loss"]
     ):
         return "retain_direct_control", ["reliability_limit_exceeded"]
-    direct_cost = summaries["A"]["dft_core_hours_per_unique_valid"]
-    arm_cost = summaries[arm]["dft_core_hours_per_unique_valid"]
+    direct_cost = costs["A"]["dft_core_hours_per_unique_valid"]
+    arm_cost = costs[arm]["dft_core_hours_per_unique_valid"]
     if arm_cost is None or direct_cost is None:
         return "insufficient_evidence", ["cost_per_valid_result_unresolved"]
     if arm_cost >= direct_cost:
@@ -541,8 +664,10 @@ def evaluate_pairs(plan, tasks=()):
         plan = dict(plan, closed=plan.get("closed") is True)
         plan["runs"], overhead, joined = _join_tasks(plan, tasks)
         overhead_sensitivity, overhead_allocation_complete = _overhead_sensitivity(overhead, plan)
-    elif "overhead_system_ids" in plan:
+    elif "overhead_system_ids" in plan or "overhead_allocation" in plan:
         _overhead_index(plan)
+        if "overhead_allocation" in plan:
+            raise ValueError("paired_overhead_requires_from_tasks")
     limits = plan.get("limits", {})
     if any(not 0 <= v <= 1 for v in limits.values()):
         raise ValueError("invalid_reliability_limits")
@@ -597,6 +722,7 @@ def evaluate_pairs(plan, tasks=()):
         stratum = tuple(row[key] for key in dimensions)
         stratum_by_pair[row["pair_id"]] = stratum
         strata[stratum].append(row["pair_id"])
+    roster = selected
     sample = {}
     if "per_stratum" in plan:
         budget = plan["per_stratum"]
@@ -664,6 +790,9 @@ def evaluate_pairs(plan, tasks=()):
                 raise ValueError("invalid_screening_fraction")
         if not joined_attempt and (state or run.get("acceptance_withdrawn")):
             run["accepted"] = _decision(run)
+            if run.get("acceptance_withdrawn") is True:
+                run["identity_retained"] = None
+                run["result_id"] = None
             if _active(run):
                 for field in _RESOURCE_METRICS:
                     if run.get(field) is not None:
@@ -675,21 +804,32 @@ def evaluate_pairs(plan, tasks=()):
         runs[pid, arm] = run
     if not plan.get("from_tasks"):
         check_distinct_allocations(runs.values())
-    groups = defaultdict(list)
+    groups, parent_by_pair, parent_sizes = _comparison_groups(roster, selected, parent_unit)
     units = {row["parent_id"]: parent_unit(row["parent_id"]) for row in selected.values()}
-    for pid, r in selected.items():
-        groups[r["split"], r["metal"], r["facet"], r["adsorbate"]].append(pid)
-        groups[r["split"], None, None, None].append(pid)
     comparisons = []
-    for (split, metal, facet, ads), ids in groups.items():
+    full_split_comparisons = {}
+    for scope, ids in groups.items():
+        split, metal, facet, ads = scope
+        # A narrower scope with every selected pair in the split covers the same strata.
+        full_split = len(ids) == len(groups[split, None, None, None])
+        if full_split and split in full_split_comparisons:
+            comparisons.extend(
+                dict(item, metal=metal, facet=facet, adsorbate=ads)
+                for item in full_split_comparisons[split]
+            )
+            continue
+        start = len(comparisons)
         group_sample = (
             {key: sample[key] for key in sorted({stratum_by_pair[i] for i in ids})}
             if sample
             else {}
         )
         population = sum(total for total, _ in group_sample.values()) if sample else len(ids)
+        full_cost_scope = population == len(ids) == len(selected)
         summaries = {
-            arm: _arm_summary([runs.get((i, arm), {}) for i in ids], plan.get("closed", True))
+            arm: _arm_summary(
+                [runs.get((i, arm), {}) for i in ids], plan.get("closed", True), population
+            )
             for arm in "ABC"
         }
         for arm in ("B", "C"):
@@ -698,14 +838,19 @@ def evaluate_pairs(plan, tasks=()):
             ]
             metrics = {k: _paired_delta(pairs, k, units) for k in METRICS}
             for field in _BINARY_METRICS:
-                metrics[field]["roster_bounds"] = _binary_roster_bounds(
-                    ids, runs, arm, field, population
+                metrics[field].update(
+                    _binary_roster_bounds(
+                        ids, runs, arm, field, parent_by_pair, parent_sizes[scope], population
+                    )
                 )
             if group_sample:
                 for field in METRICS:
                     metrics[field]["finite_roster"] = _sampled_delta(
                         pairs, field, group_sample, dimensions, stratum_by_pair
                     )
+            cost_sensitivity = _dft_cost_sensitivity(
+                overhead_sensitivity, summaries, arm, full_cost_scope
+            )
             blockers = [
                 reason
                 for reason, applies in (
@@ -740,7 +885,16 @@ def evaluate_pairs(plan, tasks=()):
                 )
                 if applies
             ]
-            decision, reasons = _trial_decision(pairs, metrics, summaries, arm, limits, blockers)
+            blockers.extend(_screening_decision_blockers(pairs, screening, limits))
+            decision, reasons = _trial_decision(
+                pairs,
+                metrics,
+                summaries,
+                cost_sensitivity.get("usage", summaries),
+                arm,
+                limits,
+                blockers,
+            )
             comparisons.append(
                 dict(
                     split=split,
@@ -754,8 +908,18 @@ def evaluate_pairs(plan, tasks=()):
                     metrics=metrics,
                     decision=decision,
                     decision_reasons=reasons,
+                    **(
+                        dict(
+                            dft_cost_sensitivity=cost_sensitivity,
+                            dft_cost_scope="campaign" if full_cost_scope else "subset",
+                        )
+                        if cost_sensitivity
+                        else {}
+                    ),
                 )
             )
+        if full_split:
+            full_split_comparisons[split] = comparisons[start:]
     return {
         "version": "paired-dft.v2",
         "comparison_basis": "observational_matched_pairs",

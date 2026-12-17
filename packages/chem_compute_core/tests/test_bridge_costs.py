@@ -48,6 +48,13 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
         assert workflow["gpu_hours_bounds"] == [0.5, None]
         assert workflow["incomplete"] == []
         paired = result["paired"]
+        weighted = args["paired"].pop("overhead_allocation")
+        unweighted = call_mcp_tool(process, tool, args, 31)["paired"]
+        assert "unallocated_workflow_overhead" in unweighted["comparisons"][0]["decision_reasons"]
+        assert unweighted["overhead_sensitivity"]["none"]["shared"]["dft_core_hours"][
+            "unallocated_bounds"
+        ] == [2, 2]
+        args["paired"]["overhead_allocation"] = weighted
         assert paired["version"] == "paired-dft.v2"
         branch = next(row for row in paired["runs"] if row["arm"] == "B")
         assert (branch["state"], branch["acceptance_attempt"], branch["result_id"]) == (
@@ -56,7 +63,6 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
             "r-b",
         )
         comparison = paired["comparisons"][0]
-        assert "unallocated_workflow_overhead" in comparison["decision_reasons"]
         assert comparison["metrics"]["first_force"]["delta"] == 1
         assert comparison["metrics"]["scf_iterations"]["delta"] == -5
         assert comparison["metrics"]["ionic_steps"]["delta"] == 0
@@ -67,11 +73,7 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
         assert overhead["B"]["cost_bounds"]["mlip_cpu_hours"] == [1, 1]
         assert overhead["B"]["cost_bounds"]["gpu_hours"] == [0.5, 0.5]
         assert overhead["B"]["cost_bounds"]["model_load_s"] == [18, 18]
-        args["paired"]["overhead_allocation"] = {
-            "shared": {"usage": {"A": 1, "B": 2, "C": 1}},
-            "B": {"usage": {"B": 3}},
-        }
-        allocated = call_mcp_tool(process, tool, args, 3)["paired"]
+        allocated = paired
         sensitivity = allocated["overhead_sensitivity"]
         assert allocated["overhead_allocation_complete"] is True
         assert sensitivity["none"]["shared"]["dft_core_hours"]["allocated_bounds"] == [0, 0]
@@ -96,7 +98,6 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
         invalid = call_mcp_tool(process, tool, args, 3)
         assert invalid["status"] == "error"
         assert invalid["error"]["code"] == "schema_validation_failed"
-        args["paired"]["overhead_allocation"]["shared"]["usage"]["C"] = 1
         del args["paired"]["overhead_allocation"]["shared"]["usage"]["C"]
         incomplete_reply = call_mcp_tool(process, tool, args, 3)
         assert incomplete_reply.get("paired"), incomplete_reply.get("reason")
@@ -116,12 +117,24 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
         assert withdrawn["metrics"]["accepted"]["delta"] is None
         assert withdrawn["metrics"]["accepted"]["roster_bounds"] == [-1, 0]
         assert withdrawn["arm_summary"]["B"]["dft_core_hours_bounds"] == [4, 4]
+        assert withdrawn["dft_cost_sensitivity"]["usage"]["B"] == dict(
+            dft_core_hours_bounds=[5, 5], dft_core_hours_per_unique_valid=None
+        )
         review.pop("acceptance_withdrawn")
         review.pop("withdrawal_source_ref")
         args["paired"]["overhead_system_ids"]["B"].append("clean-slab")
         assert call_mcp_tool(process, tool, args, 5)["reason"] == "duplicate_paired_overhead_system"
         args["paired"]["overhead_system_ids"]["B"].pop()
         assert call_mcp_tool(process, tool, args, 6)["paired"] == allocated
+        for task in (args["tasks"][0], args["tasks"][-2]):
+            task["job_id"] = "reused-allocation"
+        assert (
+            call_mcp_tool(process, tool, args, 61)["reason"]
+            == "scheduler_allocation_reused_across_attempts"
+        )
+        for task in (args["tasks"][0], args["tasks"][-2]):
+            task.pop("job_id")
+        assert call_mcp_tool(process, tool, args, 62)["paired"] == allocated
         args["tasks"][-1]["state"] = "RUNNING"
         open_result = call_mcp_tool(process, tool, args, 7)
         assert open_result["paired"]["overhead"]["B"]["cost_bounds"]["gpu_hours"] == [0.5, None]
@@ -291,6 +304,150 @@ def test_trial_priority_withheld_for_mixed_dft_cost_basis():
     assert comparison["decision_reasons"] == ["mixed_dft_cost_basis"]
 
 
+def test_shared_dft_charge_can_reverse_trial_priority():
+    from test_bridge_replay import matrix
+
+    origins = [
+        dict(
+            pair_id=str(i),
+            parent_id=f"parent-{i}",
+            initial_hash=f"geometry-{i}",
+            metal="Cu",
+            facet="111",
+            adsorbate="NO",
+            dft_settings_hash="pbe",
+            acceptance_rule="intact",
+            environment="same-build",
+        )
+        for i in range(2)
+    ]
+    attempts = [
+        dict(
+            origin,
+            system_id=f"{arm}-{origin['pair_id']}",
+            arm=arm,
+            attempt=1,
+            state="COMPLETED",
+            hardware="cpu",
+            accepted=True,
+            identity_retained=True,
+            top_k_recall=1,
+            false_elimination_rate=0,
+            dft_core_hours=hours,
+            result_id=f"{arm}-{origin['pair_id']}",
+        )
+        for origin in origins
+        for arm, hours in (("A", 4), ("B", 3))
+    ]
+    overhead = dict(
+        system_id="shared-clean",
+        attempt=1,
+        cost_only=True,
+        state="COMPLETED",
+        dft_core_hours=6,
+    )
+    plan = dict(
+        origins=origins,
+        holdout_metals=["Cu"],
+        from_tasks=True,
+        closed=True,
+        limits=dict(
+            min_recall=1, max_false_elimination=0, max_acceptance_loss=0, max_identity_loss=0
+        ),
+    )
+    assert matrix(tasks=attempts, paired=plan)["paired"]["comparisons"][0]["decision"] == (
+        "prioritize_height_test"
+    )
+    plan.update(
+        overhead_system_ids={"shared": ["shared-clean"]},
+        overhead_allocation={"shared": {"usage": {"A": 1, "B": 4, "C": 1}}},
+    )
+    report = matrix(tasks=[*attempts, overhead], paired=plan)["paired"]
+    comparison = report["comparisons"][0]
+    assert comparison["metrics"]["dft_core_hours"]["parent_mean_t95"] == [-1, -1]
+    costs = comparison["dft_cost_sensitivity"]
+    assert [
+        [costs[mode][arm]["dft_core_hours_per_unique_valid"] for arm in "AB"]
+        for mode in ("none", "equal", "usage")
+    ] == [[4, 3], [5, 4], [4.5, 5]]
+    assert comparison["decision"] == "retain_direct_control"
+    assert comparison["decision_reasons"] == ["cost_per_valid_result_not_lower"]
+    plan["overhead_allocation"]["shared"]["usage"] = dict.fromkeys("ABC", 1e308)
+    trial = matrix(tasks=[*attempts, overhead], paired=plan)["paired"]
+    assert trial["overhead_sensitivity"]["usage"]["shared"]["dft_core_hours"]["conserved"]
+    assert trial["comparisons"][0]["decision"] == "prioritize_height_test"
+    open_bill = dict(overhead, state="RUNNING")
+    incomplete = matrix(tasks=[*attempts, open_bill], paired=plan)["paired"]["comparisons"][0]
+    assert incomplete["decision_reasons"] == ["cost_per_valid_result_unresolved"]
+    assert incomplete["dft_cost_sensitivity"]["usage"]["B"]["dft_core_hours_bounds"] == [8, None]
+    # Different chemistry groups may share the bill without known subgroup usage.
+    origins[1]["facet"] = "100"
+    for row in attempts[2:]:
+        row["facet"] = "100"
+    scoped = matrix(tasks=[*attempts, overhead], paired=plan)["paired"]["comparisons"]
+    local = next(row for row in scoped if row["facet"] == "100" and row["arm"] == "B")
+    pooled = next(row for row in scoped if row["metal"] == "Cu" and row["facet"] is None)
+    assert local["dft_cost_sensitivity"]["usage"]["B"]["dft_core_hours_bounds"] == [3, 5]
+    assert local["decision"] == "insufficient_evidence"
+    assert local["dft_cost_scope"] == "subset"
+    assert pooled["dft_cost_scope"] == "campaign"
+    assert pooled["dft_cost_sensitivity"]["usage"]["B"]["dft_core_hours_bounds"] == [8, 8]
+    tiny_bill = dict(overhead, dft_core_hours=5e-324)
+    ledger = matrix(tasks=[*attempts, tiny_bill], paired=plan)["paired"]["overhead_sensitivity"]
+    assert ledger["usage"]["shared"]["dft_core_hours"]["allocated_bounds"] == [5e-324, 5e-324]
+
+
+def test_holdout_metal_bounds_distinguish_candidate_and_parent_populations():
+    from scipy.stats import t
+    from test_bridge_replay import matrix
+
+    origins = [
+        dict(
+            pair_id=str(i),
+            parent_id=f"p{i}",
+            initial_hash=f"geometry-{i}",
+            metal="Cu" if i < 7 else "Ag",
+            facet="111" if i < 6 else "100",
+            adsorbate="NO",
+            dft_settings_hash="pbe",
+            acceptance_rule="intact",
+            environment="cpu",
+            **({"rotation_group": "cu-family"} if i < 6 else {}),
+        )
+        for i in range(8)
+    ]
+    runs = [
+        dict(
+            origin,
+            arm=arm,
+            hardware="cpu",
+            accepted=(True if arm == "A" or i < 5 else None if i == 5 else False),
+            dft_core_hours=hours,
+            result_id=f"{arm}-{i}",
+        )
+        for i, origin in enumerate(origins)
+        for arm, hours in (("A", 4), ("B", 3))
+    ]
+    report = matrix(paired=dict(origins=origins, runs=runs, holdout_metals=["Cu"]))["paired"]
+    metal = next(
+        row
+        for row in report["comparisons"]
+        if row["metal"] == "Cu" and row["facet"] is None and row["arm"] == "B"
+    )
+    assert metal["split"] == "test" and metal["population"] == 7
+    metric = metal["metrics"]["accepted"]
+    assert (metric["parents"], metric["roster_parents"], metric["pairs"]) == (2, 2, 6)
+    assert metric["delta"] == -0.5
+    assert metric["parent_mean_t95"] == approx(t.interval(0.95, 1, loc=-0.5, scale=0.5))
+    assert metric["roster_bounds"] == approx([-2 / 7, -1 / 7])
+    assert metric["parent_roster_bounds"] == approx([-7 / 12, -0.5])
+    assert metal["arm_summary"]["B"]["roster_acceptance_bounds"] == approx([5 / 7, 6 / 7])
+    assert metal["arm_summary"]["B"]["dft_core_hours_bounds"] == [21, 21]
+    assert all(
+        row["split"] == "development" for row in report["comparisons"] if row["metal"] == "Ag"
+    )
+
+
 def test_paired_ml_relabel_preserves_screen_uncertainty_stdio(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "packages/chem_compute_ml/tests"))
     from chem_compute_ml.aligned_validation import digest
@@ -337,11 +494,28 @@ def test_paired_ml_relabel_preserves_screen_uncertainty_stdio(tmp_path, monkeypa
             audit["comparison_group"]: {"B": audit["design_sha256"]},
         }
 
-        def replay(export, request_id):
+        def replay(export, request_id, *, tasks=None):
             return call_mcp_tool(
                 process,
                 tool,
-                {"paired": {k: export[k] for k in ("paired", "paired_sha256")}},
+                dict(
+                    paired={k: export[k] for k in ("paired", "paired_sha256")}
+                    | (
+                        dict(
+                            from_tasks=True,
+                            closed=True,
+                            limits=dict(
+                                min_recall=0.5,
+                                max_false_elimination=2 / 3,
+                                max_acceptance_loss=0,
+                                max_identity_loss=0,
+                            ),
+                        )
+                        if tasks is not None
+                        else {}
+                    ),
+                    **({"tasks": tasks} if tasks is not None else {}),
+                ),
                 request_id,
             )
 
@@ -350,6 +524,28 @@ def test_paired_ml_relabel_preserves_screen_uncertainty_stdio(tmp_path, monkeypa
         observed = early["screening"][digest(audit)]
         assert observed["pool_top_k_recall"] is None
         assert observed["false_elimination_bounds"] == audit["false_elimination_bounds"]
+        assert observed["finite_pool_bounds"]["false_elimination_rate"] == approx([0.5, 2 / 3])
+        assert observed["finite_pool_bounds"]["top_k_recall"] == [0, 1]
+        tasks = [
+            dict(
+                origin,
+                arm=arm,
+                system_id=f"{arm}-{origin['pair_id']}",
+                attempt=1,
+                state="COMPLETED",
+                hardware="cpu",
+                accepted=True,
+                identity_retained=True,
+                result_id=f"{arm}-{origin['pair_id']}",
+                dft_core_hours=cost,
+                **({"top_k_recall": 1, "false_elimination_rate": 0} if arm == "A" else {}),
+            )
+            for origin in before["paired"]["origins"]
+            for arm, cost in (("A", 4), ("B", 3))
+        ]
+        joined = replay(before, 40, tasks=tasks)["paired"]["comparisons"][0]
+        assert "screening_pool_limits_unresolved_or_exceeded" in joined["decision_reasons"]
+        assert joined["arm_summary"]["B"]["dft_core_hours_bounds"] == [9, 9]
         for row, reference in zip(missing, references, strict=True):
             row["dft"] = reference
             row.pop("reference_pending")
@@ -359,6 +555,10 @@ def test_paired_ml_relabel_preserves_screen_uncertainty_stdio(tmp_path, monkeypa
         final = replay(after, 7)["paired"]
         observed = final["screening"][digest(verified)]
         assert observed["pool_false_elimination_rate"] == approx(2 / 3)
+        assert observed["finite_pool_bounds"]["false_elimination_rate"] == approx([2 / 3, 2 / 3])
+        rebound = replay(after, 41, tasks=tasks)["paired"]["comparisons"][0]
+        assert "screening_pool_limits_unresolved_or_exceeded" not in rebound["decision_reasons"]
+        assert rebound["arm_summary"]["B"]["dft_core_hours_bounds"] == [9, 9]
         assert all(row["decision"] == "insufficient_evidence" for row in final["comparisons"])
         assert final["causal_savings"] is None
 
@@ -398,6 +598,7 @@ def test_paired_ml_relabel_preserves_screen_uncertainty_stdio(tmp_path, monkeypa
         )
         assert projected["pool_top_k_recall"] is None
         assert projected["false_elimination_interval"] == report["false_elimination_interval"]
+        assert projected["finite_pool_bounds"]["false_elimination_rate"] == approx([0.5, 0.8])
 
         inject = deepcopy(after["paired"])
         inject["from_tasks"] = True
