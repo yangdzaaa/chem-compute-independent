@@ -11,6 +11,14 @@ from scipy.special import expit, logsumexp
 R_KJ_MOL_K = 0.00831446261815324
 
 
+class FreeEnergyIdentifiabilityError(ValueError):
+    """A sampled free energy is numerically or statistically unidentifiable."""
+
+    def __init__(self, message, diagnostic):
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
 def _array(values, name, maximum=250_000):
     data = np.asarray(values, dtype=float)
     if data.ndim != 1 or not 2 <= len(data) <= maximum or not np.isfinite(data).all():
@@ -220,6 +228,41 @@ def _timed_ti(windows, blocks):
     return delta, result
 
 
+def _read_gromacs_dhdl_windows(windows):
+    if not 2 <= len(windows) <= 128:
+        raise ValueError("gromacs_dhdl_windows requires 2-128 lambda windows")
+    parsed = []
+    for window in windows:
+        path = window["path"]
+        column = window.get("dudlambda_column", 1)
+        time_column = window.get("time_column", 0)
+        time_unit = window.get("time_unit", "ps")
+        if type(column) is not int or type(time_column) is not int or time_unit not in {"ps", "fs"}:
+            raise ValueError("GROMACS dhdl columns must be integers and time_unit must be ps or fs")
+        times, derivatives = [], []
+        with open(path, encoding="utf-8") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line or line[0] in "#@":
+                    continue
+                fields = line.split()
+                if max(column, time_column) >= len(fields):
+                    raise ValueError(f"GROMACS dhdl row has no requested column: {path}")
+                try:
+                    times.append(float(fields[time_column]) * (0.001 if time_unit == "fs" else 1))
+                    derivatives.append(float(fields[column]))
+                except ValueError as exc:
+                    raise ValueError(f"invalid GROMACS dhdl numeric row in {path}") from exc
+        parsed.append(
+            dict(
+                **{"lambda": window["lambda"]},
+                time_ps=times,
+                dudlambda_kj_mol=derivatives,
+            )
+        )
+    return parsed
+
+
 def _decorrelated_indices(observable, start):
     from pymbar.timeseries import statistical_inefficiency_fft, subsample_correlated_data
 
@@ -263,7 +306,14 @@ def estimate(spec):
             spec
         ):
             raise ValueError("Work samples and work decorrelation apply to FEP or BAR")
-        if "ti_windows" in spec:
+        if "gromacs_dhdl_windows" in spec:
+            if "ti_windows" in spec or "lambda" in spec:
+                raise ValueError("Use one TI input form")
+            delta, details = _timed_ti(
+                _read_gromacs_dhdl_windows(spec["gromacs_dhdl_windows"]),
+                blocks,
+            )
+        elif "ti_windows" in spec:
             if "lambda" in spec or "dudlambda_kj_mol" in spec:
                 raise ValueError("Use either ti_windows or lambda and derivative means")
             delta, details = _timed_ti(spec["ti_windows"], blocks)
@@ -429,6 +479,38 @@ def mbar_delta(spec):
     threshold = spec.get("minimum_sampled_overlap", 0)
     if not 0 <= threshold < 1:
         raise ValueError("minimum_sampled_overlap must be in [0, 1)")
+    pair_overlap = np.minimum(sampled_overlap, sampled_overlap.T)
+    upper = pair_overlap[np.triu_indices(len(counts), 1)]
+    min_pair_overlap = float(upper.min()) if len(upper) else 1.0
+    numerical_floor = np.finfo(float).eps * max(1, len(counts))
+    weak_reference = 1 / float(max(selected_counts))
+    if threshold > 0 and min_pair_overlap <= threshold:
+        diagnostic = dict(
+            status="disconnected_at_requested_threshold",
+            minimum_pair_overlap=min_pair_overlap,
+            requested_threshold=threshold,
+            sampled_state_count=len(counts),
+            suggestion="Add equilibrated intermediate windows or lower the diagnostic threshold only when independent overlap evidence supports it.",
+        )
+        raise FreeEnergyIdentifiabilityError(
+            "MBAR sampled states are disconnected at the supplied overlap threshold",
+            diagnostic,
+        )
+    if min_pair_overlap <= numerical_floor:
+        diagnostic = dict(
+            status="numerically_disconnected",
+            minimum_pair_overlap=min_pair_overlap,
+            numerical_floor=numerical_floor,
+            sampled_state_count=len(counts),
+            suggestion="Add one or more equilibrated intermediate lambda windows and rerun overlap diagnostics before interpreting MBAR.",
+        )
+        raise FreeEnergyIdentifiabilityError(
+            "MBAR sampled states are numerically disconnected: "
+            f"minimum pair overlap {min_pair_overlap:.3e} is at the "
+            f"floating-point floor {numerical_floor:.3e}; add an intermediate window",
+            diagnostic,
+        )
+    identifiability = "weak_overlap" if min_pair_overlap < weak_reference else "connected"
     reachable = np.arange(len(counts)) == 0
     edges = np.minimum(sampled_overlap, sampled_overlap.T) > threshold
     while True:
@@ -437,7 +519,17 @@ def mbar_delta(spec):
             break
         reachable = expanded
     if not reachable.all():
-        raise ValueError("MBAR sampled states are disconnected at the supplied overlap threshold")
+        diagnostic = dict(
+            status="disconnected_at_requested_threshold",
+            minimum_pair_overlap=min_pair_overlap,
+            requested_threshold=threshold,
+            sampled_state_count=len(counts),
+            suggestion="Add equilibrated intermediate windows or lower the diagnostic threshold only when independent overlap evidence supports it.",
+        )
+        raise FreeEnergyIdentifiabilityError(
+            "MBAR sampled states are disconnected at the supplied overlap threshold",
+            diagnostic,
+        )
     delta = model.compute_free_energy_differences(compute_uncertainty=True)
     if not (np.isfinite(delta["Delta_f"]).all() and np.isfinite(delta["dDelta_f"]).all()):
         raise ValueError("MBAR returned nonfinite free-energy differences or uncertainties")
@@ -447,6 +539,13 @@ def mbar_delta(spec):
         free_energy_differences_kj_mol=(rt * np.asarray(delta["Delta_f"])).tolist(),
         uncertainty_kj_mol=(rt * np.asarray(delta["dDelta_f"])).tolist(),
         overlap=overlap["matrix"].tolist(),
+        overlap_diagnostics=dict(
+            minimum_pair_overlap=min_pair_overlap,
+            numerical_floor=numerical_floor,
+            weak_overlap_reference=weak_reference,
+            identifiability=identifiability,
+            connected_at_requested_threshold=bool(reachable.all()),
+        ),
         sampled_overlap_threshold=threshold,
         state_sampling=sampling,
         target_state_indices=list(range(len(counts), len(reduced))),

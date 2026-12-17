@@ -437,6 +437,16 @@ def tools() -> list[ToolSpec]:
                         "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
                     }, required=["lambda", "time_ps", "dudlambda_kj_mol"]),
                 },
+                "gromacs_dhdl_windows": {
+                    "type": "array", "minItems": 2, "maxItems": 128,
+                    "items": object_schema({
+                        "path": {"type": "string", "minLength": 1},
+                        "lambda": {"type": "number"},
+                        "time_column": {"type": "integer", "minimum": 0},
+                        "dudlambda_column": {"type": "integer", "minimum": 0},
+                        "time_unit": {"enum": ["ps", "fs"]},
+                    }, required=["path", "lambda"]),
+                },
                 "blocks": {"type":"integer","minimum":2,"maximum":64},
                 "decorrelate_work": {"type": "boolean"},
                 "reduced_potentials": {"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1}},
@@ -461,6 +471,7 @@ def tools() -> list[ToolSpec]:
                     "oneOf": [
                         {"required": ["lambda", "dudlambda_kj_mol"]},
                         {"required": ["ti_windows"]},
+                        {"required": ["gromacs_dhdl_windows"]},
                     ],
                 },
             ]},
@@ -971,9 +982,31 @@ def md_analysis_free_energy(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["status"] != "PASS":
         return md_analysis_blocked_payload(readiness)
-    from chem_compute_md.free_energy import estimate, mbar_delta
+    from chem_compute_md.free_energy import FreeEnergyIdentifiabilityError, estimate, mbar_delta
     options = {key: value for key, value in arguments.items() if not key.endswith("_ref")}
-    result = mbar_delta(options) if options.get("method") == "mbar" else estimate(options)
+    try:
+        result = mbar_delta(options) if options.get("method") == "mbar" else estimate(options)
+    except FreeEnergyIdentifiabilityError as exc:
+        return md_boundary_payload(
+            {
+                "status": "blocked",
+                "readiness": readiness,
+                "blockers": ["free_energy_not_identifiable"],
+                "identifiability": exc.diagnostic,
+                "diagnostic": str(exc),
+                "scientific_qualification_passed": False,
+            }
+        )
+    except ValueError as exc:
+        return md_boundary_payload(
+            {
+                "status": "blocked",
+                "readiness": readiness,
+                "blockers": ["invalid_free_energy_input"],
+                "diagnostic": str(exc),
+                "scientific_qualification_passed": False,
+            }
+        )
     return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
 
 

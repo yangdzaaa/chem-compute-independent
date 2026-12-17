@@ -384,6 +384,20 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `method=ti` 可对 `lambda` 和 `dudlambda_kj_mol` 均值积分。需要误差估计时，改传包含实际时间和同步导数的 `ti_windows`。用每窗的 `time_range_ps` 裁去热化段，用 `max_sample_gap_ps` 拒绝穿越记录空档的积分。每窗按物理时长分块，边界内插后计算时间均值，再传播各窗方差。区间假定窗口彼此独立、块足够长，且不含积分离散误差。时间回退或分块样本不足时，修正窗口输入。只提供窗口均值时省略 `blocks`。以下非均匀示例的积分为 3 kJ/mol。
 
+GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。每个窗口显式给出 lambda 和时间、dH/dlambda 列号，时间单位默认为 ps。注释和 Grace 头会跳过，dH/dlambda 按 kJ/mol 读取。该入口只负责解析和 TI 时间分块，仍需用原始 `dhdl` 头、温度、平衡区间和独立窗口证据复核。下例使用两个隔离的 XVG 文件。
+
+```json mcp=md_analysis_free_energy case=gromacs_dhdl_ti
+{
+  "method": "ti",
+  "temperature_k": 300,
+  "blocks": 2,
+  "gromacs_dhdl_windows": [
+    {"path": "lambda0.dhdl.xvg", "lambda": 0},
+    {"path": "lambda1.dhdl.xvg", "lambda": 1}
+  ]
+}
+```
+
 ```json mcp=md_analysis_free_energy case=ti_timed_windows
 {
   "method": "ti",
@@ -397,6 +411,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 ```
 
 `method=mbar` 使用同温的无量纲约化势。前 K 行为采样态，列按 `sample_counts` 的状态顺序分组。可追加零自采样目标态，例如无偏态。可指定各态的 `equilibration_start_indices`，也可传与原始列一一对应的 `decorrelation_observables`。查询 `selected_input_column_indices` 时设置 `include_sample_indices=true`。权重有效量用于检查目标态的样本权重是否集中，时间序列有效量用于诊断相关性。PyMBAR 的协方差误差以保留样本近似独立为前提。若采样态在指定重叠阈值下失联，检查相邻态证据、补采样再计算。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/4.0.3/mbar.html)
+`overlap_diagnostics.identifiability=numerically_disconnected` 表示最小样本态重叠已到浮点数值底，输出被阻断。即使显式设置 `minimum_sampled_overlap`，也只改变诊断阈值，不能恢复不可辨识的自由能。此时补充平衡的中间 lambda 窗，再查看重叠图和有效样本。`disconnected_at_requested_threshold` 表示按用户指定阈值断开，保留最小重叠和阈值供复核。`weak_overlap` 表示仍可数值求解但重叠低于单态样本量的经验参考，结果仍标记为未评估。
 
 ```json mcp=md_analysis_free_energy case=mbar_targets
 {
@@ -410,6 +425,21 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
     [1, 1, 1, 1, 0, 0, 0, 0],
     [0, 0, 0, 0, 0, 0, 0, 0],
     [2, 2, 2, 2, 2, 2, 2, 2]
+  ]
+}
+```
+
+OpenMM 的 lambda 窗口可把每个窗口的平衡坐标在所有 lambda 势函数上回评为无量纲 `u_kn=U_k/(RT)`，按窗口顺序拼接列并传 `sample_counts`。同一组坐标可同时形成相邻 BAR 的正反向功和每个窗口的 `dudlambda`，再分别调用 MBAR、BAR 与 TI。下面的参数只定义接口形状，实际调用须用 OpenMM 版本、温度、积分步长和源哈希交接的真实样本替换。
+
+```json mcp=md_analysis_free_energy case=openmm_lambda_windows
+{
+  "method": "mbar",
+  "temperature_k": 300,
+  "sample_counts": [4, 4, 4],
+  "reduced_potentials": [
+    [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
+    [1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1],
+    [2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0]
   ]
 }
 ```
