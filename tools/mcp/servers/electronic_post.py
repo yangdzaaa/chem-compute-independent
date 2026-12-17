@@ -151,8 +151,8 @@ def analysis_schema():
         scf=source_schema(),
         kind={
             "type": "string",
-            "enum": ["bands", "optics", "gw", "bse", "wannier_eig"],
-            "description": "Default bands. XML for bands, optics or BSE transitions, OUTCAR for GW and .eig for Wannier.",
+            "enum": ["bands", "optics", "gw", "bse", "dfpt", "wannier_eig", "many_body_input"],
+            "description": "Default bands. XML for bands, optics, BSE and dfpt. OUTCAR for GW, .eig for Wannier, INCAR for many_body_input.",
         },
         response={
             "type": "string",
@@ -170,6 +170,20 @@ def analysis_schema():
             "items": {"type": "number", "minimum": 0},
             "description": "Optics only. Integrate projected dielectric loss inside a covered interval and retain native points in that interval.",
         },
+        gw_iteration={
+            "type": "integer", "minimum": 1,
+            "description": "GW only. Select the numbered QP iteration as printed by VASP.",
+        },
+        input_context=object_schema(
+            {
+                "vasp_version": {"type": "string", "pattern": r"^\d+\.\d+(?:\.\d+[a-z]?)?$"},
+                "system": {"type": "string", "enum": ["metal", "insulator", "slab", "molecule", "unknown"]},
+                "artifacts": object_schema({
+                    "wavecar": source_schema(), "waveder": source_schema(), "screened_kernel": source_schema(),
+                }),
+            },
+            ["vasp_version"],
+        ),
         kpath={
             "type": "string",
             "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",
@@ -716,6 +730,14 @@ def tools() -> list[ToolSpec]:
                                 "type": "string",
                                 "enum": ["total", "spin_up", "spin_down", "diff", "diff_x", "diff_y", "diff_z"],
                             },
+                            "components": {
+                                "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": True,
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["total", "spin_up", "spin_down", "diff", "diff_x", "diff_y", "diff_z"],
+                                },
+                                "description": "Reduce several native components in one pass. Omit component, fermi_ev and vacuum_fraction.",
+                            },
                             "axis": {"type": "string", "enum": ["a", "b", "c"]},
                             "slice_index_0based": {"type": "integer", "minimum": 0},
                             "persistent_cache": {"type": "boolean"},
@@ -791,7 +813,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="sumo_band_dos_render",
             description=(
-                "Use parse_only with analysis_batch for XML bands, spin, projections, input previews, optics, GW or Wannier .eig. "
+                "Use parse_only with analysis_batch for XML bands, spin, projections, input previews, optics, GW, BSE, static electric response or Wannier .eig. "
                 "Use electronic_prepare_followup to prepare verified local inputs. "
                 "Use parse_only with doscar to inspect native DOSCAR or DOSCAR.gz with declared projection columns. "
                 "For DOS use dos_batch with one-based atoms, window_ev relative to each Fermi level and a positive near_fermi_ev radius. "
@@ -851,6 +873,7 @@ def tools() -> list[ToolSpec]:
                             "fermi_ev": {"type": "number"},
                             "compare_xml": object_schema({
                                 "source": source_schema(),
+                                "scf": source_schema(),
                                 "include_cartesian_magnetization": {
                                     "type": "boolean",
                                     "description": "Rotate XML spinor projections using its explicit SAXIS.",

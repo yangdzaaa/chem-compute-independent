@@ -591,21 +591,28 @@ def bond_component(directory, component, before, context, stamps, cache):
 
     source, sites, spec = json.loads(context)
     labels = sorted(spec["bond_labels"]) if "bond_labels" in spec else [spec["bond_label"]]
+    curve, listing, log = [path for path, _ in stamps]
+
+    def read_quality():
+        return json.dumps(parse_lobster_output(log), allow_nan=False)
 
     def read():
-        curve, listing, log = [path for path, _ in stamps]
-        quality = parse_lobster_output(log)
         population = read_lobster_population(directory, component, filenames=(curve.name, listing.name))
-        parsed = {"quality": quality, "curves": {}, "errors": {}}
+        parsed = {"curves": {}, "errors": {}}
         for label in labels:
             try:
                 parsed["curves"][label] = parse_lobster_cohp(directory, label, component, population=population)
             except ValueError as exc:
                 parsed["errors"][label] = str(exc)
-        unchanged(stamps)
+        unchanged(stamps[:2])
         return json.dumps(parsed, allow_nan=False)
 
-    parsed = json.loads(cache.get(["lobster_curves.v5", str(directory), component, before, labels], read))
+    quality = json.loads(cache.get(["lobster_quality.v1", str(log), before[log.name]], read_quality, count=False))
+    parsed = json.loads(cache.get([
+        "lobster_curves.v6", str(directory), component, before[curve.name], before[listing.name],
+        curve.name, listing.name, labels,
+    ], read))
+    parsed["quality"] = quality
     if "bond_labels" in spec:
         values, detail = bond_set(directory, source, spec, sites, component, parsed=parsed)
     else:

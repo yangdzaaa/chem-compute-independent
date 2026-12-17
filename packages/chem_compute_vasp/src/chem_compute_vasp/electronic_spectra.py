@@ -9,6 +9,7 @@ from xml.etree import ElementTree as ET
 
 GW_ALGORITHMS = {"g0w0", "gw0", "gw", "evgw0", "evgw", "qpgw0", "qpgw", "gw0r", "gwr", "g0w0r", "evgw0r"}
 TENSOR_COMPONENTS = ("energy", "xx", "yy", "zz", "xy", "yz", "zx")
+_BSE_CONTROLS = {"IBSE", "NBANDS", "NBANDSO", "NBANDSV", "OMEGAMAX", "ANTIRES", "LMODELHF"}
 
 
 class ResponseTarget:
@@ -18,14 +19,20 @@ class ResponseTarget:
         self.response = response
         self.transitions = transitions
         self.algorithm = None
+        self.version = None
         self.controls = {}
         self.tensor = None
         self.builder = None
         self.depth = 0
         self.rows = 0
+        self.scope = []
 
     def start(self, tag, attrs):
+        self.scope.append(tag)
+        if len(self.scope) > 128:
+            raise ValueError("response_xml_depth_limit")
         if not self.depth:
+            name = attrs.get("name")
             requested = (
                 tag == "varray" and attrs.get("name") == "opticaltransitions"
                 if self.transitions
@@ -39,7 +46,12 @@ class ResponseTarget:
                         if self.transitions
                         else "select_one_dielectric_response_by_comment"
                     )
-            elif tag != "i" or attrs.get("name") not in {"ALGO", "LOPTICS", "LEPSILON", "LCALCEPS"}:
+            elif tag != "i" or (name not in {"ALGO", "LOPTICS", "LEPSILON", "LCALCEPS"} and not (
+                self.transitions and (
+                    (self.scope == ["modeling", "generator", "i"] and name == "version")
+                    or (self.scope[1:2] == ["parameters"] and name in _BSE_CONTROLS)
+                )
+            )):
                 return
             self.builder = ET.TreeBuilder()
         if tag in {"v", "r"}:
@@ -54,6 +66,7 @@ class ResponseTarget:
             self.builder.data(text)
 
     def end(self, tag):
+        self.scope.pop()
         if self.depth:
             self.builder.end(tag)
             self.depth -= 1
@@ -67,6 +80,11 @@ class ResponseTarget:
                         if self.algorithm is not None and value.casefold() != self.algorithm.casefold():
                             raise ValueError("conflicting_optical_algorithm")
                         self.algorithm = value
+                    elif flag == "version":
+                        self.version = value
+                    elif flag in _BSE_CONTROLS:
+                        if self.controls.setdefault(flag, value) != value:
+                            raise ValueError("conflicting_bse_parameter:" + flag)
                     else:
                         logical = value.lower().strip(".")
                         if logical not in {"t", "f", "true", "false"}:
@@ -236,9 +254,18 @@ def bse(path, item):
         raise ValueError("discrete_optical_transitions_missing")
     return {
         "algorithm": target.algorithm,
+        "vasp_version": target.version,
+        "method_evidence": {
+            "family": optical_method(target.algorithm, {}),
+            "effective_parameters_as_stored": {
+                name: value for name, value in target.controls.items() if name in _BSE_CONTROLS
+            },
+        },
+        "energy_reference": "excitation_energy",
         "points": len(transitions),
         "transitions": transitions,
         "lowest_reported_transition_ev": min(v["energy_ev"] for v in transitions),
+        "nonpositive_transition_count": sum(v["energy_ev"] <= 0 for v in transitions),
         "optical_gap_ev": None,
         "binding_energy_ev": None,
     }
@@ -252,19 +279,32 @@ def gw(path, item):
     blocks = {}
     block_coordinates = {}
     iteration_records = set()
-    k = spin = coordinates = header = active = algorithm = iteration = None
+    requested_iteration = item.get("gw_iteration")
+    k = spin = coordinates = header = active = algorithm = iteration = version = base_column = None
+    last_index = None
+    controls = {}
     with open_grid(path) as stream:
         while raw := stream.readline(MAX_LINE_BYTES + 1):
             if len(raw) > MAX_LINE_BYTES:
                 raise ValueError("qp_line_byte_limit")
             line = raw.decode(errors="replace")
+            if match := re.match(r"\s*vasp\.([\d.]+[a-z]?)\b", line, re.I):
+                if version is not None and version != match[1]:
+                    raise ValueError("conflicting_gw_version")
+                version = match[1]
             if match := re.match(r"\s*ALGO\s*=\s*([a-zA-Z0-9]+)\b", line, re.I):
                 found = match[1]
                 if algorithm is not None and algorithm.lower() != found.lower():
                     raise ValueError("conflicting_gw_algorithm")
                 algorithm = found
+            if match := re.match(r"\s*(NELMGW|NELM|NBANDS|NBANDSGW|NOMEGA|ENCUTGW)\s*=\s*([\d.EeDd+-]+)", line):
+                name, raw_value = match.groups()
+                value = numbers([raw_value])[0]
+                if controls.setdefault(name, value) != value:
+                    raise ValueError("conflicting_gw_parameter:" + name)
             if match := re.match(r"\s*QP shifts .*?\biteration\s+(\d+)\b", line, re.I):
                 iteration = int(match[1])
+                active = k = spin = coordinates = None
             if match := re.search(r"spin component\s+(\d+)", line, re.I):
                 spin = int(match[1])
                 k = active = None
@@ -274,17 +314,24 @@ def gw(path, item):
                 active = None
             fields = line.split()
             if fields[:2] == ["band", "No."] and "QP-energies" in fields:
-                if not k or fields[2:4] != ["KS-energies", "QP-energies"]:
+                if requested_iteration is not None and iteration != requested_iteration:
+                    continue
+                if len(fields) >= 4 and fields[2] == "old" and fields[3] in {"QP-enery", "QP-energy"}:
+                    fields[2:4] = ["previous-QP-energies"]
+                if not k or len(fields) < 4 or len(fields) != len(set(fields)) or fields[2] not in {
+                    "KS-energies", "DFT-energies", "previous-QP-energies",
+                } or fields[3] != "QP-energies":
                     raise ValueError("unsupported_qp_header")
                 if (spin, k) in blocks:
                     raise ValueError("repeated_qp_table_select_one_run")
                 if header is not None and fields != header:
                     raise ValueError("qp_header_mismatch")
                 header = fields
+                base_column = header[2]
                 active = blocks[spin, k] = []
-                block_coordinates[spin, k] = numbers(coordinates) if len(coordinates) == 3 else None
-                if iteration is not None:
-                    iteration_records.add(iteration)
+                last_index = None
+                block_coordinates[spin, k] = numbers(coordinates) if coordinates and len(coordinates) == 3 else None
+                iteration_records.add(iteration)
                 continue
             if active is None or (not fields and not active):
                 continue
@@ -292,33 +339,47 @@ def gw(path, item):
                 active = None
                 continue
             band = int(fields[0])
-            if band < 1 or (active and band != active[-1] + 1):
+            if band < 1 or (last_index is not None and band != last_index + 1):
                 raise ValueError("qp_band_order_mismatch")
             if len(fields) != len(header) - 1 or len(points) >= 100000:
                 raise ValueError("qp_table_invalid_or_large")
             values = dict(zip(header[2:], numbers(fields[1:]), strict=True))
-            ks, qp = values["KS-energies"], values["QP-energies"]
+            baseline, qp = values[base_column], values["QP-energies"]
+            correction = qp - baseline
+            if not math.isfinite(correction):
+                raise ValueError("nonfinite_qp_correction")
             active.append(band)
+            last_index = band
             points.append({
                 "spin": spin, "kpoint": k, "band": band,
-                "ks_ev": ks, "qp_ev": qp, "correction_ev": qp - ks,
+                "ks_ev": baseline if base_column != "previous-QP-energies" else None,
+                "baseline_energy_ev": baseline, "qp_ev": qp, "correction_ev": correction,
                 **({"renormalization_factor": values["Z"]} if "Z" in values else {}),
                 **({"occupation_as_stored": values["occupation"]} if "occupation" in values else {}),
             })
     if not points:
-        raise ValueError("qp_table_missing")
+        raise ValueError("requested_gw_iteration_missing" if requested_iteration is not None else "qp_table_missing")
     if len({tuple(bands) for bands in blocks.values()}) != 1 or any(
         not block for block in blocks.values()
     ):
         raise ValueError("incomplete_qp_blocks")
     if len(iteration_records) > 1:
         raise ValueError("mixed_gw_iterations")
+    selected_iteration = next(iter(iteration_records))
+    baseline_kind = (
+        "reported_dft" if base_column == "DFT-energies"
+        else "previous_qp" if base_column == "previous-QP-energies"
+        else "reported_ks_column"
+    )
     return {
         "method_evidence": {
             "algorithm": algorithm,
             "family": "gw" if (algorithm or "").lower() in GW_ALGORITHMS else "unverified",
-            "iteration": next(iter(iteration_records), None),
+            "iteration": selected_iteration,
         },
+        "vasp_version": version,
+        "reported_controls": controls,
+        "correction_reference": baseline_kind,
         "quasiparticles": points,
         "kpoint_blocks": [
             {"spin": spin, "kpoint": k, "coordinate_as_stored": coords}

@@ -469,6 +469,158 @@ def test_optical_window_skill_example_stdio(tmp_path):
         server.wait()
 
 
+def test_static_response_skill_example_stdio(tmp_path):
+    import gzip
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="static_electric_response")
+    args["workdir"] = str(tmp_path)
+    options = args["analysis_batch"]
+    sample = options["samples"][0]
+    path = tmp_path / sample["path"]
+    born = '<array name="born_charges"><dimension dim="1">ion</dimension>'
+    plus = "<set><v>2 .1 0</v><v>0 2 0</v><v>0 0 2</v></set>"
+    minus = "<set><v>-2 -.1 0</v><v>0 -2 0</v><v>0 0 -2</v></set>"
+    born += plus + minus + "</array>"
+    epsilon = '<varray name="epsilon"><v>4 0 0</v><v>0 5 0</v><v>0 0 6</v></varray>'
+    ionic = '<varray name="epsilon_ion"><v>1 0 0</v><v>0 2 0</v><v>0 0 3</v></varray>'
+    xml = (
+        '<modeling><generator><i name="version">6.3.2</i></generator>'
+        '<incar><i name="IBRION">0</i></incar>'
+        '<parameters><separator><i name="LEPSILON">T</i><i name="IBRION">8</i>'
+        '<i name="LRPA">F</i></separator></parameters>'
+        '<atominfo><atoms>2</atoms><array name="atoms"><set>'
+        '<rc><c>Na</c></rc><rc><c>Cl</c></rc></set></array></atominfo>'
+        f'<calculation>{epsilon}</calculation><calculation>{epsilon}{ionic}{born}</calculation></modeling>'
+    )
+
+    def write(contents):
+        path.write_bytes(contents)
+        sample["source_sha256"] = hashlib.sha256(contents).hexdigest()
+
+    payload = gzip.compress(xml.encode(), mtime=0)
+    write(payload)
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    server = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        assert "dfpt" in schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]["kind"]["enum"]
+
+        def run(index):
+            reply = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)
+            assert reply["handler_executed"], reply.get("error")
+            return reply["result"]
+
+        record = run(4)["records"][0]
+        assert record["calculation_1based"] == 2
+        assert record["vasp_version"] == "6.3.2"
+        assert record["method_evidence"]["effective_flags"] == {"LEPSILON": True, "IBRION": 8, "LRPA": False}
+        assert record["dielectric"]["ion_clamped"]["tensor"][2][2] == 6
+        assert record["dielectric"]["ionic_contribution"]["tensor"][2][2] == 3
+        charges = record["born_effective_charges"]
+        assert charges["acoustic_sum_residual"] == [[0] * 3] * 3
+        assert [atom["symbol"] for atom in charges["atoms"]] == ["Na", "Cl"]
+        assert charges["atoms"][0]["tensor"][0][1] == 0.1
+        assert charges["atoms"][0]["tensor"][1][0] == 0
+        options["detail"] = False
+        compact = run(5)
+        assert compact["disk_hits"] == 1
+        assert "atoms" not in compact["records"][0]["born_effective_charges"]
+        options["detail"] = True
+        write(gzip.compress(xml.replace(minus, "").encode()))
+        partial = run(6)
+        assert partial["status"] == "partial"
+        assert partial["records"][0]["issues"]["born"] == "born_atom_count_or_order_unverified"
+        assert partial["records"][0]["dielectric"] == record["dielectric"]
+        write(gzip.compress(xml.replace(f"{epsilon}{ionic}{born}", born).encode()))
+        assert run(7)["records"][0]["dielectric"] == {}
+        write(payload[:-4])
+        assert run(8)["errors"][0]["reason"] == "compressed_xml_corrupt_or_truncated"
+        write(payload)
+        assert run(9)["records"][0] == record
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_many_body_input_skill_example_stdio(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="many_body_input_review")
+    args["workdir"] = str(tmp_path)
+    sample = args["analysis_batch"]["samples"][0]
+    context = sample["input_context"]
+
+    def source(name, data):
+        (tmp_path / name).write_bytes(data)
+        return {"id": name, "path": name, "source_sha256": hashlib.sha256(data).hexdigest()}
+
+    sample.update(source("INCAR", b"ALGO=BSE\nNBANDSO=4\nNBANDSV=8\nOMEGAMAX=18\n"))
+    server = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        properties = schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]
+        assert "many_body_input" in properties["kind"]["enum"]
+        assert properties["input_context"]["properties"]["vasp_version"]["type"] == "string"
+
+        def run(index):
+            receipt = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)
+            assert receipt["handler_executed"], receipt.get("error")
+            return receipt["result"]
+
+        absent = run(4)["records"][0]
+        assert absent["required_artifact_roles"] == ["wavecar", "waveder", "screened_kernel"]
+        assert absent["issues"]["screened_kernel"] == "required_input_evidence_missing"
+        assert absent["incar_controls"]["NBANDSO"] == 4
+        context["artifacts"] = {
+            "wavecar": source("WAVECAR", b"wave fixture"),
+            "waveder": source("WAVEDER", b"derivative fixture"),
+            "screened_kernel": source("W0001.tmp", b"diagonal fixture"),
+        }
+        diagonal = run(5)["records"][0]
+        assert diagonal["issues"]["screened_kernel"] == "full_screened_kernel_required_for_nonbulk"
+        context["artifacts"]["screened_kernel"] = source("WFULL0001.tmp", b"full fixture")
+        restored = run(6)["records"][0]
+        assert restored["issues"] == {"kernel_coverage": "screened_kernel_qpoint_coverage_unverified"}
+        assert restored["artifact_compatibility"] == "unverified"
+        (tmp_path / "WAVECAR").write_bytes(b"bad revision")
+        assert run(7)["errors"][0]["reason"] == "source_hash_mismatch"
+        source("WAVECAR", b"wave fixture")
+        assert run(8)["records"][0] == restored
+        context.pop("artifacts")
+        context["system"] = "insulator"
+        sample.update(source("INCAR", b"ALGO=EVGW0\nNELMGW=4\n"))
+        current = run(9)["records"][0]
+        assert current["method_evidence"]["route"] == "single_step_available"
+        assert current["iteration_control_tag"] == "NELMGW"
+        context["vasp_version"] = "6.2"
+        old = run(10)["records"][0]
+        assert old["method_evidence"]["route"] == "two_step_review"
+        assert old["iteration_control_tag"] == "NELM"
+        assert "iteration_control" in old["issues"]
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_wannier_timing_is_not_spread(tmp_path):
     module = load_mcp_module("servers.electronic_post")
     (tmp_path / "wannier90.win").write_text("num_wann = 2")
@@ -508,18 +660,24 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
-    bse = '<modeling><i name="ALGO">BSE</i><varray name="opticaltransitions"><v>3.0 0</v><v>3.1 2</v></varray></modeling>'
+    bse = (
+        '<modeling><generator><i name="version">6.4.3</i></generator>'
+        '<parameters><i name="ALGO">BSE</i><i name="NBANDSO">4</i><i name="NBANDSV">8</i></parameters>'
+        '<varray name="opticaltransitions"><v>3.0 0</v><v>3.1 2</v></varray></modeling>'
+    )
     qp = (
         "k-point 1 : 0 0 0\n band No. KS-energies QP-energies sigma(KS) V_xc(KS) V^pw_x(r,r') Z occupation Imag(sigma)\n\n"
         " 4 -2.0D+0 -1.8 -2.6 -1.5 -3.7 0.8 2.0 0.07\n 5 1.0 1.9 0.1 0.3 0.4 0.9 0.0 0.01\n"
     )
     method = (
-        " ALGO = EVGW0\nQP shifts <psi_nk| G(iteration)W_0 |psi_nk>: iteration 1\n"
+        " vasp.6.4.3 05Jul24\n ALGO = EVGW0\n NELMGW = 2\nQP shifts <psi_nk| G(iteration)W_0 |psi_nk>: iteration 1\n"
         "for sc-GW calculations column KS-energies equals QP-energies in previous step\n"
     )
     args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="gw_bse_readback")
     args["workdir"] = str(tmp_path)
     assert [entry["kind"] for entry in args["analysis_batch"]["samples"]] == ["bse", "gw"]
+    iteration = args["analysis_batch"]["samples"][1]["gw_iteration"]
+    second_iteration = method.replace("iteration 1", "iteration 2") + qp.replace("KS-energies", "old QP-enery")
     samples = []
     for filename, kind, content in (
         ("bse.xml", "bse", bse),
@@ -528,6 +686,7 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
         ("repeat.out", "gw", qp + qp),
         ("truncated.out", "gw", qp + qp.replace("k-point 1", "k-point 2").rsplit(" 5", 1)[0]),
         ("mixed.out", "gw", method + qp + method.replace("iteration 1", "iteration 2") + qp.replace("k-point 1", "k-point 2")),
+        ("selected.out", "gw", method + qp + second_iteration),
     ):
         (tmp_path / filename).write_text(content)
         samples.append(
@@ -563,7 +722,7 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
             ]["kind"]["enum"]
         )
         for detail in (True, False):
-            args["analysis_batch"].update(samples=samples, detail=detail)
+            args["analysis_batch"].update(samples=samples[:6], detail=detail)
             response = call_mcp_tool(
                 server,
                 "chem_compute_call_tool",
@@ -583,6 +742,9 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
             ]
             bse_record, gw_record = result["records"]
             assert bse_record["lowest_reported_transition_ev"] == 3.0
+            assert bse_record["energy_reference"] == "excitation_energy"
+            assert bse_record["vasp_version"] == "6.4.3"
+            assert bse_record["method_evidence"]["effective_parameters_as_stored"]["NBANDSO"] == "4"
             assert bse_record["optical_gap_ev"] is None
             assert gw_record["parsed_blocks"] == 2 and not gw_record["coverage_verified"]
             assert gw_record["method_evidence"] == {"algorithm": "EVGW0", "family": "gw", "iteration": 1}
@@ -594,11 +756,29 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
                 assert gw_record["kpoint_blocks"][1]["coordinate_as_stored"] == [0.5, 0, 0]
             else:
                 assert "transitions" not in bse_record and "quasiparticles" not in gw_record and "kpoint_blocks" not in gw_record
-        args["analysis_batch"].update(samples=[samples[0], samples[2]], detail=True)
-        recovered = call_mcp_tool(server, "chem_compute_call_tool", {
-            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
-        }, 23)["result"]
+        selected = dict(samples[6], gw_iteration=iteration)
+        args["analysis_batch"].update(samples=[samples[0], selected], detail=True)
+
+        def replay(index):
+            return call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)["result"]
+
+        recovered = replay(23)
         assert not recovered["errors"]
+        gw_record = recovered["records"][1]
+        assert gw_record["vasp_version"] == "6.4.3"
+        assert gw_record["reported_controls"]["NELMGW"] == 2
+        assert gw_record["correction_reference"] == "reported_ks_column"
+        selected["gw_iteration"] = 2
+        second = replay(24)["records"][1]
+        assert second["correction_reference"] == "previous_qp"
+        assert second["quasiparticles"][0]["ks_ev"] is None
+        assert second["quasiparticles"][0]["baseline_energy_ev"] == -2
+        selected["gw_iteration"] = 3
+        assert replay(25)["errors"][0]["reason"] == "requested_gw_iteration_missing"
+        selected["gw_iteration"] = iteration
+        assert replay(26)["records"] == recovered["records"]
     finally:
         server.kill()
         server.wait()
