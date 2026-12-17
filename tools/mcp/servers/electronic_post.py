@@ -205,6 +205,39 @@ def analysis_schema():
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
             "encoding": {"type": "string", "enum": ["json", "csv"]},
+            "lattice_thermal_conductivity": {
+                "type": "object",
+                "properties": {
+                    "temperatures_k": {"type": "array", "minItems": 1, "items": {"type": "number"}},
+                    "values_w_m_k": {"type": "array", "minItems": 1, "items": {"type": "number", "minimum": 0}},
+                    "unit": {"const": "W/m/K"},
+                    "source": {"type": "string", "minLength": 1},
+                    "source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                },
+                "required": ["temperatures_k", "values_w_m_k", "unit", "source", "source_sha256"],
+                "additionalProperties": False,
+            },
+            "carrier_reference": {
+                "type": "object",
+                "properties": {
+                    "unit": {"const": "cm^-3"},
+                    "source": {"type": "string", "minLength": 1},
+                    "source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                    "values": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "chemical_potential_ev": {"type": "number"},
+                            "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                            "carrier_type": {"enum": ["electron", "hole", "intrinsic", "unknown"]},
+                            "concentration_cm3": {"type": "number", "minimum": 0},
+                        },
+                        "required": ["chemical_potential_ev", "temperature_k", "carrier_type", "concentration_cm3"],
+                        "additionalProperties": False,
+                    }},
+                },
+                "required": ["unit", "source", "source_sha256", "values"],
+                "additionalProperties": False,
+            },
         }),
         input_context=object_schema(
             {
