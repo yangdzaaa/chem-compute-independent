@@ -826,6 +826,60 @@ def test_inventory_activity_replaces_mkm_activity_across_potential_and_refill_sw
         process.wait(timeout=10)
 
 
+def test_inventory_event_page_counts_only_reservoir_changes_through_stdio(tmp_path):
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_inventory")
+    handoff = args["task"]["handoff"]
+    document = handoff["document"]
+    document["lattice"] = {
+        "mode": "periodic",
+        "source": "synthetic diffusion and finite inventory ring",
+        "shape": [16],
+        "periodic": [True],
+        "basis": [{"id": "a", "site_type": "A", "initial": "*"}],
+        "bonds": [{"basis": ["a", "a"], "offset": [1]}],
+    }
+    document["rules"].append({
+        "id": "hop",
+        "roles": [
+            {"site_type": "A", "before": "*", "after": "C"},
+            {"site_type": "A", "before": "C", "after": "*"},
+        ],
+        "edge_kind": "nearest",
+        "rate": {
+            "mode": "supplied",
+            "forward_s_inv": 5,
+            "reverse_s_inv": 5,
+            "unit": "s^-1",
+            "source": "synthetic diffusion",
+            "evidence_kind": "synthetic",
+        },
+    })
+    document["inventory"]["C(g)"].update(initial_amount=8, capacity=16)
+    handoff["options"].update(
+        event_budget=80,
+        detail="replicas",
+        include_checkpoint=True,
+        inventory_event_page={"seed": 1, "limit": 4},
+    )
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        result = call_mcp_tool(process, tool, args, 2)["required_followups"][0]
+        row = result["replicas"][0]
+        assert row["events_total"] > row["inventory_event_count"]
+        assert result["inventory_event_page"]["total_events"] == row["inventory_event_count"]
+        assert [event["index"] for event in row["inventory_events"]] == list(
+            range(row["inventory_trace_count"])
+        )
+        assert result["inventory_event_page"]["events"] == row["inventory_events"][:4]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 @pytest.mark.parametrize("backend", ["kmos", "kmcos"])
 def test_native_spatial_skill_through_stdio(tmp_path, backend):
     tool = "chem_compute_campaign_plan_followups"

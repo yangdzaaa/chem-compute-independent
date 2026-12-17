@@ -597,6 +597,32 @@ def test_inventory_diffusion_updates_only_local_embeddings_and_size_reports_load
     assert resumed["finite_size"] == run(document, size_study=size_study)["finite_size"]
 
 
+def test_inventory_event_index_and_checkpoint_ignore_non_inventory_diffusion_events():
+    document = model(16, neighbours=True, seeds=(4,), end=5.)
+    document["rules"].append(
+        supplied("hop", [role("*", "C"), role("C", "*")], 5., 5.)
+    )
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 8., "capacity": 16., "source": "closed feed"},
+    }
+    partial = run(
+        document, budget=80, detail="replicas", include_checkpoint=True,
+        inventory_event_page={"seed": 4, "limit": 4},
+    )
+    row = partial["replicas"][0]
+    assert row["events_total"] > row["inventory_event_count"]
+    assert [event["index"] for event in row["inventory_events"]] == list(
+        range(row["inventory_trace_count"])
+    )
+    assert partial["inventory_event_page"]["total_events"] == row["inventory_event_count"]
+    resumed = run(
+        document, checkpoint=partial["checkpoint"], detail="replicas", include_checkpoint=True,
+    )
+    direct = run(document, detail="replicas", include_checkpoint=True)
+    assert resumed["checkpoint"] == direct["checkpoint"]
+    assert resumed["windows"] == direct["windows"]
+
+
 def test_native_inventory_feedback_has_explicit_boundary():
     document = model(1, seeds=(1, 3), end=1.0)
     document["inventory"] = {
