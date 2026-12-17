@@ -12,7 +12,7 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v16"
+VERSION = "gaussian.scientific-reader.v19"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _POST_END_RESULT = re.compile(
@@ -46,6 +46,13 @@ def _accepted_energy(parsed, level):
         family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"])
     ):
         raise ValueError("incomplete_scan_summary")
+    if any(
+        point["converged"] is not True
+        for table in family.get("scan_segments", [])
+        if table["format"] == "optimized"
+        for point in table["points"]
+    ):
+        raise ValueError("gaussian_relaxed_scan_requires_point_qualification")
     if family.get("counterpoise_detected"):
         energies = {"CP": family.get("counterpoise_corrected_energy_hartree")} if family.get("bsse_energy_hartree") is not None else {}
     elif "oniom_gridpoints" in family:
@@ -167,7 +174,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             from .irc import endpoint_record
 
             return {
-                **endpoint_record(segment, irc_role),
+                **endpoint_record(segment, irc_role, family_evidence=parsed["family_evidence"]),
                 "segment": source,
                 "energy_hartree": energy,
                 "energy_selection": {"level": summary_level, "segment_index": selected},
@@ -186,7 +193,9 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if irc_role:
         from .irc import endpoint_record
 
-        return {**endpoint_record(segment, irc_role), "segment": source,
+        if parser is not Gaussian:
+            raise ValueError(irc_role + "_gaussian_termination_invalid")
+        return {**endpoint_record(segment, irc_role, family_evidence=parsed["family_evidence"]), "segment": source,
                 "echoed_candidate_id": _candidate_title(segment),
                 "s2": (parsed.get("spin_diagnostics") or {}).get("s2_after")}
     data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()

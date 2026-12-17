@@ -27,6 +27,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 末态恢复需要能绑定父输入的单作业输出。若出现 `orca_final_geometry_requires_single_job_output`，先查各段的输入与坐标证据，再用核对过的几何新建输入。复合输出的末段可能属于另一个计算任务。
 
+用 Gaussian 技能中的 `thermal_reference` 示例时可将 `engine` 改为 `orca`，填写 ORCA 输出。热化学段如同时打印电子能、内能和焓增量，会核对它们与所选电子能及总焓的一致性。电子参考冲突时修复所选频率段。仅焓不一致时回查 `enthalpy_reason`，已核对的 G 仍可用于自由能比较。ORCA 旧输出明确打印 Grimme QRRHO 振动熵时，须去掉外加准谐或受阻转子替换，或改用确认采用 RRHO 的频率输出。[ORCA 4.2 热化学输出](https://github.com/cclib/cclib-data/blob/master/ORCA/ORCA4.2/dvb_raman.out)
+
 使用本机 Multiwfn 比较两份波函数的原子电荷时，先查已注册的分析入口及其能力。在支持 `operation="multiwfn"` 的分析服务中选 `family="crosscheck"`，提供 `parameters.sources`、相同电荷定义和 `charge_comparisons`。每对用从零开始的 `left`、`right` 标识来源，用 `right_atom_map` 指定左侧原子在右侧的对应索引。仅解释 `status="compared"` 的逐原子 `delta_e`，总差为零仍可能发生局部电荷重排。电荷表要求连续的一基原子序号。提交电子数、自旋或几何证据时，电荷元素还需与波函数顺序一致。映射重复、元素不符或来源变更时，先重新核对坐标与摘要。
 
 使用 `source_descriptor.sourceRevision` 绑定单份波函数。相同输入和有效产物可通过 `analysis_reused` 确认复用。计算 Mayer 键级可用 `family="wavefunction"`、`native_operation="run"` 和 `parameters={"kind":"bond-orders","method":"mayer"}`，并验证来源的电子布居和原子顺序。
@@ -53,7 +55,11 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 沿用[双向 IRC 身份示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)，将 `engine` 设为 `orca`，用 `expected_assignment` 锁定端点顺序。约束方向、段不完整或来源摘要变化时查 `failed_source`，准备新路径时保留原输出。
 
-Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
+Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `configured=false`，核对本机 MCP 进程的 `CHEM_COMPUTE_MULTIWFN_EXECUTABLE`。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。程序从私有工作目录按短文件名读取已核验的波函数副本，项目路径或证据根可以较深。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
+
+```json mcp=visualization_molecular_analysis case=native_rdg
+{"project_root":"/path/to/project","operation":"multiwfn","family":"interaction","native_operation":"generate","source_path":"water.fchk","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}}
+```
 
 ### 末段失败与逐步复核
 
@@ -71,7 +77,13 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"run.out","method":"B3LYP","basis":"def2-SVP","kind":"uv_vis","fwhm":0.1,"expected_roots":[1,2]}]}}}
 ```
 
-确定振动或磁谱的线数时，可用 `expected_stick_count` 复核实际返回的线数。需要同时复核 IRC 和极小值的方法时，在 `irc_endpoints` 加 `parameters.electronic_model`，显式给出 `method`、`basis` 和 `environment`。检查每个 `IRC STEP` 至下一点或收敛标志间的坐标。缺向或缺帧时按 `recovery` 定位角色，使用该角色的输入或输出恢复。两向都满足方可比较端点。
+ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `Depolarization`（无量纲）。`Sticks` 页保留原值，展宽仍由激光波长和温度决定。若同一日志的 IR 表只打印 `T**2`，该行返回 `orca_ir_reports_transition_moment_squared`。需比较 km/mol 时，使用打印了该单位的 `Int` 列。旧 UV-Vis 表的 `spin forbidden (mult=3)` 保留零振子强度和三重态标签，NMR 表按 ppm 列和指定参考物换算。[公开 ORCA 4.2 样本](https://github.com/cclib/cclib-data/tree/master/ORCA/ORCA4.2) · [ORCA 振动光谱文档](https://orca-manual.mpi-muelheim.mpg.de/contents/spectroscopyproperties/vibrations.html)
+
+```json mcp=visualization_molecular_analysis case=legacy_raman
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"cache_projections":true,"sources":[{"engine":"orca","path":"orca.out","method":"B3LYP","basis":"STO-3G","kind":"raman","fwhm":10,"options":{"temperature_k":298.15,"laser_wavelength_nm":532,"activity_convention":"static"}},{"engine":"orca","path":"orca.out","method":"B3LYP","basis":"STO-3G","kind":"ir","fwhm":10}]}}}
+```
+
+确定振动或磁谱的线数时，可用 `expected_stick_count` 复核实际返回的线数。需要同时复核 IRC 和极小值的方法时，在 `irc_endpoints` 加 `parameters.electronic_model`，显式给出 `method`、`basis` 和 `environment`。逐点核对 `IRC STEP n` 或 `IRC POINT n` 到下一点或收敛标志之间的坐标，并确认首个点之前有起始几何。缺向或缺帧时按 `recovery` 定位角色，使用该角色的输入或输出恢复。两向都满足方可比较端点。
 
 ```json mcp=visualization_molecular_analysis case=poll
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"orca","path":"poll.out","level":"FINAL","include_evidence":true}]}}}
@@ -81,7 +93,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `export_data` 导出完整摘要到 XLSX，可在 Geometry 和 Vibrations 页按 `output` 行号回查坐标、频率与 IR 强度。振动行号相对于所选段，频率和末帧分别取各自最后可读的记录。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
-用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新能量而无作业边界时，确认是否拼接了另一份输出再重查。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
+用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新的 IRC 点或能量、且无作业边界时，确认是否拼接了另一份输出再重查。收到 `compressed_log_requires_plain_text` 时，给该行改填同一日志的解压文本，单独重跑。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
 
 `evidence.thermochemistry` 保留当段打印的 K、atm 及 Eh。温度、压力、焓或 Gibbs 自由能缺项时检查 `partial`。出现多套热化学块或同一字段有冲突时检查 `ambiguous_printed_thermochemistry`。扫描只在进度中显示已收敛点，整段 FINAL 仍需独立能量的证据。
 

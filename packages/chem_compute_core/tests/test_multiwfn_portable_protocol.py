@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 from chem_compute_core.multiwfn_backend import capabilities, run
@@ -24,6 +26,60 @@ def test_discovery_does_not_execute_unconfigured_candidate(tmp_path, monkeypatch
     if os.name!="nt":
         binary.chmod(0o600)
         assert capabilities(str(binary))["configuration_error"]=="multiwfn_executable_not_executable"
+
+
+@pytest.mark.parametrize("family", ["interaction", "hirshfeld"])
+def test_native_owned_source_uses_basename_in_long_workspace(tmp_path, monkeypatch, family):
+    from chem_compute_core._ester import surface_analysis
+    from chem_compute_core._ester.hirshfeld_session import HirshfeldAnalysisSession
+    from chem_compute_core._ester.interaction_analysis import InteractionAnalysisSession
+
+    executable = tmp_path / "Multiwfn"
+    executable.write_bytes(b"protocol fixture")
+    executable.chmod(0o700)
+    (tmp_path / "settings.ini").write_text(
+        "nthreads=1\nRDG_maxrho=0.1\nIRI_rhocut=0\nuservar=0\natomdenscut=0\n"
+        "expcutoff=0\nispecial=0\nigenP=1\naug3D=4\nvdwrfile=none\n"
+    )
+    root = tmp_path / ("deep" * 22) / ("output" * 14)
+    xyz = [(0.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+    context = dict(sourceId="molecule", sourceRevision="revision", generation=0, jobIndex=None, sourceFrameIndex=0)
+    if family == "interaction":
+        source = dict(kind="structure", context=context, structure={"atoms": [
+            dict(element="H", x=x, y=y, z=z) for x, y, z in xyz
+        ]})
+        factory = InteractionAnalysisSession
+    else:
+        source = dict(kind="hirshfeld-cluster", context=context, cluster={
+            "kind": "finite-cluster", "coordinateUnit": "angstrom", "completeFiniteCluster": True,
+            "sourceId": "molecule", "sourceRevision": "revision",
+            "atoms": [
+                dict(element="H", sourceIndex=i, stableId=f"atom{i}", position=list(coords))
+                for i, coords in enumerate(xyz, 1)
+            ],
+        })
+        factory = HirshfeldAnalysisSession
+    launches = []
+
+    def launch(argv, *, cwd, **kwargs):
+        assert argv == [str(executable), "source.xyz"]
+        owned = cwd / argv[1]
+        assert owned.is_relative_to(root) and len(str(owned)) >= 240
+        assert owned.read_text().splitlines()[-2:] == ["H 0 0 0", "H 0 0 1"]
+        launches.append(owned)
+        banner = f"Version fixture\nNumber of parallel threads: 1\n{surface_analysis.MAIN_MENU}\n"
+        return SimpleNamespace(pid=1234, poll=lambda: 0, stdin=BytesIO(), stdout=BytesIO(banner.encode()))
+
+    monkeypatch.setattr(surface_analysis, "start_multiwfn", launch)
+    monkeypatch.setattr(surface_analysis, "_windows_owned_job", lambda *args: None)
+    session = factory(dict(sessionId="test", source=source, workspacePath=str(root), executable=str(executable),
+                           resources={"threads": 1, "memoryBudgetBytes": 128 * 1024**2}))
+    try:
+        native = session._spawn("fixture") if family == "interaction" else session._spawn()
+        assert native.backend["version"] == "fixture"
+        assert len(launches) == 1
+    finally:
+        session.close()
 
 
 def test_windows_backend_request_source_resources_and_native_artifact_replay(tmp_path, monkeypatch):

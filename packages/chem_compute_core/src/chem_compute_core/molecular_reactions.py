@@ -127,8 +127,19 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     )
     if record.get("quasi_rrho_printed"):
         row["quasi_rrho_printed"] = True
-    if finite(record.get("enthalpy")):
-        row.update(printed_h_hartree=record["enthalpy"], h_hartree=record["enthalpy"] + cp)
+    enthalpy = record.get("enthalpy")
+    enthalpy_correction = record.get("printed_enthalpy_correction_hartree")
+    if finite(enthalpy):
+        row["printed_h_hartree"] = enthalpy
+        if enthalpy_correction is not None:
+            if finite(enthalpy_correction):
+                row["printed_enthalpy_correction_hartree"] = enthalpy_correction
+            if not finite(enthalpy_correction) or not math.isclose(
+                enthalpy - record["electronic"], enthalpy_correction, rel_tol=0, abs_tol=2e-6,
+            ):
+                row["enthalpy_reason"] = "printed_enthalpy_correction_mismatch"
+                return
+        row["h_hartree"] = enthalpy + cp
     else:
         row["enthalpy_reason"] = record.get("enthalpy_reason", "printed_enthalpy_unavailable")
 

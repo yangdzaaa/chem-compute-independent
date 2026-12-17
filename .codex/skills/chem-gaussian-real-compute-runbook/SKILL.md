@@ -214,6 +214,8 @@ Report the requested operation and useful result, applicable technical checks, a
 
 同一 Gaussian 段若依次打印两组相反方向的点号、各自起点与完成标志，可给两方向填写相同段号。返回的 `path_direction` 标明所用方向。缺完成标志或第二方向缺起点时，回查原输出，必要时准备独立方向的运行。
 
+Gaussian 也会在每个已计算点之后打印 `Point Number: n` 和 `Path Number: 1/2`。仅有这类进度行时，每向需要第 0 点起始几何、至少两个连续完整步，以及同向的 `Calculation of FORWARD/REVERSE path complete`。同一个示例可读取两向均在同一段的输出，令两向 `path` 和零基 `segment_index` 相同，保留各自的 `atom_map`。若达到第 100 点时日志打印 `Point Number100 in FORWARD path direction`，可继续识别该点。若末向缺完成标志，按 `recovery` 复查源段或准备独立方向重跑。[进度格式](https://theochem.cc/software/gaussian/irc/output/) · [Gaussian 09 公开输出](https://github.com/cclib/cclib-data/blob/master/Gaussian/Gaussian09/ansaBPFP2_acetylene_ircf_LQA.out)
+
 QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个零基 `atom_maps`，让三段遵循反应物原子顺序。若路由同时指定 TS、另一种 QST 或检查点几何，修正路由后重跑本地输入准备。下例只生成输入。
 
 ```json mcp=gaussian_render_qst3 case=mapped_cartesian
@@ -248,7 +250,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 `io.read_bytes` 记录读取的源字节。`inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。证据需要额外从源文件回读时，`final_review_bytes` 给出这部分读量。普通文件增长仍核对完整前缀。正在写入的文件出现 `source_changed_during_analysis_read` 时，待本次写入结束后单独重试。
 
-同段已确认的扫描点可在 `progress.last_confirmed_scan_point` 回查。后续扫描出现点号但缺该次汇总时，仍保留过去的点作为观察，整段摘要返回 `incomplete_scan_summary`。
+同段已确认的扫描点可在 `progress.last_confirmed_scan_point` 回查。后续扫描出现点号但缺该次汇总时，仍保留过去的点作为观察，整段摘要返回 `incomplete_scan_summary`。同一汇总前重复出现某点时，核对该点最后一次优化的收敛证据。总点数声明冲突时，回查独立作业段与各自的扫描网格。
 
 大文件小幅增长且当前作业仍未结束时，只对新行更新进度。源前缀仍按字节核对。正常终止后再审查同段完整科学量，可对照 `inline_review_bytes` 与 `review_scanned_bytes`。
 
@@ -262,11 +264,19 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 `evidence.thermochemistry` 显示该段最后打印的温度、压力及热化学值，缺项时为 `partial` 或 `unavailable`。只读观察量，生成标准态自由能或速率前另走驻点证据和热化学流程。完整 Gaussian 扫描表按点号回读坐标、打印能量、Hartree 偏置及加回偏置后的能量。完整回包可导出 Scan points 页。对优化扫描，`progress.last_confirmed_scan_point` 需要完整表和每点收敛记录。坐标名称和数值沿用输出，单位由对应内坐标定义决定。
 
-同尺寸改写后可用 `io.mode` 确认重新核验。若已缓存前一版，`io.changed_window` 给出检测到变化的 1 MiB 块范围，起点含、终点不含。追加或截断改变长度的尾块无法按同长度比较。必要时以 `refresh=true` 冷读复核。设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
+同尺寸改写或改写后追加时，可用 `io.mode` 确认重新核验。已缓存的前缀块首次出现摘要差异时，从源文件起点重建证据。只有完整前缀吻合才会复用。 `io.changed_window` 给出检测到变化的 1 MiB 块范围，起点含、终点不含。追加或截断改变长度的尾块无法按同长度比较。必要时以 `refresh=true` 冷读复核。若返回 `compressed_log_requires_plain_text`，先在项目测试路径保留一份解压后的文本，再使用该文件回查。
+
+设置 `reaction_free_energies` 的 `spin_tolerance` 时，高级别单点与双向 IRC 默认继承此阈值。需要覆盖时，在对应的 `single_point_model` 或 `irc` 明确给出阈值。
 
 在 `reaction_free_energies` 用同温度的构象 Gibbs 能和简并度计算配分权重。`h_hartree` 是这些权重下的集合焓，`s_j_mol_k` 由同一标准态的 H 与 G 得出。焓证据不足时，集合 H、S 和反应 ΔH 留空，检查 `enthalpy_status` 与构象的 `enthalpy_reason`。绝对 pKa 或还原电位缺少对应质子或电子化学势时结果留空。提供 `proton_sigma_ev` 或 `electron_sigma_ev` 后，可在循环批次中与独立物种误差合成。
 
 可用 `solvation_model` 明确核对 `SMD` 等溶剂模型，组合单点沿用同一声明。若提供同位素清单，质子交换项要求两侧清单齐全，氘或氚的储库暂不可用。
+
+打印焓修正时，`printed_enthalpy_correction_hartree` 应等于打印总焓减同段电子能。若不符，`enthalpy_reason` 给出冲突，动力学交接中的焓证据留空，已核对的 G 可继续使用。核对频率段和电子能后重试。下例的独立极小值需带相同级别、温度和压力的完整频率证据。
+
+```json mcp=visualization_molecular_analysis case=thermal_reference
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","parameters":{"cases":[{"id":"ambient","engine":"gaussian","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1M","include_enthalpy_evidence":true,"species":{"reactant":{"atomnos":[6,8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"reactant.out","degeneracy":1}]},"product":{"atomnos":[6,8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"product.out","degeneracy":1}]}},"reactions":[{"label":"transfer","reactants":{"reactant":1},"products":{"product":1}}]}}]}}}
+```
 
 如需检验 IRC 初始方向，设置 `irc_min_abs_mode_overlap` 并读取 `irc_mode_alignment`。该检查使用同一频率段的虚频位移，比较正反向初始两帧的原子间距变化。两向应当符号相反且分别达到阈值。无可配对的位移表、初始帧或一阶距离变化时，该项会阻断。
 
@@ -293,6 +303,12 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原子索引、元素和参考物名称。核对 Sticks 中主值均值和各向同性屏蔽值。`residual` 为计算值减参照值。QST2/3 的 `coordinates` 给反应物，`sections` 给产物及可选猜测，`atom_maps` 每段按目标顺序列出零基源行。xTB 的 `export_molden=true` 绑定 CREST 前的 `xtbopt.xyz`。
 
 用 `gaussian_prepare_conformers` 执行本地构象准备时，超时或原生程序失败仍返回已执行步骤的 `stages` 与日志摘要。若 CREST 超时，先核对同次 xTB 是否完成及对应输入摘要，再为重跑选择新的工作目录。超时的 CREST 步没有退出码，其日志可包含部分输出。
+
+只需优化初始几何时可用 `search=false`，只发现和运行 xTB。先预览电荷、多重度和命令，再向项目内的新目录运行。中间几何的元素顺序或源文件在读取中变化时，核对源结构后重新预览。CREST 构象去重按固定原子次序进行刚体旋转对齐，镜像不会作为旋转合并。若需验证键连通性和 SMILES 立体化学，把输出交给 `conformer_inputs`。
+
+```json mcp=gaussian_prepare_conformers case=xtb_only_preview
+{"structure":"/path/to/project/methanol.xyz","project_root":"/path/to/project","workdir":"/path/to/project/xtb-prepared","charge":0,"multiplicity":1,"search":false,"dry_run":true,"timeout_seconds":30,"export_molden":true}
+```
 
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
 
