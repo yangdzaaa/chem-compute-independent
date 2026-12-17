@@ -14,7 +14,13 @@ from ase.data import atomic_numbers
 from pydantic import ConfigDict, Field, PrivateAttr
 from scipy.signal import correlate
 
-from .bridge_md_elapsed import block_evidence, charge_evidence, matching_values, residence_entries
+from .bridge_md_elapsed import (
+    block_evidence,
+    charge_evidence,
+    matching_values,
+    residence_entries,
+    snap_time_boundaries,
+)
 from .kinetic_handoff import Input, Name
 
 Vector = Annotated[list[float], Field(min_length=3, max_length=3)]
@@ -573,14 +579,7 @@ class Analysis(Input):
     def elapsed_window(self, layer, window, max_gap):
         """Integrate one layer over a supported segment of the native time axis."""
         times = np.asarray(self.result.time_ps)
-        bounds = []
-        for value in window:
-            index = times.searchsorted(value)
-            neighbours = times[max(index - 1, 0) : min(index + 1, len(times))]
-            nearest = float(min(neighbours, key=lambda sample: abs(sample - value)))
-            # A translated clock boundary can land a few representable values
-            # from the sample it names.
-            bounds.append(nearest if abs(nearest - value) <= 2 * math.ulp(nearest) else value)
+        bounds = snap_time_boundaries(times, window)
         start, end = bounds
         if not times[0] <= start < end <= times[-1]:
             raise ValueError("MD_window_outside_replica_support")

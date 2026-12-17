@@ -192,10 +192,16 @@ def compare_spatial(result, evidence):
             break
         samples.append([flux[name] for name in products])
     simulation_covariance = None
+    ratio_evidence = None
+    selection = net_product_selectivity(spatial_mean, products, dict.fromkeys(products, 0.0))
     if 2 <= len(samples) == len(result["replicas"]):
         simulation_covariance = (
             np.atleast_2d(np.cov(np.asarray(samples).T, ddof=1)) / len(samples)
         ).tolist()
+        if selection["values"] is not None:
+            ratio_evidence = paired_ratio_evidence(
+                samples, [1.0] * len(products), selection["values"].values()
+            )
     fit_window = evidence.get("mean_field_fit_window_uncertainty")
     interval_comparison = {}
     if fit_window:
@@ -213,8 +219,13 @@ def compare_spatial(result, evidence):
         kmc_flux_per_site_s={name: spatial[name] for name in products},
         kmc_minus_mkm_per_site_s={name: spatial_mean[name] - mean[name] for name in products},
         kmc_simulation_mean_covariance_per_site_s2=simulation_covariance,
-        kmc_window_selectivity=net_product_selectivity(
-            spatial_mean, products, dict.fromkeys(products, 0.0)
+        kmc_window_selectivity=dict(
+            selection,
+            conditional_simulation_ratio_evidence=(
+                dict(zip(products, ratio_evidence, strict=True))
+                if ratio_evidence is not None
+                else None
+            ),
         ),
         **(
             {"kmc_event_exposure": production["event_exposure"]}
@@ -438,6 +449,7 @@ def compare_bootstrap_conditions(parents, options=None):
                     mean,
                     spatial,
                     errors,
+                    conditional_cov if joint_simulation else None,
                 )
         else:
             reports[condition] = report
@@ -491,10 +503,10 @@ def _contrast_designs(groups):
         rows = []
         result[condition] = rows
         for before, after in combinations(sorted(designs), 2):
-            (sites_a, window, products), indices, mkm, a, err_a = designs[before]
-            (sites_b, other_window, other_products), other_indices, other_mkm, b, err_b = designs[
-                after
-            ]
+            (sites_a, window, products), indices, mkm, a, err_a, cov_a = designs[before]
+            (sites_b, other_window, other_products), other_indices, other_mkm, b, err_b, cov_b = (
+                designs[after]
+            )
             if (
                 not sites_a
                 or not sites_b
@@ -507,6 +519,24 @@ def _contrast_designs(groups):
             delta = b - a
             conditional_var = np.mean(err_a**2 + err_b**2, axis=0)
             observed_var = delta.var(0, ddof=1)
+            joint = {}
+            if cov_a is not None and cov_b is not None:
+                if any(covariance is None for covariance in (*cov_a, *cov_b)):
+                    joint = {"joint_variance": dict(status="requires_paired_replica_fluxes")}
+                else:
+                    conditional = (np.asarray(cov_a) + np.asarray(cov_b)).mean(0)
+                    _, remainder = _noise_adjusted_covariance(delta, conditional)
+                    joint = {
+                        "joint_variance": dict(
+                            status="estimated"
+                            if remainder is not None
+                            else "unresolved_below_simulation_noise",
+                            conditional_simulation_covariance_per_site_s2=conditional.tolist(),
+                            estimated_parameter_covariance_per_site_s2=remainder.tolist()
+                            if remainder is not None
+                            else None,
+                        )
+                    }
             rows.append(
                 dict(
                     designs=[before, after],
@@ -515,7 +545,9 @@ def _contrast_designs(groups):
                     window_s=window,
                     products=products,
                     mean_delta_per_site_s=delta.mean(0).tolist(),
-                    paired_draw_covariance_per_site_s2=np.cov(delta.T, ddof=1).tolist(),
+                    paired_draw_covariance_per_site_s2=np.atleast_2d(
+                        np.cov(delta.T, ddof=1)
+                    ).tolist(),
                     observed_draw_variance_per_site_s2=observed_var.tolist(),
                     mean_conditional_simulation_variance_per_site_s2=conditional_var.tolist(),
                     estimated_parameter_variance_per_site_s2=[
@@ -523,6 +555,7 @@ def _contrast_designs(groups):
                         for v, noise in zip(observed_var, conditional_var, strict=True)
                     ],
                     inference="descriptive_paired_draws_disjoint_simulation_streams",
+                    **joint,
                 )
             )
     return result

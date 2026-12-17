@@ -58,7 +58,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v19", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v20", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
         self.previous = None
         self.unavailable_ids = set()
@@ -354,7 +354,10 @@ class Snapshot:
             raise ValueError("snapshot_recovery_page_requires_summary_only")
         if unavailable_only:
             missing_shards = self._missing_shards(self.shards, self.manifest["shards"])
-            keys = [key for key in keys_order if self._shard_id(key) in missing_shards]
+            unavailable = self._read_indices(self.manifest, sorted(missing_shards))
+            if unavailable is None:
+                raise ValueError("snapshot_index_shard_unavailable_resend_full_items")
+            keys = sorted(unavailable)
             view["unavailable_shards"] = sorted(missing_shards)
             delta = dict(unavailable_only=True, matching_row_count=len(keys))
         elif "compare_to_token" in page:
@@ -410,8 +413,12 @@ class Snapshot:
             start += 1
         selected = keys[start : start + limit]
         next_after = selected[-1] if start + limit < len(keys) else None
-        summary = self._read_indices(
-            self.manifest, sorted({self._shard_id(key) for key in selected})
+        summary = (
+            unavailable
+            if unavailable_only
+            else self._read_indices(
+                self.manifest, sorted({self._shard_id(key) for key in selected})
+            )
         )
         if summary is None or not set(selected) <= summary.keys():
             raise ValueError("snapshot_index_shard_unavailable_resend_full_items")

@@ -1,4 +1,6 @@
 import pytest
+from chem_compute_campaign.bridge_md_elapsed import MDClockOffset, native_boundaries
+from pydantic import ValidationError
 from test_campaign_handoffs import plan
 from test_md_profile_handoff import coupled
 from test_md_replica_handoff import multi as multi
@@ -133,6 +135,20 @@ def test_clock_and_dependence():
     assert r["strata"][0]["joint_fraction"] == pytest.approx(5 / 7)
 
 
+def test_clock_offsets_reject_nonfinite_or_collapsed_windows():
+    with pytest.raises(ValidationError):
+        MDClockOffset(seed=1, native_minus_common_ps=float("nan"), evidence="clock")
+    offset = MDClockOffset(seed=1, native_minus_common_ps=1e308, evidence="clock")
+    with pytest.raises(ValueError, match="MD_native_time_boundaries_must_be_finite"):
+        native_boundaries([0.0, 1.0], [1], [offset])
+    with pytest.raises(
+        ValueError, match="MD_common_time_boundaries_must_be_finite_and_strictly_increasing"
+    ):
+        native_boundaries([0.0, 0.0], [1], [])
+    with pytest.raises(ValueError, match="MD_replica_seeds_must_be_unique"):
+        native_boundaries([0.0, 1.0], [1, 1], [])
+
+
 def test_sites_and_periodic_images():
     from test_md_profile_handoff import profile
 
@@ -198,6 +214,32 @@ def test_clipped_exposure_windows_covariance_and_gap_stdio(tmp_path, monkeypatch
         ]
         exposure["max_sample_gap_ps"] = 2
         assert call_mcp_tool(process, call, args, 8) == result
+        shifted = skill_example("chem-reaction-kinetics", call, case="local-exposure-clocks")
+        patch = shifted["task"]["handoff"]["local_activity"]["exposure"]
+        exposure.update(patch)
+        shifted_result = call_mcp_tool(process, call, args, 13)
+        assert shifted_result["status"] == "ok", shifted_result
+        observed = shifted_result["required_followups"][0]["strata"][0]
+        assert observed["joint_fraction"] == pytest.approx(0.5)
+        left, right = observed["replica_observations"]
+        assert left["native_window_ps"] == [1.5, 3.5]
+        assert left["residence"]["left_censored"] and left["residence"]["right_censored"]
+        assert left["charge_density_e_nm3"] == pytest.approx(0)
+        assert right["native_window_ps"] == [2.0, 4.0]
+        assert right["residence"]["observed_entries"] == 0
+        assert right["charge_density_e_nm3"] == pytest.approx(
+            -1 / (3.141592653589793 * 1.5**2 * 0.25)
+        )
+        assert right["charge_source_ref"] == md["charge_mapping"]["source_ref"]
+        offsets = exposure["clock_offsets"]
+        exposure["clock_offsets"] = offsets[:1]
+        assert call_mcp_tool(process, call, args, 14)["caveats"] == [
+            "MD_clock_offsets_must_cover_each_replica_once"
+        ]
+        exposure["clock_offsets"] = offsets
+        assert call_mcp_tool(process, call, args, 15) == shifted_result
+        for name in patch:
+            exposure.pop(name)
         activity = data["local_activity"]
         activity["weighting"] = "elapsed_time"
         explicit = call_mcp_tool(process, call, args, 11)["required_followups"][0]

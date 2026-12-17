@@ -608,6 +608,21 @@ def test_corrupt_detail_repair_decodes_only_affected_shard(batch, tmp_path, monk
     damaged = json.loads(zlib.decompress(record.read_bytes()))["records"]
     record.write_bytes(b"incomplete")
     replacement = [entry["item"] for entry in damaged.values()]
+    from chem_compute_campaign.bridge_snapshot import Snapshot
+
+    hashed = []
+    shard_id = Snapshot._shard_id
+
+    def observe_id(key):
+        hashed.append(key)
+        return shard_id(key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Snapshot, "_shard_id", staticmethod(observe_id))
+        page = batch(since_token=token, snapshot_page={"limit": 1, "unavailable_only": True})
+    assert page["matching_row_count"] == len(replacement)
+    assert page["rows"][0]["task_id"] == min(entry["task_id"] for entry in replacement)
+    assert hashed == []  # The intact index locates every damaged shard member.
     rejected = batch(since_token=token, changes=replacement[1:])
     assert rejected["caveats"] == ["snapshot_shard_recovery_requires_missing_inputs"]
 

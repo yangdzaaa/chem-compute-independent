@@ -8,6 +8,46 @@ from pydantic import Field
 from .kinetic_handoff import Input, Name
 
 
+class MDClockOffset(Input):
+    seed: int = Field(gt=0)
+    native_minus_common_ps: float = Field(allow_inf_nan=False)
+    evidence: Name
+
+
+def native_boundaries(boundaries, seeds, offsets):
+    if len(seeds) != len(set(seeds)):
+        raise ValueError("MD_replica_seeds_must_be_unique")
+    by_seed = {row.seed: row.native_minus_common_ps for row in offsets}
+    if offsets and (by_seed.keys() != set(seeds) or len(by_seed) != len(offsets)):
+        raise ValueError("MD_clock_offsets_must_cover_each_replica_once")
+    common = np.asarray(boundaries, dtype=float)
+    if common.ndim != 1 or not np.all(np.isfinite(common)) or not np.all(np.diff(common) > 0):
+        raise ValueError("MD_common_time_boundaries_must_be_finite_and_strictly_increasing")
+    native = [[value + by_seed.get(seed, 0.0) for value in common] for seed in seeds]
+    if any(
+        not np.all(np.isfinite(values)) or not np.all(np.diff(values) > 0)
+        for values in native
+    ):
+        raise ValueError("MD_native_time_boundaries_must_be_finite_and_strictly_increasing")
+    return native
+
+
+def snap_time_boundaries(times, boundaries):
+    times = np.asarray(times, dtype=float)
+    if times.ndim != 1 or not np.all(np.isfinite(times)) or not np.all(np.diff(times) > 0):
+        raise ValueError("MD_replica_time_axis_must_be_finite_and_strictly_increasing")
+    result = []
+    for value in boundaries:
+        if not math.isfinite(value):
+            raise ValueError("MD_window_boundaries_must_be_finite")
+        index = times.searchsorted(value)
+        neighbours = times[max(index - 1, 0) : min(index + 1, len(times))]
+        nearest = float(min(neighbours, key=lambda sample: abs(sample - value)))
+        # Translated boundaries may land within a few representable values of a sample.
+        result.append(nearest if abs(nearest - value) <= 2 * math.ulp(nearest) else value)
+    return result
+
+
 class MDReplicaPair(Input):
     reference_seeds: list[int] = Field(min_length=1, max_length=64)
     comparison_seeds: list[int] = Field(min_length=1, max_length=64)
@@ -323,7 +363,7 @@ def compare_md_conditions(item, results, items):
     ):
         raise ValueError("MD_comparison_requires_two_declared_passing_conditions_and_system")
     outputs = [results[spec[name]]["required_followups"][0] for name in roles]
-    contexts, descriptions = [], {}
+    contexts, descriptions, charge_signatures = [], {}, []
     trajectories = {}
     from .open_kinetics import resolved_open_network
 
@@ -366,6 +406,28 @@ def compare_md_conditions(item, results, items):
                 window,
             )
         )
+        replicas = source.get("replicas") or [source]
+        observations = exposure["replicas"]
+        charge_rows = [
+            (
+                replica.get("charge_mapping"),
+                replica["particle_ids"],
+                observed["elapsed_evidence"]["charge"],
+            )
+            for replica, observed in zip(replicas, observations, strict=True)
+        ]
+        charge_signatures.append(
+            {
+                (mapping["source_ref"], tuple(sorted(zip(ids, mapping["charges_e"], strict=True))))
+                for mapping, ids, charge in charge_rows
+                if mapping is not None and charge["status"] == "recomputed"
+            }
+            if all(
+                mapping is not None and charge["status"] == "recomputed"
+                for mapping, _, charge in charge_rows
+            )
+            else set()
+        )
         trajectory_windows = [
             dict(
                 seed=observed["seed"],
@@ -373,9 +435,7 @@ def compare_md_conditions(item, results, items):
                 trajectory_sha256={path: source["input_sha256"][path] for path in replica["paths"]},
                 window_ps=observed["elapsed_evidence"]["native_window_ps"],
             )
-            for replica, observed in zip(
-                source.get("replicas") or [source], exposure["replicas"], strict=True
-            )
+            for replica, observed in zip(replicas, observations, strict=True)
         ]
         trajectories[role] = {
             digest for row in trajectory_windows for digest in row["trajectory_sha256"].values()
@@ -406,7 +466,22 @@ def compare_md_conditions(item, results, items):
         shared_trajectory_digests=sorted(trajectories["reference"] & trajectories["comparison"]),
     )
     if "pairing" in spec:
-        uncertainty.update(_paired_md_difference(spec["pairing"], before, after))
+        charge_status = (
+            "charge_evidence_unavailable"
+            if not all(charge_signatures)
+            else "matching_charge_mapping"
+            if charge_signatures[0] == charge_signatures[1] and len(charge_signatures[0]) == 1
+            else "incompatible_charge_mappings"
+        )
+        uncertainty.update(
+            _paired_md_difference(
+                spec["pairing"],
+                before,
+                after,
+                include_charge=charge_status == "matching_charge_mapping",
+            ),
+            charge_comparability=charge_status,
+        )
     return dict(
         kind="prediction",
         type="MD_condition_comparison",
@@ -423,7 +498,7 @@ def compare_md_conditions(item, results, items):
     )
 
 
-def _paired_md_difference(pairing, before, after):
+def _paired_md_difference(pairing, before, after, *, include_charge):
     """Join explicit replica groups and apply the paired delete-one covariance."""
     plan = MDReplicaPairing.model_validate(pairing)
     sides = (before, after)
@@ -444,7 +519,11 @@ def _paired_md_difference(pairing, before, after):
     replays = [side["sampling_uncertainty"].get("paired_leave_one_out") for side in sides]
     if any(row is None for row in replays):
         return dict(status="paired_MD_leave_one_out_unavailable")
-    fields = [field for field in replays[0]["fields"] if field in replays[1]["fields"]]
+    fields = [
+        field
+        for field in replays[0]["fields"]
+        if field in replays[1]["fields"] and (include_charge or field != "charge_density_e_nm3")
+    ]
     matrices = []
     for row, groups in zip(replays, partitions, strict=True):
         positions = {tuple(sorted(seeds)): i for i, seeds in enumerate(row["omitted_seeds"])}

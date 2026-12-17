@@ -278,6 +278,14 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
         step = reply["required_followups"][0]["rates"][-1]
         grid = step["neb_evidence"]["thermal_grid"]
         assert [row["temperature_k"] for row in grid["rows"]] == [250, 300, 400]
+        for row in grid["network_tst"]["rows"]:
+            kt = Boltzmann * row["temperature_k"]
+            assert row["status"] == "review"
+            for direction in ("forward", "reverse"):
+                expected = (
+                    kt / Planck * math.exp(-row[direction + "_barrier_ev"] * elementary_charge / kt)
+                )
+                assert row[direction + "_s_inv"] == pytest.approx(expected, rel=1e-10)
         assert grid["rows"][1]["forward"]["harmonic_free_energy_barrier_ev"] == pytest.approx(
             step["forward_barrier_ev"]
         )
@@ -303,6 +311,38 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
                 * math.exp(-terms["harmonic_free_energy_barrier_ev"] * elementary_charge / thermal)
             )
             assert step[direction + "_s_inv"] == pytest.approx(expected, rel=1e-10)
+        reversed_call = deepcopy(call)
+        reversed_step = reversed_call["task"]["handoff"]["steps"][-1]
+        reverse_fragment = skill_example(
+            "chem-real-compute-orchestration", campaign, case="reverse-neb-channel"
+        )["task"]["handoff"]["steps"][0]
+        reversed_step.update(
+            reactants=reverse_fragment["reactants"], products=reverse_fragment["products"]
+        )
+        assert call_mcp_tool(process, campaign, reversed_call, 80)["caveats"] == [
+            "neb_context_or_direction_mismatch"
+        ]
+        reversed_step["neb"].update(reverse_fragment["neb"])
+        reversed_output = call_mcp_tool(process, campaign, reversed_call, 81)
+        assert reversed_output["status"] == "ok", reversed_output
+        reverse_rate = reversed_output["required_followups"][0]["rates"][-1]
+        assert reverse_rate["forward_s_inv"] == pytest.approx(step["reverse_s_inv"], rel=1e-10)
+        assert reverse_rate["reverse_s_inv"] == pytest.approx(step["forward_s_inv"], rel=1e-10)
+        assert reverse_rate["reaction_ev"] == pytest.approx(-step["reaction_ev"])
+        reverse_evidence = reverse_rate["neb_evidence"]
+        assert reverse_evidence["network_forward_source_direction"] == "reverse"
+        assert reverse_evidence["source_endpoint_species"] == dict(
+            initial="H_top", final="H_bridge"
+        )
+        reverse_grid = reverse_evidence["thermal_grid"]
+        assert reverse_grid["rows"] == grid["rows"]
+        assert reverse_evidence["enthalpy"] == step["neb_evidence"]["enthalpy"]
+        for forward, reverse in zip(
+            grid["network_tst"]["rows"], reverse_grid["network_tst"]["rows"], strict=True
+        ):
+            assert forward["forward_s_inv"] == reverse["reverse_s_inv"]
+            assert forward["reverse_s_inv"] == reverse["forward_s_inv"]
+            assert forward["reaction_free_energy_ev"] == -reverse["reaction_free_energy_ev"]
         data["species"]["H_bridge"]["g_ev"] += 0.02
         assert call_mcp_tool(process, campaign, call, 6)["caveats"] == [
             "network_neb_free_energy_mismatch"
