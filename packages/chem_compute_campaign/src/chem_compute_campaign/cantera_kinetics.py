@@ -386,7 +386,10 @@ def _mapped_phases(ct, network, density, temperature, names, reservoir, rows):
         species=[species(n) for n in network.initial],
         adjacent=[gas],
     )
-    surface.site_density = density
+    capacity = math.fsum(network.pools.values())
+    # Native coverages divide by all sites. Reference-site amounts use
+    # the reference density as their concentration scale instead.
+    surface.site_density = density * capacity
     surface.TP = temperature, pressure
     standards = dict.fromkeys(network.initial, density) | {
         name: network.species[name].standard_pressure_bar * 1e5 / rt for name in reservoir
@@ -402,28 +405,30 @@ def _mapped_phases(ct, network, density, temperature, names, reservoir, rows):
             ct.InterfaceArrheniusRate(coefficient, 0.0, 0.0),
         )
         surface.add_reaction(reaction)
-    surface.coverages = {names[n]: value for n, value in network.initial.items()}
+    surface.coverages = {names[n]: value / capacity for n, value in network.initial.items()}
     return gas, surface, pressure, standards
 
 
 def _mapped_integration(config, ct):
     """Cross-check a neutral, fixed-temperature, ideal-gas open network."""
     network = config.network
-    if len(network.pools) != 1 or list(network.pools.values()) != [1.0]:
-        raise ValueError("cantera_mapping_requires_one_unit_site_pool")
     if any(
         s.charge or (s.sites and list(s.sites.values()) != [1]) for s in network.species.values()
     ):
         raise ValueError("cantera_mapping_requires_neutral_monodentate_species")
     if any(step.coverage_barrier for step in network.steps):
         raise ValueError("cantera_mapping_does_not_support_coverage_barriers")
-    _, reservoir, left, right, rates = _compile(network)
+    weights, reservoir, left, right, rates = _compile(network)
     if any(network.species[n].pressure_bar is None for n in reservoir):
         raise ValueError("cantera_mapping_requires_explicit_ideal_gas_pressure_and_standard")
     _validate_products(config.selectivity_products, reservoir)
+    density = config.site_density_mol_cm2 * 10
+    pool_capacities = np.array(list(network.pools.values()))
+    capacity = math.fsum(network.pools.values())
+    if not math.isfinite(density * capacity) or density * capacity <= 0:
+        raise ValueError("cantera_mapping_total_site_density_out_of_range")
     model = network.model_dump(mode="json", exclude_none=True)
     internal = open_transient(model)
-    density = config.site_density_mol_cm2 * 10
     temperature = network.steps[0].temperature_k
     names = {n: f"CC{i}" for i, n in enumerate(network.species)}
     try:
@@ -459,9 +464,14 @@ def _mapped_integration(config, ct):
             if time_s > elapsed:
                 surface.advance_coverages(time_s - elapsed, rtol=1e-10, atol=1e-13, max_steps=20000)
             elapsed = time_s
-            coverage = dict(zip(network.initial, surface.coverages.tolist(), strict=True))
-            site_error = math.fsum(coverage.values()) - 1.0
-            if abs(site_error) > 1e-9 or min(coverage.values()) < -1e-11:
+            amounts = surface.coverages * capacity
+            pool_totals = weights @ amounts
+            pool_errors = pool_totals - pool_capacities
+            coverage = dict(zip(network.initial, amounts.tolist(), strict=True))
+            site_error = math.fsum(amounts) - capacity
+            if not np.allclose(pool_totals, pool_capacities, rtol=1e-9, atol=1e-11) or (
+                amounts.min() < -1e-11
+            ):
                 raise ValueError("cantera_mapped_site_inventory_violation")
             gas_flux = dict(
                 zip(
@@ -479,6 +489,9 @@ def _mapped_integration(config, ct):
                     time_s=time_s,
                     coverage=coverage,
                     site_balance_error=site_error,
+                    pool_balance_error_per_reference_site=dict(
+                        zip(network.pools, pool_errors.tolist(), strict=True)
+                    ),
                     reservoir_production_per_site_s=gas_flux,
                     gas_flux_resolution_per_site_s=dict(
                         zip(reservoir, (np.spacing(gross_gas) * len(rates)).tolist(), strict=True)
@@ -516,6 +529,8 @@ def _mapped_integration(config, ct):
         gas_pressure_pa=pressure,
         site_density_mol_cm2=config.site_density_mol_cm2,
         site_density_ref=config.site_density_ref,
+        total_surface_site_density_mol_cm2=config.site_density_mol_cm2 * capacity,
+        site_pool_capacities_per_reference_site=network.pools,
         gas_standard_pressures_bar={n: network.species[n].standard_pressure_bar for n in reservoir},
         reaction_order=[row["ts"] for row in rates],
         native_species_names=names,

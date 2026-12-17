@@ -285,6 +285,7 @@ class PotentialProtocol(Input):
     stages: list[PotentialStage] = Field(min_length=2, max_length=64)
     evidence: Name
     selectivity_products: list[Name] = Field(default_factory=list, max_length=32)
+    detail: Literal["full", "summary"] = "full"
 
 
 class ProtocolNetwork(OpenNetworkContext):
@@ -374,6 +375,17 @@ def potential_protocol(data, solve):
                 name: dict(row, initial_activity=result["film_boundary"][name]["activity"])
                 for name, row in film.items()
             }
+        if protocol.detail == "summary":
+            result = {
+                key: result[key]
+                for key in (
+                    "initial", "coverage", "pool_totals", "yield_per_site", "steady_window",
+                    "residual_s_inv", "residual_within_tolerance", "residual_resolution_s_inv",
+                    "reservoir_activities", "reservoir_production_per_site_s",
+                    "flux_resolution_per_site_s", "film_boundary", "integrated_balance_error",
+                )
+                if key in result
+            }
         receipts.append(dict(start_s=start, end_s=end, **evidence, prediction=result))
     result = dict(
         type="open_potential_protocol",
@@ -382,6 +394,10 @@ def potential_protocol(data, solve):
         segments=receipts,
         protocol_evidence=protocol.evidence,
         normalization="per_reference_site",
+        condition_context={
+            key: request["steps"][0][key]
+            for key in ("temperature_k", "reference_state", "method_profile", "unit")
+        },
         yield_per_site={
             name: math.fsum(segment["prediction"]["yield_per_site"][name] for segment in receipts)
             for name in receipts[0]["prediction"]["yield_per_site"]
@@ -389,16 +405,32 @@ def potential_protocol(data, solve):
     )
     products = protocol.selectivity_products
     if products:
+        durations = [stage.duration_s for stage in protocol.stages]
+        segment_resolutions = [
+            segment["prediction"]["flux_resolution_per_site_s"] for segment in receipts
+        ]
         production = {name: result["yield_per_site"][name] / elapsed for name in products}
         resolution = {
-            name: max(
-                segment["prediction"]["flux_resolution_per_site_s"][name]
-                for segment in receipts
+            name: math.fsum(
+                duration / elapsed * floor[name]
+                for duration, floor in zip(durations, segment_resolutions, strict=True)
             )
             for name in products
         }
         result["selectivity"] = net_product_selectivity(production, products, resolution)
+        result["selectivity"]["denominator_resolution_per_site_s"] = math.fsum(resolution.values())
         result["selectivity_basis"] = "cumulative_net_reservoir_production_over_protocol"
+        for duration, segment, floor in zip(durations, receipts, segment_resolutions, strict=True):
+            prediction = segment["prediction"]
+            segment_production = {
+                name: prediction["yield_per_site"][name] / duration for name in products
+            }
+            segment["selectivity"] = net_product_selectivity(
+                segment_production, products, floor
+            )
+            segment["selectivity"]["denominator_resolution_per_site_s"] = math.fsum(
+                floor[name] for name in products
+            )
     if film:
         result["film_inventory"] = {}
         for name, first in receipts[0]["prediction"]["film_boundary"].items():
@@ -439,6 +471,9 @@ def steady_review(data, solve):
         raise ValueError("film_activity_tolerance_required_only_for_film_review")
     if cfg.products and (len(set(cfg.products)) != len(cfg.products) or len(cfg.products) < 2):
         raise ValueError("distinct_products_required")
+    selected = set(cfg.products) | ({cfg.product} if cfg.product else set())
+    if any(name not in request["species"] or request["species"][name]["sites"] for name in selected):
+        raise ValueError("steady_review_products_require_declared_reservoir_species")
     covariance = None
     if cfg.barrier_covariance_ev2 is not None:
         covariance = np.asarray(cfg.barrier_covariance_ev2)
@@ -525,7 +560,7 @@ def steady_review(data, solve):
     def resolved(out):
         return all(
             out["reservoir_production_per_site_s"][k] > out["flux_resolution_per_site_s"][k]
-            for k in set(cfg.products) | ({cfg.product} if cfg.product else set())
+            for k in selected
         )
 
     if status == "consistent_sampled_endpoints" and not all(map(resolved, results)):
@@ -545,6 +580,7 @@ def steady_review(data, solve):
         review["selectivity"] = dict(zip(cfg.products, (base / base.sum()).tolist(), strict=True))
     if cfg.product and status == "consistent_sampled_endpoints":
         control = {}
+        product_control = {name: {} for name in cfg.products}
         selectivity_control = {name: {} for name in cfg.products}
         gradients = []
         for i, step in enumerate(request["steps"]):
@@ -592,12 +628,17 @@ def steady_review(data, solve):
             scale = Boltzmann * step["temperature_k"] / elementary_charge / (2 * cfg.step_ev)
             control[step["ts"]] = scale * (values[0] - values[1])
             if samples:
+                for j, name in enumerate(cfg.products):
+                    product_control[name][step["ts"]] = scale * (
+                        math.log(samples[0][j]) - math.log(samples[1][j])
+                    )
                 for j, name in enumerate(cfg.products, len(cfg.products)):
                     selectivity_control[name][step["ts"]] = scale * (
                         math.log(samples[0][j]) - math.log(samples[1][j])
                     )
         review.update(product=cfg.product, step_ev=cfg.step_ev, degree_of_rate_control=control)
         if selectivity_control:
+            review["degree_of_product_rate_control"] = product_control
             review["degree_of_selectivity_control"] = selectivity_control
         if gradients:
             jac = np.asarray(gradients).T
