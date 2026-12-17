@@ -946,6 +946,32 @@ Transport properties calculated.
         server.wait()
 
 
+def test_boltzwann_large_log_controls_are_streamed(tmp_path):
+    import tracemalloc
+
+    from chem_compute_vasp.electronic_transport import run_controls
+
+    path = tmp_path / "large.wpout"
+    filler = "unrelated iterative diagnostic value 123.456789\n"
+    content = filler * 100_000 + """| Relaxation Time (fs) : 10 |
+| Minimum Value of Chemical Potential (eV) : 1 |
+| Maximum Value of Chemical Potential (eV) : 1 |
+| Step size for Chemical Potential (eV) : .2 |
+| Minimum Value of Temperature (K) : 300 |
+| Maximum Value of Temperature (K) : 300 |
+| Step size for Temperature (K) : 50 |
+Transport properties calculated.
+"""
+    path.write_text(content)
+    tracemalloc.start()
+    controls = run_controls(path)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert controls["tau_fs"] == 10
+    assert controls["completed"]
+    assert peak < len(content.encode()) // 2
+
+
 def test_many_body_input_skill_example_stdio(tmp_path):
     import hashlib
 
