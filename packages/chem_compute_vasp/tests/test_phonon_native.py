@@ -35,7 +35,32 @@ def test_qha_volume_temperature_stdio(tmp_path, monkeypatch):
     example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="phonon_qha")
     example["arguments"]["workdir"] = str(tmp_path)
     example["arguments"]["qha"].update(
-        volume_points=points, temperatures_k=temperatures, pressure_gpa=0
+        volume_points=points, temperatures_k=temperatures, pressure_gpa=0,
+        reference_ref="fixture:NaCl:static-phonon", energy_reference="same_unit_cell_total",
+        transport_handoff={
+            "volume_source_ref": "fixture:volume:105",
+            "volume_angstrom3": 105,
+            "temperature_k": [300, 600],
+            "comparison_tolerance_w_m_k": 0.1,
+            "mesh_results": [
+                {
+                    "source_ref": "fixture:kappa:222",
+                    "mesh": [2, 2, 2],
+                    "kappa_tensors_w_m_k": [
+                        [[10, 0, 0], [0, 11, 0], [0, 0, 12]],
+                        [[8, 0, 0], [0, 9, 0], [0, 0, 10]],
+                    ],
+                },
+                {
+                    "source_ref": "fixture:kappa:444",
+                    "mesh": [4, 4, 4],
+                    "kappa_tensors_w_m_k": [
+                        [[10.01, 0, 0], [0, 11.01, 0], [0, 0, 12.01]],
+                        [[8.01, 0, 0], [0, 9.01, 0], [0, 0, 10.01]],
+                    ],
+                },
+            ],
+        },
     )
     evidence = tmp_path / "evidence"
     evidence.mkdir()
@@ -58,6 +83,11 @@ def test_qha_volume_temperature_stdio(tmp_path, monkeypatch):
         assert result["temperature_k"] == [float(value) for value in temperatures[:-1]]
         assert result["unit_cell_atoms"] == 2
         assert result["pressure_gpa"] == 0
+        assert result["pressure_volume_ev_per_cell"] == pytest.approx([0] * len(volumes))
+        assert result["reference_ref"] == "fixture:NaCl:static-phonon"
+        assert result["energy_reference"] == "same_unit_cell_total"
+        assert result["transport_handoff"]["status"] == "review"
+        assert result["transport_handoff"]["reference_mesh"] == [4, 4, 4]
         assert result["equilibrium_volume_angstrom3"][0] == pytest.approx(105, abs=1e-3)
         static = fit_static_eos(volumes, [point["static_energy_ev"] for point in points], "vinet")
         assert static["volume_angstrom3"] == pytest.approx(105, abs=1e-3)
@@ -69,6 +99,14 @@ def test_qha_volume_temperature_stdio(tmp_path, monkeypatch):
         ) / 25
         finite_difference_bulk_gpa = 105 * second_difference * 160.21766208
         assert result["bulk_modulus_gpa"][0] == pytest.approx(finite_difference_bulk_gpa, rel=2e-3)
+        points[-1]["reference_ref"] = "fixture:other-reference"
+        reference_mismatch = call_mcp_tool(process, "chem_compute_call_tool", example)["result"]
+        assert reference_mismatch["reason"] == "phonon_qha_reference_state_mismatch"
+        points[-1].pop("reference_ref")
+        example["arguments"]["qha"]["transport_handoff"]["volume_angstrom3"] = 100
+        mismatch = call_mcp_tool(process, "chem_compute_call_tool", example)["result"]
+        assert mismatch["reason"] == "phonon_qha_transport_volume_source_mismatch"
+        example["arguments"]["qha"]["transport_handoff"]["volume_angstrom3"] = 105
         points[-1].pop("entropy_j_mol_k")
         incomplete = call_mcp_tool(process, "chem_compute_call_tool", example)["result"]
         assert incomplete["status"] == "incomplete"
@@ -78,6 +116,7 @@ def test_qha_volume_temperature_stdio(tmp_path, monkeypatch):
         blocked = call_mcp_tool(process, "chem_compute_call_tool", example)["result"]
         assert blocked["status"] == "blocked"
         assert blocked["blockers"] == ["imaginary_modes_require_anharmonic_review"]
+        assert blocked["retry_points"][0]["recovery"].startswith("recollect_force_set")
     finally:
         process.kill()
         process.wait()
@@ -251,6 +290,9 @@ def test_native_force_series_stdio(tmp_path, monkeypatch, method, record_propert
             lbte = solved["lbte"]
             assert lbte["temperature_k"] == [300, 600]
             comparison = solved["transport_mesh_comparison"]["rows"][0]
+            assert solved["transport_mesh_comparison"]["mesh_convergence_status"] == (
+                "review" if solved["transport_mesh_comparison"]["all_pairs_within_tolerance"] else "not_converged"
+            )
             assert np.isfinite(comparison["max_tensor_spectral_difference_w_m_k"])
             assert comparison["within_tolerance"] == (
                 comparison["max_tensor_spectral_difference_w_m_k"] <= spec["rta"]["comparison_tolerance_w_m_k"]

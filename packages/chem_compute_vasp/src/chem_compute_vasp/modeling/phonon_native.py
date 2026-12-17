@@ -413,6 +413,10 @@ def _compare_transport_meshes(phonon, engine, spec, transport, meshes, reference
         "status": "review" if complete else "partial", "reference_mesh": spec["mesh"],
         "tolerance_w_m_k": tolerance, "rows": rows,
         "all_pairs_within_tolerance": all(row["within_tolerance"] for row in rows) if complete else None,
+        "mesh_convergence_status": (
+            "review" if complete and all(row["within_tolerance"] for row in rows)
+            else "not_converged" if complete else "incomplete"
+        ),
         "scope": "finite_mesh_pair_comparison_at_fixed_temperatures_and_parameters",
     }
 
