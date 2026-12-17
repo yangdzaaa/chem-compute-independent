@@ -36,7 +36,7 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 - Discover current `md-engine` and `md-analysis` schemas through `chem_compute_list_tools`.
 - Apply the user's latest resource/action authorization, including explicit changes to an earlier scope. Update the MCP record with a new `authorization_create_project_lease` ID, keep the old execution record, and explicitly pass its returned `lease_path` as `project_lease_path`; do not let an obsolete ticket override the user or request the same permission again. Keep unchanged constraints and actual backend limits; an agent-selected default is not a permanent user cap.
 - Call `md_engine_gromacs_run(operation="submit", execute=true)` for an authorized TPR or structured `pipeline`. A pipeline requires staged GRO/TOP basenames, four MDP texts, independent seeds and `expected_input_identity` SHA-256 values for all staged inputs. The scheduler script verifies inputs, runs `grompp` on the compute node and reports each seed's exit code. Use a new `deffnm` for a deliberate continuation after reconciling the previous launch. A seed mapped to `complete` must pass the saved stage and trajectory hash checks. Use `operation="collect"` with the pipeline and launch name to collect the per-seed results and artifact hashes.
-- Local `md_engine_openmm_run` accepts GRO/TOP and an explicit protocol. Call with `execute=true` and an isolated output directory under `CHEM_COMPUTE_EVIDENCE_ROOT` to run the Reference platform. Reuse the same protocol and output directory for continuation. Each committed production segment contains a TRR, thermo table and binary checkpoint with verified hashes. Check `checkpoint_chain` and `parent_checkpoint_sha256` for the preceding checkpoint of each segment. `unrecorded_parents` gives the step numbers whose incoming links lack evidence. If equilibration is missing with existing production, restore the original `equilibrated` directory before retrying. On a parent mismatch, check the two source segments and restore the matching pair. The implemented nonbonded method is CutoffPeriodic, and the barostat remains active during production. Binary checkpoints require the same OpenMM version, platform, system and compatible hardware. [OpenMM Simulation API](https://docs.openmm.org/latest/api-python/generated/openmm.app.simulation.Simulation.html)
+- The runner also accepts AMBER `INPCRD/RST7 + PRMTOP/PARM7` pairs. Supply matching files from the same preparation. The coordinate format has no atom names, so `atom_mapping` records positional correspondence and the particle count check. Preview reports the periodic box, residue and system charges, constraints and content hashes. Keep the original parameterization records for the charge method and force-field version. Use GRO/TOP for Packmol region and molecule-order checks. [OpenMM AMBER application guide](https://docs.openmm.org/latest/userguide/application/02_running_sims.html) [ParmEd source](https://github.com/ParmEd/ParmEd)
 - `md_engine_lammps_protocol_preview` checks the limited linear deck format used by the project adapter. For project preparation use `parameters.lammps_protocol`, an `input_file` deck and explicit `input_paths` for data or restart inputs. A restart declares its first step. Use the resulting native time-grid contract with the collected thermo log and trajectory. The remote module probes check executable availability.
 
 `md_engine_lammps_protocol_preview` 可传同一份 `read_data` 文件的 `data_text`，核对声明的 `atom_style`、可解析原子数、晶胞、净电荷和输入 SHA-256。含长程库仑的输入须有带电原子样式及 `kspace_style`，在 `read_data` 读取系数段前应声明相应力场样式。每段 `run` 前须已有积分步长和时间积分 fix。Langevin 控温还需积分 fix，切换系综先 `unfix` 旧积分器。查看 `dynamics_stages` 的步号和积分组，以及 `state_outputs` 的产物步号，末步须写出结构或检查点。多个部分积分组的成员关系需要用原生输入与日志确认。专用项目准备使用已登记输入文件执行同一检查。原生重启的拓扑和单位仍需从引擎日志和回收产物核实。[LAMMPS read_data](https://docs.lammps.org/read_data.html) · [LAMMPS read_restart](https://docs.lammps.org/read_restart.html)
@@ -327,7 +327,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `estimator=mbar` 使用各样本实际 CV 构建谐和偏置的约化能量，再将无偏权重归入指定 PMF 网格。要求同一温度、相同 CV 单位、共同的无偏 Hamiltonian 及连通采样支持。周期 CV 使用最短周期距离。检查 `weight_ess` 和时间序列诊断，权重 ESS 只衡量权重集中程度。该入口使用提供的样本，样本去相关与块长依据仍需独立提供。单次求解约化能量矩阵上限为 200 万项。`overlap_only` 可定位直方图缺口。MBAR 另报告 `state_overlap`，包括采样态重叠矩阵的谱隙及相邻窗双向重叠的几何均值，周期体系最后一项对应跨缝相邻窗。若谱隙在数值精度内为零，即使样本落入同一箱也拒绝报告 PMF。核对报错中重叠最弱的窗及其偏置强度，补充过渡区采样后重试。`contrast_bootstrap` 适用于 WHAM。以下两状态例的样本离箱中心 15°，MBAR 使用实际样本位置。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/latest/mbar.html)
 
-`md_analysis_free_energy` 用独立 alchemical 工作值估计 `fep_forward`、`fep_reverse` 或 `bar`，用 `ti` 对显式 lambda 平均导数做梯形积分。能量单位为 kJ/mol，温度给出 beta。BAR 同时返回 FEP 交叉值。`blocks` 只产生描述性 t 区间，区间独立和双向重叠仍须检查。`method=mbar` 需传完整 reduced potentials，最后一行是无偏目标态，`sample_counts` 对应前 K 行的列数。所有结果 `scientific_qualification_passed=false`，不能据此替代平衡、去相关或力场一致性审查。
+`md_analysis_free_energy` 用 kJ/mol 接收 A→B 正向功和 B→A 反向功，输出统一为 A→B。反向 FEP 可单独传反向样本。BAR 按两方向样本数比修正，并交叉报告正反向 FEP。可为按采样顺序排列且已选定平衡段的功启用 `decorrelate_work`。查看保留数与统计低效率。若选择连续原始功数据的 `blocks`，检查块独立性、双向重叠以及区间敏感性。科学资格字段保留 false。[PyMBAR 时间序列](https://pymbar.readthedocs.io/en/4.0.3/timeseries.html)
 
 ```json mcp=md_analysis_free_energy case=bar_bidirectional
 {
@@ -339,9 +339,39 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
-`md_analysis_transport_properties` 接收单位明确的时间序列。Green-Kubo 的黏度输入应为 bar 应力分量，电导输入应为 e·nm/ps 电流分量，使用 `volume_nm3` 和 `temperature_k`。Einstein-Helfand 使用对应通量的累计积分并在显式 `fit_start_ps`、`fit_end_ps` 上给出斜率。`max_lag` 和 `blocks` 控制相关函数与块诊断。输出是描述性积分或斜率，须检查平台、块长、系综、体积和单位后再使用。
+`method=ti` 可对 `lambda` 和 `dudlambda_kj_mol` 均值积分。需要误差估计时，改传包含实际时间和同步导数的 `ti_windows`。每窗按物理时长分块，边界内插后计算时间均值，再传播各窗方差。应提供连续的平衡段并检查采样空档。区间假定窗口彼此独立、块足够长，且不含积分离散误差。时间回退、分块样本不足或只提供窗口均值时，修正窗口输入或去掉 `blocks`。以下非均匀示例的积分为 3 kJ/mol。
 
-正向功按 A→B、反向功按 B→A 输入，输出统一为 A→B。反向 FEP 可单独传反向样本。BAR 按两方向样本数比修正。TI 的窗口均值不能当作独立时间块，请去掉 `blocks`。PyMBAR 的各行必须使用同一温度，以 RT 将约化自由能和误差换算为 kJ/mol。按实际运行环境查 PyMBAR 及外部拓扑工具，保留样本计数和输入来源。
+```json mcp=md_analysis_free_energy case=ti_timed_windows
+{
+  "method": "ti",
+  "temperature_k": 300,
+  "blocks": 2,
+  "ti_windows": [
+    {"lambda": 0, "time_ps": [0, 0.5, 1.5, 3, 4], "dudlambda_kj_mol": [0, 0.5, 1.5, 3, 4]},
+    {"lambda": 1, "time_ps": [10, 11, 12, 14], "dudlambda_kj_mol": [4, 4, 4, 4]}
+  ]
+}
+```
+
+`method=mbar` 使用同温的无量纲约化势。前 K 行为采样态，列按 `sample_counts` 的状态顺序分组，后续各行为零自采样目标态，可包括无偏态。可指定各态的 `equilibration_start_indices`，也可传与原始列一一对应的 `decorrelation_observables`。查询 `selected_input_column_indices` 时设置 `include_sample_indices=true`。权重有效量用于检查目标态的样本权重是否集中，时间序列有效量用于诊断相关性。PyMBAR 的协方差误差以保留样本近似独立为前提。若采样态在指定重叠阈值下失联，检查相邻态证据、补采样再计算。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/4.0.3/mbar.html)
+
+```json mcp=md_analysis_free_energy case=mbar_targets
+{
+  "method": "mbar",
+  "temperature_k": 300,
+  "sample_counts": [4, 4],
+  "equilibration_start_indices": [1, 1],
+  "include_sample_indices": true,
+  "reduced_potentials": [
+    [0, 0, 0, 0, 1, 1, 1, 1],
+    [1, 1, 1, 1, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [2, 2, 2, 2, 2, 2, 2, 2]
+  ]
+}
+```
+
+`md_analysis_transport_properties` 接收等间隔、定体积的平衡段。Green–Kubo 的黏度输入应为 bar 剪切应力，电导输入应为 e·nm/ps 总电流，使用 `volume_nm3` 和 `temperature_k`。用 `plateau_window_ps` 核对至少三个滞后点的积分均值、斜率和端点变化。改变区间后核对结果及各块的一致性。对不等间隔或变体积记录，选择同一固定体积下的均匀采样连续段重新分析。[GROMACS 参考手册](https://manual.gromacs.org/current/reference-manual/special/viscosity-calculation.html)
 
 Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 xy/xz/yz，或按 xx/yy/zz/xy/xz/yz 排列的应力，黏度只取剪切项。电导率输入一个或三个方向的总电流 Σqᵢvᵢ，先还原任何已除体积的电流密度。每块至少 16 帧且能覆盖相同的积分区间，否则延长采样或缩短 `max_lag`。以下构造数据只核对单位。
 
@@ -355,6 +385,23 @@ Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 
   "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   "observable": [[-1], [-1], [-1], [-1], [-1], [-1], [-1], [-1], [1], [1], [1], [1], [1], [1], [1], [1]],
   "max_lag": 1
+}
+```
+
+Einstein–Helfand 对通量做梯形积分，对所有可用时间原点计算平方增量均值。以 `fit_start_ps`、`fit_end_ps` 设定线性拟合区间，检查 `origin_counts`、`helfand_msd` 和 `mean_flux` 是否支持该区间。`fit_slope` 的单位为通量平方乘以 ps，给定体积时也输出 mPa·s 或 S/m。输入保留漂移，重叠原点存在相关性。`blocks` 在不相交序列块上复用拟合窗并给出描述性 t 区间，块长须覆盖同一拟合窗。电导可传 `current_contributors`，要求逐帧相加得到总电流。每条序列对应单离子时，自项与交叉项按离子分解。若按物种提供电流，物种自相关同时包含种内离子交叉项。以下常量电流示例验证二次增长和单位换算，科学资格为未评估。
+
+```json mcp=md_analysis_transport_properties case=helfand_origins
+{
+  "method": "einstein_helfand",
+  "property": "conductivity",
+  "temperature_k": 300,
+  "volume_nm3": 8,
+  "flux_unit": "e_nm_ps",
+  "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  "flux": [[1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1]],
+  "fit_start_ps": 2,
+  "fit_end_ps": 4,
+  "max_lag": 5
 }
 ```
 
@@ -466,6 +513,33 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 ```
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
+
+以下 AMBER 示例用 ParmEd 写出的中性两粒子夹具。先预览，换回配对的文件后重试任何粒子数或周期盒错误。执行后将 `interface_inputs.topology` 中的 PRMTOP 与 TRR 一同交给分析。结束测试前用第二次调用续算两个种子。
+
+```json mcp=md_engine_openmm_run case=amber_checkpoint
+{
+  "coordinate": "fixture.rst7",
+  "topology": "fixture.prmtop",
+  "output_dir": "amber-output",
+  "seeds": [11, 19],
+  "execute": true,
+  "protocol": {
+    "temperature_k": 300.0,
+    "pressure_bar": 1.0,
+    "dt_ps": 0.001,
+    "friction_per_ps": 1.0,
+    "cutoff_nm": 0.5,
+    "max_force_kj_mol_nm": 10.0,
+    "em_iterations": 30,
+    "nvt_steps": 4,
+    "npt_steps": 4,
+    "barostat_interval": 2,
+    "production_steps": 8,
+    "segment_steps": 4,
+    "output_stride": 2
+  }
+}
+```
 - `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
 
 GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt` 衔接。全拓扑分析要求全体系 XTC 或 TRR。若压缩组只含部分原子，设置全体系压缩组或开启全坐标 TRR。TRR 在常规步长之外额外保存末步时，沿用 `interface_inputs` 给出的 `sampling_tick_ps`、`max_interval_ps`、`expected_last_step` 和 `step_clock`。后者独立核对每个时间戳与积分步号、重启重复步的身份及最大步号间隔。时间符合但步号错位时，核对源段的积分时间原点和步号后重试。回收后还要核验源文件；预检只核对输入约定。[GROMACS 2022 MDP 选项](https://manual.gromacs.org/2022/user-guide/mdp-options.html)

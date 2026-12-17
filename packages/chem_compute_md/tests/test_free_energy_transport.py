@@ -98,6 +98,103 @@ def test_mbar_converts_reduced_energy_to_kj_per_mole():
     assert out["free_energy_differences_kj_mol"][0][1] == pytest.approx(2.4943387854)
 
 
+def test_ti_equal_duration_blocks_weight_irregular_samples():
+    from chem_compute_md.free_energy import estimate
+
+    result = estimate(
+        dict(
+            method="ti",
+            temperature_k=300,
+            blocks=2,
+            ti_windows=[
+                {
+                    "lambda": 1,
+                    "time_ps": [4, 4.5, 5.5, 6.5, 8],
+                    "dudlambda_kj_mol": [3, 3, 3, 3, 3],
+                },
+                {
+                    "lambda": 0,
+                    "time_ps": [10, 10.25, 11.5, 13, 14],
+                    "dudlambda_kj_mol": [0, 0.25, 1.5, 3, 4],
+                },
+                {"lambda": 0.25, "time_ps": [0, 1, 3, 4, 6], "dudlambda_kj_mol": [0, 1, 3, 4, 6]},
+            ],
+        )
+    )
+    uncertainty = result["uncertainty"]
+    assert result["delta_kj_mol"] == pytest.approx(2.875)
+    assert uncertainty["mean_dudlambda"] == pytest.approx([2, 3, 3])
+    assert uncertainty["windows"][0]["block_means_kj_mol"] == pytest.approx([1, 3])
+    assert uncertainty["windows"][1]["block_means_kj_mol"] == pytest.approx([1.5, 4.5])
+    assert uncertainty["sem_kj_mol"] == pytest.approx(np.hypot(0.125, 0.5 * 1.5))
+    assert uncertainty["ci95_kj_mol"][0] < result["delta_kj_mol"]
+
+
+def test_mbar_tracks_decorrelated_columns_and_checks_sampled_overlap():
+    from chem_compute_md.free_energy import R_KJ_MOL_K, mbar_delta
+    from pymbar import MBAR
+
+    rng = np.random.default_rng(908)
+    counts = [40, 52, 44]
+    center = np.array([0.0, 0.6, 1.3, 2.0, 2.5])
+    trajectories = [rng.normal(loc=c, size=n) for c, n in zip(center[:3], counts, strict=True)]
+    coordinates = np.concatenate(trajectories)
+    reduced = (coordinates - center[:, None]) ** 2 / 2 + np.arange(5)[:, None] / 3
+    observables = [
+        np.cumsum(series - mean) for series, mean in zip(trajectories, center[:3], strict=True)
+    ]
+    spec = dict(
+        temperature_k=300,
+        reduced_potentials=reduced,
+        sample_counts=counts,
+        equilibration_start_indices=[2, 4, 8],
+        decorrelation_observables=observables,
+        include_sample_indices=True,
+    )
+    result = mbar_delta(spec)
+    selected = result["selected_input_column_indices"]
+    assert result["target_state_indices"] == [3, 4]
+    assert selected[0][0] == 2
+    assert selected[1][0] == counts[0] + 4
+    assert selected[2][0] == sum(counts[:2]) + 8
+    assert all(len(indices) < n for indices, n in zip(selected, counts, strict=True))
+    reference = MBAR(reduced[:, np.concatenate(selected)], [*map(len, selected), 0, 0])
+    expected = reference.compute_free_energy_differences()
+    for key, reference_key in [
+        ("free_energy_differences_kj_mol", "Delta_f"),
+        ("uncertainty_kj_mol", "dDelta_f"),
+    ]:
+        np.testing.assert_allclose(
+            result[key], expected[reference_key] * R_KJ_MOL_K * 300, atol=1e-8
+        )
+    assert np.min(result["weight_effective_sample_count"]) > 1
+    with pytest.raises(ValueError, match="disconnected"):
+        mbar_delta(dict(spec, minimum_sampled_overlap=0.99))
+    with pytest.raises(ValueError, match="match its original"):
+        mbar_delta(dict(spec, decorrelation_observables=[observables[0][1:], *observables[1:]]))
+
+
+def test_work_decorrelation_reduces_correlated_samples():
+    from chem_compute_md.free_energy import estimate
+
+    forward = 2 + np.repeat([0.4, 0.1, -0.2, -0.4, 0.2, 0.1], 24)
+    reverse = -2 + np.repeat([-0.4, -0.1, 0.2, 0.4, -0.2, -0.1], 16)
+    spec = dict(
+        method="bar",
+        temperature_k=300,
+        forward_delta_u_kj_mol=forward,
+        reverse_delta_u_kj_mol=reverse,
+        decorrelate_work=True,
+    )
+    result = estimate(spec)
+    assert 2 <= result["sample_counts"]["forward"] < len(forward)
+    assert 2 <= result["sample_counts"]["reverse"] < len(reverse)
+    assert result["sampling"]["forward"]["statistical_inefficiency"] > 1
+    assert result["delta_kj_mol"] == pytest.approx(2, abs=0.3)
+    with pytest.raises(ValueError, match="contiguous raw work blocks"):
+        estimate(dict(spec, blocks=2))
+
+
 def test_green_kubo_si_prefactors_and_time_grid():
     from chem_compute_md.transport_properties import green_kubo
 
@@ -156,6 +253,78 @@ def test_green_kubo_and_einstein_helfand_keep_units_and_blocks():
     assert helfand["msd_flux_units"][0] > 0
 
 
+def test_transport_decomposition_plateau_and_invalid_segments():
+    from chem_compute_md.transport_properties import green_kubo
+
+    time = np.arange(64) * 0.25
+    ion = np.sin(time)[:, None]
+    spec = dict(
+        property="conductivity",
+        observable_unit="e_nm_ps",
+        temperature_k=300,
+        volume_nm3=8,
+        time_ps=time,
+        observable=ion * 3,
+        max_lag=6,
+        blocks=2,
+        plateau_window_ps=[0.5, 1.25],
+        current_contributors={"a": ion, "b": ion * 2},
+    )
+    result = green_kubo(spec)
+    plateau = result["plateau"]
+    assert plateau["lag_bounds_ps"] == [0.5, 1.25]
+    total = plateau["mean"][0]
+    parts = result["current_decomposition"]
+    assert parts["contributor_auto"]["a"] == pytest.approx([total / 9])
+    assert parts["aggregate_auto"] == pytest.approx([total * 5 / 9])
+    assert parts["aggregate_cross"] == pytest.approx([total * 4 / 9])
+    assert len(plateau["block_uncertainty"]["ci95"][0]) == 2
+    assert green_kubo(dict(spec, volume_nm3=16))["estimate"] == pytest.approx(
+        np.asarray(result["estimate"]) / 2
+    )
+    for override, error in [
+        (dict(variable_volume=True), "fixed-volume"),
+        (dict(plateau_window_ps=[0.5, 0.75]), "three lag points"),
+        (dict(current_contributors={"a": ion, "b": ion}), "must sum"),
+        (dict(max_lag=31), "longer blocks"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            green_kubo(dict(spec, **override))
+
+
+def test_helfand_matches_explicit_origins_with_shear_and_blocks():
+    from chem_compute_md.transport_properties import einstein_helfand
+
+    rng = np.random.default_rng(8)
+    time = np.arange(96) * 0.25 + 100
+    values = rng.normal(size=(96, 6))
+    spec = dict(
+        property="viscosity",
+        flux_unit="bar",
+        time_ps=time,
+        flux=values,
+        fit_start_ps=0.5,
+        fit_end_ps=2,
+        max_lag=8,
+        blocks=3,
+    )
+    result = einstein_helfand(spec)
+    integrated = np.vstack((np.zeros(3), np.cumsum((values[:-1, 3:] + values[1:, 3:]) / 8, axis=0)))
+    expected = [np.zeros(3)]
+    for lag in range(1, 9):
+        expected.append(np.mean((integrated[lag:] - integrated[:-lag]) ** 2, axis=0))
+    np.testing.assert_allclose(result["helfand_msd"], expected, atol=1e-12)
+    np.testing.assert_allclose(
+        result["fit_slope"], np.polyfit(np.arange(2, 9) * 0.25, expected[2:], 1)[0]
+    )
+    assert result["components"] == ["xy", "xz", "yz"]
+    assert result["origin_counts"] == list(range(96, 87, -1))
+    assert len(result["block_uncertainty"]["estimates"]) == 3
+    assert result["qualification"] == "not_evaluated"
+    with pytest.raises(ValueError, match="uniform"):
+        einstein_helfand(dict(spec, time_ps=[*time[:-1], time[-1] + 0.05]))
+
+
 def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path, monkeypatch):
     from mcp.client.stdio import stdio_client
 
@@ -203,6 +372,25 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path, monkeypat
                 skill_example(skill, "md_analysis_free_energy", case="bar_bidirectional"),
             )
             assert free["delta_kj_mol"] == pytest.approx(1)
+            free_tool = "md_analysis_free_energy"
+            ti_args = skill_example(skill, free_tool, case="ti_timed_windows")
+            invalid = dict(
+                ti_args,
+                ti_windows=[
+                    dict(ti_args["ti_windows"][0], time_ps=[0, 2, 1, 3]),
+                    ti_args["ti_windows"][1],
+                ],
+            )
+            rejected = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-analysis", tool=free_tool, arguments=invalid),
+            )
+            assert "strictly increase" in str(rejected.structuredContent or rejected.content)
+            ti = await call(free_tool, ti_args)
+            assert ti["delta_kj_mol"] == pytest.approx(3)
+            mbar = await call(free_tool, skill_example(skill, free_tool, case="mbar_targets"))
+            assert mbar["target_state_indices"] == [2, 3]
+            assert mbar["selected_input_column_indices"] == [[1, 2, 3], [5, 6, 7]]
             transport = await call(
                 "md_analysis_transport_properties",
                 skill_example(
@@ -212,5 +400,18 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path, monkeypat
             assert transport["property"] == "viscosity"
             assert transport["estimate"] == pytest.approx([1.8026948839921577e-5])
             assert transport["qualification"] == "not_evaluated"
+            tool = "md_analysis_transport_properties"
+            arguments = skill_example(skill, tool, case="helfand_origins")
+            rejected = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis", tool=tool, arguments=dict(arguments, variable_volume=True)
+                ),
+            )
+            assert "fixed-volume" in str(rejected.structuredContent or rejected.content)
+            assert (rejected.structuredContent or {}).get("status") != "ok"
+            helfand = await call(tool, arguments)
+            assert helfand["origin_counts"] == [16, 15, 14, 13, 12, 11]
+            assert helfand["fit_slope"] == pytest.approx([6])
 
     asyncio.run(invoke())

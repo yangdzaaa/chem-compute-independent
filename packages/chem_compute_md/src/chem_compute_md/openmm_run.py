@@ -228,7 +228,7 @@ def _segment_output(segment, record):
     )
 
 
-def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_segments):
+def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, seed, max_segments):
     import openmm as mm
     from openmm import unit
 
@@ -322,7 +322,7 @@ def _advance(seed_dir, coordinate, prepared, topology_info, protocol, seed, max_
         segments=segments,
         interface_inputs=dict(
             paths=[row["path"] for row in segments],
-            topology=str(coordinate),
+            topology=str(analysis_topology),
             discard_ps=0,
             stride=1,
             seed=seed,
@@ -348,8 +348,10 @@ def run_openmm(arguments):
     coordinate, topology = (
         Path(arguments[key]).resolve(strict=True) for key in ("coordinate", "topology")
     )
-    if coordinate.suffix.lower() != ".gro" or topology.suffix.lower() != ".top":
-        raise ValueError("OpenMM runner requires GRO coordinates and a GROMACS topology")
+    coordinate_format, topology_format = coordinate.suffix.lower(), topology.suffix.lower()
+    amber = topology_format in {".prmtop", ".parm7"} and coordinate_format in {".inpcrd", ".rst7"}
+    if not amber and (coordinate_format, topology_format) != (".gro", ".top"):
+        raise ValueError("OpenMM runner requires GRO/TOP or AMBER INPCRD/RST7 with PRMTOP/PARM7")
     seeds = arguments["seeds"]
     if (
         not 1 <= len(seeds) <= 8
@@ -399,7 +401,13 @@ def run_openmm(arguments):
                 raise ValueError(f"OpenMM seed {seed} is active in another process") from exc
             runs.append(
                 _advance(
-                    seed_dir, coordinate, prepared, topology_info, protocol, seed, max_segments
+                    seed_dir,
+                    topology if amber else coordinate,
+                    prepared,
+                    topology_info,
+                    protocol,
+                    seed,
+                    max_segments,
                 )
             )
         except (ValueError, OSError, RuntimeError) as exc:
