@@ -683,6 +683,8 @@ When `record_stress=true`, score records include `stress_tensile_ev_per_angstrom
     "regression": {},
     "local_attribution": "tree_shap",
     "local_sample_ids": ["<held-out sample ID>"],
+    "include_group_errors": true,
+    "group_error_limit": 2,
     "permutation_repeats": 0,
     "ablate": false,
     "bootstrap_repeats": 0
@@ -690,7 +692,8 @@ When `record_stress=true`, score records include `stress_tensile_ev_per_angstrom
 }
 ```
 
-- TreeSHAP uses the fitted training trees' path frequencies. Supply held-out IDs and inspect the signed contributions, additivity residual and out-of-range columns. Correlated descriptors can share attribution and the decomposition does not establish a causal effect. When the SHAP dependency is unavailable, use the existing `tree_path` attribution explicitly or retry in an environment with SHAP.
+- TreeSHAP uses the fitted training trees' path frequencies. Supply held-out IDs and inspect the signed contributions, additivity residual and out-of-range columns. Correlated descriptors can share attribution. Interpret it as decomposition of fitted predictions. If SHAP is unavailable, select `tree_path` or use an environment with SHAP. For `explanation_shap_budget_exceeded`, request fewer local samples or select `tree_path`. [SHAP TreeExplainer](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html)
+- Use `include_group_errors=true` to inspect the connected groups in the primary evaluation scope. Each group reports the fold, weighted model and training-median MAE, signed prediction-minus-label bias, and counts outside selected marginal ranges or exactly overlapping training vectors. All errors and contributions use target units. Each group contributes equally to aggregate group MAE. Exact overlap is unevaluated in training scope. Continue from `group_errors.page.next_offset` with `group_error_offset` and pin `expected_analysis_sha256`. For group errors export the selected page as JSON.
 - When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` for effects and `portable_replay.candidates.page.next_offset` for candidates. Keep the complete ordered candidate input across pages, pass `candidate_offset` for the next page and use `records_sha256` to check pool identity. Pin `expected_analysis_sha256` across pages and `expected_page_sha256` when rereading or exporting a selected page. Use JSON for candidate records and pairs. Retain `export.sha256` alongside the exported content. Recover digest mismatches from the trusted original inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.

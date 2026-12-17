@@ -1005,6 +1005,21 @@ For an eligible local read, `chem_compute_call_tool` also accepts `text_mode="su
 
 To recover full diagnostics for one row, send only that row in `batch` with the original common arguments. Omit `fields` and `known_result_versions`. A text-only client can request `text_mode="full"`.
 
+Use per-row `server`, canonical `tool` and `arguments` to combine independent local reads in one request. Fetch their full definitions with `selections` and confirm `local_batch=true` for each tool. A mixed batch rejects remote operations, output writes and VASP persistent cursors per row. Read each row's routing identity and stage response, then retry only the failed IDs after correction. In assist and reproducible mode, `reuse_execution=true` may cache eligible inline calculations across processes. A row without that capability returns `execution_reuse_unavailable`. Retry it separately with `reuse_execution=false`. Result versions apply separately to each routed row. The example gives a dimensionless mesh and a broadened trace on an input wavenumber grid in cm⁻¹. These local operations provide planning and numerical postprocessing evidence.
+
+```json mcp=chem_compute_call_tool case=mixed-local-reads
+{
+  "batch": [
+    {"id": "mesh", "server": "vasp", "tool": "vasp_kpoints_plan", "arguments": {"strategy": "gamma", "mesh": [2, 2, 1]}},
+    {"id": "trace", "server": "spectroscopy", "tool": "spectroscopy_broaden_ir", "arguments": {"peaks": [{"frequency": 1000, "intensity": 2}], "fwhm": 20, "x_min": 980, "x_max": 1020, "step": 1}}
+  ],
+  "max_workers": 2,
+  "result_versions": true,
+  "reuse_execution": true,
+  "text_mode": "summary"
+}
+```
+
 On a client deadline, send MCP `notifications/cancelled` for the outstanding local read if the client supports it. An already running synchronous read may finish its cleanup. Retry the affected read through the same tool after reconnecting. A saturated server returns `local_batch_busy` before running any item. Retry that batch after an outstanding batch finishes. Cluster jobs have their own cancellation workflow and are outside this local batch path.
 
 If an execution row reports `domain_catalog_unavailable`, use its `next_call` to refresh and verify the selected tool before retrying those rows.

@@ -40,6 +40,25 @@ LOCAL_BATCH_TOOLS = {
 # individual calls while allowing ordinary parse and in-memory observation batches.
 LOCAL_CURSOR_TOOLS = frozenset({"vasp_parse_oszicar", "vasp_parse_outcar_summary"})
 
+
+def local_read_arguments(tool, arguments, *, allow_cursor=False):
+    if (
+        arguments.get("backend", "local") != "local"
+        or arguments.get("execute")
+        or {"target", "remote_root", "execution_binding", "decision_context"}.intersection(arguments)
+    ):
+        return False
+    if (
+        not allow_cursor and tool in LOCAL_CURSOR_TOOLS
+        and arguments.get("incremental") and arguments.get("persistent_cursor")
+    ):
+        return False
+    if tool == "ml_train_evaluate_predictions":
+        request = arguments.get("request")
+        return isinstance(request, dict) and request.get("operation") == "feature_explanation_v1"
+    return True
+
+
 # Cache only deterministic handlers with inline inputs. Values name the
 # optional numerical packages used by each handler.
 PURE_LOCAL_READS = {

@@ -896,11 +896,30 @@ def test_pareto_skill_example_through_source_stdio(tmp_path, monkeypatch):
         if find_spec("shap") is None:
             assert "tree_shap_dependency_unavailable" in explanation["message"]
         else:
+            assert "receipt" in explanation, explanation.get("message", repr(explanation))
             (row,) = explanation["receipt"]["local"]
             assert row["method"] == "tree_shap" and row["sample_id"] == "s0"
             assert abs(row["additivity_residual"]) <= row["additivity_tolerance"]
+            first = explanation["receipt"]
+            groups = first["group_errors"]
+            assert groups["unit"] == first["target"]["unit"]
+            assert groups["page"]["returned"] == groups["page"]["next_offset"] == 2
+            assert first["budget"]["tree_shap_work"] > 0
             warmed = invoke(shap_example)["result"]["receipt"]
             assert warmed["cache_status"] == "hit" and warmed["local"] == [row]
+            second = invoke(dict(
+                shap_example, group_error_offset=groups["page"]["next_offset"],
+                expected_analysis_sha256=first["analysis_sha256"],
+            ))["result"]["receipt"]
+            assert second["cache_status"] == "hit"
+            assert {r["group"] for r in groups["records"]}.isdisjoint(
+                r["group"] for r in second["group_errors"]["records"]
+            )
+            limited = dict(shap_example, max_work=first["budget"]["estimated_work"] - 1)
+            assert "explanation_shap_budget_exceeded" in invoke(limited)["result"]["message"]
+            fallback = invoke(dict(limited, local_attribution="tree_path"))["result"]["receipt"]
+            assert fallback["local"][0]["prediction"] == row["prediction"]
+            assert fallback["group_errors"] == groups
     finally:
         source.terminate()
         source.wait(timeout=10)

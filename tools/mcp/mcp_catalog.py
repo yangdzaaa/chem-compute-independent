@@ -309,7 +309,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_call_tool",
             description=(
-                "Call one tool on any Chem Compute MCP domain server through a stable router. "
+                "Call a domain tool or a batch of explicitly supported local reads. "
                 "The target tool keeps its original side-effect and authorization behavior. "
                 "This router is for domain-server tools. For project tools, call the exposed "
                 "chem_compute_project_* tool directly; for dedicated remote-cluster operations, "
@@ -347,7 +347,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "reuse_execution": {
                         "type": "boolean", "default": False,
-                        "description": "With batch, opt into execution reuse only for definitions advertising execution_reuse_available. Each item is validated again. execution_cache_available reports whether the batch could open a cache; row execution_reused reports a hit. An unsupported request fails with execution_reuse_unavailable and retry_with.reuse_execution=false before any item runs.",
+                        "description": "With batch, opt into execution reuse only for definitions advertising execution_reuse_available. Each item is validated again. execution_cache_available reports whether a cache could be opened and execution_reused reports a hit. In a mixed batch an unsupported reuse request fails per item with execution_reuse_unavailable and retry_with.reuse_execution=false. A single-route batch fails before any item runs.",
                     },
                     "known_result_versions": {
                         "type": "object", "maxProperties": 100,
@@ -360,8 +360,10 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "items": object_schema({
                             "id": {"type": "string", "minLength": 1, "maxLength": 128},
                             "arguments": {"type": "object"},
+                            "server": {"type": "string", "minLength": 1},
+                            "tool": {"type": "string", "minLength": 1},
                         }, required=["id", "arguments"]),
-                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions or output writes. Retry local_batch_busy after an outstanding batch finishes. VASP persistent cursors use per-item if_observation_version and exclude result_versions and known_result_versions.",
+                        "description": "Use unique IDs and tools advertising local_batch=true. With a top-level server and tool, rows override shared arguments. Otherwise specify the server, canonical tool, and full arguments on every row. Mixed batches admit local reads only and reject persistent cursors, remote actions and output writes. Retry local_batch_busy after an outstanding batch finishes. Single-route VASP persistent cursors use per-item if_observation_version and exclude result_versions and known_result_versions.",
                     },
                     "execution_mode": {
                         "type": "string",
@@ -421,8 +423,23 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "additionalProperties": False,
                     },
                 },
-                required=["server", "tool"],
-            ),
+            ) | {"oneOf": [
+                {
+                    "required": ["server", "tool"],
+                    "properties": {"batch": {"items": {
+                        "not": {"anyOf": [{"required": ["server"]}, {"required": ["tool"]}]},
+                    }}},
+                },
+                {
+                    "required": ["batch"],
+                    "not": {"anyOf": [
+                        {"required": [key]} for key in (
+                            "server", "tool", "arguments", "execution_binding", "decision_context"
+                        )
+                    ]},
+                    "properties": {"batch": {"items": {"required": ["server", "tool"]}}},
+                },
+            ]},
             handler=_handlers['chem_compute_call_tool'],
             output_schema=mcp_invocation_output_schema(),
             examples=(

@@ -701,8 +701,12 @@ def tree_shap_contributions(model, values, selected, predictions):
         raise ValueError("tree_shap_dependency_unavailable") from exc
 
     explainer = TreeExplainer(model, feature_perturbation="tree_path_dependent")
-    scores = explainer.shap_values(values[:, selected])
-    base, = np.asarray(explainer.expected_value).reshape(-1)
+    selected_values = values[:, selected]
+    scores = np.asarray(explainer.shap_values(selected_values))
+    bases = np.asarray(explainer.expected_value).reshape(-1)
+    if scores.shape != selected_values.shape or bases.size != 1:
+        raise ValueError("tree_shap_unexpected_regression_output")
+    base = bases[0]
     contributions = np.zeros_like(values)
     contributions[:, selected] = scores
     return [

@@ -30,7 +30,7 @@ from mcp_discovery import raw_compute_server_name as raw_compute_server_name
 from mcp_discovery import suggest_compute_server as suggest_compute_server
 from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
 from mcp_operation_values import ordered_local_reads
-from mcp_profiles import LOCAL_BATCH_TOOLS, PURE_LOCAL_READS
+from mcp_profiles import LOCAL_BATCH_TOOLS, PURE_LOCAL_READS, local_read_arguments
 from mcp_read_cache import LocalReadCache
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_results import mcp_invocation_envelope as mcp_invocation_envelope
@@ -107,87 +107,122 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
 
 
 def _local_batch(arguments: JsonDict) -> JsonDict:
-    tool = arguments["tool"]
-    server = normalize_compute_server_name(arguments["server"])
+    mixed = "server" not in arguments and "tool" not in arguments
+    requested_server = arguments.get("server")
+    server = "compute" if mixed else normalize_compute_server_name(requested_server)
+    tool = "chem_compute_call_tool" if mixed else arguments.get("tool", "")
     mode = normalize_execution_mode(
         arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
     )
     common = arguments.get("arguments") or {}
     items = arguments["batch"]
     valid = (
-        tool in LOCAL_BATCH_TOOLS.get(server, ())
+        (
+            (mixed and "arguments" not in arguments and "decision_context" not in arguments)
+            or (not mixed and tool in LOCAL_BATCH_TOOLS.get(server, ()))
+        )
         and "execution_binding" not in arguments
         and isinstance(items, list) and 1 <= len(items) <= 100
         and all(isinstance(i, dict) and isinstance(i.get("id"), str) and i["id"].strip()
-                and isinstance(i.get("arguments"), dict) for i in items)
+                and isinstance(i.get("arguments"), dict)
+                and (
+                    all(isinstance(i.get(k), str) and i[k].strip() for k in ("server", "tool"))
+                    if mixed else not {"server", "tool"}.intersection(i)
+                ) for i in items)
         and len({i["id"] for i in items}) == len(items)
     )
-    calls = [{**common, **i["arguments"]} for i in items] if valid else []
-    if not calls or any(
-        a.get("backend", "local") != "local" or a.get("execute")
-        or (tool == "ml_train_evaluate_predictions" and (
-            not isinstance(a.get("request"), dict)
-            or a["request"].get("operation") != "feature_explanation_v1"
-        ))
-        or any(k in a for k in ("target", "remote_root", "execution_binding", "decision_context"))
-        for a in calls
-    ):
+    calls = [common | item["arguments"] for item in items] if valid else []
+    if not calls or (not mixed and not all(
+        local_read_arguments(tool, call, allow_cursor=True) for call in calls
+    )):
         return mcp_invocation_envelope({
             "requested_tool": tool, "canonical_tool": None, "compatibility_alias_used": False,
             "handler_executed": False, "call_status": "error", "result_status": "failed",
             "error": canonical_mcp_error(
                 code="invalid_local_batch",
-                message="Use unique IDs and local read arguments for a supported tool.",
+                message="Use unique IDs and local read arguments. Specify the route once or on every item.",
                 details={"supported_tools": list(LOCAL_BATCH_TOOLS.get(server, ()))},
             ),
-        }, server=server, requested_server=arguments["server"], execution_mode=mode.value)
-    if arguments.get("reuse_execution") is True and (server, tool) not in PURE_LOCAL_READS:
-        return mcp_invocation_envelope(
-            {
-                "requested_tool": tool,
-                "canonical_tool": tool,
-                "compatibility_alias_used": False,
-                "handler_executed": False,
-                "call_status": "error",
-                "result_status": "failed",
-                "payload": None,
-                "error": canonical_mcp_error(
-                    code="execution_reuse_unavailable",
-                    message="The selected tool does not advertise deterministic local execution reuse.",
-                    details={"server": server, "tool": tool, "retry_with": {"reuse_execution": False}},
-                ),
-            },
-            server=server,
-            requested_server=arguments["server"],
-            execution_mode=mode.value,
-        )
+        }, server=server, requested_server=requested_server, execution_mode=mode.value)
+    reuse_requested = arguments.get("reuse_execution") is True
+
+    def refusal(route, name, *, reuse=False):
+        if reuse:
+            error = canonical_mcp_error(
+                code="execution_reuse_unavailable",
+                message="The selected tool does not advertise deterministic local execution reuse.",
+                details={"server": route, "tool": name, "retry_with": {"reuse_execution": False}},
+            )
+        else:
+            error = canonical_mcp_error(
+                code="invalid_local_batch_item",
+                message="Select a canonical local batch read and use read-only arguments.",
+                details={"server": route, "tool": name, "next_call": {
+                    "tool": "chem_compute_list_tools",
+                    "arguments": {"server": route, "tool": name, "detail": "full"},
+                }},
+            )
+        return mcp_invocation_envelope({
+            "requested_tool": name, "canonical_tool": name if reuse else None,
+            "compatibility_alias_used": False, "handler_executed": False,
+            "call_status": "error", "result_status": "failed", "error": error,
+        }, server=route, requested_server=route, execution_mode=mode.value)
+
+    if not mixed and reuse_requested and (server, tool) not in PURE_LOCAL_READS:
+        return refusal(server, tool, reuse=True)
+
+    routes = [
+        (normalize_compute_server_name(item["server"]), item["tool"]) if mixed else (server, tool)
+        for item in items
+    ]
+    # Resolve each permitted catalog once so concurrent discovery refresh cannot
+    # change the definitions between rows of the same request.
+    catalogs, caches, jobs = {}, {}, []
+    for (route, name), call in zip(routes, calls, strict=True):
+        error = None
+        if mixed and (
+            name not in LOCAL_BATCH_TOOLS.get(route, ()) or not local_read_arguments(name, call)
+        ):
+            error = refusal(route, name)
+        elif reuse_requested and (route, name) not in PURE_LOCAL_READS:
+            error = refusal(route, name, reuse=True)
+        else:
+            if route not in catalogs:
+                catalogs[route] = _domain_catalog(route)
+            if (route, name) not in caches:
+                caches[route, name] = (
+                    LocalReadCache.open(route, name, mode.value)
+                    if reuse_requested and "decision_context" not in arguments else None
+                )
+        jobs.append((route, name, call, error))
+
     rows = []
     unsuccessful = []
     workers = min(len(calls), arguments.get("max_workers", 1))
-    base = {k: v for k, v in arguments.items() if k not in {"batch", "fields", "max_workers"}}
-    base["execution_mode"] = mode.value
-    reuse_requested = arguments.get("reuse_execution") is True
-    read_cache = (
-        LocalReadCache.open(server, tool, mode.value)
-        if reuse_requested and "decision_context" not in arguments else None
-    )
-    # Every row uses the same registered definition, including when another
-    # client refreshes discovery during this batch.
-    catalog = _domain_catalog(server)
+    base = {"execution_mode": mode.value}
+    if "decision_context" in arguments:
+        base["decision_context"] = arguments["decision_context"]
 
-    def dispatch(kwargs):
+    def dispatch(job):
+        route, name, kwargs, error = job
+        if error is not None:
+            return error
         reply = _dispatch_domain_call(
-            dict(base, arguments=kwargs),
-            catalog=catalog,
-            read_cache=read_cache,
+            dict(base, server=route if mixed else requested_server, tool=name, arguments=kwargs),
+            catalog=catalogs[route],
+            read_cache=caches[route, name],
         )
         if arguments.get("fields"):
             _select_fields(reply, arguments["fields"])
         return reply
 
-    replies = ordered_local_reads(dispatch, calls, workers, shared_pool=True)
-    for item, reply in zip(items, replies, strict=True):
+    replies = ordered_local_reads(dispatch, jobs, workers, shared_pool=True)
+    for item, (route, name), reply in zip(items, routes, replies, strict=True):
         row = {k: reply[k] for k in ("status", "handler_executed", "run_id", "result")}
+        if mixed:
+            row.update(server=route, tool=name, stage_response=reply["stage_response"])
+            if reuse_requested:
+                row["execution_cache_available"] = caches.get((route, name)) is not None
         if reply.get("execution_reused"):
             row["execution_reused"] = True
         if reply["status"] != "ok" or reply["result_status"] != "ok":
@@ -205,9 +240,10 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
         "call_status": "ok", "result_status": status, "error": None,
         "payload": {"status": status, "items": rows, "unsuccessful_ids": unsuccessful,
                     "max_workers": workers,
-                    **({"execution_cache_available": read_cache is not None} if reuse_requested else {}),
+                    **({"execution_cache_available": caches.get((server, tool)) is not None}
+                       if reuse_requested and not mixed else {}),
                     "fields": arguments.get("fields"), "can_promote_to_success": False},
-    }, server=server, requested_server=arguments["server"], execution_mode=mode.value)
+    }, server=server, requested_server=requested_server, execution_mode=mode.value)
 
 
 def chem_compute_call_tool(arguments: JsonDict) -> JsonDict:

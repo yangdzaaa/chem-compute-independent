@@ -199,6 +199,38 @@ def error_summary(errors, groups, weights=None):
     )
 
 
+def group_error_records(residuals, baseline, groups, weights, outside, overlap, folds):
+    """Expose the group losses that contribute equally to the reported MAE."""
+    import numpy as np
+
+    identities, inverse, sizes = np.unique(groups, return_inverse=True, return_counts=True)
+    model_mae = group_means(np.abs(residuals), groups, weights)
+    median_mae = group_means(baseline, groups, weights)
+    signed = group_means(residuals, groups, weights)
+    outside_counts = np.bincount(inverse[outside], minlength=len(identities)).tolist()
+    overlap_counts = (
+        [None] * len(identities)
+        if overlap is None else np.bincount(inverse[overlap], minlength=len(identities)).tolist()
+    )
+    return [
+        dict(
+            group=identity,
+            fold=folds[identity],
+            rows=count,
+            model_mae=model,
+            training_median_mae=median,
+            delta_mae=model - median,
+            mean_prediction_minus_label=bias,
+            outside_selected_marginal_rows=outside_count,
+            exact_training_vector_overlap_rows=overlap_count,
+        )
+        for identity, count, model, median, bias, outside_count, overlap_count in zip(
+            identities.tolist(), sizes.tolist(), model_mae.tolist(), median_mae.tolist(),
+            signed.tolist(), outside_counts, overlap_counts, strict=True,
+        )
+    ]
+
+
 def paired_effect(deltas, groups, repeats, level, seed, scope, *, weights=None):
     """Resample paired group losses conditional on the realized fits and perturbations."""
     import numpy as np

@@ -61,6 +61,95 @@ def request():
     }
 
 
+def test_mixed_local_batch_skill_through_stdio(tmp_path):
+    from contextlib import ExitStack
+
+    from _mcp_test_helpers import mcp_request
+
+    args = skill_example(
+        "chem-real-compute-orchestration", "chem_compute_call_tool", case="mixed-local-reads"
+    )
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_AUTHORITY_DB": "",
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    }
+    router = "chem_compute_call_tool"
+    with ExitStack() as stack:
+        process = stack.enter_context(start_mcp_server("compute", env_overrides=env))
+        stack.callback(process.terminate)
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert {row["server"] for row in args["batch"]} <= set(servers["servers"])
+        selections = {
+            "compute": [router],
+            "vasp": ["vasp_kpoints_plan", "vasp_parse_oszicar"],
+            "spectroscopy": ["spectroscopy_broaden_ir"],
+        }
+        definitions = call_mcp_tool(
+            process, "chem_compute_list_tools", dict(detail="full", selections=selections), 3
+        )["tools"]
+        by_name = {row["name"]: row for row in definitions}
+        validate(args, by_name[router]["inputSchema"])
+        for row in args["batch"]:
+            definition = by_name[row["tool"]]
+            assert definition["local_batch"] and definition["execution_reuse_available"]
+            validate(row["arguments"], definition["inputSchema"])
+
+        def read(client, request, number):
+            wire = mcp_request(client, {
+                "jsonrpc": "2.0", "id": number, "method": "tools/call",
+                "params": {"name": router, "arguments": request},
+            })["result"]
+            result = wire["structuredContent"]
+            validate(result, by_name[router]["outputSchema"])
+            return result, json.loads(wire["content"][0]["text"])
+
+        path = tmp_path / "OSZICAR"
+        path.write_text(" 1 F= -1.0 E0= -1.0 d E = 0.0\n")
+        parse = dict(id="file", server="vasp", tool="vasp_parse_oszicar",
+                     arguments={"path": str(path)})
+        forbidden = dict(id="remote", server="remote-cluster", tool="remote_slurm_queue",
+                         arguments={})
+        cursor = dict(parse, id="cursor", arguments=dict(
+            parse["arguments"], incremental=True, persistent_cursor=True,
+        ))
+        request = dict(args, batch=[args["batch"][0], parse, forbidden, cursor, args["batch"][1]])
+        data, summary = read(process, request, 4)
+        assert data["result_status"] == "partial"
+        assert [row["id"] for row in data["result"]["items"]] == [
+            "mesh", "file", "remote", "cursor", "trace",
+        ]
+        mesh, failed, refused, cursor_refused, trace = data["result"]["items"]
+        assert mesh["result"]["mesh"] == [2, 2, 1]
+        assert trace["result"]["point_count"] == 41
+        assert not trace["stage_response"]["scientific_qualification_passed"]
+        assert summary["unsuccessful_items"] == [failed, refused, cursor_refused]
+        assert failed["error"]["code"] == "execution_reuse_unavailable"
+        assert not any(row["handler_executed"] for row in summary["unsuccessful_items"])
+        assert refused["error"]["code"] == cursor_refused["error"]["code"] == "invalid_local_batch_item"
+        corrected, text = read(process, dict(
+            request, batch=[parse], text_mode="full", **failed["error"]["details"]["retry_with"],
+        ), 5)
+        assert corrected == text
+        assert corrected["result"]["items"][0]["result"]["last_free_energy"] == -1.0
+
+        second = stack.enter_context(start_mcp_server("compute", env_overrides=env))
+        stack.callback(second.terminate)
+        initialize_mcp(second)
+        pins = {row["id"]: row["result_version"] for row in (mesh, trace)}
+        changed = dict(args["batch"][0], arguments={"strategy": "gamma", "mesh": [3, 3, 1]})
+        latest, summary = read(second, dict(
+            args, batch=[args["batch"][1], changed], known_result_versions=pins,
+        ), 7)
+        kept, updated = latest["result"]["items"]
+        assert kept["result_reused"] and kept["execution_reused"]
+        assert kept["result"] is None and kept["run_id"] != trace["run_id"]
+        assert updated["handler_executed"] and updated["result"]["mesh"] == [3, 3, 1]
+        assert summary["reused_count"] == summary["execution_reused_count"] == 1
+
+
 def test_parallel_domain_batch_preserves_order_and_validates_each_input():
     app = load_chem_mcp_server()
     args = dict(request(), max_workers=3)
