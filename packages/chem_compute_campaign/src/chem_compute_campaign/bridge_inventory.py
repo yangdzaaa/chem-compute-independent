@@ -8,6 +8,7 @@ from pydantic import Field
 from .kinetic_handoff import Input, Name
 
 Count = Annotated[int, Field(ge=0)]
+Amount = Annotated[float, Field(ge=0)]
 Positive = Annotated[float, Field(gt=0)]
 
 
@@ -15,9 +16,9 @@ class _Event(Input):
     index: Count
     time_s: Positive
     direction: Literal["consume", "release", "feed", "efflux"]
-    before_count: Count
-    after_count: Count
-    rate_per_assignment_s_inv: Positive
+    before_count: Amount
+    after_count: Amount
+    rate_per_assignment_s_inv: Amount
 
 
 class _InventoryTrace(Input):
@@ -26,9 +27,9 @@ class _InventoryTrace(Input):
     evidence_kind: Literal["controlled", "producer_trace"]
     reservoir: Name
     amount_per_activity: Positive
-    initial_count: Count
+    initial_count: Amount
     end_time_s: Positive
-    final_count: Count
+    final_count: Amount
     event_count: Count
     events_complete: bool
     consume_unit_activity_rate_s_inv: Positive
@@ -62,18 +63,22 @@ def audit_inventory_trace(request):
     if len(trace.events) != trace.event_count:
         raise ValueError("inventory_trace_missing_or_extra_events")
     time = 0.0
-    count = trace.initial_count
+    count = float(trace.initial_count)
     minimum = count
     feed_count = efflux_count = reaction_change = 0
     for i, event in enumerate(trace.events):
-        if event.index != i or not time < event.time_s <= trace.end_time_s:
+        if event.index != i or not time <= event.time_s <= trace.end_time_s:
             raise ValueError("inventory_trace_event_order_or_time_mismatch")
         direction = event.direction
         if trace.basis == "closed_unit_exchange" and direction in {"feed", "efflux"}:
             raise ValueError("inventory_trace_open_event_in_closed_window")
         change = -1 if direction in {"consume", "efflux"} else 1
         after = count + change
-        if after < 0 or event.before_count != count or event.after_count != after:
+        if (
+            after < 0
+            or not math.isclose(event.before_count, count, rel_tol=0, abs_tol=1e-10)
+            or not math.isclose(event.after_count, after, rel_tol=0, abs_tol=1e-10)
+        ):
             raise ValueError("inventory_trace_discontinuous_or_negative_inventory")
         rate = {
             "consume": trace.consume_unit_activity_rate_s_inv * (count / trace.amount_per_activity),
@@ -91,7 +96,7 @@ def audit_inventory_trace(request):
             reaction_change += change
         count, time = after, event.time_s
         minimum = min(minimum, count)
-    if count != trace.final_count:
+    if not math.isclose(count, trace.final_count, rel_tol=0, abs_tol=1e-10):
         raise ValueError("inventory_trace_terminal_balance_mismatch")
     return dict(
         status="verified",
