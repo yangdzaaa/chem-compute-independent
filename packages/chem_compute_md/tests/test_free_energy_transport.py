@@ -57,7 +57,7 @@ def test_forward_reference_and_unequal_sample_counts():
     assert estimate(dict(spec, method="fep_reverse", blocks=2))["delta_kj_mol"] == pytest.approx(2)
     result = estimate(dict(spec, method="bar", forward_delta_u_kj_mol=[2.0] * 16))
     assert list(result["fep_crosscheck_kj_mol"].values()) == pytest.approx([2.0] * 3)
-    from pymbar.other_estimators import bar
+    from pymbar.other_estimators import bar, bar_overlap
 
     forward = np.linspace(-1, 3, 30)
     reverse = np.linspace(-2, 1, 12)
@@ -72,6 +72,17 @@ def test_forward_reference_and_unequal_sample_counts():
         )
     )
     assert observed["delta_kj_mol"] == pytest.approx(expected)
+    assert observed["bar_overlap"]["two_state_overlap"] == pytest.approx(
+        bar_overlap(forward / rt, reverse / rt)
+    )
+    weights = np.exp(-forward / rt)
+    normalized = weights / weights.sum()
+    assert observed["work_weight_diagnostics"]["forward"] == pytest.approx(
+        dict(
+            weight_effective_sample_count=1 / (normalized**2).sum(),
+            max_normalized_weight=normalized.max(),
+        )
+    )
     with pytest.raises(ValueError, match="TI"):
         estimate(
             {
@@ -93,6 +104,15 @@ def test_mbar_converts_reduced_energy_to_kj_per_mole():
         )
     )
     assert out["free_energy_differences_kj_mol"][0][1] == pytest.approx(2.4943387854)
+    sampled = mbar_delta(
+        dict(
+            temperature_k=300,
+            reduced_potentials=[[0] * 8, [1] * 8],
+            sample_counts=[4, 4],
+        )
+    )
+    assert sampled["target_state_indices"] == []
+    assert sampled["free_energy_differences_kj_mol"][0][1] == pytest.approx(2.4943387854)
 
 
 def test_ti_equal_duration_blocks_weight_irregular_samples():
@@ -322,6 +342,168 @@ def test_helfand_matches_explicit_origins_with_shear_and_blocks():
         einstein_helfand(dict(spec, time_ps=[*time[:-1], time[-1] + 0.05]))
 
 
+def test_ti_clipped_time_windows_and_independent_fep_failure():
+    from chem_compute_md.free_energy import estimate
+
+    window = dict(
+        time_ps=[0, 1, 2, 3, 4, 5, 6],
+        dudlambda_kj_mol=[0, 1, 2, 3, 4, 5, 6],
+        time_range_ps=[0.5, 5.5],
+        max_sample_gap_ps=1,
+    )
+    result = estimate(
+        dict(
+            method="ti",
+            temperature_k=300,
+            blocks=2,
+            ti_windows=[dict(window, **{"lambda": x}) for x in [0, 1]],
+        )
+    )
+    assert result["delta_kj_mol"] == pytest.approx(3)
+    row = result["uncertainty"]["windows"][0]
+    assert row["sample_count"] == 5
+    assert row["block_means_kj_mol"] == pytest.approx([1.75, 4.25])
+    with pytest.raises(ValueError, match="exceeds max_sample_gap_ps"):
+        estimate(
+            dict(
+                method="ti",
+                temperature_k=300,
+                ti_windows=[
+                    dict(window, **{"lambda": 0}),
+                    dict(window, max_sample_gap_ps=0.8, **{"lambda": 1}),
+                ],
+            )
+        )
+    forward = estimate(
+        dict(
+            method="fep_forward",
+            temperature_k=300,
+            forward_delta_u_kj_mol=[100] * 16,
+            reverse_delta_u_kj_mol=[101] * 16,
+        )
+    )
+    assert forward["delta_kj_mol"] == pytest.approx(100)
+    assert forward["fep_crosscheck_kj_mol"]["bar"] is None
+    assert "overlap" in forward["bar_crosscheck_diagnostic"]
+
+
+def test_irregular_helfand_linear_flux_and_integration_weights():
+    from chem_compute_md.transport_properties import einstein_helfand
+
+    time = np.cumsum(np.resize([0.4, 0.2, 0.5, 0.4, 0.3], 64))
+    time -= time[0]
+    lags = np.array([0, 0.3, 0.6, 1.1, 1.9, 2.4])
+    spec = dict(
+        property="conductivity",
+        flux_unit="e_nm_ps",
+        time_ps=time + 100,
+        flux=time[:, None],
+        fit_start_ps=0.3,
+        fit_end_ps=1.9,
+        lags_ps=lags,
+        max_sample_gap_ps=0.51,
+        blocks=2,
+    )
+    full = einstein_helfand(spec)
+    expected = []
+    for lag in lags:
+        start = time[time + lag <= time[-1] + 1e-12]
+        expected.append(np.mean(((start + lag) ** 2 / 2 - start**2 / 2) ** 2))
+    np.testing.assert_allclose(np.asarray(full["helfand_msd"])[:, 0], expected, atol=1e-11)
+    assert len(full["block_uncertainty"]["estimates"]) == 2
+    page = einstein_helfand(dict(spec, curve_page={"offset": 4, "limit": 2}))
+    assert page["helfand_msd"] == full["helfand_msd"][4:]
+    assert page["origin_counts"] == full["origin_counts"][4:]
+    assert page["fit_slope"] == full["fit_slope"]
+    assert page["curve_page"] == {"offset": 4, "count": 2, "total": 6, "next_offset": None}
+    with pytest.raises(ValueError, match="exceeds max_sample_gap_ps"):
+        einstein_helfand(dict(spec, max_sample_gap_ps=0.4))
+
+
+def test_green_kubo_reports_plateau_span_and_supports_summary():
+    from chem_compute_md.transport_properties import green_kubo
+
+    rng = np.random.default_rng(33)
+    spec = dict(
+        property="viscosity",
+        observable_unit="bar",
+        temperature_k=300,
+        volume_nm3=30,
+        time_ps=np.arange(5000) * 0.2,
+        observable=rng.normal(size=(5000, 3)),
+        max_lag=2000,
+        plateau_window_ps=[1, 2],
+        plateau_tolerance=1e-12,
+    )
+    full = green_kubo(spec)
+    small = green_kubo(dict(spec, curve_page={"limit": 0}))
+    assert small["estimate"] == full["estimate"]
+    assert small["plateau"] == full["plateau"]
+    assert small["plateau"]["component_within_tolerance"] == [False, False, False]
+    assert small["lag_ps"] == small["correlation"] == small["cumulative_integral"] == []
+    assert small["curve_page"]["total"] == 2001
+    from json import dumps
+
+    assert len(dumps(full)) > 100 * len(dumps(small))
+
+
+def test_alchemlyb_references_for_time_block_ti_bar_and_mbar():
+    estimators = pytest.importorskip("alchemlyb.estimators")
+    pd = pytest.importorskip("pandas")
+
+    from chem_compute_md.free_energy import R_KJ_MOL_K, estimate, mbar_delta
+
+    rt = R_KJ_MOL_K * 300
+    states = [0.0, 0.3, 1.0]
+    means = [[1.0, 4.0], [1.0, 3.0], [5.0, 7.0]]
+    windows = [
+        {
+            "lambda": state,
+            "time_ps": [0, 1, 2, 3, 4],
+            "dudlambda_kj_mol": [first, first, first, 2 * second - first, first],
+        }
+        for state, (first, second) in zip(states, means, strict=True)
+    ]
+    ti = estimate(dict(method="ti", temperature_k=300, blocks=2, ti_windows=windows))
+    ti_index = pd.MultiIndex.from_product(([0, 1], states), names=["time", "fep-lambda"])
+    ti_frame = pd.DataFrame({"fep": np.asarray(means).T.ravel() / rt}, index=ti_index)
+    ti_ref = estimators.TI().fit(ti_frame)
+    assert ti["delta_kj_mol"] == pytest.approx(ti_ref.delta_f_.iloc[0, -1] * rt)
+    assert ti["uncertainty"]["sem_kj_mol"] == pytest.approx(ti_ref.d_delta_f_.iloc[0, -1] * rt)
+
+    rng = np.random.default_rng(42)
+    counts = [11, 19, 23]
+    samples = np.concatenate(
+        [rng.normal(state, 1, count) for state, count in zip(states, counts, strict=True)]
+    )
+    potentials = (samples - np.asarray(states)[:, None]) ** 2 / 2
+    indices = pd.MultiIndex.from_tuples(
+        [
+            (step, state)
+            for state, count in zip(states, counts, strict=True)
+            for step in range(count)
+        ],
+        names=["time", "fep-lambda"],
+    )
+    u_nk = pd.DataFrame(potentials.T, columns=states, index=indices)
+    mbar = mbar_delta(dict(temperature_k=300, reduced_potentials=potentials, sample_counts=counts))
+    mbar_ref = estimators.MBAR(initial_f_k=None).fit(u_nk)
+    np.testing.assert_allclose(
+        mbar["free_energy_differences_kj_mol"], mbar_ref.delta_f_ * rt, atol=1e-8
+    )
+    first, second = np.split(rt * (potentials[1] - potentials[0])[: sum(counts[:2])], [counts[0]])
+    bar = estimate(
+        dict(
+            method="bar",
+            temperature_k=300,
+            forward_delta_u_kj_mol=first,
+            reverse_delta_u_kj_mol=-second,
+        )
+    )
+    bar_ref = estimators.BAR().fit(u_nk.iloc[: sum(counts[:2]), :2])
+    assert bar["delta_kj_mol"] == pytest.approx(bar_ref.delta_f_.iloc[0, 1] * rt)
+
+
 def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
     from mcp.client.stdio import stdio_client
     from packages.chem_compute_core.tests._mcp_test_helpers import (
@@ -342,12 +524,18 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
                 "chem_compute_list_tools",
                 dict(
                     server="md-analysis",
-                    tools=["md_analysis_free_energy", "md_analysis_transport_properties"],
+                    tools=[
+                        "md_analysis_free_energy",
+                        "md_analysis_transport_properties",
+                        "md_analysis_python_probe",
+                    ],
                     detail="full",
                 ),
             )
             names = {row["name"] for row in schema.structuredContent["tools"]}
             assert {"md_analysis_free_energy", "md_analysis_transport_properties"} <= names
+            by_name = {row["name"]: row["inputSchema"] for row in schema.structuredContent["tools"]}
+            assert "lags_ps" in by_name["md_analysis_transport_properties"]["properties"]
 
             async def call(tool, arguments):
                 response = await session.call_tool(
@@ -362,12 +550,16 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
                 skill_example(skill, "md_analysis_free_energy", case="bar_bidirectional"),
             )
             assert free["delta_kj_mol"] == pytest.approx(1)
+            assert free["bar_overlap"]["two_state_overlap"] == pytest.approx(1)
+            assert free["work_weight_diagnostics"]["forward"][
+                "weight_effective_sample_count"
+            ] == pytest.approx(16)
             free_tool = "md_analysis_free_energy"
             ti_args = skill_example(skill, free_tool, case="ti_timed_windows")
             invalid = dict(
                 ti_args,
                 ti_windows=[
-                    dict(ti_args["ti_windows"][0], time_ps=[0, 2, 1, 3]),
+                    dict(ti_args["ti_windows"][0], time_ps=[-1, 0, 2, 1, 3, 4]),
                     ti_args["ti_windows"][1],
                 ],
             )
@@ -378,9 +570,13 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
             assert "strictly increase" in str(rejected.structuredContent or rejected.content)
             ti = await call(free_tool, ti_args)
             assert ti["delta_kj_mol"] == pytest.approx(3)
+            assert ti["uncertainty"]["windows"][0]["sample_count"] == 5
             mbar = await call(free_tool, skill_example(skill, free_tool, case="mbar_targets"))
             assert mbar["target_state_indices"] == [2, 3]
             assert mbar["selected_input_column_indices"] == [[1, 2, 3], [5, 6, 7]]
+            sampled_only = skill_example(skill, free_tool, case="mbar_targets")
+            sampled_only["reduced_potentials"] = sampled_only["reduced_potentials"][:2]
+            assert (await call(free_tool, sampled_only))["target_state_indices"] == []
             transport = await call(
                 "md_analysis_transport_properties",
                 skill_example(
@@ -403,5 +599,67 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
             helfand = await call(tool, arguments)
             assert helfand["origin_counts"] == [16, 15, 14, 13, 12, 11]
             assert helfand["fit_slope"] == pytest.approx([6])
+            irregular = skill_example(skill, tool, case="helfand_irregular_page")
+            rejected = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool=tool,
+                    arguments=dict(irregular, max_sample_gap_ps=0.5),
+                ),
+            )
+            assert "max_sample_gap_ps" in str(rejected.structuredContent)
+            recovered = await call(tool, irregular)
+            assert recovered["lag_ps"] == [0.8, 1.2]
+            assert np.asarray(recovered["helfand_msd"])[:, 0] == pytest.approx([0.64, 1.44])
+            assert recovered["fit_slope"] == pytest.approx([1.6])
+            replica_args = skill_example(skill, tool, case="gk_replicas")
+            left, right = replica_args["replicas"]
+            bad_replica = dict(right, time_ps=[*right["time_ps"][:-1], 36])
+            partial = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool=tool,
+                    arguments=dict(replica_args, replicas=[left, bad_replica]),
+                ),
+            )
+            assert partial.structuredContent["status"] == "partial"
+            partial_result = partial.structuredContent["result"]
+            assert partial_result["evaluated_replicas"] == 1
+            assert "uniform time" in partial_result["replicas"][1]["diagnostic"]
+            assert "replica_summary" not in partial_result
+            combined = await call(tool, replica_args)
+            assert combined["replica_summary"]["mean"] == pytest.approx(
+                np.asarray(transport["estimate"]) * 2.5
+            )
+            assert combined["replica_summary"]["lag_point_count"] == 2
+            different = await call(
+                tool,
+                dict(
+                    replica_args,
+                    replicas=[
+                        left,
+                        dict(right, time_ps=[t * 2 for t in right["time_ps"]]),
+                    ],
+                ),
+            )
+            assert different["replica_summary_status"] == "different_lag_support_or_components"
+            assert "replica_summary" not in different
+            probe_tool = "md_analysis_python_probe"
+            probe = await call(
+                probe_tool, skill_example(skill, probe_tool, case="classical_backends")
+            )
+            assert probe["libraries"]["numpy"]["available"]
+            assert "available" in probe["libraries"]["openff.toolkit"]
+            assert set(probe["executables"]) == {
+                "gromacs",
+                "lammps",
+                "plumed",
+                "ambertools",
+                "packmol",
+            }
+            assert all(not exe["executed"] for exe in probe["executables"].values())
+            assert "executables" not in await call(probe_tool, {})
 
     asyncio.run(invoke())

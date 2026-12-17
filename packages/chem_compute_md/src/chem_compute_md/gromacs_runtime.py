@@ -155,6 +155,18 @@ def tools() -> list[ToolSpec]:
                     "output_dir": {"type": "string"},
                     "seeds": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer"}},
                     "protocol": OpenMMProtocol.model_json_schema(),
+                    "charge_audit": object_schema({
+                        "source_ref": {"type": "string", "minLength": 1},
+                        "tolerance_e": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                        "atoms": {
+                            "type": "array", "minItems": 1, "maxItems": 4096,
+                            "items": object_schema({
+                                "index": {"type": "integer", "minimum": 0},
+                                "name": {"type": "string", "minLength": 1},
+                                "charge_e": {"type": "number"},
+                            }, required=["index", "name", "charge_e"]),
+                        },
+                    }, required=["source_ref", "atoms"]),
                     "max_segments": {"type": "integer", "minimum": 1, "maximum": 8},
                     "execute": {"type": "boolean"},
                 },

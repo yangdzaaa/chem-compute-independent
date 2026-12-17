@@ -32,7 +32,7 @@ def electrode_mask(spec, atoms):
     return mask
 
 
-def charge_moments(z, edges, area, charges, electrode=None):
+def charge_moments(z, edges, area, charges, electrode=None, *, dynamic=None):
     layers = len(edges) - 1
     charge = np.empty((len(z), layers))
     if electrode is not None:
@@ -45,15 +45,20 @@ def charge_moments(z, edges, area, charges, electrode=None):
         bins[samples == edges[-1]] = layers - 1
         frame, atom = np.nonzero((bins >= 0) & (bins < layers))
         keys = frame * layers + bins[frame, atom]
+        weights = charges[atom]
+        if dynamic is not None:
+            columns, series = dynamic
+            affected = columns[atom] >= 0
+            weights[affected] = series[start + frame[affected], columns[atom[affected]]]
         charge[start : start + len(samples)] = np.bincount(
-            keys, weights=charges[atom], minlength=len(samples) * layers
+            keys, weights=weights, minlength=len(samples) * layers
         ).reshape(len(samples), layers)
         if electrode is not None:
             electrode_rows = electrode[atom]
             length = len(samples) * layers
             take = slice(start, start + len(samples))
             electrode_charge[take] = np.bincount(
-                keys[electrode_rows], weights=charges[atom[electrode_rows]], minlength=length
+                keys[electrode_rows], weights=weights[electrode_rows], minlength=length
             ).reshape(len(samples), layers)
             electrode_count[take] = np.bincount(keys[electrode_rows], minlength=length).reshape(
                 len(samples), layers
@@ -90,8 +95,8 @@ def _compensation(spec, cumulative, moments):
     )
 
 
-def describe_charge(spec, charges, edges, mean):
-    total = math.fsum(charges)
+def describe_charge(spec, charges, edges, mean, *, net_charge=None):
+    total = math.fsum(charges) if net_charge is None else float(net_charge)
     density, cumulative, charge = mean[:3]
     return dict(
         source_ref=spec["source_ref"],
@@ -110,18 +115,65 @@ def describe_charge(spec, charges, edges, mean):
     )
 
 
-def analyze_charge(spec, z, edges, area, block, times=None, joint=None, contact=None):
+def _dynamic_charges(spec, charges, times):
+    if times is None:
+        raise ValueError("time-dependent electrode charges require frame time evidence")
+    indices = spec["atom_indices"]
+    series = np.asarray(spec["charges_e"], dtype=float)
+    if (
+        not indices
+        or len(set(indices)) != len(indices)
+        or any(type(i) is not int or not 0 <= i < len(charges) for i in indices)
+        or series.shape != (len(times), len(indices))
+        or series.size > 1_000_000
+        or not np.isfinite(series).all()
+    ):
+        raise ValueError("Time-dependent charges require finite, frame-aligned topology columns")
+    source_times = np.asarray(spec["time_ps"], dtype=float)
+    tolerance = min(
+        float(np.diff(times).min()) / 4,
+        max(1e-7, 2 * float(np.spacing(np.float32(np.abs(times).max())))),
+    )
+    if (
+        source_times.shape != times.shape
+        or not np.isfinite(source_times).all()
+        or np.any(np.diff(source_times) <= 0)
+        or not np.allclose(source_times, times, atol=tolerance, rtol=0)
+    ):
+        raise ValueError("Time-dependent charge timestamps must match the retained frames")
+    columns = np.full(len(charges), -1, dtype=int)
+    columns[indices] = np.arange(len(indices))
+    net = math.fsum(charges[columns < 0]) + np.sum(series, axis=1)
+    return (columns, series), net
+
+
+def analyze_charge(
+    spec, z, edges, area, block, times=None, joint=None, contact=None, *, frame_times=None
+):
     charges = charge_vector(spec, z.shape[1])
-    frames = charge_moments(z, edges, area, charges, electrode_mask(spec, len(charges)))
+    dynamic, net = None, None
+    evidence = spec.get("time_dependent")
+    if evidence is not None:
+        dynamic, net = _dynamic_charges(evidence, charges, frame_times)
+    frames = charge_moments(
+        z, edges, area, charges, electrode_mask(spec, len(charges)), dynamic=dynamic
+    )
     blocks = frames.reshape(-1, block, *frames.shape[1:]).mean(axis=1)
-    result = describe_charge(spec, charges, edges, blocks.mean(axis=0))
+    result = describe_charge(
+        spec,
+        charges,
+        edges,
+        blocks.mean(axis=0),
+        net_charge=net.mean() if net is not None else None,
+    )
     spread = blocks.std(axis=0, ddof=1) / np.sqrt(len(blocks))
     result["density_block_sem_e_nm3"] = spread[0].tolist()
     result["cumulative_block_sem_e_nm2"] = np.r_[0, spread[1]].tolist()
     if times is not None:
         integral = elapsed_blocks(times, frames.reshape(len(frames), -1), len(blocks))
         mean = integral.mean(axis=0).reshape(frames.shape[1:])
-        result["elapsed"] = describe_charge(spec, charges, edges, mean)
+        elapsed_net = np.average(net[:-1], weights=np.diff(times)) if net is not None else None
+        result["elapsed"] = describe_charge(spec, charges, edges, mean, net_charge=elapsed_net)
         if joint is not None:
             joint["elapsed"]["charge_source_ref"] = spec["source_ref"]
             for row, moments in zip(
@@ -147,6 +199,20 @@ def analyze_charge(spec, z, edges, area, block, times=None, joint=None, contact=
                     cutoff,
                     spec["source_ref"],
                 )
+    if net is not None:
+        neutral = bool(np.all(np.abs(net) <= result["neutrality_tolerance_e"]))
+        result["cell_neutral"] = neutral
+        if "elapsed" in result:
+            result["elapsed"]["cell_neutral"] = neutral
+        result["time_dependent_charge"] = dict(
+            atom_indices=evidence["atom_indices"],
+            max_abs_net_cell_charge_e=float(np.abs(net).max()),
+            net_cell_charge_range_e=[float(net.min()), float(net.max())],
+            frame_count=len(net),
+            frame_time_range_ps=frame_times[[0, -1]].tolist(),
+            alignment="matched_retained_frame_times",
+            scientific_qualification_passed=False,
+        )
     return result
 
 

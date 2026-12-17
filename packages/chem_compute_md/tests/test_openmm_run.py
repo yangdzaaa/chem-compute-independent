@@ -244,8 +244,8 @@ def test_amber_openmm_engine_checkpoint(tmp_path):
     structure = parmed.Structure()
     atom_type = parmed.AtomType("AR", 1, 39.948, 18)
     atom_type.set_lj_params(0.2, 1.89)
-    for residue_number in range(1, 3):
-        atom = parmed.Atom(name="AR", type="AR", atomic_number=18, mass=39.948, charge=0)
+    for residue_number, charge in enumerate((0.25, -0.25), start=1):
+        atom = parmed.Atom(name="AR", type="AR", atomic_number=18, mass=39.948, charge=charge)
         atom.atom_type = atom_type
         structure.add_atom(atom, "AR", residue_number)
     structure.box = [20, 20, 20, 90, 90, 90]
@@ -284,11 +284,23 @@ def test_amber_openmm_engine_checkpoint(tmp_path):
             assert preview["topology"]["atom_mapping"] == "file_order_and_count_only"
             assert preview["topology"]["net_charge_e"] == pytest.approx(0)
             assert preview["topology"]["volume_nm3"] == pytest.approx(8)
+            assert preview["topology"]["charge_audit"]["checked_atoms"] == 2
+            bad_audit = arguments["charge_audit"] | dict(
+                atoms=[
+                    dict(index=0, name="AR", charge_e=-0.25),
+                    dict(index=1, name="AR", charge_e=0.25),
+                ]
+            )
+            wrong = await run(dict(arguments, charge_audit=bad_audit))
+            assert wrong["status"] == "BLOCK"
+            assert "charge_audit mismatch at atom 0" in wrong["diagnostic"]
+            assert not Path(arguments["output_dir"]).exists()
             started = await run(arguments)
             assert started["status"] == "partial", started
             completed = await run(arguments)
             assert completed["status"] == "ok", completed
             assert completed["scientific_qualification_passed"] is False
+            assert completed["charge_audit"] == preview["topology"]["charge_audit"]
             for replica in completed["replicas"]:
                 assert replica["last_step"] == 16
                 assert replica["new_segments"] == replica["reused_segments"] == 1
