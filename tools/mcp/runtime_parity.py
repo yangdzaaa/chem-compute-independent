@@ -217,7 +217,15 @@ def probe_new_process(
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"status": "error", "error_code": type(exc).__name__}
     if completed.returncode:
+        payload: dict[str, Any] = {}
+        try:
+            decoded = json.loads(completed.stdout) if completed.stdout.strip() else None
+            if isinstance(decoded, dict):
+                payload = decoded
+        except json.JSONDecodeError:
+            pass
         return {
+            **payload,
             "status": "error",
             "returncode": completed.returncode,
             "stderr": completed.stderr[-2000:],
@@ -303,8 +311,12 @@ def main(argv: list[str] | None = None) -> int:
         report["process_version_match"] = source_process.get(
             "server_version"
         ) == installed_process.get("server_version")
+        report["runtime_content_match"] = source_process.get(
+            "runtime_content_sha256"
+        ) == installed_process.get("runtime_content_sha256")
     else:
         report["process_version_match"] = False
+        report["runtime_content_match"] = False
     if args.session_version is not None:
         report["session_transition"] = session_transition(args.session_version, installed_process)
     print(json.dumps(report, ensure_ascii=True, sort_keys=True))

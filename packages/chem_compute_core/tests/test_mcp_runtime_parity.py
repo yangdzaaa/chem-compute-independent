@@ -116,3 +116,31 @@ def test_probe_reports_pointer_change_instead_of_pairing_two_releases(tmp_path, 
     assert session_transition("0.1.0+release-b", probe)["status"] == "retry_probe"
     assert session_transition("0.1.0+release-b", {"status": "error"})["status"] == "fresh_launch_unverified"
     assert session_transition("a", {"status": "ok", "server_version": "a"})["status"] == "same_runtime_version"
+
+
+def test_probe_preserves_dependency_diagnostic_from_launcher(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / "launch.py").write_text("launcher\n", encoding="utf-8")
+
+    def missing_dependency(command, **options):
+        return CompletedProcess(
+            command,
+            2,
+            stdout=json.dumps({
+                "status": "failed",
+                "error_code": "runtime_dependency_missing",
+                "missing_dependency": "psycopg_pool",
+                "installed_integrity_verified": True,
+            }),
+            stderr="installation_integrity_failed: runtime_dependency_missing\n",
+        )
+
+    monkeypatch.setattr("tools.mcp.runtime_parity.subprocess.run", missing_dependency)
+    result = probe_new_process(release)
+    assert result["status"] == "error"
+    assert result["error_code"] == "runtime_dependency_missing"
+    assert result["missing_dependency"] == "psycopg_pool"
+    assert result["installed_integrity_verified"] is True

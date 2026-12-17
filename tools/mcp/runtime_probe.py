@@ -8,6 +8,7 @@ from pathlib import Path
 
 import chem_mcp_server as mcp_server
 from mcp_paths import PROJECT_ROOT, RUNTIME_ROOT
+from runtime_parity import runtime_content_sha256
 
 import chem_compute_core
 
@@ -21,6 +22,9 @@ def main(*, binding: dict[str, str] | None = None) -> int:
         json.dumps(
             {
                 "server_version": mcp_server.runtime_server_version(),
+                "runtime_content_sha256": runtime_content_sha256(
+                    RUNTIME_ROOT, PROJECT_ROOT / "packages"
+                ),
                 "mcp_entrypoint": "chem-compute",
                 "internal_domains": mcp_server.compute_domain_servers(),
                 "router_tools": sorted(mcp_server.build_tools("compute")),
