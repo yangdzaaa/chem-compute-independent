@@ -657,6 +657,8 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
             assert comparison["saxis_xml"] == [1, 0, 0]
             assert all(v["status"] == "matched" for v in comparison["channels"]["noncollinear"].values())
             assert comparison["cartesian_magnetization"]["values"][0][0] == pytest.approx([0.4, 0.3, 0.2])
+            assert comparison["native_cartesian_magnetization"]["values"][0][0] == pytest.approx([0.4, 0.3, 0.2])
+            assert comparison["native_cartesian_magnetization"]["max_vector_difference"] == 0
             assert not comparison["same_run_verified"]
             bind(content.replace("</calculation>", eigen + "</calculation>"))
             missing = run(13)
@@ -675,6 +677,29 @@ def test_native_spectrum_skill_example(tmp_path, tool, case, field, filename):
             axis_missing = run(17)
             assert axis_missing["status"] == "partial"
             assert axis_missing["xml_comparison"]["cartesian_magnetization"]["reason"] == "xml_saxis_missing"
+            body = content.replace("</calculation>", eigen + projected + "</calculation>")
+            changed_spin = body.replace("<r>0 -0.2</r>", "<r>0 -0.5</r>")
+            bind(changed_spin)
+            mismatch = run(18)["xml_comparison"]
+            assert mismatch["native_cartesian_magnetization"]["reason"] == "native_xml_selection_mismatch"
+            fixed = body.replace('name="ICHARG">2', 'name="ICHARG">11')
+            bind(fixed)
+            partial = run(19)
+            assert partial["status"] == "partial"
+            assert partial["xml_comparison"]["fermi_reference_status"] == "fixed_density_fermi_unverified"
+            parent = tmp_path / "scf.xml"
+            options["compare_xml"]["scf"] = write(parent, content.replace('name="efermi">2', 'name="efermi">2.2').encode())
+            assert run(20)["reason"] == "procar_xml_fermi_mismatch"
+            options["fermi_ev"] = 2.2
+            matched = run(21)
+            assert matched["status"] == "ok", matched
+            assert matched["xml_comparison"]["fermi_reference_status"] == "matched_static_scf"
+            assert matched["xml_comparison"]["xml_fermi_ev"] == 2
+            assert matched["channels"]["noncollinear"]["energy_ev"][0][0] == pytest.approx(2.8)
+            options["compare_xml"]["scf"] = write(parent, parent.read_text().replace('name="ENMAX">450', 'name="ENMAX">460').encode())
+            assert run(22)["reason"] == "scf_method_mismatch"
+            options["compare_xml"]["scf"] = write(parent, content.replace('name="efermi">2', 'name="efermi">2.2').encode())
+            assert run(23)["channels"] == matched["channels"]
     finally:
         server.kill()
         server.wait()

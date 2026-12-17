@@ -863,6 +863,7 @@ def tools() -> list[ToolSpec]:
                             "fermi_ev": {"type": "number"},
                             "compare_xml": object_schema({
                                 "source": source_schema(),
+                                "scf": source_schema(),
                                 "include_cartesian_magnetization": {
                                     "type": "boolean",
                                     "description": "Rotate XML spinor projections using its explicit SAXIS.",

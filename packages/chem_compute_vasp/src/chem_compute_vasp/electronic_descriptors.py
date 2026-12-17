@@ -499,13 +499,18 @@ def doscar_observation(root, options, *, cache=None):
 def procar_xml_comparison(root, options, native, *, cache=None):
     import numpy as np
 
-    from chem_compute_vasp.electronic_bands import read_band_run
+    from chem_compute_vasp.electronic_bands import read_band_run, scf_reference
 
     reference = options["compare_xml"]["source"]
     include_cartesian = options["compare_xml"].get("include_cartesian_magnetization", False)
     if include_cartesian and not options.get("noncollinear"):
         raise ValueError("cartesian_magnetization_requires_noncollinear")
     path, stamp = verified_file(root, reference, incremental=cache is not None)
+    parent = options["compare_xml"].get("scf")
+    stamps = [(path, stamp)]
+    if parent:
+        parent_path, parent_stamp = verified_file(root, parent, incremental=cache is not None)
+        stamps.append((parent_path, parent_stamp))
     if not path.name.lower().removesuffix(".gz").endswith(".xml"):
         raise ValueError("vasprun_xml_required")
     selection = {
@@ -557,17 +562,21 @@ def procar_xml_comparison(root, options, native, *, cache=None):
             if axis.shape != (3,) or not np.isfinite(axis).all() or not np.any(axis):
                 raise ValueError("procar_xml_invalid_saxis")
             saxis = axis.tolist()
-        unchanged([(path, stamp)])
+        fermi = scf_reference(run, dict(parent, path=str(parent_path))) if parent else run.efermi
+        unchanged(stamps)
         return json.dumps({
             "channels": channels, "kpoints": np.asarray(run.actual_kpoints)[k].tolist(),
             "k_weights": np.asarray(run.actual_kpoints_weights)[k].tolist(),
-            "fermi_ev": run.efermi, "projection_error": run.projection_error,
+            "fermi_ev": fermi, "xml_fermi_ev": run.efermi, "projection_error": run.projection_error,
             "saxis": saxis, "fixed_density": params.get("ICHARG", 0) >= 10,
         }, allow_nan=False)
 
-    key = ["procar_xml.v1", reference["source_sha256"].lower(), selection, native["dimensions"], options.get("noncollinear", False)]
+    key = [
+        "procar_xml.v2", reference["source_sha256"].lower(), selection, native["dimensions"],
+        options.get("noncollinear", False), parent["source_sha256"].lower() if parent else None,
+    ]
     xml = json.loads(cache.get(key, read) if cache else read())
-    unchanged([(path, stamp)])
+    unchanged(stamps)
     if xml["fermi_ev"] is None or abs(xml["fermi_ev"] - options["fermi_ev"]) > 1e-3:
         raise ValueError("procar_xml_fermi_mismatch")
     delta = np.asarray(native["kpoints_fractional"]) - np.asarray(xml["kpoints"])
@@ -594,6 +603,12 @@ def procar_xml_comparison(root, options, native, *, cache=None):
             }
     result = {
         "source": reference, "channels": comparisons, "fermi_ev": xml["fermi_ev"],
+        "xml_fermi_ev": xml["xml_fermi_ev"],
+        "fermi_reference_status": (
+            "matched_static_scf" if parent else "fixed_density_fermi_unverified" if xml["fixed_density"]
+            else "matched_reported_xml"
+        ),
+        **({"scf_source": parent} if parent else {}),
         "saxis_xml": xml["saxis"], "fixed_density": xml["fixed_density"],
         "same_run_verified": False,
     }
@@ -613,12 +628,28 @@ def procar_xml_comparison(root, options, native, *, cache=None):
             alpha = math.atan2(sy, sx) if xy else 0
             beta = math.atan2(xy, sz)
             rotation = Rotation.from_euler("ZY", [alpha, beta])
-            vectors = np.stack([channel[name] for name in axes], axis=-1)
-            converted = rotation.apply(vectors.reshape(-1, 3)).reshape(vectors.shape)
+            def rotate(components):
+                vectors = np.stack([components[name] for name in axes], axis=-1)
+                return rotation.apply(vectors.reshape(-1, 3)).reshape(vectors.shape)
+
+            converted = rotate(channel)
             result["cartesian_magnetization"] = {
                 "status": "converted", "source": "vasprun.xml",
                 "axis_order": ["kpoint", "band", "cartesian_component"], "values": converted.tolist(),
             }
+            if all(value["status"] == "matched" for value in comparisons["noncollinear"].values()):
+                native_components = native["channels"]["noncollinear"]["projected_magnetization"]
+                mapped = rotate(native_components)
+                result["native_cartesian_magnetization"] = {
+                    "status": "mapped_against_xml_selection",
+                    "values": mapped.tolist(),
+                    "axis_order": ["kpoint", "band", "cartesian_component"],
+                    "max_vector_difference": float(np.linalg.norm(mapped - converted, axis=-1).max()),
+                }
+            else:
+                result["native_cartesian_magnetization"] = {
+                    "status": "unavailable", "reason": "native_xml_selection_mismatch",
+                }
     return result
 
 
@@ -650,7 +681,9 @@ def projected_bands(path, options, *, stamp, cache=None, root=None):
     if "compare_xml" in options:
         comparison = procar_xml_comparison(root, options, data, cache=cache)
         data["xml_comparison"] = comparison
-        if comparison.get("cartesian_magnetization", {}).get("status") == "unavailable" or any(
+        if comparison["fermi_reference_status"] == "fixed_density_fermi_unverified" or (
+            comparison.get("cartesian_magnetization", {}).get("status") == "unavailable"
+        ) or any(
             value["status"] != "matched" for channel in comparison["channels"].values() for value in channel.values()
         ):
             data["status"] = "partial"
