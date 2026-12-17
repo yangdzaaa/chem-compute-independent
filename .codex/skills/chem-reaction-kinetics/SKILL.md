@@ -9,6 +9,10 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly with `{"task":{"task_family":"microkinetics","schema":"lattice_kmc"}}` for the current model and option definitions. The example below uses synthetic reversible adsorption on four independent sites. Its gate applies only to this fixture. Use the actual upstream gate and sourced rates for research.
 
+The returned schema includes `backend_capabilities`. It probes local `kmos`, `kmcos`, Zacros and KMCLib installation and version evidence without executing an external engine. `status="available"` is installation evidence, while `adapter="probe_only"` and `qualification="probe_only"` mean the Chem Compute in-tree solver remains the executable route. `backend_probe=true` adds the same capability snapshot to the run and emits `input_receipt` with the document, options, network, source and evidence-kind digests. Preserve this receipt when handing MKM, DFT or MLP rates into a spatial run.
+
+For a normal in-tree run with capability evidence, add `backend_probe: true` to the existing `options` object. The receipt is returned for every run, including compact and partial responses.
+
 ```json mcp=chem_compute_campaign_plan_followups case=spatial_adsorption
 {
   "task": {
