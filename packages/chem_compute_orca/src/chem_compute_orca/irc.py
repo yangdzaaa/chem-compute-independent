@@ -48,6 +48,7 @@ _DIRECTION = re.compile(
     r"[ \t*=\r-]*$"
 )
 _CONVERGED = re.compile(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b")
+_ITERATION = re.compile(r"(?im)^[ \t]*(?:Iteration|Step)[ \t]+(\d+)\b")
 
 
 def _path_section(segment, directions, role, termination):
@@ -61,6 +62,8 @@ def _path_section(segment, directions, role, termination):
     if IRC_POINT.search(segment, 0, directions[0].start()):
         raise ValueError(role + "_incomplete_or_mixed_path")
     steps = list(IRC_POINT.finditer(segment, start, end))
+    if not steps:
+        steps = list(_ITERATION.finditer(segment, start, end))
     completions = list(_CONVERGED.finditer(segment, start, end))
     points = [int(step[1]) for step in steps]
     if (
@@ -199,7 +202,7 @@ def endpoint_record(segment, role):
             raise ValueError("orca_single_vibrational_block_required")
         record["frequencies_cm1"] = printed_vibrations(vibration_text)["vibfreqs"]
     record["route"] = route
-    if role in ("stationary", "frequency"):
+    if role in ("stationary", "frequency", "reactant", "product"):
 
         def one(pattern):
             matches = re.findall(pattern, segment, re.I)
@@ -207,11 +210,20 @@ def endpoint_record(segment, role):
                 raise ValueError("orca_single_thermal_block_required")
             return float(matches[0].replace("D", "E"))
 
-        record.update(
-            temperature=one(r"Temperature\s+\.+\s*([\d.]+)\s+K\b"),
-            pressure=one(r"Pressure\s+\.+\s*([\d.]+)\s+atm\b"),
-            freeenergy=one(r"Final Gibbs free energy\s+\.+\s*([-\d.D+E]+)\s+Eh\b"),
+        thermal_patterns = (
+            r"Temperature\s+\.+\s*([\d.]+)\s+K\b",
+            r"Pressure\s+\.+\s*([\d.]+)\s+atm\b",
+            r"Final Gibbs free energy\s+\.+\s*([-\d.D+E]+)\s+Eh\b",
         )
+        thermal_matches = [re.findall(pattern, segment, re.I) for pattern in thermal_patterns]
+        if role in ("stationary", "frequency") or any(thermal_matches):
+            if any(len(matches) != 1 for matches in thermal_matches):
+                raise ValueError("orca_single_thermal_block_required")
+            record.update(
+                temperature=float(thermal_matches[0][0].replace("D", "E")),
+                pressure=float(thermal_matches[1][0].replace("D", "E")),
+                freeenergy=float(thermal_matches[2][0].replace("D", "E")),
+            )
         enthalpies = re.findall(rf"(?im)^[ \t]*Total Enthalpy\s+\.+\s*({NUMBER})\s+Eh\b", segment)
         if enthalpies and len(set(enthalpies)) == 1:
             record["enthalpy"] = float(re.sub(r"[dD]", "E", enthalpies[0]))
@@ -221,6 +233,16 @@ def endpoint_record(segment, role):
         if not energies:
             raise ValueError("orca_final_energy_missing")
         record["electronic"] = float(energies[-1].replace("D", "E"))
+        record["energy_evidence"] = {
+            "value_hartree": record["electronic"],
+            "source": "FINAL SINGLE POINT ENERGY",
+            "count": len(energies),
+        }
+        record["frequency_evidence"] = {
+            "count": len(record["frequencies_cm1"]),
+            "unit": "cm^-1",
+            "source": "VIBRATIONAL FREQUENCIES",
+        }
         thermochemical_energies = re.findall(
             rf"(?im)^[ \t]*Electronic energy[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b", segment,
         )

@@ -103,6 +103,10 @@ Critical baseline fields:
 method, basis, job_type, charge, multiplicity, %nprocshared, %mem, %chk
 ```
 
+```json mcp=reaction_profile_energy_table case=irc_handoff
+{"server":"reaction-profile","tool":"reaction_profile_energy_table","arguments":{"nodes":[{"label":"reactant","energy_hartree":-112.46,"energy_source":"standard"},{"label":"ts","energy_hartree":-112.40,"energy_source":"standard"},{"label":"product","energy_hartree":-112.47,"energy_source":"standard"}]}}
+```
+
 Task-family additions:
 
 | Family | Additional reasons |

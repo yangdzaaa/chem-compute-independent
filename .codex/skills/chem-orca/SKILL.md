@@ -29,6 +29,10 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"fragment_energies","engine":"orca","source_path":"dimer.out","parameters":{"complex_energy_kind":"uncorrected_electronic","complex":{"source":"dimer.out","energy":-1.1,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":1,"atom_indices":[0,1],"atomnos":[1,1],"xyz_angstrom":[[0,0,0],[0,0,0.74]]},"fragments":[{"label":"A","frozen":{"source":"A.out","energy":-0.5,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":2,"atom_indices":[0],"atomnos":[1],"xyz_angstrom":[[0,0,0]]}},{"label":"B","frozen":{"source":"B.out","energy":-0.5,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":2,"atom_indices":[1],"atomnos":[1],"xyz_angstrom":[[0,0,0.74]]}}]}}}
 ```
 
+```json mcp=reaction_profile_energy_table case=irc_handoff
+{"server":"reaction-profile","tool":"reaction_profile_energy_table","arguments":{"nodes":[{"label":"reactant","energy_hartree":-112.46,"energy_source":"standard"},{"label":"ts","energy_hartree":-112.40,"energy_source":"standard"},{"label":"product","energy_hartree":-112.47,"energy_source":"standard"}]}}
+```
+
 复用该示例读取 Gaussian 计数器校正时，将 `engine` 改为 `gaussian` 并引用独立 CP 输出。该段如包含 route，则核对方法、基组、溶剂和 `Counterpoise=N`。当只保留数值摘录时，结果只具有总能对照的证据。发现方法或片段数冲突时回查原段，禁止混入另一套 BSSE。
 
 相关能量用 `output_summaries` 选择与输入回显一致的级别，方法取自有效指令。MP2 和 RI-MP2 核对 `MP2 TOTAL ENERGY`，CCSD 和 DLPNO-CCSD(T) 核对各自打印总能及耦合簇收敛，并与末行总能交叉确认。若另有色散或其他能量项使两者不一致，先核对最终能量组成。单根 CASSCF 需明确活性电子数、轨道数和收敛根。多根或 NEVPT2 的根列表可用 `import` 后查看 `data.printed_electronic.multireference`，其能量以 Hartree 保留。核对失败后修正级别或回收完整日志。[ORCA 耦合簇手册](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/mdci.html) · [ORCA NEVPT2 手册](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/NEVPT2.html)

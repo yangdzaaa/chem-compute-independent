@@ -956,6 +956,27 @@ def test_irc_preparation_skill_through_source_stdio(tmp_path, engine):
         rates = call_mcp_tool(process, "chem_compute_call_tool", downstream, 14)["result"]["result"]
         assert rates["status"] == "complete", rates
         assert rates["reactions"][0]["status"] == "complete"
+        profile = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "reaction-profile",
+            "tool": "reaction_profile_energy_table",
+            "arguments": {"nodes": [
+                {"label": "reactant", "energy_hartree": -112.46},
+                {"label": "ts", "energy_hartree": -112.40},
+                {"label": "product", "energy_hartree": -112.47},
+            ]},
+        }, 15)["result"]
+        assert profile["status"] == "ok"
+        assert profile["table"][0]["relative_kj_mol"] == pytest.approx(26.255, abs=0.01)
+        mixed = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "reaction-profile",
+            "tool": "reaction_profile_energy_table",
+            "arguments": {"nodes": [
+                {"label": "a", "energy_hartree": -1.0, "method": "HF"},
+                {"label": "b", "energy_hartree": -0.9, "method": "B3LYP"},
+            ]},
+        }, 16)["result"]
+        assert mixed["status"] == "BLOCK"
+        assert "incomparable_reference_data" in mixed["blockers"]
     finally:
         process.terminate()
         process.wait(timeout=10)

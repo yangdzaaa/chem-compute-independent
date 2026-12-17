@@ -231,6 +231,8 @@ def test_orca_same_job_direction_boundaries(application):
     assert [accepted["records"][role]["path_direction"] for role in ("forward", "reverse")] == [
         "forward", "reverse",
     ]
+    assert accepted["records"]["reactant"]["energy_evidence"]["value_hartree"] == pytest.approx(-112.5)
+    assert accepted["records"]["reactant"]["frequency_evidence"]["unit"] == "cm^-1"
     assert accepted["origin_rmsd_angstrom"] == pytest.approx(0.0)
     assert not accepted["scientifically_qualified"]
 
@@ -242,3 +244,37 @@ def test_orca_same_job_direction_boundaries(application):
     assert service.execute(args)["result"]["blockers"] == ["forward_incomplete_or_mixed_path"]
     combined.write_text(state + reverse_header + reverse + forward.removeprefix(state) + normal)
     assert service.execute(args)["result"]["assignment"] == accepted["assignment"]
+
+
+def test_orca_native_iteration_labels_are_segmented(application):
+    app, _, root, evidence = application
+    from chem_compute_orca import scientific_reader
+
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"orca": (scientific_reader.VERSION, scientific_reader.read_scientific)},
+    )
+    args = request("orca")
+    header = "! HF def2-SVP\n"
+    normal = "FINAL SINGLE POINT ENERGY -112.5\n****ORCA TERMINATED NORMALLY****\n"
+    forward = witness("orca", "forward").removesuffix(normal).replace(
+        "IRC FORWARD", "* FORWARD IRC *"
+    )
+    forward = forward.replace("IRC STEP ", "Iteration ")
+    reverse = witness("orca", "reverse").removesuffix(normal).replace(
+        "IRC REVERSE", "* BACKWARD IRC *"
+    )
+    reverse = reverse.replace("IRC STEP ", "Iteration ")
+    (root / "native.out").write_text(forward + reverse + normal)
+    for direction in ("forward", "reverse"):
+        args["parameters"]["sources"][direction].update(path="native.out", segment_index=0)
+    for role in ("reactant", "product"):
+        (root / (role + ".out")).write_text(header + witness("orca", role))
+    result = service.execute(args)["result"]
+    assert result["status"] == "matched", result
+    assert result["records"]["forward"]["points"] == [1, 2]
+    assert result["records"]["reverse"]["points"] == [1, 2]
+    (root / "native.out").write_text((forward + reverse + normal).replace("IRC HAS CONVERGED", "", 1))
+    assert service.execute(args)["result"]["blockers"] == ["forward_incomplete_or_mixed_path"]
+    (root / "native.out").write_text((forward + reverse + normal).replace("Iteration 2", "Iteration 4", 1))
+    assert service.execute(args)["result"]["blockers"] == ["forward_incomplete_or_mixed_path"]
