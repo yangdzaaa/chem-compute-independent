@@ -711,15 +711,51 @@ def mbar_delta(spec):
     if observables is not None or any(starts):
         reduced = reduced[:, np.concatenate(groups)]
     fitted_counts = np.r_[selected_counts, np.zeros(len(reduced) - len(counts), dtype=int)]
-    model = MBAR(reduced, fitted_counts, maximum_iterations=5000, relative_tolerance=1e-10)
-    overlap = model.compute_overlap()
-    sampled_overlap = np.asarray(overlap["matrix"])[: len(counts), : len(counts)]
+    try:
+        model = MBAR(reduced, fitted_counts, maximum_iterations=5000, relative_tolerance=1e-10)
+        overlap = model.compute_overlap()
+    except Exception as exc:
+        # PyMBAR versions differ in how they report an ill-conditioned
+        # overlap solve. Keep the scientific failure structured so the MCP
+        # route can return a recovery diagnostic instead of handler_exception.
+        raise FreeEnergyIdentifiabilityError(
+            "MBAR overlap solve is numerically unstable",
+            dict(
+                status="numerically_unstable",
+                sampled_state_count=len(counts),
+                suggestion=(
+                    "Inspect adjacent lambda windows, discard non-equilibrated samples, "
+                    "and add equilibrated intermediate windows before rerunning MBAR."
+                ),
+                cause=str(exc),
+            ),
+        ) from exc
+    overlap_matrix = np.asarray(overlap.get("matrix"), dtype=float)
+    if (
+        overlap_matrix.shape != (len(reduced), len(reduced))
+        or not np.isfinite(overlap_matrix).all()
+    ):
+        raise FreeEnergyIdentifiabilityError(
+            "MBAR returned a non-finite overlap matrix",
+            dict(
+                status="numerically_unstable",
+                sampled_state_count=len(counts),
+                suggestion=(
+                    "Inspect adjacent lambda windows, discard non-equilibrated samples, "
+                    "and add equilibrated intermediate windows before rerunning MBAR."
+                ),
+            ),
+        )
+    sampled_overlap = overlap_matrix[: len(counts), : len(counts)]
     threshold = spec.get("minimum_sampled_overlap", 0)
     if not 0 <= threshold < 1:
         raise ValueError("minimum_sampled_overlap must be in [0, 1)")
     pair_overlap = np.minimum(sampled_overlap, sampled_overlap.T)
     upper = pair_overlap[np.triu_indices(len(counts), 1)]
     min_pair_overlap = float(upper.min()) if len(upper) else 1.0
+    adjacent = np.diag(pair_overlap, k=1)
+    weakest_link_index = int(np.argmin(adjacent)) if len(adjacent) else None
+    weakest_link_overlap = float(adjacent[weakest_link_index]) if len(adjacent) else 1.0
     numerical_floor = np.finfo(float).eps * max(1, len(counts))
     weak_reference = 1 / float(max(selected_counts))
     # PyMBAR O[i,j] describes direct overlap. Distant lambda windows may be
@@ -733,6 +769,7 @@ def mbar_delta(spec):
         count, memberships = connected_components(pair_overlap > cutoff, directed=False)
         return [np.flatnonzero(memberships == index).tolist() for index in range(count)]
 
+    threshold_explicit = "minimum_sampled_overlap" in spec
     if threshold > 0 and not connected(threshold):
         raise FreeEnergyIdentifiabilityError(
             "MBAR sampled states are disconnected at the supplied overlap threshold",
@@ -740,9 +777,18 @@ def mbar_delta(spec):
                 status="disconnected_at_requested_threshold",
                 minimum_pair_overlap=min_pair_overlap,
                 requested_threshold=threshold,
+                threshold_source="explicit",
+                weakest_adjacent_link_state_indices=(
+                    [weakest_link_index, weakest_link_index + 1]
+                    if weakest_link_index is not None else None
+                ),
+                weakest_adjacent_link_overlap=weakest_link_overlap,
                 sampled_state_count=len(counts),
                 sampled_components=components(threshold),
-                suggestion="Check adjacent windows and add equilibrated intermediate lambda windows.",
+                suggestion=(
+                    "Check the weakest adjacent lambda link and add equilibrated "
+                    "intermediate lambda windows before rerunning MBAR."
+                ),
             ),
         )
     if not connected(numerical_floor):
@@ -752,9 +798,18 @@ def mbar_delta(spec):
                 status="numerically_disconnected",
                 minimum_pair_overlap=min_pair_overlap,
                 numerical_floor=numerical_floor,
+                threshold_source="floating_point_floor",
+                weakest_adjacent_link_state_indices=(
+                    [weakest_link_index, weakest_link_index + 1]
+                    if weakest_link_index is not None else None
+                ),
+                weakest_adjacent_link_overlap=weakest_link_overlap,
                 sampled_state_count=len(counts),
                 sampled_components=components(numerical_floor),
-                suggestion="Add equilibrated intermediate lambda windows and rerun overlap diagnostics.",
+                suggestion=(
+                    "Add equilibrated intermediate lambda windows around the weakest "
+                    "adjacent link and rerun overlap diagnostics."
+                ),
             ),
         )
     identifiability = "connected" if connected(weak_reference) else "weak_overlap"
@@ -766,12 +821,19 @@ def mbar_delta(spec):
         temperature_k=temperature,
         free_energy_differences_kj_mol=(rt * np.asarray(delta["Delta_f"])).tolist(),
         uncertainty_kj_mol=(rt * np.asarray(delta["dDelta_f"])).tolist(),
-        overlap=overlap["matrix"].tolist(),
+        overlap=overlap_matrix.tolist(),
         overlap_diagnostics=dict(
             minimum_pair_overlap=min_pair_overlap,
+            minimum_adjacent_overlap=weakest_link_overlap,
+            weakest_adjacent_link_state_indices=(
+                [weakest_link_index, weakest_link_index + 1]
+                if weakest_link_index is not None else None
+            ),
             numerical_floor=numerical_floor,
             weak_overlap_reference=weak_reference,
             identifiability=identifiability,
+            threshold_source="explicit" if threshold_explicit else "floating_point_floor",
+            requested_threshold=threshold if threshold_explicit else None,
             connected_at_requested_threshold=True,
         ),
         sampled_overlap_threshold=threshold,
