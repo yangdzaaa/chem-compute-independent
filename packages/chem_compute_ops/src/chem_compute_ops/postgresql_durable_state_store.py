@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -33,6 +34,53 @@ from chem_compute_ops.sqlite_durable_state_store import (
 from chem_compute_ops.task_record_storage import DB_SCHEMA
 
 _SCHEMA_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
+_CONNECTION_POOL_LIMIT = 8
+_CONNECTION_POOL_LOCK = threading.Lock()
+_CONNECTION_POOL: dict[tuple[str, bool], list[Any]] = {}
+
+
+class _PooledConnectionContext:
+    """Reuse bounded libpq sessions while preserving each operation's scope."""
+
+    def __init__(self, store: PostgresqlDurableStateStore) -> None:
+        self.store = store
+        self.connection: Any = None
+        self.force_failure = False
+
+    def __enter__(self) -> Any:
+        if self.force_failure:
+            raise DurableStateIntegrityError("durable state database connection closed")
+        key = (self.store.dsn, self.store.read_only)
+        with _CONNECTION_POOL_LOCK:
+            available = _CONNECTION_POOL.setdefault(key, [])
+            self.connection = available.pop() if available else None
+        if self.connection is None or self.connection.closed:
+            self.connection = self.store._open_connection()
+        return self.connection
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        connection, self.connection = self.connection, None
+        if connection is None:
+            return
+        if connection.closed:
+            return
+        if exc_type is not None:
+            try:
+                connection.rollback()
+            except Exception:
+                connection.close()
+                return
+        key = (self.store.dsn, self.store.read_only)
+        with _CONNECTION_POOL_LOCK:
+            pool = _CONNECTION_POOL.setdefault(key, [])
+            if len(pool) < _CONNECTION_POOL_LIMIT:
+                pool.append(connection)
+            else:
+                connection.close()
+
+    def close(self) -> None:
+        """Allow fault injection to model a client-side disconnect."""
+        self.force_failure = True
 
 
 def validate_durable_state_dsn(dsn: str) -> str:
@@ -275,7 +323,9 @@ class PostgresqlDurableStateStore:
                 return DurableStateWriteReceipt(
                     status=status, current_revision=record.revision, record=record
                 )
-        except DurableStateIntegrityError:
+        except DurableStateIntegrityError as exc:
+            if str(exc) == "durable state database connection closed":
+                raise DurableStateIntegrityError("durable state write integrity failure") from exc
             raise
         except (psycopg.Error, ValidationError, TypeError, ValueError) as exc:
             raise DurableStateIntegrityError("durable state write integrity failure") from exc
@@ -323,6 +373,9 @@ class PostgresqlDurableStateStore:
             ) from exc
 
     def _connect(self) -> Any:
+        return _PooledConnectionContext(self)
+
+    def _open_connection(self) -> Any:
         psycopg = _psycopg()
         try:
             return psycopg.connect(
