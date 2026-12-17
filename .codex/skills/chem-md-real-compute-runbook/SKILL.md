@@ -625,11 +625,35 @@ Before recovery, use `inspect_engine_run` to audit a literal CP2K input or expli
 
 If inspection reports missing copies, reconcile their literal names and add the matching files. On version or output identity conflicts, recover the matching output and rerun inspection. For QE restart preserve the original compatible `.save` contents and check the restart requirements and parallel layout of that QE version. Recover each finished stdout separately and use supported `step_offset` and `time_offset_fs` to join verified trajectory segments. For CP2K recover the matching restart file, position and companion outputs. Ingest the supported formats to check SCF and geometry before selecting frames or binding labels.
 
+For `engine_log_middle_not_inspected`, rerun the same request on stable stdout with `log_mode="full"`. This streams the file and returns `whole_file_sha256` and the scanned byte count. A fatal marker anywhere in the scanned lines blocks inspection even if a termination marker follows it. For repeated headers, split stdout by run before reinspection. For conflicting QE pseudopotential filenames, recover the stdout and artifact copies from the same execution and verify the label list. Incomplete trailing lines contribute to the digest and provide no termination evidence.
+
 For constrained or biased dynamics, `bias_evidence` joins a project-local, SHA-256-pinned CSV to observed AIMD steps and times. Each method uses `step,time_fs,cv` followed by its declared columns. Use comparable, uniform production observations with no gaps or rejected SCF. The optional distance CV crosscheck uses the listed zero-based atom pair and minimum-image geometry. Supply engine version, signed multiplier convention and the metric derivation in the method evidence referenced by `method_ref`.
 
 - Blue Moon uses `lambda,metric_weight,metric_correction`. Provide the positive inverse-square-root metric weight and the already derived additive correction in energy per declared CV unit. The response gives the weighted mean of signed multiplier plus correction at one fixed target and the metric weight ESS. `integrate_blue_moon` verifies each window again and integrates these gradients by trapezoidal quadrature relative to the first target. Keep the CV, Hamiltonian, temperature, constraints and signed convention consistent. Check equilibration, autocorrelation and spacing between targets separately. [Sprik and Ciccotti, 1998](https://doi.org/10.1063/1.477419)
 - Umbrella uses `bias`. It checks the declared harmonic bias including periodic CV wrapping when applicable. Collect `wham_window` across windows with matching temperature, CV units, period and Hamiltonian, then call `md_analysis_bias` to check overlap and calculate PMF.
 - Well-tempered metadynamics uses `bias,offset_ct`. Supply independently recorded, time-aligned V and c(t). Pass the returned `metadynamics` object to `md_analysis_bias`. Check weight concentration and independent sampling there. [PLUMED REWEIGHT_METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_e_w_e_i_g_h_t__m_e_t_a_d.html)
+
+For well-tempered trajectories already recording `metad.rbias` with `CALC_RCT`, pass the original COLVAR and its SHA-256 with `colvar`. Name the CV and rbias fields from `#! FIELDS`, declare their units, and supply the first global step, save stride and any physical time offset. AIMD matches each selected row to the trajectory time and SCF status before passing the samples and corrected bias to the PMF tool. Use a single continuous, uniform COLVAR segment per call. For a reset or a partial row, recover the complete segment and verify the new origin and digest. [PLUMED METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_m_e_t_a_d.html)
+
+```json mcp=md_analysis_aimd case=plumed-rbias-evidence
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "bias_evidence", "store_path": "constraint.db",
+    "observation_path": "COLVAR",
+    "observation_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "colvar": {
+      "cv_field": "distance", "rbias_field": "metad.rbias", "time_unit": "ps",
+      "first_step": 0, "step_interval": 2, "time_offset_fs": 100
+    },
+    "options": {
+      "cv_unit": "nm", "temperature_k": 300, "energy_unit": "kJ/mol",
+      "method_ref": "plumed-wt-distance", "distance_atoms": [0, 1],
+      "method": {"kind": "well_tempered_metadynamics", "bias_factor": 8}
+    }
+  }
+}
+```
 
 ```json mcp=md_analysis_aimd case=blue-moon-evidence
 {
@@ -681,6 +705,8 @@ Supply integration windows in increasing target order with distinct observation 
 ```
 
 For i-PI, `ipi_centroid` merges one native positions XYZ stream per bead in zero-based bead order. Supply the saved step origin, stride, physical time origin and integration timestep. The tool derives time from that declared grid and reports steps missing any or all beads. Use `max_link_distance_angstrom` when links may cross periodic boundaries. Choose a physically justified bound shorter than half the shortest periodic lattice translation. Without a bound, supply positions already unwrapped into a common image. A centroid describes the ring geometry and carries no electronic energy, force or stress label. Coordinate and cell output use Å. Same-element atom permutations are unverified. [i-PI output tags](https://docs.ipi-code.org/output-tags.html)
+
+Set `first_step` and `last_step` to bound the requested centroid window. The reader counts decoded frames per bead and streams complete frames before or after the window without retaining their coordinates. Use the window-local result with its source artifact hashes. Missing bead frames, bad geometry and truncated tails remain explicit. The exported centroid remains a path-integral ring-polymer centroid and is not an individual bead or an independently equilibrated classical structure.
 
 ```json mcp=md_analysis_aimd case=ipi-centroid
 {
@@ -1087,6 +1113,21 @@ Set `frame_page` and explicitly materialize the selection once in the AIMD store
 ```
 
 For static relabelling, `static_geometry_format="vasp"` publishes POSCAR-format geometries with original atom order. `"cp2k"` publishes Cartesian XYZ in Å and includes the cell and boundary conditions in the manifest. Use the original geometry and an explicit method for the static calculation. Resolve the functional, basis or pseudopotentials, charge, spin and electronic convergence separately.
+
+Use `"qe"` for a three-axis periodic cell. Each `.qe-cards` artifact contains `CELL_PARAMETERS angstrom` and `ATOMIC_POSITIONS angstrom` in the selected frame's atom order. Insert the cards into an explicit-cell PWscf input with `ibrav=0` and `calculation='scf'`. Set `nat`, `ntyp`, pseudopotentials and the electronic method for the target label. If the workflow distinguishes multiple QE species labels for the same element, restore the verified species labels in their original order. Check the artifact hash and pass the completed input with the closed stdout to ingest before binding forces or stress.
+
+```json mcp=md_analysis_aimd case=qe-static-geometry
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "select", "store_path": "qe.db", "destination": "selected",
+    "options": {
+      "first_step": 0, "last_step": 0, "minimum_spacing_fs": 1, "converged_only": true,
+      "static_geometry_format": "qe"
+    }
+  }
+}
+```
 
 ```json mcp=md_analysis_aimd case=dissociation-static-geometry
 {

@@ -729,16 +729,18 @@ def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> 
     created = []
     total_bytes = 0
     try:
-        for filename, atoms in files:
+        for filename, payload in files:
             path = destination / filename
             with path.open("x") as handle:
                 created.append(path)
-                if filename.endswith(".vasp"):
-                    write(handle, atoms, format="vasp", sort=False)
+                if isinstance(payload, str):
+                    handle.write(payload)
+                elif filename.endswith(".vasp"):
+                    write(handle, payload, format="vasp", sort=False)
                 elif filename.endswith(".xyz"):
-                    write(handle, atoms, format="xyz")
+                    write(handle, payload, format="xyz")
                 else:
-                    write(handle, atoms, format="extxyz", write_results=True)
+                    write(handle, payload, format="extxyz", write_results=True)
             with path.open("rb") as handle:
                 manifest["file_sha256"][filename] = hashlib.file_digest(
                     handle, "sha256"
@@ -987,9 +989,13 @@ def export_aimd_frames(
             files.append((frame["filename"], atoms))
             if request.static_geometry_format is not None:
                 engine = request.static_geometry_format
-                if engine == "vasp" and not all(atoms.pbc):
-                    raise ValueError("VASP static geometry requires three periodic axes")
-                extension = "vasp" if engine == "vasp" else "xyz"
+                if engine in {"vasp", "qe"} and not all(atoms.pbc):
+                    raise ValueError(f"{engine.upper()} static geometry requires three periodic axes")
+                extension, run_type = {
+                    "vasp": ("vasp", "IBRION=-1, NSW=0"),
+                    "cp2k": ("xyz", "ENERGY_FORCE"),
+                    "qe": ("qe-cards", "calculation='scf', ibrav=0"),
+                }[engine]
                 name = f"{frame['frame_id']}.{extension}"
                 frame["static_geometry"] = dict(
                     engine=engine,
@@ -998,9 +1004,9 @@ def export_aimd_frames(
                     atom_order="same_as_selection",
                     cell_angstrom=frame["geometry"]["cell_angstrom"],
                     pbc=frame["geometry"]["pbc"],
-                    required_run_type="IBRION=-1, NSW=0" if engine == "vasp" else "ENERGY_FORCE",
+                    required_run_type=run_type,
                 )
-                files.append((name, atoms))
+                files.append((name, _qe_geometry_cards(atoms) if engine == "qe" else atoms))
         manifest["manifest_path"] = _write_new_bundle(
             Path(destination).resolve(),
             [*files, *clip_files],
@@ -1158,6 +1164,19 @@ def _atoms(geometry, frame_id):
         pbc=geometry["pbc"],
         info={"aimd_frame_id": frame_id},
     )
+
+
+def _qe_geometry_cards(atoms):
+    def xyz(row):
+        return " ".join(format(float(value), ".17g") for value in row)
+
+    lines = [
+        "CELL_PARAMETERS angstrom",
+        *(xyz(vector) for vector in atoms.cell.array),
+        "ATOMIC_POSITIONS angstrom",
+        *(f"{atom.symbol} {xyz(atom.position)}" for atom in atoms),
+    ]
+    return "\n".join(lines) + "\n"
 
 
 class DFTLabel(BaseModel):
