@@ -155,6 +155,25 @@ scientific result requires a complete native output and the engine's analysis.
 After a confirmed failed or timed-out run, `chem_compute_project_recover` with
 a new task ID can prepare another run from the verified original inputs.
 
+For one bounded observation across a non-VASP project task, use
+`chem_compute_project_monitor`. It performs one scheduler or local-process
+observation, keeps the latest parser step and explicit convergence markers
+separate from lifecycle state, and returns collection readiness, failure markers,
+site identity, and a recovery card. It never resubmits or creates a child task.
+Use the returned `next_action` to choose `monitor`, `collect`, `analyze`,
+`reconcile`, or an explicit `chem_compute_project_recover` call with a new task
+ID. A missing parser marker remains `unknown` and is not treated as convergence.
+
+```json mcp=chem_compute_project_monitor case=one_shot_non_vasp_monitor
+{
+  "project_root": "/path/to/project",
+  "task_id": "water-local",
+  "include_progress": true,
+  "include_logs": true,
+  "execute": true
+}
+```
+
 For local Gaussian 16, configure `CHEM_COMPUTE_LOCAL_GAUSSIAN_EXECUTABLE` with
 an absolute executable or site wrapper. Prepare each directional IRC as its
 own task using the same checked transition-state geometry and electronic method.

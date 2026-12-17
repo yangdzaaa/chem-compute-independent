@@ -424,7 +424,7 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             action=action,
             result=outcome,
             expected_record=(record or {})
-            if action in {"prepare", "status", "collect", "analyze", "assess"}
+            if action in {"prepare", "status", "monitor", "collect", "analyze", "assess"}
             else None,
         )
         result.update(task_record_receipt(reference))
@@ -482,7 +482,7 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
         )
         if failed or outcome["submission_uncertain"]:
             result.update(next_action="reconcile", retry_permitted=False)
-    if result.get("local_run_id") and action in {"submit", "status", "collect"}:
+    if result.get("local_run_id") and action in {"submit", "status", "monitor", "collect"}:
         if result.get("recording_error"):
             result.update(status="uncertain", persistence_status="failed",
                           submission_uncertain=True, next_action="reconcile", retry_permitted=False)

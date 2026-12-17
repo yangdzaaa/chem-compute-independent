@@ -29,6 +29,20 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
     return [
         *_store.task_integrations().engine_tools(executor, facade=facade),
         ToolSpec(
+            "chem_compute_project_monitor",
+            "Observe one indexed non-VASP task once and return scheduler/process state, bounded engine progress, convergence evidence, collection state, failure details and the next recovery action. It never resubmits and recovery remains an explicit follow-up.",
+            object_schema(
+                {
+                    **common,
+                    "include_progress": {"type": "boolean", "default": True},
+                    "include_logs": {"type": "boolean", "default": True},
+                    "execution_mode": {"type": "string", "enum": ["assist", "reproducible"]},
+                },
+                required=["project_root", "task_id"],
+            ),
+            lambda arguments: _store.task_integrations().monitor_action(arguments),
+        ),
+        ToolSpec(
             "chem_compute_project_tasks",
             "Resume an existing calculation by reading its task card. Use next_call when present. Use view=results to read saved metrics and assessment separately for a task, task_ids or a project page without re-parsing files.",
             object_schema(
