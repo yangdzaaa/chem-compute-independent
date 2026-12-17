@@ -513,7 +513,7 @@ Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的
 }
 ```
 
-Einstein–Helfand 对通量做梯形积分，对所有可用时间原点计算平方增量均值。以 `fit_start_ps`、`fit_end_ps` 设定线性拟合区间，检查 `origin_counts`、`helfand_msd` 和 `mean_flux` 是否支持该区间。`fit_slope` 的单位为通量平方乘以 ps，给定体积时也输出 mPa·s 或 S/m。输入保留漂移，重叠原点存在相关性。`blocks` 在不相交序列块上复用拟合窗并给出描述性 t 区间，块长须覆盖同一拟合窗。电导可传 `current_contributors`，要求逐帧相加得到总电流。每条序列对应单离子时，自项与交叉项按离子分解。若按物种提供电流，物种自相关同时包含种内离子交叉项。以下常量电流示例验证二次增长和单位换算，科学资格为未评估。
+Einstein–Helfand 对通量做梯形积分，对所有可用时间原点计算平方增量均值。以 `fit_start_ps`、`fit_end_ps` 设定线性拟合区间，检查 `origin_counts`、`helfand_msd` 和 `mean_flux` 是否支持该区间。`fit_support` 报告最长滞后的原点数、对数斜率与两半区间的拟合斜率。最长滞后仅一个原点或拟合对区间敏感时，检查更长的独立序列及共同滞后区间。`fit_slope` 的单位为通量平方乘以 ps，给定体积时也输出 mPa·s 或 S/m。输入保留漂移，重叠原点存在相关性。`blocks` 在不相交序列块上复用拟合窗并给出描述性 t 区间，块长须覆盖同一拟合窗。电导可传 `current_contributors`，要求逐帧相加得到总电流。每条序列对应单离子时，自项与交叉项按离子分解。若按物种提供电流，物种自相关同时包含种内离子交叉项。以下常量电流示例的对数斜率为 2，用于复核二次增长诊断和单位换算。
 
 ```json mcp=md_analysis_transport_properties case=helfand_origins
 {

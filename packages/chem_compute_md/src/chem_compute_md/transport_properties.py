@@ -35,9 +35,14 @@ def _blocks(values, count):
 
 
 def _lag_products(values, max_lag):
+    n = len(values)
+    if max_lag <= 8:
+        return np.asarray([
+            np.einsum("nc,nc->c", values[:n - lag], values[lag:])
+            for lag in range(max_lag + 1)
+        ])
     from scipy.signal import correlate
 
-    n = len(values)
     return np.column_stack([correlate(x, x, mode="full")[n - 1 : n + max_lag] for x in values.T])
 
 
@@ -386,14 +391,47 @@ def _helfand_msd(time, values):
     from scipy.integrate import cumulative_trapezoid
 
     position = cumulative_trapezoid(values, dx=time[1] - time[0], axis=0, initial=0)
-    position -= position.mean(axis=0, keepdims=True)
     counts = len(values) - np.arange(len(time))
+    if len(time) <= 9:
+        # Differences avoid cancellation between large squared cumulative moments.
+        msd = np.zeros((len(time), values.shape[1]))
+        for lag in range(1, len(time)):
+            displacement = position[lag:] - position[:-lag]
+            msd[lag] = np.einsum("nc,nc->c", displacement, displacement) / counts[lag]
+        return msd, counts
+    position -= position.mean(axis=0, keepdims=True)
     prefix = np.vstack((np.zeros_like(position[:1]), np.cumsum(position**2, axis=0)))
     # Sum [G(t + lag) - G(t)]^2 over all starts without enumerating frame pairs.
     squares = prefix[counts] + prefix[-1] - prefix[len(values) - counts]
     msd = (squares - 2 * _lag_products(position, len(time) - 1)) / counts[:, None]
     msd[0] = 0
     return np.maximum(msd, 0), counts
+
+
+def _helfand_fit_support(time, msd, counts, slopes):
+    """Report finite-length support and whether the fit changes across its interval."""
+    midpoint = len(time) // 2
+    half_slopes = None
+    if len(time) >= 5:
+        half_slopes = [
+            np.polyfit(time[interval], msd[interval], 1)[0].tolist()
+            for interval in (slice(None, midpoint + 1), slice(midpoint, None))
+        ]
+    exponents = []
+    for values in msd.T:
+        positive = (time > 0) & (values > 0)
+        exponent = None
+        if np.count_nonzero(positive) >= 3:
+            exponent = float(np.polyfit(np.log(time[positive]), np.log(values[positive]), 1)[0])
+        exponents.append(exponent)
+    return dict(
+        status="single_origin_at_longest_fit_lag" if counts[-1] < 2 else "descriptive",
+        origin_count_at_shortest_lag=int(counts[0]),
+        origin_count_at_longest_lag=int(counts[-1]),
+        log_log_exponents=exponents,
+        first_and_second_half_slopes=half_slopes,
+        nonpositive_slope_components=np.flatnonzero(slopes <= 0).tolist(),
+    )
 
 
 def _irregular_helfand_msd(time, lag_times, values):
@@ -486,6 +524,7 @@ def einstein_helfand(spec):
         fit_lag_bounds_ps=fit_time[[0, -1]].tolist(),
         fit_lag_point_count=len(fit_time),
         fit_min_origin_count=int(counts[selection][-1]),
+        fit_support=_helfand_fit_support(fit_time, msd[selection], counts[selection], slopes),
         mean_flux=values.mean(axis=0).tolist(),
         lag_sampling="interpolated_observed_origins"
         if explicit_lags
