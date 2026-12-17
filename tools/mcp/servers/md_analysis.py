@@ -400,6 +400,44 @@ def tools() -> list[ToolSpec]:
             ),
             handler=md_analysis_diffusion_from_msd,
         ),
+        ToolSpec(
+            name="md_analysis_free_energy",
+            description="Estimate alchemical free-energy differences with FEP, BAR, TI or PyMBAR. Results stay exploratory until equilibration and overlap are qualified.",
+            input_schema=object_schema({
+                "temperature_k": {"type":"number","exclusiveMinimum":0},
+                "method": {"enum":["fep_forward","fep_reverse","bar","ti","mbar"]},
+                "forward_delta_u_kj_mol": samples,
+                "reverse_delta_u_kj_mol": samples,
+                "lambda": samples,
+                "dudlambda_kj_mol": samples,
+                "blocks": {"type":"integer","minimum":2,"maximum":64},
+                "reduced_potentials": {"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1}},
+                "sample_counts": {"type":"array","items":{"type":"integer","minimum":1},"minItems":2},
+                **refs,
+            }, required=["temperature_k"]),
+            handler=md_analysis_free_energy,
+        ),
+        ToolSpec(
+            name="md_analysis_transport_properties",
+            description="Compute Green-Kubo or Einstein-Helfand transport diagnostics from explicitly unit-labelled time series.",
+            input_schema=object_schema({
+                "method": {"enum":["green_kubo","einstein_helfand"]},
+                "property": {"enum":["viscosity","conductivity"]},
+                "time_ps": samples,
+                "observable": {"type":"array","items":{"type":"array","items":{"type":"number"}}},
+                "flux": {"type":"array","items":{"type":"array","items":{"type":"number"}}},
+                "observable_unit": {"enum":["bar","e_nm_ps"]},
+                "flux_unit": {"enum":["bar","e_nm_ps"]},
+                "temperature_k": {"type":"number","exclusiveMinimum":0},
+                "volume_nm3": {"type":"number","exclusiveMinimum":0},
+                "max_lag": {"type":"integer","minimum":1},
+                "blocks": {"type":"integer","minimum":2,"maximum":64},
+                "fit_start_ps": {"type":"number","minimum":0},
+                "fit_end_ps": {"type":"number","exclusiveMinimum":0},
+                **refs,
+            }, required=["method","property","time_ps","temperature_k"]),
+            handler=md_analysis_transport_properties,
+        ),
     ]
 
 
@@ -764,6 +802,27 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
             ],
         }
     )
+
+
+def md_analysis_free_energy(arguments: JsonDict) -> JsonDict:
+    readiness = md_analysis_readiness_gate(arguments)
+    if readiness["status"] != "PASS":
+        return md_analysis_blocked_payload(readiness)
+    from chem_compute_md.free_energy import estimate, mbar_delta
+    options = {key: value for key, value in arguments.items() if not key.endswith("_ref")}
+    result = mbar_delta(options) if options.get("method") == "mbar" else estimate(options)
+    return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
+
+
+def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
+    readiness = md_analysis_readiness_gate(arguments)
+    if readiness["status"] != "PASS":
+        return md_analysis_blocked_payload(readiness)
+    from chem_compute_md.transport_properties import einstein_helfand, green_kubo
+    options = {key: value for key, value in arguments.items() if not key.endswith("_ref")}
+    method = options.pop("method")
+    result = green_kubo(options) if method == "green_kubo" else einstein_helfand(options)
+    return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
 
 
 def md_analysis_readiness_gate(arguments: JsonDict) -> JsonDict:

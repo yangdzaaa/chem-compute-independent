@@ -327,6 +327,36 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `estimator=mbar` 使用各样本实际 CV 构建谐和偏置的约化能量，再将无偏权重归入指定 PMF 网格。要求同一温度、相同 CV 单位、共同的无偏 Hamiltonian 及连通采样支持。周期 CV 使用最短周期距离。检查 `weight_ess` 和时间序列诊断，权重 ESS 只衡量权重集中程度。该入口使用提供的样本，样本去相关与块长依据仍需独立提供。单次求解约化能量矩阵上限为 200 万项。`overlap_only` 可定位直方图缺口。MBAR 另报告 `state_overlap`，包括采样态重叠矩阵的谱隙及相邻窗双向重叠的几何均值，周期体系最后一项对应跨缝相邻窗。若谱隙在数值精度内为零，即使样本落入同一箱也拒绝报告 PMF。核对报错中重叠最弱的窗及其偏置强度，补充过渡区采样后重试。`contrast_bootstrap` 适用于 WHAM。以下两状态例的样本离箱中心 15°，MBAR 使用实际样本位置。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/latest/mbar.html)
 
+`md_analysis_free_energy` 用独立 alchemical 工作值估计 `fep_forward`、`fep_reverse` 或 `bar`，用 `ti` 对显式 lambda 平均导数做梯形积分。能量单位为 kJ/mol，温度给出 beta。BAR 同时返回 FEP 交叉值。`blocks` 只产生描述性 t 区间，区间独立和双向重叠仍须检查。`method=mbar` 需传完整 reduced potentials，最后一行是无偏目标态，`sample_counts` 对应前 K 行的列数。所有结果 `scientific_qualification_passed=false`，不能据此替代平衡、去相关或力场一致性审查。
+
+```json mcp=md_analysis_free_energy case=bar_bidirectional
+{
+  "method": "bar",
+  "temperature_k": 300,
+  "forward_delta_u_kj_mol": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+  "reverse_delta_u_kj_mol": [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+  "blocks": 4
+}
+```
+
+`md_analysis_transport_properties` 接收单位明确的时间序列。Green-Kubo 的黏度输入应为 bar 应力分量，电导输入应为 e·nm/ps 电流分量，使用 `volume_nm3` 和 `temperature_k`。Einstein-Helfand 使用对应通量的累计积分并在显式 `fit_start_ps`、`fit_end_ps` 上给出斜率。`max_lag` 和 `blocks` 控制相关函数与块诊断。输出是描述性积分或斜率，须检查平台、块长、系综、体积和单位后再使用。
+
+本机 `main-py312` 已有 PyMBAR 4.0.3，源码 MCP 的 MBAR 结果已用两态解析约化势交叉。`alchemlyb`、OpenFF、AmberTools 和 ParmEd 当前没有可用登记，本批不把它们的功能冒充为已验证。需要这些工具生成的拓扑或 BAR 统计时，先核对环境和输入来源，再用等价单位与样本计数复算。
+
+```json mcp=md_analysis_transport_properties case=green_kubo_viscosity
+{
+  "method": "green_kubo",
+  "property": "viscosity",
+  "temperature_k": 300,
+  "volume_nm3": 8,
+  "observable_unit": "bar",
+  "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  "observable": [[1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]],
+  "max_lag": 8,
+  "blocks": 2
+}
+```
+
 ```json mcp=md_analysis_bias case=periodic_mbar
 {
   "edges": [-180, -90, 0, 90, 180],
