@@ -691,6 +691,7 @@ def test_coupled_inventory_skill_staged_recovery_and_bridge_through_stdio(tmp_pa
         schema = call_mcp_tool(process, tool, schema_args, 3)["schema"]
         assert "refill_stages" in schema["document"]["$defs"]["InventorySpec"]["properties"]
         assert "inventory_event_page" in schema["options"]["properties"]
+        assert "inventory_cumulative_exchange" in schema["checkpoint"]["$defs"]["ReplicaCheckpoint"]["properties"]
 
     first = start_mcp_server("compute", env_overrides=env)
     try:
@@ -730,6 +731,11 @@ def test_coupled_inventory_skill_staged_recovery_and_bridge_through_stdio(tmp_pa
         direct = call_mcp_tool(second, tool, args, 6)["required_followups"][0]
         assert resumed["checkpoint"] == direct["checkpoint"]
         assert resumed["windows"] == direct["windows"]
+        row = resumed["replicas"][0]
+        assert row["inventory_cumulative_exchange"]["C(g)"] == (
+            row["inventory"]["C(g)"] - document["inventory"]["C(g)"]["initial_amount"]
+            - row["inventory_balance"]["C(g)"]["integrated_feed_amount"]
+        )
         handoff["checkpoint"] = resumed["checkpoint"]
         handoff["options"]["inventory_event_page"]["offset"] = resumed["inventory_event_page"]["next_offset"]
         later = call_mcp_tool(second, tool, args, 7)["required_followups"][0]
@@ -871,6 +877,9 @@ def test_inventory_event_page_counts_only_reservoir_changes_through_stdio(tmp_pa
         row = result["replicas"][0]
         assert row["events_total"] > row["inventory_event_count"]
         assert result["inventory_event_page"]["total_events"] == row["inventory_event_count"]
+        assert result["inventory_event_page"]["cumulative_exchange"] == (
+            row["inventory_cumulative_exchange"]
+        )
         assert [event["index"] for event in row["inventory_events"]] == list(
             range(row["inventory_trace_count"])
         )

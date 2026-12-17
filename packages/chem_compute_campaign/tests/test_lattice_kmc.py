@@ -621,6 +621,116 @@ def test_inventory_event_index_and_checkpoint_ignore_non_inventory_diffusion_eve
     direct = run(document, detail="replicas", include_checkpoint=True)
     assert resumed["checkpoint"] == direct["checkpoint"]
     assert resumed["windows"] == direct["windows"]
+    cumulative = row["inventory_cumulative_exchange"]
+    assert cumulative == {"C(g)": row["inventory"]["C(g)"] - 8.0}
+    running = 0
+    for event in row["inventory_events"]:
+        running += event["net_exchange"]["C(g)"]
+        assert event["cumulative_exchange"]["C(g)"] == running
+
+
+def test_inventory_checkpoint_rejects_cumulative_exchange_drift():
+    document = model(2, seeds=(4,), end=2.)
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 1., "source": "synthetic closed cell"},
+    }
+    checkpoint = run(document, budget=2, include_checkpoint=True)["checkpoint"]
+    corrupt = copy.deepcopy(checkpoint)
+    corrupt["replicas"][0]["inventory_cumulative_exchange"]["C(g)"] += 1
+    corrupt["payload_sha256"] = digest({
+        key: value for key, value in corrupt.items() if key != "payload_sha256"
+    })
+    with pytest.raises(ValueError, match="invalid_lattice_checkpoint_inventory_cumulative_exchange"):
+        run(document, checkpoint=corrupt)
+
+
+def test_open_two_reservoir_competition_keeps_non_equivalent_sites_and_balances():
+    def exchange_rule(name, site_type, before, after, rate, reservoir, change):
+        return {
+            "id": name,
+            "pathway": f"open-boundary:{name}",
+            "roles": [{"site_type": site_type, "before": before, "after": after}],
+            "rate": {
+                "mode": "supplied",
+                "forward_s_inv": rate,
+                "reverse_s_inv": 0.0,
+                "unit": "s^-1",
+                "source": "synthetic boundary controller",
+                "evidence_kind": "synthetic",
+                "reservoir_change": {reservoir: change},
+            },
+        }
+
+    document = {
+        "lattice": {
+            "mode": "explicit",
+            "source": "two non-equivalent sites with open reservoirs",
+            "sites": [
+                {"id": "a", "site_type": "top", "initial": "*"},
+                {"id": "b", "site_type": "bridge", "initial": "*"},
+                {"id": "cf", "site_type": "C-feed", "initial": "0"},
+                {"id": "nf", "site_type": "N-feed", "initial": "0"},
+            ],
+            "edges": [{"sites": ["a", "b"], "directed": True}],
+        },
+        "site_types": {
+            "top": ["*", "C"], "bridge": ["*", "N"],
+            "C-feed": ["0", "1"], "N-feed": ["0", "1"],
+        },
+        "rules": [
+            supplied("ads-C", [role("*", "C", "top")], 1.8, .4, {"C(g)": -1}),
+            supplied("ads-N", [role("*", "N", "bridge")], 1.2, .3, {"N(g)": -1}),
+            {
+                **supplied("pair-CN", [
+                    role("*", "C", "top"), role("*", "N", "bridge"),
+                ], 2.5, .7, {"C(g)": -1, "N(g)": -1}),
+                "orientation": "along",
+            },
+            {
+                **supplied("diffusion", [
+                    role("C", "*", "top"), role("N", "*", "bridge"),
+                ], 1.1, 1.1),
+                "orientation": "along",
+            },
+            exchange_rule("C-feed-0", "C-feed", "0", "1", 1.5, "C(g)", 1),
+            exchange_rule("C-feed-1", "C-feed", "1", "0", 1.5, "C(g)", 1),
+            exchange_rule("N-feed-0", "N-feed", "0", "1", 1.0, "N(g)", 1),
+            exchange_rule("N-feed-1", "N-feed", "1", "0", 1.0, "N(g)", 1),
+            exchange_rule("C-efflux-0", "C-feed", "0", "1", .2, "C(g)", -1),
+            exchange_rule("C-efflux-1", "C-feed", "1", "0", .2, "C(g)", -1),
+            exchange_rule("N-efflux-0", "N-feed", "0", "1", .1, "N(g)", -1),
+            exchange_rule("N-efflux-1", "N-feed", "1", "0", .1, "N(g)", -1),
+        ],
+        "inventory": {
+            "C(g)": {
+                "initial_amount": 0, "capacity": 5, "refill_rate_per_s": 0,
+                "source": "synthetic C open boundary",
+            },
+            "N(g)": {
+                "initial_amount": 0, "capacity": 5, "refill_rate_per_s": 0,
+                "source": "synthetic N open boundary",
+            },
+        },
+        "seeds": [2, 5, 11, 17],
+        "equilibration_s": 1,
+        "end_time_s": 8,
+        "production_blocks": 4,
+    }
+    result = run(document, detail="replicas", include_checkpoint=True, budget=10000)
+    assert result["status"] == "complete"
+    assert result["lattice"]["site_counts"] == {
+        "C-feed": 1, "N-feed": 1, "bridge": 1, "top": 1,
+    }
+    for row in result["replicas"]:
+        assert all(value >= 0 for value in row["inventory"].values())
+        assert all(
+            value <= 5 for value in row["inventory"].values()
+        )
+        assert row["inventory_cumulative_exchange"] == {
+            name: row["inventory"][name] for name in ("C(g)", "N(g)")
+        }
+    assert any(row["events_total"] > row["inventory_event_count"] for row in result["replicas"])
+    assert all(row["absorbed_at_s"] is None for row in result["replicas"])
 
 
 def test_native_inventory_feedback_has_explicit_boundary():
