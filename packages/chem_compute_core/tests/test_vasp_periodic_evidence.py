@@ -173,10 +173,13 @@ def public_vasp_route(tmp_path):
         initialize_mcp(process)
         assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
         schema = call_mcp_tool(process, "chem_compute_list_tools", {
-            "server": "vasp", "tools": ["vasp_task_family_check", "vasp_soc_magnetism_check"], "detail": "full",
+            "server": "vasp",
+            "tools": ["vasp_task_family_check", "vasp_soc_magnetism_check", "vasp_parse_phonon"],
+            "detail": "full",
         })
         assert "saddle_review" in schema["tools"][0]["inputSchema"]["properties"]
         assert "anisotropy_directories" in schema["tools"][1]["inputSchema"]["properties"]
+        assert "phono3py" in schema["tools"][2]["inputSchema"]["properties"]
 
         def call(example, **arguments):
             call = call_mcp_tool(process, "chem_compute_call_tool", {
@@ -392,6 +395,79 @@ def test_phono3py_transport_hdf5_stdio(tmp_path):
     finally:
         process.kill()
         process.wait()
+
+
+def test_phono3py_transport_selection_stdio(tmp_path, monkeypatch, public_vasp_route):
+    import hashlib
+
+    import h5py
+    import numpy as np
+    from _mcp_test_helpers import skill_example
+
+    writer = pytest.importorskip("phono3py.file_IO")
+    monkeypatch.chdir(tmp_path)
+    writer.write_kappa_to_hdf5(
+        [300.0, 600.0], [11, 11, 11], sigma=0.1, sigma_cutoff=3,
+        kappa=np.array([[10, 11, 12, 1, 2, 3], [12, 13, 14, 2, 3, 4]]),
+        kappa_RTA=np.array([[8, 9, 10, 1, 2, 3], [9, 10, 11, 2, 3, 4]]), verbose=False,
+    )
+    kappa, = tmp_path.glob("kappa*.hdf5")
+    metadata = tmp_path / "phono3py.yaml"
+    metadata.write_text("physical_unit: {length: angstrom}\nprimitive_cell:\n  lattice: [[2, 0, 0], [1, 3, 0], [0, 0, 4]]\n")
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="phono3py_selected")
+    spec = example["arguments"]["phono3py"]
+    spec["kappa_file"] = kappa.name
+    spec["primitive_cell"].update(
+        kappa_sha256=hashlib.sha256(kappa.read_bytes()).hexdigest(),
+        yaml_sha256=hashlib.sha256(metadata.read_bytes()).hexdigest(),
+    )
+    mesh = tmp_path / "mesh.yaml"
+    stable = (
+        "lattice: [[2,0,0],[1,3,0],[0,0,4]]\nmesh: [1,1,1]\nnqpoint: 1\nnatom: 2\nphonon:\n"
+        "- q-position: [0,0,0]\n  weight: 1\n  band: ["
+        "{frequency: 0}, {frequency: 0}, {frequency: 0}, "
+        "{frequency: 5}, {frequency: 6}, {frequency: 7}]\n"
+    )
+
+    def write_mesh(content):
+        mesh.write_text(content)
+        spec["harmonic_mesh"]["source_sha256"] = hashlib.sha256(mesh.read_bytes()).hexdigest()
+
+    write_mesh(stable)
+
+    def run():
+        return public_vasp_route(example)["phono3py"]
+
+    selected = run()
+    assert selected["solver_evidence"] == "lbte_with_rta_companion"
+    assert selected["temperature_k"] == [600]
+    assert selected["directional_kappa_w_m_k"] == pytest.approx([16.5])
+    assert selected["primitive_cell"]["primitive_volume_angstrom3"] == pytest.approx(24)
+    assert selected["scientific_qualification_status"] == "not_evaluated"
+    assert selected["harmonic_mesh"]["maximum_thz"] == 7
+    write_mesh(stable.replace("frequency: 5", "frequency: 0.05"))
+    assert run()["harmonic_mesh"]["blockers"] == ["soft_modes_require_anharmonic_review"]
+    write_mesh(stable.replace("frequency: 7", "frequency: 21"))
+    assert run()["harmonic_mesh"]["blockers"] == ["phonopy_mesh_maximum_frequency_exceeded"]
+    write_mesh(stable.replace("[0,0,4]", "[0,0,5]"))
+    assert run()["reason"] == "phono3py_harmonic_primitive_lattice_mismatch"
+    write_mesh(stable)
+    spec["solver"] = "rta"
+    assert run()["directional_kappa_w_m_k"] == pytest.approx([13.5])
+    spec["select_temperature_k"] = [450]
+    assert run()["reason"] == "phono3py_requested_temperature_missing"
+    spec["select_temperature_k"] = [600]
+    spec["expected_sigma_thz"] = 0.2
+    assert run()["reason"] == "phono3py_sigma_mismatch"
+    spec["expected_sigma_thz"] = 0.1
+    spec["primitive_cell"]["volume_angstrom3"] = 25
+    assert run()["reason"] == "phono3py_primitive_volume_mismatch"
+    spec["primitive_cell"]["volume_angstrom3"] = 24
+    assert run()["solver_evidence"] == "lbte_rta_companion"
+    with h5py.File(kappa, "r+") as handle:
+        del handle["kappa_RTA"]
+    spec["solver"] = "lbte"
+    assert run()["reason"] == "phono3py_lbte_companion_dataset_missing"
 
 
 def test_elastic_tensor_stdio(tmp_path, route):

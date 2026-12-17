@@ -1306,7 +1306,7 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     },
                     "phono3py": {
                         "type": "object", "additionalProperties": False,
-                        "description": "Read a phono3py HDF5 thermal-conductivity result. The caller must declare the W/m/K unit and may bind the temperature and mesh grids.",
+                        "description": "Review aggregate phono3py HDF5 conductivity in W/m/K. Select observed temperatures, solver datasets and a Cartesian direction. Optionally bind the mesh, smearing and companion primitive cell.",
                         "required": ["kappa_file", "thermal_conductivity_unit"],
                         "properties": {
                             "kappa_file": {"type": "string", "minLength": 1},
@@ -1314,7 +1314,39 @@ def output_tools(_handlers) -> list[ToolSpec]:
                             "expected_mesh": {"type": "array", "minItems": 3, "maxItems": 3,
                                               "items": {"type": "integer", "minimum": 1}},
                             "expected_temperature_k": {"type": "array", "minItems": 1, "maxItems": 128,
-                                                       "items": {"type": "number", "exclusiveMinimum": 0}},
+                                                       "items": {"type": "number", "minimum": 0}},
+                            "select_temperature_k": {
+                                "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                                "items": {"type": "number", "minimum": 0},
+                            },
+                            "solver": {"enum": ["lbte", "rta"]},
+                            "cartesian_direction": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                    "items": {"type": "number"}},
+                            "expected_sigma_thz": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                            "expected_sigma_cutoff_width": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                            "harmonic_mesh": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Review harmonic mesh.yaml on the bound primitive lattice. Tolerances are caller-specified.",
+                                "required": ["source_sha256", "soft_mode_threshold_thz", "lattice_tolerance_angstrom"],
+                                "properties": {
+                                    "source_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
+                                    "soft_mode_threshold_thz": {"type": "number", "minimum": 0},
+                                    "maximum_frequency_thz": {"type": "number", "exclusiveMinimum": 0},
+                                    "lattice_tolerance_angstrom": {"type": "number", "minimum": 0},
+                                },
+                            },
+                            "primitive_cell": {
+                                "type": "object", "additionalProperties": False,
+                                "required": ["phono3py_yaml", "kappa_sha256", "yaml_sha256",
+                                             "volume_angstrom3", "volume_tolerance_angstrom3"],
+                                "properties": {
+                                    "phono3py_yaml": {"type": "string", "minLength": 1},
+                                    "kappa_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
+                                    "yaml_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
+                                    "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
+                                    "volume_tolerance_angstrom3": {"type": "number", "minimum": 0},
+                                },
+                            },
                         },
                     },
                     "frequency_outcar": {
