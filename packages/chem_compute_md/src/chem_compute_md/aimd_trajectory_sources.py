@@ -932,7 +932,7 @@ def _contcar_velocities(path):
 
 def _qe_frames(segment, audit):
     start = segment.first_native_step or 0
-    for ordinal, atoms, status, mode, basis in normalized_images(segment, audit):
+    for ordinal, atoms, status, mode, basis, temperature in normalized_images(segment, audit):
         results = atoms.calc.results
         energy = results.get("energy")
         forces, stress = results.get("forces"), results.get("stress")
@@ -941,6 +941,8 @@ def _qe_frames(segment, audit):
             thermo["potential_ev"] = energy
         elif energy is not None and basis == "smearing_free_energy":
             thermo["electronic_free_energy_ev"] = energy
+        if temperature is not None:
+            thermo["temperature_k"] = temperature
         yield SourceFrame(
             start + ordinal * segment.step_interval,
             ordinal,

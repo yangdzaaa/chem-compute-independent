@@ -236,6 +236,42 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
             assert a["stress_ev_per_angstrom3"] == pytest.approx(
                 [-x * 1e-6 * u.Ry / u.Bohr**3 for x in (10, 30, 20, 3, 2, 1)]
             )
+            temperature_prefix = (
+                _HEADER
+                + _RESULTS
+                + "\n temperature           =         100.00000000 K\n"
+                + "\n Entering Dynamics: iteration = 1\n time = 0.0010 pico-seconds\n"
+                + "\nATOMIC_POSITIONS (crystal)\nO 0 0 0\nH .4 0 0\n\n"
+            )
+            temperature_output = (
+                temperature_prefix
+                + _RESULTS
+                + "\n temperature           =         110.00000000 K\n JOB DONE.\n"
+            )
+            (project / "temperature.pwo").write_text(temperature_output)
+            temperature_segment = dict(
+                format="qe_pw_output",
+                path="temperature.pwo",
+                input_path="md.pwi",
+                source_kind="native_output",
+                task_ref="qe-temperature",
+                method_ref="qe-pbe",
+                timestep_fs=1,
+            )
+            assert _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path="temperature.db",
+                    segments=[temperature_segment],
+                )
+            )["frame_count"] == 2
+            temperature_frame = _ok(
+                await _call(client, project, "frame", store_path="temperature.db", step=1)
+            )
+            assert temperature_frame["thermo"]["temperature_k"] == pytest.approx(110)
             chosen = _ok(await _example(client, static))
             frame = chosen["frames"][0]
             geometry = frame["static_geometry"]

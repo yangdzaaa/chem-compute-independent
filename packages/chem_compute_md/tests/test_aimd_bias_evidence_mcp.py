@@ -70,6 +70,7 @@ def test_blue_moon_integration_checks_window_sources_and_units(tmp_path):
             assert profile["gradient_unit"] == "kJ/mol/angstrom"
             assert profile["gradient_definition"] == "constraint_multiplier_with_metric_correction"
             assert profile["ordinary_mean_force_comparison"] == "not_provided"
+            assert profile["windows"][0]["target"] == pytest.approx(1)
             assert [item["gradient"] for item in profile["windows"]] == pytest.approx([3, 5])
             assert [item["relative_free_energy_kj_mol"] for item in profile["windows"]] == pytest.approx([0, 4])
             assert all(item["metric_weight_ess"] == pytest.approx(16 / 6) for item in profile["windows"])
@@ -126,6 +127,7 @@ def test_plumed_rbias_save_grid_failure_and_pmf_handoff(tmp_path):
             update(body)
             aligned = _ok(await _example(client, sample))
             assert aligned["evidence_kind"] == "plumed_colvar_rbias"
+            assert aligned["evidence_layer"] == "well_tempered_bias"
             assert aligned["observed_time_fs"] == [100, 104]
             assert aligned["metadynamics"]["rbias_kj_mol"] == [2, 2, 2]
             pmf = await client.call_tool(

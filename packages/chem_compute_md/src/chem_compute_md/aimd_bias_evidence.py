@@ -174,6 +174,13 @@ def _bias_statistics(connection, metadata, path, digest, options, *, colvar=None
         )
     result = dict(
         evidence_kind="plumed_colvar_rbias" if colvar is not None else "caller_normalized_bias_terms",
+        evidence_layer=(
+            "constraint_mean_force"
+            if isinstance(method, BlueMoon)
+            else "harmonic_bias_window"
+            if isinstance(method, Umbrella)
+            else "well_tempered_bias"
+        ),
         path=str(path),
         sha256=digest,
         observations=len(rows),
