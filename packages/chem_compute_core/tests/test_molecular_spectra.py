@@ -977,6 +977,35 @@ def test_irc_preparation_skill_through_source_stdio(tmp_path, engine):
         }, 16)["result"]
         assert mixed["status"] == "BLOCK"
         assert "incomparable_reference_data" in mixed["blockers"]
+
+        if engine == "orca":
+            convergence = "THE OPTIMIZATION HAS CONVERGED\n"
+            frequency_header = "VIBRATIONAL FREQUENCIES\n"
+            frequency_route, optimization_route = " Freq\n", " OptTS\n"
+        else:
+            convergence = "Optimization completed.\nStationary point found.\n"
+            frequency_header = " Frequencies --"
+            frequency_route, optimization_route = " Freq\n", " Opt=(TS,CalcFC)\n"
+        model_end = "def2-SVP\n"
+        frequency = original.replace(convergence, "").replace(model_end, "def2-SVP" + frequency_route)
+        termination = "FINAL SINGLE POINT ENERGY" if engine == "orca" else "SCF Done:"
+        prefix = original.split(frequency_header, 1)[0]
+        optimization = prefix.replace(model_end, "def2-SVP" + optimization_route) + termination + original.split(termination, 1)[1]
+        (project / "ts-frequency.out").write_text(frequency)
+        optimized = project / "ts-optimization.out"
+        optimized.write_text(optimization)
+        args.update(source_path="ts-frequency.out", output_stem="split")
+        settings.update(expected_sha256=hashlib.sha256(frequency.encode()).hexdigest(), optimization={
+            "path": optimized.name, "segment_index": 0, "max_rmsd_angstrom": 0.001,
+        })
+        split = run(17)["result"]
+        assert split["source"]["optimization"]["path"] == optimized.name
+        assert split["source"]["optimization_frequency_rmsd_angstrom"] == pytest.approx(0.0)
+        assert split["input_origin_marker"] != result["input_origin_marker"]
+        optimized.write_text(optimization.replace("1.4 0 0", "1.64 0 0"))
+        assert run(18)["blockers"] == ["optimization_frequency_geometry_mismatch"]
+        optimized.write_text(optimization)
+        assert run(19)["result"]["jobs"][0]["input"]["reused"]
     finally:
         process.terminate()
         process.wait(timeout=10)

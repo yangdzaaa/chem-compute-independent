@@ -127,6 +127,17 @@ def test_independent_optimized_geometry_and_frequency_assemble_one_qualified_ter
         assert service.execute(args)["result"]["status"] == "blocked"
     reference.write_text(original)
     assert service.execute(args)["result"]["reactions"] == standard["reactions"]
+    ts_path = args["parameters"]["species"]["ts"]["conformers"][0]["irc"]
+    ts_path["sources"]["product"]["optimization"]["expected_sha256"] = hashlib.sha256(
+        original.encode()
+    ).hexdigest()
+    assert service.execute(args)["result"]["status"] == "complete"
+    reference.write_text(original + "\n")
+    revised = service.execute(args)["result"]
+    assert revised["status"] == "blocked"
+    assert revised["conformers"][-1]["irc"]["blockers"] == ["product_optimization_revision_mismatch"]
+    reference.write_text(original)
+    assert service.execute(args)["result"]["reactions"] == standard["reactions"]
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])

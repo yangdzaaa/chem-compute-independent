@@ -14,7 +14,7 @@ from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_me
 from chem_compute_gaussian.log_segments import RESULT_LINE
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v22"
+VERSION = "gaussian.scientific-reader.v23"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -197,7 +197,9 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         if _POST_END_RESULT.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
             raise ValueError("gaussian_spectral_data_after_termination")
         return segment, source, {}
-    if irc_role in ("forward", "reverse", "transition_state") and summary_level is None and parser is Gaussian and not scoped_segment:
+    irc_seed = irc_prepare is not None and irc_role == "frequency"
+    if ((irc_role in ("forward", "reverse", "transition_state") or irc_seed)
+        and summary_level is None and parser is Gaussian and not scoped_segment):
         from .irc import endpoint_record
         from .toolkit import parse_spin_diagnostics
 
@@ -211,7 +213,9 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             record["custom_isotopes"] = bool(re.search(
                 r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment,
             ))
-            record["inputs"] = render_continuation(record, irc_role, irc_prepare)
+            record["inputs"] = render_continuation(
+                record, "transition_state" if irc_seed else irc_role, irc_prepare,
+            )
         return record
     if parser is Gaussian and not scoped_segment:
         parsed = parse_gaussian_text(segment)

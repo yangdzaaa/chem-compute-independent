@@ -44,8 +44,11 @@ def continuation_seed(record, role, settings):
     if record.get("custom_isotopes"):
         raise ValueError("irc_seed_requires_explicit_isotope_input")
     model = settings["electronic_model"]
-    if model["environment"] != "gas" or "solvation_model" in model:
-        raise ValueError("irc_seed_renderer_requires_gas_phase")
+    if model["environment"] != "gas" and (
+        not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,39}", model["environment"])
+        or not model.get("solvation_model")
+    ):
+        raise ValueError("irc_seed_requires_named_solvent_and_model")
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*().,_-]{0,79}", model[key])
            for key in ("method", "basis")) or model["basis"].casefold() in {"gen", "genecp"}:
         raise ValueError("irc_seed_requires_named_method_and_basis")
@@ -91,6 +94,8 @@ def _recovery(result, reason):
         role = source["role"]
         if "revision_mismatch" in reason:
             action = "verify_collected_output_revision"
+        elif reason.endswith("_orca_trajectory_evidence_required"):
+            action = "collect_or_review_orca_direction_trajectory"
         elif any(marker in reason for marker in ("termination", "incomplete_or_mixed_path", "point_geometry_missing")):
             action = "check_output_or_prepare_replacement_for_role"
         else:
@@ -143,6 +148,31 @@ def check_isotopes(expected, record, mapping):
     ):
         raise ValueError("mapped_isotope_masses_mismatch")
     return masses
+
+
+def mapped_frames(record, mapping, numbers, role):
+    """Apply the caller's canonical-to-printed atom map to every selected frame."""
+    n = len(numbers)
+    if any(type(i) is not int for i in mapping) or sorted(mapping) != list(range(n)):
+        raise ValueError(role + "_atom_map_not_bijective")
+    frames = record["frames"]
+    if not frames or (role in ROLES[:2] and len(frames) < 2):
+        raise ValueError(role + "_frames_missing")
+    if any(len(z) != n or [z[i] for i in mapping] != numbers for z, _ in frames):
+        raise ValueError(role + "_atom_map_mismatch")
+    xyz = np.asarray([coords for _, coords in frames], dtype=float)
+    if xyz.shape != (len(frames), n, 3) or not np.isfinite(xyz).all():
+        raise ValueError(role + "_invalid_frame")
+    return xyz[:, mapping]
+
+
+def check_minimum_modes(record, last, role):
+    modes = record["frequencies_cm1"]
+    linear = np.linalg.matrix_rank(last - last.mean(axis=0), tol=1e-5) == 1
+    if len(modes) != 3 * len(last) - (5 if linear else 6) or any(
+        not finite(v) or v <= 0 for v in modes
+    ):
+        raise ValueError(role + "_minimum_frequency_evidence_invalid")
 
 
 def check_model(route, model):
@@ -252,6 +282,9 @@ def _match(params, read, result):
         result["failed_source"]["sha256"] = data["sha256"]
         if spec.get("expected_sha256", data["sha256"]) != data["sha256"]:
             raise ValueError(role + "_source_revision_mismatch")
+        expected_optimization = (spec.get("optimization") or {}).get("expected_sha256")
+        if expected_optimization and (data.get("optimization") or {}).get("sha256") != expected_optimization:
+            raise ValueError(role + "_optimization_revision_mismatch")
         if model is not None:
             try:
                 check_model(data["route"], model)
@@ -262,33 +295,22 @@ def _match(params, read, result):
         if isotopes is not None:
             data["mapped_isotope_masses_amu"] = check_isotopes(isotopes, data, mapping)
         data["spin_check"] = check_spin(data, params.get("spin_tolerance"))
-        frames = data.pop("frames")
-        if not frames or (role in ROLES[:2] and len(frames) < 2):
-            raise ValueError(role + "_frames_missing")
-        if any(len(z) != n or [z[i] for i in mapping] != numbers for z, _ in frames):
-            raise ValueError(role + "_atom_map_mismatch")
-        xyz = np.asarray([coords for _, coords in frames], dtype=float)
-        if xyz.shape != (len(frames), n, 3) or not np.isfinite(xyz).all():
-            raise ValueError(role + "_invalid_frame")
-        last = xyz[-1, mapping]
+        xyz = mapped_frames(data, mapping, numbers, role)
+        del data["frames"]
+        last = xyz[-1]
         records[role] = {
             **data,
             "atom_map": mapping,
-            "frame_count": len(frames),
+            "frame_count": len(xyz),
             "last_angstrom": last.tolist(),
             "bonds": _graph(numbers, last, scale),
         }
         if role in ROLES[:2]:
-            records[role]["first_angstrom"] = xyz[0, mapping].tolist()
+            records[role]["first_angstrom"] = xyz[0].tolist()
             if params.get("check_initial_direction"):
-                records[role]["second_angstrom"] = xyz[1, mapping].tolist()
+                records[role]["second_angstrom"] = xyz[1].tolist()
         else:
-            modes = data["frequencies_cm1"]
-            linear = np.linalg.matrix_rank(last - last.mean(axis=0), tol=1e-5) == 1
-            if len(modes) != 3 * n - (5 if linear else 6) or any(
-                not finite(v) or v <= 0 for v in modes
-            ):
-                raise ValueError(role + "_minimum_frequency_evidence_invalid")
+            check_minimum_modes(data, last, role)
             edges = params["expected_bonds"][role]
             if any(len(edge) != 2 or any(type(i) is not int for i in edge) for edge in edges):
                 raise ValueError(role + "_invalid_expected_bonds")

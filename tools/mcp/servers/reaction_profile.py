@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from pathlib import Path
 
@@ -28,6 +29,22 @@ def tools() -> list[ToolSpec]:
             "Compute relative energy table.",
             profile_schema(),
             reaction_profile_energy_table,
+        ),
+        ToolSpec(
+            "reaction_profile_isotope_rates",
+            "Compare classical forward and reverse Eyring rates from selected isotope cases "
+            "of one complete reaction_free_energies batch.",
+            object_schema({
+                "molecular": {"type": "object", "description": "The molecular.cycles.v1 report."},
+                "pairs": {
+                    "type": "array", "minItems": 1, "maxItems": 16,
+                    "items": object_schema({
+                        "numerator": {"type": "string", "minLength": 1},
+                        "denominator": {"type": "string", "minLength": 1},
+                    }, required=["numerator", "denominator"]),
+                },
+            }, required=["molecular", "pairs"]),
+            reaction_profile_isotope_rates,
         ),
         ToolSpec(
             "reaction_profile_missing_nodes",
@@ -93,6 +110,106 @@ def reaction_profile_profile(_arguments: JsonDict) -> JsonDict:
 
 def reaction_profile_from_gaussian_gates(arguments: JsonDict) -> JsonDict:
     return reaction_profile_energy_table(arguments)
+
+
+def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
+    from chem_compute_campaign.molecular_kinetics import molecular_transient
+    from scipy.constants import Boltzmann, elementary_charge
+
+    report = arguments["molecular"]
+    if report.get("schema_version") != "molecular.cycles.v1" or not report.get("analysis_id"):
+        raise ValueError("molecular_cycles_report_required")
+    runs = {run["id"]: run for run in report["runs"]}
+    if len(runs) != len(report["runs"]):
+        raise ValueError("duplicate_molecular_case")
+    calculated = {}
+
+    def evaluate(case):
+        if case not in calculated:
+            run = runs[case]
+            if run["status"] != "complete":
+                raise ValueError("complete_isotope_case_required")
+            graphs, masses = _isotope_case_evidence(run)
+            sides = dict.fromkeys(
+                species for row in run["reactions"] if row.get("ts")
+                for side in ("reactants", "products") for species in row[side]
+            )
+            initial = dict.fromkeys(sides, 0)
+            initial[next(iter(sides))] = 1
+            result = molecular_transient({
+                "molecular": report, "case_id": case, "initial": initial, "time_s": 1e-12,
+            })
+            calculated[case] = (graphs, masses, result["rates"])
+        return calculated[case]
+
+    rows = []
+    for pair in arguments["pairs"]:
+        first, second = pair["numerator"], pair["denominator"]
+        row = {**pair, "status": "blocked"}
+        rows.append(row)
+        try:
+            a, b = runs[first], runs[second]
+            if a["engine"] != b["engine"] or a["conditions"] != b["conditions"]:
+                raise ValueError("isotope_cases_require_same_engine_and_conditions")
+            graphs_a, masses_a, rates_a = evaluate(first)
+            graphs_b, masses_b, rates_b = evaluate(second)
+            if graphs_a != graphs_b:
+                raise ValueError("isotope_cases_require_same_mapped_reaction")
+            if masses_a.keys() != masses_b.keys() or masses_a == masses_b:
+                raise ValueError("distinct_isotope_inventories_required")
+            kbt_ev = Boltzmann * a["conditions"]["temperature_k"] / elementary_charge
+            contrasts = []
+            for left, right in zip(rates_a, rates_b, strict=True):
+                roles = ("reactant", "product", "ts")
+                if any(left[key] != right[key] for key in roles):
+                    raise ValueError("isotope_cases_require_same_rate_channels")
+                rate = {key: left[key] for key in roles}
+                for side in ("forward", "reverse"):
+                    key = side + "_barrier_ev"
+                    log_ratio = (right[key] - left[key]) / kbt_ev
+                    try:
+                        ratio = math.exp(log_ratio) or None
+                    except OverflowError:
+                        ratio = None
+                    rate[side] = {"numerator_s_inv": left[side + "_s_inv"],
+                                  "denominator_s_inv": right[side + "_s_inv"],
+                                  "log_rate_ratio": log_ratio, "rate_ratio": ratio}
+                contrasts.append(rate)
+            row.update(status="compared", temperature_k=a["conditions"]["temperature_k"],
+                       numerator_isotope_masses_amu=masses_a, denominator_isotope_masses_amu=masses_b,
+                       rates=contrasts)
+        except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, StopIteration) as exc:
+            row["reason"] = str(exc)
+    successes = sum(row["status"] == "compared" for row in rows)
+    return boundary({
+        "analysis_id": report["analysis_id"], "comparisons": rows,
+        "estimated_cases": len(calculated), "rate_model": "classical_eyring",
+    }, status="ok" if successes == len(rows) else "partial" if successes else "BLOCK",
+        side_effect_level="P0_readonly")
+
+
+def _isotope_case_evidence(run):
+    masses = {}
+    graphs = {}
+    degeneracies = {}
+    for row in run["conformers"]:
+        name = row["species"]
+        values = row.get("isotope_masses_amu")
+        if values is None:
+            raise ValueError("isotope_comparison_requires_printed_mapped_masses")
+        if masses.setdefault(name, values) != values:
+            raise ValueError("mixed_isotopes_in_case_ensemble")
+        degeneracies.setdefault(name, []).append(row["degeneracy"])
+        if irc := row.get("irc"):
+            endpoints = [
+                (tuple(map(tuple, record["bonds"])), record.get("stereo_sign"))
+                for record in (irc["records"]["reactant"], irc["records"]["product"])
+            ]
+            key = (tuple(irc["atomnos"]), tuple(row["state"]), tuple(endpoints))
+            graphs.setdefault(name, set()).add(key)
+    if not graphs:
+        raise ValueError("matched_bidirectional_irc_required")
+    return (graphs, {key: sorted(values) for key, values in degeneracies.items()}), masses
 
 
 def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
