@@ -15,6 +15,8 @@ from chem_compute_ml.feature_explanation_candidates import (
     CandidatePair,
     CandidateRanking,
     DescriptorRatio,
+    MultiModelRanking,
+    multi_model_report,
     pair_report,
     ranking_report,
     ratio_evidence,
@@ -62,6 +64,7 @@ class CandidateExplanation(_Record):
     pairs: list[CandidatePair] = Field(default_factory=list, max_length=64)
     ratios: list[DescriptorRatio] = Field(default_factory=list, max_length=16)
     ranking: CandidateRanking | None = None
+    multi_model_ranking: MultiModelRanking | None = None
     domain_policy: Literal["diagnostic", "supported_only"] = Field(
         default="diagnostic",
         description="With supported_only, withhold predictions and attributions outside descriptor support or for a declared element absent from the fit.",
@@ -88,6 +91,8 @@ class CandidateExplanation(_Record):
             raise ValueError("candidate_ratios_require_pairs")
         if self.ranking and self.domain_policy == "supported_only":
             raise ValueError("candidate_ranking_requires_complete_diagnostic_pool")
+        if self.multi_model_ranking and self.domain_policy == "supported_only":
+            raise ValueError("multi_model_ranking_requires_complete_diagnostic_pool")
         return self
 
     def sample_ids(self):
@@ -793,6 +798,28 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
         ranking = ranking_report(
             request.ranking, by_sample, request.contexts, artifact, fit_alternates
         )
+    multi_model_ranking = None
+    if request.multi_model_ranking:
+        multi_model_input = None
+        if request.feature_matrices is not None:
+            multi_model_input = {
+                "operation": "predict_grouped_v1",
+                "feature_matrices": request.feature_matrices,
+                "matrix_spec": artifact.get("matrix_spec"),
+            }
+            if request.datasets is not None:
+                multi_model_input["datasets"] = request.datasets
+        multi_model_ranking = multi_model_report(
+            request.multi_model_ranking,
+            vectors,
+            request.contexts,
+            artifact,
+            predict,
+            lambda trees, vector, prediction: portable_contributions(
+                trees, vector, prediction
+            ),
+            multi_model_input,
+        )
     return dict(
         scope="unlabelled_candidate_prediction",
         records=records,
@@ -809,6 +836,7 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
         ),
         pairs=pairs,
         ranking=ranking,
+        multi_model_ranking=multi_model_ranking,
         input_links_sha256=predicted.get("input_links_sha256"),
         background=dict(
             baseline=background,

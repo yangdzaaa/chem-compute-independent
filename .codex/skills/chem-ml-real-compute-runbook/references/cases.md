@@ -20,6 +20,8 @@ XGBoost、LightGBM 和 CatBoost 的局部解释用 `local_attribution="native_tr
 
 默认精简排序返回近边界间隔和候选数。需要近边界候选的有序 ID 时，设置 `include_ranking_boundary_members=true` 并沿用 `expected_analysis_sha256`。详情有自己的页摘要，导出时绑定详情页的摘要。
 
+固定多个已导出的最终模型时，在 `candidate_explanation.multi_model_ranking.models` 中为每个目标提供唯一名称、完整 `artifact`、`expected_artifact_sha256` 和 `direction`。候选必须使用相同的有序特征列和单位定义。响应保留每个目标的 target、label reference、unit、selected features、leave-out 轴、域状态及最多 32 个 boosting 局部贡献，随机森林可对整个候选池重建路径贡献。`objective_conflicts` 给出共同候选的排名相关、次序冲突和 Top-k 重叠，`pareto_front_ids` 只在每个目标的已声明方向上做非支配排序，不进行不同物理单位的加权合成。`target_reference_conflict`、`outside_objective_support` 和 `single_objective_only` 都保留可用目标的结果及失败原因。跨金属、材料或母体的解释仍通过主请求的 `comparison_holdouts` 和各自调参回执验证，`stability.holdout_axes` 用于核对模型是否来自相同留组协议。模型内贡献属于拟合模型行为，目标间冲突需要共同参考态和独立标签解释。多目标排序的适用性上限是候选池和训练域内的模型诊断，不能代替多目标实验或 DFT 资格。
+
 ## review:R15 · 数据泄漏与特征预处理
 
 scikit-learn 文档要求先划分数据，再用训练集拟合变换，并用该变换处理训练与测试输入。特征选择若先用全体数据拟合，同样会泄漏信息。

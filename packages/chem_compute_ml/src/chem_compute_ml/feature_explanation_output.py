@@ -47,6 +47,19 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
                 next_offset=stop if stop < len(records) else None,
             ),
         )
+        if isinstance(candidates.get("multi_model_ranking"), dict) and "records" in candidates["multi_model_ranking"]:
+            multi = candidates["multi_model_ranking"].copy()
+            multi_records = multi["records"]
+            multi.update(
+                records=multi_records[start:stop],
+                page=dict(
+                    total=len(multi_records),
+                    offset=start,
+                    returned=len(multi_records[start:stop]),
+                    next_offset=stop if stop < len(multi_records) else None,
+                ),
+            )
+            candidates["multi_model_ranking"] = multi
         if candidates["ranking"] and request.compact and not request.include_ranking_boundary_members:
             candidates["ranking"] = _compact_ranking(candidates["ranking"])
         replay["candidates"] = candidates
