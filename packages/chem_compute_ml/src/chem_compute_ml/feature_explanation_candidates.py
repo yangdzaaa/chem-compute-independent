@@ -76,6 +76,18 @@ def pair_report(pair, records, contexts, artifact, ratios, columns):
         ),
     )
     reasons = comparison_reasons([left, right], contexts, artifact)
+    if "prediction" not in left or "prediction" not in right:
+        return dict(
+            left=pair.left,
+            right=pair.right,
+            direction="right_minus_left",
+            status="withheld_descriptor_support",
+            comparability_reasons=reasons,
+            unit=artifact["target"]["unit"],
+            training_reference=artifact["label_context"],
+            training_label_basis=training_label_basis(artifact),
+            evidence=evidence,
+        )
     base = right["baseline"] - left["baseline"]
     contributions = {
         name: right["contributions"][name] - value for name, value in left["contributions"].items()

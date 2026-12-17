@@ -1,5 +1,15 @@
 # 快照 73 既有 AI 审阅笔记，待人工确认
 
+## 分组回归解释的背景对照与重载
+
+在 [Local batches and paired screening](../SKILL.md#local-batches-and-paired-screening) 的 `tree-shap` 示例中填入原分组回归请求和待解释的折外样本 ID。先按默认的 `tree_path_dependent` 运行，再将 `request.tree_shap_background` 改为 `training_interventional` 重跑。保留相同模型、列顺序、划分和样本。比较目标单位下的预测、基线和带符号贡献。第二次调用从当前训练折按种子和样本 ID 摘要排序，取前 100 行内等权计入背景，返回成员与所选列数值的摘要。校准、测试和本折留出行不进入背景。TreeExplainer 的 interventional 计算可组合原数据里未同时出现的描述符。共线变量应结合训练折相关组、联合置换、消融及跨金属留组结果解读。两套归因和已知机制的干预结果分别报告。 [SHAP TreeExplainer](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html) · [Lundberg 等](https://doi.org/10.1038/s42256-019-0138-9) · [Aas 等](https://arxiv.org/abs/1903.10464)
+
+XGBoost、LightGBM 和 CatBoost 的局部解释用 `local_attribution="native_tree_shap"`。对应列沿用训练折选出的有序特征，保存原训练回执及两份独立摘要。部署模型复核用 `scope="training"` 或 `scope="independent_test"`、`replay_model=true` 和原模型摘要。查看 `local[].portable_replay.max_component_difference` 和加和残差。折外解释取各折各自的模型，最终模型重载只复核最终模型。有外部依赖、模型摘要或版本失败时，使用训练时的版本和原始已绑定回执。对 `explanation_shap_budget_exceeded` 减少局部样本，随机森林也可改为 `tree_path` 后重新绑定分析摘要。 [XGBoost Python API](https://xgboost.readthedocs.io/en/stable/python/python_api.html) · [LightGBM Booster](https://lightgbm.readthedocs.io/en/stable/pythonapi/lightgbm.Booster.html) · [CatBoost ShapValues](https://catboost.ai/en/docs/concepts/shap-values)
+
+对未见材料，给 `candidate-explanation` 示例添加 `request.candidate_explanation.domain_policy="supported_only"`。超出或缺少描述符适用域证据时，保留行、来源、单位和诊断，省略该行点预测和贡献。任一端被拒绝则候选对差值也被拒绝。排序需要完整诊断候选集，使用原有诊断模式。随机森林候选使用重载树路径贡献。Boosting 每个分析池最多 32 个候选，使用原生贡献，候选对须放在同一池。保留整个有序池，用 `expected_analysis_sha256` 跨页，再用 `expected_page_sha256` 绑定 JSON 导出。模型预测及重载一致性属于模型证据，新材料误差和科研资格需要独立参考。
+
+检查每行的 `algorithm`。对最多四个入模列的 interventional 解释，使用同一背景上的精确联盟枚举核对原生贡献。差异超过数值容差时，`exact_coalition_fallback` 返回精确枚举值并保留原生残差。较宽模型的原生结果若加和失败，整项拒绝。可改用 `tree_path` 或复核原训练与背景。局部 `joint_contributions` 是各组内单列贡献之和。重叠组各自呈现，不能相加当成总贡献。 [SHAP ExactExplainer](https://shap.readthedocs.io/en/latest/generated/shap.ExactExplainer.html)
+
 ## review:R15 · 数据泄漏与特征预处理
 
 scikit-learn 文档要求先划分数据，再用训练集拟合变换，并用该变换处理训练与测试输入。特征选择若先用全体数据拟合，同样会泄漏信息。
