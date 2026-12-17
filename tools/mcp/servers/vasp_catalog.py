@@ -888,11 +888,10 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "frequency_input_sha256": {
                                 "type": "object", "additionalProperties": False,
                                 "description": "Bind each collected frequency INCAR, KPOINTS and POTCAR to a reviewed digest. Requires frequency_structures and the matching POSCAR beside each OUTCAR.",
-                                "required": ["initial", "transition", "final"],
                                 "properties": {
                                     role: {
                                         "type": "object", "additionalProperties": False,
-                                        "required": ["INCAR", "KPOINTS", "POTCAR"],
+                                        "minProperties": 1,
                                         "properties": {
                                             name: {"type": "string", "pattern": "^[a-f0-9]{64}$"}
                                             for name in ("INCAR", "KPOINTS", "POTCAR")
