@@ -67,7 +67,46 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
         assert overhead["B"]["cost_bounds"]["mlip_cpu_hours"] == [1, 1]
         assert overhead["B"]["cost_bounds"]["gpu_hours"] == [0.5, 0.5]
         assert overhead["B"]["cost_bounds"]["model_load_s"] == [18, 18]
-        assert paired["missing"] == [["pair", "C"]]
+        args["paired"]["overhead_allocation"] = {
+            "shared": {"usage": {"A": 1, "B": 2, "C": 1}},
+            "B": {"usage": {"B": 3}},
+        }
+        allocated = call_mcp_tool(process, tool, args, 3)["paired"]
+        sensitivity = allocated["overhead_sensitivity"]
+        assert allocated["overhead_allocation_complete"] is True
+        assert sensitivity["none"]["shared"]["dft_core_hours"]["allocated_bounds"] == [0, 0]
+        assert sensitivity["equal"]["shared"]["dft_core_hours"]["shares"] == {
+            "A": [2 / 3, 2 / 3],
+            "B": [2 / 3, 2 / 3],
+            "C": [2 / 3, 2 / 3],
+        }
+        assert sensitivity["usage"]["shared"]["dft_core_hours"]["shares"] == {
+            "A": [0.5, 0.5],
+            "B": [1.0, 1.0],
+            "C": [0.5, 0.5],
+        }
+        assert all(
+            sensitivity[mode]["shared"]["dft_core_hours"]["conserved"]
+            for mode in ("none", "equal", "usage")
+        )
+        assert (
+            "unallocated_workflow_overhead" not in allocated["comparisons"][0]["decision_reasons"]
+        )
+        args["paired"]["overhead_allocation"]["shared"]["usage"]["C"] = 0
+        assert call_mcp_tool(process, tool, args, 3)["reason"] == "invalid_paired_overhead_usage"
+        args["paired"]["overhead_allocation"]["shared"]["usage"]["C"] = 1
+        del args["paired"]["overhead_allocation"]["shared"]["usage"]["C"]
+        incomplete_reply = call_mcp_tool(process, tool, args, 3)
+        assert incomplete_reply.get("paired"), incomplete_reply.get("reason")
+        incomplete = incomplete_reply["paired"]
+        assert incomplete["overhead_allocation_complete"] is False
+        usage = incomplete["overhead_sensitivity"]["usage"]["shared"]["dft_core_hours"]
+        assert usage["shares"] == {"A": [0, None], "B": [0, None]}
+        assert usage["unallocated_bounds"] == [2, None]
+        assert usage["conserved"] is False
+        assert "unallocated_workflow_overhead" in incomplete["comparisons"][0]["decision_reasons"]
+        args["paired"]["overhead_allocation"]["shared"]["usage"]["C"] = 1
+        assert allocated["missing"] == [["pair", "C"]]
 
         review = args["tasks"][2]
         review.update(acceptance_withdrawn=True, withdrawal_source_ref="withdrawn-review")
@@ -80,7 +119,7 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
         args["paired"]["overhead_system_ids"]["B"].append("clean-slab")
         assert call_mcp_tool(process, tool, args, 5)["reason"] == "duplicate_paired_overhead_system"
         args["paired"]["overhead_system_ids"]["B"].pop()
-        assert call_mcp_tool(process, tool, args, 6)["paired"] == paired
+        assert call_mcp_tool(process, tool, args, 6)["paired"] == allocated
         args["tasks"][-1]["state"] = "RUNNING"
         open_result = call_mcp_tool(process, tool, args, 7)
         assert open_result["paired"]["overhead"]["B"]["cost_bounds"]["gpu_hours"] == [0.5, None]
