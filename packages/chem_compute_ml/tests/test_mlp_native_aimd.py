@@ -247,7 +247,7 @@ async def _exercise(server, project, root, template, engine):
 
         train, rows = await trajectory("train", 0.85, [1, 2] if engine == "cp2k" else [0, 1], "train")
         test, validation_rows = await trajectory("heldout", 0.92, [1], "test")
-        validation, _ = await trajectory("validation", 0.78, [1], "test")
+        validation, independent_rows = await trajectory("validation", 0.78, [1], "test")
         settings = {"backend": "sevennet", "seed": 9, "epochs": 4,
                     "learning_rate": 0.006, "force_weight": 1, "stress_weight": 10,
                     "min_distance_angstrom": 0.45, "atomic_reference_ev": {"H": -13.6}}
@@ -262,17 +262,17 @@ async def _exercise(server, project, root, template, engine):
                                "frames": {"imports": [validation]}})
         assert evaluation["status"] == "ok", evaluation
 
-        def neb_geometry(raw):
-            value = deepcopy(raw)
-            if "symbols" in value:
-                value["species"] = value.pop("symbols")
-            return value
+        initial = deepcopy(rows[0]["geometry"])
+        final = deepcopy(initial)
+        initial["positions_angstrom"][1][0] += 0.02
+        final["positions_angstrom"][1][0] += 0.08
+        final["positions_angstrom"][1][1] += 0.12
 
         neb_settings = {
             "trajectory_id": "sevennet-neb",
             "parent_id": "sevennet-h2",
-            "initial": neb_geometry(rows[0]["geometry"]),
-            "final": neb_geometry(rows[1]["geometry"]),
+            "initial": initial,
+            "final": final,
             "electronic_state": STATE,
             "internal_images": 2,
             "steps": 4,
@@ -291,29 +291,48 @@ async def _exercise(server, project, root, template, engine):
         neb_first = await ml({**neb_request, "steps": 2})
         assert neb_full["status"] == "ok", neb_full
         assert neb_first["status"] == "ok", neb_first
+        assert "path" not in neb_full and neb_full["path_count"] == 4
         neb_second = await ml({
             **neb_request, "steps": 2, "previous": neb_first["receipt"],
         })
         assert neb_full["status"] == neb_second["status"] == "ok", (neb_full, neb_second)
         assert neb_full["checkpoint_sha256"] == neb_second["checkpoint_sha256"]
         assert neb_full["path_sha256"] == neb_second["path_sha256"]
+        assert neb_full["completed_steps"] == 4 and neb_second["completed_steps"] == 2
         neb_page = await ml({
             "operation": "inspect", "receipt": neb_second["receipt"],
             "section": "neb_candidates",
         }, inspect=True)
         assert len(neb_page["value"]["items"]) == 2
 
+        if engine == "cp2k":
+            protected_band = await ml({
+                **neb_request, "steps": 1,
+                "settings": {**neb_request["settings"], "parent_id": independent_rows[0]["parent_id"]},
+            })
+            assert protected_band["status"] == "ok", protected_band
+            rejected_plan = await ml({
+                **sample_neb_plan["request"], "neb_paths": [protected_band["receipt"]],
+                "comparison_models": [model_ref, peer_ref], "known_labels": [validation],
+            })
+            assert rejected_plan["status"] == "empty", rejected_plan
+            assert rejected_plan["manifest"]["excluded_protected_holdout"] == 2
+            assert rejected_plan["manifest"]["comparison"]["predictions_attempted"] == 0
         neb_plan = await ml({
             **sample_neb_plan["request"],
             "neb_paths": [neb_second["receipt"]],
             "comparison_models": [model_ref, peer_ref],
             "known_labels": [train, test, validation],
+            "local": {"force_disagreement_ev_per_angstrom": 0, "window_steps": 1},
         })
         assert neb_plan["status"] == "ok", neb_plan
         neb_manifest = await ml({
             "operation": "inspect", "receipt": neb_plan["receipt"], "section": "manifest_frames",
         }, inspect=True)
         neb_frame = neb_manifest["value"]["items"][0]
+        assert neb_frame["source"]["source_kind"] == "mlp_neb"
+        assert neb_frame["time_fs"] is None and neb_frame["path_triggers"]
+        assert neb_frame["force_disagreement_ev_per_angstrom"] >= 0
         neb_label, _ = await single_point(neb_frame, "neb-feedback")
         neb_feedback = await ml({
             **sample_feedback["request"],
@@ -409,15 +428,23 @@ async def _exercise(server, project, root, template, engine):
         audit, _ = await trajectory("audit", 0.99, [1], "test")
         retrain = await ml({
             **fit, "initial": model_ref, "independent_holdouts": [evaluation["receipt"]],
-            "frames": {"imports": [train, feedback["receipt"], audit]},
+            "frames": {"imports": [train, feedback["receipt"], neb_feedback["receipt"], audit]},
         })
         assert retrain["status"] == "ok", retrain
         replay = await ml({
             "operation": "validate",
             "model": {"receipt": retrain["receipt"], "model_sha256": retrain["model_sha256"]},
             "previous_evaluation": evaluation["receipt"], "frames": {"imports": [validation]},
+            "regression_tolerance": {"force_ev_per_angstrom": 0.25},
         })
         assert replay["status"] == "ok", replay
+        assert replay["evaluation_sha256"] == evaluation["evaluation_sha256"]
+        assert replay["metrics"]["test"]["overall"]["evaluated"] == 1
+        assert replay["generation_comparison"]["diagnosis"] == "regression_detected"
+        print(f"{engine}: NEB {neb_full['accepted_band_image_evaluations']} image evaluations in "
+              f"{neb_full['wall_seconds']:.3f}s, final {neb_full['neb_fmax_ev_per_angstrom']:.4g} eV/Å, "
+              f"holdout before/after {evaluation['metrics']['test']['overall']} / "
+              f"{replay['metrics']['test']['overall']}")
         if engine == "cp2k":
             await _mace_comparison(ml, root, sample_mace, train, validation_rows, validation, evaluation)
         print(f"{engine}: {runs} native runs, complete MLP handoff {perf_counter() - started:.2f} s, "
@@ -543,27 +570,78 @@ async def _mace_comparison(ml, root, example, train, validation_rows, test, seve
         await _mace_serving(python, work, model_sha, energy, forces, stress)
     nequip_python = os.environ.get("CHEM_COMPUTE_TEST_NEQUIP_PYTHON")
     if nequip_python:
-        await asyncio.to_thread(_native_nequip, nequip_python, work)
+        weight, sha = await asyncio.to_thread(_native_nequip, nequip_python, work)
+        catalog, reference = _test_model_catalog(nequip_python, weight, sha, "nequip", "deployed")
+        server = router_stdio_parameters(work, CHEM_LOCAL_MODELS_CONFIG=str(catalog))
+        async with stdio_client(server) as stream, ClientSession(*stream) as client:
+            await client.initialize()
+            await _trained_path_probe(client, work, {
+                "weight_ref": reference, "expected_weight_sha256": sha,
+                "species_to_type_name": {"H": "H"}, "energy_units_to_eV": 1, "length_units_to_A": 1,
+            })
 
 
-async def _mace_serving(python, work, model_sha, energy, forces, stress):
-    weight, source = work / "h2.model", work / "probe.xyz"
-    facts = work / "handoff.json"
+def _test_model_catalog(python, weight, model_sha, family, variant):
+    facts = weight.parent / "handoff.json"
     facts.write_text(json.dumps({
-        "environments": [{"id": "mace-test", "python": python}],
+        "environments": [{"id": "native-test", "python": python}],
         "models": [], "native_tools": [],
     }))
-    reference = "mace/native-h2-replay"
-    catalog = work / "catalog.json"
+    reference = f"{family}/native-h2-replay"
+    catalog = weight.parent / "catalog.json"
     catalog.write_text(json.dumps({
         "handoff_path": str(facts),
         "models": [{
-            "weight_ref": reference, "model_id": "mace", "variant": "generic",
+            "weight_ref": reference, "model_id": family, "variant": variant,
             "weights_path": str(weight), "weights_sha256": model_sha,
-            "python_environment": "mace-test", "dtype": "float64",
+            "python_environment": "native-test", "dtype": "float64" if family == "mace" else "float32",
             "metadata": {"implemented_species": [1], "training_scope": "h2_software_validation"},
         }],
     }))
+    return catalog, reference
+
+
+async def _trained_path_probe(client, work, model):
+    inventory = await client.call_tool("chem_compute_list_servers", {"compact": True})
+    assert "ml-train" in inventory.structuredContent["servers"]
+    schema = await client.call_tool("chem_compute_list_tools", {
+        "server": "ml-train", "tool": "ml_train_mlp", "detail": "full",
+    })
+    assert "RegisteredMlpModel" in schema.structuredContent["tools"][0]["inputSchema"]["$defs"]
+    atoms = next(read_extxyz(io.StringIO((work / "test.xyz").read_text())))
+    initial = {
+        "species": atoms.get_chemical_symbols(), "positions_angstrom": atoms.positions.tolist(),
+        "cell_angstrom": atoms.cell.array.tolist(), "pbc": atoms.pbc.tolist(),
+    }
+    final = deepcopy(initial)
+    final["positions_angstrom"][1][0] += 0.05
+    final["positions_angstrom"][1][1] += 0.10
+    result = await client.call_tool("chem_compute_call_tool", {
+        "server": "ml-train", "tool": "ml_train_mlp",
+        "arguments": {
+            "project_root": str(work), "output_dir": str(work),
+            "request": {
+                "operation": "neb", "model": {**model, "min_distance_angstrom": 0.45},
+                "steps": 1,
+                "settings": {
+                    "initial": initial, "final": final, "trajectory_id": "fitted-h2-path",
+                    "parent_id": "fitted-h2-train-replay", "internal_images": 2,
+                    "fixed_indices": [0], "electronic_state": STATE, "fmax_ev_per_angstrom": 1e-6,
+                },
+            },
+        },
+    })
+    value = result.structuredContent["result"]
+    assert value["status"] == "ok" and value["completed_steps"] == 1, value
+    assert value["model_identity"]["weights_sha256"] == model["expected_weight_sha256"]
+    assert value["calculator_evaluations"] == 6
+    print(f"{model['weight_ref']}: trained NEB {value['wall_seconds']:.3f}s, "
+          f"{value['calculator_evaluations']} image evaluations")
+
+
+async def _mace_serving(python, work, model_sha, energy, forces, stress):
+    source = work / "probe.xyz"
+    catalog, reference = _test_model_catalog(python, work / "h2.model", model_sha, "mace", "generic")
     server = router_stdio_parameters(work, CHEM_LOCAL_MODELS_CONFIG=str(catalog))
     async with stdio_client(server) as stream, ClientSession(*stream) as client:
         await client.initialize()
@@ -599,6 +677,9 @@ async def _mace_serving(python, work, model_sha, energy, forces, stress):
         np.testing.assert_allclose(row["stress_tensile_ev_per_angstrom3"], stress, rtol=0, atol=1e-10)
         print(f"MACE CPU deployed {elapsed:.3f}s, load {cpu['model_load_seconds']:.3f}s, "
               f"RSS {cpu['worker_peak_rss_bytes']} B, reply {len(json.dumps(cpu))} B")
+        await _trained_path_probe(client, work, {
+            "weight_ref": reference, "expected_weight_sha256": model_sha,
+        })
         native, _ = await score(device="mps", dtype="float32")
         if native["status"] != "ok":
             error = native["worker_error"]["error"]
@@ -750,3 +831,4 @@ Path("score.json").write_text(json.dumps({
     assert np.isfinite(errors).all()
     print(f"NequIP {weight_sha[:12]} train {train:.2f} s, deploy {deploy:.2f} s, "
           f"reload {reload:.2f} s, test E/F/S error {errors}")
+    return weight, weight_sha

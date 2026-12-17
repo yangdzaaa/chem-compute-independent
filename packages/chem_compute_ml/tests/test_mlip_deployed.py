@@ -17,7 +17,7 @@ from ase.constraints import FixAtoms
 from ase.io import write
 
 
-def _compile_fixture(family, weight):
+def _compile_fixture(family, weight, force_builder="StressForceOutput"):
     import torch
     from nequip.model import model_from_config
     from nequip.scripts.deploy import _compile_for_deploy
@@ -25,7 +25,7 @@ def _compile_fixture(family, weight):
     torch.set_num_threads(1)
     torch.manual_seed(37)
     config = {
-        "model_builders": ["SimpleIrrepsConfig", "EnergyModel", "StressForceOutput"],
+        "model_builders": ["SimpleIrrepsConfig", "EnergyModel", force_builder],
         "chemical_symbols": ["Si"], "r_max": 4.0, "num_layers": 1,
         "l_max": 1, "parity": True, "num_features": 4,
         "num_basis": 4, "invariant_layers": 1, "invariant_neurons": 8,
@@ -33,7 +33,7 @@ def _compile_fixture(family, weight):
     }
     if family == "allegro":
         config.update({
-            "model_builders": ["allegro.model.Allegro", "StressForceOutput"],
+            "model_builders": ["allegro.model.Allegro", force_builder],
             "parity": "o3_full", "num_tensor_features": 4, "num_bessels_per_basis": 4,
             "tensors_mixing_mode": "p", "two_body_latent_mlp_latent_dimensions": [8, 8],
             "two_body_latent_mlp_nonlinearity": "silu",

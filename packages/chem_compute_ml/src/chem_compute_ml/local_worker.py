@@ -341,6 +341,102 @@ def main() -> int:
         return 1
 
 
+def weight_stat(path):
+    info = Path(path).stat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _ase_socket(fd):
+    """Serve a single isolated MD/NEB worker, without importing the host ML environment."""
+    import re
+    import socket
+    import warnings
+
+    import numpy as np
+    from ase import Atoms
+    from ase.calculators.calculator import PropertyNotImplementedError
+
+    if hasattr(os, "nice"):
+        os.nice(10)
+    calculator = None
+    with socket.socket(fileno=fd) as connection, connection.makefile("rb") as reader:
+        while line := reader.readline(128_000):
+            try:
+                command = json.loads(line)
+                if calculator is None:
+                    recipe = command["recipe"]
+                    if weight_stat(recipe["weights_path"]) != recipe["verified_weight_stat"]:
+                        raise ValueError("registered_mlp_weights_changed_before_load")
+                    if any(
+                        importlib.metadata.version(name) != version
+                        for name, version in command["versions"].items()
+                    ):
+                        raise ValueError("model_environment_changed")
+                    loaded, _ = _calculator(recipe)
+                    if weight_stat(recipe["weights_path"]) != recipe["verified_weight_stat"]:
+                        raise ValueError("registered_mlp_weights_changed_during_load")
+                    calculator = loaded
+                    resources = runtime_resources()
+                    models = getattr(calculator, "models", None) or [getattr(calculator, "model", None)]
+                    floating_dtypes = sorted({
+                        str(parameter.dtype).removeprefix("torch.")
+                        for model in models if model is not None
+                        for parameter in model.parameters() if parameter.is_floating_point()
+                    })
+                    resources["model_parameter_dtypes"] = floating_dtypes
+                    dtype = getattr(calculator, "_chem_compute_mace_node_energy_dtype", None)
+                    if dtype is not None:
+                        resources["mace_node_energy_dtype"] = dtype
+                    reply = {
+                        "device": getattr(calculator, "_chem_compute_execution_device", recipe["device"]),
+                        "resources": resources,
+                    }
+                else:
+                    row = command["geometry"]
+                    atoms = Atoms(row["species"], positions=row["positions_angstrom"],
+                                  cell=row["cell_angstrom"], pbc=row["pbc"])
+                    atoms.calc = calculator
+                    with warnings.catch_warnings(record=True) as caught:
+                        values = {"forces": atoms.get_forces(apply_constraint=False),
+                                  "energy": float(atoms.get_potential_energy())}
+                        if command["stress"]:
+                            values["stress"] = atoms.get_stress(
+                                voigt=True, apply_constraint=False, include_ideal_gas=False,
+                            )
+                    if not all(np.isfinite(value).all() for value in values.values()):
+                        raise ValueError("nonfinite_native_prediction")
+                    if values["forces"].shape != (len(atoms), 3) or (
+                        "stress" in values and values["stress"].shape != (6,)
+                    ):
+                        raise ValueError("invalid_native_prediction_shape")
+                    fallback = []
+                    for warning in caught:
+                        message = str(warning.message)
+                        if "fall back to run on the CPU" in message:
+                            match = re.search(r"aten::[A-Za-z0-9_.]+", message)
+                            if match:
+                                fallback.append(match.group())
+                    reply = {
+                        "properties": {
+                            key: value.tolist() if isinstance(value, np.ndarray) else value
+                            for key, value in values.items()
+                        },
+                        "cpu_fallback_operators": fallback,
+                    }
+                reply["status"] = "ok"
+            except (ValueError, RuntimeError, ImportError, OSError, TypeError, NotImplementedError) as exc:
+                reply = {
+                    "status": "blocked",
+                    "code": "registered_mlp_stress_unavailable"
+                    if isinstance(exc, PropertyNotImplementedError) else "registered_mlp_calculator_failed",
+                    "detail": f"{type(exc).__name__}: {exc}"[:500],
+                }
+                if calculator is not None:
+                    calculator.reset()
+            connection.sendall(json.dumps(reply, allow_nan=False).encode() + b"\n")
+    return 0
+
+
 def _surface_points(payload, records, scan, candidates):
     """Bisect each rigid path near its lowest sampled energy, round robin."""
     from itertools import pairwise
@@ -849,4 +945,6 @@ def runtime_resources() -> dict[str, Any]:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--ase-socket":
+        raise SystemExit(_ase_socket(int(sys.argv[2])))
     raise SystemExit(main())

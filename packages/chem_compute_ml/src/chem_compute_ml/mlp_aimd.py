@@ -443,6 +443,54 @@ def _selection_origin(row):
     return source.get("trajectory_id") or source["task_ref"]
 
 
+def _near_in_time(row, times, spacing):
+    time_fs = row.get("time_fs")
+    return time_fs is not None and any(abs(time_fs - old) < spacing for old in times)
+
+
+def _neb_proposals(bands):
+    """Resolve image identities on the final accepted band of each pinned receipt."""
+    from chem_compute_ml.mlp_neb import VERSION
+
+    for band in bands:
+        rows, candidates = band["path"], band["relabel_candidates"]
+        if (
+            band.get("path_version") != VERSION
+            or digest(rows) != band["path_sha256"]
+            or digest(candidates) != band["relabel_candidates_sha256"]
+        ):
+            raise MlpError("neb_relabel_band_identity_mismatch")
+        if band["electronic_state"] is None:
+            raise MlpError("mlp_feedback_requires_electronic_state")
+        for candidate in candidates:
+            image = candidate["image"]
+            if type(image) is not int or not 0 < image < len(rows) - 1:
+                raise MlpError("neb_candidate_image_invalid")
+            row = rows[image]
+            geometry = dict(row["geometry"])
+            geometry["symbols"] = geometry.pop("species")
+            if (
+                row["image"] != image or candidate["geometry_sha256"] != row["geometry_sha256"]
+                or geometry_key(_geometry(geometry).to_ase()) != row["geometry_sha256"]
+            ):
+                raise MlpError("neb_candidate_geometry_digest_mismatch", image)
+            source = {
+                "task_ref": band["run_sha256"], "source_kind": "mlp_neb",
+                "model_sha256": band["model_sha256"], "band_sha256": band["path_sha256"],
+                "candidate_ref": f"{band['path_sha256']}:image-{image}", "image": image,
+            }
+            frame_id = _aimd_digest({"geometry": geometry, "source": source})
+            yield {
+                "frame_id": frame_id, "geometry": geometry, "source": source,
+                "geometry_sha256": _aimd_digest(geometry), "atom_index_base": 0,
+                "step": image, "time_fs": None, "path_distance_angstrom": row["path_distance_angstrom"],
+                "path_triggers": candidate["triggers"], "parent_id": band["parent_id"],
+                "trajectory_id": band["trajectory_id"], "electronic_state": band["electronic_state"],
+                "filename": f"{frame_id}.extxyz", "import_status": "needs_dft_label",
+                **{key: band[key] for key in OPTIONAL_HOLDOUT_GROUPS.values() if key in band},
+            }
+
+
 def _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
     return (
         split_key in protected_geometries
@@ -472,6 +520,7 @@ def plan_relabel_candidates(
     isolate_model_failures=False,
     retry_frames=(),
     dataset_identities=(),
+    neb_bands=(),
 ):
     """Use chronological spacing and the exact simulation geometry for AIMD label binding."""
     candidates = {}
@@ -552,11 +601,12 @@ def plan_relabel_candidates(
                     digest(frame["electronic_state"]),
                 )
             )
-            previous_times.setdefault(_selection_origin(frame), []).append(frame["time_fs"])
+            if frame.get("time_fs") is not None:
+                previous_times.setdefault(_selection_origin(frame), []).append(frame["time_fs"])
     excluded_previous = 0
     excluded_holdout = 0
     retried = []
-    for row in sorted(retry_frames, key=lambda frame: (frame["time_fs"], frame["frame_id"])):
+    for row in sorted(retry_frames, key=lambda frame: (frame.get("time_fs") or 0, frame["frame_id"])):
         if comparison_models and any(
             model.get("electronic_state") != row["electronic_state"]
             for model, _ in comparison_models
@@ -569,16 +619,15 @@ def plan_relabel_candidates(
             continue
         key = (split_key, digest(row["electronic_state"]))
         times = previous_times.setdefault(origin, [])
-        if key in seen or any(
-            abs(row["time_fs"] - time) < budget.minimum_spacing_fs for time in times
-        ):
+        if key in seen or _near_in_time(row, times, budget.minimum_spacing_fs):
             excluded_previous += 1
             continue
         if len(retried) == limit:
             break
         retried.append(row)
         seen.add(key)
-        times.append(row["time_fs"])
+        if row.get("time_fs") is not None:
+            times.append(row["time_fs"])
     limit -= len(retried)
     event_rows = _event_candidates(aimd_events)
     for row in event_rows:
@@ -660,6 +709,22 @@ def plan_relabel_candidates(
             frames.append(proposal)
         seen.add(dedup_key)
         previous[run] = candidate["time_fs"]
+    neb_rows = list(_neb_proposals(neb_bands))
+    for row in neb_rows:
+        origin = _selection_origin(row)
+        split_key = split_geometry_key(_geometry(row["geometry"]).to_ase())
+        if _protected_candidate(row, origin, split_key, protected_groups, protected_geometries):
+            excluded_holdout += 1
+            continue
+        key = (split_key, digest(row["electronic_state"]))
+        if key in seen:
+            excluded_previous += 1
+            continue
+        seen.add(key)
+        if comparison_models:
+            eligible.append(row)
+        elif len(frames) < limit:
+            frames.append(row)
     comparison = None
     scoring = {}
     if comparison_models:
@@ -686,10 +751,11 @@ def plan_relabel_candidates(
         "selection_basis": (
             "force_disagreement_and_trajectory_coverage"
             if comparison_models
+            else "neb_peaks_and_geometry_deduplication" if neb_rows
             else "geometry_deduplication_and_chronological_spacing"
         ),
         **({"comparison": comparison, "scoring": scoring} if comparison is not None else {}),
-        "pool_count": len(candidates) + len(event_rows),
+        "pool_count": len(candidates) + len(event_rows) + len(neb_rows),
         **({"retried_frames": len(retried)} if retry_ids else {}),
         "excluded_duplicate_or_previously_planned": excluded_previous,
         "excluded_protected_holdout": excluded_holdout,
@@ -766,7 +832,8 @@ def _select_by_disagreement(
                 row["force_disagreement_ev_per_angstrom"]
                 >= local.force_disagreement_ev_per_angstrom
             ):
-                anchors[row["source"]["task_ref"]].append(row["step"])
+                source = row["source"]
+                anchors[source.get("band_sha256", source["task_ref"])].append(row["step"])
         diagnostics["disagreement_trigger_steps"] = sum(map(len, anchors.values()))
         selected_ids = {row["frame_id"] for row in boundary}
         ranked = [
@@ -775,7 +842,7 @@ def _select_by_disagreement(
             if row["frame_id"] not in selected_ids
             and any(
                 abs(row["step"] - step) <= local.window_steps
-                for step in anchors[row["source"]["task_ref"]]
+                for step in anchors[row["source"].get("band_sha256", row["source"]["task_ref"])]
             )
         ]
     ordered = _coverage_order(
@@ -792,11 +859,10 @@ def _select_by_disagreement(
         if event and event_count >= max_event_candidates:
             continue
         run = _selection_origin(row)
-        time = row["time_fs"]
         if reason not in {
             "before_support_exit",
             "rejected_support_exit",
-        } and any(abs(time - old) < budget.minimum_spacing_fs for old in times[run]):
+        } and _near_in_time(row, times[run], budget.minimum_spacing_fs):
             continue
         if events or (local and local.minimum_geometry_rmsd_angstrom):
             geometry = _geometry(row["geometry"]).to_ase()
@@ -821,7 +887,8 @@ def _select_by_disagreement(
         if events:
             selected_keys.add(geometry_key_with_state)
         event_count += int(event)
-        times[run].append(time)
+        if row.get("time_fs") is not None:
+            times[run].append(row["time_fs"])
         if len(selected) == limit:
             break
     diagnostics["selected_event_frames"] = event_count

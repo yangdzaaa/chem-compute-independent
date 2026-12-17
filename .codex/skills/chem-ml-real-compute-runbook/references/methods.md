@@ -20,9 +20,11 @@ For ASE-labelled structures, pass `frames.ase_labels` with one file per split. E
 
 For CP2K or QE, discover `md_engine_aimd_run` and `md_analysis_aimd`. Ingest the native trajectory, select committed frames with `static_steps`, then run isolated single-point calculations on the exact selected cell and ordered geometry with the same method. Bind converged labels with `md_analysis_aimd` and pass the pinned report to `import_aimd`. Use one parent and trajectory ID per independent trajectory. Do not mix CP2K and QE energies in one fit solely because the nominal functional matches. If the bound report includes tensile-positive stress in eV/Å³, this is used automatically. An optional manual stress binding must agree with the reported tensor after converting units and pressure sign. A missing tensor stays missing and blocks stress-weighted fitting on that frame. [CP2K analytical stress](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/FORCE_EVAL.html#STRESS_TENSOR) · [PWscf stress and force output](https://www.quantum-espresso.org/Doc/INPUT_PW.html#tstress)
 
-For a bounded MLP reaction-path probe, use `operation="neb"` with the same model receipt, ordered elements, full-periodic fixed cell and declared electronic state at both endpoints. The implementation uses ASE's NEB force projection and a deterministic per-atom displacement cap. It writes the full image path, raw image forces, projected NEB forces, endpoint energy difference and force or barrier candidates. `steps` is a segment length. The checkpoint stores every image geometry and the request/model digest. Running two segments with `previous` reproduces a continuous run, including candidate geometry hashes. This is a path exploration and engineering check. The barrier is not a qualified transition-state barrier without independent reference labels and endpoint and transition-state convergence.
+Use `operation="neb"` for fixed-cell ASE improved-tangent NEB with FIRE. Keep ordered elements, cell, electronic state and fixed-atom coordinates identical between endpoints. Interpolation follows minimum-image displacements. Inspect `neb_path` for the accepted band, cumulative Cartesian path distance in Å, raw and projected forces in eV/Å, and image energies in eV. The compact reply gives the finite-band energy maximum above the initial image, `peak_interior` and the projected residual. A transition-state assignment requires relaxed endpoints, a converged interior saddle and independent reference evidence. See [ASE NEB](https://ase-lib.org/ase/mep/neb.html).
 
-Pass the NEB receipt in `plan_relabel.neb_paths` with the same two-model comparison used for MD candidates. The existing grouped disagreement selector applies parent, trajectory, rotation, holdout and spacing filters. Label the selected image through `single_point_feedback` using its manifest binding. A candidate remains unlabeled until that pinned native single-point result is imported.
+`request.steps` is the segment length and `settings.steps` is the total iteration budget. Continue with `previous` and the same model and settings. Omitting `request.steps` uses the remaining budget. The checkpoint binds the accepted band to FIRE velocities, timestep, mixing and positive-step count. When a trial fails, inspect `stop`, which includes the rejected iteration and calculation error, and resume from the last accepted band if the error is recoverable. To change a physical input or device, start a new path. The first band must evaluate before a checkpoint can be produced.
+
+Pass that NEB receipt in `plan_relabel.neb_paths`. `neb_candidates` identifies energy-peak and raw-force-peak images and their neighbors. Scored proposals retain `path_triggers`, image index and distance. `local.window_steps` counts image-index separation on that band. Femtosecond spacing applies only to trajectories. The existing selector excludes protected parent groups and geometries. Label selected images through `single_point_feedback`, add the returned receipt to the training partition, and repeat evaluation on the fixed independent trajectories.
 
 ```json mcp=ml_train_mlp case=neb_reaction_path
 
@@ -66,6 +68,49 @@ Pass the NEB receipt in `plan_relabel.neb_paths` with the same two-model compari
       "budget": 1,
       "cost_per_label": 1,
       "cost_unit": "single_point_label"
+    }
+  }
+}
+```
+
+For a registered MACE, SevenNet, NequIP or Allegro ASE model, use the registered `model` form below in either `dynamics` or `neb`. Keep the exact catalog weight digest. For a deployed NequIP/Allegro calculator also give `species_to_type_name`, `energy_units_to_eV` and `length_units_to_A=1.0` unless registered. The worker keeps the model loaded in its registered Python for the whole segment. It reports actual and requested device, observed CPU fallback operators, timings, and model and runtime identity. A different device, precision or thread setting has a different checkpoint identity. The geometric floor is a collision guard. Calibrated applicability needs independent labels.
+
+MD uses fixed-cell NVE or Langevin NVT. `record_stress=true` requests the native tensile-positive Cauchy tensor in eV/Å³, without the ideal-gas term. Missing stress blocks the segment. Pressure control and variable-cell bands require a different method. The existing variable-cell `relax` route explicitly requires a stress-trained fitted artifact. Use a new run when changing the ensemble or initial structure. If strict MPS reports an unsupported operator, either request `mps_fallback=true` for a fresh run or select CPU. An NVT short-segment restart reproduces the random stream and accepted momenta within the same binding.
+
+```json mcp=ml_train_mlp case=registered_mlp_nvt
+{
+  "request": {
+    "operation": "dynamics",
+    "model": {
+      "weight_ref": "mace/mpa-existing",
+      "expected_weight_sha256": "<registered SHA-256>",
+      "device": "cpu",
+      "dtype": "float32",
+      "threads": 1,
+      "min_distance_angstrom": 1.2
+    },
+    "steps": 2,
+    "settings": {
+      "trajectory_id": "silicon-nvt",
+      "parent_id": "silicon-pair",
+      "geometry": {
+        "species": ["Si", "Si"],
+        "positions_angstrom": [[0, 0, 0], [2.38, 0.13, 0.06]],
+        "cell_angstrom": [[9, 0, 0], [0, 9, 0], [0, 0, 9]],
+        "pbc": [true, true, true]
+      },
+      "electronic_state": {"charge": 0, "multiplicity": 1},
+      "ensemble": "nvt",
+      "timestep_fs": 0.2,
+      "seed": 15,
+      "fixed_indices": [0],
+      "initial_temperature_k": 20,
+      "temperature_k": 50,
+      "friction_per_fs": 0.05,
+      "record_stress": true,
+      "max_active_force_ev_per_angstrom": 50,
+      "max_step_displacement_angstrom": 0.03,
+      "max_temperature_k": 500
     }
   }
 }
