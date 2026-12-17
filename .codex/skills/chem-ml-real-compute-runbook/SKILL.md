@@ -839,7 +839,20 @@ Check the live schema for each operation. A source checkout can support options 
   "project_root": "<project_root>",
   "request": {
     "operation": "multiobjective_matrix_v1",
-    "targets": [],
+    "targets": [
+      {
+        "operation": "matrix_regression_v1",
+        "feature_matrix": {"samples":["s1","s2"],"columns":[{"name":"x","unit":"1","source":"fixture"}],"values":[[0.0],[1.0]],"provenance":[{"id":"s1","source_sha256":"e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc","task_id":"t-s1"},{"id":"s2","source_sha256":"ad328846aa18b32a335816374511cac1063c704b8c57999e51da9f908290a7a4","task_id":"t-s2"}],"missing_reasons":[[null],[null]],"reference":"E-E_F per sample","normalization":"cell or sum of selected atoms","width":"weighted standard deviation","window_ev":[-1.0,1.0],"near_fermi_ev":[-0.25,0.25],"imputed":false,"method_compatibility_verified":false,"selections":[]},
+        "labels":[{"sample_id":"s1","source_sha256":"e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc","task_id":"t-s1","label":0.0,"material_id":"s1","parent_id":"s1","rotation_group":"s1","split":"train","reference":"fixture","settings_hash":"fixture","element":"Fe","species":"O"},{"sample_id":"s2","source_sha256":"ad328846aa18b32a335816374511cac1063c704b8c57999e51da9f908290a7a4","task_id":"t-s2","label":1.0,"material_id":"s2","parent_id":"s2","rotation_group":"s2","split":"train","reference":"fixture","settings_hash":"fixture","element":"Fe","species":"O"}],
+        "target":{"name":"energy","unit":"eV","source":"fixture"},"seed":1,"trees":2
+      },
+      {
+        "operation": "matrix_regression_v1",
+        "feature_matrix": {"samples":["s1","s2"],"columns":[{"name":"x","unit":"1","source":"fixture"}],"values":[[0.0],[1.0]],"provenance":[{"id":"s1","source_sha256":"e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc","task_id":"t-s1"},{"id":"s2","source_sha256":"ad328846aa18b32a335816374511cac1063c704b8c57999e51da9f908290a7a4","task_id":"t-s2"}],"missing_reasons":[[null],[null]],"reference":"E-E_F per sample","normalization":"cell or sum of selected atoms","width":"weighted standard deviation","window_ev":[-1.0,1.0],"near_fermi_ev":[-0.25,0.25],"imputed":false,"method_compatibility_verified":false,"selections":[]},
+        "labels":[{"sample_id":"s1","source_sha256":"e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc","task_id":"t-s1","label":1.0,"material_id":"s1","parent_id":"s1","rotation_group":"s1","split":"train","reference":"fixture","settings_hash":"fixture","element":"Fe","species":"O"},{"sample_id":"s2","source_sha256":"ad328846aa18b32a335816374511cac1063c704b8c57999e51da9f908290a7a4","task_id":"t-s2","label":2.0,"material_id":"s2","parent_id":"s2","rotation_group":"s2","split":"train","reference":"fixture","settings_hash":"fixture","element":"Fe","species":"O"}],
+        "target":{"name":"charge_transfer","unit":"eV","source":"fixture"},"seed":1,"trees":2
+      }
+    ],
     "blind_objectives": {"energy": "minimize", "charge_transfer": "maximize"}
   }
 }
@@ -856,7 +869,7 @@ Check the live schema for each operation. A source checkout can support options 
     "expected_bundle_sha256": "<retained bundle SHA-256>",
     "feature_matrix": {},
     "selection": {
-      "rows": [],
+      "rows": [{"sample_id":"candidate-1","material_id":"candidate-1","parent_id":"candidate-1","rotation_group":"candidate-1","cost":1,"element":"Fe","species":"O"}],
       "count": 2,
       "budget": 4,
       "cost_unit": "core-hour",

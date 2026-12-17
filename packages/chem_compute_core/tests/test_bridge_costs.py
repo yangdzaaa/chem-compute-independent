@@ -93,7 +93,9 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
             "unallocated_workflow_overhead" not in allocated["comparisons"][0]["decision_reasons"]
         )
         args["paired"]["overhead_allocation"]["shared"]["usage"]["C"] = 0
-        assert call_mcp_tool(process, tool, args, 3)["reason"] == "invalid_paired_overhead_usage"
+        invalid = call_mcp_tool(process, tool, args, 3)
+        assert invalid["status"] == "error"
+        assert invalid["error"]["code"] == "schema_validation_failed"
         args["paired"]["overhead_allocation"]["shared"]["usage"]["C"] = 1
         del args["paired"]["overhead_allocation"]["shared"]["usage"]["C"]
         incomplete_reply = call_mcp_tool(process, tool, args, 3)
