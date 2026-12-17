@@ -40,6 +40,12 @@ def _settings(name, text):
         or kv.get("tcoupl", "no") == "no"
     ):
         raise ValueError(f"{name}: require md, dt and temperature coupling")
+    comm_mode = kv.get("comm-mode")
+    if comm_mode in {"none", "no"}:
+        raise ValueError(
+            f"{name}: comm-mode={comm_mode} triggers a GROMACS grompp warning; "
+            "use linear or angular unless center-of-mass removal is explicitly justified"
+        )
     if name == "nvt":
         if (
             kv.get("pcoupl", "no") != "no"
@@ -52,6 +58,11 @@ def _settings(name, text):
         raise ValueError(f"{name}: continue velocities from checkpoint")
     if name == "npt" and kv.get("pcoupl", "no") == "no":
         raise ValueError("npt: pressure coupling required")
+    if kv.get("pcoupl") == "berendsen":
+        raise ValueError(
+            f"{name}: pcoupl=Berendsen triggers a GROMACS grompp warning; "
+            "use C-rescale or Parrinello-Rahman"
+        )
     return kv
 
 

@@ -14,8 +14,13 @@ _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _SUBTITLE = re.compile(
     rf"^T\s*=\s*({_NUMBER})\s*\(K\).*?state\s+(\d+)\s*:\s*([^=]+?)\s*=\s*(.+)$"
 )
+_SCALAR_SUBTITLE = re.compile(rf"^T\s*=\s*({_NUMBER})\s*\(K\).*?lambda\s*=\s*({_NUMBER})$")
 _LEGEND = re.compile(r'@\s+s(\d+)\s+legend\s+"([^"]+)"')
 _FOREIGN = re.compile(r"^(?:\\xD\\f\{\}H\s+\\xl\\f\{\}|Delta H(?: lambda)?)\s+to\s+(.+)$")
+_FOREIGN_NATIVE = re.compile(
+    r"^(?:\\DeltaH|DeltaH|\\xD\\f\{\}H)\s+"
+    r"(?:\\lambda|lambda|\\xl\\f\{\})\s+to\s+(.+)$"
+)
 _MAX_ROWS = 250_000
 _MAX_MATRIX_CELLS = 2_000_000
 
@@ -87,17 +92,25 @@ def _read_rows(path: Path, *, width_budget: int):
 def _header(metadata, states, state, temperature, time_unit):
     subtitles = [line.split('"', 2)[1] for line in metadata if re.match(r'@\s+subtitle\s+"', line)]
     parsed = _SUBTITLE.fullmatch(subtitles[0]) if len(subtitles) == 1 else None
-    if parsed is None:
+    scalar = _SCALAR_SUBTITLE.fullmatch(subtitles[0]) if len(subtitles) == 1 else None
+    if parsed is None and scalar is None:
         raise ValueError("expected a fixed-state GROMACS XVG subtitle with temperature and lambda")
-    observed_temperature, observed_state, names, vector = parsed.groups()
-    components = tuple(
-        part.strip() for part in names.strip().removeprefix("(").removesuffix(")").split(",")
-    )
+    if parsed is not None:
+        observed_temperature, observed_state, names, vector = parsed.groups()
+        components = tuple(
+            part.strip() for part in names.strip().removeprefix("(").removesuffix(")").split(",")
+        )
+    else:
+        observed_temperature, scalar_lambda = scalar.groups()
+        observed_state = state
+        components = ("fep-lambda",)
+        vector = scalar_lambda
     if len(components) != len(states[state]) or len(set(components)) != len(components) or any(
         re.fullmatch(r"[a-z][a-z0-9-]*-lambda", name) is None for name in components
     ):
         raise ValueError("unexpected lambda component names or dimension")
-    if int(observed_state) != state or _lambda_vector(vector) != states[state]:
+    observed_vector = _lambda_vector(vector) if parsed is not None else (float(vector),)
+    if int(observed_state) != state or observed_vector != states[state]:
         raise ValueError("XVG subtitle lambda state differs from the requested state identity")
     if float(observed_temperature) != temperature:
         raise ValueError("XVG subtitle temperature differs from temperature_k")
@@ -163,7 +176,7 @@ def read_dhdl_window(window, states, temperature, *, width_budget=_MAX_MATRIX_CE
             raise ValueError("selected XVG range exceeds max_sample_gap_ps")
         diffs = {}
         for column, label in labels.items():
-            if match := _FOREIGN.fullmatch(label):
+            if match := (_FOREIGN_NATIVE.fullmatch(label) or _FOREIGN.fullmatch(label)):
                 target = _lambda_vector(match[1])
                 if target not in states:
                     raise ValueError("unexpected foreign-state lambda vector in XVG legend")
