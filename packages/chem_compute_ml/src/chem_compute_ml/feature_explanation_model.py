@@ -26,6 +26,7 @@ from chem_compute_ml.grouped_regression import (
     _cv_splits,
     _dataset_version,
     _Record,
+    label_provenance,
 )
 from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest
 from chem_compute_ml.portable_forest import export, predict, versions
@@ -80,6 +81,8 @@ def read_batch(raw, reference):
     if raw.get("operation") == "matrix_regression_v1":
         raw, matrix = convert(raw)
     batch = GroupedRegression.model_validate(raw)
+    if batch.model_family != "random_forest":
+        raise ValueError(f"feature_explanation_requires_random_forest:{batch.model_family}")
     if reference is not None and reference.get("matrix") is not None:
         supplied_matrix = reference["matrix"]
         keys = (
@@ -137,6 +140,7 @@ def read_batch(raw, reference):
     if tasks and (len(tasks) != len(rows) or len(set(tasks)) != len(tasks)):
         raise ValueError("duplicate_or_missing_label_task")
     _check_groups(rows, batch.leave_out_by)
+    label_provenance(batch)
     groups = components(rows)
     ids = {}
     for group, row in zip(groups, rows, strict=True):
@@ -380,7 +384,7 @@ def check_portable(
         "held_out_categories",
         "feature_domain",
     )
-    if any(artifact.get(key) != native[key] for key in keys):
+    if any(artifact.get(key) != native.get(key) for key in (*keys, "label_provenance")):
         raise ValueError("portable_forest_refit_drift")
     query = dict(
         operation="predict_grouped_v1",
@@ -402,8 +406,14 @@ def check_portable(
     _match_predictions(replay["predictions"], batch.rows, expected)
     by_id = {row["sample_id"]: row["prediction"] for row in replay["predictions"]}
     values_by_id = {row.sample_id: row.values for row in batch.rows}
+    path_count = 0
     for record in local:
         sample_id = record["sample_id"]
+        if record.get("method") == "tree_shap":
+            record["portable_replay"] = dict(
+                prediction=by_id[sample_id], attribution_status="requires_fitted_tree_frequencies"
+            )
+            continue
         path = portable_contributions(artifact["trees"], values_by_id[sample_id], by_id[sample_id])
         original = [record["baseline"], *(record["contributions"][name] for name in names)]
         reloaded = [path["baseline"], *path["contributions"]]
@@ -416,12 +426,13 @@ def check_portable(
             additivity_residual=path["additivity_residual"],
             max_component_difference=difference,
         )
+        path_count += 1
     return dict(
         status="predictions_and_tree_structure_checked",
         artifact_sha256=pin,
         input="supplied_receipt" if supplied else "serialized_in_memory",
         rows=len(batch.rows),
-        local_paths_checked=len(local),
+        local_paths_checked=path_count,
         format=native["format"],
         dataset_sha256=native["dataset_version"]["sha256"],
         independently_pinned=expected_pin is not None,
@@ -678,6 +689,26 @@ def local_contributions(model, values, selected, prediction):
     base /= len(model.estimators_)
     contributions /= len(model.estimators_)
     return _check_additivity(base, contributions, prediction)
+
+
+def tree_shap_contributions(model, values, selected, predictions):
+    """Use fitted-tree path frequencies as the reference distribution."""
+    import numpy as np
+
+    try:
+        from shap import TreeExplainer
+    except (ImportError, OSError) as exc:
+        raise ValueError("tree_shap_dependency_unavailable") from exc
+
+    explainer = TreeExplainer(model, feature_perturbation="tree_path_dependent")
+    scores = explainer.shap_values(values[:, selected])
+    base, = np.asarray(explainer.expected_value).reshape(-1)
+    contributions = np.zeros_like(values)
+    contributions[:, selected] = scores
+    return [
+        _check_additivity(float(base), row, prediction)
+        for row, prediction in zip(contributions, predictions, strict=True)
+    ]
 
 
 def portable_contributions(trees, values, prediction, *, background=None):

@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from pydantic import Field, model_validator
 
-from chem_compute_ml.grouped_regression import Column, _Record
+from chem_compute_ml.grouped_regression import Column, LabelEvidence, ModelFamily, _Record
 from chem_compute_ml.regression_acquisition import AcquisitionFeedback, bind_feedback
 
 
@@ -28,6 +28,7 @@ class MatrixLabel(_Record):
     species: str | None = None
     element: str | None = None
     reference_available_at: str | None = None
+    label_evidence: LabelEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class DescriptorMatrix(_Record):
@@ -87,6 +88,9 @@ class MatrixRegression(_Record):
     leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None = None
     coverage: float | None = None
     prospective_holdout: bool = False
+    model_family: ModelFamily = Field(
+        default="random_forest", exclude_if=lambda value: value == "random_forest"
+    )
 
 
 class StudyRegression(MatrixRegression):
