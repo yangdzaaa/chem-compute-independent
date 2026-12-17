@@ -29,6 +29,7 @@ _BACKENDS = (
             "multi_site_events",
             "directed_edges",
             "local_interactions",
+            "finite_inventory_feedback",
             "checkpoint_resume",
             "replica_statistics",
         ),

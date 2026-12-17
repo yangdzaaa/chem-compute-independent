@@ -76,6 +76,7 @@ def test_backend_probe_and_input_receipt_are_local_and_serializable():
     }
     assert capabilities["native_execution_supported"] == ["kmos", "kmcos"]
     by_backend = {row["id"]: row for row in capabilities["backends"]}
+    assert "finite_inventory_feedback" in by_backend["internal"]["capabilities"]
     assert by_backend["kmos"]["adapter"] == "finite_cell"
     assert by_backend["zacros"]["adapter"] == "probe_only"
     document = model()
@@ -384,8 +385,8 @@ def test_finite_inventory_depletion_refill_event_readback_and_resume():
     assert all(row["inventory_event_count"] == 1 for row in first["replicas"])
     for row in first["replicas"]:
         event = row["inventory_events"][0]
-        assert event["before"]["C(g)"] == pytest.approx(1)
-        assert event["after"]["C(g)"] == pytest.approx(0)
+        assert event["before"]["C(g)"] == pytest.approx(1 + 0.5 * event["time_s"])
+        assert event["after"]["C(g)"] == pytest.approx(0.5 * event["time_s"])
         assert row["inventory"]["C(g)"] >= 0
     resumed = run(
         document,
@@ -412,6 +413,188 @@ def test_finite_inventory_depletion_refill_event_readback_and_resume():
     no_feed = run(exhausted, budget=1000, detail="replicas")
     assert all(row["events_total"] == 1 for row in no_feed["replicas"])
     assert all(row["absorbed_at_s"] is not None for row in no_feed["replicas"])
+
+
+def test_coupled_refill_integrates_hazard_from_the_first_available_time():
+    document = model(end=4.0, seeds=(1,))
+    document["rules"] = [supplied(
+        "coupled", [role("*", "C")], 2.0, 0,
+        {"C(g)": -1, "N(g)": -1, "bath": -1},
+    )]
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 0., "refill_rate_per_s": 2., "source": "linear"},
+        "N(g)": {"initial_amount": 1., "refill_rate_per_s": 1., "source": "linear"},
+    }
+    document["track_exposure"] = ["coupled"]
+    # The event opens at t=1/2. Its rate thereafter is 4t(1+t).
+    hazard = -math.log1p(-np.random.default_rng(1).random())
+    direct = run(document, detail="replicas", include_checkpoint=True)
+    event, = direct["replicas"][0]["inventory_events"]
+    time = event["time_s"]
+    assert 2 * time**2 + 4 / 3 * time**3 - 2 / 3 == pytest.approx(hazard)
+    assert event["before"] == pytest.approx({"C(g)": 2 * time, "N(g)": 1 + time})
+    assert event["after"] == pytest.approx({"C(g)": 2 * time - 1, "N(g)": time})
+    before_opening = run(document, stop_time_s=0.3, include_checkpoint=True)
+    assert before_opening["replicas"][0]["absorbed_at_s"] is None
+    resumed = run(document, checkpoint=before_opening["checkpoint"], include_checkpoint=True)
+    assert resumed["checkpoint"] == direct["checkpoint"]
+    assert resumed["windows"] == direct["windows"]
+
+
+def test_coupled_closed_cell_matches_independent_four_state_generator():
+    document = model(end=110, equilibrate=10, seeds=tuple(range(32)))
+    document["lattice"] = {
+        "mode": "explicit", "source": "heterogeneous closed cell",
+        "sites": [
+            {"id": "a", "site_type": "A", "initial": "*"},
+            {"id": "b", "site_type": "B", "initial": "*"},
+        ],
+        "edges": [{"sites": ["a", "b"], "directed": True}],
+    }
+    document["site_types"]["B"] = ["*", "N"]
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 2., "source": "closed cell"},
+        "N(g)": {"initial_amount": 1., "source": "closed cell"},
+    }
+    document["rules"] += [
+        supplied("nitrogen", [role("*", "N", "B")], 3., 1., {"N(g)": -1}),
+        {
+            **supplied(
+                "pair", [role("*", "C"), role("*", "N", "B")], 6., 1.,
+                {"C(g)": -1, "N(g)": -1},
+            ),
+            "orientation": "along",
+        },
+    ]
+    document["chemistry"] = {
+        "source": "analytic composition",
+        "surface": {
+            "*": {"formula": "", "charge": 0},
+            "C": {"formula": "C", "charge": 0},
+            "N": {"formula": "N", "charge": 0},
+        },
+        "reservoirs": {"C(g)": {"formula": "C", "charge": 0}, "N(g)": {"formula": "N", "charge": 0}},
+    }
+    document["production_blocks"] = 4
+    result = run(
+        document,
+        selectivity={
+            "products": {"C(g)": 1., "N(g)": 1.},
+            "basis": "gross_production", "source": "exact four-state flux ratio",
+        },
+        sampling_tolerance={"coverage": .1, "pair_probability": .1, "tof_per_site_s": .2},
+    )
+    # States are empty, C only, N only, both. Rows list the rates out of each state.
+    matrix = np.array([[0., 4., 3., 12.], [1., 0., 0., 3.],
+                       [1., 0., 0., 4.], [1., 1., 1., 0.]])
+    stationary = np.array([1., 4., 3., 12.]) / 20
+    currents = stationary[:, None] * matrix
+    assert currents == pytest.approx(currents.T)
+    production = result["windows"]["production"]
+    assert find_coverage(production, "C")["mean"] == pytest.approx(0.8, abs=.015)
+    assert find_coverage(production, "N", "B")["mean"] == pytest.approx(0.75, abs=.015)
+    pair_flux = next(row for row in production["event_fluxes"] if row["rule_id"] == "pair")
+    for direction in ("forward", "reverse"):
+        measured = pair_flux[f"{direction}_events_per_s"]
+        assert measured["mean"] == pytest.approx(currents[0, 3], abs=.04)
+        assert measured["standard_error"] > 0
+    product, _ = production["selectivity"]["products"]
+    assert product["fraction"] == pytest.approx(1.4 / (1.4 + 1.35), abs=.015)
+    assert product["paired_flux_uncertainty"]["status"] == "bounded"
+    assert production["block_sampling"]["first_last_comparison"]["status"] == "within_tolerance"
+    assert result["chemical_balance"]["status"] == "checked"
+    assert all(
+        item["balance_residual"] == 0
+        for row in result["replicas"] for item in row["inventory_balance"].values()
+    )
+    short = copy.deepcopy(document)
+    short.update(end_time_s=.16, equilibration_s=0., seeds=list(range(128)))
+    competition = {"competition": {"channels": {
+        "pair": {"rule_id": "pair", "direction": "forward"},
+        "singles": [
+            {"rule_id": "adsorb", "direction": "forward"},
+            {"rule_id": "nitrogen", "direction": "forward"},
+        ],
+    }}}
+    response = run(short, diagnostics=competition)
+    stats = response["windows"]["production"]["competition"]
+    first_probability = -math.expm1(-19 * .16)
+    pair, singles = stats["channels"]
+    assert pair["cumulative_incidence"][-1]["probability"] == pytest.approx(
+        12 / 19 * first_probability, abs=.12,
+    )
+    assert singles["cumulative_incidence"][-1]["probability"] == pytest.approx(
+        7 / 19 * first_probability, abs=.12,
+    )
+    assert stats["outcomes"].get("right_censored", 0) > 0
+
+
+def test_inventory_trace_is_bounded_and_bridge_reads_only_complete_closed_exchange():
+    document = model(3, end=400., seeds=(1,))
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 4., "amount_per_activity": 2., "source": "closed cell"},
+    }
+    options = {"inventory_audit": "C(g)", "inventory_event_page": {"seed": 1, "limit": 3}}
+    partial = run(document, budget=5, **options)
+    audit = partial["replicas"][0]["inventory_audit"]
+    assert audit["result"]["status"] == "verified"
+    assert audit["trace"]["event_count"] == 5
+    assert partial["inventory_event_page"]["next_offset"] == 3
+    result = run(document, checkpoint=partial["checkpoint"], detail="compact", **options)
+    row = result["replicas"][0]
+    assert row["inventory_event_count"] > 256
+    assert "inventory_events" not in row
+    assert row["inventory_trace_count"] == 256
+    assert row["inventory_audit"]["result"]["reason"] == "recorded_events_do_not_cover_the_window"
+    assert result["inventory_event_page"]["trace_truncated"]
+
+
+def test_inventory_capacity_can_close_a_release_channel_without_an_event():
+    document = model(end=3., seeds=(1,))
+    document["lattice"]["basis"][0]["initial"] = "C"
+    document["rules"][0]["rate"].update(forward_s_inv=0., reverse_s_inv=.1)
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 0., "capacity": 2., "refill_rate_per_s": 1., "source": "fill"},
+    }
+    document["track_exposure"] = ["adsorb"]
+    during = run(document, stop_time_s=.5, detail="replicas")
+    assert during["replicas"][0]["absorbed_at_s"] is None
+    direct = run(document, detail="replicas", include_checkpoint=True)
+    row = direct["replicas"][0]
+    assert row["absorbed_at_s"] == 1.
+    assert row["inventory"] == {"C(g)": 2.}
+    assert row["events_total"] == 0
+    assert row["inventory_balance"]["C(g)"]["integrated_feed_amount"] == 2.
+    resumed = run(document, checkpoint=during["checkpoint"], include_checkpoint=True)
+    assert resumed["checkpoint"] == direct["checkpoint"]
+
+
+def test_inventory_diffusion_updates_only_local_embeddings_and_size_reports_loading():
+    document = model(48, neighbours=True, seeds=(4, 8), end=1.)
+    document["rules"].append(supplied(
+        "hop", [role("*", "C"), role("C", "*")], 0.7, 0.7,
+    ))
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 24., "capacity": 48., "source": "closed cell"},
+    }
+    local = run(document, rate_update="local", include_checkpoint=True)
+    rebuilt = run(document, rate_update="full", include_checkpoint=True)
+    assert local["checkpoint"] == rebuilt["checkpoint"]
+    assert local["windows"] == rebuilt["windows"]
+    assert all(
+        before["propensity_evaluations_this_call"] * 6 < after["propensity_evaluations_this_call"]
+        for before, after in zip(local["replicas"], rebuilt["replicas"], strict=True)
+    )
+    size_study = {
+        "larger": [{"shape": [96], "seeds": [9, 10]}],
+        "tolerance": {"coverage": .1, "pair_probability": .1, "tof_per_site_s": .2},
+    }
+    stopped = run(document, budget=2, size_study=size_study)
+    inventory = stopped["finite_size"]
+    assert inventory["inventory_comparison_basis"] == "same_cell_total_inventory_and_refill_across_sizes"
+    assert [c["initial_inventory_amount_per_site"]["C(g)"] for c in inventory["cases"]] == [.5, .25]
+    resumed = run(document, checkpoint=stopped["checkpoint"], size_study=size_study)
+    assert resumed["finite_size"] == run(document, size_study=size_study)["finite_size"]
 
 
 def test_native_inventory_feedback_has_explicit_boundary():

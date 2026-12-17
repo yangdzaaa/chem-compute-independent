@@ -401,6 +401,8 @@ def competition_report(
             for name, group in sorted(definition.channels.items())
         ],
     }
+    if any("inventory" in meta for meta in metadata):
+        result["rate_status_basis"] = "directional_rate_coefficient_before_inventory_and_occupancy_gates"
     if definition.condition_on_nonabsorbed_start:
         result["nonabsorbed_start"] = dict(
             excluded_prior_absorptions=already_absorbed,

@@ -123,6 +123,13 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
                     r["absorbed_at_s"] is not None for r in case["replicas"]
                 ),
                 **(
+                    {"initial_inventory_amount_per_site": {
+                        name: spec.initial_amount / case["lattice"]["site_count"]
+                        for name, spec in case_model.inventory.items()
+                    }}
+                    if case_model.inventory else {}
+                ),
+                **(
                     {"production": case["windows"]["production"]}
                     if options.detail != "compact"
                     else {}
@@ -140,6 +147,10 @@ def run_size_study(model: Model, options, checkpoint, run_single, compact):
             for a, b in pairwise(cases)
         ],
     }
+    if model.inventory:
+        result["finite_size"]["inventory_comparison_basis"] = (
+            "same_cell_total_inventory_and_refill_across_sizes"
+        )
     if options.detail == "compact":
         compact(result, options.row_limit, truncate_windows=True, row_offset=options.row_offset)
     return result

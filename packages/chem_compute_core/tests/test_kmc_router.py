@@ -638,7 +638,8 @@ def test_spatial_inventory_skill_mcp_resume_and_native_boundary(tmp_path):
         first = call_mcp_tool(process, tool, args, 3)
         assert first["status"] == "partial", first["caveats"]
         partial = first["required_followups"][0]
-        assert partial["replicas"][0]["inventory_events"][0]["after"]["C(g)"] == 0
+        first_event = partial["replicas"][0]["inventory_events"][0]
+        assert first_event["after"]["C(g)"] == pytest.approx(0.5 * first_event["time_s"])
         handoff["checkpoint"] = partial["checkpoint"]
         handoff["options"]["event_budget"] = 1000
         resumed = call_mcp_tool(process, tool, args, 4)
@@ -656,6 +657,170 @@ def test_spatial_inventory_skill_mcp_resume_and_native_boundary(tmp_path):
         blocked = call_mcp_tool(process, tool, args, 6)
         assert blocked["status"] == "BLOCK"
         assert "lattice_native_inventory_feedback_requires_internal_backend" in blocked["caveats"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_coupled_inventory_skill_staged_recovery_and_bridge_through_stdio(tmp_path):
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_inventory")
+    handoff = args["task"]["handoff"]
+    document = handoff["document"]
+    document["inventory"]["feed"] = {
+        "initial_amount": 0, "source": "synthetic staged feed", "refill_stages": [
+            {"end_time_s": .5, "refill_rate_per_s": 0},
+            {"end_time_s": 4, "refill_rate_per_s": 2},
+        ],
+    }
+    document["rules"][0]["rate"]["reservoir_change"]["feed"] = -1
+    handoff["options"].update(
+        stop_time_s=.5, detail="compact", inventory_event_page={"seed": 1, "limit": 2},
+    )
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+
+    def discover(process):
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        full = call_mcp_tool(
+            process, "chem_compute_list_tools",
+            {"server": "chem-compute", "tool": tool, "detail": "full"}, 2,
+        )
+        assert full["tools"][0]["inputSchema"]["required"] == ["task"]
+        schema_args = {"task": {"task_family": "microkinetics", "schema": "lattice_kmc"}}
+        schema = call_mcp_tool(process, tool, schema_args, 3)["schema"]
+        assert "refill_stages" in schema["document"]["$defs"]["InventorySpec"]["properties"]
+        assert "inventory_event_page" in schema["options"]["properties"]
+
+    first = start_mcp_server("compute", env_overrides=env)
+    try:
+        discover(first)
+        result = call_mcp_tool(first, tool, args, 4)["required_followups"][0]
+        checkpoint = result["checkpoint"]
+        assert checkpoint["contract_version"].endswith(".v5")
+        assert result["inventory_event_page"]["events"] == []
+        assert all(row["absorbed_at_s"] is None for row in result["replicas"])
+    finally:
+        first.terminate()
+        first.wait(timeout=10)
+
+    second = start_mcp_server("compute", env_overrides=env)
+    try:
+        discover(second)
+        handoff["options"].pop("stop_time_s")
+        handoff["options"].update(event_budget=1000, inventory_audit="C(g)")
+        handoff["checkpoint"] = deepcopy(checkpoint)
+        handoff["checkpoint"]["replicas"][0]["inventory"]["feed"] = .25
+        blocked = call_mcp_tool(second, tool, args, 4)
+        assert blocked["status"] == "BLOCK"
+        assert "lattice_checkpoint_integrity_mismatch" in blocked["caveats"]
+        handoff["checkpoint"] = checkpoint
+        resumed = call_mcp_tool(second, tool, args, 5)["required_followups"][0]
+        events = resumed["inventory_event_page"]["events"]
+        assert events[0]["time_s"] >= 1
+        assert events[0]["net_exchange"] == {"C(g)": -1, "feed": -1}
+        for name, before in events[0]["before"].items():
+            assert events[0]["after"][name] == pytest.approx(before - 1)
+        assert events[0]["rate_per_assignment_s_inv"] == pytest.approx(
+            8 * math.prod(events[0]["before"].values())
+        )
+        assert resumed["replicas"][0]["inventory_audit"]["status"] == "unknown"
+        assert "inventory_events" not in resumed["replicas"][0]
+        del handoff["checkpoint"]
+        direct = call_mcp_tool(second, tool, args, 6)["required_followups"][0]
+        assert resumed["checkpoint"] == direct["checkpoint"]
+        assert resumed["windows"] == direct["windows"]
+        handoff["checkpoint"] = resumed["checkpoint"]
+        handoff["options"]["inventory_event_page"]["offset"] = resumed["inventory_event_page"]["next_offset"]
+        later = call_mcp_tool(second, tool, args, 7)["required_followups"][0]
+        assert later["inventory_event_page"]["events"][0]["index"] == 2
+        assert all(row["events_this_call"] == 0 for row in later["replicas"])
+
+        del handoff["checkpoint"]
+        del document["inventory"]["feed"]
+        del document["rules"][0]["rate"]["reservoir_change"]["feed"]
+        document["inventory"]["C(g)"]["refill_rate_per_s"] = 0
+        document["rules"][0]["rate"]["reverse_s_inv"] = 2
+        document["rules"].pop()
+        closed = call_mcp_tool(second, tool, args, 8)["required_followups"][0]
+        audit = closed["replicas"][0]["inventory_audit"]
+        assert audit["result"]["status"] == "verified"
+        bridge = {"task": {
+            "task_family": "bridge_batch", "batch_ref": "inventory-audit",
+            "project_id": "controlled-interface", "source_ref": "closed inventory",
+            "changes_only": True, "snapshot_page": {"inventory_audit": audit["trace"]},
+        }}
+        query = deepcopy(bridge)
+        query["task"]["snapshot_page"]["inventory_audit"] = {"schema": True}
+        assert "events" in call_mcp_tool(second, tool, query, 9)["schema"]["properties"]
+        reread = call_mcp_tool(second, tool, bridge, 10)
+        assert reread == audit["result"]
+    finally:
+        second.terminate()
+        second.wait(timeout=10)
+
+
+def test_inventory_activity_replaces_mkm_activity_across_potential_and_refill_switches(tmp_path):
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_potential_protocol")
+    handoff = args["task"]["handoff"]
+    document = handoff["document"]
+    binding = document["network"]
+    species = binding["document"]["species"]
+    species["C"]["formula"] = "CN"
+    species["N(g)"] = species["C(g)"] | {"formula": "N", "activity": .03}
+    binding["document"]["steps"][0]["reactants"]["N(g)"] = 1
+    for stage in binding["potential_protocol"]["stages"]:
+        stage.pop("reservoir_activities", None)
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 0, "capacity": 2, "source": "synthetic staged carbon",
+                 "refill_stages": [{"end_time_s": .5, "refill_rate_per_s": 0},
+                                   {"end_time_s": 2.5, "refill_rate_per_s": 2}]},
+        "N(g)": {"initial_amount": 2, "amount_per_activity": 2, "source": "synthetic nitrogen"},
+    }
+    handoff["options"]["inventory_event_page"] = {"seed": 1, "limit": 1}
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    process = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        details = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "chem-compute", "tool": tool, "detail": "full",
+        }, 2)
+        assert details["tools"][0]["inputSchema"]["required"] == ["task"]
+        schema = call_mcp_tool(process, tool, {
+            "task": {"task_family": "microkinetics", "schema": "lattice_kmc"},
+        }, 3)["schema"]
+        assert "amount_per_activity" in schema["document"]["$defs"]["InventorySpec"]["properties"]
+        first = call_mcp_tool(process, tool, args, 4)["required_followups"][0]
+        assert all(row["events_total"] == 0 for row in first["replicas"])
+        handoff["checkpoint"] = first["checkpoint"]
+        handoff["options"].pop("stop_time_s")
+        stages = binding["potential_protocol"]["stages"]
+        stages[1]["reservoir_activities"] = {"C(g)": .4}
+        invalid = call_mcp_tool(process, tool, args, 5)
+        assert "lattice_potential_stage_overrides_finite_inventory_activity:1" in invalid["caveats"]
+        stages[1].pop("reservoir_activities")
+        runs = call_mcp_tool(process, tool, args, 6)
+        assert runs["status"] == "ok", runs["caveats"]
+        resumed = runs["required_followups"][0]
+        event, = resumed["inventory_event_page"]["events"]
+        assert event["time_s"] >= 1
+        stage_index = 1 if event["time_s"] < 1.5 else 2
+        barrier = (.76, .74, .72)[stage_index]
+        thermal_energy = 8.617333262145e-5 * 300
+        prefactor = 1.380649e-23 * 300 / 6.62607015e-34
+        unit_rate = prefactor * math.exp(-barrier / thermal_energy)
+        assert event["rate_per_assignment_s_inv"] == pytest.approx(
+            unit_rate * event["before"]["C(g)"] * event["before"]["N(g)"] / 2,
+        )
+        assert resumed["chemical_balance"]["status"] == "checked"
+        original = resumed["rates"][0]["provenance"]["replaced_reference_activities"]
+        assert original == {"C(g)": 0, "N(g)": .03}
+        del handoff["checkpoint"]
+        direct = call_mcp_tool(process, tool, args, 7)["required_followups"][0]
+        assert resumed["checkpoint"] == direct["checkpoint"]
+        assert resumed["windows"] == direct["windows"]
     finally:
         process.terminate()
         process.wait(timeout=10)

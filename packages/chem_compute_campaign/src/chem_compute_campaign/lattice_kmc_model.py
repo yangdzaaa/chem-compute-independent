@@ -184,16 +184,30 @@ class Chemistry(Input):
     reservoirs: dict[Name, Composition]
 
 
+class RefillStage(Input):
+    end_time_s: Positive
+    refill_rate_per_s: float = Field(ge=0)
+
+
 class InventorySpec(Input):
     initial_amount: float = Field(ge=0)
     capacity: Positive | None = None
     refill_rate_per_s: float = Field(ge=0, default=0.0)
+    amount_per_activity: Positive = Field(
+        default=1.0, description="Amount per simulated cell for one unit of dimensionless activity.",
+    )
+    refill_stages: list[RefillStage] = Field(
+        default_factory=list, max_length=32,
+        description="Absolute end times in s. If supplied, stages replace the constant refill rate.",
+    )
     source: Name
 
     @model_validator(mode="after")
     def validate_capacity(self):
         if self.capacity is not None and self.initial_amount > self.capacity:
             raise ValueError("lattice_inventory_initial_exceeds_capacity")
+        if self.refill_stages and self.refill_rate_per_s:
+            raise ValueError("lattice_inventory_refill_stages_replace_constant")
         return self
 
 
@@ -427,11 +441,16 @@ def _rates(model: Model) -> list[Rate]:
             for n in sorted(activities)
             if row["products"].get(n, 0) != row["reactants"].get(n, 0)
         }
+        external_activities = {
+            name: value for name, value in activities.items() if name not in model.inventory
+        }
         kf = _fold_activity(
-            row["forward_s_inv"], rate.factor_per_assignment, row["reactants"], activities, rate.ts
+            row["forward_s_inv"], rate.factor_per_assignment, row["reactants"],
+            external_activities, rate.ts,
         )
         kr = _fold_activity(
-            row["reverse_s_inv"], rate.factor_per_assignment, row["products"], activities, rate.ts
+            row["reverse_s_inv"], rate.factor_per_assignment, row["products"],
+            external_activities, rate.ts,
         )
         provenance = {
             **rate.model_dump(),
@@ -444,11 +463,15 @@ def _rates(model: Model) -> list[Rate]:
                 for direction, side in (("forward", "reactants"), ("reverse", "products"))
             },
             "reservoir_activities": {
-                n: activities[n]
+                n: external_activities.get(n, 1.0)
                 for n in sorted(row["reactants"].keys() | row["products"].keys())
                 if n in activities
             },
         }
+        finite = model.inventory.keys() & (row["reactants"].keys() | row["products"].keys())
+        if finite:
+            provenance["rate_basis"] = "unit_finite_activity_times_external_activities_and_assignment_factor"
+            provenance["replaced_reference_activities"] = {n: activities[n] for n in sorted(finite)}
         if potential_context is not None:
             provenance["potential_response"] = potential_context
         rates.append(Rate(kf, kr, change, provenance))

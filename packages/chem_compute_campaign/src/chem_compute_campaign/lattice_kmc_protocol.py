@@ -160,6 +160,8 @@ def compile_staged_rates(model, reference, interactions):
         raise ValueError("lattice_potential_protocol_end_times_must_cover_trajectory")
     rates_by_stage = [reference]
     for index, stage in enumerate(protocol.stages[1:], 1):
+        if model.inventory.keys() & stage.reservoir_activities.keys():
+            raise ValueError(f"lattice_potential_stage_overrides_finite_inventory_activity:{index}")
         local_grid = response.model_copy(update={"potential_v": stage.potential_v})
         try:
             network = _with_activities(binding.document, stage.reservoir_activities, reference)
