@@ -126,6 +126,76 @@ def test_shared_allocation_and_traceable_costs():
     assert matrix(tasks=rows, efficiency={})["reason"] == "intervention_event_identity_mismatch"
 
 
+def test_c_valid_and_p_first_are_explicit_right_censored_metrics():
+    from test_bridge_replay import matrix
+
+    rows = [
+        dict(
+            system_id="a",
+            attempt=1,
+            state="FAILED",
+            submitted=True,
+            scheduler_accepted=True,
+            accepted=False,
+            dft_core_hours=1,
+        ),
+        dict(
+            system_id="a",
+            attempt=2,
+            state="COMPLETED",
+            submitted=True,
+            scheduler_accepted=True,
+            accepted=True,
+            result_id="ra",
+            dft_core_hours=2,
+        ),
+        dict(
+            system_id="b",
+            attempt=1,
+            state="RUNNING",
+            submitted=True,
+            scheduler_accepted=True,
+            observed_s=10,
+            dft_core_hours=1,
+        ),
+        dict(
+            system_id="c",
+            attempt=1,
+            state="COMPLETED",
+            submitted=True,
+            scheduler_accepted=True,
+            accepted=True,
+            dft_core_hours=2,
+        ),
+    ]
+    report = matrix(tasks=rows, efficiency={"closed": False})["efficiency"]
+    assert report["C_valid"] == {
+        "value": 1,
+        "lower": 1,
+        "upper": None,
+        "denominator": 3,
+        "rate_bounds": [1 / 3, None],
+        "resolved": False,
+    }
+    assert report["P_first"]["yes"] == 1
+    assert report["P_first"]["denominator"] == 3
+    assert report["P_first"]["pending"] == 1
+    assert report["P_first"]["bounds"] == [1 / 3, 2 / 3]
+    rows[2].update(state="COMPLETED", accepted=False, result_id=None)
+    closed = matrix(tasks=rows, efficiency={"closed": True})["efficiency"]
+    assert closed["C_valid"] == {
+        "value": 1,
+        "lower": 1,
+        "upper": 2,
+        "denominator": 3,
+        "rate_bounds": [1 / 3, 2 / 3],
+        "resolved": False,
+    }
+    assert closed["P_first"]["final_rate"] == 1 / 3
+    assert closed["P_first"]["resolved"] is True
+    assert closed["report_boundary"]["scientific_claim_release"] is False
+
+
 def test_same_window_three_arm_comparison():
     from test_bridge_replay import matrix
 
