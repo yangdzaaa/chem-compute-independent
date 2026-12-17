@@ -18,7 +18,9 @@ from .family_evidence import (
 )
 
 _RESULT_AFTER_END = re.compile(
-    r"(?im)^[ \t]*(?:Normal termination of Gaussian|SCF Done:|(?:Standard|Input) orientation:)",
+    r"(?im)^[ \t]*(?:Normal termination of Gaussian|SCF Done:|(?:Standard|Input) orientation:|"
+    r"Frequencies[ \t]+--|Optimization completed\.|Thermal correction to (?:Gibbs Free Energy|Enthalpy)|"
+    r"Sum of electronic and thermal (?:Free Energies|Enthalpies))",
 )
 
 
@@ -107,7 +109,7 @@ def endpoint_record(segment, role, *, family_evidence=None):
         r"Error termination|Optimization stopped|Convergence failure", segment, re.I
     ):
         raise ValueError(role + "_gaussian_termination_invalid")
-    if role in ("forward", "reverse") and any(
+    if role != "observation" and any(
         pattern.search(segment, termination.end())
         for pattern in (IRC_STEP, IRC_POINT, IRC_COMPLETION, _RESULT_AFTER_END)
     ):
@@ -224,10 +226,20 @@ def endpoint_record(segment, role, *, family_evidence=None):
             freeenergy=one(r"Sum of electronic and thermal Free Energies\s*=\s*([-\d.D+E]+)"),
         )
         enthalpies = re.findall(rf"(?im)^[ \t]*Sum of electronic and thermal Enthalpies\s*=\s*({NUMBER})[ \t\r]*$", segment)
+        enthalpy_corrections = re.findall(
+            rf"(?im)^[ \t]*Thermal correction to Enthalpy[ \t]*=[ \t]*({NUMBER})[ \t\r]*$", segment,
+        )
         if len(enthalpies) == 1:
             record["enthalpy"] = float(re.sub(r"[dD]", "E", enthalpies[0]))
         elif len(enthalpies) > 1:
             record["enthalpy_reason"] = "ambiguous_printed_enthalpy"
+        if len(enthalpy_corrections) == 1:
+            record["printed_enthalpy_correction_hartree"] = float(
+                re.sub(r"[dD]", "E", enthalpy_corrections[0]),
+            )
+        elif len(enthalpy_corrections) > 1:
+            record.pop("enthalpy", None)
+            record["enthalpy_reason"] = "ambiguous_printed_enthalpy_correction"
         energies = re.findall(r"SCF Done:\s+E\([^)]+\)\s*=\s*([-\d.D+E]+)", segment)
         if record.get("energy_scope") == "oniom":
             total = evidence["oniom_extrapolated_energy_hartree"]

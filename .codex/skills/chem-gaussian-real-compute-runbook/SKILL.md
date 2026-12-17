@@ -272,6 +272,12 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 可用 `solvation_model` 明确核对 `SMD` 等溶剂模型，组合单点沿用同一声明。若提供同位素清单，质子交换项要求两侧清单齐全，氘或氚的储库暂不可用。
 
+打印焓修正时，`printed_enthalpy_correction_hartree` 应等于打印总焓减同段电子能。若不符，`enthalpy_reason` 给出冲突，动力学交接中的焓证据留空，已核对的 G 可继续使用。核对频率段和电子能后重试。下例的独立极小值需带相同级别、温度和压力的完整频率证据。
+
+```json mcp=visualization_molecular_analysis case=thermal_reference
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","parameters":{"cases":[{"id":"ambient","engine":"gaussian","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1M","include_enthalpy_evidence":true,"species":{"reactant":{"atomnos":[6,8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"reactant.out","degeneracy":1}]},"product":{"atomnos":[6,8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"product.out","degeneracy":1}]}},"reactions":[{"label":"transfer","reactants":{"reactant":1},"products":{"product":1}}]}}]}}}
+```
+
 如需检验 IRC 初始方向，设置 `irc_min_abs_mode_overlap` 并读取 `irc_mode_alignment`。该检查使用同一频率段的虚频位移，比较正反向初始两帧的原子间距变化。两向应当符号相反且分别达到阈值。无可配对的位移表、初始帧或一阶距离变化时，该项会阻断。
 
 可将保存的自由能报告用于 `spectra_batch` 的构象加权。成员需覆盖同一完整物种集合，逐项核对计算输出 SHA-256 与段号，使用同一显式网格。下例的报告摘要由 `reaction_free_energies` 保存回执填入。`detail="compact"` 保留加权曲线和成员谱线，单条展宽曲线可另用 `full` 回查。重跑时，未变更的展宽结果可以复用。

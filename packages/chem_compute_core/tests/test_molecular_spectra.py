@@ -1234,7 +1234,7 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
     import hashlib
     import math
 
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
     from openpyxl import load_workbook
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
@@ -1247,10 +1247,15 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
     parameters["include_enthalpy_evidence"] = True
     for name, enthalpy in (("reactant", -112.43), ("second", -112.42), ("product", -112.41), ("ts", -112.38)):
         path = project / f"{name}.out"
+        correction = enthalpy + 112.5
         marker, line = (
-            ("Normal termination", f"Sum of electronic and thermal Enthalpies= {enthalpy}\n")
+            ("Normal termination", f"Thermal correction to Enthalpy= {correction:.6f}\n"
+             f"Sum of electronic and thermal Enthalpies= {enthalpy}\n")
             if engine == "gaussian"
-            else ("****ORCA TERMINATED", f"Total Enthalpy ... {enthalpy} Eh\n")
+            else ("****ORCA TERMINATED", "Electronic energy ... -112.5 Eh\n"
+                  f"Total thermal energy {enthalpy - 0.001:.8f} Eh\n"
+                  "Thermal Enthalpy correction ... 0.00100000 Eh\n"
+                  f"Total Enthalpy ... {enthalpy} Eh\n")
         )
         path.write_text(path.read_text().replace(marker, line + marker))
 
@@ -1267,12 +1272,15 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
             "detail": "full", "selections": {"visualization": [tool], "chem-compute": [campaign]},
         }, 3)["tools"]
         schemas = {item["canonical_name"]: item["inputSchema"] for item in definitions}
-        args = dict(
-            project_root=str(project), operation="reaction_free_energies", parameters={
-                "cases": [dict(id="ambient", engine=engine, parameters=parameters,
-                               cycles=[dict(terms={"transfer": 1, "reverse": 1})])],
-            },
+        request = skill_example("chem-gaussian-real-compute-runbook", tool, case="thermal_reference")
+        args = request["arguments"]
+        args["project_root"] = str(project)
+        case = args["parameters"]["cases"][0]
+        case.update(engine=engine, cycles=[dict(terms={"transfer": 1, "reverse": 1})])
+        case["parameters"].update(
+            species=parameters["species"], reactions=parameters["reactions"],
         )
+        parameters = case["parameters"]
         validate(args, schemas[tool])
 
         def cycle(number):
@@ -1286,6 +1294,7 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
         assert run["closures"][0]["residual_h_kj_mol"] == pytest.approx(0)
         assert run["closures"][0]["residual_s_j_mol_k"] == pytest.approx(0)
         assert run["enthalpy_evidence_status"] == "complete"
+        assert run["conformers"][0]["printed_enthalpy_correction_hartree"] == pytest.approx(0.07)
         handoff = dict(molecular=report, case_id="ambient", time_s=0.25,
                        initial=dict(reactant=1, product=0), enthalpy_evidence=run["enthalpy_evidence"])
         args_bridge = dict(task=dict(task_id="cycle", task_family="microkinetics", gate_status="PASS", handoff=handoff))
@@ -1364,6 +1373,34 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
         assert separate["comparisons"][0]["reason"] == "incompatible_ensemble_models"
         member.pop("rotor")
         assert cycle(13)["comparisons"][0]["status"] == "compared"
+        original = product.read_text()
+        old, new = (
+            ("Enthalpy= 0.090000", "Enthalpy= 0.091000")
+            if engine == "gaussian" else ("correction ... 0.00100000 Eh", "correction ... 0.00200000 Eh")
+        )
+        product.write_text(original.replace(old, new))
+        incomplete_enthalpy = cycle(14)["runs"][0]
+        assert incomplete_enthalpy["status"] == "complete"
+        row = next(row for row in incomplete_enthalpy["conformers"] if row["species"] == "product")
+        assert row["enthalpy_reason"] == "printed_enthalpy_correction_mismatch"
+        assert incomplete_enthalpy["reactions"][0]["delta_h_kj_mol"] is None
+        assert incomplete_enthalpy["reactions"][0]["delta_g_kj_mol"] == run["reactions"][0]["delta_g_kj_mol"]
+        if engine == "orca":
+            modified = original.replace("Electronic energy ... -112.5", "Electronic energy ... -112.4")
+            product.write_text(modified)
+            conflict = cycle(15)["runs"][0]
+            assert "orca_thermal_electronic_reference_mismatch" in {row.get("reason") for row in conflict["conformers"]}
+            modified = original.replace(
+                "****ORCA TERMINATED",
+                "Vibrational entropy computed according to the QRRHO of S. Grimme\n****ORCA TERMINATED",
+            )
+            product.write_text(modified)
+            parameters["qh_cutoff_cm1"] = 150
+            corrected = cycle(16)["runs"][0]
+            assert "already_quasi_rrho" in {row.get("reason") for row in corrected["conformers"]}
+            parameters.pop("qh_cutoff_cm1")
+        product.write_text(original)
+        assert cycle(17)["runs"][0]["enthalpy_evidence_status"] == "complete"
     finally:
         process.terminate()
         process.wait(timeout=10)
