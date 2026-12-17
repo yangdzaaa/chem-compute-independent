@@ -73,9 +73,9 @@ Pass that NEB receipt in `plan_relabel.neb_paths`. `neb_candidates` identifies e
 }
 ```
 
-For a registered MACE, SevenNet, NequIP or Allegro ASE model, use the registered `model` form below in either `dynamics` or `neb`. Keep the exact catalog weight digest. For a deployed NequIP/Allegro calculator also give `species_to_type_name`, `energy_units_to_eV` and `length_units_to_A=1.0` unless registered. The worker keeps the model loaded in its registered Python for the whole segment. It reports actual and requested device, observed CPU fallback operators, timings, and model and runtime identity. A different device, precision or thread setting has a different checkpoint identity. The geometric floor is a collision guard. Calibrated applicability needs independent labels.
+For a registered MACE, SevenNet, NequIP or Allegro ASE model, use the registered `model` form below in `dynamics`, `relax` or `neb`. Keep the exact catalog weight digest. For a deployed NequIP/Allegro calculator also give `species_to_type_name`, `energy_units_to_eV` and `length_units_to_A=1.0` unless registered. The worker keeps the model loaded in its registered Python for the whole segment. It reports actual and requested device, observed CPU fallback operators, timings, and model and runtime identity. A different device, precision or thread setting has a different checkpoint identity. The geometric floor is a collision guard. Calibrated applicability needs independent labels.
 
-MD uses fixed-cell NVE or Langevin NVT. `record_stress=true` requests the native tensile-positive Cauchy tensor in eV/Å³, without the ideal-gas term. Missing stress blocks the segment. Pressure control and variable-cell bands require a different method. The existing variable-cell `relax` route explicitly requires a stress-trained fitted artifact. Use a new run when changing the ensemble or initial structure. If strict MPS reports an unsupported operator, either request `mps_fallback=true` for a fresh run or select CPU. An NVT short-segment restart reproduces the random stream and accepted momenta within the same binding.
+MD uses fixed-cell NVE or Langevin NVT. `record_stress=true` requests the native tensile-positive Cauchy tensor in eV/Å³, without the ideal-gas term. Missing stress blocks the segment. Registered MACE, SevenNet, NequIP and Allegro models also support bounded ASE `relax` with fixed cells, and variable-cell `relax` when the model returns stress and the input remains inside the geometric support checks. A force-only model returns a recoverable stress error, so the request can be corrected without pretending that variable-cell dynamics is supported. Use a new run when changing the ensemble or initial structure. If strict MPS reports an unsupported operator, request `mps_fallback=true` for a fresh run or select CPU. An NVT short-segment restart reproduces the random stream and accepted momenta within the same binding.
 
 ```json mcp=ml_train_mlp case=registered_mlp_nvt
 {
@@ -111,6 +111,35 @@ MD uses fixed-cell NVE or Langevin NVT. `record_stress=true` requests the native
       "max_active_force_ev_per_angstrom": 50,
       "max_step_displacement_angstrom": 0.03,
       "max_temperature_k": 500
+    }
+  }
+}
+```
+
+```json mcp=ml_train_mlp case=registered_mlp_variable_relax
+{
+  "request": {
+    "operation": "relax",
+    "model": {
+      "weight_ref": "mace/mpa-existing",
+      "expected_weight_sha256": "<registered SHA-256>",
+      "device": "cpu",
+      "dtype": "float32",
+      "threads": 1,
+      "min_distance_angstrom": 1.2
+    },
+    "settings": {
+      "geometry": {
+        "species": ["Si", "Si"],
+        "positions_angstrom": [[0, 0, 0], [2.38, 0.13, 0.06]],
+        "cell_angstrom": [[9, 0, 0], [0, 9, 0], [0, 0, 9]],
+        "pbc": [true, true, true]
+      },
+      "cell_mode": "variable",
+      "steps": 1,
+      "fmax_ev_per_angstrom": 1,
+      "max_step_angstrom": 0.03,
+      "stress_fmax_ev_per_angstrom3": 5
     }
   }
 }
