@@ -417,6 +417,8 @@ def test_optical_window_skill_example_stdio(tmp_path):
             return reply["result"]
 
         record = run(4)["records"][0]
+        assert record["convergence_status"] == {"electronic": "not_assessed", "ionic": "not_assessed"}
+        assert record["scientific_qualification"] == "not_established"
         assert record["photon_ev"] == [.6]
         assert record["epsilon_imag"] == pytest.approx([1.2])
         assert record["longitudinal_loss"] == pytest.approx([1.2 / (1 + 1.2**2)])
@@ -579,6 +581,8 @@ def test_static_response_skill_example_stdio(tmp_path):
 
         record = run(4)["records"][0]
         assert record["calculation_1based"] == 2
+        assert record["convergence_status"] == {"electronic": "not_assessed", "ionic": "not_assessed"}
+        assert record["scientific_qualification"] == "not_established"
         assert record["vasp_version"] == "6.3.2"
         assert record["method_evidence"]["effective_flags"] == {"LEPSILON": True, "IBRION": 8, "LRPA": False}
         assert record["dielectric"]["ion_clamped"]["tensor"][2][2] == 6
@@ -646,6 +650,8 @@ def test_piezoelectric_skill_example_stdio(tmp_path):
 
         valid = run(4, table)["records"][0]
         assert valid["piezoelectric"]["ion_clamped"][0] == [1, 2, 3, 4, 5, 6]
+        assert valid["convergence_status"] == {"electronic": "not_assessed", "ionic": "not_assessed"}
+        assert valid["scientific_qualification"] == "not_established"
         assert valid["piezoelectric"]["ionic"][0][-1] == 1
         partial = run(5, table.rsplit("\nz ", 1)[0])
         assert partial["status"] == "partial"
@@ -673,6 +679,9 @@ def test_boltzwann_skill_example_stdio(tmp_path):
         reference["source_sha256"] = hashlib.sha256(data).hexdigest()
 
     bind(sample, """| Relaxation Time (fs) : 10 |
+  k-grid used for band interpolation in BoltzWann: 20x30x40
+  > NOTE! Using the 2D version for the Seebeck coefficient,
+  >       where the non-periodic direction is z.
 | Minimum Value of Chemical Potential (eV) : 1 |
 | Maximum Value of Chemical Potential (eV) : 1.3 |
 | Step size for Chemical Potential (eV) : .2 |
@@ -710,6 +719,11 @@ Transport properties calculated.
         assert good["transport"]["conductivity"]["values"][1] == [7, 8, 9, 10, 11, 12]
         assert good["relaxation_time_fs"] == 10
         assert good["completion_reported"]
+        assert good["interpolated_k_grid_as_reported"] == [20, 30, 40]
+        assert good["two_dimensional_nonperiodic_axis_as_reported"] == "z"
+        assert good["periodicity_mode"] == "two_dimensional_axis_printed"
+        assert good["convergence_status"] == "not_assessed"
+        assert good["scientific_qualification"] == "not_established"
         assert good["electrons_per_state_as_reported"] == 2
         assert good["same_seed_names"] and not good["same_run_verified"]
         assert good["carrier_concentration"] is None
@@ -742,6 +756,34 @@ Transport properties calculated.
         assert run(9)["records"][0]["table_rows"] == 4
         bind(sample, original_log)
         assert run(10)["records"][0] == good
+        second_server = start_mcp_server("compute", env_overrides=env)
+        try:
+            initialize_mcp(second_server)
+            assert "electronic-post" in call_mcp_tool(
+                second_server, "chem_compute_list_servers", {"compact": True}, 2,
+            )["servers"]
+            call_mcp_tool(second_server, "chem_compute_list_tools", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+            }, 3)
+
+            def run_second(index):
+                return call_mcp_tool(second_server, "chem_compute_call_tool", {
+                    "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+                }, index)["result"]
+
+            warm = run_second(4)
+            assert warm["disk_hits"] == 1 and warm["records"][0] == good
+            changed_rows = rows.replace("1 300 1 2 3 4 5 6", "1 300 91 2 3 4 5 6")
+            bind(tables["conductivity"], sigma + changed_rows)
+            changed = run_second(5)
+            assert changed["disk_hits"] == 3
+            assert changed["records"][0]["transport"]["conductivity"]["values"][0][0] == 91
+            assert changed["records"][0]["transport"]["seebeck"] == good["transport"]["seebeck"]
+            bind(tables["conductivity"], sigma + rows)
+            assert run_second(6)["records"][0] == good
+        finally:
+            second_server.kill()
+            second_server.wait()
         (tmp_path / "renamed.wpout").write_text(original_log)
         sample["path"] = "renamed.wpout"
         assert not run(11)["records"][0]["same_seed_names"]
@@ -770,6 +812,9 @@ def test_boltzwann_selective_cache_and_concurrent_recovery(tmp_path, monkeypatch
         return {"id": name, "path": name, "source_sha256": sha256(path.read_bytes()).hexdigest()}
 
     sample = bind("Si.wpout", """| Relaxation Time (fs) : 10 |
+  k-grid used for band interpolation in BoltzWann: 14x14x14
+  > NOTE! Using the 2D version for the Seebeck coefficient,
+  >       where the non-periodic direction is y.
 | Minimum Value of Chemical Potential (eV) : 1 |
 | Maximum Value of Chemical Potential (eV) : 1 |
 | Step size for Chemical Potential (eV) : .2 |
@@ -781,6 +826,11 @@ Transport properties calculated.
 """)
     sample["kind"] = "boltzwann"
     sample["transport_tables"] = {}
+    previous_log_cache = ["boltzwann_log.v2", sample["source_sha256"], ".wpout"]
+    cache.get(previous_log_cache, lambda: json.dumps({"tau_fs_precise": 10, "mu_min": 1, "mu_max": 1,
+                                                       "mu_step": .2, "temperature_min": 300,
+                                                       "temperature_max": 300, "temperature_step": 50,
+                                                       "completed": True}))
     for quantity, (prefix, axes, _) in electronic_transport._TABLES.items():
         text = "# Mu(eV) Temp(K) " + " ".join(f"{prefix}_{axis}" for axis in axes) + "\n"
         text += "1 300 " + " ".join(str(i) for i in range(len(axes))) + "\n"
@@ -801,6 +851,8 @@ Transport properties calculated.
     with ThreadPoolExecutor(max_workers=2) as pool:
         one, two = list(pool.map(run, range(2)))
     assert one["records"] == two["records"]
+    assert one["records"][0]["interpolated_k_grid_as_reported"] == [14, 14, 14]
+    assert one["records"][0]["two_dimensional_nonperiodic_axis_as_reported"] == "y"
     assert sorted(counts) == sorted(electronic_transport._TABLES)
     counts.clear()
     assert run()["records"] == one["records"] and counts == []
@@ -821,6 +873,77 @@ Transport properties calculated.
     assert not recovered["records"][0]["same_seed_names"]
     assert recovered["records"][0]["transport"] == changed["records"][0]["transport"]
     assert all(json.loads(path.read_text()) for path in cache.directory.glob("*.json"))
+
+
+def test_boltzwann_long_grid_shift_is_rejected_through_mcp(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="boltzwann_tables")
+    args["workdir"] = str(tmp_path)
+    args["analysis_batch"].pop("persistent_cache", None)
+    sample = args["analysis_batch"]["samples"][0]
+    controls = """| Relaxation Time (fs) : 10 |
+| Minimum Value of Chemical Potential (eV) : 0 |
+| Maximum Value of Chemical Potential (eV) : 1001 |
+| Step size for Chemical Potential (eV) : 1 |
+| Minimum Value of Temperature (K) : 300 |
+| Maximum Value of Temperature (K) : 300 |
+| Step size for Temperature (K) : 50 |
+Number of electrons per state: 2
+Transport properties calculated.
+"""
+
+    def write(reference, content):
+        data = content.encode()
+        (tmp_path / reference["path"]).write_bytes(data)
+        reference["source_sha256"] = hashlib.sha256(data).hexdigest()
+
+    write(sample, controls)
+    for quantity, (prefix, axes, _) in {
+        "conductivity": ("ElCond", ("xx", "xy", "yy", "xz", "yz", "zz"), ""),
+        "seebeck": ("Seebeck", ("xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"), ""),
+        "heat_current_coefficient": ("Kappa", ("xx", "xy", "yy", "xz", "yz", "zz"), ""),
+    }.items():
+        reference = sample["transport_tables"][quantity]
+        header = "# Mu(eV) Temp(K) " + " ".join(f"{prefix}_{axis}" for axis in axes) + "\n"
+        zeros = " ".join("0" for _ in axes)
+        rows = [f"{mu} 300 {zeros}" for mu in range(1002)]
+        write(reference, header + "\n".join(rows) + "\n")
+
+    server = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)
+
+        def run(index):
+            return call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)["result"]
+
+        accepted = run(4)
+        assert accepted["status"] == "ok", accepted["errors"]
+        assert accepted["records"][0]["table_rows"] == 1002
+        reference = sample["transport_tables"]["conductivity"]
+        content = (tmp_path / reference["path"]).read_text()
+        rows = content.splitlines()
+        rows[1001] = rows[1001].replace("1000 300", "1000.1 300")
+        write(reference, "\n".join(rows) + "\n")
+        rejected = run(5)
+        assert rejected["status"] == "partial"
+        assert rejected["records"][0]["issues"]["conductivity"] == "boltzwann_grid_incomplete_or_inconsistent"
+        write(reference, content)
+        recovered = run(6)
+        assert recovered["records"][0] == accepted["records"][0]
+    finally:
+        server.kill()
+        server.wait()
 
 
 def test_many_body_input_skill_example_stdio(tmp_path):
@@ -1014,10 +1137,14 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
             ]
             bse_record, gw_record = result["records"]
             assert bse_record["lowest_reported_transition_ev"] == 3.0
+            assert bse_record["convergence_status"] == {"electronic": "not_assessed", "optical_basis": "not_assessed"}
+            assert bse_record["scientific_qualification"] == "not_established"
             assert bse_record["energy_reference"] == "excitation_energy"
             assert bse_record["vasp_version"] == "6.4.3"
             assert bse_record["method_evidence"]["effective_parameters_as_stored"]["NBANDSO"] == "4"
             assert bse_record["optical_gap_ev"] is None
+            assert gw_record["convergence_status"] == {"electronic": "not_assessed", "qp_coverage": "not_assessed"}
+            assert gw_record["scientific_qualification"] == "not_established"
             assert gw_record["parsed_blocks"] == 2 and not gw_record["coverage_verified"]
             assert gw_record["method_evidence"] == {"algorithm": "EVGW0", "family": "gw", "iteration": 1}
             if detail:

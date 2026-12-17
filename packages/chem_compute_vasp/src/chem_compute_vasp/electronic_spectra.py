@@ -323,6 +323,8 @@ def optics(path, item, *, cache=None):
     return {
         "algorithm": algorithm,
         "vasp_version": version,
+        "convergence_status": {"electronic": "not_assessed", "ionic": "not_assessed"},
+        "scientific_qualification": "not_established",
         "effective_optical_parameters_as_stored": settings,
         "method_evidence": {"response_family": family, "flags": controls},
         "response": label,
@@ -376,6 +378,8 @@ def bse(path, item):
     return {
         "algorithm": target.algorithm,
         "vasp_version": target.version,
+        "convergence_status": {"electronic": "not_assessed", "optical_basis": "not_assessed"},
+        "scientific_qualification": "not_established",
         "method_evidence": {
             "family": optical_method(target.algorithm, {}),
             "effective_parameters_as_stored": target.settings,
@@ -517,6 +521,8 @@ def gw(path, item):
             "iteration": selected_iteration,
         },
         "vasp_version": version,
+        "convergence_status": {"electronic": "not_assessed", "qp_coverage": "not_assessed"},
+        "scientific_qualification": "not_established",
         "reported_controls": controls,
         "spin_evidence": {
             "printed_channels": sorted(v for v in channel_ids if v is not None),
