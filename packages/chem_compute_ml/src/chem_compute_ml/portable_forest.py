@@ -1,6 +1,8 @@
-"""Data-only forest snapshots. No pickle, dynamic classes or native tree restoration."""
+"""Data-only snapshots for grouped tree regression."""
 
 import platform
+from hashlib import sha256
+from math import isfinite
 from statistics import median
 from typing import Literal
 
@@ -14,18 +16,38 @@ from chem_compute_ml.grouped_regression import (
     label_provenance,
 )
 from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, electronic_features
+from chem_compute_ml.portable_boosting import (
+    FORMATS,
+    MAX_MODEL_BYTES,
+    booster_version,
+    check_booster,
+    export_booster,
+    load_booster,
+    score_booster,
+)
 from chem_compute_ml.regression_acquisition import Acquisition, propose
+from chem_compute_ml.regression_cache import RegressionCache
 from chem_compute_ml.regression_screen import Screen, evaluate_screen
 
+_VIEW_FIELDS = {"cache_policy", "compact", "page_offset", "page_size", "expected_pool_sha256"}
+_CACHE = RegressionCache()
 
-class PredictGrouped(_Record):
+
+class _PredictionView(_Record):
+    compact: bool = False
+    page_offset: int = Field(default=0, ge=0)
+    page_size: int | None = Field(default=None, ge=1, le=1000)
+    expected_pool_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    cache_policy: Literal["bypass", "use", "refresh", "discard"] = "bypass"
+
+
+class PredictGrouped(_PredictionView):
     acquisition: Acquisition | None = None
     grid_rows: list[dict] | None = Field(default=None, min_length=1)
     dataset: dict | None = None
     datasets: list[dict] | None = None
     feature_matrices: list[DescriptorMatrix] | None = Field(default=None, min_length=1)
     screen: Screen | None = None
-    compact: bool = False
     operation: Literal["predict_grouped_v1"]
     artifact: dict
     expected_sha256: str = Field(pattern="^[0-9a-f]{64}$")
@@ -33,6 +55,7 @@ class PredictGrouped(_Record):
     feature_matrix: DescriptorMatrix | None = None
     features: list[Column] | None = None
     candidates: list[Candidate] | None = None
+    local_sample_ids: list[str] = Field(default_factory=list, max_length=32)
 
 
 def versions():
@@ -45,34 +68,64 @@ def versions():
 
 
 def export(model, result, batch, spec):
+    import numpy as np
+
     from chem_compute_ml.feature_domain import fit_feature_domain
 
     names = [f.name for f in batch.features]
     selected = [names.index(n) for n in result["selected_features"]]
-    trees = []
-    for estimator in model.estimators_:
-        tree = estimator.tree_
-        trees.append(
-            [
-                [int(left), int(right), selected[f] if f >= 0 else int(f), float(t), float(v)]
-                for left, right, f, t, v in zip(
-                    tree.children_left,
-                    tree.children_right,
-                    tree.feature,
-                    tree.threshold,
-                    tree.value[:, 0, 0],
-                    strict=True,
-                )
-            ]
+    family = batch.model_family
+    values = np.asarray([r.values for r in batch.rows + batch.candidates])[:, selected]
+    if family == "random_forest":
+        model_fields = dict(
+            format="grouped_rf_json_v1", preprocessing="ordered_float32",
+            versions=versions(), trees=_forest_nodes(model, selected),
+        )
+    elif family == "pysr":
+        import json
+
+        from chem_compute_ml.symbolic_regression import evaluate_formula
+
+        formula = json.loads(json.dumps(model.formula, allow_nan=False))
+        if not np.array_equal(
+            model.predict(values),
+            evaluate_formula(formula, values, model.selected, model.target),
+        ):
+            raise ValueError("symbolic_reload_drift")
+        result["reload"] = dict(
+            identical_predictions=True, checked_rows=len(values), format="grouped_pysr_formula_v1",
+            preprocessing="ordered selected columns in declared units", persisted=False,
+        )
+        if not batch.export_model:
+            return
+        model_fields = dict(
+            format="grouped_pysr_formula_v1", preprocessing="ordered_numeric",
+            versions=versions(), model_family=family, symbolic=model.report,
+        )
+    else:
+        payload = export_booster(model, family)
+        reload = check_booster(model, family, payload, values)
+        result["reload"] = reload
+        if not batch.export_model:
+            return
+        payload_bytes = payload.encode()
+        summary = dict(
+            native_format=FORMATS[family], bytes=len(payload_bytes),
+            native_sha256=sha256(payload_bytes).hexdigest(),
+        )
+        result["native_model_summary"] = summary | {"columns": len(selected)}
+        model_fields = dict(
+            format="grouped_booster_native_v1", preprocessing="ordered_numeric",
+            versions=versions() | {family: booster_version(family)},
+            model_family=family, native_format=FORMATS[family],
+            native_model=payload, native_sha256=summary["native_sha256"],
         )
     dataset_version = result.get("dataset_version")
     if dataset_version is None:
         dataset_version = _dataset_version(batch)
     artifact = dict(
-        format="grouped_rf_json_v1",
+        **model_fields,
         dataset_version=dataset_version,
-        versions=versions(),
-        preprocessing="ordered_float32",
         selected_features=result["selected_features"],
         training_bounds=result["training_bounds"],
         feature_domain=fit_feature_domain([r for r in batch.rows if r.split in (None, "train")]),
@@ -106,12 +159,7 @@ def export(model, result, batch, spec):
                 }
             )
             for field in (
-                "sample_id",
-                "source_sha256",
-                "task_id",
-                "material_id",
-                "rotation_group",
-                "parent_id",
+                "sample_id", "source_sha256", "task_id", "material_id", "rotation_group", "parent_id",
             )
         },
         leave_out_by=batch.leave_out_by,
@@ -123,20 +171,43 @@ def export(model, result, batch, spec):
             }
         ),
         request_sha256=result["request_sha256"],
-        trees=trees,
     )
+    if batch.export_bayesian_reference:
+        from chem_compute_ml.regression_acquisition import bayesian_reference
+
+        if not artifact["identity_bound"]:
+            raise ValueError("bayesian_reference_requires_bound_electronic_matrix")
+        artifact["bayesian_reference"] = bayesian_reference(batch, dataset_version)
     result.update(
         artifact=artifact,
         artifact_sha256=digest(artifact),
         export_check=[
             dict(sample_id=r.sample_id, prediction=float(v))
             for r, v in zip(
-                batch.rows,
-                model.predict([[r.values[j] for j in selected] for r in batch.rows]),
-                strict=True,
+                batch.rows, model.predict(values[:len(batch.rows)]), strict=True,
             )
         ],
     )
+
+
+def _forest_nodes(model, selected):
+    trees = []
+    for estimator in model.estimators_:
+        tree = estimator.tree_
+        trees.append(
+            [
+                [int(left), int(right), selected[f] if f >= 0 else int(f), float(t), float(v)]
+                for left, right, f, t, v in zip(
+                    tree.children_left,
+                    tree.children_right,
+                    tree.feature,
+                    tree.threshold,
+                    tree.value[:, 0, 0],
+                    strict=True,
+                )
+            ]
+        )
+    return trees
 
 
 def _coarse_values(matrices, values, rows):
@@ -185,24 +256,153 @@ def _coarse_values(matrices, values, rows):
     return coarse
 
 
-def predict(raw):
+def _score_forest(trees, values, spread_rows):
     import numpy as np
 
-    request = PredictGrouped.model_validate(raw)
+    if not isinstance(trees, list) or not 1 <= len(trees) <= 256:
+        raise ValueError("invalid_forest_size")
+    sums = np.zeros(len(values))
+    square_sums = np.zeros(spread_rows) if spread_rows else None
+    for tree in trees:
+        if not isinstance(tree, list) or not tree:
+            raise ValueError("invalid_tree")
+        pending = {0}
+        for i, node in enumerate(tree):
+            if not isinstance(node, list) or len(node) != 5 or i not in pending:
+                raise ValueError("invalid_node")
+            left, right, f, threshold, value = node
+            if (
+                any(type(a) is not int for a in (left, right, f))
+                or type(threshold) is not float or not isfinite(threshold)
+                or type(value) is not float or not isfinite(value)
+            ):
+                raise ValueError("invalid_node_types")
+            if left == right == -1 and f == -2:
+                continue
+            if (
+                not (i < left < right < len(tree) and 0 <= f < values.shape[1])
+                or left in pending or right in pending
+            ):
+                raise ValueError("invalid_tree_edges")
+            pending.update((left, right))
+        left, right, features = np.asarray([node[:3] for node in tree], dtype=np.intp).T
+        thresholds, outputs = np.asarray([node[3:] for node in tree]).T
+        rows = np.arange(len(values))
+        positions = np.zeros(len(values), dtype=np.intp)
+        while len(rows):
+            active = left[positions[rows]] != -1
+            rows = rows[active]
+            current = positions[rows]
+            positions[rows] = np.where(
+                values[rows, features[current]].astype(float) <= thresholds[current],
+                left[current],
+                right[current],
+            )
+        votes = outputs[positions]
+        sums += votes
+        if square_sums is not None:
+            square_sums += votes[:spread_rows] ** 2
+    means = sums / len(trees)
+    spread = None
+    if square_sums is not None:
+        spread = np.sqrt(np.maximum(square_sums / len(trees) - means[:spread_rows] ** 2, 0))
+    return means, spread
+
+
+def _local_booster(model, family, values, selected, features, ids, predictions, requested):
+    import numpy as np
+
+    index = {key: i for i, key in enumerate(ids)}
+    if len(set(requested)) != len(requested) or not set(requested) <= index.keys():
+        raise ValueError("invalid_local_prediction_sample_ids")
+    rows = [index[key] for key in requested]
+    scores = np.asarray(score_booster(model, family, values[rows], contributions=True))
+    if scores.shape != (len(rows), len(selected) + 1) or not np.isfinite(scores).all():
+        raise ValueError("invalid_native_shap_result")
+    result = []
+    for i, record in zip(rows, scores, strict=True):
+        bias = float(record[-1])
+        terms = dict.fromkeys((column["name"] for column in features), 0.0)
+        for column, value in zip(selected, record[:-1], strict=True):
+            terms[features[column]["name"]] = float(value)
+        prediction = predictions[i]["prediction"]
+        residual = bias + sum(terms.values()) - prediction
+        tolerance = 2e-5 * max(1.0, abs(prediction), abs(bias) + sum(map(abs, terms.values())))
+        if abs(residual) > tolerance:
+            raise ValueError(f"native_shap_additivity_mismatch:{ids[i]}")
+        result.append(dict(
+            sample_id=ids[i], baseline=bias, contributions=terms, prediction=prediction,
+            additivity_residual=residual, additivity_tolerance=tolerance,
+            method="native_tree_shap", baseline_scope="native tree training path distribution",
+        ))
+    return result
+
+
+def predict(raw, *, cache=None):
+    view = _PredictionView.model_validate({k: raw[k] for k in _VIEW_FIELDS if k in raw})
+    if view.page_offset and view.page_size is None:
+        raise ValueError("prediction_page_offset_requires_page_size")
+    bind_pool = (
+        view.expected_pool_sha256 is not None or view.page_size is not None
+        or view.cache_policy != "bypass"
+    )
+
+    def compute():
+        request = PredictGrouped.model_validate(raw)
+        if digest(request.artifact) != request.expected_sha256:
+            raise ValueError("artifact_digest_mismatch")
+        return _predict(request, bind_pool=bind_pool)
+
+    if view.cache_policy == "bypass":
+        analysis = compute()
+        status = None
+    else:
+        if digest(raw.get("artifact")) != raw.get("expected_sha256"):
+            raise ValueError("artifact_digest_mismatch")
+        cache = _CACHE if cache is None else cache
+        key = digest({
+            field: value for field, value in raw.items()
+            if field not in _VIEW_FIELDS and field != "artifact"
+        })
+        analysis, _, status = cache.resolve(key, compute, view.cache_policy)
+    return _page_prediction(analysis, view, status)
+
+
+def _predict(request, *, bind_pool):
+    import numpy as np
+
     artifact = request.artifact
-    if digest(artifact) != request.expected_sha256:
-        raise ValueError("artifact_digest_mismatch")
     if (
         request.expected_dataset_sha256 is not None
         and artifact.get("dataset_version", {}).get("sha256") != request.expected_dataset_sha256
     ):
         raise ValueError("prediction_dataset_version_mismatch")
-    if (
-        artifact.get("format") != "grouped_rf_json_v1"
-        or artifact.get("preprocessing") != "ordered_float32"
+    forest = artifact.get("format") == "grouped_rf_json_v1"
+    symbolic = artifact.get("format") == "grouped_pysr_formula_v1"
+    family = artifact.get("model_family")
+    expected_versions = versions()
+    if forest and artifact.get("preprocessing") == "ordered_float32":
+        if request.local_sample_ids:
+            raise ValueError("forest_local_attribution_requires_feature_explanation")
+    elif symbolic and family == "pysr" and artifact.get("preprocessing") == "ordered_numeric":
+        if request.local_sample_ids:
+            raise ValueError("symbolic_replay_has_explicit_formula")
+    elif (
+        artifact.get("format") == "grouped_booster_native_v1"
+        and artifact.get("preprocessing") == "ordered_numeric"
+        and isinstance(family, str)
+        and family in FORMATS
+        and artifact.get("native_format") == FORMATS[family]
     ):
+        payload = artifact.get("native_model")
+        if not isinstance(payload, str) or not payload or len(payload) > MAX_MODEL_BYTES:
+            raise ValueError("invalid_native_model_payload")
+        if sha256(payload.encode()).hexdigest() != artifact.get("native_sha256"):
+            raise ValueError("native_model_digest_mismatch")
+        expected_versions[family] = booster_version(family)
+    else:
         raise ValueError("unknown_forest_format")
-    if artifact.get("versions") != versions():
+    if artifact.get("versions") != expected_versions:
         raise ValueError("dependency_version_mismatch")
     provenance = []
     candidate_context = {}
@@ -253,66 +453,60 @@ def predict(raw):
         values = [c.values for c in request.candidates]
     if artifact["features"] != features or artifact["matrix_spec"] != spec:
         raise ValueError("preprocessing_mismatch")
-    x = np.asarray(values, dtype=np.float32)
+    dtype = np.float32 if forest else np.float64
+    x = np.asarray(values, dtype=dtype)
     if (
         x.shape != (len(ids), len(features))
         or not np.isfinite(x).all()
         or len(set(ids)) != len(ids)
     ):
         raise ValueError("invalid_candidate_matrix")
-    trees = artifact["trees"]
+    pool_sha = (
+        digest([request.expected_sha256, ids, values, provenance, candidate_context, request.grid_rows])
+        if bind_pool else None
+    )
     if request.grid_rows:
         if not provenance:
             raise ValueError("grid_requires_matrix")
-        coarse = np.array(_coarse_values(matrices, values, request.grid_rows), dtype=np.float32)
+        coarse = np.array(_coarse_values(matrices, values, request.grid_rows), dtype=dtype)
         if not np.isfinite(coarse).all():
             raise ValueError("invalid_coarse_values")
         x = np.concatenate([x, coarse])
-    if not isinstance(trees, list) or not 1 <= len(trees) <= 256:
-        raise ValueError("invalid_forest_size")
-    sums = np.zeros(len(x))
-    square_sums = np.zeros(len(ids)) if request.acquisition else None
-    for tree in trees:
-        if not isinstance(tree, list) or not tree:
-            raise ValueError("invalid_tree")
-        pending = {0}
-        for i, node in enumerate(tree):
-            if not isinstance(node, list) or len(node) != 5 or i not in pending:
-                raise ValueError("invalid_node")
-            left, right, f, t, v = node
-            if (
-                any(type(a) is not int for a in (left, right, f))
-                or type(t) is not float
-                or type(v) is not float
-            ):
-                raise ValueError("invalid_node_types")
-            if left == right == -1 and f == -2:
-                continue
-            if (
-                not (i < left < right < len(tree) and 0 <= f < len(features))
-                or left in pending
-                or right in pending
-            ):
-                raise ValueError("invalid_tree_edges")
-            pending.update((left, right))
-        for j, row in enumerate(x):
-            i = 0
-            while tree[i][0] != -1:
-                left, right, f, t, _ = tree[i]
-                i = left if float(row[f]) <= t else right
-            sums[j] += tree[i][4]
-            if square_sums is not None and j < len(ids):
-                square_sums[j] += tree[i][4] ** 2
-    if not np.isfinite(sums).all():
+    spread = None
+    if forest:
+        means, spread = _score_forest(artifact["trees"], x, len(ids) if request.acquisition else 0)
+    else:
+        columns = {feature["name"]: i for i, feature in enumerate(features)}
+        selected = artifact.get("selected_features", [])
+        if (
+            not isinstance(selected, list) or not selected
+            or any(not isinstance(name, str) or name not in columns for name in selected)
+            or len(set(selected)) != len(selected)
+        ):
+            raise ValueError("invalid_native_selected_features")
+        selected = [columns[name] for name in selected]
+        x = x[:, selected]
+        if symbolic:
+            from chem_compute_ml.symbolic_regression import evaluate_formula
+
+            report = artifact["symbolic"]
+            means = evaluate_formula(
+                report["formula"], x, [Column.model_validate(features[i]) for i in selected],
+                Column.model_validate(artifact["target"]),
+            )
+        else:
+            model = load_booster(family, artifact["native_model"], columns=len(selected))
+            means = np.asarray(score_booster(model, family, x))
+    if means.shape != (len(x),) or not np.isfinite(means).all():
         raise ValueError("nonfinite_prediction")
     predictions = [
         dict(sample_id=k, prediction=float(v))
-        for k, v in zip(ids, sums[: len(ids)] / len(trees), strict=True)
+        for k, v in zip(ids, means[:len(ids)], strict=True)
     ]
     calibration = artifact.get("calibration", {})
     if calibration.get("status") == "empirical":
         radius = calibration["radius"]
-        if type(radius) not in (int, float) or radius < 0:
+        if type(radius) not in (int, float) or radius < 0 or not isfinite(radius):
             raise ValueError("invalid_calibration_radius")
         for prediction in predictions:
             prediction.update(
@@ -325,9 +519,22 @@ def predict(raw):
         predictions=predictions,
         calibration=calibration,
         independent_validation=False,
+        _pool_sha256=pool_sha,
     )
+    if calibration.get("status") == "empirical":
+        result["interval_scope"] = (
+            "Fixed group-residual radius. Coverage on these candidates is unverified; "
+            "use training feature support and independent reference evidence before screening."
+        )
     if "label_provenance" in artifact:
         result["training_label_provenance"] = artifact["label_provenance"]
+    if symbolic:
+        result["model_family"] = family
+        result["symbolic"] = artifact["symbolic"]
+    elif not forest:
+        result["model_family"] = family
+        result["native_format"] = artifact["native_format"]
+        result["native_sha256"] = artifact["native_sha256"]
     if provenance:
         result["input_links"] = [
             dict(
@@ -346,7 +553,7 @@ def predict(raw):
                 coarse_prediction=float(v),
                 delta_prediction=p["prediction"] - float(v),
             )
-            for p, v in zip(predictions, sums[len(ids) :] / len(trees), strict=True)
+            for p, v in zip(predictions, means[len(ids):], strict=True)
         ]
         if request.screen:
             by_id = {r["sample_id"]: r for r in result["grid_sensitivity"]}
@@ -374,6 +581,7 @@ def predict(raw):
         from chem_compute_ml.feature_domain import feature_support
 
         low, high = artifact["training_bounds"]
+        known_ids = set(artifact["seen"]["sample_id"])
         result["domain"] = [
             dict(
                 sample_id=k,
@@ -382,7 +590,7 @@ def predict(raw):
                     for f, v, a, b in zip(features, row, low, high, strict=True)
                     if not a <= v <= b
                 ],
-                seen_id=k in artifact["seen"]["sample_id"],
+                seen_id=k in known_ids,
             )
             for k, row in zip(ids, values, strict=True)
         ]
@@ -390,6 +598,14 @@ def predict(raw):
         result["domain_scope"] = (
             "Training range and joint nearest-neighbor support. Exploratory and unrelated to interval coverage."
         )
+    if request.local_sample_ids:
+        attribution = _local_booster(
+            model, family, x, selected, features, ids, predictions, request.local_sample_ids
+        )
+        domains = {row["sample_id"]: row for row in result.get("domain", [])}
+        for item in attribution:
+            item["domain"] = domains.get(item["sample_id"], {"status": "unverified"})
+        result["local_attribution"] = attribution
     if request.screen:
         result.update(
             evaluate_screen(
@@ -399,9 +615,9 @@ def predict(raw):
             )
         )
     if request.acquisition:
-        variability = square_sums / len(trees) - (sums[: len(ids)] / len(trees)) ** 2
-        for row, value in zip(predictions, np.sqrt(np.maximum(variability, 0)), strict=True):
-            row["tree_std"] = float(value)
+        if spread is not None:
+            for row, value in zip(predictions, spread, strict=True):
+                row["tree_std"] = float(value)
         domain = artifact.get("feature_domain", {})
         low, high = artifact["training_bounds"]
         scale = domain.get("scale", [b - a or 1 for a, b in zip(low, high, strict=True)])
@@ -412,11 +628,29 @@ def predict(raw):
             result.get("input_links", []),
             result["domain"],
             scale,
-            np.asarray(values, dtype=float) - center,
+            center,
+            np.asarray(values, dtype=float),
             candidate_context,
         )
+    if bind_pool:
+        result["_prediction_sha256"] = digest(predictions)
+    return result
+
+
+def _page_prediction(analysis, request, status):
+    result = analysis.copy()
+    predictions = result["predictions"]
+    count = len(predictions)
+    pool_sha = result.pop("_pool_sha256")
+    prediction_sha = result.pop("_prediction_sha256", None)
+    if request.expected_pool_sha256 is not None and request.expected_pool_sha256 != pool_sha:
+        raise ValueError("prediction_pool_digest_mismatch")
+    if request.page_size is not None and request.page_offset >= count:
+        raise ValueError("prediction_page_offset_out_of_range")
+    if status is not None:
+        result["cache_status"] = status
     if request.compact:
-        result.update(count=len(predictions), prediction_sha256=digest(predictions))
+        result.update(count=count, prediction_sha256=prediction_sha or digest(predictions))
         result.pop("input_links", None)
         if "domain" in result:
             domain = result.pop("domain")
@@ -426,6 +660,16 @@ def predict(raw):
                 seen_count=sum(item["seen_id"] for item in domain),
                 sha256=digest(domain),
             )
-        if request.screen or request.acquisition:
+        if ("screens" in result or "acquisition" in result) and request.page_size is None:
             result.pop("predictions")
+    if request.page_size is not None:
+        start, stop = request.page_offset, min(count, request.page_offset + request.page_size)
+        result["page"] = dict(
+            offset=start, next_offset=stop if stop < count else None, count=count,
+            pool_sha256=pool_sha,
+            prediction_sha256=prediction_sha or digest(predictions),
+        )
+        for key in ("predictions", "input_links", "domain", "grid_sensitivity"):
+            if key in result:
+                result[key] = result[key][start:stop]
     return result

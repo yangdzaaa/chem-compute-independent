@@ -596,7 +596,7 @@ If the trajectory records dissociation followed by recombination, check `endpoin
 
 - Within matched cohorts compare fixed top-k, the set within tolerance of the kth prediction, and the full ranking's near-degenerate groups. The best remaining score anchors each group so its full span stays within `degeneracy` in target units. Candidate `prediction_interval` uses the forest's empirical calibration when the descriptor support check passes and the declared reference and settings match the training labels. A reaction free-energy target with an unverified thermal reference leaves the candidate interval unavailable. For unknown columns use the original feature names and retry just that batch item. The group bootstrap summarizes fixed-pool membership changes across declared materials. New-material error and ranking accuracy require independent reference labels.
 
-- `grouped_regression_v1` and `matrix_regression_v1` accept `model_family="xgboost"`, `"lightgbm"` or `"catboost"` for the same held-out splits, baselines and residual calibration as the default random forest. For boosting set `export_model=false` and omit forest reload or explanation options. Boosting reports point predictions without independent-tree spread. An unavailable backend returns `model_family_unavailable:<name>`. SISSO and PySR require a separate symbolic workflow with operator, unit and runtime provenance.
+- `grouped_regression_v1` and `matrix_regression_v1` accept `model_family="xgboost"`, `"lightgbm"` or `"catboost"` for the same held-out splits, baselines and residual calibration as the default random forest. Set `export_model=true` for version-pinned XGBoost JSON, LightGBM text or CatBoost JSON. The export verifies prediction equivalence locally. Store the whole artifact digest separately and load only data from a trusted export. The digest checks integrity without authenticating origin. Retry version mismatches in the recorded environment or regenerate the artifact from the original grouped data. Boosting reports point predictions and any independently fitted residual calibration. Its trees don't supply independent votes.
 
 ```json mcp=ml_train_evaluate_predictions case=boosted-matrix
 {
@@ -607,6 +607,7 @@ If the trajectory records dissociation followed by recombination, check `endpoin
     "labels": [],
     "target": {"name": "delta_E", "unit": "eV", "source": "dft"},
     "model_family": "xgboost",
+    "export_model": true,
     "seed": 7,
     "trees": 8,
     "leave_out_by": "element",
@@ -616,6 +617,42 @@ If the trajectory records dissociation followed by recombination, check `endpoin
 ```
 
 - Replace the matrix and labels with source-bound observations before calling. Use at least two training elements with two independent groups each. Assign the remaining elements to calibration and test. The example's coverage and tree count are for a small smoke test.
+
+```json mcp=ml_train_evaluate_predictions case=boosted-replay
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "predict_grouped_v1",
+    "artifact": {},
+    "expected_sha256": "<independently retained artifact SHA-256>",
+    "feature_matrix": {},
+    "local_sample_ids": ["<candidate ID>"],
+    "page_size": 100,
+    "cache_policy": "use"
+  }
+}
+```
+
+- Native Tree SHAP reports the model baseline, per-column contributions in target units, and the checked additivity residual. Review each candidate's training support before interpreting the contributions. Values outside the domain and the descriptive baseline give no causal or independent error evidence. For the next page keep the complete ordered input, use `page.next_offset` and pin `expected_pool_sha256` to `page.pool_sha256`. Screening and acquisition still see the whole candidate pool. Set `cache_policy="use"` to reuse a checked analysis in the same process. After restart, submit the same inputs and digest to recover the page. Use `refresh` to recompute or `discard` to evict. Recover a digest mismatch using the original input and independently retained artifact digest.
+
+```json mcp=ml_train_evaluate_predictions case=symbolic-dimensional
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "grouped_regression_v1",
+    "model_family": "pysr",
+    "features": [{"name": "reference_energy", "unit": "eV", "source": "declared descriptor"}],
+    "target": {"name": "response_energy", "unit": "eV", "source": "declared reference"},
+    "rows": [],
+    "folds": 2,
+    "seed": 7,
+    "symbolic": {"operators": ["+", "*"], "iterations": 8, "max_complexity": 7},
+    "export_model": true
+  }
+}
+```
+
+- Run symbolic fitting from a configured offline PySR runtime with a pinned Julia manifest and external evidence root. Supply finite numeric values and consistent units. The evaluator accepts eV, Å, s, K, eV/Å, Å² (write `Å^2`), states/eV and dimensionless inputs, including `states` counts. Use consistent scales and dimensionless constants. Operator types are limited to `+`, `-`, `*`, and `/`. Select complexity on training data, then inspect fold and independent holdout errors and baseline. Only a dimensionally and numerically verified equation is returned. Replaying the formula via `predict_grouped_v1` needs no Julia and blocks singular or nonfinite predictions. If the runtime is unavailable, use the existing configured offline launcher or run a different explicit model family. SISSO needs its own workflow.
 
 ```json mcp=ml_train_evaluate_predictions case=tree-shap
 {
@@ -644,6 +681,31 @@ Check the live schema for each operation. A source checkout can support options 
 - For a new candidate pool, supply `acquisition.rows` with material, parent, rotation and per-candidate cost. Set the count, budget, cost unit, diversity weight and how to handle candidates outside feature support. The plan links each selected row to its descriptor and source hashes. Preserve the plan digest separately. For feedback, keep the original training inputs and append the new descriptor batches with available labels for selected candidates. Pass `feedback.plan`, `feedback.expected_plan_sha256` and `feedback.new_batches`. Use `feedback.previous` to replay a prior partial round. Treat tree spread and training feature distances as screening diagnostics and check empirical coverage on independent groups.
 
 - Set `acquisition.selection_mode="pareto"` with at least two explicit directions in `acquisition.objectives` from `prediction`, `tree_std` and `cost`. The local selector ranks non-dominated fronts in the feasible candidate pool of up to 10,000 records. It protects holdouts, applies the chosen support filter and picks one candidate per connected group within budget. It returns the initial front and each selected row's rank. With up to 512 rows, opt into `front_verification="botorch"` or `"optuna"` to recompute the initial front. If the optional verifier is unavailable, retry without verification or use the other installed verifier. Tree spread is a heuristic. The returned plan can be reused for label feedback.
+
+- For a Bayesian budget, fit an identity-bound matrix with `export_model=true` and `export_bayesian_reference=true`. The artifact then contains one representative descriptor and its observed label per connected training group, from 4 to 256 groups. Keep it within the training data's sharing scope. The fixed RBF Gaussian process uses standardized labels and explicit length scale and noise variance. BoTorch computes single-candidate log expected improvement. Selection applies cost, group protections and descriptor diversity without updating the posterior mid-batch. Use the existing feedback plan to add verified labels and fit the next round. The GP score is a prioritization heuristic and supplies no empirical interval coverage. If BoTorch or its training reference is unavailable, select an explicit Pareto plan using prediction and cost.
+
+```json mcp=ml_train_evaluate_predictions case=bayesian-acquisition
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "predict_grouped_v1",
+    "artifact": {},
+    "expected_sha256": "<independently retained artifact SHA-256>",
+    "feature_matrix": {},
+    "acquisition": {
+      "rows": [],
+      "count": 2,
+      "budget": 3,
+      "cost_unit": "calculation",
+      "diversity_weight": 0.2,
+      "outside": "exclude",
+      "selection_mode": "bayesian",
+      "bayesian": {"direction": "minimize", "length_scale": 0.5, "noise_variance": 0.01}
+    },
+    "compact": true
+  }
+}
+```
 
 ```json mcp=ml_train_evaluate_predictions case=pareto-acquisition
 {

@@ -1,12 +1,8 @@
 """Explain a grouped forest regression in one explicitly chosen evaluation scope."""
 
-import json
-from collections import OrderedDict, defaultdict
-from concurrent.futures import Future
+from collections import defaultdict
 from dataclasses import dataclass
-from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
-from threading import Lock
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -35,6 +31,7 @@ from chem_compute_ml.feature_explanation_statistics import (
 from chem_compute_ml.grouped_regression import _Record
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
+from chem_compute_ml.regression_cache import RegressionCache as FeatureExplanationCache
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
 _REVISION = 10
@@ -185,85 +182,6 @@ class FeatureExplanation(_Record):
         ):
             raise ValueError("candidate_ranking_requires_training_scope")
         return self
-
-
-class FeatureExplanationCache:
-    """Process-local cache for immutable serialized analyses (at most 8 MiB)."""
-
-    _MAX_BYTES = 8 * 1024 * 1024
-
-    def __init__(self):
-        self._reports = OrderedDict()
-        self._pending = {}
-        self._discard_pending = set()
-        self._lock = Lock()
-
-    def resolve(self, key, compute, policy):
-        if policy == "bypass":
-            result = compute()
-            return result, digest(result), "bypassed"
-        saved, pending, owner = self._lookup(key, policy)
-        if saved is not None:
-            payload, checksum, payload_sha = saved
-            try:
-                if sha256(payload).digest() != payload_sha:
-                    raise ValueError("cached_explanation_digest_mismatch")
-                analysis = json.loads(payload)
-            except (ValueError, TypeError):
-                with self._lock:
-                    if self._reports.get(key) is saved:
-                        self._reports.pop(key)
-                return self.resolve(key, compute, policy)
-            return analysis, checksum, "hit"
-        if not owner:
-            payload, checksum = pending.result()
-            return json.loads(payload), checksum, "coalesced"
-
-        try:
-            result = compute()
-            checksum = digest(result)
-            payload = json.dumps(result, allow_nan=False).encode()
-            status = "refreshed" if policy == "refresh" else "miss"
-            with self._lock:
-                if key in self._discard_pending:
-                    self._discard_pending.remove(key)
-                    status = "discarded"
-                elif len(payload) <= self._MAX_BYTES:
-                    self._reports[key] = (payload, checksum, sha256(payload).digest())
-                    self._reports.move_to_end(key)
-                    while (
-                        len(self._reports) > 4
-                        or sum(len(saved[0]) for saved in self._reports.values()) > self._MAX_BYTES
-                    ):
-                        self._reports.popitem(last=False)
-                else:
-                    self._reports.pop(key, None)
-                    status = "result_too_large"
-                pending.set_result((payload, checksum))
-                self._pending.pop(key)
-            return result, checksum, status
-        except BaseException as exc:
-            with self._lock:
-                pending.set_exception(exc)
-                self._pending.pop(key)
-                self._discard_pending.discard(key)
-            raise
-
-    def _lookup(self, key, policy):
-        with self._lock:
-            if policy in {"refresh", "discard"}:
-                self._reports.pop(key, None)
-            if policy == "discard":
-                self._discard_pending.add(key)
-            pending = self._pending.get(key)
-            if pending is not None:
-                return None, pending, False
-            saved = self._reports.get(key) if policy == "use" else None
-            if saved is not None:
-                self._reports.move_to_end(key)
-                return saved, None, False
-            pending = self._pending[key] = Future()
-            return None, pending, True
 
 
 _CACHE = FeatureExplanationCache()

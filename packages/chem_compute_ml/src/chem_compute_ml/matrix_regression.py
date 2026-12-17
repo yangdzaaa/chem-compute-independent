@@ -9,7 +9,13 @@ from urllib.parse import quote
 
 from pydantic import Field, model_validator
 
-from chem_compute_ml.grouped_regression import Column, LabelEvidence, ModelFamily, _Record
+from chem_compute_ml.grouped_regression import (
+    Column,
+    LabelEvidence,
+    ModelFamily,
+    SymbolicOptions,
+    _Record,
+)
 from chem_compute_ml.regression_acquisition import AcquisitionFeedback, bind_feedback
 
 
@@ -78,6 +84,7 @@ class MatrixRegression(_Record):
     additional_batches: list[dict] = Field(default_factory=list)
     dataset: dict | None = None
     export_model: bool = False
+    verify_reload: bool = Field(default=False, exclude_if=lambda value: not value)
     operation: Literal["matrix_regression_v1"]
     feature_matrix: DescriptorMatrix
     labels: list[MatrixLabel]
@@ -91,6 +98,8 @@ class MatrixRegression(_Record):
     model_family: ModelFamily = Field(
         default="random_forest", exclude_if=lambda value: value == "random_forest"
     )
+    symbolic: SymbolicOptions | None = Field(default=None, exclude_if=lambda value: value is None)
+    export_bayesian_reference: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class StudyRegression(MatrixRegression):
