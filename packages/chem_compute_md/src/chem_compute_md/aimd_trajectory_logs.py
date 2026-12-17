@@ -5,6 +5,8 @@ import re
 _SCALAR = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?)"
 _CP_STEP = re.compile(r"^\s*(?:MD\| Step number\s+|STEP NUMBER\s*=\s*)(\d+)\s*$")
 _CP_RUN_TYPE = re.compile(r"^\s*GLOBAL\|\s*Run type\s+(\w+)\s*$", re.I)
+_CP_OPT_STEP = re.compile(r"^\s*OPTIMIZATION STEP:\s*(\d+)\s*$")
+_CP_OPT_END = re.compile(r"^\s*\*+\s*GEOMETRY OPTIMIZATION (?:COMPLETED|NOT COMPLETED)\s*\*+\s*$")
 _CP_POT = re.compile(
     r"^\s*(?:MD(?:_INI)?\| Potential energy \[hartree\]\s+|"
     r"(?:INITIAL )?POTENTIAL ENERGY\s*\[hartree\]\s*=\s*)" + _SCALAR
@@ -16,6 +18,10 @@ _CP_FORCE_EVAL = re.compile(
 )
 _CP_FORCE_ROW = re.compile(
     r"^\s*(\d+)\s+\d+\s+([A-Z][a-z]?)\s+" + r"\s+".join([_SCALAR] * 3) + r"\s*$"
+)
+_CP_STRESS_HEADER = re.compile(r"^\s*(?:STRESS\|\s*)?(?:Analytical\s+)?stress tensor \[GPa\]", re.I)
+_CP_STRESS_ROW = re.compile(
+    r"^\s*(?:STRESS\|\s*)?([XYZ])\s+" + r"\s+".join([_SCALAR] * 3) + r"\s*$", re.I
 )
 _VASP_ITER = re.compile(r"\bIteration\s+(\d+)\s*\(\s*(\d+)\s*\)")
 _VASP_TOTEN = re.compile(r"^\s*free\s+energy\s+TOTEN\s*=\s*" + _SCALAR)
@@ -48,9 +54,22 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
     run_type = cursor.get("run_type") if cursor else None
     stress = {}
     reading_stress = False
+    optimization_step = None
+    optimization_evaluations = 0
     for line, _, end in _log_lines(path, cursor, growing):
         if match := _CP_RUN_TYPE.match(line):
             run_type = match[1].upper()
+        elif run_type == "GEO_OPT" and not growing and (
+            (marker := _CP_OPT_STEP.match(line)) or _CP_OPT_END.match(line)
+        ):
+            if optimization_step is not None and optimization_evaluations == 1:
+                yield optimization_step, _cp2k_observation(
+                    evaluation, forces, in_forces, stress, "ionic_steps"
+                )
+            optimization_step = int(marker[1]) if marker else None
+            optimization_evaluations = 0
+            evaluation, forces, in_forces = None, [], False
+            stress, reading_stress = {}, False
         elif match := _CP_STEP.match(line):
             step, time = int(match[1]), None
         elif match := _CP_TIME.match(line):
@@ -61,15 +80,15 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
             status = "converged"
         elif match := _CP_FORCE_EVAL.match(line):
             evaluation = (_native_float(match[1]), status or "unknown")
+            if optimization_step is not None:
+                optimization_evaluations += 1
             status, forces, in_forces = None, [], False
             stress, reading_stress = {}, False
-        elif "stress tensor [GPa]" in line and line.lstrip().startswith("STRESS|"):
+        elif _CP_STRESS_HEADER.match(line):
             stress, reading_stress = {}, True
-        elif reading_stress and line.lstrip().startswith("STRESS|"):
-            tokens = line.split()
-            if len(tokens) == 5 and tokens[1].lower() in {"x", "y", "z"}:
-                stress[tokens[1].lower()] = [_native_float(value) for value in tokens[2:]]
-                reading_stress = len(stress) < 3
+        elif reading_stress and (match := _CP_STRESS_ROW.match(line)):
+            stress[match[1].lower()] = [_native_float(value) for value in match.groups()[1:]]
+            reading_stress = len(stress) < 3
         elif line.lstrip().startswith("ATOMIC FORCES in [a.u.]"):
             in_forces = True
             forces = []
@@ -103,15 +122,19 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
     if not growing and run_type in {"ENERGY", "ENERGY_FORCE"} and evaluation is not None:
         yield (
             initial_step,
-            dict(
-                time_fs=None,
-                potential_hartree=evaluation[0],
-                scf_status=evaluation[1],
-                indexed_forces=forces if not in_forces else [],
-                calculation_mode="single_point",
-                pressure_stress_gpa=[stress[key] for key in "xyz"] if len(stress) == 3 else None,
-            ),
+            _cp2k_observation(evaluation, forces, in_forces, stress, "single_point"),
         )
+
+
+def _cp2k_observation(evaluation, forces, in_forces, stress, mode):
+    return dict(
+        time_fs=None,
+        potential_hartree=evaluation[0],
+        scf_status=evaluation[1],
+        indexed_forces=forces if not in_forces else [],
+        calculation_mode=mode,
+        pressure_stress_gpa=[stress[key] for key in "xyz"] if len(stress) == 3 else None,
+    )
 
 
 def vasp_log(path, *, cursor=None, growing=False):

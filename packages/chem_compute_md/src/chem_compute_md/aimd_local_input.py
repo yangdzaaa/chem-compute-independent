@@ -1,0 +1,285 @@
+"""Generate fixed-file CP2K Quickstep and QE PWscf inputs for small periodic jobs."""
+
+import io
+import re
+from pathlib import Path
+from typing import Annotated, Literal
+
+import numpy as np
+from ase import Atoms, units
+from ase.data import atomic_numbers
+from ase.geometry import find_mic
+from ase.io.espresso import write_espresso_in
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+RunId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")]
+PathText = Annotated[str, Field(min_length=1, max_length=4096)]
+Vector = tuple[float, float, float]
+Species = Annotated[str, Field(pattern=r"^[A-Z][a-z]?$")]
+Cp2kName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_+().-]{0,63}$")]
+
+
+class Parameters(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class Artifact(Parameters):
+    path: PathText
+    sha256: Digest
+
+
+class Geometry(Parameters):
+    symbols: list[Species] = Field(min_length=1, max_length=32)
+    positions_angstrom: list[Vector] = Field(min_length=1, max_length=32)
+    cell_angstrom: tuple[Vector, Vector, Vector]
+
+    def atoms(self):
+        cell = np.asarray(self.cell_angstrom)
+        positions = np.asarray(self.positions_angstrom)
+        if len(positions) != len(self.symbols) or any(
+            not atomic_numbers.get(symbol) for symbol in self.symbols
+        ):
+            raise ValueError("one valid element and position are required per atom")
+        lengths = np.linalg.svd(cell, compute_uv=False)
+        if lengths[-1] < 2 or lengths[0] > 45 or np.linalg.det(cell) <= 0:
+            raise ValueError(
+                "require a right-handed cell with principal lengths within 2-45 angstrom"
+            )
+        fractional = np.linalg.solve(cell.T, positions.T).T
+        if not np.all(np.abs(fractional) < 10):
+            raise ValueError("use coordinates within ten lattice translations of the origin")
+        left, right = np.triu_indices(len(positions), 1)
+        if len(left) and min(find_mic(positions[right] - positions[left], cell)[1]) < 0.3:
+            raise ValueError("initial atoms are closer than 0.3 angstrom under PBC")
+        return Atoms(self.symbols, positions=positions, cell=cell, pbc=True)
+
+
+class Cp2kSpecies(Parameters):
+    basis: Cp2kName
+    potential: Annotated[str, Field(pattern=r"^GTH-PBE(?:-q[1-9][0-9]?)?$")]
+
+
+class Cp2k(Parameters):
+    engine: Literal["cp2k"]
+    basis: Artifact
+    potential: Artifact
+    kinds: dict[Species, Cp2kSpecies] = Field(min_length=1, max_length=16)
+    cutoff_ry: float = Field(ge=80, le=600)
+    relative_cutoff_ry: float = Field(ge=20, le=100)
+
+
+class QeSpecies(Parameters):
+    potential: Artifact
+    mass_amu: float = Field(gt=0, le=300)
+
+
+class Qe(Parameters):
+    engine: Literal["qe"]
+    kinds: dict[Species, QeSpecies] = Field(min_length=1, max_length=16)
+    cutoff_ry: float = Field(ge=10, le=100)
+    density_cutoff_ry: float = Field(ge=40, le=400)
+
+
+class Protocol(Parameters):
+    method: Annotated[Cp2k | Qe, Field(discriminator="engine")]
+    expected_version: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,39}$")]
+    method_ref: Annotated[str, Field(min_length=1, max_length=128)]
+    geometry: Geometry
+    task: Literal["single_point", "md", "optimization"]
+    steps: int | None = Field(default=None, ge=1, le=20)
+    timestep_fs: float | None = Field(default=None, ge=0.1, le=1)
+    temperature_k: float | None = Field(default=None, gt=0, le=1000)
+    timeout_seconds: int = Field(default=90, ge=1, le=180)
+
+    @model_validator(mode="after")
+    def task_parameters(self):
+        if (self.task == "single_point") != (self.steps is None):
+            raise ValueError("supply steps for MD or optimization only")
+        if (self.timestep_fs is None) != (self.task != "md"):
+            raise ValueError("supply timestep_fs for MD only")
+        if (self.temperature_k is None) != (self.task != "md"):
+            raise ValueError("supply temperature_k for MD only")
+        return self
+
+
+def _xyz(row):
+    return " ".join(format(value, ".16g") for value in row)
+
+
+def _cp2k(protocol, atoms):
+    method = protocol.method
+    kind_text = "\n".join(
+        f"    &KIND {symbol}\n      ELEMENT {symbol}\n      BASIS_SET {kind.basis}\n"
+        f"      POTENTIAL {kind.potential}\n    &END KIND"
+        for symbol, kind in sorted(method.kinds.items())
+    )
+    a, b, c = map(_xyz, atoms.cell.array)
+    coords = "\n".join(f"      {atom.symbol} {_xyz(atom.position)}" for atom in atoms)
+    run_type = {"single_point": "ENERGY_FORCE", "md": "MD", "optimization": "GEO_OPT"}[
+        protocol.task
+    ]
+    integrator = ""
+    section = run_type
+    if protocol.task == "md":
+        integrator = (
+            f"  &MD\n    ENSEMBLE NVE\n    STEPS {protocol.steps}\n"
+            f"    TIMESTEP [fs] {protocol.timestep_fs}\n    TEMPERATURE {protocol.temperature_k}\n  &END MD\n"
+        )
+    elif protocol.task == "optimization":
+        integrator = (
+            f"  &GEO_OPT\n    OPTIMIZER BFGS\n    MAX_ITER {protocol.steps}\n  &END GEO_OPT\n"
+        )
+    # FORCE_EVAL printing also emits the force at the initial electronic geometry.
+    motion = ""
+    if integrator:
+        motion = (
+            "&MOTION\n" + integrator + "  &PRINT\n"
+            f"    &TRAJECTORY\n      FORMAT XYZ\n      &EACH\n        {section} 1\n"
+            "      &END EACH\n    &END TRAJECTORY\n"
+            f"    &FORCES\n      FORMAT XYZ\n      &EACH\n        {section} 1\n"
+            "      &END EACH\n    &END FORCES\n  &END PRINT\n&END MOTION\n"
+        )
+    return f"""&GLOBAL
+  PROJECT aimd
+  RUN_TYPE {run_type}
+  PRINT_LEVEL MEDIUM
+&END GLOBAL
+&FORCE_EVAL
+  METHOD Quickstep
+  STRESS_TENSOR ANALYTICAL
+  &DFT
+    BASIS_SET_FILE_NAME basis.dat
+    POTENTIAL_FILE_NAME potential.dat
+    &MGRID
+      CUTOFF [Ry] {method.cutoff_ry}
+      REL_CUTOFF [Ry] {method.relative_cutoff_ry}
+    &END MGRID
+    &SCF
+      SCF_GUESS ATOMIC
+      MAX_SCF 60
+      EPS_SCF 1.0E-6
+    &END SCF
+    &XC
+      &XC_FUNCTIONAL PBE
+      &END XC_FUNCTIONAL
+    &END XC
+  &END DFT
+  &SUBSYS
+    &CELL
+      A {a}
+      B {b}
+      C {c}
+      PERIODIC XYZ
+    &END CELL
+    &COORD
+{coords}
+    &END COORD
+{kind_text}
+  &END SUBSYS
+  &PRINT
+    &FORCES ON
+    &END FORCES
+    &STRESS_TENSOR ON
+    &END STRESS_TENSOR
+  &END PRINT
+&END FORCE_EVAL
+{motion}"""
+
+
+def _qe(protocol, atoms):
+    method = protocol.method
+    if method.density_cutoff_ry < 4 * method.cutoff_ry:
+        raise ValueError("QE density cutoff must be at least four times the wavefunction cutoff")
+    calculation = {"single_point": "scf", "md": "md", "optimization": "relax"}[protocol.task]
+    control = dict(
+        calculation=calculation,
+        prefix="aimd",
+        pseudo_dir=".",
+        outdir="./scratch",
+        restart_mode="from_scratch",
+        tprnfor=True,
+        tstress=True,
+        disk_io="low",
+    )
+    ions = {}
+    if protocol.steps is not None:
+        control["nstep"] = protocol.steps
+    if protocol.task == "md":
+        control["dt"] = protocol.timestep_fs / (units._hbar / units.Ry / units._e * 1e15)
+        ions = dict(ion_dynamics="verlet", ion_temperature="initial", tempw=protocol.temperature_k)
+    elif protocol.task == "optimization":
+        ions = dict(ion_dynamics="bfgs")
+    atoms.set_masses([method.kinds[symbol].mass_amu for symbol in atoms.symbols])
+    stream = io.StringIO()
+    write_espresso_in(
+        stream,
+        atoms,
+        pseudopotentials={symbol: f"{symbol}.upf" for symbol in method.kinds},
+        input_data={
+            "control": control,
+            "system": dict(
+                ecutwfc=method.cutoff_ry,
+                ecutrho=method.density_cutoff_ry,
+                occupations="fixed",
+                input_dft="PBE",
+                nosym=protocol.task != "single_point",
+            ),
+            "electrons": dict(electron_maxstep=60, conv_thr=1e-8),
+            "ions": ions,
+        },
+    )
+    return stream.getvalue()
+
+
+def render(protocol):
+    atoms = protocol.geometry.atoms()
+    method = protocol.method
+    if set(method.kinds) != set(atoms.symbols):
+        raise ValueError("supply exactly the observed elements in kinds")
+    cutoff = method.cutoff_ry if method.engine == "cp2k" else method.density_cutoff_ry
+    estimated_modes = atoms.get_volume() * cutoff**1.5 / (6 * np.pi**2 * units.Bohr**3)
+    if estimated_modes > 1_000_000:
+        raise ValueError("cell volume and cutoff exceed the local reciprocal-space budget")
+    if method.engine == "cp2k":
+        artifacts = {"basis.dat": method.basis, "potential.dat": method.potential}
+        return _cp2k(protocol, atoms), artifacts
+    return _qe(protocol, atoms), {
+        f"{symbol}.upf": kind.potential for symbol, kind in method.kinds.items()
+    }
+
+
+def validate_artifact(method, name, data):
+    if method.engine == "cp2k":
+        text = data.decode("utf-8")
+        if re.search(r"^[ \t]*@", text, re.M):
+            raise ValueError(f"{name} must be self-contained")
+        # Match complete element and option tokens, ignoring comments and data rows.
+        headers = {
+            (parts[0], token.upper())
+            for line in text.splitlines()
+            if (parts := line.split("#", 1)[0].split()) and parts[0] in method.kinds
+            for token in parts[1:]
+        }
+        attribute = Path(name).stem
+        for symbol, kind in method.kinds.items():
+            if (symbol, getattr(kind, attribute).upper()) not in headers:
+                raise ValueError(f"{name} lacks the declared {attribute} for {symbol}")
+        return
+    # UPF identifiers can be read from headers without expanding XML entities.
+    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+        raise ValueError(f"{name} must be a self-contained UPF")
+    header = data[:16384].decode("utf-8")
+    symbol = Path(name).stem
+    v2 = re.search(r'<PP_HEADER\b[^>]*\belement\s*=\s*["\']\s*([A-Z][a-z]?)\s*["\']', header)
+    v1 = re.search(r"^\s*([A-Z][a-z]?)\s+Element\s*$", header, re.M)
+    match = v2 or v1
+    if match is None or "<PP_HEADER" not in header or match[1] != symbol:
+        raise ValueError(f"{name} does not identify a UPF for {symbol}")
+    functional = re.search(r'<PP_HEADER\b[^>]*\bfunctional\s*=\s*["\']([^"\']+)', header)
+    if functional is None:
+        functional = re.search(
+            r"^\s*([^\n]+?)\s+Exchange-Correlation functional\s*$", header, re.M | re.I
+        )
+    if functional is None or "PBE" not in functional[1].upper().split():
+        raise ValueError(f"{name} must identify a PBE pseudopotential")

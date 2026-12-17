@@ -12,6 +12,7 @@ from .aimd_trajectory_logs import _CP_RUN_TYPE, _CP_STEP
 
 _LOG_WINDOW = 256 * 1024
 _CP2K_VERSION = re.compile(r"^\s*CP2K\|\s+version string:\s+CP2K version\s+(\S+)")
+_CP2K_ENDED = re.compile(r"^(?:\*+\s+)*PROGRAM ENDED AT\s+\S")
 _QE_PSEUDO = re.compile(r"^\s*PseudoPot\.\s*#\s*\d+\s+for\s+(\S+)\s+read from file:\s*(.*)$")
 
 
@@ -43,6 +44,7 @@ def _log_evidence(engine, head, tail=None):
     version = mode = last_step = pending_pseudo = None
     version_count = 0
     error_seen = terminated = False
+    optimization = "unverified"
     pseudos = {}
     conflicts = set()
     for lines in (head,) if tail is None else (head, tail):
@@ -59,7 +61,11 @@ def _log_evidence(engine, head, tail=None):
                 if match := _CP_STEP.match(line):
                     last_step = int(match[1])
                 error_seen |= "[ABORT]" in signal
-                terminated |= signal.startswith("PROGRAM ENDED AT")
+                terminated |= bool(_CP2K_ENDED.match(signal))
+                if "GEOMETRY OPTIMIZATION COMPLETED" in signal and signal.startswith("*"):
+                    optimization = "converged"
+                if "MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED" in signal and signal.startswith("*"):
+                    optimization = "step_limit"
                 continue
             if _START.match(line):
                 match = _VERSION.search(line)
@@ -68,6 +74,10 @@ def _log_evidence(engine, head, tail=None):
                 last_step = int(match[1])
             error_seen |= signal.startswith("Error in routine")
             terminated |= signal == "JOB DONE."
+            if signal.startswith("bfgs converged in"):
+                optimization = "converged"
+            if signal.startswith("The maximum number of steps has been reached"):
+                optimization = "step_limit"
             if match := _QE_PSEUDO.match(line):
                 pending_pseudo, signal = match.groups()
             if pending_pseudo is not None and signal:
@@ -88,6 +98,7 @@ def _log_evidence(engine, head, tail=None):
         last_reported_tail_step=last_step,
         reported_pseudopotential_filenames=pseudos,
         conflicting_pseudopotential_labels=sorted(conflicts),
+        optimization_termination=optimization,
         state=state,
         exit_code=None,
         geometry_or_scf_pairing="requires_trajectory_ingest",
@@ -151,6 +162,12 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
     if log is not None and log["version"] is None and "engine_version_unverified_or_conflicting" not in blockers:
         blockers.append("engine_version_unverified_or_conflicting")
     if log is not None:
+        optimization = (
+            metadata.get("run_type") in {"GEO_OPT", "CELL_OPT"} if engine == "cp2k"
+            else metadata.get("calculation") in {"relax", "vc-relax"}
+        )
+        if not optimization:
+            log["optimization_termination"] = "not_applicable"
         if log["excerpt_only"]:
             blockers.append("engine_log_middle_not_inspected")
         if log["state"] in {"multiple_run_headers", "error_seen"}:

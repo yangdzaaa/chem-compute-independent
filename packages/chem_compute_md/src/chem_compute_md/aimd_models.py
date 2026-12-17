@@ -623,6 +623,10 @@ class SelectionOptions(SamplingWindow):
         default=None,
         description="Also publish VASP POSCAR, CP2K Cartesian XYZ, or QE explicit-cell geometry cards.",
     )
+    static_steps: list[int] | None = Field(
+        default=None, min_length=1, max_length=128,
+        description="Export precisely these committed global steps, including optimization frames without physical time.",
+    )
     event_clip_max_frames: int | None = Field(
         default=None,
         ge=2,
@@ -632,6 +636,16 @@ class SelectionOptions(SamplingWindow):
 
     @model_validator(mode="after")
     def check_bins(self) -> SelectionOptions:
+        if self.static_steps is not None:
+            values = self.model_dump(exclude={"static_steps", "static_geometry_format", "converged_only",
+                                              "max_frames", "max_export_bytes"})
+            defaults = type(self).model_construct().model_dump(include=set(values))
+            if self.static_geometry_format is None or defaults != values:
+                raise ValueError("static_steps requires static_geometry_format and excludes sampling options")
+            if (len(set(self.static_steps)) != len(self.static_steps)
+                    or any(not -(2**63) <= step <= 2**63 - 1 for step in self.static_steps)
+                    or (self.max_frames is not None and len(self.static_steps) > self.max_frames)):
+                raise ValueError("static_steps must be unique and within the frame and step limits")
         if self.pair_event is not None and self.interface_event is not None:
             raise ValueError("choose one pair or interface event filter")
         witnesses = self.interface_event_witnesses

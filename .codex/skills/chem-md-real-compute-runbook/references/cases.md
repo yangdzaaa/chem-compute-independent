@@ -1,4 +1,66 @@
-# 快照 73 既有 AI 审阅笔记，待人工确认
+# MD 运行案例与历史审阅笔记
+
+## 本机 CP2K Quickstep 与 Quantum ESPRESSO PWscf
+
+在 `md-engine` 发现 `md_engine_aimd_run` 和完整 schema。用 `prepare` 检查结构及计算协议。素材须位于项目目录内，以 SHA-256 指定基组、CP2K 势文件或每元素的 QE UPF 文件。准备结果中的 `input_text` 可核对固定的 PBE、Γ 点、周期、闭壳层方法和打印设置。单点用 `task="single_point"`，MD 用 `"md"` 并传 `steps`、`timestep_fs` 和 `temperature_k`，固定晶胞优化用 `"optimization"` 和 `steps`。这里的温度用于 NVE 的初始速度。小体系、单线程和最多 20 步用于验收与故障诊断。基组、赝势、截断、电子态及采样适用性须按科研目标核对。
+
+```json mcp=md_engine_aimd_run case=local-aimd-prepare
+{
+  "project_root": "/absolute/project",
+  "operation": "prepare",
+  "protocol": {
+    "task": "single_point",
+    "expected_version": "2025.1",
+    "method_ref": "cp2k-pbe-h2",
+    "geometry": {
+      "symbols": ["H", "H"],
+      "positions_angstrom": [[0, 0, 0], [0.74, 0, 0]],
+      "cell_angstrom": [[6, 0, 0], [0, 6, 0], [0, 0, 6]]
+    },
+    "method": {
+      "engine": "cp2k",
+      "basis": {"path": "BASIS_MOLOPT", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+      "potential": {"path": "GTH_POTENTIALS", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+      "kinds": {"H": {"basis": "DZVP-MOLOPT-GTH", "potential": "GTH-PBE-q1"}},
+      "cutoff_ry": 280,
+      "relative_cutoff_ry": 40
+    }
+  }
+}
+```
+
+将示例中的文件摘要换为实际摘要。QE 的 `method` 使用 `engine="qe"`，每个 `kinds` 项提供 `potential` 与 `mass_amu`，同时声明波函数和密度截断 `cutoff_ry`、`density_cutoff_ry`。本机需在 MCP 进程的 PATH 中提供可信原生可执行文件，并声明精确版本。收到准备结果后，向同一工具提交原 `protocol`、`operation="run"`、`execute=true`、新 `run_id` 及 `expected_input_sha256`。证据根由 `CHEM_COMPUTE_EVIDENCE_ROOT` 指定，且应位于源码工作区之外。每次运行使用独立目录、固定引擎参数、单线程和受限的超时及文件大小。
+
+```json mcp=md_engine_aimd_run case=local-aimd-status
+{
+  "project_root": "/absolute/project",
+  "operation": "status",
+  "run_id": "h2-scf",
+  "attempt": 1
+}
+```
+
+从另一条连接用 `status` 查询运行。原入口重发同一尝试也只返回已有状态。进程退出未确认时保留原目录并查询回执。已有明确失败的回执时，用同一输入、上次 `receipt_sha256` 和下一个 `attempt` 重试原任务。状态查询发现已发布文件被替换时会撤下导入参数。
+
+要接续 CP2K NVE，先确认结果中的 `checkpoint` 存在，再给新 `prepare` 和 `run` 请求加入 `continuation={"run_id":"parent-md","attempt":1,"receipt_sha256":"<父回执 SHA-256>"}`，保持几何、版本、基组、势、时间步和方法一致，用新的 `run_id` 指定后续段。工具核对检查点和可执行文件哈希并恢复位置、速度及原生计数。检查点须和父段末帧的位置、步号和时间相符。若续段首帧和检查点不符，保留两份回执并核对原生输出。QE 本地重试从头运行，QE 原生中断续跑仍需兼容的 `.save` 与停机证据。 [CP2K EXT_RESTART](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/EXT_RESTART.html) · [QE restart_mode](https://www.quantum-espresso.org/Doc/INPUT_PW.html#restart_mode)
+
+运行回执将进程退出码、全日志检查和科学资格分别记录。用 `attempt_path` 作分析项目根，把 `inspect_request` 交给 `md_analysis_aimd`。核对输出摘要后，将 `ingest_segment` 放入 `ingest.segments`，以新项目内缓存执行导入。用 `frame` 查力、应力、单位和 SCF 证据。优化看 `inspection.log.optimization_termination`，并核对末态收敛判据。CP2K BFGS 将优化步的 SCF 和应力与其原生能量行对齐。未配对的尾帧保留未知。短 MD 只验证步骤与帧的衔接，平衡和采样充分性须单独判断。 [CP2K 2025.1 TRAJECTORY](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/TRAJECTORY.html) · [QE INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
+
+已知要复算的优化步可用 `static_steps` 精确导出，即使原输出没有物理时间。选择前用 `frame` 核对步号、SCF 和原子顺序，避免把优化帧当作 MD 样本。SCF 证据不足时先改选有证据的步或重新回收源日志。
+
+```json mcp=md_analysis_aimd case=local-aimd-static-step
+{
+  "project_root": "/absolute/attempt", "execute": true,
+  "request": {
+    "operation": "select", "store_path": "aimd.db", "destination": "static-label-input",
+    "options": {"static_steps": [1], "static_geometry_format": "cp2k", "converged_only": true}
+  }
+}
+```
+
+用于复核标签时，从同一几何发起新的单点，并保留原始 `method_ref` 和原子映射。绑定输入的力、应力和能量单位以 `frame` 返回和标签回执为准。若优化末帧重复打印，按实际评估的步号选帧。
+
+## 快照 73 既有 AI 审阅笔记，待人工确认
 
 ## review:R09 · 周期边界下的扩散分析
 

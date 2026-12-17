@@ -3,13 +3,61 @@
 import sys
 
 from chem_compute_core.project_runtime_ports import configure_project_runtime
+from chem_compute_core.runtime_support import ToolSpec
 from chem_compute_ops.project_execution import ProjectExecutionRuntime
 
 from chem_compute_md import gromacs_runtime as _implementation
 
 configure_project_runtime(ProjectExecutionRuntime())
-def __getattr__(name):
-    return getattr(_implementation, name)
+_base_tools = getattr(_implementation, "_base_md_engine_tools", _implementation.tools)
 
 
+def tools() -> list[ToolSpec]:
+    from chem_compute_md.aimd_local_run import REQUEST
+
+    return [
+        *_base_tools(),
+        ToolSpec(
+            name="md_engine_aimd_run",
+            description=(
+                "Prepare, start once or observe bounded local CP2K Quickstep or Quantum ESPRESSO "
+                "PWscf single-point, NVE MD or fixed-cell optimization. Execute with a prepared "
+                "input hash and immutable attempt ID. Results hand off to md_analysis_aimd."
+            ),
+            input_schema={"type": "object", **REQUEST.json_schema()},
+            handler=md_engine_aimd_run,
+            annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        ),
+    ]
+
+
+def md_engine_aimd_run(arguments):
+    from pathlib import Path
+
+    from chem_compute_md.aimd_local_run import local_aimd_run
+
+    from servers.authorization import (
+        AuthorizationTicketRootPolicyError,
+        assert_no_reparse_path,
+        resolve_project_root,
+    )
+
+    try:
+        root = resolve_project_root(arguments["project_root"])
+        assert_no_reparse_path(root, Path(arguments["project_root"]))
+    except (AuthorizationTicketRootPolicyError, OSError, ValueError) as exc:
+        return {"status": "blocked", "blockers": ["aimd_project_scope_invalid"], "diagnostic": str(exc)}
+    def scoped(path):
+        try:
+            assert_no_reparse_path(root, path)
+        except AuthorizationTicketRootPolicyError as exc:
+            raise ValueError(str(exc)) from exc
+
+    return local_aimd_run(arguments | {"project_root": str(root)}, check_path=scoped)
+
+
+# The MD adapter is also loaded under a separate name by source checks. Keep the
+# original implementation module and register the AIMD tool once per catalog.
+_implementation._base_md_engine_tools = _base_tools
+_implementation.tools = tools
 sys.modules[__name__] = _implementation
