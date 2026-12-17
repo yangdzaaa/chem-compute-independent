@@ -139,6 +139,10 @@ class FrameBinding(MlpInput):
     trajectory_id: Name
     split: Literal["train", "validation", "test"]
     source: MlpLabelSource
+    metal_group: Name | None = None
+    rotation_group: Name | None = None
+    structure_class: Name | None = None
+    sample_weight: Annotated[FiniteFloat, Field(gt=0, le=100)] = 1.0
 
 
 def json_bytes(value):

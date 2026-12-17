@@ -11,8 +11,9 @@ from threading import Lock
 from time import perf_counter
 from typing import Annotated, ClassVar, Literal
 
-from pydantic import Field, FiniteFloat, ValidationError
+from pydantic import Field, FiniteFloat, ValidationError, model_validator
 
+from chem_compute_ml import mlp_sevennet
 from chem_compute_ml.mlp_calibration import summarize_force_calibration
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
@@ -68,6 +69,10 @@ class StepLearningRate(MlpInput):
 
 
 class FitSettings(MlpInput):
+    backend: Literal["chgnet", "sevennet"] = Field(
+        default="chgnet", exclude_if=lambda value: value == "chgnet",
+        description="Local model architecture. SevenNet 0.12.1 trains a small CPU potential.",
+    )
     seed: Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
     epochs: Annotated[int, Field(strict=True, ge=1, le=100)]
     learning_rate: Annotated[FiniteFloat, Field(gt=0, le=0.1)]
@@ -88,8 +93,8 @@ class FitRequest(FitSettings):
 
 
 class PotentialArtifact(MlpInput):
-    version: Literal["chem_compute_mlp.chgnet_small.v1"]
-    runtime_versions: dict[str, str] = Field(max_length=4)
+    version: Literal["chem_compute_mlp.chgnet_small.v1", "chem_compute_mlp.sevennet_small.v1"]
+    runtime_versions: dict[str, str] = Field(max_length=12)
     dataset_sha256: SHA256
     previous_model_sha256: SHA256 | None = None
     method_ref: Name
@@ -128,9 +133,27 @@ class PotentialArtifact(MlpInput):
     # One contiguous little-endian float32 array, ordered by known model state keys.
     weights_f32le_base64: Annotated[str, Field(min_length=1, max_length=524288)]
 
+    @model_validator(mode="after")
+    def _backend_electronic_state(self):
+        if self.version == mlp_sevennet.VERSION:
+            _check_sevennet_state(self.electronic_state)
+        return self
 
-def _backend():
+
+def _check_sevennet_state(state):
+    if state is not None and (state.charge != 0 or state.multiplicity != 1):
+        raise MlpError("sevennet_requires_neutral_singlet_labels")
+
+
+def _backend(version=MODEL_VERSION):
     import torch
+
+    if version == mlp_sevennet.VERSION:
+        versions = {
+            name: importlib.metadata.version(name)
+            for name in (*mlp_sevennet.SEVENNET_VERSIONS, "torch", "ase", "numpy")
+        }
+        return torch, None, versions
     from chgnet.model.model import CHGNet
 
     versions = {
@@ -170,6 +193,18 @@ def _new_model(torch, chgnet, seed):
     return model
 
 
+def _new_sevennet(torch, seed, compositions):
+    from ase.data import atomic_numbers
+
+    elements = {symbol for row in compositions for symbol in row}
+    if not elements or any(not atomic_numbers.get(symbol) for symbol in elements):
+        raise MlpError("sevennet_elements_missing")
+    numbers = sorted(atomic_numbers[symbol] for symbol in elements)
+    with _MODEL_INITIALIZATION_LOCK, torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        return mlp_sevennet.build_model(numbers, CUTOFF_ANGSTROM).float()
+
+
 def _encode_weights(model):
     arrays = [
         tensor.detach().cpu().numpy().astype("<f4", copy=False).tobytes()
@@ -182,13 +217,17 @@ def _load(artifact, expected_sha256):
     payload = PotentialArtifact.model_validate(artifact)
     if digest(payload.model_dump(mode="json")) != expected_sha256:
         raise MlpError("model_digest_mismatch")
-    torch, chgnet, versions = _backend()
+    torch, chgnet, versions = _backend(payload.version)
     if payload.runtime_versions != versions:
         raise MlpError("model_runtime_version_mismatch", versions)
     low, high = payload.volume_per_atom_angstrom3
     if not 3 <= low <= high:
         raise MlpError("invalid_model_volume_range")
-    model = _new_model(torch, chgnet, 0)
+    model = (
+        _new_sevennet(torch, 0, payload.compositions)
+        if payload.version == mlp_sevennet.VERSION
+        else _new_model(torch, chgnet, 0)
+    )
     _restore_weights(model, torch, payload.weights_f32le_base64)
     return model, payload
 
@@ -210,7 +249,10 @@ def _restore_weights(model, torch, encoded):
     restored = {}
     for key, tensor in state:
         end = offset + tensor.numel()
-        restored[key] = torch.from_numpy(values[offset:end].reshape(tensor.shape))
+        value = torch.from_numpy(values[offset:end].reshape(tensor.shape))
+        if not tensor.is_floating_point() and not torch.equal(value, tensor):
+            raise MlpError("model_static_buffer_mismatch", key)
+        restored[key] = value
         offset = end
     model.load_state_dict(restored, strict=True)
 
@@ -308,8 +350,9 @@ def load_mlp_calculator(artifact, expected_sha256):
 
     model, payload = _load(artifact, expected_sha256)
     model.eval()
+    native = mlp_sevennet.calculator(model) if payload.version == mlp_sevennet.VERSION else None
 
-    class FittedChgnetCalculator(Calculator):
+    class FittedPotentialCalculator(Calculator):
         implemented_properties: ClassVar[list[str]] = ["energy", "forces", "stress"]
 
         def calculate(self, atoms=None, properties=None, system_changes=all_changes):
@@ -321,14 +364,22 @@ def load_mlp_calculator(artifact, expected_sha256):
                 _check_structure(clean, payload.min_distance_angstrom, payload)
                 # Runtime requires derivatives even during inference.
                 with torch.enable_grad():
-                    prediction = model.predict_graph(_graph(model, clean), task="efs")
-                results = {
-                    "energy": float(prediction["e"]) * len(clean)
-                    + _reference_energy(clean, payload.atomic_reference_ev),
-                    "forces": np.asarray(prediction["f"], dtype=float),
-                    "stress": full_3x3_to_voigt_6_stress(np.asarray(prediction["s"], dtype=float))
-                    / STRESS_GPA_PER_EV_ANGSTROM3,
-                }
+                    if native is None:
+                        prediction = model.predict_graph(_graph(model, clean), task="efs")
+                        results = {
+                            "energy": float(prediction["e"]) * len(clean),
+                            "forces": np.asarray(prediction["f"], dtype=float),
+                            "stress": full_3x3_to_voigt_6_stress(np.asarray(prediction["s"], dtype=float))
+                            / STRESS_GPA_PER_EV_ANGSTROM3,
+                        }
+                    else:
+                        clean.calc = native
+                        results = {
+                            "energy": float(clean.get_potential_energy()),
+                            "forces": np.asarray(clean.get_forces(), dtype=float),
+                            "stress": np.asarray(clean.get_stress(), dtype=float),
+                        }
+                results["energy"] += _reference_energy(clean, payload.atomic_reference_ev)
                 if not all(np.isfinite(value).all() for value in results.values()):
                     raise MlpError("nonfinite_prediction")
                 self.results = results
@@ -337,7 +388,7 @@ def load_mlp_calculator(artifact, expected_sha256):
                 self.reset()
                 raise
 
-    return FittedChgnetCalculator()
+    return FittedPotentialCalculator()
 
 
 def _failure(exc, stage):
@@ -424,7 +475,7 @@ def _restore_epoch(model, optimizer, rng, torch, snapshot, expected_steps):
     torch.random.set_rng_state(torch.tensor(cpu_rng, dtype=torch.uint8))
 
 
-def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None):
+def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None, on_step=None):
     import numpy as np
 
     optimizer = torch.optim.Adam(model.parameters(), lr=request.learning_rate)
@@ -437,24 +488,48 @@ def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None):
     )
     rng = np.random.default_rng(request.seed)
     steps = []
+    count = len(prepared)
+    offset, permutation, loss_sum = 0, [], 0.0
     if snapshot is not None:
         steps = list(snapshot["losses"])
-        if not steps or len(steps) > request.epochs or any(
+        if len(steps) > request.epochs or any(
             type(loss) not in {int, float} or not math.isfinite(loss) or loss < 0 for loss in steps
         ):
             raise MlpError("mlp_epoch_invalid_loss_history")
-        _restore_epoch(model, optimizer, rng, torch, snapshot, len(steps) * len(prepared))
+        if on_step is not None:
+            offset = snapshot.get("offset")
+            permutation = snapshot.get("permutation")
+            loss_sum = snapshot.get("loss_sum")
+            if (
+                type(offset) is not int or not 0 <= offset < count
+                or not isinstance(permutation, list)
+                or any(type(index) is not int for index in permutation)
+                or sorted(permutation) != (list(range(count)) if offset else [])
+                or type(loss_sum) not in {float, int} or not math.isfinite(loss_sum)
+                or loss_sum < 0 or (not offset and loss_sum != 0)
+                or (len(steps) == request.epochs and offset)
+            ):
+                raise MlpError("mlp_step_checkpoint_invalid_cursor")
+        _restore_epoch(model, optimizer, rng, torch, snapshot, len(steps) * count + offset)
         _restore_scheduler(optimizer, scheduler, snapshot.get("scheduler"), len(steps))
     for epoch in range(len(steps) + 1, request.epochs + 1):
-        loss_sum = 0.0
-        for index in rng.permutation(len(prepared)):
+        if not offset:
+            permutation = rng.permutation(count).tolist()
+        for position in range(offset, count):
+            index = permutation[position]
             graph, target_e, forces, stress, sample_weight = prepared[index]
             optimizer.zero_grad(set_to_none=True)
-            predicted = model([graph], task="efs" if request.stress_weight else "ef")
-            loss = (predicted["e"][0] - target_e).square()
-            loss = loss + request.force_weight * ((predicted["f"][0] - forces).square().mean())
+            if request.backend == "sevennet":
+                predicted_e, predicted_f, predicted_stress = mlp_sevennet.predict(model, graph)
+            else:
+                predicted = model([graph], task="efs" if request.stress_weight else "ef")
+                predicted_e, predicted_f = predicted["e"][0], predicted["f"][0]
+                predicted_stress = (
+                    predicted["s"][0] / STRESS_GPA_PER_EV_ANGSTROM3 if request.stress_weight else None
+                )
+            loss = (predicted_e - target_e).square()
+            loss = loss + request.force_weight * (predicted_f - forces).square().mean()
             if request.stress_weight:
-                predicted_stress = predicted["s"][0] / STRESS_GPA_PER_EV_ANGSTROM3
                 loss = loss + request.stress_weight * (predicted_stress - stress).square().mean()
             loss = loss * sample_weight
             if not torch.isfinite(loss):
@@ -465,11 +540,21 @@ def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None):
             )
             optimizer.step()
             loss_sum += float(loss.detach())
-        steps.append(loss_sum / len(prepared))
+            update = (epoch - 1) * count + position + 1
+            if on_step is not None and position + 1 < count and update % on_step[0] == 0:
+                state = _epoch_snapshot(model, optimizer, rng, torch, steps, scheduler)
+                on_step[1](update, dict(state, offset=position + 1,
+                                        permutation=permutation, loss_sum=loss_sum))
+        steps.append(loss_sum / count)
         if scheduler is not None:
             scheduler.step()
+        update = epoch * count
+        if on_step is not None and (update % on_step[0] == 0 or epoch == request.epochs):
+            state = _epoch_snapshot(model, optimizer, rng, torch, steps, scheduler)
+            on_step[1](update, dict(state, offset=0, permutation=[], loss_sum=0.0))
         if on_epoch is not None and (epoch % on_epoch[0] == 0 or epoch == request.epochs):
             on_epoch[1](epoch, _epoch_snapshot(model, optimizer, rng, torch, steps, scheduler))
+        offset, loss_sum = 0, 0.0
     return steps
 
 
@@ -484,12 +569,17 @@ def fit_mlp(
     on_trained=None,
     snapshot=None,
     on_epoch=None,
+    on_step=None,
 ):
-    """Fit the versioned small CPU CHGNet or fine-tune an artifact of this architecture."""
+    """Fit or fine-tune a versioned small CPU potential."""
     started = perf_counter()
     stage = "validate_input"
     try:
         spec = FitRequest.model_validate(request)
+        if on_step is not None and on_epoch is not None:
+            raise MlpError("conflicting_optimizer_checkpoint_cadence")
+        if snapshot is not None and on_step is None and on_epoch is None:
+            raise MlpError("optimizer_resume_requires_checkpoint_cadence")
         canonical = [(frame, canonical_labels(frame)) for frame in spec.frames]
         lineage, groups, keys = check_dataset(
             spec.frames, geometries_in_order=(labels[0] for _, labels in canonical)
@@ -535,10 +625,21 @@ def fit_mlp(
             raise MlpError("initial_artifact_and_sha256_required_together")
         stage = "prepare_training"
         prepared_started = perf_counter()
-        torch, chgnet, versions = _backend()
+        version = mlp_sevennet.VERSION if spec.backend == "sevennet" else MODEL_VERSION
+        if version == mlp_sevennet.VERSION:
+            _check_sevennet_state(train[0][0].source.electronic_state)
+        torch, chgnet, versions = _backend(version)
+        train_compositions = [composition(labels[0]) for _, labels in train]
         evidence_kinds = {frame.source.evidence_kind for frame in spec.frames}
         if initial_artifact is not None:
             model, prior = _load(initial_artifact, initial_sha256)
+            if prior.version != version:
+                raise MlpError("fine_tune_backend_mismatch")
+            if version == mlp_sevennet.VERSION and (
+                {symbol for row in train_compositions for symbol in row}
+                != {symbol for row in prior.compositions for symbol in row}
+            ):
+                raise MlpError("sevennet_fine_tune_elements_mismatch")
             if lineage != _lineage(prior) or references != prior.atomic_reference_ev:
                 raise MlpError("fine_tune_reference_mismatch")
             _check_independence(prior, [frame for frame, _ in canonical if frame.split != "train"])
@@ -567,7 +668,11 @@ def fit_mlp(
         elif protected_holdouts:
             raise MlpError("protected_holdouts_require_initial_model")
         else:
-            model = _new_model(torch, chgnet, spec.seed)
+            model = (
+                _new_sevennet(torch, spec.seed, train_compositions)
+                if version == mlp_sevennet.VERSION
+                else _new_model(torch, chgnet, spec.seed)
+            )
         prepared, compositions, volumes = [], [], []
         pair_samples = defaultdict(lambda: defaultdict(list))
         for row, (atoms, energy, forces, stress) in train:
@@ -580,7 +685,8 @@ def fit_mlp(
             volumes.append(atoms.get_volume() / len(atoms))
             prepared.append(
                 (
-                    _graph(model, atoms),
+                    mlp_sevennet.graph(atoms, CUTOFF_ANGSTROM)
+                    if version == mlp_sevennet.VERSION else _graph(model, atoms),
                     (energy - _reference_energy(atoms, references)) / len(atoms),
                     torch.tensor(forces, dtype=torch.float32),
                     None if stress is None else torch.tensor(stress, dtype=torch.float32),
@@ -589,12 +695,13 @@ def fit_mlp(
             )
         stage = "train"
         training_started = perf_counter()
-        if on_epoch is None:
+        if on_epoch is None and on_step is None:
             losses = _train(spec, model.train(), prepared, torch)
         else:
             with _MODEL_INITIALIZATION_LOCK, torch.random.fork_rng(devices=[]):
                 torch.random.default_generator.manual_seed(spec.seed)
-                losses = _train(spec, model.train(), prepared, torch, snapshot=snapshot, on_epoch=on_epoch)
+                losses = _train(spec, model.train(), prepared, torch, snapshot=snapshot,
+                                on_epoch=on_epoch, on_step=on_step)
         training_ended = perf_counter()
         stage = "training_checkpoint"
         pad = spec.volume_padding_fraction
@@ -610,7 +717,7 @@ def fit_mlp(
             for key, pairs in pair_samples.items()
         }
         artifact = PotentialArtifact(
-            version=MODEL_VERSION,
+            version=version,
             runtime_versions=versions,
             dataset_sha256=digest(spec.model_dump(mode="json")),
             previous_model_sha256=initial_sha256,
@@ -650,14 +757,24 @@ def fit_mlp(
             "training_recovery": {
                 **TRAINING_RECOVERY,
                 **({
-                    "recovery_boundary": "completed_epoch",
-                    "interruption_before_boundary": "repeat_work_since_latest_epoch_checkpoint",
+                    "recovery_boundary": "completed_optimizer_step" if on_step else "completed_epoch",
+                    "interruption_before_boundary": (
+                        "repeat_work_since_latest_step_checkpoint" if on_step
+                        else "repeat_work_since_latest_epoch_checkpoint"
+                    ),
                     "optimizer_state_persisted": True,
                     "numpy_rng_state_persisted": True,
                     "torch_rng_state_persisted": True,
                     "learning_rate_schedule": "step_lr" if spec.learning_rate_decay else "constant",
                     "resumed_epochs": len(snapshot["losses"]) if snapshot is not None else 0,
-                } if on_epoch is not None else {}),
+                } if on_epoch is not None or on_step is not None else {}),
+                **({
+                    "resumed_optimizer_steps": (
+                        len(snapshot["losses"]) * len(train) + snapshot["offset"]
+                        if snapshot is not None else 0
+                    ),
+                    "sample_cursor_persisted": True,
+                } if on_step is not None else {}),
             },
             "training_seconds": perf_counter() - started,
             "phase_seconds": {
