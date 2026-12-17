@@ -75,6 +75,29 @@ def test_compare_and_set_lifecycle(store) -> None:
     ]
 
 
+def test_reuses_one_bounded_connection_for_sequential_writes(store, monkeypatch) -> None:
+    import chem_compute_ops.postgresql_durable_state_store as module
+
+    key = (store.dsn, False)
+    with module._CONNECTION_POOL_LOCK:
+        prior = module._CONNECTION_POOL.pop(key, [])
+    for connection in prior:
+        connection.close()
+    opened = []
+    original = store._open_connection
+
+    def open_connection():
+        connection = original()
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(store, "_open_connection", open_connection)
+    for index in range(4):
+        task = DurableStateKey(scope="pooled", entity_id=f"task-{index}")
+        store.compare_and_set(_request(task, 0, {"index": index}))
+    assert len(opened) == 1
+
+
 def test_read_only_store_refuses_writes(store) -> None:
     key = DurableStateKey(scope="submission_case", entity_id="project:task-2")
     store.compare_and_set(_request(key, 0, {"a": 1}))

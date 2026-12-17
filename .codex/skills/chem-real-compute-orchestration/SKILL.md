@@ -28,6 +28,12 @@ Use Chem Compute MCP first for every calculation operation, including reads and 
 For recurring status checks, use `chem_compute_project_status` once before making extra probes. Read `job_summary` for a bound VASP or Gaussian task. For VASP use `task_ids`, `status_scope="project"` (optionally with a TSV `manifest_path`), `expected_jobs`, or `monitor_id` with the project root. Monitor snapshots are historical. Report observation age, heartbeat, coverage, pending reasons, numerical progress and unknowns separately. Request `changes_only=true` on subsequent live batch reads, or set `max_age_seconds` only if a cached observation is acceptable. Fetch several live schemas on one server with `chem_compute_list_tools(server=..., tools=[...])`.
 
 For repeated large cohorts, keep the receipt TSV inside the project and pass its `manifest_path` with `status_scope="project"` instead of resending job mappings. Use the last `page_token` as `since_token` with `changes_only=true` for the next observation. Reserve `page_token` itself for paging the same observation. Set a short `timeout_seconds` for a quick check. Only opt into `stale_if_error_seconds` if historical context is acceptable. A stale response cannot confirm job changes or justify retries.
+For large project-task adoption pages, the PostgreSQL authority reuses bounded
+libpq sessions within the process. Each task still commits its durable receipt
+independently, so a client exit leaves only the committed prefix and the next
+call resumes at `progress.next_offset`. A connection failure at a write
+boundary returns the task as uncertain and requires reconciliation. This
+reduces connection setup without combining task revisions into one transaction.
 
 SSH, SCP, rsync and direct scheduler commands are a fallback for the affected operation only. A successful result, a discovery call alone, an invalid request, a denied authorization or an uncertain submission gives no basis for direct retry. Use an observed capability gap or an applicable tool failure, keep the same target, operation and directory or job ID, and return to MCP for the next step. A supported local Codex hook reads the actual return, so use the tool in the same turn as the fallback. When a submit result is uncertain, reconcile the scheduler job through MCP before reissuing any submission.
 
