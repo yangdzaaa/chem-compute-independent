@@ -458,7 +458,7 @@ class ProjectExecutionRuntime:
 
     def observe(self, arguments: JsonDict, log_names: list[str]) -> JsonDict:
         if arguments.get("backend") == "local":
-            from chem_compute_ops.project_local_run import observe_local_run
+            from chem_compute_ops.project_local_run import local_log_tail, observe_local_run
 
             if arguments.get("execute") is not True:
                 return {"status": "planned", "local_terminal_confirmed": False}
@@ -470,6 +470,10 @@ class ProjectExecutionRuntime:
                             "submission_uncertain": True, "retry_permitted": False, "next_action": "reconcile"}
                 return _blocked("indexed_local_run_required")
             result.pop("local_output_receipt", None)
+            if (arguments.get("include_logs") or arguments.get("include_progress")) and not result.get("submission_uncertain"):
+                result["logs"] = [
+                    local_log_tail(Path(arguments["workdir"]), name) for name in log_names[:4]
+                ]
             return result
         jobs = arguments.get("job_ids") or ([arguments["job_id"]] if arguments.get("job_id") else [])
         if not jobs:

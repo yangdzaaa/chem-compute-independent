@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Barrier
 from urllib.parse import urlsplit
 
 import pytest
@@ -25,6 +27,7 @@ COLLECT = "chem_compute_project_collect"
 ANALYZE = "chem_compute_project_analyze"
 RECOVER = "chem_compute_project_recover"
 PREPARE = "chem_compute_project_prepare"
+TASKS = "chem_compute_project_tasks"
 
 _SERVER = """
 import os, sys
@@ -249,3 +252,158 @@ def test_native_local_run_reconciles_without_redispatch(native_case, fault, monk
         else:
             assert (parsed.get("analysis_result") or {}).get("quality", {}).get("status") != "pass"
         assert len((directory / "invocations").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("direction", ["forward", "reverse"])
+def test_native_local_gaussian_irc_uses_stdin_and_keeps_direction(native_case, direction, monkeypatch):
+    directory, root, env = native_case
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", env["CHEM_COMPUTE_EVIDENCE_ROOT"])
+    gaussian_input = root / "irc.gjf"
+    gaussian_input.write_text(
+        "%chk=irc.chk\n%nprocshared=1\n%mem=256MB\n"
+        f"#p HF/3-21G IRC=(CalcFC,{direction})\n\n"
+        "IRC fixture\n\n0 1\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n\n"
+    )
+    executable = directory / "controlled-gaussian"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, time\nfrom pathlib import Path\n"
+        "text = sys.stdin.read()\n"
+        "assert '%chk=irc.chk' in text\n"
+        "assert Path(os.environ['GAUSS_SCRDIR']).is_dir()\n"
+        "print('Entering Gaussian System, Link 0=g16')\n"
+        f"assert 'CalcFC,{direction}' in text\n"
+        f"print('Point Number 1 in {direction.upper()} path direction.')\n"
+        f"print('Point Number 2 in {direction.upper()} path direction.', flush=True)\n"
+        "control = Path(os.environ['CHEM_TEST_SOLVER_DIR'])\n"
+        "(control / 'running').touch()\n"
+        "for _ in range(400):\n"
+        "    if (control / 'release').exists():\n"
+        "        break\n"
+        "    time.sleep(0.025)\n"
+        "else:\n"
+        "    raise SystemExit(80)\n"
+        "print('Reaction path calculation complete.')\n"
+        "print('SCF Done: E(RHF) = -1.100000 A.U.')\n"
+        "print('Normal termination of Gaussian 16')\n"
+    )
+    executable.chmod(0o700)
+    env["CHEM_COMPUTE_LOCAL_GAUSSIAN_EXECUTABLE"] = str(executable)
+    with _server(env) as process:
+        schemas = _discover(process, [PREPARE, SUBMIT, STATUS, COLLECT, ANALYZE, RECOVER, RECONCILE, TASKS])
+        common = {"project_root": str(root), "task_id": "irc-local", "engine": "gaussian",
+                  "backend": "local", "input_path": "irc.gjf", "task_family": "irc",
+                  "resources": {"nodes": 1, "ntasks": 1, "mem": "256M", "partition": "local",
+                                "walltime": "00:00:10"}}
+        prepared = call_mcp_tool(process, PREPARE, {**common, "execute": True}, 20)
+        assert prepared["status"] == "prepared", prepared
+        task_args = {"project_root": str(root), "task_id": "irc-local", "receipt_detail": "full", "execute": True}
+        example = skill_example("chem-real-compute-orchestration", SUBMIT, case="local_gaussian_irc")
+        request = {**example, **task_args}
+        validate(request, schemas[SUBMIT])
+        if direction == "forward":
+            with _server({**env, "CHEM_COMPUTE_LOCAL_GAUSSIAN_EXECUTABLE": ""}) as unconfigured:
+                unavailable = call_mcp_tool(unconfigured, SUBMIT, request, 21)
+                assert unavailable["status"] == "blocked"
+                assert unavailable["blockers"] == ["local_engine_execution_not_configured"]
+            staged_input = Path(prepared["workdir"]) / "irc.gjf"
+            original_deck = staged_input.read_bytes()
+            staged_input.write_bytes(original_deck + b"\n")
+            changed = call_mcp_tool(process, SUBMIT, request, 21)
+            assert changed["blockers"] == ["sealed_input_identity_changed"]
+            staged_input.write_bytes(original_deck)
+        submitted = call_mcp_tool(process, SUBMIT, request, 21)
+        assert submitted["status"] == "submitted", str(submitted)
+        assert submitted["local_run_id"] and "job_id" not in submitted
+        from chem_compute_ops.project_task_store import task_directory
+
+        task_files, _ = task_directory(task_args)
+        _wait_for((directory / "running").exists)
+        live = call_mcp_tool(process, STATUS, {**task_args, "include_progress": True}, 22)
+        assert live["status"] == "running", live
+        assert live["progress"]["parsed"]["family_evidence"]["irc_" + direction + "_points"] == 2
+        assert sum(item.get("bytes_read", 0) for item in live["logs"]) <= 3 * 32 * 1024
+        (directory / "release").touch()
+        _wait_for((task_files / "local-run-exit.json").exists)
+        status = call_mcp_tool(process, STATUS, task_args, 23)
+        assert status["status"] == "completed", status
+        exit_path = task_files / "local-run-exit.json"
+        original_receipt = exit_path.read_bytes()
+        exit_path.write_text(json.dumps({**json.loads(original_receipt), "id": "0" * 32}))
+        reconcile = {key: value for key, value in task_args.items() if key != "receipt_detail"}
+        validate(reconcile, schemas[RECONCILE])
+        conflict = call_mcp_tool(process, RECONCILE, reconcile, 24)
+        assert conflict["status"] == "uncertain" and "local_run_receipt_invalid" in conflict["blockers"]
+        exit_path.write_bytes(original_receipt)
+        reconciled = call_mcp_tool(process, RECONCILE, reconcile, 25)
+        assert reconciled["status"] == "completed", reconciled
+        collected = call_mcp_tool(process, COLLECT, {**task_args, "artifact_names": ["irc.log"]}, 26)
+        assert collected["status"] == "collected", collected
+        analyzed = call_mcp_tool(process, ANALYZE, task_args, 27)
+        assert analyzed["status"] == "analyzed", analyzed
+        evidence = analyzed["analysis_result"]["family_evidence"]
+        assert evidence["irc_" + direction + "_points"] == 2
+        assert evidence["irc_" + ("reverse" if direction == "forward" else "forward") + "_points"] == 0
+        assert analyzed["analysis_result"]["last_scf_energy_hartree"] == pytest.approx(-1.1)
+        recovery = {**reconcile, "new_task_id": "irc-local-recovered", "recovery_mode": "original"}
+        validate(recovery, schemas[RECOVER])
+        recovered = call_mcp_tool(process, RECOVER, recovery, 28)
+        assert recovered["status"] == "inputs_recovered", recovered
+        assert (Path(recovered["workdir"]) / "irc.gjf").read_bytes() == gaussian_input.read_bytes()
+        assert not (Path(recovered["workdir"]) / "irc.log").exists()
+        batch = {"project_root": str(root), "view": "results",
+                 "task_ids": ["irc-local-recovered", "irc-local", "missing"]}
+        validate(batch, schemas[TASKS])
+        recorded = call_mcp_tool(process, TASKS, batch, 29)
+        assert recorded["missing_task_ids"] == ["missing"]
+        assert [item["task_id"] for item in recorded["tasks"]] == batch["task_ids"][:2]
+        child, parent = recorded["tasks"]
+        assert child["backend"] == parent["backend"] == "local"
+        assert parent["local_run_id"] == submitted["local_run_id"]
+        assert parent["local_terminal_confirmed"] and parent["exit_code"] == 0
+
+
+def test_local_directory_claim_allows_only_one_independent_task(native_case, monkeypatch):
+    directory, root, env = native_case
+    from chem_compute_ops.project_execution import file_identity
+    from chem_compute_ops.project_task_store import task_directory
+
+    from chem_compute_ops import project_local_run as runtime
+
+    for name in ("CHEM_COMPUTE_EVIDENCE_ROOT", "CHEM_TEST_SOLVER_DIR", "CHEM_COMPUTE_LOCAL_ORCA_EXECUTABLE"):
+        monkeypatch.setenv(name, env[name])
+    workdir = root / "shared-run"
+    workdir.mkdir()
+    (workdir / "water.inp").write_bytes((root / "water.inp").read_bytes())
+    record = {"preparation_plan": {"input_file": "water.inp", "local_bundle_dir": str(workdir)},
+              "input_identity": {"water.inp": file_identity(workdir / "water.inp")}}
+    arguments = {"project_root": str(root), "workdir": str(workdir), "engine": "orca",
+                 "backend": "local", "execute": True, "resources": {"walltime": "00:00:10"}}
+    gate = Barrier(2)
+    publish = runtime._publish
+
+    def concurrent_claim(path, data):
+        if path.name == ".chem-compute-local-run":
+            gate.wait(timeout=5)
+        publish(path, data)
+
+    monkeypatch.setattr(runtime, "_publish", concurrent_claim)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(runtime.submit_local_run, {**arguments, "task_id": task}, record,
+                                   ["water.out", "stderr"]) for task in ("first", "second")]
+        first, second = [future.result(timeout=10) for future in futures]
+    assert {first["status"], second["status"]} == {"submitted", "blocked"}
+    blocked, winner = (first, "second") if first["status"] == "blocked" else (second, "first")
+    assert blocked["blockers"] == ["local_run_directory_already_claimed"]
+    _wait_for((directory / "running").exists)
+    (directory / "release").touch()
+    selected = {**arguments, "task_id": winner}
+    task_files, _ = task_directory(selected)
+    _wait_for((task_files / "local-run-exit.json").exists)
+    assert len((directory / "invocations").read_text().splitlines()) == 1
+    assert runtime.observe_local_run(selected)["status"] == "completed"
+    displaced = root / "displaced"
+    workdir.rename(displaced)
+    workdir.mkdir()
+    (workdir / ".chem-compute-local-run").write_bytes((displaced / ".chem-compute-local-run").read_bytes())
+    assert runtime.observe_local_run(selected)["blockers"] == ["local_run_receipt_invalid"]

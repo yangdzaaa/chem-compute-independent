@@ -583,6 +583,18 @@ def recorded_result_card(record: JsonDict) -> JsonDict:
         "source_rechecked": False,
         "can_promote_to_success": False,
     }
+    context = record.get("context") or {}
+    observation = record.get("last_observation") or {}
+    for field in ("backend", "target"):
+        if field in context:
+            result[field] = context[field]
+    if "observed_at" in observation:
+        result["observed_at"] = observation["observed_at"]
+    if record.get("local_run_id"):
+        result.update({key: card[key] for key in ("local_run_id", "local_process_status", "local_terminal_confirmed")
+                       if key in card})
+        if "exit_code" in observation:
+            result["exit_code"] = observation["exit_code"]
     if record.get("action") == "assess" and not accepted:
         result["assessment_status"] = (
             record.get("status")
@@ -1475,6 +1487,7 @@ def hydrate_task(
         **arguments,
         "project_root": str(record.get("project_root") or arguments.get("project_root") or ""),
         "_project_preparation_plan": record.get("preparation_plan"),
+        "_project_local_run_id": record.get("local_run_id"),
     }
     if not arguments.get("job_ids") and not arguments.get("job_id"):
         hydrated["job_ids"] = record.get("job_ids", [])
@@ -1622,7 +1635,7 @@ def _same_submission_request(arguments: JsonDict, record: JsonDict) -> bool:
     )
     for name, digest in _input_hashes(record).items():
         path = workdir / name
-        if path.is_symlink():
+        if path.is_symlink() or (record.get("local_run_id") and not path.is_file()):
             return False
         if path.exists():
             if not path.is_file():

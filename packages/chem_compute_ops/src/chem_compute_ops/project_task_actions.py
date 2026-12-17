@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -578,6 +579,7 @@ class _ProjectTaskActions:
                                     or record.get("local_run_id") else "indexed_local_run_required")
             result.pop("local_output_receipt", None)
             result["side_effects_executed"] = False
+            result["observed_at"] = datetime.now(UTC).isoformat()
             try:
                 reference = save_task_event(
                     arguments, action="reconcile", result=result, expected_event_id=record["event_id"],

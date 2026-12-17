@@ -146,6 +146,13 @@ def _base_task_record(action: Any, arguments: dict[str, Any], result: dict[str, 
             record[key] = deepcopy(result[key])
         elif key in previous:
             record[key] = deepcopy(previous[key])
+    if (
+        record.get("local_run_id")
+        and record["local_run_id"] == previous.get("local_run_id")
+        and previous.get("local_terminal_confirmed")
+        and result.get("local_terminal_confirmed") is not True
+    ):
+        record["local_process_status"] = previous["local_process_status"]
     record["blockers"] = tasks._safe_authority_messages(result.get("blockers"))
     record["warnings"] = tasks._safe_authority_messages(result.get("warnings"))
     record["next_actions"] = tasks._safe_authority_messages(result.get("next_actions"))
