@@ -810,7 +810,7 @@ For known tools on multiple servers, request their complete schemas in one disco
 
 - For the identical request, pass its top-level `schema_version` as `if_schema_version` when you still hold its complete response. A `not_modified` response confirms that response can be reused.
 - For a changed selection, pass `known_tool_versions` as a map of server to canonical tool name to per-tool `schema_version`. Declare only rows you still hold and use the original detail and mode. `tools` contains complete rows for entries that need to be read again. Insert the locally held rows listed in `reused_tools` at their zero-based `position` values. Keep the returned routing metadata and check all inputs before invoking a tool. Use one of the two version parameters per request.
-- When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` to rebuild the selected definitions and return them in full. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
+- When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` on the affected domain to rebuild its catalog and return the requested definitions in full. Other domains can still use their cached definitions. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
 - In the next session, send the revised `selections` and the versions of the rows you retained. `invalidated_tools` identifies changed definitions and names unavailable in the inspected servers. Replace changed definitions with the returned rows, discard unavailable ones, and use `position` to restore the requested order. A missing requested name returns `unknown_tool`. Inspect `missing_tools` for corrections and use `next_call` to recover the remaining selection or open a suggested exact schema. Keep `index`, `summary`, `input` and `full` versions distinct.
 
 Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection and carries held versions for the remaining matches. Apply any invalidations as you read each page. If the selection changes, use the returned restart call and add the versions you still hold for the new selection. Reuse positions are relative to the current page. If a grouped exact request returns `correction_call`, it can retrieve the proposed definitions together. Check the canonical names and routes before invocation.
@@ -841,11 +841,37 @@ Use the following exact selection with clients that read `structuredContent`. It
 
 For an eligible local read, `chem_compute_call_tool` also accepts `text_mode="summary"` when the client reads `structuredContent`. Successful reads retain their units, diagnostics and provenance in the structured result. A mixed batch also includes full failed rows under `unsuccessful_items` in the text summary. Other calls retain full text. For a local batch, use `result_versions=true` on the first call. On a later call pass `known_result_versions` for batch IDs whose complete `result` bodies you still hold. Each item follows the current validation and execution path. A matching item has `result_reused=true` and a null `result`; combine its retained body with the current item metadata. Omit the held versions to recover bodies you no longer have.
 
+To recover full diagnostics for one row, send only that row in `batch` with the original common arguments. Omit `fields` and `known_result_versions`. A text-only client can request `text_mode="full"`.
+
 On a client deadline, send MCP `notifications/cancelled` for the outstanding local read if the client supports it. An already running synchronous read may finish its cleanup. Retry the affected read through the same tool after reconnecting. Cluster jobs have their own cancellation workflow and are outside this local batch path.
 
 If an execution row reports `domain_catalog_unavailable`, use its `next_call` to refresh and verify the selected tool before retrying those rows.
 
-Check `execution_reuse_available` in the exact definition. Set `reuse_execution=true` for POSIX local batches of inline `vasp_kpoints_plan` or `md_analysis_diffusion_from_msd` calls in assist or reproducible mode. This opts into reuse under the current project and evidence root. Each item passes current argument validation and authorization. A cache hit has a fresh `run_id`, `execution_reused=true`, and `handler_executed=false`. Use `result_versions` independently to track reply bodies. Omit `fields` to recover all diagnostics. Set `reuse_execution=false` to run the handler again. The KPOINTS plan gives the requested mesh and shift. MSD diagnostics preserve the declared units, fit window and limitations. Scientific qualification requires evidence from the underlying calculation.
+Check `execution_reuse_available` in the exact definition. Set `reuse_execution=true` for POSIX local batches of inline `vasp_kpoints_plan`, `md_analysis_diffusion_from_msd`, or `spectroscopy_broaden_ir` calls in assist or reproducible mode. This opts into reuse under the current project and evidence root. Each item passes current argument validation and authorization. A cache hit has a fresh `run_id`, `execution_reused=true`, and `handler_executed=false`. Use `result_versions` independently to track reply bodies. Omit `fields` to recover all diagnostics. Set `reuse_execution=false` to run the handler again. The KPOINTS plan gives the requested mesh and shift. MSD diagnostics preserve the declared units, fit window and limitations. Scientific qualification requires evidence from the underlying calculation.
+
+For IR broadening, supply peak positions, widths and grid coordinates in the same wavenumber units. The example uses cm⁻¹ and a peak intensity of 2 in the input intensity units. Use the projected point count to check the grid and retrieve `xy` for plotting. This operation generates a numerical broadening trace. Peak identity, calibration and experimental agreement require separate evidence. Correct invalid grid or work-budget errors before retrying the affected item.
+
+```json mcp=spectroscopy_broaden_ir case=inline-infrared-batch
+{
+  "server": "spectroscopy",
+  "tool": "spectroscopy_broaden_ir",
+  "arguments": {
+    "peaks": [{"frequency": 1000, "intensity": 2}],
+    "fwhm": 20,
+    "x_min": 980,
+    "x_max": 1020
+  },
+  "batch": [
+    {"id": "fine", "arguments": {"step": 1}},
+    {"id": "coarse", "arguments": {"step": 2}}
+  ],
+  "fields": ["point_count"],
+  "max_workers": 2,
+  "reuse_execution": true,
+  "result_versions": true,
+  "text_mode": "summary"
+}
+```
 
 For VASP live parsing, batches can resume with `incremental=true` and `persistent_cursor=true`. Send each path's last `observation_version` as `if_observation_version`. If the router rejects a combination with `result_versions` or `known_result_versions`, omit both router options and retry. Persistent cursors track parser progress under `CHEM_COMPUTE_EVIDENCE_ROOT`. An unchanged observation alone cannot establish convergence.
 
