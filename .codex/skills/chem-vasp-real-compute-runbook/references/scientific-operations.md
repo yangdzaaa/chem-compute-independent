@@ -1,3 +1,17 @@
+## BoltzWann open-circuit electronic transport
+
+Start from the `boltzwann_tables` example in the [VASP runbook](../SKILL.md). Bind the log, conductivity, Seebeck and heat-current tables from the same run by SHA-256. The native chemical potential uses the Wannier Hamiltonian energy zero. Every accepted companion must contain the same native (chemical potential, temperature) coordinates. The constant relaxation time is reported in fs. The supplied tensors already include its effect.
+
+Add the following `transport_analysis` to the sample and set `analysis_batch.detail=false` for a bounded CSV of Cartesian projections. Omit `direction` and use JSON to retrieve the derived tensors. Bounds are inclusive, and the exporter uses only native grid points. Use `next_offset` with the same input digests and options to continue. Keep the returned source digests, axes, unit direction and energy reference alongside the CSV.
+
+```json
+{"direction":[2,-1,0],"temperature_window_k":[300,400],"offset":0,"limit":100,"encoding":"csv"}
+```
+
+BoltzWann writes conductivity σ in S/m, Seebeck S in V/K and the heat-current coefficient K in W/(m K). With the reciprocal heat coupling and J = 0, the power-factor tensor is P = SᵀσS in W/(m K²) and electronic thermal conductivity is κₑ = K − TP. These products apply when σ and σS are symmetric to the precision of the native output. A directional value is uᵀPu or uᵀκₑu for unit vector u. This is a tensor projection under the stated constitutive law. Sample geometry, transverse boundary conditions and contacts require a separate model. A 2D run uses the block in its printed periodic plane and the native volumetric units, including the cell-height convention. [Wannier90 BoltzWann manual](https://wannier90.readthedocs.io/en/latest/user_guide/postw90/boltzwann/) · [Wannier90 3.1.0 implementation](https://github.com/wannier-developers/wannier90/blob/v3.1.0/src/postw90/boltzwann.F90)
+
+Inspect `conductivity_dissipation` even without a requested page. The symmetric part controls dissipated power, and a negative eigenvalue beyond the relative printed-precision tolerance flags an indefinite row. Small negative values within that tolerance and singular or unresolved rows have separate statuses. A directional projection from an indefinite or unresolved row is retained only as `raw_directional_conductivity_s_m`, while the normal directional conductivity field stays empty. Native σ and K contain the six symmetric components. A full row-major Cartesian header also preserves independently supplied antisymmetric components. Material antisymmetry in σ or σS leaves the reciprocal reduction unsupported. Check the underlying σ, S and K along with the output precision after a dissipation or reciprocity diagnostic. Recover truncated or mismatched tables, update their hashes and retry the affected sample. A missing heat-current coefficient still permits the power factor if σ and S pass the checks. A lattice thermal conductivity and a compatible geometry are required for total ZT. As-read transport controls and these algebraic checks leave numerical convergence and same-run provenance to independent evidence.
+
 ## Candidate Prescreen and VASP Handoff
 
 Keep separate atom-role maps and selective masks for ML preparation, DFT relaxation,

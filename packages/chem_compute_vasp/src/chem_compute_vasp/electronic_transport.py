@@ -7,6 +7,7 @@ from itertools import product
 from pathlib import Path
 
 from chem_compute_vasp.electronic_native import numbers, spectral_lines
+from chem_compute_vasp.electronic_transport_tensors import conductivity_dissipation
 
 _SYMMETRIC = ("xx", "xy", "yy", "xz", "yz", "zz")
 _FULL = tuple(a + b for a, b in product("xyz", repeat=2))
@@ -25,15 +26,22 @@ _SUFFIX = {
 
 def output_table(path, quantity):
     prefix, axes, unit = _TABLES[quantity]
-    header = ["#", "Mu(eV)", "Temp(K)", *(f"{prefix}_{axis}" for axis in axes)]
-    found_header = False
+    layouts = {axes, _FULL}
+    reported_axes = None
     records = {}
     with spectral_lines(path) as rows:
         for fields in rows:
             if fields[0] == "#":
-                found_header |= fields == header
+                if fields[1:3] == ["Mu(eV)", "Temp(K)"]:
+                    columns = tuple(field.removeprefix(prefix + "_") for field in fields[3:])
+                    if (
+                        columns not in layouts or any(not field.startswith(prefix + "_") for field in fields[3:])
+                        or (reported_axes is not None and columns != reported_axes)
+                    ):
+                        raise ValueError("invalid_boltzwann_header_or_row:" + quantity)
+                    reported_axes = columns
                 continue
-            if not found_header or len(fields) != len(axes) + 2 or len(records) >= 100000:
+            if reported_axes is None or len(fields) != len(reported_axes) + 2 or len(records) >= 100000:
                 raise ValueError("invalid_boltzwann_header_or_row:" + quantity)
             mu, temperature, *values = numbers(fields)
             coordinate = (mu, temperature)
@@ -42,7 +50,7 @@ def output_table(path, quantity):
             records[coordinate] = values
     if not records:
         raise ValueError("boltzwann_table_missing:" + quantity)
-    return records, list(axes), unit
+    return records, list(reported_axes), unit
 
 
 def run_controls(path):
@@ -122,7 +130,11 @@ def transport(path, item, *, cache=None):
     tables = {}
     issues = {} if controls.get("completed") else {"completion": "boltzwann_calculation_completion_unverified"}
     common = None
-    for quantity, reference in item["transport_tables"].items():
+    references = item["transport_tables"]
+    for quantity in _TABLES:
+        if quantity not in references:
+            continue
+        reference = references[quantity]
         try:
             table_path = Path(reference["path"])
             if cache is None:
@@ -133,7 +145,7 @@ def transport(path, item, *, cache=None):
                     return json.dumps([[[*key, values] for key, values in records.items()], axes, unit], allow_nan=False)
 
                 rows, axes, unit = json.loads(cache.get(
-                    ["boltzwann_table.v1", quantity, reference["source_sha256"].lower(), table_path.suffix],
+                    ["boltzwann_table.v2", quantity, reference["source_sha256"].lower(), table_path.suffix],
                     read,
                 ))
                 records = {(x, t): values for x, t, values in rows}
@@ -161,6 +173,10 @@ def transport(path, item, *, cache=None):
         Path(entry["path"]).name.removesuffix(".gz") == seed + _SUFFIX[quantity]
         for quantity, entry in item["transport_tables"].items()
     )
+    active_axes = tuple(axis for axis in "xyz" if axis != controls.get("two_dimensional_nonperiodic_axis"))
+    quality = conductivity_dissipation(tables["conductivity"], active_axes) if "conductivity" in tables else None
+    if quality and quality["row_counts"].get("indefinite"):
+        issues["conductivity_dissipation"] = "indefinite_conductivity"
     return {
         "response_status": "partial" if issues or set(tables) != set(_TABLES) else "observed",
         "convergence_status": "not_assessed",
@@ -183,8 +199,9 @@ def transport(path, item, *, cache=None):
         "carrier_concentration": None,
         "carrier_concentration_reason": "chemical_potential_grid_does_not_establish_carrier_concentration",
         "open_circuit_thermal_conductivity_computed": False,
+        "conductivity_dissipation": quality,
         "coordinates": [{"chemical_potential_ev": x, "temperature_k": t} for x, t in ordered],
         "table_rows": len(ordered),
         "transport": tables,
-        "issues": issues | {q: "boltzwann_companion_missing" for q in _TABLES if q not in item["transport_tables"]},
+        "issues": issues | {q: "boltzwann_companion_missing" for q in _TABLES if q not in references},
     }

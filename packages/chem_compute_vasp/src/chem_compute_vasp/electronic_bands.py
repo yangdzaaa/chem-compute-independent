@@ -722,6 +722,8 @@ def batch(root, options, *, cache=None):
                 raise ValueError("input_context_requires_many_body_input")
             if ("transport_tables" in item) != (kind == "boltzwann"):
                 raise ValueError("transport_tables_require_boltzwann")
+            if "transport_analysis" in item and kind != "boltzwann":
+                raise ValueError("transport_analysis_requires_boltzwann")
             stamps = (
                 verified_file(
                     root, item, 1_000_000 if kind == "many_body_input" else 512_000_000,
@@ -729,6 +731,7 @@ def batch(root, options, *, cache=None):
                 ),
             )
             path = stamps[0][0]
+            transport_source_issues = {}
             if "optical_reference" in item:
                 reference = item["optical_reference"]
                 companion = verified_file(root, reference, 512_000_000, incremental=cache is not None)
@@ -737,9 +740,14 @@ def batch(root, options, *, cache=None):
             if kind == "boltzwann":
                 tables = {}
                 for quantity, source in item["transport_tables"].items():
-                    companion = verified_file(root, source, 32_000_000, incremental=cache is not None)
+                    try:
+                        companion = verified_file(root, source, 32_000_000, incremental=cache is not None)
+                    except (OSError, ValueError) as exc:
+                        transport_source_issues[quantity] = str(exc)[:160]
+                        continue
                     stamps += (companion,)
                     tables[quantity] = {**source, "path": str(companion[0])}
+                requested_transport_tables = item["transport_tables"]
                 item = {**item, "transport_tables": tables}
             if kind == "many_body_input":
                 for role, artifact in item["input_context"].get("artifacts", {}).items():
@@ -763,7 +771,7 @@ def batch(root, options, *, cache=None):
                 item = {**item, "scf": {**item["scf"], "path": str(parent)}}
             before = parsed.cache_info().hits
             recipe = json.dumps(
-                {k: v for k, v in item.items() if k not in ("id", "source_sha256", "path")},
+                {k: v for k, v in item.items() if k not in ("id", "source_sha256", "path", "transport_analysis")},
                 sort_keys=True,
             )
 
@@ -788,7 +796,7 @@ def batch(root, options, *, cache=None):
             elif item.get("kind") in {"gw", "bse"}:
                 version = "analysis_many_body.v4"
             elif kind == "boltzwann":
-                version = "analysis_boltzwann.v4"
+                version = "analysis_boltzwann.v6"
             cache_key = [version, item["source_sha256"], recipe]
             if kind == "boltzwann":
                 cache_key.append(path.name)
@@ -800,6 +808,21 @@ def batch(root, options, *, cache=None):
             unchanged(stamps)
             hits += int(parsed.cache_info().hits > before)
             data = json.loads(raw)
+            if transport_source_issues:
+                data["issues"].update(transport_source_issues)
+                data["response_status"] = "partial"
+                item["transport_tables"] = requested_transport_tables | item["transport_tables"]
+            if "transport_analysis" in item:
+                from chem_compute_vasp.electronic_transport_tensors import transport_page
+
+                page = transport_page(
+                    data["transport"], data["coordinates"], data["two_dimensional_nonperiodic_axis_as_reported"],
+                    item["transport_analysis"],
+                )
+                data["transport_analysis"] = page
+                data["open_circuit_thermal_conductivity_computed"] = bool(page["rows_with_open_circuit_kappa"])
+                if page["reduction_issues"]:
+                    data["response_status"] = "partial"
             if not options.get("detail"):
                 for channel in data.get("channels", {}).values():
                     for name in ("energy_ev", "occupation", "projection", "degenerate"):
