@@ -402,7 +402,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_free_energy",
-            description="Estimate A to B free energy in kJ/mol. Forward work A to B, reverse work B to A. TI means do not support blocks. MBAR uses dimensionless potentials at one temperature.",
+            description="Estimate A to B free energy in kJ/mol. TI supports time blocks within each lambda window. MBAR accepts dimensionless sampled and target potentials at one temperature.",
             input_schema=object_schema({
                 "temperature_k": {"type":"number","exclusiveMinimum":0},
                 "method": {"enum":["fep_forward","fep_reverse","bar","ti","mbar"]},
@@ -410,9 +410,24 @@ def tools() -> list[ToolSpec]:
                 "reverse_delta_u_kj_mol": samples,
                 "lambda": samples,
                 "dudlambda_kj_mol": samples,
+                "ti_windows": {
+                    "type": "array", "minItems": 2,
+                    "items": object_schema({
+                        "lambda": {"type": "number"},
+                        "time_ps": samples,
+                        "dudlambda_kj_mol": samples,
+                    }, required=["lambda", "time_ps", "dudlambda_kj_mol"]),
+                },
                 "blocks": {"type":"integer","minimum":2,"maximum":64},
+                "decorrelate_work": {"type": "boolean"},
                 "reduced_potentials": {"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1}},
                 "sample_counts": {"type":"array","items":{"type":"integer","minimum":1},"minItems":2},
+                "decorrelation_observables": {"type": "array", "items": samples},
+                "equilibration_start_indices": {
+                    "type": "array", "items": {"type": "integer", "minimum": 0},
+                },
+                "minimum_sampled_overlap": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                "include_sample_indices": {"type": "boolean"},
                 **refs,
             }, required=["temperature_k"]) | {"oneOf": [
                 {"properties":{"method":{"const":"bar"}}, "required":["forward_delta_u_kj_mol","reverse_delta_u_kj_mol"]},
@@ -420,15 +435,21 @@ def tools() -> list[ToolSpec]:
                   for method, keys in (
                       ("fep_forward", ["forward_delta_u_kj_mol"]),
                       ("fep_reverse", ["reverse_delta_u_kj_mol"]),
-                      ("ti", ["lambda","dudlambda_kj_mol"]),
                       ("mbar", ["reduced_potentials","sample_counts"]),
                   )],
+                {
+                    "properties": {"method": {"const": "ti"}}, "required": ["method"],
+                    "oneOf": [
+                        {"required": ["lambda", "dudlambda_kj_mol"]},
+                        {"required": ["ti_windows"]},
+                    ],
+                },
             ]},
             handler=md_analysis_free_energy,
         ),
         ToolSpec(
             name="md_analysis_transport_properties",
-            description="Green-Kubo uses uniformly sampled shear stress (bar) or total charge current (e nm/ps), volume in nm^3. Einstein-Helfand returns a descriptive slope only.",
+            description="Analyze uniformly sampled, fixed-volume shear stress (bar) or total charge current (e nm/ps). Return descriptive Green-Kubo integrals or multi-origin Einstein-Helfand slopes.",
             input_schema=object_schema({
                 "method": {"enum":["green_kubo","einstein_helfand"]},
                 "property": {"enum":["viscosity","conductivity"]},
@@ -441,6 +462,18 @@ def tools() -> list[ToolSpec]:
                 "volume_nm3": {"type":"number","exclusiveMinimum":0},
                 "max_lag": {"type":"integer","minimum":1},
                 "blocks": {"type":"integer","minimum":2,"maximum":64},
+                "variable_volume": {"type": "boolean"},
+                "plateau_window_ps": {
+                    **samples, "minItems": 2, "maxItems": 2,
+                },
+                "current_contributors": {
+                    "type": "object", "minProperties": 2, "maxProperties": 32,
+                    "additionalProperties": {
+                        "type": "array", "items": {
+                            "type": "array", "items": {"type": "number"},
+                        },
+                    },
+                },
                 "fit_start_ps": {"type":"number","minimum":0},
                 "fit_end_ps": {"type":"number","exclusiveMinimum":0},
                 **refs,

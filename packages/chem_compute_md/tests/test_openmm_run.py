@@ -240,6 +240,82 @@ def test_openmm_engine_stdio(tmp_path):
     asyncio.run(invoke())
 
 
+def test_amber_openmm_engine_checkpoint(tmp_path):
+    pytest.importorskip("openmm")
+    parmed = pytest.importorskip("parmed")
+    mdtraj = pytest.importorskip("mdtraj")
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession, StdioServerParameters
+
+    structure = parmed.Structure()
+    atom_type = parmed.AtomType("AR", 1, 39.948, 18)
+    atom_type.set_lj_params(0.2, 1.89)
+    for residue_number in range(1, 3):
+        atom = parmed.Atom(name="AR", type="AR", atomic_number=18, mass=39.948, charge=0)
+        atom.atom_type = atom_type
+        structure.add_atom(atom, "AR", residue_number)
+    structure.box = [20, 20, 20, 90, 90, 90]
+    structure.coordinates = [[1, 1, 1], [10, 10, 10]]
+    tool = "md_engine_openmm_run"
+    arguments = skill_example("chem-md-real-compute-runbook", tool, case="amber_checkpoint")
+    for key in ("coordinate", "topology", "output_dir"):
+        arguments[key] = str(tmp_path / arguments[key])
+    structure.save(arguments["topology"], format="amber")
+    structure.save(arguments["coordinate"], format="rst7")
+    bad_coordinates = tmp_path / "mismatch.rst7"
+    structure[:1].save(str(bad_coordinates), format="rst7")
+    root = Path(__file__).resolve().parents[3]
+
+    async def invoke():
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[str(root / "tools/mcp/chem_mcp_server.py")],
+            env={
+                "PYTHONPATH": os.pathsep.join(map(str, (root / "packages").glob("*/src"))),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+                "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            },
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            schema = await session.call_tool(
+                "chem_compute_list_tools", dict(server="md-engine", tool=tool, detail="full")
+            )
+            assert "PRMTOP" in schema.structuredContent["tools"][0]["description"]
+
+            async def run(options):
+                result = await session.call_tool(
+                    "chem_compute_call_tool", dict(server="md-engine", tool=tool, arguments=options)
+                )
+                assert result.structuredContent["result"] is not None, result.structuredContent
+                return result.structuredContent["result"]
+
+            blocked = await run(dict(arguments, coordinate=str(bad_coordinates), execute=False))
+            assert blocked["status"] == "BLOCK"
+            assert "atom count" in str(blocked)
+            preview = await run(dict(arguments, execute=False))
+            assert preview["status"] == "planned"
+            assert preview["topology"]["atom_mapping"] == "file_order_and_count_only"
+            assert preview["topology"]["net_charge_e"] == pytest.approx(0)
+            assert preview["topology"]["volume_nm3"] == pytest.approx(8)
+            started = await run(arguments)
+            assert started["status"] == "partial", started
+            completed = await run(arguments)
+            assert completed["status"] == "ok", completed
+            assert completed["scientific_qualification_passed"] is False
+            for replica in completed["replicas"]:
+                assert replica["last_step"] == 16
+                assert replica["new_segments"] == replica["reused_segments"] == 1
+                handoff = replica["interface_inputs"]
+                assert handoff["topology"] == arguments["topology"]
+                frames = mdtraj.load(handoff["paths"], top=handoff["topology"])
+                assert (frames.n_frames, frames.n_atoms) == (4, 2)
+
+    asyncio.run(invoke())
+
+
 @pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
 def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
     pytest.importorskip("openmm")

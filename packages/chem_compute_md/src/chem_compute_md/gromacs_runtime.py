@@ -147,7 +147,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_engine_openmm_run",
-            description="Run or resume a bounded local OpenMM EM/NVT/NPT/production protocol from GRO/TOP. Preview checks the topology. Execute commits seed-specific TRR, thermo and checkpoint segments below CHEM_COMPUTE_EVIDENCE_ROOT.",
+            description="Run or resume a bounded local OpenMM EM/NVT/NPT/production protocol from GRO/TOP or AMBER INPCRD/RST7 with PRMTOP/PARM7. Preview checks the topology. Execute commits seed-specific TRR, thermo and checkpoint segments below CHEM_COMPUTE_EVIDENCE_ROOT.",
             input_schema=object_schema(
                 {
                     "coordinate": {"type": "string"},
@@ -166,7 +166,7 @@ def tools() -> list[ToolSpec]:
             name="md_system_preflight",
             description=(
                 "Check whether MD system/topology/force-field/backend references are declared. "
-                "Optionally plan packing, check local GRO/TOP with OpenMM or render a GROMACS chain."
+                "Optionally plan packing, check local GRO/TOP or AMBER pairs with OpenMM, or render a GROMACS chain."
             ),
             input_schema=object_schema(
                 {

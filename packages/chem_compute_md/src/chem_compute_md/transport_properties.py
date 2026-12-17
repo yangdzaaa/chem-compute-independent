@@ -30,13 +30,17 @@ def _blocks(values, count):
     return list(np.split(values, count))
 
 
-def _acf(values, max_lag):
+def _lag_products(values, max_lag):
     from scipy.signal import correlate
 
-    centered = values - values.mean(axis=0, keepdims=True)
     n = len(values)
-    sums = [correlate(x, x, mode="full")[n - 1 : n + max_lag] for x in centered.T]
-    return np.asarray(sums).T / (n - np.arange(max_lag + 1))[:, None]
+    return np.column_stack([correlate(x, x, mode="full")[n - 1 : n + max_lag] for x in values.T])
+
+
+def _acf(values, max_lag):
+    centered = values - values.mean(axis=0, keepdims=True)
+    counts = len(values) - np.arange(max_lag + 1)
+    return _lag_products(centered, max_lag) / counts[:, None]
 
 
 def _integral(time, acf):
@@ -45,55 +49,124 @@ def _integral(time, acf):
     return np.vstack((np.zeros((1, acf.shape[1])), cumulative_trapezoid(acf, time, axis=0)))
 
 
-def green_kubo(spec):
+def _time_grid(spec, values, method):
     time = np.asarray(spec["time_ps"], dtype=float)
-    values = _series(spec["observable"], "observable")
     if (
         time.ndim != 1
         or len(time) != len(values)
         or not np.isfinite(time).all()
         or np.any(np.diff(time) <= 0)
     ):
-        raise ValueError("time_ps must be strictly increasing and match observable rows")
+        raise ValueError("time_ps must be strictly increasing and match the signal rows")
     if not np.allclose(np.diff(time), time[1] - time[0], atol=0):
-        raise ValueError("Green-Kubo lag averaging requires uniform time spacing")
+        raise ValueError(f"{method} lag averaging requires uniform time spacing")
+    if spec.get("variable_volume", False):
+        raise ValueError(f"{method} requires a fixed-volume segment")
+    return time - time[0]
+
+
+def _components(kind, values, unit):
+    if kind == "viscosity":
+        if unit != "bar":
+            raise ValueError("viscosity expects pressure/stress in bar")
+        return {1: ["shear"], 3: ["xy", "xz", "yz"], 6: ["xy", "xz", "yz"]}[values.shape[1]]
+    if kind != "conductivity":
+        raise ValueError("property must be viscosity or conductivity")
+    if unit != "e_nm_ps":
+        raise ValueError("conductivity expects total charge current in e nm/ps")
+    if values.shape[1] == 6:
+        raise ValueError("Total charge current requires one or three components")
+    return ["current"] if values.shape[1] == 1 else ["jx", "jy", "jz"]
+
+
+def _si_factor(spec):
     temperature = float(spec["temperature_k"])
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("temperature_k must be positive")
-    max_lag = spec.get("max_lag", len(values) // 2)
-    if type(max_lag) is not int or not 1 <= max_lag < len(values) - 1:
-        raise ValueError("max_lag must be a positive integer below the series length")
-    kind = spec["property"]
-    if kind not in ("viscosity", "conductivity"):
-        raise ValueError("property must be viscosity or conductivity")
-    acf = _acf(values, max_lag)
-    lag_time = time[: max_lag + 1] - time[0]
-    integral = _integral(lag_time, acf)
     volume_nm3 = float(spec["volume_nm3"])
     if not math.isfinite(volume_nm3) or volume_nm3 <= 0:
         raise ValueError("volume_nm3 must be positive")
-    if kind == "viscosity":
-        if spec["observable_unit"] != "bar":
-            raise ValueError("viscosity Green-Kubo expects pressure/stress in bar")
+    if spec["property"] == "viscosity":
         # V/(k_B T) times integrated shear stress correlation in SI, then Pa s to mPa s.
-        factor = volume_nm3 * 1e-27 * 1e10 * 1e-12 * 1e3 / (Boltzmann * temperature)
-        labels = {1: ["shear"], 3: ["xy", "xz", "yz"], 6: ["xx", "yy", "zz", "xy", "xz", "yz"]}[
-            values.shape[1]
-        ]
-    else:
-        if spec["observable_unit"] != "e_nm_ps":
-            raise ValueError("conductivity Green-Kubo expects charge flux in e nm/ps")
-        if values.shape[1] == 6:
-            raise ValueError("Total charge current requires one or three components")
-        # Total charge current sum(q_i v_i), so divide by V k_B T.
-        factor = (
-            (elementary_charge * 1e3) ** 2 * 1e-12 / (volume_nm3 * 1e-27 * Boltzmann * temperature)
+        return volume_nm3 * 1e-27 * 1e10 * 1e-12 * 1e3 / (Boltzmann * temperature)
+    return (elementary_charge * 1e3) ** 2 * 1e-12 / (volume_nm3 * 1e-27 * Boltzmann * temperature)
+
+
+def _interval_mask(time, bounds, name):
+    start, end = bounds
+    if not (0 <= start < end <= time[-1] + 1e-10 * (time[1] - time[0])):
+        raise ValueError(f"{name} interval is outside the evaluated lag range")
+    slack = 1e-10 * (time[1] - time[0])
+    selection = (time >= start - slack) & (time <= end + slack)
+    if np.count_nonzero(selection) < 3:
+        raise ValueError(f"{name} needs at least three lag points")
+    return selection
+
+
+def _block_uncertainty(estimates):
+    from scipy.stats import t
+
+    estimates = np.asarray(estimates, dtype=float)
+    sem = estimates.std(axis=0, ddof=1) / math.sqrt(len(estimates))
+    mean = estimates.mean(axis=0)
+    half_width = sem * t.ppf(0.975, len(estimates) - 1)
+    return dict(
+        estimates=estimates.tolist(),
+        sem=sem.tolist(),
+        ci95=np.column_stack((mean - half_width, mean + half_width)).tolist(),
+        status="descriptive_blocks",
+    )
+
+
+def _current_contributions(spec, total):
+    currents = spec.get("current_contributors")
+    if currents is None:
+        return {}
+    if spec["property"] != "conductivity" or not 2 <= len(currents) <= 32:
+        raise ValueError("current_contributors requires conductivity and 2-32 additive currents")
+    parts = {name: _series(series, name) for name, series in currents.items()}
+    if any(data.shape != total.shape for data in parts.values()):
+        raise ValueError("Each current contributor must match the total current shape")
+    if not np.allclose(sum(parts.values()), total, rtol=1e-7, atol=1e-10):
+        raise ValueError(
+            "current_contributors must sum to the supplied total current at every frame"
         )
-        labels = ["current"] if values.shape[1] == 1 else ["jx", "jy", "jz"]
-    estimates = integral[-1] * factor
-    if kind == "viscosity" and len(estimates) == 6:
-        estimates = estimates[3:]
-        labels = labels[3:]
+    return parts
+
+
+def _decomposition(total, parts):
+    aggregate_auto = sum(parts.values())
+    return dict(
+        contributor_auto={name: estimate.tolist() for name, estimate in parts.items()},
+        aggregate_auto=aggregate_auto.tolist(),
+        aggregate_cross=(total - aggregate_auto).tolist(),
+    )
+
+
+def green_kubo(spec):
+    values = _series(spec["observable"], "observable")
+    time = _time_grid(spec, values, "Green-Kubo")
+    kind = spec["property"]
+    labels = _components(kind, values, spec["observable_unit"])
+    factor = _si_factor(spec)
+    contributors = _current_contributions(spec, values)
+    max_lag = spec.get("max_lag", len(values) // 2)
+    if type(max_lag) is not int or not 1 <= max_lag < len(values) - 1:
+        raise ValueError("max_lag must be a positive integer below the series length")
+    lag_time = time[: max_lag + 1]
+    plateau_window = spec.get("plateau_window_ps")
+    plateau = (
+        _interval_mask(lag_time, plateau_window, "Green-Kubo plateau")
+        if plateau_window is not None
+        else None
+    )
+    series_blocks = _blocks(values, spec["blocks"]) if spec.get("blocks") is not None else []
+    if series_blocks and (len(series_blocks[0]) < 16 or max_lag >= len(series_blocks[0]) - 1):
+        raise ValueError("Use at least 16 samples per block and a shorter max_lag or longer blocks")
+    acf = _acf(values, max_lag)
+    integral = _integral(lag_time, acf)
+    # Preserve all tensor correlations for readback, but convert only the shear components.
+    running = integral[:, -len(labels) :] * factor
     result = dict(
         method="green_kubo",
         property=kind,
@@ -101,81 +174,125 @@ def green_kubo(spec):
         lag_ps=lag_time.tolist(),
         correlation=acf.tolist(),
         cumulative_integral=integral.tolist(),
-        estimate=estimates.tolist(),
+        estimate=running[-1].tolist(),
         components=labels,
         correlation_components=(["xx", "yy", "zz", *labels] if values.shape[1] == 6 else labels),
-        volume_nm3=volume_nm3,
-        temperature_k=temperature,
+        volume_nm3=float(spec["volume_nm3"]),
+        temperature_k=float(spec["temperature_k"]),
         block_count=spec.get("blocks"),
         qualification="not_evaluated",
         limitations="The integral at max_lag is descriptive. A plateau, equilibrium, volume convention, tensor symmetrization and independent block agreement must be checked before a transport claim.",
     )
-    if spec.get("blocks") is not None:
-        block_estimates = []
-        blocks = _blocks(values, spec["blocks"])
-        block_size = len(blocks[0])
-        if max_lag >= block_size - 1:
-            raise ValueError(
-                "Use a shorter max_lag or longer blocks for the same integration interval"
-            )
-        for index, block in enumerate(blocks):
-            block_time = time[index * block_size : (index + 1) * block_size]
-            block_spec = dict(
-                spec,
-                observable=block.tolist(),
-                time_ps=(block_time - block_time[0]).tolist(),
-                blocks=None,
-                max_lag=max_lag,
-            )
-            block_estimates.append(green_kubo(block_spec)["estimate"])
-        block_estimates = np.asarray(block_estimates, dtype=float)
-        result["block_uncertainty"] = dict(
-            estimates=np.atleast_2d(block_estimates).tolist(),
-            sem=(block_estimates.std(axis=0, ddof=1) / math.sqrt(len(block_estimates))).tolist(),
-            status="descriptive_blocks",
+    if plateau is not None:
+        window = running[plateau]
+        result["plateau"] = dict(
+            status="descriptive_window",
+            lag_bounds_ps=lag_time[plateau][[0, -1]].tolist(),
+            lag_point_count=len(window),
+            mean=window.mean(axis=0).tolist(),
+            slope_per_ps=np.polyfit(lag_time[plateau], window, 1)[0].tolist(),
+            endpoint_change=(window[-1] - window[0]).tolist(),
         )
+    if contributors:
+
+        def summarize(curve):
+            return curve[-1] if plateau is None else curve[plateau].mean(axis=0)
+
+        parts = {
+            name: summarize(_integral(lag_time, _acf(current, max_lag)) * factor)
+            for name, current in contributors.items()
+        }
+        result["current_decomposition"] = _decomposition(summarize(running), parts)
+        result["current_decomposition"]["statistic"] = (
+            "endpoint" if plateau is None else "plateau_mean"
+        )
+    if series_blocks:
+        block_curves = [
+            _integral(lag_time, _acf(block[:, -len(labels) :], max_lag)) * factor
+            for block in series_blocks
+        ]
+        result["block_uncertainty"] = _block_uncertainty([curve[-1] for curve in block_curves])
+        if plateau is not None:
+            result["plateau"]["block_uncertainty"] = _block_uncertainty(
+                [curve[plateau].mean(axis=0) for curve in block_curves]
+            )
     return result
 
 
+def _helfand_msd(time, values):
+    from scipy.integrate import cumulative_trapezoid
+
+    position = cumulative_trapezoid(values, dx=time[1] - time[0], axis=0, initial=0)
+    position -= position.mean(axis=0, keepdims=True)
+    counts = len(values) - np.arange(len(time))
+    prefix = np.vstack((np.zeros_like(position[:1]), np.cumsum(position**2, axis=0)))
+    # Sum [G(t + lag) - G(t)]^2 over all starts without enumerating frame pairs.
+    squares = prefix[counts] + prefix[-1] - prefix[len(values) - counts]
+    msd = (squares - 2 * _lag_products(position, len(time) - 1)) / counts[:, None]
+    msd[0] = 0
+    return np.maximum(msd, 0), counts
+
+
 def einstein_helfand(spec):
-    time = np.asarray(spec["time_ps"], dtype=float)
+    if spec.get("plateau_window_ps") is not None:
+        raise ValueError("plateau_window_ps applies to Green-Kubo")
     values = _series(spec["flux"], "flux")
-    if (
-        time.ndim != 1
-        or len(time) != len(values)
-        or not np.isfinite(time).all()
-        or np.any(np.diff(time) <= 0)
-    ):
-        raise ValueError("time_ps must match flux rows and increase")
-    if spec["property"] not in ("viscosity", "conductivity"):
-        raise ValueError("property must be viscosity or conductivity")
-    dt = np.diff(time, prepend=time[0])
-    integrated = np.cumsum(values * dt[:, None], axis=0)
-    if spec["property"] == "viscosity" and spec["flux_unit"] != "bar":
-        raise ValueError("viscosity Einstein-Helfand expects bar flux")
-    if spec["property"] == "conductivity" and spec["flux_unit"] != "e_nm_ps":
-        raise ValueError("conductivity Einstein-Helfand expects e_nm_ps flux")
-    if (
-        spec["fit_start_ps"] < 0
-        or spec["fit_end_ps"] > time[-1] - time[0]
-        or spec["fit_start_ps"] >= spec["fit_end_ps"]
-    ):
-        raise ValueError("Einstein-Helfand fit interval is outside the trajectory")
-    lag = time - time[0]
-    selection = (lag >= spec["fit_start_ps"]) & (lag <= spec["fit_end_ps"])
-    if selection.sum() < 3:
-        raise ValueError("Einstein-Helfand needs at least three fit points")
-    slopes = []
-    for component in range(values.shape[1]):
-        slopes.append(
-            float(np.polyfit(lag[selection], integrated[selection, component] ** 2, 1)[0])
+    time = _time_grid(spec, values, "Einstein-Helfand")
+    kind = spec["property"]
+    labels = _components(kind, values, spec["flux_unit"])
+    contributors = _current_contributions(spec, values)
+    values = values[:, -len(labels) :]
+    fit_bounds = [spec["fit_start_ps"], spec["fit_end_ps"]]
+    max_lag = spec.get("max_lag", len(time) - 1)
+    if type(max_lag) is not int or not 2 <= max_lag < len(time):
+        raise ValueError("max_lag must be at least two and below the series length")
+    selection = _interval_mask(time[: max_lag + 1], fit_bounds, "Einstein-Helfand")
+    blocks = _blocks(values, spec["blocks"]) if spec.get("blocks") is not None else []
+    final_fit_lag = int(np.flatnonzero(selection)[-1])
+    if blocks and (len(blocks[0]) < 16 or final_fit_lag >= len(blocks[0]) - 1):
+        raise ValueError(
+            "Use at least 16 samples per block and a shorter fit window or longer blocks"
         )
-    return dict(
+    time = time[: max_lag + 1]
+    fit_time = time[selection]
+    msd, counts = _helfand_msd(time, values)
+    slopes = np.polyfit(fit_time, msd[selection], 1)[0]
+    result = dict(
         method="einstein_helfand",
-        property=spec["property"],
-        lag_ps=lag.tolist(),
-        msd_flux_units=slopes,
-        fit_interval_ps=[spec["fit_start_ps"], spec["fit_end_ps"]],
+        property=kind,
+        components=labels,
+        lag_ps=time.tolist(),
+        origin_counts=counts.tolist(),
+        helfand_msd=msd.tolist(),
+        msd_flux_units=slopes.tolist(),
+        fit_slope=slopes.tolist(),
+        fit_interval_ps=fit_bounds,
+        fit_lag_bounds_ps=fit_time[[0, -1]].tolist(),
+        fit_min_origin_count=int(counts[selection][-1]),
+        mean_flux=values.mean(axis=0).tolist(),
         qualification="not_evaluated",
-        limitations="The slope is descriptive and requires the same volume, temperature, ensemble and unit conversion checks as Green-Kubo.",
+        limitations="Overlapping origins are correlated. The raw flux retains drift. Check equilibrium, window stability, volume and independent blocks before interpreting a coefficient.",
     )
+    if blocks:
+        fit_mask = selection[: final_fit_lag + 1]
+        block_slopes = [
+            np.polyfit(fit_time, _helfand_msd(time[: final_fit_lag + 1], block)[0][fit_mask], 1)[0]
+            for block in blocks
+        ]
+        result["block_uncertainty"] = _block_uncertainty(block_slopes)
+    if contributors:
+        part_slopes = {
+            name: np.polyfit(fit_time, _helfand_msd(time, current)[0][selection], 1)[0]
+            for name, current in contributors.items()
+        }
+        result["current_decomposition"] = _decomposition(slopes, part_slopes)
+        result["current_decomposition"]["statistic"] = "fit_slope"
+    if spec.get("volume_nm3") is not None:
+        factor = _si_factor(spec) / 2
+        result["estimate"] = (slopes * factor).tolist()
+        result["units"] = "mPa*s" if kind == "viscosity" else "S/m"
+        if blocks:
+            result["estimate_block_uncertainty"] = _block_uncertainty(
+                np.asarray(block_slopes) * factor
+            )
+    return result

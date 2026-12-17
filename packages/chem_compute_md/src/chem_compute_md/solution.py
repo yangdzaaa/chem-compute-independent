@@ -261,29 +261,22 @@ def _inspect_topology(
     from openmm import NonbondedForce, XmlSerializer, unit
     from openmm.app import CutoffPeriodic, GromacsGroFile, GromacsTopFile
 
-    def stamp(path):
-        stat = path.stat()
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns
-
-    def verify(path, before):
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if stamp(path) != before:
-            raise ValueError(f"OpenMM input changed during preparation: {path.name}")
-        return digest
-
     sources = {}
 
     class TrackedTopology(GromacsTopFile):
         def _processFile(self, file):
             path = Path(file).absolute()
-            before = stamp(path)
+            before = _file_stamp(path)
             if sources.setdefault(path, before) != before:
                 raise ValueError(f"OpenMM input changed during preparation: {path.name}")
             super()._processFile(file)
 
     coordinate_path, top_path = Path(coordinate).absolute(), Path(topology).absolute()
-    coordinate_stamp = stamp(coordinate_path)
+    coordinate_stamp = _file_stamp(coordinate_path)
+    if top_path.suffix.lower() in {".prmtop", ".parm7"}:
+        if recipe or verify_packmol_positions:
+            raise ValueError("Packmol molecule and coordinate checks require GRO/TOP")
+        return _inspect_amber(coordinate_path, top_path, cutoff_nm, prepare_run)
     gro = GromacsGroFile(coordinate)
     positions = gro.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
     if not np.isfinite(positions).all():
@@ -418,10 +411,10 @@ def _inspect_topology(
         "2": "arithmetic_sigma_geometric_epsilon",
         "3": "geometric_sigma_epsilon",
     }
-    coordinate_hash = verify(coordinate_path, coordinate_stamp)
-    top_hashes = {path: verify(path, before) for path, before in sources.items()}
+    coordinate_hash = _verified_digest(coordinate_path, coordinate_stamp)
+    top_hashes = {path: _verified_digest(path, before) for path, before in sources.items()}
     for path, before in [(coordinate_path, coordinate_stamp), *sources.items()]:
-        if stamp(path) != before:
+        if _file_stamp(path) != before:
             raise ValueError(f"OpenMM input changed during preparation: {path.name}")
     xml = XmlSerializer.serialize(system)
     observed = dict(
@@ -457,3 +450,102 @@ def _inspect_topology(
             definition="Each mobile molecule block is checked against its declared initial region. Fixed template positions require the original PDB.",
         )
     return observed, (gro, top, xml)
+
+
+def _file_stamp(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns
+
+
+def _verified_digest(path, before):
+    from hashlib import file_digest
+
+    with path.open("rb") as stream:
+        digest = file_digest(stream, "sha256").hexdigest()
+    if _file_stamp(path) != before:
+        raise ValueError(f"OpenMM input changed during preparation: {path.name}")
+    return digest
+
+
+def _inspect_amber(coordinate, topology, cutoff_nm, prepare_run):
+    from hashlib import sha256
+
+    import numpy as np
+    from openmm import NonbondedForce, XmlSerializer, unit
+    from openmm.app import AmberInpcrdFile, AmberPrmtopFile, CutoffPeriodic
+
+    if coordinate.suffix.lower() not in {".inpcrd", ".rst7"}:
+        raise ValueError("AMBER topology requires an INPCRD or RST7 coordinate file")
+    stamps = {path: _file_stamp(path) for path in (coordinate, topology)}
+    restart = AmberInpcrdFile(str(coordinate))
+    if restart.boxVectors is None:
+        raise ValueError("AMBER coordinates require embedded periodic box vectors")
+    box = np.array([vector.value_in_unit(unit.nanometer) for vector in restart.boxVectors])
+    if not np.isfinite(box).all() or np.linalg.det(box) <= 0:
+        raise ValueError("nonfinite or singular AMBER cell")
+    cutoff_limit = 0.5 / np.linalg.norm(np.linalg.inv(box), axis=0).max()
+    if cutoff_nm is not None and not 0 < cutoff_nm <= cutoff_limit:
+        raise ValueError(f"cutoff_nm exceeds half minimum cell height {cutoff_limit:g} nm")
+    inpcrd = restart.positions.value_in_unit(unit.nanometer)
+    if not np.isfinite(inpcrd).all():
+        raise ValueError("nonfinite position in AMBER coordinates")
+    parameters = AmberPrmtopFile(str(topology), periodicBoxVectors=restart.boxVectors)
+    resolved_topology = parameters.topology
+    if len(inpcrd) != resolved_topology.getNumAtoms():
+        raise ValueError("AMBER topology and coordinates differ in atom count")
+    setup = dict(nonbondedMethod=CutoffPeriodic, nonbondedCutoff=cutoff_nm) if prepare_run else {}
+    system = parameters.createSystem(rigidWater=False, **setup)
+    nonbonded = [force for force in system.getForces() if isinstance(force, NonbondedForce)]
+    if len(nonbonded) != 1 or system.getNumParticles() != len(inpcrd):
+        raise ValueError("unsupported AMBER nonbonded model or particle count mismatch")
+    charges = []
+    for index in range(system.getNumParticles()):
+        mass = system.getParticleMass(index).value_in_unit(unit.dalton)
+        charge, sigma, epsilon = nonbonded[0].getParticleParameters(index)
+        q_e = charge.value_in_unit(unit.elementary_charge)
+        magnitudes = [
+            mass,
+            sigma.value_in_unit(unit.nanometer),
+            epsilon.value_in_unit(unit.kilojoule_per_mole),
+        ]
+        if (
+            not math.isfinite(q_e)
+            or not np.isfinite(magnitudes).all()
+            or min(magnitudes) < 0
+            or (mass == 0 and not system.isVirtualSite(index))
+        ):
+            raise ValueError(f"invalid AMBER particle parameters at index {index}")
+        charges.append(q_e)
+    net_charge = math.fsum(charges)
+    if abs(net_charge) > 1e-4:
+        raise ValueError(f"check net charge {net_charge:g} e")
+    digests = {path: _verified_digest(path, before) for path, before in stamps.items()}
+    if any(_file_stamp(path) != before for path, before in stamps.items()):
+        raise ValueError("AMBER inputs changed during preparation")
+    xml = XmlSerializer.serialize(system)
+    observed = dict(
+        format="amber",
+        atom_mapping="file_order_and_count_only",
+        coordinate_sha256=digests[coordinate],
+        topology_sha256=digests[topology],
+        topology_sources=[dict(path=str(topology.resolve()), sha256=digests[topology])],
+        max_cutoff_nm=float(cutoff_limit),
+        cutoff_nm=cutoff_nm,
+        volume_nm3=float(np.linalg.det(box)),
+        cell_nm=box.tolist(),
+        particles=system.getNumParticles(),
+        constraints=system.getNumConstraints(),
+        system_sha256=sha256(xml.encode()).hexdigest(),
+        net_charge_e=net_charge,
+        residue_charges_e=[
+            dict(
+                index=residue.index,
+                name=residue.name,
+                charge_e=math.fsum(charges[atom.index] for atom in residue.atoms()),
+            )
+            for residue in resolved_topology.residues()
+        ],
+        forces=[type(force).__name__ for force in system.getForces()],
+        energy_evaluated=False,
+    )
+    return observed, (restart, parameters, xml)
