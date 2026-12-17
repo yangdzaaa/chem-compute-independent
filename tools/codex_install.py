@@ -254,7 +254,9 @@ def install_project(
             "error": f"{type(exc).__name__}: {exc}",
         }
         category = str(exc).split(":", 1)[0]
-        if category == "install_runtime_in_use":
+        if category in {"install_managed_release_requires_manager", "install_root_is_manager"}:
+            result.update(error_code=category, repair_hint="另建发行目录。使用 manager activate 切换版本。")
+        elif category == "install_runtime_in_use":
             result.update(
                 error_code=category,
                 repair_hint="当前副本有运行中的会话。等会话正常退出后重试。在线升级使用 manager 切换发行目录。",
@@ -345,9 +347,22 @@ def recover_install(install_root: Path, backup: Path) -> dict[str, Any]:
     }
 
 
+def migrate_install(install_root: Path, manager_root: Path, releases_root: Path) -> dict[str, Any]:
+    try:
+        result = _load_installer(ROOT).migrate_to_manager(install_root, manager_root, releases_root)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return {"operation": "migrate", "status": "failed", "error": str(exc)}
+    return {"operation": "migrate", "codex_config_changed": False, **result}
+
+
 def verify_install(install_root: Path) -> dict[str, Any]:
     install_root = install_root.resolve()
+    manager_launcher = install_root / "launch_active.py"
     launch = install_root / "launch.py"
+    layout = "portable_release"
+    if manager_launcher.is_file() and not launch.is_file():
+        launch = manager_launcher
+        layout = "manager"
     if not launch.is_file():
         return {
             "schema_version": "chem.compute.codex_install_verify.v1",
@@ -366,6 +381,10 @@ def verify_install(install_root: Path) -> dict[str, Any]:
             "error": "launch.py not found",
         }
     try:
+        if layout == "portable_release":
+            with launch.open(encoding="utf-8", errors="replace") as stream:
+                if stream.readline().rstrip() == "# chem.compute.portable-manager-entry.v1":
+                    layout = "registered_manager"
         result = subprocess.run(
             [sys.executable, "-I", str(launch), "--verify-install"],
             cwd=install_root,
@@ -439,6 +458,8 @@ def verify_install(install_root: Path) -> dict[str, Any]:
         "operation": "verify",
         "status": status,
         "install_root": str(install_root),
+        "binding_layout": layout,
+        "launcher_path": str(launch),
         "returncode": result.returncode,
         "integrity_verified": integrity_verified,
         "source_integrity_verified": False,
@@ -456,6 +477,7 @@ def verify_install(install_root: Path) -> dict[str, Any]:
     }
     if payload["error_code"] in {
         "manifest_launcher_release_mismatch", "portable_release_unavailable",
+        "manager_launcher_release_mismatch", "manager_active_binding_invalid",
     }:
         payload["repair_hint"] = (
             "核对当前入口与发行目录。升级完成后在新进程验证。若发行标识不同请从可信源重新安装。"
@@ -522,6 +544,12 @@ def main(argv: list[str] | None = None) -> int:
     recover.add_argument("--backup", type=Path, required=True)
     recover.add_argument("--json", action="store_true", dest="as_json")
 
+    migrate = subparsers.add_parser("migrate", help="保留注册路径和运行中会话并切换到独立发行目录")
+    migrate.add_argument("--install-root", type=Path, required=True)
+    migrate.add_argument("--manager-root", type=Path, required=True)
+    migrate.add_argument("--releases-root", type=Path, required=True)
+    migrate.add_argument("--json", action="store_true", dest="as_json")
+
     arguments = parser.parse_args(argv)
     if arguments.operation == "check":
         payload = build_check_report(arguments.source_root)
@@ -533,10 +561,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif arguments.operation == "recover":
         payload = recover_install(arguments.install_root, arguments.backup)
+    elif arguments.operation == "migrate":
+        payload = migrate_install(arguments.install_root, arguments.manager_root, arguments.releases_root)
     else:
         payload = verify_install(arguments.install_root)
     _emit(payload, arguments.as_json)
-    return 0 if payload["status"] in {"ready", "installed", "verified", "recovered"} else 2
+    return 0 if payload["status"] in {
+        "ready", "installed", "verified", "recovered", "migrated", "already_migrated",
+    } else 2
 
 
 if __name__ == "__main__":

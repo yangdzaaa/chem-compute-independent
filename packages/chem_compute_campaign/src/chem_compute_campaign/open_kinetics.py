@@ -15,6 +15,7 @@ from .kinetic_handoff import Input, Name, eyring_pair
 Positive = Annotated[float, Field(gt=0)]
 Amount = Annotated[float, Field(ge=0)]
 Count = Annotated[int, Field(gt=0, le=128)]
+_TRANSIENT_ATOL = 1e-13
 
 
 class Context(Input):
@@ -269,8 +270,13 @@ class LocalActivity(Input):
     )
 
     def checked(self):
+        if (
+            self.reference_state == "solution-1M" and self.standard_mol_L != 1.0
+        ) or self.reference_state in {"gas-1atm", "gas-1bar"}:
+            raise ValueError("MD_molar_activity_requires_matching_concentration_standard")
         if self.support_window and (
             self.weighting != "elapsed_time"
+            or self.exposure
             or not self.support_window.time_ps[0] < self.support_window.time_ps[1]
         ):
             raise ValueError("MD_support_window_requires_ordered_elapsed_time")
@@ -421,7 +427,9 @@ def _profile_transient(data):
     streamed = "stream_request" in analysis
     elapsed = None
     aligned = None
-    if cfg.weighting == "elapsed_time" and (streamed or cfg.exposure):
+    if streamed and cfg.exposure:
+        raise ValueError("exposure_windows_require_complete_coordinates")
+    if cfg.weighting == "elapsed_time" and streamed:
         raise ValueError("elapsed_profile_requires_full_MD_analysis")
     if streamed:
         from .stream_density import stream_density
@@ -461,7 +469,7 @@ def _profile_transient(data):
     bins = [i for i in range(len(edges) - 1) if edges[i : i + 2] == cfg.bin_nm]
     if len(bins) != 1:
         raise ValueError("select_one_exact_md_bin_nm")
-    if cfg.weighting == "elapsed_time":
+    if cfg.weighting == "elapsed_time" and not cfg.exposure:
         if any(run.elapsed_blocks is None for run in runs):
             raise ValueError("elapsed_profile_requires_verified_joint_windows")
         elapsed = [run.elapsed_blocks[:, :, bins[0]] for run in runs]
@@ -538,7 +546,11 @@ def _profile_transient(data):
             raise ValueError("use_exposure_windows_without_static_sensitivity")
         if any(len(run.result.snapshots) != run.result.frames for run in runs):
             raise ValueError("exposure_windows_require_complete_coordinates")
-        prediction = propagate(runs, source, cfg, net, open_transient)
+        if cfg.exposure.paired_covariance and len(cfg.products) > 32:
+            raise ValueError("paired_local_exposure_requires_at_most_32_products")
+        prediction = propagate(
+            runs, source, cfg, net, open_transient, net_product_selectivity, _TRANSIENT_ATOL
+        )
         if marker_identity:
             prediction["marker_molecule_identity"] = marker_identity
         return prediction
@@ -1042,7 +1054,7 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             jac=jacobian,
             dense_output=bool(times),
             rtol=1e-10,
-            atol=1e-13,
+            atol=_TRANSIENT_ATOL,
         )
         if not solution.success:
             raise ValueError(f"integration_failed:{solution.message}")

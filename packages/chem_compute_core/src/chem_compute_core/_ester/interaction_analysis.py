@@ -344,8 +344,7 @@ class InteractionAnalysisSession:
         self.work_count += 1
         work = Path(tempfile.mkdtemp(prefix='i-', dir=self.root))
         source = work / ('source.molden' if self.metadata['format'] == 'molden' else 'source.fchk' if self.source['kind'] == 'wavefunction' else 'source.xyz')
-        if len(str(source)) >= 240:
-            reject('path', f'The owned native input path is too long (length={len(str(source))}; native profile requires <240).')
+        # NativeSurfaceProcess passes this owned file by basename from work.
         if self.source['kind'] == 'wavefunction':
             shutil.copyfile(self.source_path, source)
             if hashlib.sha256(source.read_bytes()).hexdigest() != self.metadata['sourceSha256']:

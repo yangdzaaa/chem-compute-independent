@@ -631,7 +631,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "max_age_seconds": {"type":"integer","minimum":0,"default":0,
                         "description":"Allow a cached batch observation no older than this. Zero requests a live read."},
                     "since_token": {"type":"string","pattern":"^[a-f0-9]{64}$",
-                        "description":"With changes_only, use this prior overview page_token as the exact baseline."},
+                        "description":"With changes_only, use an overview page_token as the exact baseline. A positive max_age_seconds also permits replay of the latest complete delta from this baseline when bindings match."},
                     "stale_if_error_seconds": {"type":"integer","minimum":0,"default":0,
                         "description":"On failure or busy refresh, permit a prior complete batch up to this age. Stale results are partial historical evidence."},
                     "changes_only": {"type":"boolean","default":False,
@@ -649,7 +649,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "limit": {"type":"integer","minimum":1,"maximum":1000,"default":50,
                         "description":"Overview page size. receipt_detail=full also lists unchanged pending jobs."},
                     "include_intermediate": {"type": "boolean", "default": False,
-                        "description": "In overviews, use the explicit timeout to obtain native VASP evidence or bounded logs from matched Gaussian, ORCA or GROMACS jobs."},
+                        "description": "In overviews, use the explicit timeout to obtain native VASP evidence or bounded logs from matched Gaussian, ORCA, GROMACS or recorded native LAMMPS jobs. An unchanged file version can reuse parsed evidence."},
                     "require_authenticated_source": {"type": "boolean"},
                     "manifest_path": {"type": "string"},
                     "execute": {"type": "boolean", "default": True},
@@ -1460,6 +1460,13 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         "focus_system_ids": {
                             "type": "array", "items": {"type": "string"}, "uniqueItems": True,
                         },
+                        "comparison_window": {
+                            "type": "object", "required": ["start_s", "end_s"],
+                            "properties": {
+                                "start_s": {"type": "number"}, "end_s": {"type": "number"},
+                            },
+                            "description": "Compare paired A/B/C costs at a common observation cutoff.",
+                        },
                         "history": {
                             "type": "object",
                             "description": (
@@ -1471,6 +1478,18 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                                 "save_snapshot": {"type": "boolean"},
                                 "snapshot_ref": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                                 "compare_to_ref": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                "group_filter": {
+                                    "type": "object", "additionalProperties": {"type": "string"},
+                                    "description": "Exact labels in saved group_by. Totals use the complete cohort.",
+                                },
+                                "repair_records": {
+                                    "type": "object", "required": ["shard", "records"],
+                                    "properties": {
+                                        "shard": {"type": "string", "pattern": "^[0-9a-f]{2}$"},
+                                        "records": {"type": "object"},
+                                    },
+                                    "description": "Restore the original archive rows to a damaged record shard.",
+                                },
                                 "change_limit": {"type": "integer", "minimum": 1, "maximum": 500},
                                 "change_cursor": {"type": "string"},
                                 "snapshot_metadata": {"type": "object"},

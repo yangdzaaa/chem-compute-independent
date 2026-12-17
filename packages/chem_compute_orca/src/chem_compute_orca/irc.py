@@ -6,7 +6,7 @@ import re
 from ase.data import atomic_numbers
 from chem_compute_core.molecular_irc import printed_path_frames
 
-from .results import NUMBER, printed_vibrations, without_credits
+from .results import IRC_POINT, NUMBER, printed_vibrations, without_credits
 
 
 def _printed_masses(segment, numbers):
@@ -43,8 +43,16 @@ def _printed_masses(segment, numbers):
 
 def endpoint_record(segment, role):
     segment = without_credits(segment)
-    if not re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment) or re.search(
+    termination = re.search(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+", segment)
+    if termination is None or re.search(
         r"error termination|NOT CONVERGED|QMMM|QM/MM", segment, re.I
+    ):
+        raise ValueError(role + "_orca_termination_or_layer_invalid")
+    if role != "observation" and re.search(
+        r"(?im)^[ \t*-]*(?:IRC\b|ORCA TERMINATED NORMALLY|FINAL SINGLE POINT ENERGY|"
+        r"CARTESIAN COORDINATES \(ANGSTROEM\)|VIBRATIONAL FREQUENCIES|THERMOCHEMISTRY\b|"
+        r"(?:Final Gibbs free energy|Total Enthalpy)[ \t]+\.+)",
+        segment[termination.end():],
     ):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     state = []
@@ -111,7 +119,7 @@ def endpoint_record(segment, role):
             segment,
         ):
             raise ValueError(role + "_unconstrained_irc_required")
-        steps = list(re.finditer(r"(?im)^[ *-]*IRC STEP\s+(\d+)", segment))
+        steps = list(IRC_POINT.finditer(segment))
         completions = list(re.finditer(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b", segment))
         points = [int(m[1]) for m in steps]
         if (
@@ -159,12 +167,41 @@ def endpoint_record(segment, role):
         if not energies:
             raise ValueError("orca_final_energy_missing")
         record["electronic"] = float(energies[-1].replace("D", "E"))
+        thermochemical_energies = re.findall(
+            rf"(?im)^[ \t]*Electronic energy[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b", segment,
+        )
+        if thermochemical_energies and (
+            len(set(thermochemical_energies)) != 1
+            or abs(float(re.sub(r"[dD]", "E", thermochemical_energies[0])) - record["electronic"]) > 2e-6
+        ):
+            raise ValueError("orca_thermal_electronic_reference_mismatch")
+        inner_energies = re.findall(
+            rf"(?im)^[ \t]*Total thermal energy[ \t.]+({NUMBER})[ \t]+Eh\b", segment,
+        )
+        enthalpy_corrections = re.findall(
+            rf"(?im)^[ \t]*Thermal Enthalpy correction[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b",
+            segment,
+        )
+        if inner_energies and enthalpy_corrections:
+            if len(inner_energies) == len(enthalpy_corrections) == 1:
+                inner, correction = (
+                    float(re.sub(r"[dD]", "E", value))
+                    for value in (inner_energies[0], enthalpy_corrections[0])
+                )
+                record["printed_enthalpy_correction_hartree"] = (inner - record["electronic"]) + correction
+            else:
+                record.pop("enthalpy", None)
+                record["enthalpy_reason"] = "ambiguous_printed_enthalpy_correction"
         corrections = re.findall(rf"(?im)^\s*G-E\(el\)\s*\.+\s*({NUMBER})\s+Eh\b", segment)
         if corrections:
             if len(corrections) != 1:
                 raise ValueError("orca_single_gibbs_correction_required")
             record["printed_gibbs_correction_hartree"] = float(re.sub(r"[dD]", "E", corrections[0]))
         record["quasi_rrho_printed"] = bool(
-            re.search(r"quasi[- ]?rrho\s*(?:\.+|:)\s*(?:true|yes|on)", segment, re.I)
+            re.search(
+                r"quasi[- ]?rrho\s*(?:\.+|:)\s*(?:true|yes|on)|"
+                r"^[ \t]*Vibrational entropy computed according to the QRRHO\b",
+                segment, re.I | re.M,
+            )
         )
     return record

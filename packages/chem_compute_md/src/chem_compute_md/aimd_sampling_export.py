@@ -21,7 +21,7 @@ from ase.io import write
 from pydantic import BaseModel, ConfigDict, Field
 
 from .aimd_models import EXPORT_SCHEMA, SamplingOptions, SelectionOptions
-from .aimd_sampling import _analyze, frame_observables
+from .aimd_sampling import _analyze, _energy_bases, frame_observables
 from .aimd_sampling_events import (
     attach_interface_witnesses,
     collect_interface_events,
@@ -31,6 +31,12 @@ from .aimd_sampling_events import (
     time_in_window,
 )
 from .aimd_sampling_interface import InterfaceAnalysis, _distances, _indices
+from .aimd_selection_cache import (
+    SELECTION_PAGE_SCHEMA,
+    SelectionCacheError,
+    read_selection_page,
+    write_selection_pages,
+)
 from .aimd_trajectory import (
     _json,
     get_aimd_frame,
@@ -161,7 +167,9 @@ def _trajectory_tasks(segments):
     return {task for segment in segments if (task := segment["source"].get("task_ref"))}
 
 
-def _selection(connection, metadata, request, feedback, event_page=None):
+def _selection(connection, metadata, request, feedback, event_page=None, prior_events=()):
+    if request.retry_only and (feedback is None or not feedback["retries"]):
+        raise ValueError("retry_only requires at least one explicit feedback retry step")
     varying = (
         request.observable == "volume_angstrom3"
         or request.interface is not None
@@ -169,11 +177,15 @@ def _selection(connection, metadata, request, feedback, event_page=None):
         or request.pair_event is not None
         or request.interface_event is not None
     )
-    fields = "step, time_fs, segment, native_step, gap_before, thermo, scf, forces IS NOT NULL AS has_forces"
+    fields = (
+        "step, time_fs, segment, native_step, source_frame, gap_before, thermo, scf, "
+        "forces IS NOT NULL AS has_forces"
+    )
     if varying:
         fields += ", structure"
     query = f"SELECT {fields} FROM frames WHERE step BETWEEN ? AND ? ORDER BY step"
     event = request.pair_event or request.interface_event
+    cohort_sampling = request.include_event_background or request.stratify_event_phase
     if request.pair_event:
         events = collect_pair_events(
             connection.execute(query, request.sql_args()),
@@ -196,21 +208,38 @@ def _selection(connection, metadata, request, feedback, event_page=None):
             events = attach_interface_witnesses(events, observations, witnesses)
     else:
         events = []
+    for item in events:
+        item["event_observation_sha256"] = _event_observation(item, metadata["segments"])
+    duplicate_events = {item["event_observation_sha256"] for item in events}.intersection(
+        prior_events
+    )
+    eligible_events = (
+        [item for item in events if item["event_observation_sha256"] not in duplicate_events]
+        if duplicate_events
+        else events
+    )
     if event_page is not None:
         offset, limit = event_page
         return dict(
             status="ok",
+            duplicate_event_observations=len(duplicate_events),
             event_page=dict(
                 offset=offset,
-                count=len(events),
-                next_offset=offset + limit if offset + limit < len(events) else None,
+                count=len(eligible_events),
+                next_offset=offset + limit if offset + limit < len(eligible_events) else None,
                 items=[
                     _event_window_reference(connection, request, item, event)
-                    for item in events[offset : offset + limit]
+                    for item in eligible_events[offset : offset + limit]
                 ],
             ),
         )
-    event_times = [item["time_fs"] for item in events]
+    event_times = [item["time_fs"] for item in eligible_events]
+    duplicate_observations = (
+        [item for item in events if item["event_observation_sha256"] in duplicate_events]
+        if duplicate_events
+        else []
+    )
+    duplicate_times = [item["time_fs"] for item in duplicate_observations]
     event_omission = (
         "outside_pair_event_window" if request.pair_event else "outside_interface_event_window"
     )
@@ -284,7 +313,18 @@ def _selection(connection, metadata, request, feedback, event_page=None):
     retry_candidates = defaultdict(list)
     disagreement = feedback.get("disagreement", {}).get("scores", {}) if feedback else {}
     reset_interface = False
-    for row in connection.execute(query, request.sql_args()):
+    energy_definition = None
+    candidate_query, candidate_args = query, request.sql_args()
+    if request.retry_only and event is None and interface is None:
+        retries = sorted(feedback["retries"])
+        placeholders = ",".join("?" for _ in retries)
+        candidate_query = query.removesuffix("ORDER BY step") + (
+            f"AND step IN ({placeholders}) ORDER BY step"
+        )
+        candidate_args = (*candidate_args, *retries)
+    candidate_rows = 0
+    for row in connection.execute(candidate_query, candidate_args):
+        candidate_rows += 1
         time = row["time_fs"]
         step = row["step"]
         invalid_scf = row["scf"] not in {"unknown", "converged"} or (
@@ -301,14 +341,24 @@ def _selection(connection, metadata, request, feedback, event_page=None):
             reset_interface = True
             continue
         event_context = (
-            event_at(events, event_times, time, event_block, event.before_fs, event.after_fs)
+            event_at(
+                eligible_events, event_times, time, event_block, event.before_fs, event.after_fs
+            )
             if event
             else None
         )
         outside_event = event is not None and event_context is None
-        cohort = (
-            ("background" if outside_event else "event") if request.include_event_background else ""
-        )
+        cohort = ""
+        if outside_event and request.include_event_background:
+            cohort = "background"
+        elif event_context is not None and cohort_sampling:
+            cohort = "event"
+            if request.stratify_event_phase:
+                confirmed = event_context["time_fs"]
+                started = (event_context.get("entry_source") or {}).get("time_fs", confirmed)
+                cohort = (
+                    "before" if time < started else "after" if time > confirmed else "observation"
+                )
         exclude_background = outside_event and not request.include_event_background
         if exclude_background and interface is None:
             omitted[event_omission] += 1
@@ -317,9 +367,8 @@ def _selection(connection, metadata, request, feedback, event_page=None):
         if varying:
             structure = json.loads(row["structure"])
             cell = structure["cell_angstrom"]
-        values = frame_observables(
-            json.loads(row["thermo"]), float(np.linalg.det(cell)) if cell else None
-        )
+        thermo = json.loads(row["thermo"])
+        values = frame_observables(thermo, float(np.linalg.det(cell)) if cell else None)
         if interface:
             values.update(
                 interface.frame(
@@ -331,10 +380,27 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 )
             )
         reset_interface = False
+        if (
+            event_context is None
+            and duplicate_observations
+            and event_at(
+                duplicate_observations,
+                duplicate_times,
+                time,
+                event_block,
+                event.before_fs,
+                event.after_fs,
+            )
+            is not None
+        ):
+            omitted["prior_event_observation"] += 1
+            continue
         if exclude_background:
             omitted[event_omission] += 1
             continue
         retry = feedback is not None and step in feedback["retries"]
+        if request.retry_only and not retry:
+            continue
         if feedback and (
             step in feedback["accepted"] or (step in feedback["history"] and not retry)
         ):
@@ -351,6 +417,13 @@ def _selection(connection, metadata, request, feedback, event_page=None):
         if value is None:
             omitted["missing_observable"] += 1
             continue
+        if request.observable == "potential_ev":
+            definition, _ = _energy_bases(thermo, values)
+            if energy_definition not in (None, definition):
+                raise ValueError(
+                    "selection mixes energy definitions; narrow the window to one basis"
+                )
+            energy_definition = definition
         stratum = 0
         if request.edges:
             if not request.edges[0] <= value <= request.edges[-1]:
@@ -420,7 +493,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 bucket[index] = sample
     strata = (
         sorted(potential)
-        if environment or request.include_event_background
+        if environment or cohort_sampling
         else [(i, "", (), "") for i in range(max(1, len(request.edges) - 1))]
     )
     indices = {key: index for index, key in enumerate(strata)}
@@ -430,7 +503,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
         pool = candidates + proposals[key]
         proposals[key] = pool if disagreement else pool[: request.per_stratum]
     ranked = sorted(proposals, key=lambda key: (eligible[key], key))
-    if request.include_event_background:
+    if cohort_sampling:
         cohort_rank = Counter()
         order = {}
         for key in ranked:
@@ -465,7 +538,7 @@ def _selection(connection, metadata, request, feedback, event_page=None):
                 ):
                     omitted["environment_similarity"] += 1
                     continue
-            if step not in picked and (request.include_event_background or disagreement):
+            if step not in picked and (cohort_sampling or disagreement):
                 time = sample["time_fs"]
                 index = bisect_left(picked_times, time)
                 if any(
@@ -485,16 +558,20 @@ def _selection(connection, metadata, request, feedback, event_page=None):
         selection_basis=(
             "force_disagreement_retry_priority_with_joint_spacing"
             if disagreement
+            else "event_phase_reservoirs_with_joint_spacing"
+            if request.stratify_event_phase
             else "event_and_background_reservoirs_with_joint_spacing"
-            if request.include_event_background
+            if cohort_sampling
             else "global_chronological_spacing_then_seeded_uniform_reservoir_per_stratum"
         ),
         spacing_fs=spacing,
         spacing_basis="conditional_autocorrelation" if sampling else "caller_declared",
+        candidate_rows_scanned=candidate_rows,
         sampling=sampling,
         selected=selected,
         pair_event_count=len(events) if request.pair_event is not None else None,
         interface_event_count=len(events) if request.interface_event is not None else None,
+        duplicate_event_observations=len(duplicate_events),
         environment_descriptor_species=descriptor_species or None,
         omitted=dict(omitted),
         strata=[
@@ -525,6 +602,46 @@ def verify_aimd_event_evidence(manifest, segments):
     pinned = manifest.get("event_source_sha256")
     if pinned is not None and pinned != _event_source_digest(segments):
         raise ValueError("selection event evidence changed; regenerate the selection")
+
+
+def _event_observation(event, segments):
+    source = event["confirmation_source"]
+    segment = segments[source["segment"]]
+    direction = event.get("direction")
+    atoms = sorted(event["atom_indices"]) if direction else event["atom_indices"]
+    return _digest(
+        [
+            segment["artifacts"]["path"]["sha256"],
+            segment["source"]["format"],
+            source["source_frame"],
+            event.get("kind"),
+            direction,
+            atoms,
+            event.get("pair_atoms"),
+        ]
+    )
+
+
+def prior_event_observations(manifest):
+    """Read selected event identities from a pinned, published AIMD bundle."""
+    if not manifest.get("event_source_sha256"):
+        raise ValueError("prior event selection must contain a bound trajectory event source")
+    segments = manifest["source_segments"]
+    verify_aimd_event_evidence(manifest, segments)
+    observations = set()
+    for frame in manifest["frames"]:
+        event = frame.get("pair_event") or frame.get("interface_event")
+        if event is None:
+            continue
+        if "event_observation_sha256" not in event or "confirmation_source" not in event:
+            raise ValueError("prior event selection must contain verified observation identities")
+        key = _event_observation(event, segments)
+        if key != event.get("event_observation_sha256"):
+            raise ValueError("prior event selection must contain verified observation identities")
+        observations.add(key)
+    if not observations:
+        raise ValueError("prior event selection contains no representative event frames")
+    return observations
 
 
 def export_aimd_window(store, first, last, destination, *, check_source, max_atoms, max_bytes):
@@ -596,10 +713,13 @@ def export_aimd_window(store, first, last, destination, *, check_source, max_ato
         result = _write_new_bundle(
             destination, [("window.extxyz", atoms)], manifest, max_bytes=max_bytes
         )
+        published_hashes = {path: manifest["file_sha256"]["window.extxyz"]}
     return {
         key: value for key, value in manifest.items() if key not in {"frames", "source_segments"}
     } | {
         "manifest_path": result,
+        "input_sha256": published_hashes,
+        "sampling_weighting": "uniform_saved_frame_grid",
     }
 
 
@@ -781,6 +901,10 @@ def export_aimd_frames(
     retry_disagreement=None,
     event_page=None,
     frame_page=None,
+    cache_selection=False,
+    expected_evidence_sha256=None,
+    feedback_evidence=None,
+    prior_event_manifests=None,
 ) -> dict:
     """Select frames under one read snapshot and optionally export a re-label bundle."""
     request = SelectionOptions.model_validate(options)
@@ -789,29 +913,32 @@ def export_aimd_frames(
     if request.static_geometry_format is not None and destination is None:
         raise ValueError("static geometry export requires a new destination")
     if frame_page is not None and (destination is not None or event_page is not None):
-        raise ValueError("frame_page requires a read-only selection without event_page")
+        raise ValueError("frame_page requires a selection without destination or event_page")
+    if cache_selection and frame_page is None:
+        raise ValueError("cache_selection requires frame_page")
     clip_files = []
-    with trajectory_snapshot(store_path, check_source=check_source) as connection:
+    with trajectory_snapshot(
+        store_path,
+        check_source=check_source,
+        cache_write=cache_selection,
+        recheck_sources=frame_page is not None,
+    ) as connection:
         metadata = trajectory_metadata(
             connection, extent=event_page is None and request.minimum_spacing_fs is None
         )
-        previous = _feedback_state(connection, metadata, feedback)
-        if retry_disagreement is not None:
-            if previous is None or not retry_disagreement["scores"].keys() <= previous["retries"]:
-                raise ValueError("force disagreement scores require explicit retry steps")
-            previous["disagreement"] = retry_disagreement
-        result = _selection(connection, metadata, request, previous, event_page=event_page)
-        entries = result.pop("selected", [])
-        if frame_page is not None:
-            offset, limit = frame_page
-            count = len(entries)
-            result["selected_frame_count"] = count
-            result["frame_page"] = dict(
-                count=count,
-                offset=offset,
-                next_offset=offset + limit if offset + limit < count else None,
-            )
-            entries = entries[offset : offset + limit]
+        result, entries, previous = _representatives(
+            connection,
+            metadata,
+            request,
+            feedback,
+            retry_disagreement,
+            event_page,
+            frame_page,
+            cache_selection,
+            expected_evidence_sha256,
+            feedback_evidence,
+            prior_event_manifests or {},
+        )
         if (
             max_selection_atoms is not None
             and len(entries) * len(metadata["symbols"]) > max_selection_atoms
@@ -826,9 +953,11 @@ def export_aimd_frames(
             frames=[],
             file_sha256={},
         )
+        if prior_event_manifests:
+            manifest["prior_event_manifest_sha256"] = sorted(prior_event_manifests)
         for target in entries:
-            frame = read_aimd_frame(connection, target["step"])
-            manifest["frames"].append({**selection_frame_identity(frame), **target})
+            frame = _inspect_selection_geometry(connection, metadata, target["step"])
+            manifest["frames"].append({**frame, **target})
         if event_page is None and (request.pair_event or request.interface_event):
             manifest["event_source_sha256"] = _event_source_digest(metadata["segments"])
         if request.event_clip_max_frames is not None:
@@ -837,31 +966,20 @@ def export_aimd_frames(
             )
             manifest.update(event_clips=clips, omitted_event_clips=omitted)
         history = dict(previous["history"]) if previous else {}
-        history.update({item["step"]: item["geometry_sha256"] for item in manifest["frames"]})
-        manifest["proposal_geometry_by_step"] = {
-            str(step): digest for step, digest in history.items()
-        }
+        history.update({str(item["step"]): item["geometry_sha256"] for item in manifest["frames"]})
+        manifest["proposal_geometry_by_step"] = history
         manifest["proposal_source_by_step"] = (previous["proposal_sources"] if previous else {}) | {
             str(frame["step"]): frame["frame_id"] for frame in manifest["frames"]
         }
         if metadata["segments"]:
             manifest["trajectory_id"] = metadata["segments"][0]["source"].get("trajectory_id")
         if previous:
-            manifest["feedback"] = dict(
-                split=previous["split"],
-                accepted_count=len(previous["accepted"]),
-                requested_retry_steps=sorted(previous["retries"]),
-                unavailable_steps=previous["unavailable"],
-                retry_evidence=previous["retry_evidence"],
-                selected_retry_steps=sorted(
-                    previous["retries"] & {item["step"] for item in manifest["frames"]}
+            manifest["feedback"] = previous["summary"] | {
+                "selected_retry_steps": sorted(
+                    set(previous["summary"]["requested_retry_steps"])
+                    & {item["step"] for item in entries}
                 ),
-            )
-            if retry_disagreement is not None:
-                manifest["feedback"]["force_disagreement"] = dict(
-                    source_ref=retry_disagreement["source_ref"],
-                    unit="eV/angstrom",
-                )
+            }
     if destination is not None and manifest["frames"]:
         files = []
         for frame in manifest["frames"]:
@@ -892,7 +1010,119 @@ def export_aimd_frames(
     return manifest
 
 
-def selection_frame_identity(frame) -> dict:
+def _representatives(
+    connection,
+    metadata,
+    request,
+    feedback,
+    disagreement,
+    event_page,
+    frame_page,
+    cache_selection,
+    expected_evidence,
+    feedback_evidence,
+    prior_event_manifests,
+):
+    cached = None
+    if frame_page is not None:
+        offset, limit = frame_page
+        evidence = _digest(
+            [
+                SELECTION_PAGE_SCHEMA,
+                request.model_dump(mode="json"),
+                feedback_evidence if feedback_evidence is not None else (feedback, disagreement),
+                sorted(prior_event_manifests),
+                metadata["segments"],
+            ]
+        )
+        if expected_evidence not in (None, evidence):
+            raise ValueError("analysis evidence changed since the preceding page")
+        try:
+            cached = read_selection_page(connection, evidence, offset, limit)
+        except SelectionCacheError:
+            if not cache_selection:
+                raise
+    if cached is not None:
+        result, previous, entries, count = cached
+        cache_status = "hit"
+        result["candidate_rows_scanned"] = 0
+    else:
+        state = _feedback_state(connection, metadata, feedback)
+        if disagreement is not None:
+            if state is None or not disagreement["scores"].keys() <= state["retries"]:
+                raise ValueError("force disagreement scores require explicit retry steps")
+            state["disagreement"] = disagreement
+        prior_events = set().union(*prior_event_manifests.values())
+        result = _selection(
+            connection, metadata, request, state, event_page=event_page, prior_events=prior_events
+        )
+        entries = result.pop("selected", [])
+        previous = _selection_feedback(state, disagreement)
+        if frame_page is None:
+            return result, entries, previous
+        count = len(entries)
+        cache_status = "uncached"
+        if cache_selection and result["status"] != "blocked":
+            write_selection_pages(connection, evidence, result, previous, entries)
+            cache_status = "materialized"
+        entries = entries[offset : offset + limit]
+    result.update(
+        evidence_sha256=evidence,
+        selection_cache=cache_status,
+        selected_frame_count=count,
+        frame_page=dict(
+            count=count,
+            offset=offset,
+            next_offset=offset + limit if offset + limit < count else None,
+        ),
+    )
+    return result, entries, previous
+
+
+def _selection_feedback(state, disagreement):
+    if state is None:
+        return None
+    summary = dict(
+        split=state["split"],
+        accepted_count=len(state["accepted"]),
+        requested_retry_steps=sorted(state["retries"]),
+        unavailable_steps=state["unavailable"],
+        retry_evidence=state["retry_evidence"],
+    )
+    if disagreement is not None:
+        summary["force_disagreement"] = dict(
+            source_ref=disagreement["source_ref"], unit="eV/angstrom"
+        )
+    return dict(
+        history={str(step): digest for step, digest in state["history"].items()},
+        proposal_sources=state["proposal_sources"],
+        summary=summary,
+    )
+
+
+def _inspect_selection_geometry(connection, metadata, step):
+    row = connection.execute(
+        "SELECT segment, native_step, source_frame, structure, scf, forces IS NOT NULL AS has_forces "
+        "FROM frames WHERE step=?",
+        (step,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"no committed AIMD frame at step {step}")
+    structure = json.loads(row["structure"])
+    segment = metadata["segments"][row["segment"]]
+    frame = dict(
+        row,
+        symbols=metadata["symbols"],
+        pbc=metadata["pbc"],
+        artifacts=segment["artifacts"],
+        source=segment["source"],
+        cell_angstrom=structure["cell_angstrom"],
+        positions_angstrom=structure["positions_angstrom"],
+    )
+    return selection_frame_identity(frame, source_forces_present=bool(row["has_forces"]))
+
+
+def selection_frame_identity(frame, *, source_forces_present=None) -> dict:
     geometry = {
         key: frame[key] for key in ("symbols", "pbc", "cell_angstrom", "positions_angstrom")
     }
@@ -910,7 +1140,11 @@ def selection_frame_identity(frame) -> dict:
         geometry_sha256=_digest(geometry),
         filename=f"{frame_id}.extxyz",
         source_scf=frame["scf"],
-        source_forces_present=frame["forces_ev_per_angstrom"] is not None,
+        source_forces_present=(
+            frame["forces_ev_per_angstrom"] is not None
+            if source_forces_present is None
+            else source_forces_present
+        ),
         import_status="needs_dft_label",
         atom_index_base=0,
     )

@@ -9,7 +9,9 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
+from threading import Barrier
 from urllib.parse import urlsplit
 
 import pytest
@@ -55,6 +57,7 @@ def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
 ):
     import project_vasp
     from chem_compute_ops.postgresql_durable_state_store import PostgresqlDurableStateStore
+    from chem_compute_ops.project_task_store import save_task_event
 
     _, args, _ = project
     inputs = ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
@@ -139,7 +142,7 @@ def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
     outcomes, bytes_returned, offset = optimized
     assert [row["task_id"] for row in outcomes] == [row["task_id"] for row in tasks]
     assert all(row["status"] == "already_adopted" for row in outcomes)
-    assert baseline_stats[1] == count and optimized_stats[1] == 2 * (count // 100)
+    assert baseline_stats[1] == count and optimized_stats[1] == count // 100
     assert not writes and len(calls) == count + 1
     print("task replay wall seconds, SQL reads and process peak bytes", baseline_stats, optimized_stats)
     print("task replay response bytes", bytes_returned)
@@ -151,6 +154,47 @@ def test_postgres_interrupted_batch_adoption_has_equivalent_order_and_receipts(
     assert changed_reply["tasks"][0]["adoption"]["input_identity_mismatches"] == ["INCAR"]
     assert handler({**call, "tasks": [tasks[0], clean]})["status"] == "blocked"
     assert not writes and len(calls) == count + 1
+    update, created = tasks[-1], {
+        **tasks[1], "task_id": "late-arrival", "job_id": "61000",
+        "remote_workdir": args["remote_root"] + "/late-metal/01_NO3",
+    }
+    per_job[created["job_id"]] = created
+    save_task_event({**args, **update}, action="status", result={
+        "status": "running", "input_identity": {
+            name: {"sha256": digest} for name, digest in update["input_hashes"].items()
+            if name != "POTCAR"
+        },
+    })
+    mixed = handler({
+        **call, "tasks": [changed, update, tasks[2], created], "failure_policy": "isolate",
+    })
+    assert [row["status"] for row in mixed["tasks"]] == [
+        "blocked", "adopted", "already_adopted", "adopted",
+    ]
+    assert calls[-2:] == [update["job_id"], created["job_id"]]
+    assert len(writes) >= 3
+
+
+def test_postgres_write_checks_same_revision_used_to_reduce_task(
+    project, task_postgres, monkeypatch,
+):
+    from chem_compute_ops import project_task_store as tasks
+
+    _, args, _ = project
+    args = seed(args)
+    original = tasks._persist_task_authority
+    prior = tasks.latest_task(args)
+
+    def concurrent_commit(arguments, record, **options):
+        changed = {**prior, "recorded_at_ns": record["recorded_at_ns"] - 1, "status": "cancelled"}
+        original(args, changed, retain_history=False)
+        return original(arguments, record, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "_persist_task_authority", concurrent_commit)
+        with pytest.raises(ValueError, match="task_authority_revision_conflict"):
+            tasks.save_task_event(args, action="status", result={"status": "running"})
+    assert tasks.latest_task(args)["status"] == "cancelled"
 
 
 def test_postgres_concurrent_submit_reuses_committed_task_after_lost_reply(project, task_postgres, tmp_path):
@@ -218,6 +262,37 @@ print(json.dumps(synthetic_submit(json.loads(os.environ["CHEM_COMPUTE_OPS_TEST_R
     print("competing process startup and reservation check, seconds", wait)
 
 
+@pytest.mark.parametrize("same", [True, False])
+def test_postgres_simultaneous_adopters_reuse_only_same_allocation(project, task_postgres, same):
+    from chem_compute_ops.project_task_store import _task_authority_key, _task_authority_store
+
+    _, args, _ = project
+    path = args["remote_workdir"]
+    request = {**args, "job_id": "123", "execute": True}
+    fuse = Barrier(2)
+
+    def adopt(submit_time):
+        def scheduler(**request):
+            fuse.wait(timeout=10)
+            return {"status": "completed", "stdout": (
+                f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n"
+                f"123|me|{path}|PENDING|{submit_time}\n"
+            )}
+
+        return tool("adopt", scheduler)(request)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        observed = list(pool.map(adopt, [
+            "2026-12-16T10:05:01",
+            "2026-12-16T10:05:01" if same else "2026-12-16T10:15:01",
+        ]))
+    assert sorted(item["status"] for item in observed) == [
+        "adopted", "already_adopted" if same else "blocked",
+    ]
+    history = _task_authority_store(args, read_only=True).read_history(_task_authority_key(args))
+    assert len(history) == 1
+
+
 @pytest.mark.parametrize("first_action", ["cancel", "adjust_queue"])
 def test_postgres_interrupted_action_blocks_cross_action_until_reconcile(
     project, task_postgres, tmp_path, first_action,
@@ -264,10 +339,12 @@ print(json.dumps(getattr(actions, sys.argv[1])(values)))
         ready, _, _ = __import__("select").select([first.stdout], [], [], 15)
         assert ready
         assert first.stdout.readline().strip() == ("scancel" if first_action == "cancel" else "scontrol")
+        started = time.perf_counter()
         concurrent = subprocess.run(
             [*command, other_action, "second"], cwd=tmp_path, env=env, text=True,
             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15,
         )
+        print(first_action, "competing process startup and reservation check, seconds", time.perf_counter() - started)
         assert json.loads(concurrent.stdout)["scheduler_request_sent"] is False
         _, error = first.communicate("g", timeout=15)
         assert first.returncode == 73, error
@@ -380,6 +457,7 @@ def test_reconciliation_executes_generated_slurm_probe_against_loopback(project,
         executable = mock_bin / name
         executable.write_text(
             "#!/bin/sh\ncase \" $* \" in (*' --local '*) ;; (*) exit 66;; esac\n"
+            'case "$*" in (*--jobs=*) if test -f "$0.invalid"; then echo "Invalid job id specified" >&2; exit 1; fi;; esac\n'
             'test ! -f "$0.unavailable" || exit 1\n'
             'cat "$0.rows"\n',
         )
@@ -408,9 +486,101 @@ def test_reconciliation_executes_generated_slurm_probe_against_loopback(project,
     assert active["matching_active_job_ids"] == ["123"] and active["accounting_unavailable"]
     assert not active["scheduler_terminal_confirmed"]
     (mock_bin / "squeue.rows").write_text("")
+    (mock_bin / "squeue.invalid").touch()
     (mock_bin / "sacct.unavailable").unlink()
     terminal = reconcile(args)
     assert terminal["scheduler_terminal_confirmed"] and terminal["persistence_status"] == "saved"
+
+
+def test_reconciliation_binds_array_cluster_and_sluid_metadata(project):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, args, _ = project
+    identity = {
+        "owner": "fixture", "job_id": "123_4", "array_job_id": "123",
+        "array_task_id": "4", "cluster": "site-a", "sluid": "s-2",
+        "original_sluid": "s-1", "restarts": "1", "submit_time": "2026-12-16T10:05:01",
+    }
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "123_4", "scheduler_identity": identity,
+    })
+    path = args["remote_workdir"]
+
+    def scheduler(**kwargs):
+        return {"status": "completed", "stdout": (
+            f"WORKDIR={path}\nACCOUNT_USER=fixture\n"
+            "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,ArrayJobID,ArrayTaskID,Cluster,SLUID,OriginalSLUID,Restarts\n"
+            "ACCOUNT|123_4|COMPLETED|0:0|fixture|" + path
+            + "|2026-12-16T10:05:01|123|4|site-a|s-2|s-1|1\n"
+        )}
+
+    result = tool("reconcile", scheduler)({**args, "execute": True})
+    assert result["scheduler_terminal_confirmed"]
+    assert result["accounting"]["123_4"]["sluid"] == "s-2"
+    assert result["accounting"]["123_4"]["restarts"] == "1"
+    changed = identity | {"sluid": "s-3"}
+    save_task_event(args, action="status", result={
+        "status": "running", "job_ids": ["123_4"], "scheduler_identity": changed,
+    })
+    conflict = tool("reconcile", scheduler)({**args, "execute": True})
+    assert conflict["scheduler_terminal_confirmed"] is False
+    assert conflict["allocation_conflict_job_ids"] == ["123_4"]
+
+    def requeued(**kwargs):
+        result = scheduler(**kwargs)
+        result["stdout"] += (
+            f"ACCOUNT|123_4|COMPLETED|0:0|fixture|{path}|2026-12-16T11:05:01"
+            "|123|4|site-a|s-4|s-1|2\n"
+        )
+        return result
+
+    descendant = tool("reconcile", requeued)({**args, "execute": True})
+    assert descendant["scheduler_terminal_confirmed"]
+    assert descendant["verified_requeue_submit_times"] == {"123_4": "2026-12-16T11:05:01"}
+
+
+@pytest.mark.parametrize("source,job", [
+    ("squeue", "123_4"), ("sacct", "123_4"), ("sacct", "123+1"),
+])
+def test_adoption_accepts_current_scheduler_column_shapes(project, tmp_path, source, job):
+    _, args, _ = project
+    site = (tmp_path / "site").resolve()
+    path = site / "run"
+    path.mkdir(parents=True)
+    args = {**args, "remote_root": str(site), "remote_workdir": str(path), "job_id": job}
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    owner = subprocess.check_output(["id", "-un"], text=True).strip()
+    queue = f"{job}|{owner}|{path}|PENDING|2026-12-16T10:05:01|123|4"
+    account = f"{job}|{owner}|{path}|COMPLETED|0:0|2026-12-16T10:05:01|site-a|2|s-2|s-1"
+    for name, script in (
+        ("squeue", f"printf '%s\\n' {shlex.quote(queue)}" if source == "squeue" else ":"),
+        ("sacct", 'if test "$1" = --helpformat; then echo "Cluster Restarts SLUID OriginalSLUID"; '
+         f"else printf '%s\\n' {shlex.quote(account)}; fi"),
+    ):
+        executable = mock_bin / name
+        executable.write_text("#!/bin/sh\n" + script + "\n")
+        executable.chmod(0o700)
+
+    def loopback(**request):
+        _, _, command = shlex.split(request["remote_command"])
+        finished = subprocess.run(
+            ["bash", "-c", command],
+            env={**os.environ, "PATH": str(mock_bin) + os.pathsep + os.environ["PATH"]},
+            text=True, capture_output=True, timeout=10, check=True,
+        )
+        return {"status": "completed", "stdout": finished.stdout}
+
+    result = tool("adopt", loopback)({**args, "execute": True})
+    assert result["status"] == "adopted", result
+    identity = result["job_identity"]
+    assert identity["source"] == source
+    if "_" in job:
+        assert identity["array_task_id"] == "4"
+    else:
+        assert identity["het_job_offset"] == "1"
+    if source == "sacct":
+        assert identity["cluster"] == "site-a" and identity["original_sluid"] == "s-1"
 
 
 def test_unbound_lock_job_without_matching_observation_remains_unknown(project):
@@ -517,6 +687,32 @@ def test_repeated_queue_update_reuses_committed_receipt(project, monkeypatch):
     assert reused["scheduler_request_sent"] is False
     assert adjust({**request, "partition": "new"})["scheduler_accepted"]
     assert len(calls) == 2
+
+
+def test_matching_queue_value_does_not_unlock_an_update_still_in_flight(project, monkeypatch):
+    from chem_compute_ops import project_task_actions as actions
+
+    _, args, _ = project
+    args = seed(args)
+    valid = {"status": "ok", "authorization": {"lease_path": "fixture"}, "lease_id": "fixture"}
+    monkeypatch.setattr(actions, "record_project_execution", lambda event: valid)
+    request = {**args, "partition": "free", "execute": True}
+    path = args["remote_workdir"]
+    calls = 0
+
+    def scheduler(**kwargs):
+        nonlocal calls
+        calls += 1
+        observed = tool("reconcile", lambda **kw: {
+            "status": "completed", "stdout": f"WORKDIR={path}\n123|{path}\nSETTING|123|Partition=free\n",
+        })(request)
+        assert observed["scheduler_action_receipts"]["adjust_queue:123"]["settings_confirmed"]
+        pending = tool("adjust_queue", lambda **kw: pytest.fail("duplicate dispatch"))(request)
+        assert pending["next_action"] == "reconcile"
+        return {"status": "completed"}
+
+    result = tool("adjust_queue", scheduler)(request)
+    assert result["scheduler_accepted"] and calls == 1
 
 
 def test_cancel_and_queue_adjustment_share_one_job_reservation(project):
@@ -1098,6 +1294,12 @@ def test_historical_receipts(project):
     assert len(receipts) == len(jobs) == 1079
     assert len(manifest) == 1162
     assert {r["workdir"] for r in receipts} == {k for k in manifest if not k.endswith("/00_clean")}
+    clean = {path for path in manifest if path.endswith("/00_clean")}
+    assert len(clean) == 83
+    assert {receipt["workdir"].split("/")[0] + "/00_clean" for receipt in receipts} == clean
+    for case in clean:
+        for name in ("INCAR", "KPOINTS", "POSCAR"):
+            assert hashlib.sha256((inputs / case / name).read_bytes()).hexdigest() == manifest[case][name]
     root = str(PurePosixPath(jobs[receipts[0]["job_id"]]["workdir"]).parents[1])
     rows = []
     for receipt in receipts:

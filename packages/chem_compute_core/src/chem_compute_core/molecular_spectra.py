@@ -83,13 +83,23 @@ def magnetic(text, s, gaussian):
     if gaussian:
         records = re.findall(rf"(?m)^\s*(\d+)\s+([A-Z][a-z]?)\s+Isotropic\s*=\s*({N})", text)
     else:
-        summary = re.split(r"CHEMICAL SHIELDING SUMMARY\s*\(ppm\)", text, flags=re.I)
+        summary = re.split(r"(?im)^[ \t]*CHEMICAL SHIELDING SUMMARY[ \t]*\(ppm\)[ \t\r]*$", text)
         if len(summary) != 2:
             raise ValueError("single_orca_shielding_summary_required")
+        header = re.match(
+            r"\s*(?:-+\s+)?Nucleus[ \t]+Element[ \t]+Isotropic[ \t]+Anisotropy[ \t\r]*\n"
+            r"(?:[ \t-]+\r?\n)?",
+            summary[1], re.I,
+        )
+        if header is None:
+            raise ValueError("unverified_orca_shielding_columns")
+        block = re.split(r"\r?\n[ \t]*\r?\n", summary[1][header.end():], maxsplit=1)[0]
         records = re.findall(
             rf"(?m)^[ \t]*(\d+)[ \t]+([A-Z][a-z]?)[ \t]+({N})[ \t]+{N}[ \t]*\r?$",
-            re.split(r"\r?\n[ \t]*\r?\n", summary[1].strip(), maxsplit=1)[0],
+            block,
         )
+        if len(records) != len(re.findall(r"(?m)^[ \t]*\d+\b", block)):
+            raise ValueError("unverified_orca_shielding_row")
     lines = [
         dict(
             element=el,
@@ -207,10 +217,11 @@ def _orca_transitions(text):
                 )
             )
         else:
-            if not modern and re.fullmatch(
-                rf"\s*\d+\s+{N}\s+{N}\s+spin[ -]forbidden\s*", line, re.I
-            ):
-                root, wavenumber, nm, *_ = line.split()
+            if not modern and (forbidden := re.fullmatch(
+                rf"\s*(\d+)\s+({N})\s+({N})\s+spin[ -]forbidden(?:\s*\(mult\s*=\s*([1-9]\d*)\))?\s*",
+                line, re.I,
+            )):
+                root, wavenumber, nm, multiplicity = forbidden.groups()
                 rows.append(
                     dict(
                         root=int(root),
@@ -219,6 +230,7 @@ def _orca_transitions(text):
                         wavelength_nm=num(nm),
                         f=0.0,
                         strength_evidence="printed_spin_forbidden",
+                        **({"multiplicity": int(multiplicity)} if multiplicity else {}),
                     )
                 )
             else:
@@ -287,19 +299,42 @@ def vibrational(text, printed, kind, gaussian):
     if printed.get("vibration_table_count", 1) != 1:
         raise ValueError("ambiguous_orca_vibration_blocks")
     if kind == "ir":
+        if printed.get("reason") == "orca_ir_reports_transition_moment_squared":
+            raise ValueError(printed["reason"])
         return printed
-    block = text.rsplit("RAMAN SPECTRUM", 1)[-1].strip().split("\n\n")[0]
-    if "Activity" not in block or "cm" not in block:
+    headings = list(re.finditer(r"(?im)^[ \t]*RAMAN SPECTRUM[ \t\r]*$", text))
+    if len(headings) != 1:
         raise ValueError("raman_activity_columns_missing")
+    tail = text[headings[0].end():]
+    header = re.match(
+        r"\s*(?:-+\s+)?Mode[ \t]+freq[ \t]+\(cm(?:\*\*|\^)?-1\)"
+        r"[ \t]+Activity[ \t]+Depolarization[ \t\r]*\n(?:[ \t-]+\r?\n)?",
+        tail, re.I,
+    )
+    if header is None:
+        raise ValueError("raman_activity_columns_missing")
+    block = re.split(r"\r?\n[ \t]*\r?\n", tail[header.end():], maxsplit=1)[0]
     modes = {r["mode_index"]: r["frequency_cm1"] for r in printed["modes"]}
     ids = []
     values = []
-    for i, v, a in re.findall(rf"(?m)^\s*(\d+):\s*({N})\s+({N})", block):
-        if int(i) in ids or abs(modes[int(i)] - num(v)) > 0.1:
+    depolarizations = []
+    table_rows = re.findall(
+        rf"(?m)^[ \t]*(\d+):[ \t]*({N})[ \t]+({N})[ \t]+({N})[ \t\r]*$", block,
+    )
+    if len(table_rows) != len(re.findall(r"(?m)^[ \t]*\d+:", block)):
+        raise ValueError("unverified_orca_raman_row")
+    for i, v, a, d in table_rows:
+        mode = int(i)
+        if mode not in modes or mode in ids or abs(modes[mode] - num(v)) > 0.1:
             raise ValueError("raman_mode_mismatch")
-        ids.append(int(i))
+        ratio = num(d)
+        if not 0 <= ratio <= 0.75 + 1e-6:
+            raise ValueError("invalid_orca_raman_depolarization")
+        ids.append(mode)
         values.append(num(a))
-    return {"mode_indices": ids, "vibfreqs": [modes[i] for i in ids], key: values}
+        depolarizations.append(ratio)
+    return {"mode_indices": ids, "vibfreqs": [modes[i] for i in ids], key: values,
+            "raman_depolarizations": depolarizations}
 
 
 def select_sample(text, segment, s, kind):
@@ -761,6 +796,10 @@ def batch(p, source, readers, *, cached_projection=None):
                 j = stick["index"]
                 if "mode_indices" in data:
                     stick["mode_index"] = data["mode_indices"][j]
+                if kind == "raman":
+                    stick["activity_angstrom4_dalton"] = data["vibramans"][j]
+                    if "raman_depolarizations" in data:
+                        stick["depolarization_ratio"] = data["raman_depolarizations"][j]
                 if kind == "uv_vis":
                     stick.update(roots[j])
                     config = stick.get("configuration")

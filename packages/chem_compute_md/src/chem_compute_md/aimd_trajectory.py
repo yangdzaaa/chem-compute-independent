@@ -16,12 +16,22 @@ import numpy as np
 from ase.geometry import find_mic
 
 from .aimd_models import Segment, TrajectorySourceError
-from .aimd_trajectory_sources import SPARSE_BACKFILL, SourceFrame, read_frames
+from .aimd_trajectory_sources import SPARSE_BACKFILL, SourceFrame, indexed_velocity, read_frames
 
 SCHEMA = "chem.compute.md.aimd-trajectory.v1"
 RESUME_CURSOR_VERSION = 3
 APPLICATION_ID = 0x41494D44
 TAIL_ERRORS = {"truncated_frame", "truncated_xml_tail", "incomplete_companion_tail"}
+COMPANION_CONFLICTS = {
+    "companion_missing_step",
+    "companion_step_reset",
+    "companion_time_conflict",
+    "companion_energy_conflict",
+    "companion_force_conflict",
+    "companion_atom_order_conflict",
+    "companion_stress_conflict",
+    "companion_cell_volume_conflict",
+}
 UNITS = dict(
     positions="angstrom",
     cell="angstrom",
@@ -152,7 +162,9 @@ def _create_store_exclusively(path: Path) -> None:
         staging.unlink()
 
 
-def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, report=False):
+def verify_aimd_sources(
+    connection, check_path: Callable[[Path], Path], *, report=False, stamps=None
+):
     verified = {}
     result = []
     for row in connection.execute("SELECT idx, spec, receipts FROM segments ORDER BY idx"):
@@ -165,7 +177,9 @@ def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, repor
             try:
                 path = check_path(raw_path)
                 if path not in verified:
-                    verified[path], _, _ = _receipt(path)
+                    verified[path], stamp, _ = _receipt(path)
+                    if stamps is not None:
+                        stamps[path] = stamp
                 if verified[path] != receipts[role]:
                     raise TrajectorySourceError(
                         "committed_source_changed", "cached source bytes have changed", path=path
@@ -184,14 +198,24 @@ def verify_aimd_sources(connection, check_path: Callable[[Path], Path], *, repor
 
 
 @contextmanager
-def trajectory_snapshot(store_path: str | Path, *, check_source=None):
-    """Read one consistent database snapshot, even during a concurrent append."""
-    with closing(_connect(Path(store_path), read_only=True)) as connection:
-        connection.execute("BEGIN")
+def trajectory_snapshot(
+    store_path: str | Path, *, check_source=None, cache_write=False, recheck_sources=False
+):
+    """Read one consistent snapshot and optionally commit derived index entries."""
+    with closing(_connect(Path(store_path), read_only=not cache_write)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE" if cache_write else "BEGIN")
         _check_store(connection)
+        stamps = {} if cache_write or recheck_sources else None
         if check_source is not None:
-            verify_aimd_sources(connection, check_source)
+            verify_aimd_sources(connection, check_source, stamps=stamps)
         yield connection
+        for path, stamp in (stamps or {}).items():
+            if _fingerprint(path) != stamp:
+                raise TrajectorySourceError(
+                    "source_changed",
+                    "source changed while reading the trajectory snapshot",
+                    path=path,
+                )
 
 
 def trajectory_metadata(connection: sqlite3.Connection, *, extent: bool = True) -> dict:
@@ -391,17 +415,38 @@ def _fill_missing(connection, index, step, frame, segment, anchor):
     return right["step"]
 
 
-def _segment_frames(segment, companions, *, resume=None):
+def _segment_frames(segment, companions, *, resume=None, late_velocity=None):
     try:
-        yield from read_frames(segment, companions, resume=resume)
+        yield from read_frames(segment, companions, resume=resume, late_velocity=late_velocity)
     except TrajectorySourceError as exc:
         pausable = exc.code in TAIL_ERRORS or (
-            segment.pause_on_companion_conflict
-            and exc.code in {"companion_missing_step", "companion_time_conflict"}
+            segment.pause_on_companion_conflict and exc.code in COMPANION_CONFLICTS
         )
         if not segment.allow_partial_tail or not pausable:
             raise
         companions["pending_tail"] = exc.as_dict()
+
+
+def _store_late_velocity(connection, index, segment, symbols, native_step, row):
+    step = native_step + segment.step_offset
+    current = connection.execute(
+        "SELECT segment, native_step, time_fs, structure FROM frames WHERE step=?", (step,)
+    ).fetchone()
+    if current is None or current["segment"] != index or current["native_step"] != native_step:
+        return False
+    structure = json.loads(current["structure"])
+    if structure.get("velocities_angstrom_per_fs") is not None:
+        return False
+    try:
+        time, velocity = indexed_velocity(segment, row, symbols, native_step)
+    except ValueError:
+        return False
+    if time + segment.time_offset_fs != current["time_fs"]:
+        return False
+    structure["velocities_angstrom_per_fs"] = velocity.tolist()
+    structure["velocity_source"] = "indexed_xyz"
+    connection.execute("UPDATE frames SET structure=? WHERE step=?", (_json(structure), step))
+    return True
 
 
 def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter=None) -> dict:
@@ -445,6 +490,15 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
     observed_modes = set()
     repair_left, pending_right = None, None
     resume = None
+    late_velocity_count = 0
+
+    def late_velocity(step, row):
+        nonlocal late_velocity_count
+        if not _store_late_velocity(connection, index, segment, symbols, step, row):
+            return False
+        late_velocity_count += 1
+        return True
+
     if prior_audit is not None:
         rows = prior_audit["source_frames"]
         added = prior_audit["added_frames"]
@@ -456,7 +510,9 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
         observed_modes.add(prior_audit["calculation_mode"])
         resume = prior_audit["_resume_cursor"]
         companions["_resume_cursor"] = resume
-    for frame in _segment_frames(segment, companions, resume=resume):
+    for frame in _segment_frames(
+        segment, companions, resume=resume, late_velocity=late_velocity if resume else None
+    ):
         if meter is not None:
             meter["normalized_source_frames_read"] += 1
         rows += 1
@@ -629,6 +685,7 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
         ase_version=ase.__version__,
         _resume_cursor_version=RESUME_CURSOR_VERSION if resume_cursor else None,
         _resume_cursor=resume_cursor if segment.allow_partial_tail else None,
+        _late_velocity_frames_updated=late_velocity_count,
     )
 
 
@@ -649,8 +706,7 @@ def _record_conflicted_prefix(segment, audit, receipts, meter, *, verified_prefi
         return
     pending_path = (
         conflict["path"]
-        if conflict
-        and conflict["code"] in TAIL_ERRORS | {"companion_missing_step", "companion_time_conflict"}
+        if conflict and conflict["code"] in TAIL_ERRORS | COMPANION_CONFLICTS
         else None
     )
     for role, path in segment.paths().items():
@@ -687,7 +743,17 @@ def _replace_open_segment(connection, index, segment, *, meter):
     audit = _append(connection, index, segment, meter=meter)
     identity = connection.execute("SELECT symbols FROM atom_identity").fetchone()
     natoms = len(json.loads(identity[0])) if identity else 0
-    for old in connection.execute("SELECT * FROM prior_tail ORDER BY step"):
+    # Equal encoded rows have equal evidence. Decode only differences that may be a valid backfill.
+    changes = connection.execute("""
+        SELECT old.* FROM prior_tail AS old
+        LEFT JOIN frames AS new ON new.step=old.step AND new.segment=old.segment
+        WHERE new.step IS NULL OR new.native_step IS NOT old.native_step
+          OR new.source_frame IS NOT old.source_frame OR new.time_fs IS NOT old.time_fs
+          OR new.gap_before IS NOT old.gap_before OR new.structure IS NOT old.structure
+          OR new.thermo IS NOT old.thermo OR new.scf IS NOT old.scf OR new.forces IS NOT old.forces
+        ORDER BY old.step
+    """)
+    for old in changes:
         new = connection.execute(
             "SELECT * FROM frames WHERE step=? AND segment=?", (old["step"], index)
         ).fetchone()
@@ -891,7 +957,9 @@ def ingest_aimd_trajectory(
     with closing(_connect(store_path)) as connection:
         _check_store(connection)
         connection.execute("PRAGMA temp_store=FILE")
-        meter = dict(normalized_source_frames_read=0, source_bytes_hashed=0)
+        meter = dict(
+            normalized_source_frames_read=0, source_bytes_hashed=0, late_velocity_frames_updated=0
+        )
         if replace_changed_suffix:
             if replace_open_tail_paths or any(source.allow_partial_tail for source in sources):
                 raise ValueError("suffix replacement accepts sealed segments only")
@@ -978,6 +1046,7 @@ def ingest_aimd_trajectory(
                     else:
                         old_audit = json.loads(previous["audit"])
                         if resume:
+                            connection.execute("SAVEPOINT resume_tail")
                             try:
                                 audit = _append(
                                     connection, index, segment, prior_audit=old_audit, meter=meter
@@ -985,10 +1054,12 @@ def ingest_aimd_trajectory(
                             except TrajectorySourceError as exc:
                                 if exc.code != SPARSE_BACKFILL:
                                     raise
+                                connection.execute("ROLLBACK TO resume_tail")
                                 resume = False
                             else:
                                 reused_frames = old_audit["source_frames"]
                                 verified_prefixes = old_audit.get("_resume_prefixes")
+                            connection.execute("RELEASE resume_tail")
                         if not resume:
                             audit = _replace_open_segment(connection, index, segment, meter=meter)
                     audit["_file_fingerprints"] = stamps
@@ -1010,6 +1081,7 @@ def ingest_aimd_trajectory(
                 added += previous is None
                 updated += previous is not None
                 recomputed += audit["source_frames"] - reused_frames
+                meter["late_velocity_frames_updated"] += audit["_late_velocity_frames_updated"]
             except (OSError, TrajectorySourceError) as exc:
                 error = (
                     exc.as_dict()

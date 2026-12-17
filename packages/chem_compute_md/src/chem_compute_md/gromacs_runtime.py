@@ -114,10 +114,12 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 
 def tools() -> list[ToolSpec]:
-    from chem_compute_md.openmm_run import OpenMMProtocol
-    from chem_compute_md.plumed_input import PlumedProtocol
+    from pydantic import TypeAdapter
 
-    plumed_schema = PlumedProtocol.model_json_schema()
+    from chem_compute_md.openmm_run import OpenMMProtocol
+    from chem_compute_md.plumed_input import PlumedProtocol, PlumedSurfaceProtocol
+
+    plumed_schema = TypeAdapter(PlumedProtocol | PlumedSurfaceProtocol).json_schema()
     plumed_definitions = plumed_schema.pop("$defs")
     return [
         ToolSpec(
@@ -136,7 +138,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_engine_plumed_plan",
-            description="Render PLUMED distance or torsion restraint windows or well-tempered metadynamics and matching md_analysis_bias arguments.",
+            description="Render PLUMED one- or two-CV restraint windows or well-tempered metadynamics and matching md_analysis_bias arguments. For two-CV METAD, optionally check a restart against the original protocol and HILLS history.",
             input_schema={
                 **object_schema({"protocol": plumed_schema}, required=["protocol"]),
                 "$defs": plumed_definitions,
@@ -177,6 +179,7 @@ def tools() -> list[ToolSpec]:
                     "trajectory_ref": {"type": "string"},
                     "parameters": {"type": "object", "properties": {
                         "openmm_check":{"type":"boolean","description":"Read local GRO/TOP paths and construct a neutral OpenMM system without running dynamics."},
+                        "verify_packmol_positions":{"type":"boolean","description":"Check the initial GRO atom positions against the original recipe and topology order, including each region of a shared salt ion."},
                         "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and count or target_mol_L (ties up). Optional z_nm slab [lo,hi] sets target volume. fixed=true preserves one electrode PDB. Uses name.pdb in topology order."},
                         "cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Check against half the shortest GRO cell height via OpenMM."},
                         "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames. Supply mdp texts keyed em/nvt/npt/production and distinct integer seeds. Optional resume uses original TPR/CPT and recorded hashes. require_contiguous_time validates stage init-step and tinit. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
@@ -397,10 +400,19 @@ def md_engine_lammps_protocol_preview(arguments: JsonDict) -> JsonDict:
 
 
 def md_engine_plumed_plan(arguments: JsonDict) -> JsonDict:
-    from chem_compute_md.plumed_input import PlumedProtocol, render_plumed
+    from chem_compute_md.plumed_input import (
+        PlumedProtocol,
+        PlumedSurfaceProtocol,
+        render_plumed,
+        render_plumed_surface,
+    )
 
     try:
-        plan = render_plumed(PlumedProtocol.model_validate(arguments["protocol"]))
+        protocol = arguments["protocol"]
+        if "axes" in protocol:
+            plan = render_plumed_surface(PlumedSurfaceProtocol.model_validate(protocol))
+        else:
+            plan = render_plumed(PlumedProtocol.model_validate(protocol))
     except ValueError as exc:
         return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["invalid_plumed_protocol"], "diagnostic": str(exc)})
     return md_engine_boundary_payload(
@@ -436,14 +448,18 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
     blockers = ["md_system_readiness_refs_missing"] if missing else []
     details = {}
     parameters = arguments.get("parameters") or {}
-    if not missing and ("packmol" in parameters or parameters.get("openmm_check") or "cutoff_nm" in parameters):
+    verify_positions = parameters.get("verify_packmol_positions", False)
+    if not missing and ("packmol" in parameters or parameters.get("openmm_check") or "cutoff_nm" in parameters or verify_positions):
         from chem_compute_md.solution import packing, topology_check
 
         try:
             if "packmol" in parameters:
-                details["packing"] = packing(parameters["packmol"], refs["coordinate_ref"])
-            if parameters.get("openmm_check") or "cutoff_nm" in parameters:
-                details["openmm"] = topology_check(refs["coordinate_ref"], refs["topology_ref"],parameters.get("packmol"),parameters.get("cutoff_nm"))
+                details["packing"] = packing(parameters["packmol"], Path(refs["coordinate_ref"]).name)
+            if parameters.get("openmm_check") or "cutoff_nm" in parameters or verify_positions:
+                details["openmm"] = topology_check(
+                    refs["coordinate_ref"], refs["topology_ref"], parameters.get("packmol"),
+                    parameters.get("cutoff_nm"), verify_packmol_positions=verify_positions,
+                )
         except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
             blockers.append("md_solution_check_failed")
             details["solution_diagnostic"] = str(exc)

@@ -48,6 +48,7 @@ def paired_inputs(root):
 
 def test_reordered_equivalent_sites():
     import numpy as np
+    from ase.geometry import find_mic
 
     pair = load_mcp_module("servers.electronic_pairs")
     lattice = [[4, 0, 0], [1.2, 4, 0], [0.1, -0.2, 4]]
@@ -91,6 +92,25 @@ def test_reordered_equivalent_sites():
         pair.mapping(mirrored, clean, [2], choice)
     with pytest.raises(ValueError, match="displacement"):
         pair.mapping(ads, clean, [2], dict(clean_to_adsorbed=[1, 3], max_shift_angstrom=0.1))
+    alloy = dict(clean, symbols=["Fe", "Ni"])
+    translated = dict(ads, symbols=["Ni", "O", "Fe", "C"], fractional=[
+        [0.75, 0.4, 0.05], [0.1, 0.2, 0.3], [1.25, -0.09, 0.05], [0.6, 0.7, 0.3],
+    ])
+    shift = [-0.25, 0.1, -0.05]
+    spec = dict(clean_to_adsorbed=[3, 1], max_shift_angstrom=0.1, adsorbed_origin_shift_fractional=shift)
+    actual, _ = pair.mapping(translated, alloy, [2, 4], spec)
+    mapped_delta = np.asarray(translated["fractional"])[[2, 0]] + shift - alloy["fractional"]
+    _, expected = find_mic(mapped_delta @ lattice, np.asarray(lattice), pbc=True)
+    assert actual == pytest.approx(expected)
+    geom = pair.mapping_analysis(
+        translated, alloy, [3, 1], [1, 2], actual,
+        dict(spec, mapping_analysis={"ambiguity_angstrom": 0.01, "neighbor_cutoff_angstrom": 2}),
+        {"origin_c": .8, "axis_sign": 1}, clean_surface={"origin_c": .75, "axis_sign": 1},
+    )
+    for side in ("clean", "adsorbed"):
+        assert [entry["surface_height_fraction"] for entry in geom["coordination"][side]] == pytest.approx([0.25, 0.25])
+    with pytest.raises(ValueError, match="mapped_species_mismatch"):
+        pair.mapping(translated, alloy, [2, 4], dict(spec, clean_to_adsorbed=[1, 3]))
 
 
 def test_numerics(tmp_path):
@@ -525,6 +545,20 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         handoff = paired["training_handoff"]
         assert handoff["status"] == "ready", handoff
         request = handoff["regression"]
+        trace = handoff["source_readback"]["1"]
+        training_row = next(row for row in request["rows"] if row["sample_id"] == "1")
+        assert trace["feature_source_sha256"] == training_row["source_sha256"]
+        assert trace["feature_sources"] == {signal: "bader", "work_function.upper": "locpot"}
+        for role in ("clean", "adsorbed", "isolated"):
+            reference = trace[role]
+            assert hashlib.sha256((tmp_path / reference["path"]).read_bytes()).hexdigest() == reference["source_sha256"]
+        for role in ("clean", "adsorbed"):
+            companion = trace["companions"][role]
+            (acf,) = companion["files"][trace["feature_sources"][signal]]
+            assert hashlib.sha256((tmp_path / companion["directory"] / acf).read_bytes()).hexdigest() == companion["sha256"][acf]
+        terms = trace["energy_terms_ev"]
+        assert terms["adsorbed"] - terms["clean"] - terms["isolated"] == pytest.approx(training_row["label"])
+        assert "energy_terms_ev" not in training_row
         fitted = ml(request)
         assert "receipt" in fitted, repr(fitted)
         receipt = fitted["receipt"]
@@ -649,6 +683,7 @@ def test_pair_training_and_explanation_through_mcp(tmp_path):
         duplicate = run()["paired_changes"]["training_handoff"]
         assert "1:2:cross_group_near_duplicate_features" in duplicate["blockers"]
         assert duplicate["regression"] is None
+        assert duplicate["source_readback"] == {}
         near_copy.write_bytes(original_acf)
         assert run()["paired_changes"] == paired
         config["paired_training"]["leave_out_by"] = "element"
@@ -1136,6 +1171,11 @@ def test_pair_group_skill_example_stdio(tmp_path):
         assert charged[dipole_name]["reason"] == "dipole_requires_neutral_charge_difference"
         broken.write_bytes(payload)
         assert run(17)["paired_changes"]["records"]["1"]["changes"] == run(14)["paired_changes"]["records"]["1"]["changes"]
+        config["files"]["1"]["pair"]["clean_surface"] = dict(config["surface"], origin_c=0.76)
+        different_cut = run(171)["paired_changes"]["records"]["1"]["changes"]
+        assert different_cut["charge_difference.charge.upper"]["reason"] == "pair_side_charge_origin_mismatch"
+        assert different_cut[dipole_name]["delta"] is not None
+        config["files"]["1"]["pair"].pop("clean_surface")
         config["components"] = ["cohp"]
         config.pop("charge_dipole")
         for folder, amplitudes, translations in (
@@ -1204,6 +1244,25 @@ def test_pair_group_skill_example_stdio(tmp_path):
         (tmp_path / ads["path"]).write_bytes(original_xml)
         ads["source_sha256"] = hashlib.sha256(original_xml).hexdigest()
         assert run(23)["paired_changes"] == full
+        config["components"] = []
+        pair_entry = config["files"]["1"]["pair"]
+        origin_example = skill_example(
+            "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="pair_shifted_origin",
+        )
+        revised_xml = original_xml.replace(b"<v>0 0 0</v><v>.5 .5 .5</v>", b"<v>.25 0 0</v><v>.75 .5 .5</v>")
+        assert revised_xml != original_xml
+        (tmp_path / ads["path"]).write_bytes(revised_xml)
+        ads["source_sha256"] = hashlib.sha256(revised_xml).hexdigest()
+        ads_poscar = tmp_path / ads["evidence"]["structure"]["path"]
+        shifted = ads_poscar.read_bytes().replace(b"0 0 0\n.5 .5 .5", b".25 0 0\n.75 .5 .5")
+        ads_poscar.write_bytes(shifted)
+        ads["evidence"]["structure"]["sha256"] = hashlib.sha256(shifted).hexdigest()
+        assert run(24)["paired_changes"]["errors"]["1"] == "mapped_displacement_exceeded"
+        pair_entry.update(origin_example["dataset"]["files"]["1"]["pair"])
+        registered = run(25)["paired_changes"]["records"]["1"]
+        assert registered["adsorbed_origin_shift_fractional"] == [-0.25, 0, 0]
+        assert registered["shifts_angstrom"] == [0]
+        assert registered["changes"]["dos.metal.s.unpolarized.states"]["delta"] == full["records"]["1"]["changes"]["dos.metal.s.unpolarized.states"]["delta"]
     finally:
         server.kill()
         server.wait()

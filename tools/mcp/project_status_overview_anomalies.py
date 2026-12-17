@@ -77,6 +77,8 @@ def reason_unconfirmed(reason, row):
     if status == "unknown" or row.get("identity") != "matched":
         return True
     if reason == "engine_error":
+        if row.get("engine_evidence"):
+            return (row.get("progress") or {}).get("termination_observed") is not True
         return row.get("progress_status") != "observed"
     if reason == "startup_symptom":
         return row["status"] in {"failed", "cancelled"} and not any(

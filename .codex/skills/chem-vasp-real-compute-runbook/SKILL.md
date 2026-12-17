@@ -481,11 +481,13 @@ Supply `workdir`, `doscar.source` and `doscar.structure` for the files being rea
 ```json mcp=sumo_band_dos_render case=doscar_xml_comparison
 {
   "parse_only": true,
-  "doscar": {"window_ev": [-0.5, 0.5], "persistent_cache": true}
+  "doscar": {"window_ev": [-0.5, 0.5], "persistent_cache": true, "normalization_check": true}
 }
 ```
 
 Add `doscar.compare_xml.source` with the XML path and digest. Compare the integrated states in the same Fermi-relative window on each native grid. The tool checks ion count, Fermi level, and collinear spin layout. For projected comparisons, also supply `doscar.structure` and the explicit orbital selection so the XML can resolve the same atoms and orbitals. Missing XML projections leave the comparison unavailable while preserving the DOSCAR measurement. An agreement only verifies the compared observations. Bind the original task receipts before treating both files as one run.
+
+With `normalization_check`, compare the selected and total DOS integrals against the change in the tabulated integrated total DOS. These values are in states per cell. Projected sums depend on the reported basis and can differ from the total. The signed magnetic components have no total-DOS denominator. Keep a missing window result empty and use bounds covered by the file. Select each orbital once, using a shell total or its individual components.
 
 ```json mcp=pyprocar_band_dos_render case=native_procar_selection
 {
@@ -601,6 +603,8 @@ Supply the hash-bound XML source fields and use the dielectric comment and Carte
 
 Bind the BSE output XML and GW OUTCAR to their own source paths and digests. The BSE result returns reported transition energies and oscillator strengths. The GW detail reports the printed k-point blocks, KS and quasiparticle energies and available occupation and renormalization columns. Algorithm and iteration evidence come from the output. If tables are repeated or span iterations, provide the complete output for a single iteration. A lowest reported transition and a sampled quasiparticle correction leave the optical gap and exciton binding energy undetermined. [VASP GW output](https://vasp.at/wiki/Practical_guide_to_GW_calculations)
 
+When the XML contains several dielectric responses, select the exact comment, such as `density-density` or `current-current`. The parser honors reported tensor column names and accepts equivalent off-diagonal names of a symmetric tensor. Recover the original column definitions after a tensor-column error.
+
 Use `observation_page` to inspect a bounded page of feature observations. Optional `samples` and `features` narrow the page in batch and matrix order. Use the returned `next_offset` and `manifest_sha256` as `offset` and `expected_manifest_sha256` for continuation. If the manifest changes, restart at the first page after checking the paths and missing columns in `dataset_summary.recovery`. For a failed pair, `dataset_summary.pairs.recovery` locates its clean and adsorbed XML inputs. With `paired_groups=true`, the summary also lists eligible columns within each group. Missing values stay empty and carry their reason. Omit `observation_page` and set `detail=true` to retrieve the strict feature matrix for training.
 
 ```json mcp=sumo_band_dos_render case=observation_page
@@ -640,11 +644,38 @@ JSON pages return typed `records`, including numeric values and an explicit null
 
 Unchanged local manifests reuse their validated layout for the same shard size. If the manifest disappears during paging, restore the intended file, use its current SHA-256 and retry the shard. Reuse the previous layout digest only for the same ordered candidate IDs and paths.
 
+Persistent reads reuse small observation cache entries while their file revisions are unchanged. If the local sample manifest changes during a shard evaluation, request that shard again with the current manifest digest to publish an observation page.
+
 Use `dos_window_diagnostics` for the portions below and around the Fermi level inside each requested window. Vacuum-aligned samples can have different clipped integration limits, recorded for each side. Decimation sensitivity measures dependence on the tabulated knots. Test grid convergence with independent calculations at different resolutions.
 
-For restructured slabs, set `pair.mapping_analysis` with an ambiguity tolerance and a neighbor cutoff in Å. The result reports alternative complete bijections within the declared displacement envelope, periodic coordination, elements and oriented layer heights. If plausible mappings change the selected atom set, the affected site deltas have an explicit ambiguity reason. To recover a site-level comparison, verify the correspondence or select a complete invariant group of equivalent atoms.
+For restructured slabs, set `pair.mapping_analysis` with an ambiguity tolerance and a neighbor cutoff in Å. The result reports alternative complete bijections within the declared displacement envelope, periodic coordination, elements and layer heights in each slab's native surface frame. If plausible mappings change the selected atom set, the affected site deltas have an explicit ambiguity reason. To recover a site-level comparison, verify the correspondence or select a complete invariant group of equivalent atoms.
+
+```json mcp=sumo_band_dos_render case=pair_shifted_origin
+{
+  "parse_only": true,
+  "dataset": {
+    "detail": true,
+    "files": {
+      "1": {"directory": "sample-1", "pair": {"directory": "clean-1", "facet": "111", "site": "top", "clean_to_adsorbed": [1], "max_shift_angstrom": 0.5, "charge_tolerance_e": 0.01, "adsorbed_origin_shift_fractional": [-0.25, 0, 0]}}
+    }
+  }
+}
+```
+
+Apply this option to the target sample's complete `pair` input when the cells use different origins in the same fractional basis. The vector is added to the adsorbed coordinates for substrate mapping. The declared one-based bijection, element checks and displacement bound still apply. Supply each grid and each surface cut in its own native coordinates. Changing the shift does not repair a displaced adsorbate or a grid in the wrong frame.
 
 For an asymmetric slab inspect each entry in `dataset.sources[].platforms` and vary the declared windows when several plateau candidates are plausible. Check `side_clearance_angstrom`, `span_ev` and `dipole_correction` against the actual c-oriented slab. A thin, overlapping or nonflat window excludes its side from work functions and projected-band alignment. Applied dipole corrections require `IDIPOL=3` for this orientation. Local site potentials have their own values relative to that run's Fermi level.
+
+Check each plateau's `potential_definition`. VASP's effective `LVHAR` and `LVTOT` select different written quantities. Contradictory effective flags block the observation. A pair with one known potential definition and one unknown definition leaves its potential comparisons empty. [VASP LVHAR](https://vasp.at/wiki/LVHAR)
+
+```json mcp=sumo_band_dos_render case=charge_checked_vacuum
+{
+  "parse_only": true,
+  "dataset": {"components": ["locpot"], "vacuum_density_limit_e_per_angstrom3": 0.0001, "detail": true}
+}
+```
+
+Add the slab windows, surface orientation, samples and companion directories. The optional density limit checks the peak absolute planar electron density in each window against the matching CHGCAR. Both files must have the same ordered structure and grid. A failed density check affects that vacuum reference while local site potentials retain their own checks. Use the source digest in `density_check` to trace the assessment. Restore a missing or damaged CHGCAR, or choose a further field-free window when the charge tail is too large. This mirrors the physical checks used by VASP in `LVACPOTAV` without reproducing its automatic plateau search. [VASP LVACPOTAV](https://vasp.at/wiki/LVACPOTAV)
 
 Use the native grid observation for a plane at a specified fractional coordinate on a tilted or orthogonal cell. The returned Cartesian normal points in the direction of increasing fractional coordinate. The plane axes follow lattice order. Charge planes are in e/Å³ with their cell integral in electrons. LOCPOT is in eV and ELF is dimensionless. For collinear CHGCAR, `diff` is magnetization density. For a four-block CHGCAR, use `diff_x`, `diff_y` or `diff_z` and check the original spin frame before interpreting direction.
 
@@ -656,6 +687,8 @@ Use the native grid observation for a plane at a specified fractional coordinate
 ```
 
 Supply `workdir` and the grid's `observation.source`. Slices use native samples and are capped at 65,536 points. Omit the slice index for planar averages alone. The reader checks all component blocks before returning. Use the same evidence root to reuse the reduction across processes. A scalar LOCPOT reduction along `c` also supports changes to the vacuum window and Fermi energy without rereading its voxels. If truncation or component shape mismatch blocks the read, recover a complete grid and verify its new digest.
+
+Native SOC CHGCAR can include real and imaginary PAW augmentation and a numeric trailer between mesh blocks. The grid reader validates that layout and reports the selected signed mesh, excluding the augmentation records and trailer from the voxel integral.
 
 With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, charge neutrality tolerance in electrons, and maximum planar charge density at the slab cut in e/Å³. Read the signed first moment along the oriented slab normal in e·Å. Its sign uses physical charge, the negative of the VASP electron population difference. A missing grid, charged difference or cut through appreciable charge leaves the dipole unavailable. Check the selected branch before comparing different slab orientations.
 
@@ -677,9 +710,31 @@ With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, cha
 
 The split divides the unwrapped fractional coordinate into lower and upper regions. Both side dipoles use the same cut as origin so they sum to the total. Individual side charges can be nonzero, making individual side moments origin-dependent. Compare only equivalent cuts and splits. Select a cut for which the mapped substrate occupies one consistent periodic copy. A half with no native grid planes returns a missing side value.
 
+Side charge and side dipole differences require the same fractional origin after periodic registration. Re-express a shifted cut in the registered frame before retrying. The total neutral dipole retains its own branch and vacuum checks.
+
 With `dos_batch.persistent_cache`, changes to the neutrality threshold, slab cut or side split can reuse the exact-grid reduction when file digests, selected sites and required planar data agree. A changed or damaged grid is checked for the affected sample and combination. Correct the source file and repeat the request to recover.
 
+```json mcp=sumo_band_dos_render case=fragment_electron_balance
+{
+  "parse_only": true,
+  "dataset": {"components": ["chgdiff"], "density_source_tolerance_e": 0.001, "detail": true}
+}
+```
+
+Supply the combined CHGCAR and the atom-mapped `density_parts`. Set each fragment's `expected_electrons` from its SCF output. The check compares the combined grid integral to XML `NELECT` and each fragment to its declared electron count before interpreting the residual. Opposite fragment errors can otherwise cancel. Restore the matching native files or correct a misdeclared count and retry. The declared fragment counts remain separate from derivation or task identity evidence.
+
+```json mcp=sumo_band_dos_render case=collinear_spin_density
+{
+  "parse_only": true,
+  "dataset": {"components": ["chgdiff", "spin_chgdiff"], "grid_profiles": true, "detail": true}
+}
+```
+
+For collinear spin-polarized runs, request `spin_chgdiff` to subtract the native up-minus-down meshes separately from the charge meshes. Use matching grids and the same spin convention for the combined calculation and every frozen fragment. The local signed magnetization density is in μB/Å³ and its integral is in μB. This integral can be nonzero even when the charge difference is neutral. A paired change needs matching signs in the mapped OUTCAR moments. Recover a missing magnetization block by supplying the matching spin-polarized output. Use the separate native grid observation for SOC vector components.
+
 For an unlabelled candidate, export a separate pair using the training method and descriptor definitions. Read its nonmissing deltas in `training_handoff.recipe.request_order`. Use that vector with the existing `feature_explanation_v1` candidate input and pin the trained artifact digest. Keep the candidate XML and companion digests with the paired CSV.
+
+For a qualified training handoff, use `source_readback` with the sample ID and feature source digest from the fitted row. It identifies the clean, adsorbed and isolated XML references, companion directories and digests, and the energy terms in eV used to reconstruct the label. These terms stay outside the regression feature vector.
 
 Use `bond_labels` in the sample and its clean pair to compare sets of periodic bonds. The reported mean and population standard deviation require each member to pass that column's checks. Match endpoints, periodic images and orbital bases through the atom map. Observation exports carry the actual spin, the union of member atoms and the list of translations in bond-label order. A sign or integral conflict in one spin marks the corresponding statistic unavailable. Restore the matching LOBSTER output and retry.
 
@@ -698,6 +753,16 @@ Use `bond_labels` in the sample and its clean pair to compare sets of periodic b
 Add each sample's bond label and companion directory. The window uses the LOBSTER Fermi reference in eV. Compare the raw integral with the tabulated cumulative integral, using the native raw curve between tabulated energies. A failed ICOHP or ICOOP comparison leaves its column empty and keeps independently valid energy-window and other spin results. Persistent caching reuses verified curves across window changes for the same companions and labels. Inspect `endpoint_basis` and the reported spilling before interpreting the projections. Paired training requires reported basis evidence for the endpoint elements. [LOBSTER projection method](https://doi.org/10.1002/jcc.24300)
 
 Projection quality records distinguish total from charge spilling. Supply one total spilling value per spin in the matching `lobsterout`. The optional maximum applies to total spilling. When a Bader valence list is absent, invalid, or conflicts with the atom-type valences recorded in `vasprun.xml`, the net-charge column records the reason and the independently checked basin population remains available. Supply the actual atom-ordered valences for the matching PAW datasets to recover a net charge. Without the XML atom-type metadata, the supplied valences remain unverified.
+
+With a DDEC charge-balance tolerance, complete XML atom-type valences and `NELECT` give the expected net cell charge. The expected charge equals the sum of neutral valences minus `NELECT`. Inspect `ddec_reference` before comparing with a neutral system. If a declared reference conflicts, recover the matching SCF and DDEC records and correct the expected charge.
+
+The curve header and integrated list must agree on the ordered species and atom indices. Legacy list entries with a bond multiplicity above one aggregate several bonds and leave their periodic images unknown. Use an image-resolved output to compare individual bonds, and never substitute a divided legacy average for a measured image.
+
+```json mcp=lobster_run_and_parse case=compressed_bond
+{"workdir": "/path/to/lobster-run", "parse_only": true, "cohp_label": "1"}
+```
+
+Set `workdir` to the local directory with the LOBSTER log, curve and integrated list. Read-only parsing and the dataset accept gzip companions when the respective plain files are absent. Each source digest identifies the stored bytes. Check `quality_issues` for conflicting spin counts or a log that says the selected population was skipped. Verify that the files came from the same run before applying the observed ICOHP to a dataset. A corrupt or truncated file, declared grid size mismatch or conflicting population type leaves the affected observation unavailable. A nonfinite integrated-list value leaves that spin's ICOHP or ICOOP empty and preserves valid curve-derived values. Restore the complete companion and retry with its current digest.
 
 Each entry of `paired_changes.groups` contains one method, reference and set of available features. Use its `recipe_sha256`, `samples`, `materials` and CSV SHA-256 to track the export. The CSV header carries both XML digests and the feature columns, with units and reference windows in the recipe. Groups are descriptive, including single-material groups and records with incomplete companion evidence. Use `paired_changes.training_handoff` only after its blockers clear and the selected features have independent material groups. Work functions, local potentials and vacuum-referenced DOS require matching reported potential definitions across all training samples. Total DOS may remain usable when PDOS or volumetric files are absent. Keep missing values empty. Recover the matching source for a missing projection, damaged gzip, incompatible reference or stale digest, then rerun and recheck the affected features and group digest.
 

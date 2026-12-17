@@ -295,13 +295,18 @@ def _project_facade_collect_vasp_read_only_outputs(
             blockers.append("vasp_collection_deadline_exceeded")
             break
         remote_path = posixpath.join(remote_workdir, name)
-        resolved_result = resolve_source(
-            target,
-            remote_path,
-            timeout_seconds=timeout_seconds,
-            remote_root=remote_root,
-            remaining=remaining,
-        )
+        try:
+            resolved_result = resolve_source(
+                target,
+                remote_path,
+                timeout_seconds=timeout_seconds,
+                remote_root=remote_root,
+                remaining=remaining,
+            )
+        except TimeoutError:
+            blockers.append(f"remote_artifact_resolution_timeout:{name}")
+            deferred = expected_artifacts[index:]
+            break
         if resolved_result.get("status") != "completed" or not resolved_result.get("path"):
             blockers.append(f"remote_artifact_resolution_failed:{name}")
             continue
@@ -331,21 +336,30 @@ def _project_facade_collect_vasp_read_only_outputs(
                 )
             except (OSError, ValueError) as exc:
                 blockers.append(str(exc))
+            except TimeoutError:
+                blockers.append(f"vasp_artifact_reuse_timeout:{name}")
+                deferred = expected_artifacts[index:]
+                break
             continue
 
         resume = {}
         if name in {"vasprun.xml", "OUTCAR"}:
-            before = checksum_tool(
-                {
-                    "location": "remote",
-                    "remote_root": remote_root,
-                    "target": target,
-                    "path": resolved_remote_path,
-                    "algorithm": "sha256",
-                    "timeout_seconds": timeout_seconds,
-                    "_deadline": deadline,
-                }
-            )
+            try:
+                before = checksum_tool(
+                    {
+                        "location": "remote",
+                        "remote_root": remote_root,
+                        "target": target,
+                        "path": resolved_remote_path,
+                        "algorithm": "sha256",
+                        "timeout_seconds": timeout_seconds,
+                        "_deadline": deadline,
+                    }
+                )
+            except TimeoutError:
+                blockers.append(f"vasp_artifact_hash_timeout:{name}")
+                deferred = expected_artifacts[index:]
+                break
             digest = str(before.get("stdout") or "").split()
             if (
                 before.get("status") not in {"completed", "ok"}
@@ -356,8 +370,8 @@ def _project_facade_collect_vasp_read_only_outputs(
                 continue
             resume["expected_sha256"] = digest[0]
         transfer_start = time.monotonic()
-        transfer = download(
-            {
+        try:
+            transfer_arguments = {
                 **resume,
                 "target": target,
                 "remote_root": remote_root,
@@ -379,7 +393,16 @@ def _project_facade_collect_vasp_read_only_outputs(
                 ),
                 "expected_outputs": [str(local_path)],
             }
-        )
+            if arguments.get("collection_identity") is not None:
+                transfer_arguments["collection_identity"] = arguments["collection_identity"]
+            transfer = download(transfer_arguments)
+        except TimeoutError:
+            transfer = {
+                "status": "timeout",
+                "failure_class": "timeout",
+                "retryable": True,
+                "next_action": "resume_download",
+            }
         transfer_results.append(transfer)
         transfer["name"] = name
         transfer.setdefault("timeout_seconds", timeout_seconds)
@@ -411,17 +434,22 @@ def _project_facade_collect_vasp_read_only_outputs(
             )
             continue
 
-        checksum = checksum_tool(
-            {
-                "location": "remote",
-                "remote_root": remote_root,
-                "target": target,
-                "path": resolved_remote_path,
-                "algorithm": "sha256",
-                "timeout_seconds": timeout_seconds,
-                "_deadline": deadline,
-            }
-        )
+        try:
+            checksum = checksum_tool(
+                {
+                    "location": "remote",
+                    "remote_root": remote_root,
+                    "target": target,
+                    "path": resolved_remote_path,
+                    "algorithm": "sha256",
+                    "timeout_seconds": timeout_seconds,
+                    "_deadline": deadline,
+                }
+            )
+        except TimeoutError:
+            blockers.append(f"vasp_artifact_hash_timeout:{name}")
+            deferred = expected_artifacts[index:]
+            break
         checksum_parts = str(checksum.get("stdout") or "").strip().split()
         remote_sha256 = checksum_parts[0].lower() if checksum_parts else None
         if (
@@ -443,6 +471,10 @@ def _project_facade_collect_vasp_read_only_outputs(
         except (OSError, ValueError):
             blockers.append(f"vasp_artifact_readback_failed:{name}")
             continue
+        except TimeoutError:
+            blockers.append(f"vasp_artifact_readback_timeout:{name}")
+            deferred = expected_artifacts[index:]
+            break
         if readback_sha256 != remote_sha256:
             blockers.append(f"vasp_artifact_hash_mismatch:{name}")
             continue

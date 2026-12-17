@@ -119,6 +119,13 @@ task's recorded site. A truncated response leaves reconciliation pending. If the
 result is `submission_not_dispatched`, the local reservation proves dispatch had
 not begun. A fresh submission can then use the same task. Cancel and queue
 adjustment share the same task/job reservation while either outcome is pending.
+For arrays, match `ArrayJobID`, `ArrayTaskID`, cluster, `SLUID`,
+`OriginalSLUID` and `Restarts` when the scheduler returns them. A changed submit
+time can be reconciled after accounting confirms the same cluster and original
+SLUID, a different run SLUID and a higher restart count. Other conflicting
+allocations remain unresolved. Inspect `allocation_conflict_job_ids` for
+the exact jobs to recheck. Heterogeneous component IDs such as `123+1` can
+be adopted and reconciled individually. [Slurm heterogeneous jobs](https://slurm.schedmd.com/heterogeneous_jobs.html)
 Continue only the independent items permitted by the batch failure policy.
 
 ```json mcp=chem_compute_project_reconcile case=scheduler_receipt
@@ -140,6 +147,24 @@ For native final-geometry recovery, an identical request reuses the recorded chi
 after verifying the parent artifact, lineage, and child input hashes. Inspect the
 child task card for current progress. If the inputs or requested INCAR settings
 change, use a fresh child task and review its recovery report before submitting.
+For a VASP relaxation, use the explicit parameter overrides and reasons from
+the current request. The recovery report preserves input provenance and does
+not establish convergence of the parent or child.
+
+```json mcp=chem_compute_project_recover case=vasp_relaxation_replay
+{
+  "task_id": "vasp-relax",
+  "new_task_id": "vasp-relax-continued",
+  "recovery_mode": "final_geometry",
+  "incar_overrides": {"IBRION": 1, "NSW": 60},
+  "parameter_reasons": {
+    "IBRION": "Use the requested ionic algorithm for the continuation.",
+    "NSW": "Use the requested maximum of sixty ionic steps."
+  },
+  "execute": true
+}
+```
+
 For VASPKIT 402 on a relaxation geometry with a recognized CONTCAR ionic velocity
 block, use a geometry-only POSCAR in a separate preparation directory. Verify the
 derived constraint mask against that copy and retain the complete parent CONTCAR.
@@ -300,9 +325,9 @@ The synthetic baseline blocks both rows. To verify recovery, keep its batch, sou
 
 Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count` and `rows_truncated` before using that reply as a complete change list. To browse recorded statuses, supply the resulting token as `since_token` and keep it fixed for each page. The page reads the saved batch and can include requested `detail_ids`. A fresh evaluation requires a separate replay.
 
-The snapshot index supports summary pages even when some detail records are unavailable. Use `snapshot_page.unavailable_only=true` with the original token to find the inputs needed for recovery. Omit `detail_ids` and `compare_to_token` for this view. Include every unavailable input in `changes` or explicitly remove its ID. The replay verifies and reuses unaffected records, and reevaluates descendants if recovered parent identities change. A missing manifest requires full inputs. Read `snapshot_io` for bytes read and written separately from the solver count.
+The snapshot index supports summary pages even when some detail records are unavailable. Use `snapshot_page.unavailable_only=true` with the original token to find the inputs needed for recovery. Omit `detail_ids` and `compare_to_token` for this view. Include every unavailable input in `changes` or explicitly remove its ID. When this affects a small subset, recovery decodes the affected details and the dependencies it needs. It still verifies the other compressed files, and reevaluates descendants if recovered parent identities change. A missing manifest or index requires full inputs. Read `snapshot_io` for bytes read and written separately from the solver count.
 
-Snapshots store compressed detail and index shards with separate content hashes. A compact warm replay of an unchanged batch still hashes the stored bytes. It skips decompression and evaluation only when the previous batch passed without mutable inputs. For a small delta, send `changes`, optional `removed_ids` and only the `detail_ids` you need. The bridge loads changed inputs, their dependency closure and any failed, paused or mutable inputs that require rechecks. Unaffected records can be reused without decoding their details. A corrupt index requires the full submitted items to rebuild the baseline. Read `snapshot_io` as stored bytes transferred to or from the filesystem. Changes to replay semantics can invalidate tokens even when the storage format is unchanged. Resend the full batch to establish a new baseline and use its token for subsequent changes.
+Snapshots store compressed detail and index shards with separate content hashes. A compact warm replay of an unchanged batch still hashes the stored bytes. It skips decompression and evaluation only when the previous batch passed without mutable inputs. For a small delta, send `changes`, optional `removed_ids` and only the `detail_ids` you need. The same scoped load supports `retry_ids` and `resume_ids`. The bridge loads changed inputs, their dependency closure and any failed, paused or mutable inputs that require rechecks. Unaffected records can be reused without decoding their details. A corrupt index requires the full submitted items to rebuild the baseline. Read `snapshot_io` as stored bytes transferred to or from the filesystem. Changes to replay semantics can invalidate tokens even when the storage format is unchanged. Resend the full batch to establish a new baseline and use its token for subsequent changes.
 
 ```json mcp=chem_compute_campaign_plan_followups case=unavailable-records
 {
@@ -563,7 +588,7 @@ When a large private staging file is corrupt or belongs to an older revision, th
 
 Set `batch_small_files=true` to group read-only source requests for files through 3,072 bytes. The source needs Python with zlib and the destination needs a filesystem that supports pinned atomic publication. An explicit `file_timeout_seconds` uses individual transfers. Use `repair_ranges=true` for large staged regular files with random access. Recovery checks existing blocks against the observed source revision, reads damaged blocks and verifies the assembled SHA-256 before publication. Files with standard gzip, bzip2, xz, Zstandard or ZIP extensions use the normal resume path. The transfer summary reports logical payload bytes and the encoded response size for the small-file batches. For a destination conflict, compare `source_sha256` with `local_sha256` and choose a new destination for the new version. `page_sha256` binds the verified files, reported failures and deferred names on that page.
 
-For project VASP collection, `timeout_seconds` covers path probes, transfers and checksum reads across the request. Each started transfer retains its measured `transfer_seconds`. On timeout, keep verified artifacts and inspect `deferred` for files that have yet to be attempted. A partial XML file cannot establish convergence.
+For project VASP collection, `timeout_seconds` covers path probes, transfers and checksum reads across the request. Each started transfer retains its measured `transfer_seconds`. On timeout, keep verified artifacts and inspect `deferred` for files that have yet to be attempted. A path, checksum or local readback timeout is reported as a file-specific blocker and stops the remaining files from starting. A partial XML file cannot establish convergence.
 
 The transfer call shares one private SSH connection across source probes, SFTP and guarded range reads on POSIX. The transfer budget reserves time for closing this connection. If the MCP process exits abruptly, OpenSSH closes the private master after its five-second idle limit.
 
@@ -703,6 +728,8 @@ Use `chem_compute_project_status` for a batch overview. The summary includes cou
 
 When `next_page_cursor` is present, use it as `page_cursor` with the same `project_root` and execution mode. It retains the original filter, detail and page size. It expires with its snapshot. Restart with your original selectors after an expired cursor or corrupt snapshot.
 
+Independent clients can pass the same `since_token` and a positive `max_age_seconds` to consume a retained complete delta when the current task bindings still match. The replay has the same `page_token` as the original delta, which consumers can use to recognize duplicate receipts. Page reads use the saved observation without reopening the task index. Restart with a fresh observation when the requested baseline has expired.
+
 For VASP, `progress` reports bounded iteration and trend evidence. `runtime_evidence` may include the last visible electronic iteration and last printed scalar total moment in Bohr magnetons. The excerpt hash and modification time identify the source. Read `numerical_evidence` for the latest complete active force and explicit force threshold in eV/Å, the dimensionless ratio, and the scope of electronic convergence. These values depend on the allocation, complete force table, POSCAR constraints and INCAR criterion. Check `missing` and `newer_force_block_incomplete` before interpreting the ratio. A bounded optimizer summary can show a force trend while exact active forces and the criterion remain unknown. When the snapshot carries native convergence evidence, its output digest identifies the source. Set `include_progress=false` for a scheduler-only overview.
 
 Read a saved VASP monitor through this same status tool. Supply your project path and monitor ID. This reads the saved snapshot and worker heartbeat. Check `age_seconds`, `worker_heartbeat`, `monitor_status`, and `snapshot_sha256` before relying on the evidence. A stale snapshot or unhealthy monitor leaves current progress unconfirmed. Use a fresh status query against the exact job binding to recheck it.
@@ -712,6 +739,8 @@ For a saved Slurm-only monitor, set `include_progress=false`. Its `identity_scop
 Use `task_ids` with one ID to narrow the same overview to a recorded task. Its monitor health is read from the recorded worker when the scope matches. A recent monitor's force evidence can fill a missing live field when the allocation epoch and work directory match. Full detail provides a bounded `read_evidence` request for native VASP evidence at the matching job and directory. Its terminal scan requires a native output marker. When local output is available under the project, this single call uses the incremental OUTCAR parser. The exact ratio requires the executed negative EDIFFG and a complete force table with verified POSCAR constraints. Read `progress.read_strategy` and `bytes_read` to distinguish a cold scan, append or reuse. A run header resets the observed segment.
 
 Use `include_intermediate=true` with an explicit `timeout_seconds` on a VASP overview to spend the remaining time on native evidence for matched running or terminal allocations. The overview groups up to eight work directories per read. Check `native_evidence_reads` for coverage and `read_evidence` in a full receipt for a focused follow-up. A timeout or missing native marker leaves the force criterion unresolved.
+
+Check `numerical_evidence.observed_at` and `age_at_observation_seconds` when the overview combines evidence collected at different times. A visible new run header limits force and SCF evidence to that segment. A verified AIMD run with `IBRION=0` can report the last complete active force as a diagnostic. Its relaxation force threshold and ratio are unavailable because that stopping criterion does not apply.
 
 ```json mcp=chem_compute_project_status case=bounded_native_status
 {
@@ -725,6 +754,8 @@ Use `include_intermediate=true` with an explicit `timeout_seconds` on a VASP ove
 ```
 
 For a recorded project spanning engines or sites, use `engine="all"` with `status_scope="project"` or `task_ids`. Equal Slurm IDs at different sites have distinct allocation keys. Each site's scheduler observation uses the shared deadline. `recorded_evidence` exposes available Gaussian, ORCA and MD progress, failure or collection evidence with its original time and task reference. This evidence is historical. Read each job's scheduler observation and scientific status separately.
+
+For a partial multi-site observation, `site_observations[].pending_batches` gives the unfinished probe counts by site and kind. Use the `resume_token` to continue. A live engine-log probe can reuse parsed evidence from the same allocation when the files retain their verified signatures. `engine_log_bytes_read` measures new file content read. Scheduler and file metadata probes can still be present.
 
 Use `include_intermediate=true` with an explicit timeout to read bounded live Gaussian, ORCA and GROMACS output after matching its job and directory. `engine_evidence.files` identifies the excerpt and records its timestamp, checksum and truncation. Gaussian and ORCA report progress in the last visible segment. GROMACS reports the last complete step/time pair in ps and whether the expected checkpoint file was observed. Checkpoint observations describe file presence. For terminal failures, `startup_symptoms` reports recognized stderr markers with their source. Treat those markers as clues to the failure. A missing, older or incomplete output leaves progress unresolved. For retryable read gaps, resume with the returned `resume_token`. Inspect the resulting observation times before comparing progress across jobs.
 
@@ -796,6 +827,8 @@ For an installation check, use the target interpreter with `-I launch.py --verif
 
 On `install_runtime_in_use`, leave the current session on its installed bytes and retry after it exits. Use the manager and a new release directory when an active session needs to continue across the upgrade. On `install_recovery_required`, verify the listed sibling backups and pass the exact selected backup to `tools/codex_install.py recover --install-root ... --backup ...` while the original path is vacant. On `manifest_launcher_release_mismatch`, verify the bound path and inspect the source and release IDs before reinstalling from the intended source.
 
+For a bound plain `launch.py`, use `tools/codex_install.py migrate --install-root ... --manager-root ... --releases-root ...` to preserve the registration while moving new launches to an independent release. Keep the original program directory while any earlier session may still load its modules. Verify the registered path, inspect `binding_layout` and `launcher.release_root`, then initialize a fresh stdio session and compare versions. Verify manager rollback against the retained independent release.
+
 For known tools on multiple servers, request their complete schemas in one discovery call. The example checks a direct project tool and a routed VASP tool together.
 
 ```json mcp=chem_compute_list_tools case=grouped-schema-reuse
@@ -810,7 +843,7 @@ For known tools on multiple servers, request their complete schemas in one disco
 
 - For the identical request, pass its top-level `schema_version` as `if_schema_version` when you still hold its complete response. A `not_modified` response confirms that response can be reused.
 - For a changed selection, pass `known_tool_versions` as a map of server to canonical tool name to per-tool `schema_version`. Declare only rows you still hold and use the original detail and mode. `tools` contains complete rows for entries that need to be read again. Insert the locally held rows listed in `reused_tools` at their zero-based `position` values. Keep the returned routing metadata and check all inputs before invoking a tool. Use one of the two version parameters per request.
-- When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` to rebuild the selected definitions and return them in full. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
+- When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` on the affected domain to rebuild its catalog and return the requested definitions in full. Other domains can still use their cached definitions. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
 - In the next session, send the revised `selections` and the versions of the rows you retained. `invalidated_tools` identifies changed definitions and names unavailable in the inspected servers. Replace changed definitions with the returned rows, discard unavailable ones, and use `position` to restore the requested order. A missing requested name returns `unknown_tool`. Inspect `missing_tools` for corrections and use `next_call` to recover the remaining selection or open a suggested exact schema. Keep `index`, `summary`, `input` and `full` versions distinct.
 
 Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection and carries held versions for the remaining matches. Apply any invalidations as you read each page. If the selection changes, use the returned restart call and add the versions you still hold for the new selection. Reuse positions are relative to the current page. If a grouped exact request returns `correction_call`, it can retrieve the proposed definitions together. Check the canonical names and routes before invocation.
@@ -841,11 +874,37 @@ Use the following exact selection with clients that read `structuredContent`. It
 
 For an eligible local read, `chem_compute_call_tool` also accepts `text_mode="summary"` when the client reads `structuredContent`. Successful reads retain their units, diagnostics and provenance in the structured result. A mixed batch also includes full failed rows under `unsuccessful_items` in the text summary. Other calls retain full text. For a local batch, use `result_versions=true` on the first call. On a later call pass `known_result_versions` for batch IDs whose complete `result` bodies you still hold. Each item follows the current validation and execution path. A matching item has `result_reused=true` and a null `result`; combine its retained body with the current item metadata. Omit the held versions to recover bodies you no longer have.
 
+To recover full diagnostics for one row, send only that row in `batch` with the original common arguments. Omit `fields` and `known_result_versions`. A text-only client can request `text_mode="full"`.
+
 On a client deadline, send MCP `notifications/cancelled` for the outstanding local read if the client supports it. An already running synchronous read may finish its cleanup. Retry the affected read through the same tool after reconnecting. Cluster jobs have their own cancellation workflow and are outside this local batch path.
 
 If an execution row reports `domain_catalog_unavailable`, use its `next_call` to refresh and verify the selected tool before retrying those rows.
 
-Check `execution_reuse_available` in the exact definition. Set `reuse_execution=true` for POSIX local batches of inline `vasp_kpoints_plan` or `md_analysis_diffusion_from_msd` calls in assist or reproducible mode. This opts into reuse under the current project and evidence root. Each item passes current argument validation and authorization. A cache hit has a fresh `run_id`, `execution_reused=true`, and `handler_executed=false`. Use `result_versions` independently to track reply bodies. Omit `fields` to recover all diagnostics. Set `reuse_execution=false` to run the handler again. The KPOINTS plan gives the requested mesh and shift. MSD diagnostics preserve the declared units, fit window and limitations. Scientific qualification requires evidence from the underlying calculation.
+Check `execution_reuse_available` in the exact definition. Set `reuse_execution=true` for POSIX local batches of inline `vasp_kpoints_plan`, `md_analysis_diffusion_from_msd`, or `spectroscopy_broaden_ir` calls in assist or reproducible mode. This opts into reuse under the current project and evidence root. Each item passes current argument validation and authorization. A cache hit has a fresh `run_id`, `execution_reused=true`, and `handler_executed=false`. Use `result_versions` independently to track reply bodies. Omit `fields` to recover all diagnostics. Set `reuse_execution=false` to run the handler again. The KPOINTS plan gives the requested mesh and shift. MSD diagnostics preserve the declared units, fit window and limitations. Scientific qualification requires evidence from the underlying calculation.
+
+For IR broadening, supply peak positions, widths and grid coordinates in the same wavenumber units. The example uses cm⁻¹ and a peak intensity of 2 in the input intensity units. Use the projected point count to check the grid and retrieve `xy` for plotting. This operation generates a numerical broadening trace. Peak identity, calibration and experimental agreement require separate evidence. Correct invalid grid or work-budget errors before retrying the affected item.
+
+```json mcp=spectroscopy_broaden_ir case=inline-infrared-batch
+{
+  "server": "spectroscopy",
+  "tool": "spectroscopy_broaden_ir",
+  "arguments": {
+    "peaks": [{"frequency": 1000, "intensity": 2}],
+    "fwhm": 20,
+    "x_min": 980,
+    "x_max": 1020
+  },
+  "batch": [
+    {"id": "fine", "arguments": {"step": 1}},
+    {"id": "coarse", "arguments": {"step": 2}}
+  ],
+  "fields": ["point_count"],
+  "max_workers": 2,
+  "reuse_execution": true,
+  "result_versions": true,
+  "text_mode": "summary"
+}
+```
 
 For VASP live parsing, batches can resume with `incremental=true` and `persistent_cursor=true`. Send each path's last `observation_version` as `if_observation_version`. If the router rejects a combination with `result_versions` or `known_result_versions`, omit both router options and retry. Persistent cursors track parser progress under `CHEM_COMPUTE_EVIDENCE_ROOT`. An unchanged observation alone cannot establish convergence.
 
@@ -911,6 +970,34 @@ For repeated or large reads, publish the validated archive with `save_snapshot=t
 Supply `as_of_s` and `max_observation_age_s` together to assess snapshot age against the caller's time budget. The view reports `stale`, `within_age_budget` or `unknown` and retains any recorded refresh error. Replaying a snapshot leaves its observation time unchanged.
 
 For resized allocations, put independently evidenced resource intervals in `scheduler_receipt.allocation_segments` with `segment_id`, relative `start_s` and `end_s`, and segment-specific `AllocCPUS` and/or `AllocTRES`. Declare `allocation_segments_complete=true` only for continuous coverage of `ElapsedRaw`. Partial segments contribute observed lower bounds. Use individual array task IDs such as `123_4`, and bind requeues to distinct scheduler-proven `SLUID` values or normalized `allocation_epoch` identifiers. Charge monetary fees only from explicit fee evidence in its currency. Slurm Billing TRES is a site-defined weighted resource measure. [Slurm accounting](https://slurm.schedmd.com/accounting.html) · [Slurm sacct](https://slurm.schedmd.com/sacct.html)
+
+For cumulative `accounting_observations`, key the wrapper and every observation by the same `JobId`, `WorkDir`, optional target and allocation epoch. Give each observation `observed_s` and `source_ref`. The most recent observation through `as_of_s` replaces the earlier version in full, including its segments. An empty incomplete segment list records a withdrawal. Equal-time conflicts block evaluation. Nested steps carry diagnostic evidence and contribute zero additional allocation charge. For an explicitly shared allocation use `allocation_share` with `fraction` and one common attribution `source_ref` on each task. The shares apply to allocated CPU and GPU hours. Their sum may be less than one if the cohort covers only part of the allocation. [Slurm job arrays](https://slurm.schedmd.com/job_array.html)
+
+Use task-bound `collection_receipt`, `mlip_receipt` with `mlip_output_hash`, and `intervention_events` with their original event IDs and source references to attach recorded expenses. Model load time is wall time. Conversion to CPU/GPU hours requires allocation evidence. `comparison_window` uses a common `start_s` and `end_s` across A/B/C. Supply attempt preparation and observation timestamps in the same clock and method, hardware and parent identity on each arm. Compare only the pairs with complete comparable evidence.
+
+On a saved history, `group_filter` selects exact values from its declared grouping. The cursor binds the filter and reference. `matching_totals` reports the selected receipts across all matching pages. Cohort totals refer to the whole archive. To repair a damaged record shard, supply `repair_records` with its shard identifier and all original rows in that shard, keyed by collection. The shard identifier is the first two hexadecimal digits of SHA-256 of the UTF-8 record ID. The reconstructed bytes must match the saved digest before the tool restores the shard.
+
+```json mcp=chem_compute_campaign_evidence_matrix case=allocation-observations
+{
+  "tasks": [{
+    "system_id": "static", "task_id": "static", "attempt": 1, "engine": "vasp",
+    "job_id": "12_3", "remote_workdir": "/offline-archive/run",
+    "scheduler_receipt": {
+      "JobId": "12_3", "WorkDir": "/offline-archive/run", "SLUID": "allocation-1",
+      "as_of_s": 30,
+      "accounting_observations": [
+        {"JobId": "12_3", "WorkDir": "/offline-archive/run", "SLUID": "allocation-1",
+         "observed_s": 10, "source_ref": "accounting-10", "JobState": "RUNNING",
+         "AllocCPUS": 4, "ElapsedRaw": 900},
+        {"JobId": "12_3", "WorkDir": "/offline-archive/run", "SLUID": "allocation-1",
+         "observed_s": 20, "source_ref": "accounting-20", "JobState": "COMPLETED",
+         "AllocCPUS": 4, "ElapsedRaw": 1800}
+      ]
+    }
+  }],
+  "efficiency": {"closed": true, "focus_system_ids": ["static"]}
+}
+```
 
 To retract scientific acceptance on an attempt, set `acceptance_withdrawn=true` and include `withdrawal_source_ref`. Resource use remains counted. Diagnostic precision and miss rates summarize paired predictions and reviews. The bounds cover unlabeled events conditional on a closed supplied event roster. Intervention seconds retain missing values and expose an observed lower bound in an open window.
 

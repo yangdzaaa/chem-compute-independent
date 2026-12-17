@@ -230,6 +230,60 @@ def test_competing_forward_and_reverse_incidence_for_two_site_counts():
         process.wait(timeout=10)
 
 
+def test_rare_cause_zero_count_bound_after_cross_process_resume():
+    from math import expm1
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_competition")
+    handoff = args["task"]["handoff"]
+    document = handoff["document"]
+    document.update(end_time_s=2.0, seeds=list(range(1200, 1328)), track_exposure=["p2"])
+    document["rules"][1]["rate"]["forward_s_inv"] = 1e-5
+    handoff["options"]["diagnostics"]["competition"]["channels"] = {
+        "common": {"rule_id": "p", "direction": "forward"},
+        "rare": {"rule_id": "p2", "direction": "forward"},
+        "reverse": {"rule_id": "q", "direction": "reverse"},
+    }
+    handoff["options"].update(stop_time_s=0.1, include_checkpoint=True)
+
+    def invoke():
+        with start_mcp_server("compute") as process:
+            try:
+                initialize_mcp(process)
+                assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+                schema = call_mcp_tool(
+                    process,
+                    "chem_compute_list_tools",
+                    dict(server="chem-compute", tool=tool, detail="full"),
+                    2,
+                )
+                assert schema["tools"][0]["inputSchema"]
+                return call_mcp_tool(process, tool, args, 3)
+            finally:
+                process.terminate()
+
+    pausing = invoke()
+    assert pausing["status"] == "partial"
+    result = pausing["required_followups"][0]
+    assert result["windows"]["production"]["competition"]["status"] == "incomplete"
+    handoff["checkpoint"] = result["checkpoint"]
+    handoff["options"].pop("stop_time_s")
+    finished = invoke()["required_followups"][0]
+    handoff.pop("checkpoint")
+    assert invoke()["required_followups"][0]["checkpoint"] == finished["checkpoint"]
+
+    production = finished["windows"]["production"]
+    rare = next(row for row in production["competition"]["channels"] if row["id"] == "rare")
+    interval = rare["cumulative_incidence"][-1]
+    assert interval["hits"] == 0
+    probability = 1e-5 / 2.50001 * -expm1(-2.50001 * 2)
+    assert interval["ci95"][0] < probability < interval["ci95"][1]
+    assert interval["ci95"][1] == pytest.approx(1 - 0.025 ** (1 / 128))
+    exposure = production["event_exposure"][0]
+    assert exposure["status"] == "exposed_without_event"
+    assert exposure["mean_integrated_propensity_events_per_replica"] > 0
+
+
 def test_two_site_types_local_spectator_matches_independent_ctmc():
     from copy import deepcopy
 

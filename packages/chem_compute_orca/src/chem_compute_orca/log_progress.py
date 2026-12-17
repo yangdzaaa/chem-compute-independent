@@ -3,9 +3,16 @@
 import math
 import re
 
-from .results import FINAL_ENERGY, NUMBER, SCAN_FAILURE, SCAN_STEP, scan_coordinate, starts_job
+from .results import (
+    FINAL_ENERGY,
+    IRC_POINT,
+    NUMBER,
+    SCAN_FAILURE,
+    SCAN_STEP,
+    scan_coordinate,
+    starts_job,
+)
 
-_IRC_POINT = re.compile(r"\bIRC\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)", re.I)
 _RUN_ERROR = re.compile(r"error termination|terminated abnormally|SCF NOT CONVERGED|finished by error", re.I)
 
 
@@ -48,8 +55,10 @@ def advance(state, raw):
         if state.get("frequencies") and (m := re.match(rf"\d+:\s*({NUMBER})\s*cm\*\*-1", line)):
             p["frequency_count"] += 1
             p["imaginary_count"] += int(m[1].startswith("-") and float(m[1].replace("D", "E")) < 0)
-        if m := _IRC_POINT.search(line):
+        if m := IRC_POINT.match(line):
             p["irc_point"] = int(m[1])
+        if p["termination"] == "normal" and re.match(r"[ *=\-]*IRC\b", line, re.I):
+            p.update(termination="error", reason="ambiguous_restart_after_termination")
         if m := SCAN_STEP.match(line):
             _finish_scan_point(state, p)
             p.setdefault("scan_energy_count", 0)

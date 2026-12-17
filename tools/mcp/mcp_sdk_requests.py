@@ -1,4 +1,5 @@
 """MCP SDK request context thread binding and protocol composition."""
+
 from __future__ import annotations
 
 import re
@@ -36,10 +37,13 @@ _THREAD_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 _REQUEST_THREAD_ID_KEYS = ("threadId", "codex_thread_id", "thread_id")
 _UNCONDITIONAL_BINDING_TOOLS = (
-    _REQUEST_CONTEXT_BINDING_TOOLS | _DIRECT_SLURM_SUBMIT_TOOLS
+    _REQUEST_CONTEXT_BINDING_TOOLS
+    | _DIRECT_SLURM_SUBMIT_TOOLS
     | {"chem_compute_project_prepare", "chem_compute_research_orchestrate"}
 )
-_BINDING_CANDIDATES = dict.fromkeys(_UNCONDITIONAL_BINDING_TOOLS | {"chem_compute_project_workflow"})
+_BINDING_CANDIDATES = dict.fromkeys(
+    _UNCONDITIONAL_BINDING_TOOLS | {"chem_compute_project_workflow"}
+)
 
 
 def _writes_batch_cursor(server: str, tool: str, arguments: JsonDict) -> bool:
@@ -59,32 +63,52 @@ def _writes_batch_cursor(server: str, tool: str, arguments: JsonDict) -> bool:
 
 
 def _local_read_requests(
-    payload: JsonDict, arguments: JsonDict, execution_binding: object,
+    payload: JsonDict,
+    arguments: JsonDict,
+    execution_binding: object,
 ) -> list[Mapping[str, Any]] | None:
-    if (payload.get("contract_version") != "chem.mcp.invocation.v1"
-            or payload.get("canonical_tool") not in LOCAL_BATCH_TOOLS.get(payload.get("server"), ())
-            or payload.get("execution_mode") not in {"assist", "reproducible"}
-            or execution_binding is not None or "decision_context" in arguments
-            or payload.get("call_status") != "ok"):
+    if (
+        payload.get("contract_version") != "chem.mcp.invocation.v1"
+        or payload.get("canonical_tool") not in LOCAL_BATCH_TOOLS.get(payload.get("server"), ())
+        or payload.get("execution_mode") not in {"assist", "reproducible"}
+        or execution_binding is not None
+        or "decision_context" in arguments
+        or payload.get("call_status") != "ok"
+    ):
         return None
     stage = payload.get("stage_response") or {}
-    if any(stage.get(key) for key in ("files_written", "scheduler_accepted", "claim_release_allowed")):
+    if any(
+        stage.get(key) for key in ("files_written", "scheduler_accepted", "claim_release_allowed")
+    ):
         return None
     common = arguments.get("arguments") or {}
     requests = (
         [ChainMap(item["arguments"], common) for item in arguments["batch"]]
-        if "batch" in arguments else [common]
+        if "batch" in arguments
+        else [common]
     )
     for request in requests:
-        if (request.get("backend", "local") != "local" or request.get("execute")
-                or any(key in request for key in ("target", "remote_root", "execution_binding", "decision_context"))):
+        if (
+            request.get("backend", "local") != "local"
+            or request.get("execute")
+            or any(
+                key in request
+                for key in ("target", "remote_root", "execution_binding", "decision_context")
+            )
+        ):
             return None
-        if (payload["canonical_tool"] in LOCAL_CURSOR_TOOLS
-                and request.get("incremental") and request.get("persistent_cursor")):
+        if (
+            payload["canonical_tool"] in LOCAL_CURSOR_TOOLS
+            and request.get("incremental")
+            and request.get("persistent_cursor")
+        ):
             return None
         if payload["canonical_tool"] == "ml_train_evaluate_predictions":
             operation = request.get("request")
-            if not isinstance(operation, dict) or operation.get("operation") != "feature_explanation_v1":
+            if (
+                not isinstance(operation, dict)
+                or operation.get("operation") != "feature_explanation_v1"
+            ):
                 return None
     return requests
 
@@ -158,11 +182,8 @@ def _sdk_request_thread_binding(
     arguments: Mapping[str, object],
 ) -> tuple[str | None, JsonDict | None]:
     """Resolve a wakeup target from this request, never from shared process state."""
-    if (
-        canonical_tool not in _UNCONDITIONAL_BINDING_TOOLS
-        and not (
-            canonical_tool == "chem_compute_project_workflow" and arguments.get("action") == "create"
-        )
+    if canonical_tool not in _UNCONDITIONAL_BINDING_TOOLS and not (
+        canonical_tool == "chem_compute_project_workflow" and arguments.get("action") == "create"
     ):
         return None, None
     identifiers = _request_context_thread_identifiers(app)
@@ -182,14 +203,19 @@ def _sdk_request_thread_binding(
         host_thread_id = candidate
 
     explicit_present = "codex_thread_id" in arguments
-    explicit_thread_id = _validated_thread_id(
-        arguments.get("codex_thread_id"), source="argument"
-    ) if explicit_present else None
+    explicit_thread_id = (
+        _validated_thread_id(arguments.get("codex_thread_id"), source="argument")
+        if explicit_present
+        else None
+    )
     if explicit_thread_id and host_thread_id and explicit_thread_id != host_thread_id:
         return None, {
             "code": "request_context_thread_id_conflict",
             "message": "codex_thread_id conflicts with the host-provided MCP request session identifier.",
-            "details": {"argument_thread_id": explicit_thread_id, "request_context_thread_id": host_thread_id},
+            "details": {
+                "argument_thread_id": explicit_thread_id,
+                "request_context_thread_id": host_thread_id,
+            },
         }
     if host_thread_id:
         return host_thread_id, None
@@ -298,44 +324,57 @@ async def _handle_sdk_call_tool(
     nested_arguments: dict[str, object] | None = None
     if canonical_tool == "chem_compute_call_tool" and server == "compute":
         if "batch" in call_arguments and execution_binding is not None:
-            return mcp_error_call_result({
-                "requested_tool": name, "canonical_tool": canonical_tool,
-                "compatibility_alias_used": name != canonical_tool, "handler_executed": False,
-                "call_status": "error", "result_status": "failed", "payload": None,
-                "error": canonical_mcp_error(
-                    code="invalid_local_batch", message="Local batches cannot bind execution attempts."
-                ),
-            })
+            return mcp_error_call_result(
+                {
+                    "requested_tool": name,
+                    "canonical_tool": canonical_tool,
+                    "compatibility_alias_used": name != canonical_tool,
+                    "handler_executed": False,
+                    "call_status": "error",
+                    "result_status": "failed",
+                    "payload": None,
+                    "error": canonical_mcp_error(
+                        code="invalid_local_batch",
+                        message="Local batches cannot bind execution attempts.",
+                    ),
+                }
+            )
         nested_server = normalize_compute_server_name(call_arguments.get("server"))
         nested_name = str(call_arguments.get("tool") or "").strip()
         # Cursor persistence is internal parser state. Ordinary batches must
         # still advance it, but client-held result versions cannot stand in for it.
-        if (call_arguments.get("result_versions") or "known_result_versions" in call_arguments) and (
-            _writes_batch_cursor(nested_server, nested_name, call_arguments)
-        ):
-            return mcp_error_call_result({
-                "requested_tool": name, "canonical_tool": canonical_tool,
-                "compatibility_alias_used": name != canonical_tool, "handler_executed": False,
-                "call_status": "error", "result_status": "failed", "payload": None,
-                "error": canonical_mcp_error(
-                    code="invalid_local_batch",
-                    message="Omit result_versions and known_result_versions for persistent cursors. "
-                            "Use if_observation_version per item or set persistent_cursor=false.",
-                ),
-            })
+        if (
+            call_arguments.get("result_versions") or "known_result_versions" in call_arguments
+        ) and (_writes_batch_cursor(nested_server, nested_name, call_arguments)):
+            return mcp_error_call_result(
+                {
+                    "requested_tool": name,
+                    "canonical_tool": canonical_tool,
+                    "compatibility_alias_used": name != canonical_tool,
+                    "handler_executed": False,
+                    "call_status": "error",
+                    "result_status": "failed",
+                    "payload": None,
+                    "error": canonical_mcp_error(
+                        code="invalid_local_batch",
+                        message="Omit result_versions and known_result_versions for persistent cursors. "
+                        "Use if_observation_version per item or set persistent_cursor=false.",
+                    ),
+                }
+            )
         possible_binding = normalize_tool_call_name(nested_server, nested_name, _BINDING_CANDIDATES)
         binding_tool = nested_name
         if nested_server in SERVER_CHOICES and possible_binding in _BINDING_CANDIDATES:
-            nested_tools = await anyio.to_thread.run_sync(dispatch_tools, nested_server, build_tools)
+            nested_tools = await anyio.to_thread.run_sync(
+                dispatch_tools, nested_server, build_tools
+            )
             binding_tool = normalize_tool_call_name(nested_server, nested_name, nested_tools)
         raw_nested_arguments = call_arguments.get("arguments")
         if isinstance(raw_nested_arguments, dict):
             nested_arguments = dict(raw_nested_arguments)
             binding_arguments = nested_arguments
     try:
-        thread_id, binding_error = _sdk_request_thread_binding(
-            app, binding_tool, binding_arguments
-        )
+        thread_id, binding_error = _sdk_request_thread_binding(app, binding_tool, binding_arguments)
     except ValueError as exc:
         return mcp_error_call_result(
             {
@@ -370,17 +409,26 @@ async def _handle_sdk_call_tool(
             }
         )
     if canonical_tool in _REQUEST_CONTEXT_BINDING_TOOLS and not (
-        canonical_tool == "chem_compute_background_monitor" and call_arguments.get("action") != "start"
+        canonical_tool == "chem_compute_background_monitor"
+        and call_arguments.get("action") != "start"
     ):
         call_arguments["codex_thread_id"] = thread_id
     elif nested_arguments is not None and binding_tool in _REQUEST_CONTEXT_BINDING_TOOLS:
         nested_arguments["codex_thread_id"] = thread_id
         call_arguments["arguments"] = nested_arguments
 
-    local_batch = server == "compute" and canonical_tool == "chem_compute_call_tool" and "batch" in call_arguments
+    local_batch = (
+        server == "compute"
+        and canonical_tool == "chem_compute_call_tool"
+        and "batch" in call_arguments
+    )
 
     def invoke() -> JsonDict:
-        token = local_read_check_cancelled.set(anyio.from_thread.check_cancelled) if local_batch else None
+        token = (
+            local_read_check_cancelled.set(anyio.from_thread.check_cancelled)
+            if local_batch
+            else None
+        )
         try:
             with sdk_monitor_thread_binding(thread_id or None):
                 return invoke_mcp_tool(
@@ -397,7 +445,9 @@ async def _handle_sdk_call_tool(
             if token is not None:
                 local_read_check_cancelled.reset(token)
 
-    outcome = await anyio.to_thread.run_sync(invoke, limiter=local_batch_limiter if local_batch else None)
+    outcome = await anyio.to_thread.run_sync(
+        invoke, limiter=local_batch_limiter if local_batch else None
+    )
     if binding_tool in _DIRECT_SLURM_SUBMIT_TOOLS and outcome.get("call_status") == "ok":
         payload = outcome.get("payload")
         if isinstance(payload, dict):
@@ -411,38 +461,60 @@ async def _handle_sdk_call_tool(
     payload = outcome["payload"]
     read_requests = (
         _local_read_requests(payload, call_arguments, execution_binding)
-        if server == "compute" and canonical_tool == "chem_compute_call_tool" else None
+        if server == "compute" and canonical_tool == "chem_compute_call_tool"
+        else None
     )
     if read_requests:
         # The worker owns its bounded cleanup. Avoid serializing an abandoned read receipt.
         await anyio.lowlevel.checkpoint_if_cancelled()
-    if (read_requests and "batch" in call_arguments
-            and (call_arguments.get("result_versions") or "known_result_versions" in call_arguments)):
-        binding = _digest([runtime_server_version(), _schema_scope(), payload["server"],
-                           payload["canonical_tool"], payload["execution_mode"], call_arguments.get("fields")])
-        payload = project_local_batch_versions(
-            payload, known=call_arguments.get("known_result_versions", {}), binding=binding,
-            project_roots=dict(
-                zip(
-                    (item["id"] for item in call_arguments["batch"]),
-                    (request.get("project_root") for request in read_requests),
-                    strict=True,
-                )
+
+    def render() -> mcp_types.CallToolResult:
+        rendered = payload
+        if (
+            read_requests
+            and local_batch
+            and (call_arguments.get("result_versions") or "known_result_versions" in call_arguments)
+        ):
+            binding = _digest(
+                [
+                    runtime_server_version(),
+                    _schema_scope(),
+                    payload["server"],
+                    payload["canonical_tool"],
+                    payload["execution_mode"],
+                    call_arguments.get("fields"),
+                ]
+            )
+            rendered = project_local_batch_versions(
+                payload,
+                known=call_arguments.get("known_result_versions", {}),
+                binding=binding,
+                project_roots=dict(
+                    zip(
+                        (item["id"] for item in call_arguments["batch"]),
+                        (request.get("project_root") for request in read_requests),
+                        strict=True,
+                    )
+                ),
+            )
+        return mcp_success_call_result(
+            rendered,
+            full_receipt=receipt_arguments.get("receipt_detail") == "full",
+            summarize_discovery_text=(
+                server == "compute"
+                and canonical_tool == "chem_compute_list_tools"
+                and call_arguments.get("text_mode") == "summary"
             ),
+            summarize_local_read_text=bool(read_requests)
+            and call_arguments.get("text_mode") == "summary",
         )
-    return mcp_success_call_result(
-        payload,
-        full_receipt=receipt_arguments.get("receipt_detail") == "full",
-        summarize_discovery_text=(
-            server == "compute"
-            and canonical_tool == "chem_compute_list_tools"
-            and call_arguments.get("text_mode") == "summary"
-        ),
-        summarize_local_read_text=bool(read_requests) and call_arguments.get("text_mode") == "summary",
-    )
+
+    if local_batch:
+        return await anyio.to_thread.run_sync(render, limiter=local_batch_limiter)
+    return render()
 
 
 async def run_sdk_mcp_server(server: str) -> None:
-    tools = dispatch_tools(server, build_tools)
+    load_tools = partial(dispatch_tools, server, build_tools)
     handler = partial(_handle_sdk_call_tool, local_batch_limiter=anyio.CapacityLimiter(4))
-    await serve_sdk_mcp(server, tools, handler, runtime_server_version())
+    await serve_sdk_mcp(server, load_tools, handler, runtime_server_version())

@@ -7,7 +7,7 @@ import json
 import math
 from urllib.parse import quote
 
-from servers.electronic_dataset import bond_key
+from servers.electronic_dataset import bond_key, local_potential_definition
 
 PAIR_DUPLICATE_REL_TOL = 1e-10
 PAIR_DUPLICATE_ABS_TOL = 1e-8
@@ -17,6 +17,7 @@ FEATURE_FAMILIES = {
     "bands": "band_edges", "locpot": "local_potential", "moments": "magnetism",
     "cohp": "bonding", "coop": "bonding", "bader": "charge_partition",
     "ddec": "charge_partition", "chgdiff": "charge_density", "elf": "localization",
+    "spin_chgdiff": "magnetism",
 }
 
 
@@ -37,6 +38,15 @@ def cell_geometry(ads, clean, allow_rotation):
     return areas
 
 
+def registered_coordinates(ads, pair):
+    import numpy as np
+
+    shift = np.asarray(pair.get("adsorbed_origin_shift_fractional", [0, 0, 0]), dtype=float)
+    if shift.shape != (3,) or not np.isfinite(shift).all() or np.any(np.abs(shift) > 1):
+        raise ValueError("invalid_adsorbed_origin_shift")
+    return np.asarray(ads["fractional"]) + shift
+
+
 def mapping(ads, clean, atoms, pair):
     import numpy as np
     from pymatgen.core import Lattice
@@ -48,13 +58,14 @@ def mapping(ads, clean, atoms, pair):
         raise ValueError("substrate_mapping_not_bijective")
     cell_geometry(ads, clean, pair.get("allow_rigid_rotation", False))
     lattice = Lattice(clean["lattice_angstrom"])
+    registered = registered_coordinates(ads, pair)
     shifts = []
     images = []
     for i, j in enumerate(ids):
         if clean["symbols"][i] != ads["symbols"][j - 1]:
             raise ValueError("mapped_species_mismatch")
         dist, image = lattice.get_distance_and_image(
-            clean["fractional"][i], ads["fractional"][j - 1]
+            clean["fractional"][i], registered[j - 1]
         )
         if not np.isfinite(dist) or dist > pair["max_shift_angstrom"]:
             raise ValueError("mapped_displacement_exceeded")
@@ -80,7 +91,7 @@ def pair_method(source):
     return method
 
 
-def mapping_analysis(ads, clean, ids, before, shifts, pair, surface):
+def mapping_analysis(ads, clean, ids, before, shifts, pair, surface, *, clean_surface=None):
     """Find alternative complete mappings inside the declared displacement envelope."""
     from collections import Counter
 
@@ -99,7 +110,7 @@ def mapping_analysis(ads, clean, ids, before, shifts, pair, surface):
     targets = np.asarray(ids) - 1
     symbols = np.asarray(clean["symbols"])
     lattice = Lattice(clean["lattice_angstrom"])
-    distances = lattice.get_all_distances(clean["fractional"], np.asarray(ads["fractional"])[targets])
+    distances = lattice.get_all_distances(clean["fractional"], registered_coordinates(ads, pair)[targets])
     envelope = np.minimum(pair["max_shift_angstrom"], np.asarray(shifts) + tolerance)
     allowed = (distances <= envelope[:, None] + 1e-9) & (symbols[:, None] == symbols[None, :])
     # Relative to the declared bijection, a different edge belongs to another
@@ -108,7 +119,10 @@ def mapping_analysis(ads, clean, ids, before, shifts, pair, surface):
     feasible = allowed & (classes[:, None] == classes[None, :])
     selected = np.isin(np.asarray(ids), [ids[i - 1] for i in before])
     environments = []
-    for source, indices in ((clean, before), (ads, [ids[i - 1] for i in before])):
+    for source, indices, frame in (
+        (clean, before, clean_surface if clean_surface is not None else surface),
+        (ads, [ids[i - 1] for i in before], surface),
+    ):
         structure = Structure(source["lattice_angstrom"], source["symbols"], source["fractional"])
         neighbors = (
             structure.get_all_neighbors(cutoff, sites=[structure[i - 1] for i in indices])
@@ -120,8 +134,8 @@ def mapping_analysis(ads, clean, ids, before, shifts, pair, surface):
                 "element": source["symbols"][i - 1],
                 "fractional_c": float(structure[i - 1].frac_coords[2] % 1),
                 "surface_height_fraction": (
-                    None if not surface else float(
-                        ((structure[i - 1].frac_coords[2] - surface["origin_c"]) * surface["axis_sign"]) % 1
+                    None if not frame else float(
+                        ((structure[i - 1].frac_coords[2] - frame["origin_c"]) * frame["axis_sign"]) % 1
                     )
                 ),
                 "neighbor_counts": dict(sorted(Counter(n.specie.symbol for n in shell).items())),
@@ -213,7 +227,7 @@ def spin_dependent(name, component):
         return tokens[-2] in {"up", "down"}
     if component in {"cohp", "coop"}:
         return tokens[-2 if tokens[0] == "bond_set" else -1] in {"up", "down"}
-    return component == "moments"
+    return component in {"moments", "spin_chgdiff"}
 
 
 def bond_set_basis(members, ids=None, images=None):
@@ -305,6 +319,7 @@ def one(
             ads["symbols"][i - 1] != selection["element"] for i in selected
         ):
             continue
+        selected = sorted(selected)
         site_ids.append(selected)
         selections.append(
             dict(
@@ -345,7 +360,9 @@ def one(
     clean = result["sources"][0]
     shifts, images = mapping(ads, clean, meta["atoms"], pair)
     geometry = (
-        mapping_analysis(ads, clean, ids, before, shifts, pair, config.get("surface"))
+        mapping_analysis(
+            ads, clean, ids, before, shifts, pair, config.get("surface"), clean_surface=options.get("surface"),
+        )
         if "mapping_analysis" in pair else None
     )
     areas = cell_geometry(ads, clean, pair.get("allow_rigid_rotation", False))
@@ -376,8 +393,8 @@ def one(
     clean_static, ads_static = old.get("static_evidence"), audit.get("static_evidence")
     if bool(clean_static) != bool(ads_static):
         raise ValueError("incomplete_pair_static_evidence")
-    potential_types = [potential_definition(source) for source in (clean, ads)]
-    vacuum_conflict = len(set(potential_types) - {None}) > 1
+    potential_types = [local_potential_definition(source["output_parameters"]) for source in (clean, ads)]
+    vacuum_conflict = potential_types[0] != potential_types[1]
     if clean_static:
         vacuum_conflict |= clean_static["local_potential"] != ads_static["local_potential"]
     axis_check = spin_alignment(
@@ -429,6 +446,11 @@ def one(
             reason = reason or surface_reason
         if name.startswith("charge_difference."):
             feature_reference["surface_frames"] = [clean_surface, ads_surface]
+            if name.endswith((".lower", ".upper")) and clean_surface and ads_surface:
+                shift_c = pair.get("adsorbed_origin_shift_fractional", [0, 0, 0])[2]
+                offset = ads_surface["origin_c"] + shift_c - clean_surface["origin_c"]
+                if abs(offset - round(offset)) > 1e-6:
+                    reason = reason or "pair_side_charge_origin_mismatch"
         if kind in {"dos", "occupied"}:
             orbital = name.split(".")[2]
             feature_reference = {
@@ -467,6 +489,10 @@ def one(
                 )
             ):
                 reason = "valence_mismatch"
+        elif kind == "spin_chgdiff":
+            if axis_check != "mapped_signs_observed":
+                reason = "spin_density_pair_alignment_unverified"
+            feature_reference["reference"] = "collinear_up_minus_down"
         elif kind == "locpot" and "surface" not in config:
             reason = "surface_orientation_unchecked"
         elif kind == "locpot" and vacuum_conflict:
@@ -596,6 +622,8 @@ def one(
         surface_area_angstrom2=areas,
         cell_dos_normalization=normalize,
         clean_to_adsorbed=ids,
+        **({"adsorbed_origin_shift_fractional": pair["adsorbed_origin_shift_fractional"]}
+           if "adsorbed_origin_shift_fractional" in pair else {}),
         shifts_angstrom=shifts,
         images=images,
         **({"mapping_analysis": geometry} if geometry is not None else {}),
@@ -606,6 +634,8 @@ def one(
         ],
         clean_sha256=clean["source_sha256"],
         adsorbed_sha256=ads["source_sha256"],
+        clean_xml_path=clean["path"],
+        adsorbed_xml_path=ads["path"],
         clean_task_id=clean.get("task_id"),
         adsorbed_task_id=ads.get("task_id"),
         clean_structure_status=clean_structure.get("status"),
@@ -613,6 +643,7 @@ def one(
         static_evidence=[clean_static, ads_static],
         clean_hashes=old["hashes"],
         adsorbed_hashes=audit["hashes"],
+        companion_directories={"clean": old["directory"], "adsorbed": audit["directory"]},
         expected_files={
             "clean": old.get("component_files", {}),
             "adsorbed": audit.get("component_files", {}),
@@ -624,15 +655,6 @@ def one(
         potential_definitions=potential_types,
         method_sha256=pair_digest([pair_method(ads), ads["corrections"]]),
     )
-
-
-def potential_definition(source):
-    params = source.get("output_parameters", {})
-    if params.get("LVHAR") is True:
-        return "ionic_hartree"
-    if params.get("LVTOT") is True:
-        return "total_local"
-    return None
 
 
 def spin_alignment(clean, adsorbed, mapping, threshold):
@@ -901,6 +923,8 @@ def grouped_exports(records, config, batch):
             recipe["potential_definitions"] = record["potential_definitions"]
             recipe["surface"] = config.get("surface")
             recipe["vacuum_windows"] = config.get("windows")
+            if "vacuum_density_limit_e_per_angstrom3" in config:
+                recipe["vacuum_density_limit_e_per_angstrom3"] = config["vacuum_density_limit_e_per_angstrom3"]
         if any(name.endswith((".bader_net", ".bader_basin", ".ddec_net")) for name in features):
             recipe["charge_reference"] = static.get("charge_reference", "unverified")
         if any(changes[name]["source_component"] in {"cohp", "coop"} for name in features):
@@ -966,6 +990,7 @@ def training_handoff(paired, analysis, options, config, batch):
     if len(labels["labels"]) < 2:
         blockers.append("paired_labels_unavailable")
     rows = []
+    readback = {}
     observations = {obs["sample_id"]: obs for obs in analysis["observations"] if not obs["reason"]}
     conventions = {}
     contexts = set()
@@ -1018,6 +1043,8 @@ def training_handoff(paired, analysis, options, config, batch):
             if uses_local_potential(name, change):
                 potentials = pair["potential_definitions"]
                 definitions[name]["local_potential"] = potentials
+                if "vacuum_density_limit_e_per_angstrom3" in config:
+                    definitions[name]["vacuum_density_limit_e_per_angstrom3"] = config["vacuum_density_limit_e_per_angstrom3"]
                 if None in potentials:
                     blockers.append(f"{key}:{name}:potential_definition_unverified")
         if len(values) != len(requested):
@@ -1025,26 +1052,38 @@ def training_handoff(paired, analysis, options, config, batch):
         if conventions and conventions != definitions:
             blockers.append(f"{key}:paired_feature_convention_mismatch")
         conventions = definitions
-        rows.append(
-            {
-                **label,
-                "values": values,
-                "source_sha256": pair_digest(
-                    {
-                        "clean": pair["clean_sha256"],
-                        "adsorbed": pair["adsorbed_sha256"],
-                        "clean_companions": pair["clean_hashes"],
-                        "adsorbed_companions": pair["adsorbed_hashes"],
-                        "values": dict(zip(requested, values, strict=True)),
-                        "clean_structure": pair["clean_structure_sha256"],
-                        "clean_to_adsorbed": pair["clean_to_adsorbed"],
-                        "sites": [pair["clean_atoms"], pair["adsorbed_atoms"]],
-                        "fermi_ev": pair["fermi_ev"],
-                        "spin_alignment": pair["spin_alignment"],
-                    }
-                ),
-            }
-        )
+        binding = {
+            "clean": pair["clean_sha256"],
+            "adsorbed": pair["adsorbed_sha256"],
+            "clean_companions": pair["clean_hashes"],
+            "adsorbed_companions": pair["adsorbed_hashes"],
+            "values": dict(zip(requested, values, strict=True)),
+            "clean_structure": pair["clean_structure_sha256"],
+            "clean_to_adsorbed": pair["clean_to_adsorbed"],
+            "sites": [pair["clean_atoms"], pair["adsorbed_atoms"]],
+            "fermi_ev": pair["fermi_ev"],
+            "spin_alignment": pair["spin_alignment"],
+        }
+        if "adsorbed_origin_shift_fractional" in pair:
+            binding["adsorbed_origin_shift_fractional"] = pair["adsorbed_origin_shift_fractional"]
+        binding_sha256 = pair_digest(binding)
+        rows.append({**label, "values": values, "source_sha256": binding_sha256})
+        readback[key] = {
+            "feature_source_sha256": binding_sha256,
+            "feature_sources": {name: records[key]["changes"][name]["source_component"] for name in requested},
+            "adsorbed": {"path": pair["adsorbed_xml_path"], "source_sha256": pair["adsorbed_sha256"]},
+            "clean": {"path": pair["clean_xml_path"], "source_sha256": pair["clean_sha256"]},
+            "isolated": observation["isolated"],
+            "energy_terms_ev": dict(zip(("adsorbed", "clean", "isolated"), observation["terms_ev"], strict=True)),
+            "companions": {
+                side: {
+                    "directory": pair["companion_directories"][side],
+                    "files": pair["expected_files"][side],
+                    "sha256": pair[side + "_hashes"],
+                }
+                for side in ("clean", "adsorbed")
+            },
+        }
     if len(contexts) > 1:
         blockers.append("mixed_pair_facet_adsorbate_or_site")
     if len(methods) > 1:
@@ -1096,6 +1135,7 @@ def training_handoff(paired, analysis, options, config, batch):
         "blockers": sorted(set(blockers)),
         "paired_csv_sha256": paired["sha256"],
         "recipe": recipe,
+        "source_readback": readback if not blockers else {},
         "regression": None
         if blockers
         else {

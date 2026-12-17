@@ -47,3 +47,34 @@ MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED
     assert progress["scan_energy_count"] == 1
     assert progress["last_confirmed_scan_point"] == {k: v for k, v in first.items() if k != "converged"}
     assert "MAXIMUM NUMBER" in progress["scan_failure"]
+
+
+def test_irc_point_alias_is_accepted_as_a_complete_direction():
+    from chem_compute_orca.irc import endpoint_record
+
+    text = """Total Charge Charge .... 0
+Multiplicity Mult .... 1
+IRC DIRECTION: FORWARD
+CARTESIAN COORDINATES (ANGSTROEM)
+------------------
+ C 0 0 0
+ H 0 0 1
+
+IRC POINT 1
+CARTESIAN COORDINATES (ANGSTROEM)
+------------------
+ C 0 0 0
+ H 0 0 1.1
+
+IRC POINT 2
+CARTESIAN COORDINATES (ANGSTROEM)
+------------------
+ C 0 0 0
+ H 0 0 1.2
+
+IRC HAS CONVERGED
+FINAL SINGLE POINT ENERGY -1
+****ORCA TERMINATED NORMALLY****
+"""
+    record = endpoint_record(text, "forward")
+    assert record["points"] == [1, 2]

@@ -34,6 +34,10 @@ _SOURCE_FIELDS = (
     "file_version",
     "truncated",
     "last_line_complete",
+    "captured_bytes",
+)
+_LAMMPS_RUN_START = re.compile(
+    r"(?i)^\s*(?:LAMMPS \(|Reading restart file\b|Setting up .* run\b|run\s+\d+\b)"
 )
 
 
@@ -98,9 +102,15 @@ def _engine_progress(engine, adapter, logs, names, options):
         # Restart and each new header reset the visible table.
         columns = []
         step = None
+        error_observed = False
+        restart_observed = False
+        terminated = False
         for line in body.splitlines():
             fields = line.split()
-            if fields and fields[0] == "Step":
+            if _LAMMPS_RUN_START.match(line):
+                columns, step, error_observed, terminated = [], None, False, False
+                restart_observed |= "reading restart file" in line.lower()
+            elif fields and fields[0] == "Step":
                 columns, step = fields, None
             elif columns and len(fields) == len(columns) and fields[0].isdigit():
                 try:
@@ -108,14 +118,17 @@ def _engine_progress(engine, adapter, logs, names, options):
                         step = int(fields[0])
                 except ValueError:
                     continue
-            elif line.startswith(("LAMMPS (", "Reading restart file", "Loop time")):
+            elif line.lstrip().startswith("Loop time"):
                 columns = []
-                if not line.startswith("Loop time"):
-                    step = None
+            elif line.lstrip().startswith("Total wall time:"):
+                terminated = True
+            elif re.search(r"(?i)^\s*ERROR:|Lost atoms", line):
+                error_observed = True
         return dict(
             step=step,
-            restart_marker_observed="Reading restart file" in body,
-            error_observed=bool(re.search(r"(?im)^\s*ERROR:|Lost atoms", body)),
+            restart_marker_observed=restart_observed,
+            error_observed=error_observed,
+            termination_observed=terminated and not error_observed,
             unit="step",
         )
     restarts = list(_MD_RESTART.finditer(body))
@@ -134,6 +147,7 @@ def _engine_progress(engine, adapter, logs, names, options):
         time_ps=time_ps,
         checkpoint_present={"observed": True, "missing": False}.get(checkpoint["status"]),
         error_observed=bool(re.search(r"(?im)^\s*Fatal error\s*:", body)),
+        termination_observed=bool(re.search(r"(?m)^\s*Finished mdrun\b", body)),
         restart_marker_observed=bool(restarts),
     )
 
@@ -145,10 +159,12 @@ def _adapters():
     return build_project_engines(None)
 
 
-def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
+def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline, previous_jobs=None):
     """Update selected rows in place and return only transport work and retryable gaps."""
     if not rows:
-        return 0, []
+        return 0, [], 0
+
+    previous_jobs = previous_jobs or {}
 
     def read(row):
         row.pop("progress", None)
@@ -188,10 +204,26 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
                 names.append(name.removesuffix(".log") + ".cpt")
             if row["status"] in {"failed", "cancelled"} and name != "stderr":
                 names.append("stderr")
+            prior = previous_jobs.get(row["job_id"], {})
+            prior_evidence = prior.get("engine_evidence") or {}
+            parser = "chem.compute.md.lammps.thermo-tail.v2" if lammps else adapter.adapter_version
+            prior_files = []
+            if (
+                row.get("allocation_epoch")
+                and row["allocation_epoch"] == prior.get("allocation_epoch")
+                and row.get("allocation_submit_time") == prior.get("allocation_submit_time")
+                and row["workdir"] == prior.get("workdir")
+                and prior_evidence.get("parser_version") == parser
+                and [item["name"] for item in prior_evidence.get("files", ())] == names
+                and prior.get("progress_status") == "observed"
+            ):
+                # Only the parsed progress and source fingerprints are retained locally.
+                prior_files = prior_evidence["files"]
             command = build_remote_log_tail_command(
                 workdir=row["workdir"],
                 names=names,
                 remote_root=root,
+                previous=prior_files,
             )
         except (IndexError, KeyError, ValueError, TypeError):
             row["engine_evidence"] = {"status": "output_selector_invalid"}
@@ -217,7 +249,10 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
             if reply.get("stdout_truncated"):
                 raise ValueError("log_frame_truncated")
             logs = {
-                log["name"]: log for log in decode_remote_log_tails(reply["stdout"], names=names)
+                log["name"]: log
+                for log in decode_remote_log_tails(
+                    reply["stdout"], names=names, previous=prior_files
+                )
             }
         except (ConnectionError, TimeoutError, OSError, KeyError, TypeError, ValueError) as error:
             row["engine_evidence"] = {
@@ -235,9 +270,11 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
             "status": primary["status"],
             "observed_at": datetime.now(UTC).isoformat(),
             "allocation_epoch": row.get("allocation_epoch"),
-            "parser_version": "chem.compute.md.lammps.thermo-tail.v1"
-            if lammps
-            else adapter.adapter_version,
+            "parser_version": parser,
+            "log_bytes_read": sum(
+                log.get("captured_bytes", 0) for log in logs.values() if not log.get("reused")
+            ),
+            "files_unchanged": sum(bool(log.get("reused")) for log in logs.values()),
             "files": [
                 {field: log[field] for field in _SOURCE_FIELDS if field in log}
                 for log in logs.values()
@@ -245,7 +282,10 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
         }
         row["engine_evidence"] = evidence
         stderr = logs.get("stderr") or {}
-        if stderr.get("status") == "observed":
+        if stderr.get("reused"):
+            if markers := prior_evidence.get("startup_symptoms"):
+                evidence["startup_symptoms"] = markers
+        elif stderr.get("status") == "observed":
             stderr_text = _text(stderr)
             markers = [
                 code for code, pattern in _STARTUP_ERRORS.items() if pattern.search(stderr_text)
@@ -258,15 +298,43 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline):
         if primary["status"] != "observed":
             return 1, retry
         try:
-            row["progress"] = _engine_progress(engine, adapter, logs, names, options)
+            if primary.get("reused"):
+                row["progress"] = dict(prior["progress"])
+                if engine in {"md", "gromacs"} and not lammps:
+                    row["progress"]["checkpoint_present"] = {
+                        "observed": True,
+                        "missing": False,
+                    }.get(logs[names[1]]["status"])
+            else:
+                row["progress"] = _engine_progress(engine, adapter, logs, names, options)
         except (ArithmeticError, KeyError, ValueError, TypeError):
             evidence["status"] = "output_parse_failed"
             return 1, False
-        row["progress_status"] = "observed" if _text(primary).strip() else "unavailable"
+        progress = row["progress"]
+        if primary.get("reused") or any(
+            (
+                progress.get("current_link"),
+                progress.get("scf_cycle"),
+                progress.get("opt_step"),
+                progress.get("in_frequency"),
+                progress.get("phase") == "frequencies",
+                progress.get("last_reported_cycle"),
+                progress.get("step") is not None,
+                progress.get("termination_observed"),
+                progress.get("error_observed"),
+                progress.get("checkpoint_present") is True,
+            )
+        ):
+            row["progress_status"] = "observed"
+        if progress.get("error_observed") and row["status"] == "completed":
+            row.setdefault("anomalies", []).append("scheduler_completed_engine_error_observed")
         return 1, retry
 
     with ThreadPoolExecutor(max_workers=min(3, len(rows))) as pool:
         outcomes = list(pool.map(read, rows))
-    return sum(reads for reads, _ in outcomes), [
-        row["job_id"] for row, (_, retry) in zip(rows, outcomes, strict=True) if retry
-    ]
+    transferred_bytes = sum(row["engine_evidence"].get("log_bytes_read", 0) for row in rows)
+    return (
+        sum(reads for reads, _ in outcomes),
+        [row["job_id"] for row, (_, retry) in zip(rows, outcomes, strict=True) if retry],
+        transferred_bytes,
+    )

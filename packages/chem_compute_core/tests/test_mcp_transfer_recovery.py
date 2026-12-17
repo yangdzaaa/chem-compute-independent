@@ -82,6 +82,7 @@ def test_project_vasp_budget_keeps_verified_files_and_defers_unstarted(monkeypat
     def download(arguments):
         dest = Path(arguments["local_path"])
         assert arguments["_deadline"] == 101
+        assert arguments["collection_identity"]["task_id"] == "budget-task"
         if dest.name == "slow.txt":
             clock[0] = arguments["_deadline"]
             return {"status": "timeout"}
@@ -93,7 +94,16 @@ def test_project_vasp_budget_keeps_verified_files_and_defers_unstarted(monkeypat
         return {"status": "completed", "stdout": digest}
 
     result = collection._project_facade_collect_vasp_read_only_outputs(
-        arguments={"timeout_seconds": 1, "remote_root": target},
+        arguments={
+            "timeout_seconds": 1,
+            "remote_root": target,
+            "collection_identity": {
+                "project_id": "budget-project",
+                "task_id": "budget-task",
+                "input_sha256": "a" * 64,
+                "source_version": "fixture-v1",
+            },
+        },
         project_root=root,
         local_dir=local,
         remote_workdir=target,
@@ -108,6 +118,59 @@ def test_project_vasp_budget_keeps_verified_files_and_defers_unstarted(monkeypat
     assert calls == [target, f"{target}/INCAR", f"{target}/slow.txt"]
     assert "vasp_artifact_transfer_timeout:slow.txt" in result["blockers"]
     assert result["transfer_summary"]["elapsed_seconds"] == pytest.approx(1)
+
+
+def test_project_vasp_probe_timeout_returns_verified_prefix(monkeypatch, tmp_path):
+    collection = load_mcp_module("mcp_vasp_collection")
+    root = tmp_path.resolve()
+    local = root / "collection"
+    clock = [100.0]
+    monkeypatch.setattr(collection, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    content = b"already verified"
+    digest = hashlib.sha256(content).hexdigest()
+
+    def resolve(_target, path, *, remaining, **_):
+        if path.endswith("slow.xml"):
+            raise TimeoutError("probe budget")
+        remaining()
+        return {"status": "completed", "path": path}
+
+    def download(arguments):
+        path = Path(arguments["local_path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return {
+            "status": "completed",
+            "snapshot_current": True,
+            "source_sha256": digest,
+            "local_sha256": digest,
+            "destination_identity": [
+                path.stat().st_dev,
+                path.stat().st_ino,
+                path.stat().st_size,
+                path.stat().st_mtime_ns,
+                path.stat().st_ctime_ns,
+            ],
+            "artifacts": [{"size": len(content)}],
+        }
+
+    def checksum(_arguments):
+        return {"status": "completed", "stdout": f"{digest}  output"}
+
+    result = collection._project_facade_collect_vasp_read_only_outputs(
+        arguments={"timeout_seconds": 10},
+        project_root=root,
+        local_dir=local,
+        remote_workdir="/source",
+        expected_artifacts=["OUTCAR", "slow.xml", "later.xml"],
+        checksum_tool=checksum,
+        download=download,
+        resolve_source=resolve,
+    )["result"]
+    assert result["status"] == "blocked"
+    assert [row["name"] for row in result["artifacts"]] == ["OUTCAR"]
+    assert result["deferred"] == ["slow.xml", "later.xml"]
+    assert result["blockers"] == ["remote_artifact_resolution_timeout:slow.xml"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="local read-only transfer fixture")

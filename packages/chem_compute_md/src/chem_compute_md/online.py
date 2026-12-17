@@ -90,6 +90,34 @@ def _validate_time_batch(times, steps, previous, last, dt, max_interval, step_in
     return float(times[-1]), int(steps[-1]), dt
 
 
+def validate_step_clock(spec):
+    if spec is not None and (
+        not np.isfinite([spec["dt_ps"], spec["origin_ps"]]).all()
+        or spec["dt_ps"] <= 0
+        or type(spec["max_step_gap"]) is not int
+        or spec["max_step_gap"] < 1
+        or ("first_step" in spec and type(spec["first_step"]) is not int)
+    ):
+        raise ValueError("step_clock needs a finite origin, positive dt and a positive integer gap")
+
+
+def check_step_clock(times, steps, previous_step, clock):
+    """Check actual XDR step labels even when the save cadence changes."""
+    steps = np.asarray(steps, dtype=np.int64)
+    if previous_step is None and "first_step" in clock and steps[0] != clock["first_step"]:
+        raise ValueError(
+            f"XDR first integrator step differs from requested step {clock['first_step']}"
+        )
+    expected = clock["origin_ps"] + steps * clock["dt_ps"]
+    tolerance = np.maximum(1e-7, 2 * np.spacing(np.abs(times).astype(np.float32)))
+    if not np.isfinite(expected).all() or np.any(np.abs(times - expected) > tolerance):
+        raise ValueError("XDR time disagrees with integrator step clock")
+    steps = steps if previous_step is None else np.r_[previous_step, steps]
+    spacing = np.diff(steps)
+    if np.any((spacing <= 0) | (spacing > clock["max_step_gap"])):
+        raise ValueError("invalid or missing integrator step on variable save cadence")
+
+
 def growing_blocks(
     path,
     atoms,
@@ -104,6 +132,7 @@ def growing_blocks(
     frame_offset=0,
     prefix_digest=None,
     start_at=0,
+    step_clock=None,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -127,6 +156,8 @@ def growing_blocks(
     def checked_batch(frames):
         nonlocal previous, last, dt
         batch = tuple(map(np.asarray, zip(*frames, strict=True)))
+        if step_clock is not None:
+            check_step_clock(batch[1], batch[2], last, step_clock)
         previous, last, dt = _validate_time_batch(
             batch[1],
             batch[2],

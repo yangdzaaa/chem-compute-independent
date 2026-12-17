@@ -1016,9 +1016,13 @@ def _authority_recorded_at(record: JsonDict) -> datetime:
     return datetime.now(UTC)
 
 
+_UNREAD_AUTHORITY = object()
+
+
 def _persist_task_authority(
     arguments: JsonDict, record: JsonDict, *, history_payload: JsonDict | None = None,
     retain_history: bool = True,
+    authority_snapshot: Any = _UNREAD_AUTHORITY,
 ) -> dict[str, object]:
     """Persist the latest safe task state with stale-event protection."""
     from chem_compute_core.durable_state import DurableStateWriteRequest
@@ -1028,13 +1032,16 @@ def _persist_task_authority(
     payload = _authority_payload(record)
     context = configured_authorization_context(arguments)
     payload["project_evidence_root"] = str(context["evidence_root"])
-    current = store.read(key)
-    current_event_ns = int((current.payload if current else {}).get("event_recorded_at_ns") or 0)
     candidate_event_ns = int(payload.get("event_recorded_at_ns") or 0)
-    if current is not None and current_event_ns > candidate_event_ns:
-        return {"status": "superseded", "revision": current.revision}
+    if authority_snapshot is _UNREAD_AUTHORITY:
+        current = store.read(key)
+        current_event_ns = int((current.payload if current else {}).get("event_recorded_at_ns") or 0)
+        if current is not None and current_event_ns > candidate_event_ns:
+            return {"status": "superseded", "revision": current.revision}
+        expected_revision = current.revision if current is not None else 0
+    else:
+        expected_revision = authority_snapshot["revision"] if authority_snapshot is not None else 0
 
-    expected_revision = current.revision if current is not None else 0
     request = DurableStateWriteRequest(
         key=key,
         schema_ref=TASK_AUTHORITY_SCHEMA,
@@ -1046,6 +1053,8 @@ def _persist_task_authority(
         request, retain_history=retain_history, history_payload=history_payload
     )
     if receipt.status.value == "conflict":
+        if authority_snapshot is not _UNREAD_AUTHORITY:
+            raise ValueError("task_authority_revision_conflict")
         latest = store.read(key)
         latest_event_ns = int((latest.payload if latest else {}).get("event_recorded_at_ns") or 0)
         if latest is not None and latest_event_ns >= candidate_event_ns:
@@ -1186,6 +1195,7 @@ def selected_latest_tasks(arguments: JsonDict) -> list[JsonDict | None]:
             entity_prefix=prefix,
             entity_ids=[prefix + task for task in tasks],
             limit=len(tasks),
+            include_total=False,
         )
         payloads = {row.key.entity_id: dict(row.payload) for row in rows}
     return [

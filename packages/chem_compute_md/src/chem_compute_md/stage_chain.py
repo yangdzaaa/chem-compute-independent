@@ -98,6 +98,7 @@ def _trajectory(mdp, timing):
             expected_last_step=final,
             sampling_tick_ps=math.gcd(interval, step_remainder) * dt,
             max_interval_ps=interval * dt,
+            step_clock=dict(dt_ps=dt, origin_ps=float(mdp.get("tinit", 0)), max_step_gap=interval),
         )
     else:
         contract = dict(step_interval=interval, expected_last_step=final - step_remainder)

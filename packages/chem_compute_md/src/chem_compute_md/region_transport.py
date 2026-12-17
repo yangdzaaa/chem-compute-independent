@@ -96,6 +96,8 @@ def _region(mask, t, disp, normal, params, lags, tick, entry_block=None):
             requested_lag_points=len(fit_indices),
             survivor_lag_points=len(survivor_support),
             cohort_lag_points=len(cohort_support),
+            survivor_lags_ps=[lags[i] for i in survivor_support],
+            cohort_lags_ps=[lags[i] for i in cohort_support],
             minimum_surviving_origins=min(counts[i] for i in fit_indices),
             minimum_initial_origins=min(origin_counts[i] for i in fit_indices),
             same_lag_support=same_support,
@@ -158,13 +160,22 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None):
 
 def aggregate(parts):
     result = {
-        key: _summary([row[key] for row in parts])
-        for key in (
-            "candidate_diffusion_cm2_s",
-            "mean_complete_residence_ps",
-            "survivor_minus_cohort_cm2_s",
-        )
+        "mean_complete_residence_ps": _summary([row["mean_complete_residence_ps"] for row in parts])
     }
+    for key in ("candidate_diffusion_cm2_s", "survivor_minus_cohort_cm2_s"):
+        fitted = [row for row in parts if row[key] is not None]
+        summary = _summary([row[key] for row in fitted])
+        if fitted:
+            support = [row["fit_support"]["survivor_lags_ps"] for row in fitted]
+            if any(
+                len(row) != len(support[0])
+                or not np.allclose(row, support[0], rtol=1e-5, atol=1e-9)
+                for row in support[1:]
+            ):
+                summary.update(mean=None, sem=None, status="different_lag_support")
+            else:
+                summary["lags_ps"] = support[0]
+        result[key] = summary
     paired = result["survivor_minus_cohort_cm2_s"]
     paired["ci95_cm2_s"] = None
     if paired["sem"] is not None:

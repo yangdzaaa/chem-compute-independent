@@ -241,7 +241,7 @@ def summarize_samples(rows, level):
         sel = lattice.get("selectivity", {})
         if lattice.get("status") == "complete" and sel.get("status") == "defined":
             spatial.append({p["reservoir"]: p["fraction"] for p in sel["products"]})
-            spatial_reports[row["forward"]["network_sha256"]] = lattice
+            spatial_reports.setdefault(row["forward"]["network_sha256"], []).append(lattice)
     tail = (1 - level) / 2
     return dict(
         observables={
@@ -261,18 +261,33 @@ def _lattice_uncertainty(reports):
     if not reports:
         return None
     products = {}
-    independent = all(report["independent_sample_streams"] for report in reports)
-    for rows in zip(*(report["selectivity"]["products"] for report in reports), strict=True):
-        estimates = [row["fraction"] for row in rows]
-        errors = [row["standard_error"] for row in rows]
+    streams = [report for group in reports for report in group]
+    declared_independent = all(report["independent_sample_streams"] for report in streams)
+    seeds = [seed for report in streams for seed in report["events_by_replica"]]
+    independent = declared_independent and all(report["events_by_replica"] for report in streams)
+    independent = independent and len(seeds) == len(set(seeds))
+    groups = [
+        [report["selectivity"]["products"] for report in (group if independent else group[:1])]
+        for group in reports
+    ]
+    for columns in zip(*(list(zip(*group, strict=True)) for group in groups), strict=True):
+        name = columns[0][0]["reservoir"]
+        if any(row["reservoir"] != name for group in columns for row in group):
+            raise ValueError("lattice_sample_products_mismatch")
+        estimates = [float(np.mean([row["fraction"] for row in group])) for group in columns]
+        errors = [[row["standard_error"] for row in group] for group in columns]
         between = float(np.var(estimates, ddof=1)) if len(estimates) > 1 else None
-        within = float(np.mean(np.square(errors))) if all(x is not None for x in errors) else None
+        within = (
+            float(np.mean([np.sum(np.square(group)) / len(group) ** 2 for group in errors]))
+            if all(value is not None for group in errors for value in group)
+            else None
+        )
         adjusted = (
             max(0.0, between - within)
             if independent and between is not None and within is not None
             else None
         )
-        products[rows[0]["reservoir"]] = dict(
+        products[name] = dict(
             variance_across_parameter_sample_estimates=between,
             mean_conditional_replica_estimator_variance=within,
             estimated_parameter_variance_after_mc_correction=adjusted,
@@ -282,7 +297,15 @@ def _lattice_uncertainty(reports):
         )
     return dict(
         distinct_completed_parameter_samples=len(reports),
+        conditional_simulation_estimates=sum(map(len, groups)),
         independent_sample_streams=independent,
+        stream_status=(
+            "disjoint_seeds"
+            if independent
+            else "shared_or_missing_seeds"
+            if declared_independent
+            else "independence_not_requested"
+        ),
         scope="descriptive_variance_of_net_selectivity_fractions",
         products=products,
     )

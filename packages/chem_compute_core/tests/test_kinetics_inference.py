@@ -1357,6 +1357,35 @@ def test_correlated_holdout_can_fail_joint_check_inside_marginal_intervals(probl
     assert block["within_nominal_region"] is False
 
 
+def test_repeated_parameter_draws_separate_simulation_noise():
+    from chem_compute_campaign.kinetics_inference_replay import _lattice_uncertainty
+
+    def run(fraction, error, seed):
+        return dict(
+            independent_sample_streams=True,
+            events_by_replica={str(seed): 100},
+            selectivity=dict(
+                products=[dict(reservoir="P", fraction=fraction, standard_error=error)]
+            ),
+        )
+
+    groups = [[run(0.2, 0.1, 7), run(0.4, 0.2, 8)], [run(0.7, 0.1, 9)]]
+    report = _lattice_uncertainty(groups)
+    assert report["distinct_completed_parameter_samples"] == 2
+    assert report["conditional_simulation_estimates"] == 3
+    assert report["stream_status"] == "disjoint_seeds"
+    variance = report["products"]["P"]
+    assert variance["variance_across_parameter_sample_estimates"] == pytest.approx(0.08)
+    assert variance["mean_conditional_replica_estimator_variance"] == pytest.approx(0.01125)
+    assert variance["estimated_parameter_variance_after_mc_correction"] == pytest.approx(0.06875)
+
+    groups[1][0]["events_by_replica"] = {"7": 100}
+    report = _lattice_uncertainty(groups)
+    assert report["stream_status"] == "shared_or_missing_seeds"
+    assert report["conditional_simulation_estimates"] == 2
+    assert report["products"]["P"]["estimated_parameter_variance_after_mc_correction"] is None
+
+
 @pytest.mark.parametrize("method", ["condition_groups", "parametric"])
 def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem, method):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
@@ -1456,6 +1485,7 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
         assert report["status"] == "sampled", report
         replay = report["conditions"]["withheld"]
         assert replay["extrapolation"]["outside"]["activity/A"]["value"] == 1.8
+        assert replay["lattice_extrapolation"]["outside"]["observation_end_s"]["value"] == 20.0
         assert replay["forward_product_rankings"]["selectivity"]["reversal_observed"]
         assert replay["lattice_product_ranking"] is not None
         components = replay["lattice_uncertainty"]
@@ -1464,6 +1494,18 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
         if method == "condition_groups":
             assert set(report["conditions"]) == {"withheld", "high"}
             assert components["independent_sample_streams"]
+            for condition in report["conditions"].values():
+                complete = [
+                    row["lattice"]
+                    for row in condition["samples"]
+                    if row.get("lattice", {}).get("status") == "complete"
+                    and row["lattice"]["selectivity"].get("status") == "defined"
+                ]
+                seed_lists = [set(row["events_by_replica"]) for row in complete]
+                assert sum(map(len, seed_lists)) == len(set().union(*seed_lists))
+                assert condition["lattice_uncertainty"]["conditional_simulation_estimates"] == len(
+                    complete
+                )
             assert (
                 components["products"]["B"]["estimated_parameter_variance_after_mc_correction"] >= 0
             )
@@ -1482,6 +1524,39 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
             assert revised_fit["sample_replay"] == report
             assert revised_fit["reused_revision_units"] > 10
             assert revised_fit["forward_solves"] == 1
+            strict = deepcopy(revised_handoff)
+            strict_config = strict["document"]["settings"]["sample_replay"]
+            strict_config["require_training_marginal_support"] = True
+            guarded_fit = call_mcp_tool(process, tool, {"task": dict(task, handoff=strict)}, 6)[
+                "required_followups"
+            ][0]
+            assert guarded_fit["forward_solves"] == 1
+            guarded = guarded_fit["sample_replay"]
+            assert guarded["conditions"]["withheld"]["sample_count"] == 0
+            assert all(
+                row["lattice"]["status"] == "withheld_outside_or_unassessed_training_support"
+                for row in guarded["conditions"]["high"]["samples"]
+            )
+            assert guarded["conditions"]["high"]["sample_count"] > 0
+            compact = deepcopy(strict)
+            compact["document"]["output"]["detail"] = "summary"
+            summary = call_mcp_tool(process, tool, {"task": dict(task, handoff=compact)}, 8)[
+                "required_followups"
+            ][0]["sample_replay"]
+            assert "samples" not in summary["conditions"]["withheld"]
+            assert summary["conditions"]["withheld"]["status"] == (
+                "withheld_outside_or_unassessed_training_support"
+            )
+            strict_config["lattice"][1]["document"].update(equilibration_s=0, end_time_s=1)
+            recovered = call_mcp_tool(process, tool, {"task": dict(task, handoff=strict)}, 7)[
+                "required_followups"
+            ][0]["sample_replay"]
+            high_samples = recovered["conditions"]["high"]["samples"]
+            assert high_samples and all(
+                row["lattice"]["status"] == "complete" for row in high_samples
+            )
+            assert all(row["lattice"]["production_window_s"] == [0.0, 1.0] for row in high_samples)
+            assert recovered["conditions"]["withheld"]["sample_count"] == 0
         assert replay["observables"]["selectivity"]["n_samples"] == replay["sample_count"]
         propagated = []
         for sample in replay["samples"]:

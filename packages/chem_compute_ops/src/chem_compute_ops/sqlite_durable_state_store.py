@@ -187,8 +187,12 @@ class SqliteDurableStateStore:
         self, scope: str, *, entity_prefix: str, payload_equals: dict[str, str] | None = None,
         before: tuple[str, str] | None = None, limit: int = 100,
         entity_ids: list[str] | None = None,
+        include_total: bool = True,
     ) -> tuple[list[DurableStateRecord], int]:
-        """Filter current state in SQL before reading a recent, bounded keyset page."""
+        """Filter current state in SQL before reading a recent, bounded keyset page.
+
+        With include_total=False, the count describes returned rows only.
+        """
         _validate_recent_page(scope, entity_prefix, payload_equals, before, limit)
         conditions = ["scope = ?", "substr(entity_id, 1, length(?)) = ?"]
         parameters: list[object] = [scope, entity_prefix, entity_prefix]
@@ -208,9 +212,10 @@ class SqliteDurableStateStore:
             page_parameters.extend([before[0], before[0], before[1]])
         try:
             with self._connect() as connection:
-                total = connection.execute(
-                    "select count(*) from durable_state_records where " + filters, parameters
-                ).fetchone()[0]
+                if include_total:
+                    total = connection.execute(
+                        "select count(*) from durable_state_records where " + filters, parameters
+                    ).fetchone()[0]
                 rows = connection.execute(
                     "select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, "
                     "recorded_at from durable_state_records where " + page_filter
@@ -219,10 +224,11 @@ class SqliteDurableStateStore:
                 ).fetchall()
         except sqlite3.Error as exc:
             raise DurableStateIntegrityError("durable state recent page read failed") from exc
-        return ([
+        records = [
             _record_from_row(row, expected_key=DurableStateKey(scope=str(row[0]), entity_id=str(row[1])))
             for row in rows
-        ], total)
+        ]
+        return records, total if include_total else len(records)
 
     def read_revision(self, key: DurableStateKey, revision: int) -> DurableStateRecord | None:
         """Read an immutable historical revision for a durable state key."""

@@ -1,4 +1,4 @@
-"""Verified append replay. File changes require a full prefix hash, not a sample."""
+"""Verified append replay with a full prefix hash before reusing mutable input."""
 
 import hashlib
 import json
@@ -213,7 +213,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
             spec.get("include_evidence", False),
-            "poll.v11",
+            "poll.v12",
         ]
     )
     target = cache / (key + ".json")
@@ -259,6 +259,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
             else:
                 block = prefetched
                 stream.seek(offset + len(block))
+            if offset == 0 and block.startswith(b"\x1f\x8b"):
+                raise ValueError("compressed_log_requires_plain_text")
             if fingerprints is not None:
                 fingerprints.consume(block)
             if stream.tell() > buffer_start:
@@ -325,11 +327,20 @@ def snapshot(files, cache, reader, version, spec, refresh):
                         except (ValueError, KeyError, IndexError, OverflowError):
                             pass  # The verified replay will determine the outcome.
                     prefix_pending = b""
+                    previous_blocks = old.get("revision_blocks", ())
+                    checked_blocks = 0
                     while remaining:
                         offset = stream.tell()
-                        block = read_for_progress(min(remaining, 1024 * 1024))
+                        block = read_for_progress(min(remaining, REVISION_BLOCK_BYTES))
                         if not block:
                             raise ValueError("source_changed_during_analysis_read")
+                        if len(fingerprints.complete) > checked_blocks:
+                            if (
+                                checked_blocks < len(previous_blocks)
+                                and fingerprints.complete[checked_blocks] != previous_blocks[checked_blocks]
+                            ):
+                                break  # A known mismatch already requires rebuilding from the start.
+                            checked_blocks += 1
                         h.update(block)
                         if capture_prefix:
                             data = prefix_pending + block
@@ -341,7 +352,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                                 # The changed prefix will be checked on the cold replay.
                                 capture_prefix = False
                         remaining -= len(block)
-                    if h.hexdigest() == old["row"]["sha256"]:
+                    if not remaining and h.hexdigest() == old["row"]["sha256"]:
                         state = old["state"]
                         mode = "append"
                     else:

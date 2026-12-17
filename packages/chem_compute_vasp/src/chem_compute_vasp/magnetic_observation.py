@@ -17,13 +17,16 @@ def review_spinor_axis(moment: JsonDict, axis, policy: JsonDict, label: str) -> 
     norm = math.hypot(mx, my, mz)
     if norm < policy["minimum_moment_mu_b"]:
         raise ValueError("mae_final_moment_too_small:" + label)
+    signed_deviation = math.degrees(math.atan2(math.hypot(mx, my), mz))
     deviation = math.degrees(math.atan2(math.hypot(mx, my), abs(mz)))
+    reversed_moment = mz < 0
     if deviation > policy["maximum_axis_deviation_deg"]:
         raise ValueError("mae_final_moment_off_requested_axis:" + label)
     rotated_x = math.cos(beta) * mx + math.sin(beta) * mz
     return {
         **moment, "requested_axis_cartesian": list(axis), "moment_magnitude_mu_b": norm,
-        "axis_deviation_deg": deviation, "moment_reversed": mz < 0,
+        "axis_deviation_deg": deviation, "signed_axis_deviation_deg": signed_deviation,
+        "moment_reversed": reversed_moment,
         "cartesian_moment_mu_b": [math.cos(alpha) * rotated_x - math.sin(alpha) * my,
                                   math.sin(alpha) * rotated_x + math.cos(alpha) * my,
                                   -math.sin(beta) * mx + math.cos(beta) * mz],

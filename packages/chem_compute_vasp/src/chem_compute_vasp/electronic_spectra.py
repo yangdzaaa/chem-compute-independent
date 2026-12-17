@@ -8,6 +8,7 @@ from functools import lru_cache
 from xml.etree import ElementTree as ET
 
 GW_ALGORITHMS = {"g0w0", "gw0", "gw", "evgw0", "evgw", "qpgw0", "qpgw", "gw0r", "gwr", "g0w0r", "evgw0r"}
+TENSOR_COMPONENTS = ("energy", "xx", "yy", "zz", "xy", "yz", "zx")
 
 
 class ResponseTarget:
@@ -60,7 +61,7 @@ class ResponseTarget:
                 node = self.builder.close()
                 self.builder = None
                 if tag == "i":
-                    value = (node.text or "").strip()
+                    value = re.split(r"[!#]", node.text or "", maxsplit=1)[0].strip()
                     flag = node.attrib["name"]
                     if flag == "ALGO":
                         if self.algorithm is not None and value.casefold() != self.algorithm.casefold():
@@ -93,13 +94,17 @@ def dielectric_tables(path, stamp, response):
     label = node.get("comment", "unnamed")
     pair = []
     for part in ("real", "imag"):
+        fields = [(v.text or "").strip().lower() for v in node.findall(part + "/array/field")]
+        fields = [{"yx": "xy", "zy": "yz", "xz": "zx"}.get(field, field) for field in fields]
+        if fields and (len(fields) != len(TENSOR_COMPONENTS) or set(fields) != set(TENSOR_COMPONENTS)):
+            raise ValueError("invalid_dielectric_tensor_columns")
         rows = node.findall(part + "/array/set/r")
         if not 2 <= len(rows) <= 50000:
             raise ValueError("dielectric_grid_missing_or_large")
         table = np.asarray([r.text.split() for r in rows], float)
         if table.shape[1] != 7 or not np.isfinite(table).all():
             raise ValueError("six_component_symmetric_tensor_required")
-        pair.append(table)
+        pair.append(table[:, [fields.index(field) for field in TENSOR_COMPONENTS]] if fields else table)
     real, imag = pair
     energy = real[:, 0]
     if energy[0] < 0 or not np.all(np.diff(energy) > 0) or not np.array_equal(energy, imag[:, 0]):
@@ -167,7 +172,7 @@ def optics(path, item, *, cache=None):
             algorithm, label, controls, real, imag = dielectric_tables(path, stamp, response)
             return json.dumps([algorithm, label, controls, real.tolist(), imag.tolist()], allow_nan=False)
 
-        key = ["dielectric_tables.v1", path.suffix.lower(), item["source_sha256"].lower(), response]
+        key = ["dielectric_tables.v2", path.suffix.lower(), item["source_sha256"].lower(), response]
         algorithm, label, controls, eps_real, eps_imag = json.loads(cache.get(key, read))
         real, imag = np.asarray(eps_real), np.asarray(eps_imag)
     unchanged([(path, stamp)])
@@ -196,7 +201,7 @@ def optics(path, item, *, cache=None):
         "response": label,
         "unit_vector": [x, y, z],
         "photon_ev": energy.tolist(),
-        "tensor_order": ["xx", "yy", "zz", "xy", "yz", "zx"],
+        "tensor_order": list(TENSOR_COMPONENTS[1:]),
         "real": real[:, 1:].tolist(),
         "imag": imag[:, 1:].tolist(),
         "epsilon_real": epsilon.real.tolist(),

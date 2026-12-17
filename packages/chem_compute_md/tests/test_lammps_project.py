@@ -199,6 +199,31 @@ def test_lammps_source_stdio(tmp_path):
             assert report["input_data"]["declared_atom_types"] == 2
             assert report["input_data"]["cell_nm"][2] == [0, 0, 2]
             assert report["native"]["engine"] == "lammps_real"
+            assert report["state_outputs"]["final.restart"] == dict(
+                step=100, command="write_restart"
+            )
+            deck = preview["deck"]
+            missing_integrator = deck.replace(
+                "fix integrate all nve", "fix t all langevin 300 300 100 37"
+            )
+            blocked = await checked(preview | dict(deck=missing_integrator))
+            assert blocked["status"] == "BLOCK" and "integration fix" in blocked["diagnostic"]
+            duplicate = deck.replace("timestep 1", "fix nvt all nvt temp 300 300 100\ntimestep 1")
+            blocked = await checked(preview | dict(deck=duplicate))
+            assert blocked["status"] == "BLOCK" and "groups overlap" in blocked["diagnostic"]
+            incomplete = deck.replace(
+                "run 100\nwrite_restart final.restart", "write_restart final.restart\nrun 100"
+            )
+            blocked = await checked(preview | dict(deck=incomplete))
+            assert blocked["status"] == "BLOCK" and "final step" in blocked["diagnostic"]
+            switched = deck.replace(
+                "run 100", "run 40\nunfix integrate\nfix integrate all nvt temp 300 300 100\nrun 60"
+            )
+            resolved = (await checked(preview | dict(deck=switched)))["protocol"]
+            assert [
+                (r["end_step"], r["integrators"][0]["style"]) for r in resolved["dynamics_stages"]
+            ] == [(40, "nve"), (100, "nvt")]
+            assert resolved["state_outputs"]["final.restart"]["step"] == 100
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-engine", detail="full", tool="md_engine_lammps_run"),

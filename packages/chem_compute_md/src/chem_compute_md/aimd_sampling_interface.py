@@ -39,6 +39,9 @@ class InterfaceAnalysis:
         self.hydrogens = _indices(options.hydrogen_atoms, symbols, "H")
         if set(self.surface) & set(self.oxygens):
             raise ValueError("surface and tracked oxygen selections must be disjoint")
+        axes = options.surface_cell_axes
+        if axes is not None and (axes[0] == axes[1] or not all(pbc[index] for index in axes)):
+            raise ValueError("surface area requires two distinct periodic cell axes")
         self.active = {}
         self.protons = {}
         self.residences = []
@@ -143,7 +146,7 @@ class InterfaceAnalysis:
                 owner = int(self.oxygens[closest])
                 owner_counts[owner] += 1
             confirmed += self._proton_frame(hydrogen, owner, step)
-        return dict(
+        counts = dict(
             interface_oxygen_count=len(inside),
             surface_coordination_sum=sum(coordination.values()),
             interfacial_water_count=sum(owner_counts[atom] == 2 for atom in inside)
@@ -151,6 +154,16 @@ class InterfaceAnalysis:
             else None,
             transfer_confirmations=confirmed if len(self.hydrogens) else None,
         )
+        if self.options.surface_cell_axes is not None:
+            first, second = self.options.surface_cell_axes
+            area = float(np.linalg.norm(np.cross(cell[first], cell[second])))
+            counts.update(
+                interface_oxygen_per_angstrom2=len(inside) / area,
+                interfacial_water_per_angstrom2=(
+                    counts["interfacial_water_count"] / area if len(self.hydrogens) else None
+                ),
+            )
+        return counts
 
     def result(self):
         self.finish_block()

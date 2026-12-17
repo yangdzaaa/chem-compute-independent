@@ -271,6 +271,8 @@ def test_orca_dipole_table_keeps_its_columns_and_ignores_the_soc_title():
     2 32262.2 309.96 spin forbidden
     """
     assert transitions(legacy, False)[1]["strength_evidence"] == "printed_spin_forbidden"
+    triplet = transitions(legacy.replace("spin forbidden", "spin forbidden (mult=3)"), False)[1]
+    assert triplet["multiplicity"] == 3 and triplet["f"] == 0
     with pytest.raises(ValueError, match="unverified_orca_transition_row"):
         transitions(legacy.replace("spin forbidden", "missing"), False)
 
@@ -284,6 +286,109 @@ def test_orca_vibration_tables_in_one_energy_step_are_ambiguous():
     request = dict(sources=[dict(engine="orca", kind="ir", path="mixed.out", method="HF", basis="def2-SVP", fwhm=10)])
     row, = batch(request, lambda _: (text.encode(), "mixed"), {"orca": (VERSION, read_scientific)})["rows"]
     assert row["status"] == "blocked" and row["reason"] == "ambiguous_orca_vibration_blocks"
+
+
+def test_orca_legacy_spectrum_headers_and_export_through_source_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from openpyxl import load_workbook
+
+    project = tmp_path / "project"
+    project.mkdir()
+    # Table layout modeled on the public cclib ORCA 4.2 fixtures.
+    body = """|  1> ! rks b3lyp sto-3g numfreq
+FINAL SINGLE POINT ENERGY -1
+VIBRATIONAL FREQUENCIES
+  6: 76.62 cm**-1
+  7: 120.35 cm**-1
+NORMAL MODES
+IR SPECTRUM
+-----------
+
+ Mode    freq (cm**-1)   T**2         TX         TY         TZ
+-------------------------------------------------------------------
+  6: 76.62 0.077434 ( -0.000002 -0.000002 0.278270)
+  7: 120.35 0.000000 ( 0 0 0)
+
+RAMAN SPECTRUM
+--------------
+
+ Mode    freq (cm**-1)   Activity   Depolarization
+-------------------------------------------------------------------
+  6:  76.62  0.000000  0.597149
+  7: 120.35  2.483069  0.750000
+
+****ORCA TERMINATED NORMALLY****
+"""
+    source = project / "orca.out"
+    source.write_text(body)
+    tool = "visualization_molecular_analysis"
+    request = skill_example("chem-orca", tool, case="legacy_raman")
+    args = request["arguments"]
+    args["project_root"] = str(project)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "visualization", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+
+        def call(arguments, number):
+            validate(arguments, schema)
+            return call_mcp_tool(
+                process, "chem_compute_call_tool", dict(request, arguments=arguments), number,
+            )["result"]
+
+        report = call(args, 4)["result"]
+        raman, infrared = report["rows"]
+        assert raman["status"] == "available", raman
+        assert infrared["reason"] == "orca_ir_reports_transition_moment_squared"
+        assert [stick["mode_index"] for stick in raman["sticks"]] == [6, 7]
+        assert [stick["activity_angstrom4_dalton"] for stick in raman["sticks"]] == [0, 2.483069]
+        assert raman["sticks"][1]["depolarization_ratio"] == 0.75
+        assert call(dict(project_root=str(project), operation="export_data", format="xlsx",
+                         output_path="raman.xlsx", document=report), 5)["status"] == "exported"
+        book = load_workbook(project / "raman.xlsx", read_only=True)
+        header, _, row = book["Sticks"].values
+        assert row[header.index("activity_angstrom4_dalton")] == 2.483069
+        assert row[header.index("depolarization_ratio")] == 0.75
+        book.close()
+        source.write_text(body.replace("2.483069  0.750000", "2.483069"))
+        invalid = call(args, 6)["result"]["rows"][0]
+        assert invalid["reason"] == "unverified_orca_raman_row"
+        source.write_text(body)
+        recovered = call(args, 7)["result"]
+        assert recovered["rows"] == report["rows"] and recovered["reused_spectra"] == 1
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_orca_legacy_nmr_separator_allows_blank_lines_but_rejects_partial_sites():
+    from chem_compute_core.molecular_spectra import magnetic
+
+    request = dict(kind="nmr", element="C", method="B3LYP", basis="STO-3G",
+                   reference_name="TMS", reference_ppm=180, reference_method="B3LYP",
+                   reference_basis="STO-3G")
+    text = """CHEMICAL SHIELDING SUMMARY (ppm)
+--------------------------------
+
+
+ Nucleus  Element    Isotropic     Anisotropy
+ -------  -------  ------------   ------------
+  0 C 114.054 147.521
+  1 C 117.720 132.276
+
+"""
+    lines = magnetic(text, request, False)
+    assert [line["atom_index"] for line in lines] == [0, 1]
+    assert [line["x"] for line in lines] == pytest.approx([65.946, 62.280])
+    with pytest.raises(ValueError, match="unverified_orca_shielding_row"):
+        magnetic(text.replace("117.720 132.276", "117.720"), request, False)
 
 
 def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
@@ -523,12 +628,22 @@ OPTIMIZATION HAS NOT CONVERGED
         invalid = call_mcp_tool(process, "chem_compute_call_tool", request, 309)["result"]["result"]["rows"][0]
         assert invalid["reason"] == "incomplete_scan_summary"
         assert invalid["progress"]["last_confirmed_scan_point"]["point"] == 2
+        repeat = scan.replace("Summary of Optimized", "on scan point 2 out of 2\nSummary of Optimized", 1)
+        log.write_text(head + repeat + "Normal termination of Gaussian\n")
+        unverified = call_mcp_tool(process, "chem_compute_call_tool", request, 310)["result"]["result"]["rows"][0]
+        assert unverified["reason"] == "gaussian_relaxed_scan_requires_point_qualification"
+        assert "last_confirmed_scan_point" not in unverified["progress"]
+        log.write_text(head + scan + "Normal termination of Gaussian\n")
+        fixed = call_mcp_tool(process, "chem_compute_call_tool", request, 311)["result"]["result"]["rows"][0]
+        assert fixed["progress"]["last_confirmed_scan_point"] == point
     finally:
         process.terminate()
         process.wait(timeout=10)
 
 
 def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
+    from gzip import compress
+
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
     from openpyxl import load_workbook
@@ -542,6 +657,7 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
     p["sources"].append(p["sources"][0].copy())
     (project / "poll.log").write_text("SCF Done: E(RHF) = -2\nNormal termination of Gaussian\n")
     (project / "poll.out").write_text("FINAL SINGLE POINT ENERGY -3\n****ORCA TERMINATED NORMALLY****\n")
+    (project / "broken.log").write_bytes(compress(b"SCF Done: E(RHF) = -4\nNormal termination of Gaussian\n"))
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"))
     prior = {}
     for phase in (0, 1):
@@ -564,6 +680,7 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
                 last = call(5)
                 assert last["page"]["next"] is None
                 assert [row["status"] for row in last["rows"]] == ["blocked", "available"]
+                assert last["rows"][0]["reason"] == "compressed_log_requires_plain_text"
                 assert last["rows"][1]["io"]["read_bytes"] == 0
                 rows = first["rows"] + last["rows"]
                 prior = {row["row_id"]: row["row_revision"] for row in rows}
@@ -606,6 +723,7 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
     import hashlib
+    import re
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
@@ -697,6 +815,56 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
             assert run(13)["status"] == "blocked"
             combined.write_text(first_path + prior.decode())
             assert run(14) == selected
+
+            def progress_path(legacy, direction, path_number):
+                mark = rf"Point Number \d+ in {direction} path direction\.\n"
+                sections = re.split(mark, legacy.split("Reaction path calculation complete.")[0])
+                progress = "".join(
+                    section + f"Point Number: {i}  Path Number: {path_number}\n"
+                    for i, section in enumerate(sections)
+                )
+                return progress + f"Calculation of {direction} path complete.\n"
+
+            forward_progress = progress_path(first_path, "FORWARD", 1)
+            reverse_progress = progress_path(
+                prior.decode().removeprefix("Charge = 0 Multiplicity = 2\n"), "REVERSE", 2,
+            )
+            ending = "SCF Done:" + prior.decode().split("SCF Done:", 1)[1]
+            numbered = forward_progress + reverse_progress + ending
+            combined.write_text(numbered)
+            selected = run(15)
+            assert selected["status"] == "matched", selected
+            assert selected["assignment"] == accepted["assignment"]
+            for role in ("forward", "reverse"):
+                record = selected["records"][role]
+                assert record["path_direction"] == role
+                assert record["points"] == [1, 2]
+                assert record["frame_count"] == 3
+                for field in ("first_angstrom", "last_angstrom"):
+                    assert record[field] == accepted["records"][role][field]
+            combined.write_text(numbered.replace("Calculation of REVERSE path complete.\n", ""))
+            assert run(16)["blockers"] == ["forward_incomplete_or_mixed_path"]
+            _, reverse_without_origin = reverse_progress.split("Point Number: 0", 1)
+            combined.write_text(forward_progress + "Point Number: 0" + reverse_without_origin + ending)
+            assert run(17)["blockers"] == ["reverse_point_geometry_missing"]
+            combined.write_text(numbered)
+            assert run(18) == selected
+            late_completion = "Calculation of REVERSE path complete.\n"
+            combined.write_text(numbered.replace(late_completion, "") + late_completion)
+            assert run(19)["blockers"] == ["forward_gaussian_termination_invalid"]
+            combined.write_text(numbered)
+            assert run(20) == selected
+        else:
+            path.write_bytes(prior.replace(b"IRC STEP ", b"IRC POINT "))
+            changed = run(12)
+            assert changed["status"] == "matched", changed
+            assert changed["assignment"] == accepted["assignment"]
+            assert changed["records"]["reverse"]["points"] == [1, 2]
+            late_completion = b"IRC HAS CONVERGED\n"
+            path.write_bytes(prior.replace(late_completion, b"") + late_completion)
+            assert run(13)["blockers"] == ["reverse_orca_termination_or_layer_invalid"]
+            path.write_bytes(prior)
+            assert run(14) == accepted
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -736,6 +904,62 @@ def test_gaussian_qst_skill_through_source_stdio(tmp_path):
         text = output.read_text()
         assert text.count("\n0 2\n") == 3
         assert "C 0 0 0\nO 2.8 0 0\nH 1.85 0 0" in text
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_xtb_only_skill_previews_without_crest_through_source_stdio(tmp_path):
+    import hashlib
+    import json
+    import sys
+    from pathlib import Path
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+
+    project = tmp_path / "project"
+    project.mkdir()
+    xyz = project / "water.xyz"
+    xyz.write_text("3\nwater\nO 0 0 0\nH 0 0 .95\nH .93 0 -.22\n")
+    executable = Path(sys.executable)
+    with executable.open("rb") as stream:
+        executable_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    handoff = tmp_path / "native.json"
+    handoff.write_text(json.dumps({"native_tools": [{
+        "name": "xtb", "launcher": str(executable), "binary_path": str(executable),
+        "binary_sha256": executable_sha256, "version": "fixture",
+    }]}))
+    config = tmp_path / "local-models.json"
+    config.write_text(json.dumps({"handoff_path": str(handoff)}))
+    tool = "gaussian_prepare_conformers"
+    args = skill_example("chem-gaussian-real-compute-runbook", tool, case="xtb_only_preview")
+    target = project / "preview"
+    args.update(structure=str(xyz), project_root=str(project), workdir=str(target))
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        "CHEM_LOCAL_MODELS_CONFIG": str(config),
+    })
+    try:
+        initialize_mcp(process)
+        assert "gaussian" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "gaussian", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        for number, request in enumerate(({**args, "multiplicity": 2}, args), 4):
+            validate(request, schema)
+            result = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "gaussian", "tool": tool, "arguments": request,
+            }, number)["result"]
+            if number == 4:
+                assert result["blockers"] == ["charge_multiplicity_electron_parity_mismatch"]
+            else:
+                assert result["status"] == "preview"
+                assert not result["execution_performed"]
+                assert len(result["commands"]) == 1 and "--molden" in result["commands"][0]
+                assert result["input_sha256"] == hashlib.sha256(xyz.read_bytes()).hexdigest()
+            assert not target.exists()
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -1010,7 +1234,7 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
     import hashlib
     import math
 
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
     from openpyxl import load_workbook
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
@@ -1023,10 +1247,15 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
     parameters["include_enthalpy_evidence"] = True
     for name, enthalpy in (("reactant", -112.43), ("second", -112.42), ("product", -112.41), ("ts", -112.38)):
         path = project / f"{name}.out"
+        correction = enthalpy + 112.5
         marker, line = (
-            ("Normal termination", f"Sum of electronic and thermal Enthalpies= {enthalpy}\n")
+            ("Normal termination", f"Thermal correction to Enthalpy= {correction:.6f}\n"
+             f"Sum of electronic and thermal Enthalpies= {enthalpy}\n")
             if engine == "gaussian"
-            else ("****ORCA TERMINATED", f"Total Enthalpy ... {enthalpy} Eh\n")
+            else ("****ORCA TERMINATED", "Electronic energy ... -112.5 Eh\n"
+                  f"Total thermal energy {enthalpy - 0.001:.8f} Eh\n"
+                  "Thermal Enthalpy correction ... 0.00100000 Eh\n"
+                  f"Total Enthalpy ... {enthalpy} Eh\n")
         )
         path.write_text(path.read_text().replace(marker, line + marker))
 
@@ -1043,12 +1272,15 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
             "detail": "full", "selections": {"visualization": [tool], "chem-compute": [campaign]},
         }, 3)["tools"]
         schemas = {item["canonical_name"]: item["inputSchema"] for item in definitions}
-        args = dict(
-            project_root=str(project), operation="reaction_free_energies", parameters={
-                "cases": [dict(id="ambient", engine=engine, parameters=parameters,
-                               cycles=[dict(terms={"transfer": 1, "reverse": 1})])],
-            },
+        request = skill_example("chem-gaussian-real-compute-runbook", tool, case="thermal_reference")
+        args = request["arguments"]
+        args["project_root"] = str(project)
+        case = args["parameters"]["cases"][0]
+        case.update(engine=engine, cycles=[dict(terms={"transfer": 1, "reverse": 1})])
+        case["parameters"].update(
+            species=parameters["species"], reactions=parameters["reactions"],
         )
+        parameters = case["parameters"]
         validate(args, schemas[tool])
 
         def cycle(number):
@@ -1062,6 +1294,7 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
         assert run["closures"][0]["residual_h_kj_mol"] == pytest.approx(0)
         assert run["closures"][0]["residual_s_j_mol_k"] == pytest.approx(0)
         assert run["enthalpy_evidence_status"] == "complete"
+        assert run["conformers"][0]["printed_enthalpy_correction_hartree"] == pytest.approx(0.07)
         handoff = dict(molecular=report, case_id="ambient", time_s=0.25,
                        initial=dict(reactant=1, product=0), enthalpy_evidence=run["enthalpy_evidence"])
         args_bridge = dict(task=dict(task_id="cycle", task_family="microkinetics", gate_status="PASS", handoff=handoff))
@@ -1140,6 +1373,34 @@ def test_molecular_cycle_handoff_from_printed_enthalpies(tmp_path, engine):
         assert separate["comparisons"][0]["reason"] == "incompatible_ensemble_models"
         member.pop("rotor")
         assert cycle(13)["comparisons"][0]["status"] == "compared"
+        original = product.read_text()
+        old, new = (
+            ("Enthalpy= 0.090000", "Enthalpy= 0.091000")
+            if engine == "gaussian" else ("correction ... 0.00100000 Eh", "correction ... 0.00200000 Eh")
+        )
+        product.write_text(original.replace(old, new))
+        incomplete_enthalpy = cycle(14)["runs"][0]
+        assert incomplete_enthalpy["status"] == "complete"
+        row = next(row for row in incomplete_enthalpy["conformers"] if row["species"] == "product")
+        assert row["enthalpy_reason"] == "printed_enthalpy_correction_mismatch"
+        assert incomplete_enthalpy["reactions"][0]["delta_h_kj_mol"] is None
+        assert incomplete_enthalpy["reactions"][0]["delta_g_kj_mol"] == run["reactions"][0]["delta_g_kj_mol"]
+        if engine == "orca":
+            modified = original.replace("Electronic energy ... -112.5", "Electronic energy ... -112.4")
+            product.write_text(modified)
+            conflict = cycle(15)["runs"][0]
+            assert "orca_thermal_electronic_reference_mismatch" in {row.get("reason") for row in conflict["conformers"]}
+            modified = original.replace(
+                "****ORCA TERMINATED",
+                "Vibrational entropy computed according to the QRRHO of S. Grimme\n****ORCA TERMINATED",
+            )
+            product.write_text(modified)
+            parameters["qh_cutoff_cm1"] = 150
+            corrected = cycle(16)["runs"][0]
+            assert "already_quasi_rrho" in {row.get("reason") for row in corrected["conformers"]}
+            parameters.pop("qh_cutoff_cm1")
+        product.write_text(original)
+        assert cycle(17)["runs"][0]["enthalpy_evidence_status"] == "complete"
     finally:
         process.terminate()
         process.wait(timeout=10)

@@ -36,10 +36,10 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 - Discover current `md-engine` and `md-analysis` schemas through `chem_compute_list_tools`.
 - Apply the user's latest resource/action authorization, including explicit changes to an earlier scope. Update the MCP record with a new `authorization_create_project_lease` ID, keep the old execution record, and explicitly pass its returned `lease_path` as `project_lease_path`; do not let an obsolete ticket override the user or request the same permission again. Keep unchanged constraints and actual backend limits; an agent-selected default is not a permanent user cap.
 - Call `md_engine_gromacs_run(operation="submit", execute=true)` for an authorized TPR or structured `pipeline`. A pipeline requires staged GRO/TOP basenames, four MDP texts, independent seeds and `expected_input_identity` SHA-256 values for all staged inputs. The scheduler script verifies inputs, runs `grompp` on the compute node and reports each seed's exit code. Use a new `deffnm` for a deliberate continuation after reconciling the previous launch. A seed mapped to `complete` must pass the saved stage and trajectory hash checks. Use `operation="collect"` with the pipeline and launch name to collect the per-seed results and artifact hashes.
-- Local `md_engine_openmm_run` accepts GRO/TOP and an explicit protocol. Call with `execute=true` and an isolated output directory under `CHEM_COMPUTE_EVIDENCE_ROOT` to run the Reference platform. Reuse the same protocol and output directory for continuation. Each committed production segment contains a TRR, thermo table and binary checkpoint with verified hashes. The implemented nonbonded method is CutoffPeriodic, and the barostat remains active during production.
+- Local `md_engine_openmm_run` accepts GRO/TOP and an explicit protocol. Call with `execute=true` and an isolated output directory under `CHEM_COMPUTE_EVIDENCE_ROOT` to run the Reference platform. Reuse the same protocol and output directory for continuation. Each committed production segment contains a TRR, thermo table and binary checkpoint with verified hashes. Check `checkpoint_chain` and `parent_checkpoint_sha256` for the preceding checkpoint of each segment. `unrecorded_parents` gives the step numbers whose incoming links lack evidence. If equilibration is missing with existing production, restore the original `equilibrated` directory before retrying. On a parent mismatch, check the two source segments and restore the matching pair. The implemented nonbonded method is CutoffPeriodic, and the barostat remains active during production. Binary checkpoints require the same OpenMM version, platform, system and compatible hardware. [OpenMM Simulation API](https://docs.openmm.org/latest/api-python/generated/openmm.app.simulation.Simulation.html)
 - `md_engine_lammps_protocol_preview` checks the limited linear deck format used by the project adapter. For project preparation use `parameters.lammps_protocol`, an `input_file` deck and explicit `input_paths` for data or restart inputs. A restart declares its first step. Use the resulting native time-grid contract with the collected thermo log and trajectory. The remote module probes check executable availability.
 
-`md_engine_lammps_protocol_preview` 可传同一份 `read_data` 文件的 `data_text`，核对声明的 `atom_style`、可解析原子数、晶胞、净电荷和输入 SHA-256。含长程库仑的输入须有带电原子样式及 `kspace_style`，在 `read_data` 读取系数段前应声明相应力场样式。专用项目准备使用已登记输入文件执行同一检查。原生重启的拓扑仍需从引擎日志和回收产物核实。[LAMMPS read_data](https://docs.lammps.org/read_data.html)
+`md_engine_lammps_protocol_preview` 可传同一份 `read_data` 文件的 `data_text`，核对声明的 `atom_style`、可解析原子数、晶胞、净电荷和输入 SHA-256。含长程库仑的输入须有带电原子样式及 `kspace_style`，在 `read_data` 读取系数段前应声明相应力场样式。每段 `run` 前须已有积分步长和时间积分 fix。Langevin 控温还需积分 fix，切换系综先 `unfix` 旧积分器。查看 `dynamics_stages` 的步号和积分组，以及 `state_outputs` 的产物步号，末步须写出结构或检查点。多个部分积分组的成员关系需要用原生输入与日志确认。专用项目准备使用已登记输入文件执行同一检查。原生重启的拓扑和单位仍需从引擎日志和回收产物核实。[LAMMPS read_data](https://docs.lammps.org/read_data.html) · [LAMMPS read_restart](https://docs.lammps.org/read_restart.html)
 
 ```json mcp=md_engine_lammps_protocol_preview case=charged_data
 {
@@ -59,7 +59,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 先用 `chem_compute_list_tools` 查看 `md-engine` 和 `md-analysis` 的完整输入。确认安装版是否有下列字段。开发分支验收通过本工作树的 stdio MCP 入口。
 
-1. 用 `md_system_preflight` 的 `parameters.packmol` 指定盒长 nm、容差 Å、种子、各组分电荷和分子数或目标 mol/L。核对实际取整、电中性、拓扑顺序。可用 `openmm_check` 检查本机 GRO/TOP。用 `gromacs_pipeline` 传 EM、NVT、NPT、生产 MDP 和独立种子。检查平衡区间、实际末步、检查点和日志，再将 `interface_inputs` 中的相对路径对照回收目录解析。
+1. 用 `md_system_preflight` 的 `parameters.packmol` 指定盒长 nm、容差 Å、种子、各组分电荷和分子数或目标 mol/L。核对实际取整、电中性、拓扑顺序。可用 `openmm_check` 检查本机 GRO/TOP。初始装箱可加 `verify_packmol_positions=true`，查 `openmm.packing_placement` 中各组分与共享离子的原子区间和实际高度。该检查使用原配方和几何区域，适用于尚未平衡和扩散的装箱坐标。固定电极应另外核对其模板绝对位置。用 `gromacs_pipeline` 传 EM、NVT、NPT、生产 MDP 和独立种子。检查平衡区间、实际末步、检查点和日志，再将 `interface_inputs` 中的相对路径对照回收目录解析。
 2. `md_analysis_interface` 接收 `paths`、`topology`、`surface`、`carbon`、`nitrogen`、`edges_nm`、`discard_ps`、`stride`、`block_frames`。索引从零开始，法向为 a×b。原子浓度按瞬时分箱体积计算。XTC/TRR 使用保存的 ps 和晶格。OpenMM DCD 传 `native.engine=openmm`。LAMMPS 周期文本 dump 须包含 id 和 element，或提供 type 列及 `native.type_symbols`。按 ID 排序后必须与拓扑元素顺序匹配。传 `first_step`、`step_interval` 和单步 `dt`，OpenMM 与 lammps_metal 用 ps，lammps_real 用 fs，时间原点按第 0 步为 0。AIMD 的 `frame_interval_fs` 是相邻保存帧的时间。
 3. 同一副本按时间排序文件，检查 `step_interval` 和 `expected_last_step`。不同副本以 `seed` 和 `replicas` 分开。长轨迹用 `detail=density`，可加 RDF 和取向。末段增长时加 `growing=true`，保留历次路径顺序及完整 `resume_state`。核对 pending_bytes、pending_frames、重复帧和新增帧。缓存丢失时省略状态，从原始文件重建。前缀变化须重新确认来源。浓度仅计完整块，RDF 和取向含未满块。
 4. 桥接用 full 输出，保留原始 result、topology、分副本 replica_paths、温度、元素与粒子 ID、采样和独立性依据。抽取 `extract` 指定的抽样后帧，核对 source_frame、step、cell_nm、whole_xyz_nm、原子序号及误差。检查 `sampling_diagnostics`、漂移和重复间标准误。分区扩散仅为连续留在区间内的条件估计。续算边界和删失规则见返回值。
@@ -148,11 +148,13 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
-核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。增长段即使保留同名及 inode，已消费前缀发生变化也会拒绝普通续读。核实修订后用同一开关从前一段恢复，检查 `growing_prefix_changed`。保留各副本的 `resume_state`。查看 `recovery.segment_reads` 中的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps`。索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
+核对 `new_frames`、`duplicates_removed` 和 `joint_elapsed` 的浓度乘积、协方差与联合时间比例。已关闭的段插入、变更或移除时，先核对修订后的有序路径，再用 `rebuild_changed=true` 恢复未变化前缀最近的检查点，重算其后的段。增长段即使保留同名及 inode，已消费前缀发生变化也会拒绝普通续读。核实修订后用同一开关从前一段恢复，检查 `growing_prefix_changed`。保留各副本的 `resume_state`。查看 `recovery.segment_reads` 中的解码帧和前缀校验字节，以及 `invalidated_previous_time_ps` 和 `replayed_time_ps`。`previous_dependency_time_ps` 将旧结果的失效边界向前包含上一段的末帧，真实时长权重可能在此开始改变。分段索引只在整份回执中保存一份。索引扫描另有成本。检查点达到 2 MiB 预算后，缺失的检查点会退回更早的前缀。
 
 密度分析可用 `replica_workers=2` 并行读取两个独立副本，默认 1，最多 4，回包按请求种子顺序。配合 `isolate_failures=true` 保留其他副本的结果。声明 `expected_last_step` 严格拒绝不完整的副本。用 `extract` 从已校验的分段索引按页回读原始周期坐标。`indexed_snapshots` 保留原文件、源帧号、步号、时间和晶胞，帧号按去重、丢弃和 stride 后的序列解释。增长段在位置索引达到预算后加大间距，继续覆盖后续追加的记录。通过 `recovery.open_frame_index` 查看保留数、名义间距及末段顺读长度。实际抽帧读取量见 `indexed_anchor_seeks` 和 `indexed_frames_decoded`。桥接和连续解包坐标使用完整分析。氢键网络的真实时长均值见 `hydrogen_network.elapsed`。
 
 各副本的生产终点不同时，其他副本在 `replicas[].expected_last_step` 声明各自末步。失败副本可能在 `carried_prior_state_seeds` 中出现，其 `resume_state` 条目仅供修复输入后重试，仍须通过来源核验。仅以 `replicas` 中本次成功处理的记录解释结果。
+
+不同副本可在 `replicas[].extract` 指定自己的局部帧索引，空列表表示跳过该副本抽帧。密度快照附带 `seed`、零基拓扑 `atom_indices` 和 `nm_to_angstrom`，`coordinate_mode=as_saved` 指原文件保存的坐标。连续构型交接仍用完整分析并带全套来源和采样证据。续读回执按种子绑定，交换副本回执会拒绝。
 
 增长轨迹的短重启重叠可与可信前段最后八帧的坐标和晶胞摘要核对，声明步长时也核对源步号。从核对完的新段字节位置继续解码，`overlap_fingerprint_frames` 给出摘要核对的重复帧数。重叠超出该范围时回读旧轨迹并记录 `overlap_reread_frames`。时间、坐标、晶胞或已声明步号冲突时，核对来源后重新提交正确的有序路径。文件变更仍按路径身份和增长前缀校验。
 
@@ -268,9 +270,37 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。`survival_at_horizon_ci95` 是截断点生存概率的 Greenwood 点区间，条件为事件独立，估计落在 0 或 1 时留空。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
 
-密度模式可在保留状态后追加 `residence_horizon_ps=2.5` 查询共同随访期限。分别读取 `residence_at_horizon` 的 `restricted_mean_ps`、`administratively_censored` 和 `observed_follow_up_limit_ps`。超过某副本已观测进入事件的最长随访时，该副本返回 `insufficient_follow_up`。比较同一正期限且有支持的副本；重复查询不重新解码轨迹。
+对均匀体相、三维周期边界和固定立方胞，在 `md_analysis_diffusion_from_msd` 增加 `finite_size` 可比较 Yeh–Hummer 流体力学项与候选 D 的量级。提交三根盒矢量（nm）、同态温度和有来源的切变黏度（mPa s）。返回 `additive_term_cm2_s` 和 `term_over_candidate`，候选 D 仍使用显式区间的原始 MSD 拟合。界面、变胞、非立方胞和分方向 MSD 需要相应的有限尺寸模型。轨迹太短或拟合区间超出时间支持时，先补数据，不外推修正后的扩散系数。[Yeh–Hummer](https://doi.org/10.1021/jp0477147)
+
+```json mcp=md_analysis_diffusion_from_msd case=cubic_finite_size
+{
+  "time": [1, 2, 3, 4],
+  "msd": [0.006, 0.012, 0.018, 0.024],
+  "dimensions": 3,
+  "time_unit": "ps",
+  "msd_unit": "nm^2",
+  "fit_start": 1,
+  "fit_end": 4,
+  "finite_size": {
+    "geometry": "homogeneous_bulk_cubic_pbc",
+    "cell_nm": [[12, 0, 0], [0, 12, 0], [0, 0, 12]],
+    "temperature_k": 300,
+    "shear_viscosity_mpa_s": 1,
+    "viscosity_source_ref": "analytic test viscosity",
+    "cell_source_ref": "analytic cubic cell"
+  }
+}
+```
+
+密度模式可在保留状态后追加 `residence_horizon_ps=2.5` 查询共同随访期限。分别读取各副本 `residence_at_horizon` 的 `restricted_mean_ps`、`administratively_censored` 和 `observed_follow_up_limit_ps`。多副本顶层 `residence_at_horizon` 在共同随访可用时按种子等权汇总联合层、壳层、氢键及条件物种状态，区间以种子独立和各副本删失机制为前提。任一副本缺随访支持时保留该种子编号，合计均值和区间留空。共同期限内没有退出事件时仅报告均值及对应状态，区间留空。重复查询不重新解码轨迹。
+
+比较 `transport_fit_ps` 时，核对各块或种子的 `fit_support.survivor_lags_ps` 和 `cohort_lags_ps`。相同区间端点仍可能包含不同的实际滞后点。`different_lag_support` 时保留各自斜率，组合均值和区间留空；用共同观测网格重新分析后再比较。
 
 双界面按电极分别传 `surface`，保留两侧法向和分箱。NaCl 与 MgCl₂ 分区共用 Cl⁻ 时核对 `packing_regions`、拓扑电荷、约束和生产段步号。声明了时间格的氢键网络提供 `hydrogen_network.elapsed`，多副本按副本等权汇总。块误差以块独立为前提。
+
+查看分箱参考面自身的运动时，在 `joined` 或 `joint_density` 示例加 `surface_motion=true` 并保持 `stride=1`。`wrapped_fraction_endpoints` 给出周期内起止高度，`candidate_nonaffine_displacement_nm` 累加每步最短周期分数位移乘末帧法向盒高。`time_mean_displacement_nm` 和 `time_rms_displacement_nm` 按实际间隔左持积分，原点为首个保留帧。变盒时核对 `near_half_period_intervals` 及 `largest_step_fraction`，短间隔仍可能漏过整周期跳跃。不同副本或两侧电极分别查看结果。密度模式保存上一帧状态，重启重复帧通过原有身份校验后去重。参考面的运动和相对于该面的 C/N 分箱是不同观测量。
+
+在 `charge_profile` 加 `electrode_atoms` 可查询一侧电极及其邻近层的电荷补偿。用覆盖该电极的 `edges_nm` 并核对 `compensation` 中实际纳入的电极原子数、所选电极和同一空间范围内其余原子的面电荷（e/nm²）。两种贡献都使用瞬时面积，各自平均后再计算带符号的补偿比例。电极原子超出范围或其面电荷平均接近零时，比例留空。按实际时长解释 `elapsed` 及 `elapsed_window.charge_profile`，整读的逐块补偿可用于检查差异。中性全盒与局部补偿是不同观测量；计算电势还需额外的边界条件与模型。
 
 多副本 WHAM 使用现有 `windows`、`trajectory_windows` 或 `colvar_windows`。按副本连续输入完全相同的有序窗中心和力常数，每副本内中心递增。声明共同的 `reference_bin`。可选的 `blocks` 在每副本分别分块，块内覆盖也须连通。以下合成占据数用两个副本说明参考箱和区间。
 
@@ -313,6 +343,28 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 ```
 
 `contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
+
+在同一观测帧上有两个反应坐标时，用 `surface.axes` 声明各自单位、网格和周期。数组外层按第一轴分箱，内层按第二轴分箱。`surface.windows` 支持同温、同一无偏 Hamiltonian 的可分离双轴谐和窗，每个 `k` 对应 kJ/mol/该轴单位²。求解在原始 CV 对上进行，输出两轴联合概率质量及按箱面积归一的 PMF。空格留空。报告 `state_overlap` 的谱隙和窗口矩阵，若窗口失联，按报错的窗编号核对二维覆盖与偏置强度。补窗后使用上次的 `colvar_segment_state` 重用未变的闭合来源，再重解耦合 MBAR 权重。缓存以 `{}` 启用，使用 `colvar_state_encoding="gzip_base64"` 可压缩跨会话回执。下次传完整对象；校验失败时恢复正确回执或传 `{}` 重读。窗口编号按输入顺序。
+
+下例使用相同的显式平衡后时窗读取两列 COLVAR。续段可用 `continuations`，任一非周期 CV、周期等价值或 `rbias` 在重复时间戳不一致时都须先核对重启源。若已有 `V-c(t)`，可改用 `surface.reweight.colvar` 声明 `bias` 和 `energy_unit`。也可直接输入成对 `samples` 与 `rbias_kj_mol`，时间筛选限于文件来源。`weight_ess` 衡量权重集中，另查每轴时间相关诊断。声明 `blocks` 和 `surface.reference_cell` 可得到成对块区间，仍需验证各块独立、覆盖及平衡性。[PyMBAR FES](https://pymbar.readthedocs.io/en/master/fes_with_pymbar.html)
+
+```json mcp=md_analysis_bias case=two_cv_surface
+{
+  "temperature_k": 300,
+  "time_range_ps": [0, 6],
+  "colvar_segment_state": {},
+  "surface": {
+    "axes": [
+      {"name": "phi", "unit": "deg", "edges": [-180, 0, 180], "period": 360},
+      {"name": "z", "unit": "nm", "edges": [0, 1, 2]}
+    ],
+    "windows": [
+      {"center": [-135, 0.5], "k": [0.0003201747956468878, 3.457887792986388], "colvar": {"path": "left.colvar", "time_unit": "ps"}},
+      {"center": [135, 1.5], "k": [0.0003201747956468878, 3.457887792986388], "colvar": {"path": "right.colvar", "time_unit": "ps"}}
+    ]
+  }
+}
+```
 
 单套谐和窗也可用 `contrast_bootstrap={"draws":64,"seed":17}` 对 PMF 差和势垒做分块重采样。提供 `contrast_path_bins`、`reference_bin` 和至少 4 个完整连续块。各窗独立重抽整块，留住块内时间相关。检查有效样本量和块长敏感性，块间及窗口间独立性需由采样设计支持。少于 90% 的重采样结果支持某项差值时，该项区间留空。
 
@@ -385,7 +437,9 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 - `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
 
-GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt` 衔接。全拓扑分析要求全体系 XTC 或 TRR。若压缩组只含部分原子，设置全体系压缩组或开启全坐标 TRR。TRR 在常规步长之外额外保存末步时，沿用 `interface_inputs` 给出的真实时间网格和末步检查。回收后还要核验源文件；预检只核对输入约定。[GROMACS 2022 MDP 选项](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
+GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt` 衔接。全拓扑分析要求全体系 XTC 或 TRR。若压缩组只含部分原子，设置全体系压缩组或开启全坐标 TRR。TRR 在常规步长之外额外保存末步时，沿用 `interface_inputs` 给出的 `sampling_tick_ps`、`max_interval_ps`、`expected_last_step` 和 `step_clock`。后者独立核对每个时间戳与积分步号、重启重复步的身份及最大步号间隔。时间符合但步号错位时，核对源段的积分时间原点和步号后重试。回收后还要核验源文件；预检只核对输入约定。[GROMACS 2022 MDP 选项](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
+
+OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个应保存的步号，在 `discard_ps` 前核对。从生产起点分析时随同有序 `paths` 传给分析入口，首段缺失时按原段清单恢复。明确只读生产的后半段时，用已核验的实际首步调整该字段，保留原始时间轴。
 
 ```json mcp=md_system_preflight case=gromacs_contiguous_trr
 {
@@ -412,14 +466,34 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 - `md_analysis_interface` 使用 `stride=1` 和 `species` 统计离子或分子。每项给出 name 和 sites，每分子一个位点。水用氧位点和逐一对应的氢对 tips，方向由氧指向最近镜像氢的中点。joint_exposure 表示每层同时出现 C 和 N 的帧比例。用 `layer_rdf_edges_nm` 配合 `layer_geometry=slab` 做边界截断修正，默认 lateral 为面内投影。非均匀轨迹显式声明 `sampling_tick_ps` 与 `max_interval_ps`，按实际可见端点计算，不使用等间隔自相关诊断。
 - 超过 1024 帧且无快照时默认省略逐帧大数组。桥接使用 `detail=full`、`response_detail=full`。独立副本读取失败可用 `isolate_failures=true` 保留成功种子的状态。恢复时传回完整 JSON，已关闭分段更换可用 `rebuild_changed=true` 重算对应副本。增长中的文件若前缀变更，先核实来源再弃用该副本旧状态。
 - 周期反应坐标声明 `period` 和 `cv_unit`，网格恰好覆盖一周期，核对首末窗重叠。COLVAR 续段放入 `colvar.continuations`，重复区间的时间、CV 和 rbias 必须一致。参考箱差值和最小值归零的 PMF 分别查看。
-- `md_engine_plumed_plan` 可渲染距离或扭转角的伞窗和良调谐元动力学输入。使用返回的 `analysis_inputs`，补齐输出文件的实际路径以及伞窗的公共平衡后时间范围，再调用 `md_analysis_bias`。
+- `md_engine_plumed_plan` 可渲染距离或扭转角的伞窗和良调谐元动力学输入。使用返回的 `analysis_inputs`，补齐输出文件的实际路径以及公共平衡后时间范围，再调用 `md_analysis_bias`。两轴使用 `protocol.axes`，PLUMED 原子编号从 1 开始转换，距离使用 nm、扭转角使用 rad。良调谐两轴续算时传原 `protocol_sha256`、经确认的完整 `hills_text` 及 `hills_sha256`，并用引擎检查点的 `checkpoint_step`、原偏置的 `bias_start_step`、积分 `dt_ps` 和 `origin_ps`（默认 0）核对末次沉积。仅当 HILLS 的时间、核宽度与偏置因子相符才渲染 `RESTART`。这一步检查文本和调用契约；实际执行前仍须核对原生检查点、HILLS 实际文件及 COLVAR 的追加边界。[PLUMED 2.9 METAD](https://www.plumed.org/doc-v2.9/user-doc/html/_m_e_t_a_d.html)
+
+```json mcp=md_engine_plumed_plan case=two_cv_metadynamics
+{
+  "protocol": {
+    "axes": [
+      {"name": "phi", "cv": "torsion", "atoms": [0, 1, 2, 3], "edges": [-3.141592653589793, 0, 3.141592653589793]},
+      {"name": "dist", "cv": "distance", "atoms": [0, 4], "edges": [0, 0.5, 1.0]}
+    ],
+    "temperature_k": 300,
+    "print_stride": 10,
+    "metadynamics": {"sigma": [0.2, 0.05], "height_kj_mol": 1.2, "pace_steps": 20, "bias_factor": 8, "grid_bins": [32, 24]}
+  }
+}
+```
 - `joint_blocks=true` 配合完整分析和 `stride=1` 返回逐副本连续分块。每块含积分步、ps 时间区间、C/N 浓度均值、同帧浓度乘积均值和联合占据帧数，同时提供拓扑及轨迹 SHA-256。下游可由同一块的三个矩计算浓度协方差，独立性仍需结合采样诊断判断。
 
 ## Recover trajectories and hand off labels
 
 Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
 
+With `pause_on_companion_conflict=true`, an open segment also stops before duplicate companion steps or conflicting energy, stress, force, atom-order or cell-volume evidence. Check the companion path and native step in `pending_tail`. Correct the uncommitted record before resupplying the segment. The parser starts at the complete-frame watermark when the committed prefixes can be verified. A change without a verifiable prefix replays the affected segment and checks all prior complete frames. A change to already committed evidence requires the corresponding sealed suffix replacement or a separately rebuilt store. Use the same save cadence for CP2K cell and position files. [CP2K 2025.1 CELL](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/CELL.html)
+
+For a verified append to a sparse indexed velocity stream, `late_velocity_frames_updated` counts retroactive fills at existing steps whose stored physical times and atom order agree. These fills reuse committed position records. A changed time, existing velocity or changed frame ownership requires full verification of the affected segment before replacement.
+
 Use `export_window` to hand a contiguous uniform window to `md_analysis_interface`. The returned `interface_inputs` carries the verified frame interval, step increment and time origin. Supply the downstream atom selections and, if needed, independently mapped charges in the same atom order. The export rejects gaps and nonuniform cadence because the shared AIMD reader reconstructs time from a constant interval. Choose a uniform continuous window or use the native time-aware AIMD analysis for mixed cadence. The manifest pins the source files, native step references and exported EXTXYZ.
+
+For a campaign handoff, copy `input_sha256` to the downstream `md_analysis` description alongside the interface output, unchanged `paths` and `topology`, and the export manifest SHA-256 as `sampling_ref`. For a multi-replica handoff supply the union of the verified exports' path-to-hash maps. `sampling_weighting=uniform_saved_frame_grid` describes the producer window. Kinetics still requires its own marker-to-species mapping, activity assumptions and evidence for independent blocks or replicas.
 
 ```json mcp=md_analysis_aimd case=interface-window
 {
@@ -541,7 +615,11 @@ With `analyze`, use the equilibrated window and the ensemble actually run. The f
     "operation": "analyze", "store_path": "run.db",
     "options": {
       "ensemble": "NPT", "first_step": 0, "last_step": 2,
-      "kinetic_degrees_of_freedom": 3,
+      "dynamics_context": {
+        "evidence_ref": "fixture-input-md", "integrator": "velocity Verlet",
+        "thermostat": "CSVR", "barostat": "isotropic",
+        "constraint_dof_beyond_frozen": 0, "removed_com_dof": 0
+      },
       "target_pressure_gpa": 0.1, "pressure_tolerance_gpa": 0.005
     }
   }
@@ -549,6 +627,42 @@ With `analyze`, use the equilibrated window and the ensemble actually run. The f
 ```
 
 Velocity-derived temperature uses Cartesian lab-frame velocities and the declared DOF. Provide isotope mass overrides and account for constrained atoms and removed center-of-mass motion in the source velocities and DOF. For NVE, select reported kinetic energy or velocities as a consistent basis. For NVT or NPT, set `extended_energy_applicable` only when the reported extended conserved term matches the integrator and coupling terms. Known failed or ambiguous SCF frames break the statistics. Use `scf_policy="converged_only"` when convergence must be documented. Pressure targets require thermodynamic pressure evidence, and density uses total mass over the periodic cell volume. Effective sample size is conditional on the observed uniform cadence and selected window.
+
+Record the actual integrator, thermostat, barostat and input or log reference in `dynamics_context`. It is caller-supplied evidence. When both DOF reductions are given, kinetic DOF equals three times the unfrozen atom count minus the additional constraints and removed COM degrees. The atom velocities must already reflect those removals. Reported thermodynamic means describe the saved frames. Target comparisons require a complete uniform window. Check `energy_basis_counts` before interpreting a drift. When VASP XML electronic free energy without its PSTRESS volume term is joined to OSZICAR-only F, the analysis leaves the mixed mean and drift verdict unresolved. Inspect individual source windows for comparable quantities.
+
+Check `source_calculation_mode_counts` and `drift_applicability`. A window with known non-MD or mixed modes leaves the ensemble verdict unset. A changing cell leaves the fixed-cell NVE energy-drift verdict unset. For coupled or extended dynamics, confirm the actual conserved quantity against the input and engine documentation. [VASP MDALGO](https://vasp.at/wiki/MDALGO)
+
+```json mcp=md_analysis_aimd case=mixed-vasp-energy-health
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "analyze", "store_path": "mixed.db",
+    "options": {"ensemble": "NVE", "max_abs_drift_ev_per_atom_ps": 0.01}
+  }
+}
+```
+
+For a geometric surface concentration, specify two periodic `surface_cell_axes`. Each frame divides the selected near-surface count by the area spanned by those lattice vectors in Å². The observable is an areal number density for the declared selections and cutoff. For a slab with two interfaces, explicitly select the side or sides to interpret.
+
+```json mcp=md_analysis_aimd case=interfacial-areal-density
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "analyze", "store_path": "variable.db",
+    "options": {
+      "ensemble": "NPT", "target_pressure_gpa": 0.1, "pressure_tolerance_gpa": 0.005,
+      "observable": "interface_oxygen_per_angstrom2",
+      "correlation_lag_edges_fs": [1, 2, 3, 4], "max_correlation_interval_fs": 3,
+      "interface": {
+        "surface_atoms": [0], "oxygen_atoms": [1], "coordination_cutoff_angstrom": 4.5,
+        "surface_cell_axes": [0, 1]
+      }
+    }
+  }
+}
+```
+
+For irregular saves, inspect `sampling.physical_lag_correlation`. It reports a paired Pearson coefficient against observed time differences in each half-open lag bin. Pairs end at missing observables, rejected SCF frames, source gaps or the declared maximum interval. Each pair gets equal weight, so denser saves can contribute more. A bin with insufficient pairs or constant values has no coefficient. These bins do not imply an effective sample size or a recommended stride.
 
 Use `frozen_atoms` with zero-based indices when computing kinetic energy from the remaining atoms. The supplied DOF must fit the active atoms. Velocity-based NVE drift is fitted within contiguous blocks of the same velocity origin. Enable `pressure_tensor_statistics` for the six compression-positive components of minus the Cauchy stress, in GPa. Compare the observation count and `source_counts` with the analyzed frame count to identify missing tensor evidence and mixed sources.
 
@@ -700,6 +814,29 @@ Use `pair_event` with two zero-based atom indices, entry and exit distance thres
 }
 ```
 
+Pin `prior_event_selections` to earlier published selection manifests when another replica or restart window might replay the same source observations. Matching coordinate-artifact hashes, file frame ordinals and event geometry roles identify replay even when the path or global step changed. An excluded event window contributes no background frames. Geometrically similar events in distinct source artifacts remain eligible. Set `stratify_event_phase=true` for separate before, observation and after strata, subject to the joint spacing and frame budget. Establish independence separately before combining replica-level statistics. Use the returned duplicate count and selection omissions to audit the budget.
+
+```json mcp=md_analysis_aimd case=replayed-event-exclusion
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "interface-copy.db",
+    "options": {
+      "minimum_spacing_fs": 1, "per_stratum": 8, "include_event_background": true,
+      "stratify_event_phase": true,
+      "pair_event": {
+        "atoms": [0, 1], "enter_angstrom": 0.5, "leave_angstrom": 1,
+        "before_fs": 1, "after_fs": 1
+      }
+    },
+    "prior_event_selections": [{
+      "manifest_path": "baseline-events/manifest.json",
+      "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }]
+  }
+}
+```
+
 Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bond or persistent proton reassignment. Coadsorption measures both listed adsorbates against the same site. The hydrogen-bond filter uses the donor–acceptor distance and D–H–A angle in one periodic image arrangement. Transfer detection uses the declared interface oxygen and hydrogen sets. Supply a minimum time between events and inspect the before, entry, confirmation and selected source references.
 
 Use `interface_event_witnesses` when a primary event requires earlier confirmations of other kinds. Each witness shares the requested number of primary atoms, lies inside `lookback_fs`, and comes from the same contiguous observation block. The event carries each matched witness and its periodic images. Set `include_event_background=true` to place frames outside confirmed event windows in separate strata and share the same physical spacing and frame budget. The selected strata represent the sampling design. Their counts cannot estimate equilibrium populations. A causal interpretation requires separate evidence.
@@ -708,14 +845,15 @@ Use `interface_event_witnesses` when a primary event requires earlier confirmati
 
 `multicenter_binding` takes the mobile atom and at least two centers, or explicit donor–site `coordination_pairs` for several donor atoms. It confirms a return within the entry distance of every listed contact after an observation outside the exit threshold of at least one contact. To restrict it to rebinding after full dissociation, supply `dissociation` as an earlier witness. These are geometric criteria. Electronic evidence and connectivity analysis are needed for chemical bond assignments.
 
-For a read-only representative selection, set `frame_page` and pass the returned `evidence_sha256` as `expected_evidence_sha256` on the next page. Keep the options, seed and any feedback manifest pins fixed. The service reruns the selection and expands only the requested page. If source verification or the evidence pin fails, refresh the cache as needed and start at offset zero.
+Set `frame_page` and explicitly materialize the selection once in the AIMD store. After that, omit `execute` and `cache_selection`. Pass the returned `evidence_sha256` as `expected_evidence_sha256` for any ordinal offset, in any order or from a new MCP connection. Keep the options, seed and feedback manifest pins fixed. A `selection_cache=hit` verifies the sources and expands only the requested geometry page, with `candidate_rows_scanned=0`. Without a retained selection the read computes the same ordinals and reports `uncached`. The four most recently materialized selections are retained, with a 32 MiB payload budget each. To repair damaged selection rows, repeat the affected page with `cache_selection=true` and `execute=true`. A source change or new feedback receipt requires a fresh evidence pin. These pages represent the declared sampling design.
 
 ```json mcp=md_analysis_aimd case=representative-frame-page
 {
-  "project_root": "/absolute/project",
+  "project_root": "/absolute/project", "execute": true,
   "request": {
     "operation": "select", "store_path": "long.db",
     "options": {"first_step": 0, "last_step": 9999, "minimum_spacing_fs": 1, "per_stratum": 5},
+    "cache_selection": true,
     "frame_page": {"offset": 0, "limit": 2}
   }
 }
@@ -776,6 +914,22 @@ Use `displacement` for endpoint motion by element or declared molecule. Specify 
       "atoms": [1, 2], "molecules": {"water-fragment": [1, 2]},
       "mass_overrides_amu": {"1": 16, "2": 1},
       "surface_atoms": [0], "surface_cutoff_angstrom": 1.2
+    }
+  }
+}
+```
+
+For time-lag MSD, set `msd_lag_edges_fs` and inspect the observed lag and pair count in each half-open bin. The calculation gives equal weight to each eligible saved pair. Dense portions of an irregular trajectory can contribute more pairs. A moving reference defined by `drift_reference_atoms` subtracts their mass-weighted unwrapped translation from each active increment. The affine-corrected option uses fractional increments in the interval's midpoint lattice. Report the reference and affine convention with the result. This convention measures motion relative to the lattice, and diffusion estimates under a fluctuating cell depend on the unwrapping convention. Narrow the step window, maximum lag or atom selection if the history or pair budget is exceeded. [Bullerjahn et al., 2023](https://doi.org/10.1021/acs.jctc.3c00308)
+
+```json mcp=md_analysis_aimd case=variable-cell-lag-msd
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "displacement", "store_path": "variable.db",
+    "options": {
+      "coordinate_frame": "remove_cell_affine", "max_interval_fs": 3,
+      "max_displacement_angstrom": 2, "atoms": [1], "drift_reference_atoms": [0],
+      "msd_lag_edges_fs": [1, 2, 3, 4]
     }
   }
 }
@@ -880,6 +1034,26 @@ For a carry-forward operation, replace the previous manifest digest and list the
       "previous_manifest_path": "training-2/manifest.json",
       "previous_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "reuse_frame_ids": ["0000000000000000000000000000000000000000000000000000000000000000"]
+    }
+  }
+}
+```
+
+For a local correction batch, set `retry_only=true` and list the affected prior proposals in `feedback.retry_steps`. Accepted positions still act as temporal and environment anchors. With explicit spacing and without event or interface tracking, the SQLite candidate query seeks only the requested steps. Event and interface filters still read their window to establish the required history. Compare `candidate_rows_scanned` and verify the `retry_evidence`; a changed training receipt starts a new selection.
+
+```json mcp=md_analysis_aimd case=retry-only-selection
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "select", "store_path": "run.db", "cache_selection": true,
+    "options": {"minimum_spacing_fs": 1, "max_frames": 1, "retry_only": true},
+    "frame_page": {"limit": 1},
+    "feedback": {
+      "selection_manifest_path": "selected-2/manifest.json",
+      "selection_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "training_manifest_path": "withdrawn/manifest.json",
+      "training_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "split": "train", "retry_steps": [0]
     }
   }
 }
