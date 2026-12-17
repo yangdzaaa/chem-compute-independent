@@ -185,7 +185,7 @@ def bind_template(skill, tool, case, arguments):
             bound["dos_batch"].setdefault("near_fermi_ev", 0.25)
     if tool == "ml_train_evaluate_predictions" and case in {
         "candidate-explanation", "boosted-matrix", "boosted-replay",
-        "pareto-acquisition", "bayesian-acquisition",
+        "pareto-acquisition", "bayesian-acquisition", "supported-intervals",
     }:
         request = bound["request"]
         matrices = (request["candidate_explanation"].setdefault("feature_matrices", [])

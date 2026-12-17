@@ -40,7 +40,9 @@ def availability_catalog(tmp_path, monkeypatch):
 
 
 def test_availability_receipt_reports_supported_and_unregistered_families(availability_catalog):
-    receipt = local_mlip_availability({"families": ["mace", "nep", "deepmd"], "verify_weights": True})
+    receipt = local_mlip_availability(
+        {"families": ["mace", "nep", "deepmd", "nequip", "allegro"], "verify_weights": True}
+    )
     assert receipt["status"] == "ok"
     assert receipt["execution_site"] == "local"
     assert receipt["families"]["nep"]["weight_count"] == 1
