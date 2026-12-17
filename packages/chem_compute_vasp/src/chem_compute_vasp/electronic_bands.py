@@ -733,7 +733,7 @@ def batch(root, options, *, cache=None):
                     return json.dumps(data, allow_nan=False, separators=(",", ":"))
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
-            version = "analysis.v7"
+            version = "analysis_optics.v2" if item.get("kind") in {"optics", "bse"} else "analysis.v7"
             raw = (
                 cache.get([version, item["source_sha256"], recipe], compute)
                 if cache

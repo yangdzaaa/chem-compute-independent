@@ -24,12 +24,14 @@ FILES = {
     "coop": ["COOPCAR.lobster", "ICOOPLIST.lobster", "lobsterout"],
     "elf": ["ELFCAR"],
     "chgdiff": ["CHGDIFF"],
+    "spin_chgdiff": ["CHGDIFF"],
     "bader": ["ACF.dat"],
     "ddec": ["DDEC6_even_tempered_net_atomic_charges.xyz"],
     "locpot": ["LOCPOT"],
     "moments": ["OUTCAR"],
     "cohp": ["COHPCAR.lobster", "ICOHPLIST.lobster", "lobsterout"],
 }
+CHARGE_GRID_COMPONENTS = {"chgdiff", "spin_chgdiff"}
 
 
 def sampled_sites(source, sites):
@@ -128,6 +130,7 @@ def reduce_slab(path, source, coordinates):
     if reduced["component_counts"] != [1]:
         raise ValueError("scalar_grid_required")
     return {
+        "grid": list(shape),
         "profile": reduced["profile"].tolist(),
         "sites": reduced["sites"].tolist(),
         "lattice": structure.lattice.matrix.tolist(),
@@ -135,9 +138,37 @@ def reduce_slab(path, source, coordinates):
     }
 
 
-def slab(path, source, options, sites=None, *, cache=None, stamp=None):
+def local_potential_definition(parameters):
+    if parameters.get("LVHAR") is True and parameters.get("LVTOT") is not True:
+        return "ionic_hartree"
+    if parameters.get("LVTOT") is True and parameters.get("LVHAR") is not True:
+        return "total_local"
+    return None
+
+
+def vacuum_density_profile(path, source, stamp, digest, *, cache=None):
+    from chem_compute_vasp.electronic_field import open_grid, read_grid_header, reduce_grid
+
+    def read():
+        with open_grid(path) as stream:
+            structure, shape = read_grid_header(stream)
+            verify_grid_structure(structure, source)
+            reduced = reduce_grid([stream], shape)
+        unchanged([(path, stamp)])
+        return json.dumps([list(shape), (reduced["profile"] / structure.volume).tolist()], allow_nan=False)
+
+    key = ["vacuum_density.v1", digest, source["source_sha256"]]
+    result = json.loads(cache.get(key, read, count=False) if cache else read())
+    unchanged([(path, stamp)])
+    return result
+
+
+def slab(path, source, options, sites=None, *, cache=None, stamp=None, density=None):
     import numpy as np
 
+    params = source.get("output_parameters", {})
+    if params.get("LVHAR") is True and params.get("LVTOT") is True:
+        raise ValueError("conflicting_locpot_definition")
     coordinates, slots = sampled_sites(source, sites if options.get("local_potential") else None)
     if cache is None:
         reduced = reduce_slab(path, source, coordinates)
@@ -148,7 +179,7 @@ def slab(path, source, options, sites=None, *, cache=None, stamp=None):
             return json.dumps(result, allow_nan=False)
 
         reduced = json.loads(cache.get(
-            ["locpot_grid.v1", stamp[0].name, options["grid_sha256"], source["source_sha256"], coordinates],
+            ["locpot_grid.v2", stamp[0].name, options["grid_sha256"], source["source_sha256"], coordinates],
             compute, count=False,
         ))
     windows = options["windows"]
@@ -169,14 +200,26 @@ def slab(path, source, options, sites=None, *, cache=None, stamp=None):
     x = ((np.arange(len(profile)) / len(profile) - origin) * sign) % 1
     ions = ((np.asarray(reduced["ion_c"]) - origin) * sign) % 1
     clearances = {"lower": (float(ions.min()) - b) * height, "upper": (c - float(ions.max())) * height}
-    params = source.get("output_parameters", {})
     dipole = {name: params.get(name) for name in ("LDIPOL", "IDIPOL", "DIPOL")}
+    density_limit = options.get("vacuum_density_limit_e_per_angstrom3")
+    density_profile = None
+    if density_limit is not None:
+        if not math.isfinite(density_limit) or density_limit < 0:
+            raise ValueError("invalid_vacuum_density_limit")
+        density_reason = "vacuum_density_missing" if density is None else density.get("reason")
+        if not density_reason:
+            if density["grid"] != reduced["grid"]:
+                density_reason = "vacuum_density_grid_mismatch"
+            else:
+                density_profile = np.asarray(density["values"])
     values = {}
     details = {}
     for side, (lo, hi) in windows.items():
-        points = profile[(x >= lo) & (x < hi)]
+        mask = (x >= lo) & (x < hi)
+        points = profile[mask]
         span = None
         vacuum = None
+        density_max = None
         reason = None
         if surface and clearances[side] < surface["clearance_angstrom"] - 1e-8:
             reason = "surface_windows_overlap_or_too_close"
@@ -189,6 +232,12 @@ def slab(path, source, options, sites=None, *, cache=None, stamp=None):
             vacuum = float(points.mean())
             if span > options["max_range_ev"]:
                 reason = "nonflat_vacuum_window"
+        if density_profile is not None and mask.any():
+            density_max = float(np.abs(density_profile[mask]).max())
+        if reason is None and density_limit is not None:
+            reason = density_reason or (
+                "vacuum_charge_above_limit" if density_max is not None and density_max > density_limit else None
+            )
         details[side] = {
             "normal": (normal * sign * (1 if side == "upper" else -1)).tolist(),
             "origin_c": origin,
@@ -205,7 +254,13 @@ def slab(path, source, options, sites=None, *, cache=None, stamp=None):
             "plateau_flat": reason is None,
             "reason": reason,
             "dipole_correction": dipole,
+            "potential_definition": local_potential_definition(params),
         }
+        if density_limit is not None:
+            details[side]["density_check"] = {
+                "peak_abs_e_per_angstrom3": density_max, "limit_e_per_angstrom3": density_limit,
+                "source_sha256": density.get("sha256") if density else None,
+            }
         values["work_function." + side] = (
             vacuum - source["fermi_ev"] if reason is None else None
         )
@@ -367,6 +422,8 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
         raise ValueError("invalid_charge_spilling_evidence")
     record = result["list_record"]
     ids = result["sites_1based"]
+    if record and record.get("multiplicity", 1) != 1:
+        raise ValueError("aggregated_bond_multiplicity_requires_periodic_images")
     if (
         not record
         or record["translation"] is None
@@ -429,6 +486,7 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
         "indices": ids,
         "length_angstrom": float(length),
         "translation": record["translation"],
+        "multiplicity": record.get("multiplicity", 1),
         "spilling_percent": quality["spilling_by_occurrence_percent"],
         "charge_spilling_percent": charge_spilling,
         **({"_spectrum": result} if spec.get("spectra") else {}),
@@ -536,7 +594,7 @@ def bond_component(directory, component, before, context, stamps, cache):
         unchanged(stamps)
         return json.dumps(parsed, allow_nan=False)
 
-    parsed = json.loads(cache.get(["lobster_curves.v2", str(directory), component, before, labels], read))
+    parsed = json.loads(cache.get(["lobster_curves.v3", str(directory), component, before, labels], read))
     if "bond_labels" in spec:
         values, detail = bond_set(directory, source, spec, sites, component, parsed=parsed)
     else:
@@ -655,9 +713,7 @@ def check_static_evidence(root, directory, source, evidence, components, increme
         grids[name] = {"shape": list(shape), "components": count, "integral_e": integral, "sha256": digest}
         if path.name != name:
             grids[name]["file"] = path.name
-    potential = "ionic_hartree" if params["LVHAR"] is True else (
-        "total_local" if params["LVTOT"] is True else None
-    )
+    potential = local_potential_definition(params)
     # This returns consistency of the local evidence, not issuer authentication.
     unchanged(stamps)
     return {
@@ -752,6 +808,8 @@ def reduce_site_grid(path, src, coordinates, component, parts, policy, planar):
             fragment, grid = read_grid_header(stream)
             validate_fragment(structure, fragment, part["atoms"])
             if grid != shape:
+                if component == "spin_chgdiff":
+                    raise ValueError("spin_density_requires_exact_shape")
                 if policy == "periodic_fourier":
                     if path.suffix.lower() == ".gz" or any(p["file"].lower().endswith(".gz") for p in parts):
                         raise ValueError("compressed_grid_requires_exact_shape")
@@ -760,7 +818,8 @@ def reduce_site_grid(path, src, coordinates, component, parts, policy, planar):
             streams.append(stream)
         reduced = reduce_grid(
             streams, shape, coordinates,
-            difference=component == "chgdiff", elf=component == "elf", planar=planar,
+            difference=component in CHARGE_GRID_COMPONENTS, elf=component == "elf", planar=planar,
+            collinear_spin=component == "spin_chgdiff",
         )
     counts = reduced["component_counts"]
     if component == "elf" and counts != [1]:
@@ -774,6 +833,35 @@ def reduce_site_grid(path, src, coordinates, component, parts, policy, planar):
     return reduced
 
 
+def density_electron_balance(source, spec, combined_e, fragments):
+    tolerance = spec.get("density_source_tolerance_e")
+    if tolerance is None:
+        return None
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("positive_density_source_tolerance_required")
+    if not fragments:
+        raise ValueError("density_source_balance_requires_fragments")
+    expected = source.get("electrons")
+    if expected is None:
+        raise ValueError("combined_density_nelect_unavailable")
+    residual = combined_e - expected
+    if abs(residual) > tolerance:
+        raise ValueError("combined_density_nelect_mismatch")
+    for fragment in fragments:
+        declared = fragment.get("expected_electrons")
+        if declared is None or not math.isfinite(declared) or declared <= 0:
+            raise ValueError("fragment_nelect_required:" + fragment["file"])
+        delta = fragment["integral_e"] - declared
+        if abs(delta) > tolerance:
+            raise ValueError("fragment_density_nelect_mismatch:" + fragment["file"])
+        fragment["electron_residual_e"] = delta
+    return {
+        "combined_nelect_e": expected, "combined_integral_e": combined_e,
+        "combined_residual_e": residual, "tolerance_e": tolerance,
+        "fragment_reference": "declared", "combined_reference": "vasprun.xml.parameters.NELECT",
+    }
+
+
 def site_grid(path, src, sites, component, tolerance=None, spec=None, *, cache=None, digests=(), stamps=()):
     import numpy as np
 
@@ -783,7 +871,9 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None, *, cache=N
         raise ValueError("site_selection_required")
     parts = spec.get("density_parts", [])
     policy = spec.get("grid_policy", "exact")
-    planar = component == "chgdiff" and bool(dipole or spec.get("grid_profiles"))
+    if component == "spin_chgdiff" and src["method"]["ISPIN"] != 2:
+        raise ValueError("collinear_spin_required")
+    planar = component in CHARGE_GRID_COMPONENTS and bool(dipole or spec.get("grid_profiles"))
     coordinates, slots = sampled_sites(src, sites)
     if cache is None:
         reduced = reduce_site_grid(path, src, coordinates, component, parts, policy, planar)
@@ -793,8 +883,9 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None, *, cache=N
             unchanged(stamps)
             return json.dumps(raw, allow_nan=False)
 
+        fragment_mapping = [{k: part[k] for k in ("file", "atoms")} for part in parts]
         reduced = json.loads(cache.get(
-            ["site_grid.v1", component, digests, src["source_sha256"], coordinates, parts, policy, planar],
+            ["site_grid.v1", component, digests, src["source_sha256"], coordinates, fragment_mapping, policy, planar],
             compute, count=False,
         ))
     if reduced is None:
@@ -803,6 +894,22 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None, *, cache=N
     samples = np.asarray(reduced["sites"], dtype=float)
     meta = {"grid": shape, "sampling": "periodic trilinear site mean", "reader": "streaming"}
     extra_values = {}
+    if component == "spin_chgdiff":
+        fragments = [
+            dict(part, grid=shape, integral_e=charge, spin_integral_mu_b=spin)
+            for part, charge, spin in zip(parts, reduced["charge_means_e"][1:], reduced["input_means"][1:], strict=True)
+        ]
+        meta.update(
+            fragments=fragments, integral_mu_b=reduced["difference_integral"],
+            positive_mu_b=reduced["accumulation"], negative_mu_b=reduced["depletion"],
+            spin_convention="collinear_up_minus_down", derivation_verified=False,
+        )
+        balance = density_electron_balance(src, spec, reduced["charge_means_e"][0], fragments)
+        if balance is not None:
+            meta["source_electron_balance"] = balance
+        if planar:
+            meta["planar_average_mu_b_per_angstrom3"] = (np.asarray(reduced["profile"]) / reduced["volume"]).tolist()
+        samples /= reduced["volume"]
     if component == "chgdiff":
         integral = reduced["difference_integral"]
         neutral = None if tolerance is None else abs(integral) <= tolerance
@@ -815,6 +922,9 @@ def site_grid(path, src, sites, component, tolerance=None, spec=None, *, cache=N
             accumulation_e=reduced["accumulation"], depletion_e=reduced["depletion"],
             neutrality_tolerance_e=tolerance, neutral=neutral,
         )
+        balance = density_electron_balance(src, spec, reduced["input_means"][0], meta["fragments"])
+        if balance is not None:
+            meta["source_electron_balance"] = balance
         if planar:
             profile = np.asarray(reduced["profile"], dtype=float)
         if spec.get("grid_profiles"):
@@ -865,6 +975,9 @@ def resampled_site_grid(path, src, sites, component, tolerance, spec):
     meta = {"grid": list(data.shape), "sampling": "periodic trilinear site mean", "reader": "periodic_fourier"}
     extra_values = {}
     if component == "chgdiff":
+        balance = density_electron_balance(src, spec, float(obj.data["total"].mean()), fragments)
+        if balance is not None:
+            meta["source_electron_balance"] = balance
         meta.update(
             integral_e=float(data.mean()),
             derivation_verified=False,
@@ -912,7 +1025,7 @@ def component_result(directory, component, digests, context, stamps):
             values, details[component] = bond_set(directory, src, spec, sites, component)
         else:
             values, details[component] = bond(directory, src, spec, sites, component, strict=False)
-    elif component in ("elf", "chgdiff"):
+    elif component in ({"elf"} | CHARGE_GRID_COMPONENTS):
         values, details[component] = site_grid(
             path, src, sites, component, spec.get("neutrality_tolerance_e"), spec
         )
@@ -1080,6 +1193,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             "incremental": config.get("incremental", False),
             "energy": (
                 "study" in config or pairing or clean_run or "charge_tolerance_e" in config
+                or "density_source_tolerance_e" in config
                 or strict_static or has_static
             ),
             "survey": "dos" in quantities or bool(config.get("dos_windows")),
@@ -1136,6 +1250,8 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             register(prefix + "elf", "elf", "dimensionless")
         if "chgdiff" in components:
             register(prefix + "chgdiff", "chgdiff", "e/angstrom^3")
+        if "spin_chgdiff" in components:
+            register(prefix + "spin_chgdiff", "spin_chgdiff", "mu_B/angstrom^3")
         if "locpot" in components and config.get("local_potential"):
             register(prefix + "potential_minus_ef", "locpot", "eV")
     if "coop" in components:
@@ -1299,16 +1415,35 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     raise ValueError("outside_workdir")
                 if "static_evidence" in record["issues"]:
                     raise ValueError("static_evidence_unverified")
+                density = None
+                density_stamp = None
+                if component == "locpot" and "vacuum_density_limit_e_per_angstrom3" in config:
+                    filename = grid_filename(directory, "CHGCAR")
+                    try:
+                        density_hashes, density_stamps = hashes(
+                            directory, [filename], config.get("incremental", False), verified=verified_grids,
+                        )
+                        density_digest = density_hashes[filename]
+                        density_stamp = density_stamps[0]
+                        record["hashes"].update(density_hashes)
+                        if spec.get("sha256", {}).get(filename, density_digest).lower() != density_digest:
+                            raise ValueError("vacuum_density_digest_mismatch")
+                        density = {"sha256": density_digest}
+                    except (OSError, ValueError) as exc:
+                        reason = str(exc) if isinstance(exc, ValueError) else "vacuum_density_unreadable"
+                        density = {"reason": "vacuum_density_missing" if reason == "file_missing_or_oversized" else reason}
                 names = FILES[component]
-                if component == "chgdiff" and "density_parts" in spec:
+                if component in CHARGE_GRID_COMPONENTS and "density_parts" in spec:
                     from servers.electronic_survey import grid_names
 
                     names = grid_names(spec)
-                if component in {"locpot", "elf", "chgdiff"}:
+                if component in ({"locpot", "elf"} | CHARGE_GRID_COMPONENTS):
                     names = [grid_filename(directory, name) for name in names]
-                if component == "chgdiff" and "density_parts" in spec:
+                if component in CHARGE_GRID_COMPONENTS and "density_parts" in spec:
                     record["density_files"] = names
                 record.setdefault("component_files", {})[component] = names
+                if density is not None:
+                    record["component_files"][component] = [*names, filename]
                 before, stamps = hashes(
                     directory, names, config.get("incremental", False), verified=verified_grids
                 )
@@ -1323,7 +1458,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         raise ValueError("elf_write_unverified")
                     postprocess_runs = set()
                     for path, _ in stamps:
-                        derived = component in {"bader", "ddec", "cohp", "coop", "chgdiff"}
+                        derived = component in ({"bader", "ddec", "cohp", "coop"} | CHARGE_GRID_COMPONENTS)
                         if path.name.removesuffix(".gz") == "CHGCAR":
                             derived = False
                         partition_inputs = (
@@ -1342,19 +1477,20 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     if component in {"cohp", "coop"} and len(postprocess_runs) != 1:
                         raise ValueError("lobster_companion_run_mismatch")
                 inputs = {
-                    "locpot": ("windows", "max_range_ev", "surface", "local_potential"),
-                    "chgdiff": ("neutrality_tolerance_e", "grid_policy", "grid_profiles", "charge_dipole"),
+                    "locpot": ("windows", "max_range_ev", "surface", "local_potential", "vacuum_density_limit_e_per_angstrom3"),
+                    "chgdiff": ("neutrality_tolerance_e", "grid_policy", "grid_profiles", "charge_dipole", "density_source_tolerance_e"),
+                    "spin_chgdiff": ("grid_profiles", "density_source_tolerance_e"),
                     "bader": ("valence_e",),
                     "cohp": ("bond_label", "bond_labels"),
                     "coop": ("bond_label", "bond_labels"),
                 }.get(component, ())
-                params = config if component in ("locpot", "chgdiff") else spec
+                params = config if component == "locpot" or component in CHARGE_GRID_COMPONENTS else spec
                 subset = {k: params[k] for k in inputs if k in params}
                 if component == "chgdiff" and "charge_dipole" in subset:
                     subset["surface"] = config["surface"]
                 if component == "moments":
                     subset["outcar_sha256"] = before["OUTCAR"]
-                if component == "chgdiff" and "density_parts" in spec:
+                if component in CHARGE_GRID_COMPONENTS and "density_parts" in spec:
                     subset["density_parts"] = spec["density_parts"]
                 if component in ("cohp", "coop"):
                     if quantities & {component, "i" + component}:
@@ -1383,7 +1519,9 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                                 "method",
                                 "output_parameters",
                             )
-                        } | ({"atom_valence_e": src.get("atom_valence_e"), "atom_valence_issue": src.get("atom_valence_issue")} if component == "bader" else {}),
+                        }
+                        | ({"atom_valence_e": src.get("atom_valence_e"), "atom_valence_issue": src.get("atom_valence_issue")} if component == "bader" else {})
+                        | ({"electrons": src.get("electrons")} if "density_source_tolerance_e" in subset else {}),
                         sites,
                         subset,
                     ],
@@ -1397,20 +1535,32 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     before=before,
                     context=context,
                     stamps=stamps,
+                    density=density,
+                    density_stamp=density_stamp,
                 ):
                     if cache and component in {"cohp", "coop"}:
                         cache_activity.component_hit = False
                         return bond_component(directory, component, before, context, stamps, cache)
-                    if cache and component == "locpot":
+                    if component == "locpot" and (cache or density is not None):
                         cache_activity.component_hit = False
                         source_geometry, atom_sites, controls = json.loads(context)
                         controls["grid_sha256"] = next(iter(before.values()))
+                        density_profile = density
+                        if density and "sha256" in density:
+                            try:
+                                grid, profile = vacuum_density_profile(
+                                    density_stamp[0], source_geometry, density_stamp[1],
+                                    density["sha256"], cache=cache,
+                                )
+                                density_profile = dict(density, grid=grid, values=profile)
+                            except ValueError as exc:
+                                density_profile = dict(density, reason=str(exc))
                         values, platforms = slab(
                             stamps[0][0], source_geometry, controls, atom_sites,
-                            cache=cache, stamp=stamps[0],
+                            cache=cache, stamp=stamps[0], density=density_profile,
                         )
                         return json.dumps([values, {"platforms": platforms}], allow_nan=False)
-                    if cache and component in {"chgdiff", "elf"}:
+                    if cache and component in ({"elf"} | CHARGE_GRID_COMPONENTS):
                         cache_activity.component_hit = False
                         source_geometry, atom_sites, controls = json.loads(context)
                         values, field = site_grid(
@@ -1424,13 +1574,23 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         directory, component, tuple(before.items()), context, stamps
                     )
 
-                cache_version = "companion.v16" if component in {"bader", "cohp", "coop"} else "companion.v14"
+                cache_version = (
+                    "companion.v17" if component in {"cohp", "coop"} else
+                    "companion.v16" if component == "bader" else "companion.v14"
+                )
+                if component == "locpot":
+                    cache_version = "locpot_observation.v1"
+                cache_key = [cache_version, component, before, context]
+                if density is not None:
+                    cache_key.append({key: density.get(key) for key in ("sha256", "reason")})
                 values, extra = json.loads(
-                    cache.get([cache_version, component, before, context], compute)
+                    cache.get(cache_key, compute)
                     if cache
                     else compute()
                 )
                 unchanged(stamps)
+                if density_stamp is not None:
+                    unchanged([density_stamp])
                 unchanged(static_stamps)
                 hits += int(cache_activity.component_hit)
                 record.update(extra)
@@ -1444,11 +1604,21 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                             raise ValueError("incomplete_electron_accounting")
                         residual = extra["bader_total_e"] - src["electrons"]
                     else:
-                        expected = (
-                            spec["static_evidence"].get("ddec_expected_charge_e") if static else 0
-                        )
+                        expected = spec["static_evidence"].get("ddec_expected_charge_e") if static else None
+                        valences = src.get("atom_valence_e")
+                        electrons = src.get("electrons")
+                        charge_reference = "declared" if expected is not None else "assumed_neutral"
+                        if valences is not None and electrons is not None:
+                            measured_reference = math.fsum(valences) - electrons
+                            if expected is not None and abs(expected - measured_reference) > tolerance:
+                                raise ValueError("ddec_expected_charge_vasprun_mismatch")
+                            expected = measured_reference
+                            charge_reference = "vasprun.xml.atominfo_and_NELECT"
+                        elif expected is None and not static:
+                            expected = 0
                         if expected is None or not math.isfinite(expected):
                             raise ValueError("ddec_expected_charge_unverified")
+                        record["ddec_reference"] = {"expected_net_charge_e": expected, "source": charge_reference}
                         residual = extra["ddec_sum_e"] - expected
                     record[component + "_residual_e"] = residual
                     if abs(residual) > tolerance:
@@ -1540,7 +1710,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                         cells[feature] = dipole_reason
                 component = feature_source[feature]
                 feature_issue = audit[key].get(component, {}).get("feature_issues", {}).get(feature)
-                if component in {"bader", "ddec", "moments", "elf", "chgdiff", "locpot"} and not feature_issue:
+                if component in ({"bader", "ddec", "moments", "elf", "locpot"} | CHARGE_GRID_COMPONENTS) and not feature_issue:
                     feature_issue = audit[key].get("site_issues", {}).get(feature.rsplit(".", 1)[0])
                 if feature_issue:
                     cells[feature] = feature_issue

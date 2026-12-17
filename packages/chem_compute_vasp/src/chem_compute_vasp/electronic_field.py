@@ -4,7 +4,7 @@ import gzip
 import zlib
 from contextlib import contextmanager
 from itertools import chain, islice, product
-from math import prod
+from math import isfinite, prod
 
 from chem_compute_core.project_field import (
     MAX_HEADER_BYTES,
@@ -98,21 +98,49 @@ def grid_blocks(stream, shape):
 
 def component_headers(stream, shape):
     count = 0
+    imaginary_part = False
+    pending_metadata = False
+    saw_spinor_metadata = False
     while line := bounded_line(stream):
         if not line.strip():
             continue
         fields = line.split()
-        if fields[:2] == [b"augmentation", b"occupancies"]:
-            occupancies = int(fields[-1])
-            if occupancies < 0:
+        if fields[:2] == [b"augmentation", b"occupancies"] and not pending_metadata:
+            imaginary = fields[2:4] == [b"(imaginary", b"part)"]
+            if len(fields) != (6 if imaginary else 4):
+                raise ValueError("invalid_augmentation_count")
+            try:
+                ion, occupancies = map(int, fields[-2:])
+            except ValueError as exc:
+                raise ValueError("invalid_augmentation_count") from exc
+            if ion < 1 or occupancies < 0:
                 raise ValueError("invalid_augmentation_count")
             if occupancies:
                 read_scalar_block(stream, [occupancies, 1, 1])
+            imaginary_part |= imaginary
             continue
-        if tuple(map(int, fields)) != shape or count >= 3:
+        if imaginary_part and not pending_metadata and any(b"." in value for value in fields):
+            # Native noncollinear CHGCAR can place a numeric trailer between
+            # the imaginary PAW occupancies and the following mesh.
+            try:
+                values = [float(value.lower().replace(b"d", b"e")) for value in fields]
+            except ValueError as exc:
+                raise ValueError("invalid_spinor_grid_metadata") from exc
+            if not all(map(isfinite, values)):
+                raise ValueError("invalid_spinor_grid_metadata")
+            pending_metadata = saw_spinor_metadata = True
+            continue
+        try:
+            dimensions = tuple(map(int, fields))
+        except ValueError as exc:
+            raise ValueError("field_component_grid_shape_or_count_mismatch") from exc
+        if dimensions != shape or count >= 3:
             raise ValueError("field_component_grid_shape_or_count_mismatch")
         count += 1
+        imaginary_part = pending_metadata = False
         yield count
+    if pending_metadata or (saw_spinor_metadata and count != 3):
+        raise ValueError("incomplete_spinor_grid_metadata")
 
 
 def remaining_components(stream, shape):
@@ -195,7 +223,7 @@ def site_stencil(fractional, shape):
     return offsets[order], weights[order], np.repeat(np.arange(len(base)), 8)[order]
 
 
-def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False, planar=True):
+def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False, planar=True, collinear_spin=False):
     import numpy as np
 
     nx, ny, nz = shape
@@ -207,6 +235,13 @@ def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False, p
     sampled = np.zeros(len(fractional))
     totals = np.zeros(len(streams))
     positive = negative = difference_total = 0.0
+    if collinear_spin:
+        headers = [component_headers(stream, shape) for stream in streams]
+        charge_means = []
+        for stream, header in zip(streams, headers, strict=True):
+            charge_means.append(sum(float(block.sum(dtype=float)) for block in grid_blocks(stream, shape)) / prod(shape))
+            if next(header, None) != 1:
+                raise ValueError("collinear_spin_density_missing")
     for i, blocks in enumerate(
         zip(*(grid_blocks(stream, shape) for stream in streams), strict=True)
     ):
@@ -232,12 +267,20 @@ def reduce_grid(streams, shape, fractional=(), *, elf=False, difference=False, p
         if len(offsets):
             lo, hi = np.searchsorted(offsets, [start, start + len(values)])
             np.add.at(sampled, sites[lo:hi], weights[lo:hi] * values[offsets[lo:hi] - start])
+    if collinear_spin:
+        if any(next(header, None) is not None for header in headers):
+            raise ValueError("collinear_spin_density_required")
+        counts = [2] * len(streams)
+    else:
+        counts = [remaining_components(stream, shape) for stream in streams]
     metadata = {
         "profile": profile / plane_size if profile is not None else None,
         "sites": sampled,
-        "component_counts": [remaining_components(stream, shape) for stream in streams],
+        "component_counts": counts,
         "input_means": (totals / prod(shape)).tolist(),
     }
+    if collinear_spin:
+        metadata["charge_means_e"] = charge_means
     if difference:
         metadata.update(
             accumulation=float(positive / prod(shape)), depletion=float(negative / prod(shape)),

@@ -401,7 +401,10 @@ def doscar_observation(root, options, *, cache=None):
             unchanged(stamps)
             return json.dumps(table, allow_nan=False)
 
-        key = ["doscar.v3", path.name, source["source_sha256"].lower(), options.get("projection"), structure_ref]
+        key = [
+            "doscar.v4", path.name, source["source_sha256"].lower(), options.get("projection"),
+            structure_ref, bool(options.get("normalization_check")),
+        ]
         table = json.loads(cache.get(key, read) if cache else read())
         check = None
         if "compare_xml" in options:
@@ -415,6 +418,9 @@ def doscar_observation(root, options, *, cache=None):
         unchanged(stamps)
         axis = np.asarray(table.pop("energy_ev"))
         curves = table.pop("density_states_per_ev")
+        cell = table.pop("_cell_dos", None)
+        cumulative = table.pop("_cell_integrated_dos", None)
+        normalization = {}
         result = {}
         for spin, curve in curves.items():
             density = np.asarray(curve)
@@ -436,6 +442,21 @@ def doscar_observation(root, options, *, cache=None):
                 result[spin]["below_fermi_window_states"] = (
                     moments(axis, density, [lo, min(hi, 0)])[0] if lo < 0 else 0.0
                 ) if not magnetic and area is not None else None
+            if cumulative is not None and not magnetic:
+                channel = "scalar" if spin == "charge" else spin
+                total_states = moments(axis, np.asarray(cell[channel]), [lo, hi])[0] if cell else area
+                tabulated = None
+                if total_states is not None:
+                    lower, upper = np.interp([lo, hi], axis, cumulative[channel])
+                    tabulated = float(upper - lower)
+                normalization[spin] = {
+                    "selected_states": area,
+                    "total_states": total_states,
+                    "tabulated_total_delta_states": tabulated,
+                    "dos_minus_tabulated_states": total_states - tabulated if tabulated is not None else None,
+                    "selected_fraction_of_total": area / total_states if area is not None and total_states and total_states > 0 else None,
+                    "reason": "window_outside_grid" if total_states is None else None,
+                }
             if check is not None:
                 xml_spin = "unpolarized" if spin == "scalar" else spin
                 matches = [row for row in check_rows if row["spin"] == xml_spin and "density_states_per_ev" in row]
@@ -462,6 +483,12 @@ def doscar_observation(root, options, *, cache=None):
     }
     if options.get("curves"):
         output.update(energy_ev=axis.tolist(), density_states_per_ev=curves)
+    if cumulative is not None:
+        output["normalization_check"] = {
+            "unit": "states", "channels": normalization,
+            "scope": "selected_projection" if options.get("projection") else "cell",
+            "signed_components_have_no_total_dos_denominator": any(spin in curves for spin in ("mx", "my", "mz")),
+        }
     if check is not None:
         output["xml_comparison"] = check
         if any(channel["status"] == "unavailable" for channel in check["channels"].values()):

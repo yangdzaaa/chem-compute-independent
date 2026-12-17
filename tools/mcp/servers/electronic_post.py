@@ -254,6 +254,10 @@ def doscar_schema():
             },
             "near_fermi_ev": {"type": "number", "exclusiveMinimum": 0},
             "curves": {"type": "boolean"},
+            "normalization_check": {
+                "type": "boolean",
+                "description": "Compare selected and cell DOS integrals with the native cell integrated-DOS change.",
+            },
             "occupied": {
                 "type": "boolean",
                 "description": "Integrate the requested window below E_F as a zero-temperature spectral proxy.",
@@ -307,6 +311,15 @@ def dataset_schema():
         "axis_sign": {"type": "integer", "enum": [-1, 1]},
         "clearance_angstrom": {"type": "number", "exclusiveMinimum": 0},
     }, ["origin_c", "axis_sign", "clearance_angstrom"])
+    density_parts = {
+        "type": "array", "minItems": 2, "maxItems": 16,
+        "items": object_schema({
+            "file": {"type": "string", "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$"},
+            "expected_electrons": {"type": "number", "exclusiveMinimum": 0},
+            "atoms": {"type": "array", "uniqueItems": True, "minItems": 1, "items": {"type": "integer", "minimum": 1}},
+        }, ["file", "atoms"]),
+        "description": "Map frozen CHGCAR fragments to one-based atom indices in the combined structure.",
+    }
     files = object_schema(
         {
             "directory": {"type": "string"},
@@ -318,9 +331,7 @@ def dataset_schema():
             },
             "bond_label": {"type": "string"},
             "bond_labels": bond_labels,
-            "density_parts":{"type":"array","minItems":2,"maxItems":16,"items":object_schema({
-                "file":{"type":"string","pattern":"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$"},
-                "atoms":{"type":"array","uniqueItems":True,"minItems":1,"items":{"type":"integer","minimum":1}}},["file","atoms"]),"description":"Subtract mapped frozen CHGCAR fragments from CHGCAR in this directory. Atoms are one-based in the combined structure."},
+            "density_parts": density_parts,
             "context": object_schema(
                 {"material_id": identity, "facet": identity, "magnetic_state": identity},
                 ["material_id", "facet", "magnetic_state"],
@@ -337,6 +348,11 @@ def dataset_schema():
                         "minItems": 1,
                     },
                     "max_shift_angstrom": {"type": "number", "minimum": 0},
+                    "adsorbed_origin_shift_fractional": {
+                        "type": "array", "minItems": 3, "maxItems": 3,
+                        "items": {"type": "number", "minimum": -1, "maximum": 1},
+                        "description": "Fractional translation added to the adsorbed coordinates for atom mapping.",
+                    },
                     "clean_surface": {**surface, "description": "Explicit clean-side slab cut and direction, in the clean cell."},
                     "projection_frames": object_schema(
                         {"clean": axes, "adsorbed": axes}, ["clean", "adsorbed"]
@@ -356,6 +372,7 @@ def dataset_schema():
                     "valence_e": {"type": "array", "items": {"type": "number"}},
                     "bond_label": identity,
                     "bond_labels": bond_labels,
+                    "density_parts": density_parts,
                     "static_evidence": static_evidence,
                     "clean_task_id": identity,
                     "clean": source_schema(),
@@ -429,6 +446,7 @@ def dataset_schema():
                         "coop",
                         "elf",
                         "chgdiff",
+                        "spin_chgdiff",
                         "occupied",
                         "bands",
                     ],
@@ -482,6 +500,10 @@ def dataset_schema():
                 ["features"],
             ),
             "max_range_ev": {"type": "number", "minimum": 0},
+            "vacuum_density_limit_e_per_angstrom3": {
+                "type": "number", "minimum": 0,
+                "description": "Require the matching CHGCAR planar density under this limit in each LOCPOT vacuum window.",
+            },
             "spectra": object_schema(
                 {
                     "selection": object_schema(
@@ -520,6 +542,10 @@ def dataset_schema():
                 }
             ),
             "grid_policy": {"type": "string", "enum": ["exact", "periodic_fourier"]},
+            "density_source_tolerance_e": {
+                "type": "number", "exclusiveMinimum": 0,
+                "description": "Check the total CHGCAR against XML NELECT and every fragment against its declared expected_electrons.",
+            },
             "grid_profiles": {
                 "type": "boolean",
                 "description": "Include the exact planar charge difference profile in detailed sources.",
@@ -1891,6 +1917,18 @@ def read_lobster_population(workdir: Path, kind):
     orbital_count = sum("[" in h for h in headers)
     if orbital_count != sum(len(v) for v in (source.orb_res_cohp or {}).values()):
         raise ValueError("duplicate_or_unsupported_orbital_projection")
+    curve_endpoints = {}
+    orbital_conflicts = set()
+    n = 0
+    atom_pair = re.compile(r":\s*([A-Z][a-z]?\d+)(?:\[[^]]+\])?\s*->\s*([A-Z][a-z]?\d+)(?:\[[^]]+\])?\s*\(")
+    for header in headers:
+        match = atom_pair.search(header)
+        if "[" not in header:
+            n += 1
+            if match:
+                curve_endpoints[str(n)] = match.groups()
+        elif n and str(n) in curve_endpoints and (not match or match.groups() != curve_endpoints[str(n)]):
+            orbital_conflicts.add(str(n))
     energies = source.energies.tolist()
     if not 0 < len(energies) <= 10_000 or not all(map(math.isfinite, energies)):
         raise ValueError("cohp_energy_grid_invalid")
@@ -1910,15 +1948,17 @@ def read_lobster_population(workdir: Path, kind):
         list_digest = digest.hexdigest()
     with path.open("rb") as stream:
         curve_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return path, source, energies, listed, entries, list_digest, curve_digest
+    return path, source, energies, listed, entries, list_digest, curve_digest, curve_endpoints, orbital_conflicts
 
 
 def parse_lobster_cohp(workdir: Path, label: str, kind="cohp", *, population=None) -> JsonDict:
-    path, source, energies, listed, by_label, list_digest, curve_digest = (
+    path, source, energies, listed, by_label, list_digest, curve_digest, curve_endpoints, orbital_conflicts = (
         population if population is not None else read_lobster_population(workdir, kind)
     )
     if label not in source.cohp_data or source.cohp_data[label].get("COHP") is None:
         raise ValueError("bond_not_projected")
+    if label in orbital_conflicts:
+        raise ValueError("orbital_bond_header_endpoint_mismatch")
     bond = source.cohp_data[label]
     data = bond["COHP"]
     sites = [int(i) + 1 for i in bond.get("sites", [])]
@@ -1941,9 +1981,12 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp", *, population=Non
             or set(data) != set(entry["icohp"])
         ):
             raise ValueError("bond_list_mismatch")
+        if label in curve_endpoints and tuple(fields[1:3]) != curve_endpoints[label]:
+            raise ValueError("curve_list_bond_species_mismatch")
         record = {
             "endpoints": fields[1:3],
             "translation": list(entry["translation"]) if len(fields) >= 8 else None,
+            "multiplicity": 1 if len(fields) >= 8 else int(fields[5]),
             "source_sha256": list_digest,
             "same_run_verified": False,
         }
@@ -1970,6 +2013,7 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp", *, population=Non
         "energy_reference": "as_stored",
         "fermi_ev": float(source.efermi),
         "orbital_pairs": sorted((source.orb_res_cohp or {}).get(label, {})),
+        "curve_endpoints": list(curve_endpoints[label]) if label in curve_endpoints else None,
         "convention": "minus_cohp" if kind == "cohp" else "coop",
         "channels": channels,
         "sites_1based": sites,

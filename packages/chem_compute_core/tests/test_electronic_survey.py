@@ -314,6 +314,37 @@ def test_bond_window_skill_example_stdio(tmp_path):
         recovered = run(15)["dataset"]
         assert recovered["rows"][0]["metal.bader_net"] == pytest.approx(8.5)
         assert recovered["sources"]["1"]["bader"]["valence_source"] == "vasprun.xml.atominfo"
+        curve = tmp_path / "1" / "COHPCAR.lobster"
+        curve_payload = curve.read_text()
+        curve.write_text(curve_payload.replace("Fe1->", "Co1->"))
+        wrong_bond = run(16)["dataset"]
+        assert wrong_bond["sources"]["1"]["issues"]["cohp"] == "curve_list_bond_species_mismatch"
+        assert wrong_bond["rows"][0]["coop_window.unpolarized"] == pytest.approx(1)
+        curve.write_text(curve_payload)
+        assert run(17)["dataset"] == recovered
+        listed = tmp_path / "1" / "ICOHPLIST.lobster"
+        modern = listed.read_text()
+        listed.write_text("label atom1 atom2 distance value multiplicity\n1 Fe1 H2 3.4641 0 2\n")
+        legacy = run(18)["dataset"]
+        assert legacy["sources"]["1"]["issues"]["cohp"] == "aggregated_bond_multiplicity_requires_periodic_images"
+        listed.write_text(modern)
+        assert run(19)["dataset"] == recovered
+        config.update(components=["ddec"], charge_tolerance_e=0.01)
+        ddec = tmp_path / "1" / "DDEC6_even_tempered_net_atomic_charges.xyz"
+        ddec.write_text("2\ncharged DDEC\nFe 0 0 0 0.6\nH 2 2 2 0.4\n")
+        root.find(".//parameters/i[@name='NELECT']").text = "16"
+        revised = ET.tostring(root)
+        source.write_bytes(revised)
+        sample["source_sha256"] = hashlib.sha256(revised).hexdigest()
+        charged = run(20)["dataset"]
+        assert charged["rows"][0]["metal.ddec_net"] == pytest.approx(.6)
+        assert charged["sources"]["1"]["ddec_reference"] == {
+            "expected_net_charge_e": 1, "source": "vasprun.xml.atominfo_and_NELECT",
+        }
+        ddec.write_text("2\nneutral mismatch\nFe 0 0 0 0.6\nH 2 2 2 -0.6\n")
+        assert run(21)["dataset"]["sources"]["1"]["issues"]["ddec"] == "charge_partition_residual_exceeded"
+        ddec.write_text("2\ncharged DDEC\nFe 0 0 0 0.6\nH 2 2 2 0.4\n")
+        assert run(22)["dataset"] == charged
     finally:
         server.kill()
         server.wait()
@@ -404,6 +435,24 @@ def test_grid_slice_skill_example_stdio(tmp_path):
         assert revised["work_function_ev"] == 2.5 and revised["disk_hits"] == 1
         args["observation"]["axis"] = "a"
         assert run(12)["reason"] == "work_function_requires_c_axis_window_and_fermi"
+        opts = args["observation"]
+        for old in ("vacuum_fraction", "fermi_ev"):
+            opts.pop(old)
+        aug = "\naugmentation occupancies   1 2\n0.1 0.2\naugmentation occupancies (imaginary part)   1 2\n0.2 -0.1\n"
+        trailer = "0.0E+00 0.0E+00 2.0E+00 0.0E+00\n"
+        data = header + " ".join(map(str, charge.ravel(order="F"))) + aug
+        for part in (spin, -spin, spin / 2):
+            data += trailer + "3 4 2\n" + " ".join(map(str, part.ravel(order="F"))) + aug
+        payload = gzip.compress(data.encode(), mtime=0)
+        opts.update(component="diff_y", axis="b")
+        write(payload)
+        magnetization = run(13)
+        assert magnetization["component_count"] == 4
+        assert np.allclose(magnetization["planar_average"], -spin.mean(axis=(0, 2)) / volume)
+        write(gzip.compress((data + trailer).encode(), mtime=0))
+        assert run(14)["reason"] == "incomplete_spinor_grid_metadata"
+        write(payload)
+        assert run(15) == dict(magnetization, disk_hits=1)
     finally:
         server.kill()
         server.wait()
@@ -966,6 +1015,78 @@ def test_locpot_reduction_survives_window_revision(tmp_path, monkeypatch):
     assert len(calls) == 3
 
 
+def test_charge_checked_vacuum_skill_stdio(tmp_path):
+    import gzip
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = joined_inputs(tmp_path)
+    cfg = args["dataset"]
+    cfg.pop("study")
+    cfg.update(skill_example(
+        "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="charge_checked_vacuum",
+    )["dataset"], local_potential=True)
+    args["dos_batch"]["samples"] = args["dos_batch"]["samples"][:1]
+    args["dos_batch"]["persistent_cache"] = True
+    cfg["files"] = {"1": cfg["files"]["1"]}
+    path = tmp_path / "1" / "CHGCAR.gz"
+    header = (tmp_path / "1.pos").read_text()
+    # The last two native planes sit in the lower window after the .75 cut.
+    data = header + "\n1 1 12\n0 0 0 0 0 0 0 0 0 0 0.032 0.032\n"
+    payload = gzip.compress(data.encode(), mtime=0)
+    path.write_bytes(payload)
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    server = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        assert "vacuum_density_limit_e_per_angstrom3" in schema["properties"]["dataset"]["properties"]
+
+        def run(i):
+            res = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, i)["result"]["dataset"]
+            return res["rows"][0], res["sources"]["1"]
+
+        values, source = run(4)
+        assert values["work_function.lower"] is None
+        assert values["work_function.upper"] == pytest.approx(5)
+        assert source["vacuum_issues"] == {"lower": "vacuum_charge_above_limit"}
+        check = source["platforms"]["lower"]["density_check"]
+        assert check["peak_abs_e_per_angstrom3"] == pytest.approx(.032 / 64)
+        assert check["source_sha256"] == hashlib.sha256(payload).hexdigest()
+        path.unlink()
+        missing, bad = run(5)
+        assert bad["vacuum_issues"]["upper"] == "vacuum_density_missing"
+        assert missing["metal.potential_minus_ef"] == values["metal.potential_minus_ef"]
+        path.write_bytes(gzip.compress((header + "\n1 1 2\n0 0\n").encode()))
+        assert run(6)[1]["vacuum_issues"]["upper"] == "vacuum_density_grid_mismatch"
+        path.write_bytes(payload[:-5])
+        assert run(7)[1]["vacuum_issues"]["upper"] == "compressed_grid_corrupt_or_truncated"
+        path.write_bytes(payload)
+        assert run(8) == (values, source)
+        sample = args["dos_batch"]["samples"][0]
+        xml = tmp_path / sample["path"]
+        original = xml.read_bytes()
+        conflict = original.replace(
+            b"</parameters>",
+            b'<i name="LVHAR" type="logical">T</i><i name="LVTOT" type="logical">T</i></parameters>',
+        )
+        xml.write_bytes(conflict)
+        sample["source_sha256"] = hashlib.sha256(conflict).hexdigest()
+        assert run(9)[1]["issues"]["locpot"] == "conflicting_locpot_definition"
+        xml.write_bytes(original)
+        sample["source_sha256"] = hashlib.sha256(original).hexdigest()
+        assert run(10) == (values, source)
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_manifest_disappearance_after_layout(tmp_path, monkeypatch):
     import hashlib
     import json
@@ -1040,6 +1161,93 @@ def test_fragments(tmp_path):
     assert (
         render(args)["dataset"]["sources"]["2"]["issues"]["chgdiff"] == "fragment_position_mismatch"
     )
+
+
+def test_fragment_electron_balance_skill_stdio(tmp_path):
+    import hashlib
+    from xml.etree import ElementTree as ET
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = density_inputs(tmp_path)
+    cfg = args["dataset"]
+    cfg.update(skill_example(
+        "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="fragment_electron_balance",
+    )["dataset"])
+    cfg.pop("study", None)
+    args["dos_batch"]["samples"] = args["dos_batch"]["samples"][:1]
+    args["dos_batch"]["persistent_cache"] = True
+    cfg["files"] = {"1": cfg["files"]["1"]}
+    parts = cfg["files"]["1"]["density_parts"]
+    parts[0]["expected_electrons"], parts[1]["expected_electrons"] = 8, 1
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    proc = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(proc)
+        assert "electronic-post" in call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(proc, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        assert "density_source_tolerance_e" in schema["properties"]["dataset"]["properties"]
+
+        def run(i):
+            result = call_mcp_tool(proc, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, i)["result"]["dataset"]
+            return result["sources"]["1"], result["rows"][0]["metal.chgdiff"]
+
+        good, value = run(4)
+        assert good["chgdiff"]["source_electron_balance"]["combined_nelect_e"] == 9
+        assert [part["electron_residual_e"] for part in good["chgdiff"]["fragments"]] == [0, 0]
+        assert value == pytest.approx(1 / 64)
+        directory = tmp_path / "1"
+        slab, adsorbate = directory / "slab", directory / "hydrogen"
+        original = [slab.read_text(), adsorbate.read_text()]
+        slab.write_text(original[0].removesuffix("8\n") + "7\n")
+        adsorbate.write_text(original[1].rsplit("\n", 2)[0] + "\n2 2 2 2 2 2 2 2\n")
+        wrong, missing = run(5)
+        assert wrong["issues"]["chgdiff"] == "fragment_density_nelect_mismatch:slab"
+        assert missing is None
+        slab.write_text(original[0])
+        adsorbate.write_text(original[1])
+        assert run(6) == (good, value)
+        cfg.update(skill_example(
+            "chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="collinear_spin_density",
+        )["dataset"])
+        sample = args["dos_batch"]["samples"][0]
+        path = tmp_path / sample["path"]
+        xml = ET.fromstring(path.read_bytes())
+        xml.find(".//parameters/i[@name='ISPIN']").text = "2"
+        for section in xml.findall(".//dos/total/array/set") + xml.findall(".//dos/partial/array/set/set"):
+            channel = ET.fromstring(ET.tostring(section[0]))
+            channel.set("comment", "spin 2")
+            section.append(channel)
+        raw = ET.tostring(xml)
+        path.write_bytes(raw)
+        sample["source_sha256"] = hashlib.sha256(raw).hexdigest()
+        slab_total = original[0].replace("1 1 1\n8\n", "2 2 2\n8 8 8 8 8 8 8 8\n")
+        slab.write_text(slab_total + "\n2 2 2\n1 1 1 1 1 1 1 1\n")
+        adsorbate.write_text(original[1] + "\n2 2 2\n0 0 0 0 0 0 0 0\n")
+        combined = directory / "CHGCAR"
+        combined_total = combined.read_text()
+        combined_spin = combined_total + "\n2 2 2\n3 1 3 1 3 1 3 1\n"
+        combined.write_text(combined_spin)
+        observed, observed_charge = run(7)
+        assert observed_charge == pytest.approx(1 / 64)
+        assert observed["chgdiff"]["integral_e"] == 0
+        spin = observed["spin_chgdiff"]
+        assert spin["integral_mu_b"] == 1
+        assert spin["planar_average_mu_b_per_angstrom3"] == pytest.approx([1 / 64, 1 / 64])
+        assert spin["source_electron_balance"]["combined_integral_e"] == 9
+        adsorbate.write_text(original[1])
+        partial, retained = run(8)
+        assert partial["issues"]["spin_chgdiff"] == "collinear_spin_density_missing"
+        assert retained == observed_charge
+        adsorbate.write_text(original[1] + "\n2 2 2\n0 0 0 0 0 0 0 0\n")
+        assert run(9) == (observed, observed_charge)
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 def test_zero_and_recovery(tmp_path):
