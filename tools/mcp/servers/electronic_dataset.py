@@ -1133,10 +1133,10 @@ def read_shard_manifest(root, reference, shard, schema):
         unchanged([(path, stamp)])
     except OSError as exc:
         raise ValueError("observation_shard_manifest_unreadable") from exc
-    return samples, layout
+    return samples, layout, (path, stamp)
 
 
-def observation_shard(root, batch, config, shard, *, cache=None, layout=None):
+def observation_shard(root, batch, config, shard, *, cache=None, layout=None, manifest_stamp=None):
     """Limit source evaluation to one slice of the ordered request."""
     samples = batch["samples"]
     index, size = shard["index"], shard["size"]
@@ -1158,6 +1158,11 @@ def observation_shard(root, batch, config, shard, *, cache=None, layout=None):
     if "samples" in page and set(page["samples"]).difference(keys):
         raise ValueError("observation_page_samples_outside_shard")
     result = material_dataset(root, dict(batch, samples=selected), config, cache=cache)
+    if manifest_stamp is not None:
+        try:
+            unchanged([manifest_stamp])
+        except (OSError, ValueError) as exc:
+            raise ValueError("observation_shard_manifest_changed_during_read") from exc
     result["observation_shard"] = {
         "index": index, "size": size, "total_samples": len(samples),
         "samples": [sample["id"] for sample in selected],

@@ -1607,13 +1607,13 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
             batch_options = arguments["dos_batch"]
             config = arguments.get("dataset")
             shard = (config or {}).get("observation_page", {}).get("shard")
-            layout = None
+            layout = manifest_stamp = None
             if "sample_manifest" in batch_options:
                 if shard is None or "samples" in batch_options:
                     raise ValueError("sample_manifest_requires_observation_shard")
                 from servers.electronic_dataset import read_shard_manifest
 
-                samples, layout = read_shard_manifest(
+                samples, layout, manifest_stamp = read_shard_manifest(
                     workdir, batch_options["sample_manifest"], shard, dos_schema()["properties"]["samples"],
                 )
                 batch_options = dict(batch_options, samples=samples)
@@ -1625,7 +1625,10 @@ def sumo_band_dos_render(arguments: JsonDict, *, handoff=False, prepare_inputs=F
                 from servers.electronic_dataset import material_dataset, observation_shard
 
                 if shard is not None:
-                    return observation_shard(workdir, batch_options, config, shard, cache=cache, layout=layout)
+                    return observation_shard(
+                        workdir, batch_options, config, shard, cache=cache,
+                        layout=layout, manifest_stamp=manifest_stamp,
+                    )
                 return material_dataset(
                     workdir, batch_options, config, cache=cache,
                 )

@@ -262,6 +262,20 @@ ElectronicCache().get(["interrupted"], interrupted)
     entry.write_text('{"json":')
     assert cache.get(["interrupted"], lambda: value) == value
     assert cache.get(["interrupted"], lambda: pytest.fail("valid entry was recomputed")) == value
+    payload = entry.read_bytes()
+    stat = entry.stat()
+    entry.write_bytes(payload.replace(b"recovered", b"incorrect"))
+    os.utime(entry, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert entry.stat().st_size == stat.st_size
+    writes = []
+
+    def recover():
+        writes.append(value)
+        return value
+
+    assert cache.get(["interrupted"], recover) == value
+    assert writes == [value]
+    assert cache.get(["interrupted"], lambda: pytest.fail("valid entry was recomputed")) == value
 
 
 def test_nonuniform_cross_fermi():

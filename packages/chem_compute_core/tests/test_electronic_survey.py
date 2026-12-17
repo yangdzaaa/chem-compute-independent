@@ -1112,6 +1112,18 @@ def test_manifest_disappearance_after_layout(tmp_path, monkeypatch):
     monkeypatch.setattr(dataset, "manifest_layout", before)
     manifest.write_bytes(original)
     assert dataset.read_shard_manifest(tmp_path, reference, shard, schema)[0][0]["id"] == "first"
+    samples, layout, stamp = dataset.read_shard_manifest(tmp_path, reference, shard, schema)
+
+    def invalidate(*args, **kwargs):
+        manifest.write_bytes(original[:-1])
+        return {"status": "ok"}
+
+    monkeypatch.setattr(dataset, "material_dataset", invalidate)
+    with pytest.raises(ValueError, match="observation_shard_manifest_changed_during_read"):
+        dataset.observation_shard(
+            tmp_path, {"samples": samples}, {"observation_page": {}, "files": {}},
+            shard, layout=layout, manifest_stamp=stamp,
+        )
 
 
 def test_fragment_name_isolation(tmp_path):

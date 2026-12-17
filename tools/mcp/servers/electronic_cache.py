@@ -3,8 +3,35 @@
 import hashlib
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
+from stat import S_ISLNK, S_ISREG
 from threading import Lock
+
+
+def cache_file_version(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@lru_cache(maxsize=128)
+def read_small_cache(path, digest, version):
+    return read_cache_file(path, digest, version)
+
+
+def read_cache_file(path, digest, version):
+    try:
+        with path.open("rb") as stream:
+            if cache_file_version(os.fstat(stream.fileno())) != version:
+                return None
+            record = json.load(stream)
+            if cache_file_version(os.fstat(stream.fileno())) != version:
+                return None
+        raw = record["json"]
+        if record["key"] == digest and record["sha256"] == hashlib.sha256(raw.encode()).hexdigest():
+            return raw
+    except (AttributeError, FileNotFoundError, KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return None
 
 
 class ElectronicCache:
@@ -79,20 +106,17 @@ class ElectronicCache:
             return json.loads(source), [row for digest, _ in entries for row in merged[digest]]
 
     def read(self, path, digest, *, count=True):
-        if path.is_symlink():
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        if S_ISLNK(st.st_mode):
             raise ValueError("invalid_cache_file")
-        if path.is_file():
-            try:
-                record = json.loads(path.read_bytes())
-                raw = record["json"]
-                if (
-                    record["key"] == digest
-                    and record["sha256"] == hashlib.sha256(raw.encode()).hexdigest()
-                ):
-                    if count:
-                        with self._counter_lock:
-                            self.hits += 1
-                    return raw
-            except (AttributeError, FileNotFoundError, KeyError, TypeError, ValueError):
-                pass
-        return None
+        if not S_ISREG(st.st_mode):
+            return None
+        reader = read_small_cache if st.st_size <= 65536 else read_cache_file
+        raw = reader(path, digest, cache_file_version(st))
+        if raw is not None and count:
+            with self._counter_lock:
+                self.hits += 1
+        return raw

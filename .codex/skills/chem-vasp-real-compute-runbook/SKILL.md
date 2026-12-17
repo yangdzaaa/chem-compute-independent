@@ -644,6 +644,8 @@ JSON pages return typed `records`, including numeric values and an explicit null
 
 Unchanged local manifests reuse their validated layout for the same shard size. If the manifest disappears during paging, restore the intended file, use its current SHA-256 and retry the shard. Reuse the previous layout digest only for the same ordered candidate IDs and paths.
 
+Persistent reads reuse small observation cache entries while their file revisions are unchanged. If the local sample manifest changes during a shard evaluation, request that shard again with the current manifest digest to publish an observation page.
+
 Use `dos_window_diagnostics` for the portions below and around the Fermi level inside each requested window. Vacuum-aligned samples can have different clipped integration limits, recorded for each side. Decimation sensitivity measures dependence on the tabulated knots. Test grid convergence with independent calculations at different resolutions.
 
 For restructured slabs, set `pair.mapping_analysis` with an ambiguity tolerance and a neighbor cutoff in Å. The result reports alternative complete bijections within the declared displacement envelope, periodic coordination, elements and layer heights in each slab's native surface frame. If plausible mappings change the selected atom set, the affected site deltas have an explicit ambiguity reason. To recover a site-level comparison, verify the correspondence or select a complete invariant group of equivalent atoms.
