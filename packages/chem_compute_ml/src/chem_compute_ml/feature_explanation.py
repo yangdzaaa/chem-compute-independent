@@ -1,10 +1,13 @@
 """Explain a grouped tree regression in one explicitly chosen evaluation scope."""
 
+import json
+import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from heapq import nsmallest
 from importlib.metadata import PackageNotFoundError, version
 from math import fsum
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -57,11 +60,14 @@ _VIEW_FIELDS = {
     "export_format",
     "show_cache_status",
     "cache_policy",
+    "cache_scope",
     "expected_analysis_sha256",
     "expected_page_sha256",
     "max_output_bytes",
     "candidate_offset",
     "candidate_limit",
+    "local_offset",
+    "local_limit",
     "include_ranking_boundary_members",
     "group_error_offset",
     "group_error_limit",
@@ -137,6 +143,8 @@ class FeatureExplanation(_Record):
         default_factory=list, max_length=64,
         description="Samples in the evaluation scope. Native booster replay checks at most 32.",
     )
+    local_offset: int = Field(default=0, ge=0, le=64)
+    local_limit: int = Field(default=32, ge=1, le=64)
     local_attribution: Literal["tree_path", "tree_shap", "native_tree_shap"] = "tree_path"
     tree_shap_background: Literal["tree_path_dependent", "training_interventional"] = Field(
         default="tree_path_dependent",
@@ -186,6 +194,13 @@ class FeatureExplanation(_Record):
     cache_policy: Literal["use", "refresh", "bypass", "discard"] = Field(
         default="use",
         description="Discard evicts this analysis and computes the requested result without retaining it.",
+    )
+    cache_scope: Literal["process", "cross_process"] = Field(
+        default="process",
+        description=(
+            "Process keeps the bounded in-memory cache. Cross_process stores the immutable "
+            "analysis under CHEM_COMPUTE_EVIDENCE_ROOT with an atomic file and lock."
+        ),
     )
     show_cache_status: bool = False
     expected_analysis_sha256: str | None = Field(
@@ -251,6 +266,59 @@ class FeatureExplanation(_Record):
 _CACHE = FeatureExplanationCache()
 
 
+class _CrossProcessExplanationCache:
+    """Small evidence-root cache for immutable analysis results.
+
+    Entries are keyed by the analysis digest and written atomically while a
+    process-shared advisory lock is held. Pages remain projections of the
+    cached analysis and are checked by the caller's page digest.
+    """
+
+    _MAX_BYTES = 8 * 1024 * 1024
+
+    def __init__(self, evidence_root):
+        if not evidence_root:
+            raise ValueError("cross_process_cache_requires_evidence_root")
+        self._directory = Path(evidence_root) / ".chem-ml-feature-explanations"
+        self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._lock_path = self._directory / ".lock"
+
+    def resolve(self, key, compute, policy):
+        import fcntl
+
+        if policy == "bypass":
+            result = compute()
+            return result, digest(result), "bypassed"
+        path = self._directory / f"{key}.json"
+        with self._lock_path.open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            if policy in {"refresh", "discard"}:
+                path.unlink(missing_ok=True)
+            if policy == "use" and path.is_file():
+                try:
+                    payload = path.read_bytes()
+                    if len(payload) > self._MAX_BYTES:
+                        raise ValueError("cached_feature_explanation_too_large")
+                    result = json.loads(payload)
+                    if not isinstance(result, dict):
+                        raise ValueError("cached_feature_explanation_invalid_shape")
+                    return result, digest(result), "cross_process_hit"
+                except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                    path.unlink(missing_ok=True)
+            result = compute()
+            payload = json.dumps(result, allow_nan=False, separators=(",", ":")).encode()
+            if len(payload) > self._MAX_BYTES:
+                return result, digest(result), "result_too_large"
+            temporary = path.with_suffix(f".{os.getpid()}.tmp")
+            try:
+                temporary.write_bytes(payload)
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return result, digest(result), "cross_process_miss"
+
+
 @dataclass
 class Effect:
     indices: object
@@ -293,7 +361,12 @@ def explain_grouped_regression(raw, *, cache=None):
     analysis_request_sha = digest(
         {key: value for key, value in serialized.items() if key not in _VIEW_FIELDS}
     )
-    cache = _CACHE if cache is None else cache
+    if cache is None:
+        cache = (
+            _CrossProcessExplanationCache(os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT"))
+            if request.cache_scope == "cross_process"
+            else _CACHE
+        )
     key = digest([_METHOD, _REVISION, runtime, analysis_request_sha])
     result, analysis_sha, cache_status = cache.resolve(
         key, lambda: _analyse(request, runtime, analysis_request_sha), request.cache_policy

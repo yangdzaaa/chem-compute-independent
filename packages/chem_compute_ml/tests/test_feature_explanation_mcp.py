@@ -411,6 +411,100 @@ def test_multi_model_matrix_artifacts_keep_electronic_contract(tmp_path, monkeyp
         assert multi["excluded_candidates"] == 2
 
 
+def test_cross_process_explanation_cache_reuses_and_recovers(tmp_path, monkeypatch):
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_feature_explanation import regression
+
+    tool = "ml_train_evaluate_predictions"
+    base = regression(explicit=False)
+    base.update(folds=2, export_model=True, trees=8)
+    example = skill_example("chem-ml-real-compute-runbook", tool, case="tree-shap")
+    candidates = [
+        dict(sample_id=f"cache-candidate-{i}", values=[float(i) / 2, -float(i) / 2, 0.1, 1.0])
+        for i in range(2)
+    ]
+    environment = dict(
+        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path),
+        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+    )
+
+    def start():
+        server = start_mcp_server("compute", env_overrides=environment)
+        initialize_mcp(server)
+        sequence = count(2)
+
+        def call(request):
+            return call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                dict(
+                    server="ml-train", tool=tool,
+                    arguments=dict(project_root=str(tmp_path), request=request),
+                ),
+                next(sequence),
+            )
+
+        return server, call
+
+    server, call = start()
+    try:
+        schema = call_mcp_tool(
+            server, "chem_compute_list_tools",
+            dict(server="ml-train", tool=tool, detail="full"), 1,
+        )
+        assert "cache_scope" in str(schema["tools"][0]["inputSchema"])
+        fit = call(base)["result"]["receipt"]
+        request = dict(
+            example["request"],
+            regression=base,
+            regression_receipt=fit,
+            expected_regression_receipt_sha256=digest(fit),
+            expected_artifact_sha256=fit["artifact_sha256"],
+            scope="training",
+            replay_model=True,
+            local_sample_ids=[],
+            local_attribution="tree_path",
+            permutation_repeats=0,
+            ablate=False,
+            bootstrap_repeats=0,
+            cache_scope="cross_process",
+            show_cache_status=True,
+            candidate_limit=2,
+            candidate_explanation=dict(candidates=candidates),
+        )
+        first = call(request)["result"]
+        assert first["status"] == "ok", first
+        assert first["receipt"]["cache_status"] == "cross_process_miss"
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+    server, call = start()
+    try:
+        second = call(request)["result"]
+        assert second["status"] == "ok", second
+        assert second["receipt"]["cache_status"] == "cross_process_hit"
+        cache_entries = list((tmp_path / ".chem-ml-feature-explanations").glob("*.json"))
+        assert len(cache_entries) == 1
+        cache_entries[0].write_text("{broken", encoding="utf-8")
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+    server, call = start()
+    try:
+        recovered = call(request)["result"]
+        assert recovered["status"] == "ok", recovered
+        assert recovered["receipt"]["cache_status"] == "cross_process_miss"
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+
 @pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
 def test_tuned_native_shap_interactions_from_source_stdio(family, tmp_path, monkeypatch):
     pytest.importorskip(family, exc_type=ImportError)
