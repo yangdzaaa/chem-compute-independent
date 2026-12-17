@@ -160,6 +160,7 @@ def test_isotope_evidence_must_match_across_both_irc_directions(application, eng
     reverse.write_text(original.replace("2.014", "1.008"))
     failed = service.execute(args)["result"]
     assert failed["conformers"][-1]["reason"] == "mapped_isotope_masses_mismatch"
+    assert failed["conformers"][-1]["irc"]["failed_source"]["role"] == "reverse"
     assert failed["reactions"][0]["status"] == "blocked"
     reverse.write_text(original[len(masses) :])
     missing = service.execute(args)["result"]
@@ -275,6 +276,7 @@ def test_composite_barrier(application, engine):
             else:
                 text = (
                     text.split("THE OPTIMIZATION")[0]
+                    + f"MP2 TOTAL ENERGY: {value} Eh\n"
                     + f"FINAL SINGLE POINT ENERGY {value}\n****ORCA TERMINATED NORMALLY****\n"
                 )
             name = "sp-" + conf["path"]

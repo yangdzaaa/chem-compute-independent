@@ -37,6 +37,7 @@ class Energy(_Input):
     method: str
     basis: str
     environment: str
+    solvation_model: str | None = None
     charge: int
     multiplicity: int = Field(ge=1)
     atom_indices: list[int] = Field(min_length=1)
@@ -104,6 +105,10 @@ def _validate(inputs):
             total.environment,
         ):
             raise ValueError("inconsistent_method_basis_or_environment")
+        if row.solvation_model != total.solvation_model or (
+            row.solvation_model is not None and row.environment.casefold() == "gas"
+        ):
+            raise ValueError("inconsistent_fragment_solvation_model")
         if (
             row.atom_indices != ids
             or row.atomnos != [total.atomnos[i] for i in ids]
@@ -150,13 +155,26 @@ def analyze_fragments(engine, parameters, evidence=None):
     result.update(engine=engine, component_identity="caller_supplied", native_check="none")
     if evidence is not None:
         if engine == "orca":
+            from .molecular_irc import _rmsd, check_model
+
+            complex_ref = Energy.model_validate(parameters["complex"])
             if not math.isclose(
-                Energy.model_validate(parameters["complex"]).eh,
+                complex_ref.eh,
                 evidence["complex_energy_hartree"],
                 abs_tol=SUMMARY_TOLERANCE,
                 rel_tol=0,
             ):
                 raise ValueError("orca_complex_energy_mismatch")
+            model = complex_ref.model_dump(include={"method", "basis", "environment", "solvation_model"}, exclude_none=True)
+            check_model(evidence["route"], model)
+            if evidence["state"] != list(complex_ref.state) or evidence["atomnos"] != complex_ref.atomnos:
+                raise ValueError("orca_complex_state_or_atom_order_mismatch")
+            xyz = np.asarray(evidence["coordinates_angstrom"], dtype=float)
+            if (
+                xyz.shape != (len(complex_ref.atomnos), 3) or not np.isfinite(xyz).all()
+                or _rmsd(complex_ref.atomnos, xyz, complex_ref.xyz_angstrom) > XYZ_TOLERANCE
+            ):
+                raise ValueError("orca_complex_geometry_mismatch")
             result.update(native_check="orca_complex_single_point_only", single_point=evidence)
         else:
             result["native_check"] = "gaussian_counterpoise_summary"

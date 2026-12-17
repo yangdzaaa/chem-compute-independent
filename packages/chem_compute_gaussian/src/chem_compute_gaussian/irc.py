@@ -22,6 +22,7 @@ _RESULT_AFTER_END = re.compile(
     r"Frequencies[ \t]+--|Optimization completed\.|Thermal correction to (?:Gibbs Free Energy|Enthalpy)|"
     r"Sum of electronic and thermal (?:Free Energies|Enthalpies))",
 )
+_LINE = re.compile(r"[^\r\n]*(?:\r?\n|\r|$)")
 
 
 def _printed_directions(segment, role):
@@ -55,7 +56,7 @@ def _printed_directions(segment, role):
         if (
             direction in directions
             or len(points) < (3 if closes_point else 2)
-            or (closes_point and points[0] != 0)
+            or points[0] != (0 if closes_point else 1)
             or any(b != a + 1 for a, b in pairwise(points))
         ):
             raise ValueError(blocker)
@@ -117,18 +118,19 @@ def endpoint_record(segment, role, *, family_evidence=None):
     states = set(re.findall(r"Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)", segment))
     if len(states) != 1 or re.search(r"Counterpoise:|Counterpoise corrected energy", segment, re.I):
         raise ValueError(role + "_ambiguous_state_or_layer")
-    headers = list(re.finditer(r"(?im)^[ \t]*(?:Standard|Input) orientation:[ \t]*$", segment))
+    headers = list(re.finditer(r"(?im)^[ \t]*(?:Standard|Input) orientation:[ \t\r]*$", segment))
     if role == "observation":
         headers = headers[-1:]
     frames = []
     for i, header in enumerate(headers):
-        lines = segment[
-            header.end() : headers[i + 1].start() if i + 1 < len(headers) else None
-        ].splitlines()
-        if len(lines) < 7 or "(Angstroms)" not in lines[2]:
+        stop = headers[i + 1].start() if i + 1 < len(headers) else len(segment)
+        lines = _LINE.finditer(segment, header.end(), stop)
+        head = [next(lines, None) for _ in range(5)]
+        if head[-1] is None or "(Angstroms)" not in head[2][0]:
             raise ValueError(role + "_invalid_orientation_header")
         nums, xyz = [], []
-        for line in lines[5:]:
+        for match in lines:
+            line = match[0]
             if line.strip().startswith("-----"):
                 break
             fields = line.split()
@@ -138,13 +140,18 @@ def endpoint_record(segment, role, *, family_evidence=None):
             xyz.append(list(map(float, fields[3:])))
         else:
             raise ValueError(role + "_unfinished_orientation")
+        if not nums:
+            raise ValueError(role + "_invalid_orientation_row")
         frames.append((nums, xyz))
     record = {"frames": frames, "state": list(map(int, states.pop()))}
     if frames and frames[-1][0] and (masses := _printed_masses(segment, frames[-1][0])) is not None:
         record["isotope_masses_amu"] = masses
     if role == "observation":
         return record
-    evidence = family_evidence if family_evidence is not None else extract_family_evidence(segment)
+    layer_output = re.search(r"ONIOM:|ONIOM\s*\(", segment, re.I)
+    evidence = family_evidence
+    if evidence is None and (role not in ("forward", "reverse") or layer_output):
+        evidence = extract_family_evidence(segment)
     route = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))
     if role in ("optimization", "frequency"):
         if (
@@ -171,7 +178,7 @@ def endpoint_record(segment, role, *, family_evidence=None):
         ):
             raise ValueError("independent_molecular_single_point_required")
         return {**record, "route": " ".join(re.findall(r"(?m)^\s*#.*$", segment))}
-    if re.search(r"ONIOM:|ONIOM\s*\(", segment, re.I):
+    if layer_output:
         models = set(re.findall(r"(?im)^\s*#.*?\b(oniom\([^()\n]+\))", segment))
         if len(models) != 1 or not evidence.get("oniom_layers_complete"):
             raise ValueError("oniom_model_or_layers_incomplete")

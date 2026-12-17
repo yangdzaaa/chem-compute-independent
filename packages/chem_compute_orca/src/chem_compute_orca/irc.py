@@ -6,8 +6,9 @@ import re
 from ase.data import atomic_numbers
 from chem_compute_core.molecular_irc import printed_path_frames
 
-from .results import IRC_POINT, NUMBER, printed_vibrations, without_credits
+from .results import IRC_POINT, NUMBER, electronic_route, printed_vibrations, without_credits
 
+_LINE = re.compile(r"[^\r\n]*(?:\r?\n|\r|$)")
 
 def _printed_masses(segment, numbers):
     headers = list(
@@ -62,13 +63,17 @@ def endpoint_record(segment, role):
             raise ValueError(role + "_state_missing_or_mixed")
         state.append(int(values.pop()))
     frames = []
-    headers = list(re.finditer(r"(?im)^[ \t]*CARTESIAN COORDINATES \(ANGSTROEM\)[ \t]*$", segment))
+    headers = list(re.finditer(r"(?im)^[ \t]*CARTESIAN COORDINATES \(ANGSTROEM\)[ \t\r]*$", segment))
     if role == "observation":
         headers = headers[-1:]
     for i, header in enumerate(headers):
         nums, xyz = [], []
-        block = segment[header.end() : headers[i + 1].start() if i + 1 < len(headers) else None]
-        for line in block.splitlines()[2:]:
+        stop = headers[i + 1].start() if i + 1 < len(headers) else len(segment)
+        lines = _LINE.finditer(segment, header.end(), stop)
+        next(lines, None)
+        next(lines, None)
+        for match in lines:
+            line = match[0]
             if not line.strip():
                 break
             fields = line.split()
@@ -84,14 +89,11 @@ def endpoint_record(segment, role):
         record["isotope_masses_amu"] = masses
     if role == "observation":
         return record
-    route = " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", segment))
+    route = electronic_route(segment)
     if role == "single_point":
         if not frames or "THE OPTIMIZATION HAS CONVERGED" in segment:
             raise ValueError("independent_molecular_single_point_required")
-        return {
-            **record,
-            "route": " ".join(re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?!.*$", segment)),
-        }
+        return {**record, "route": route}
     directions = {
         s.lower().replace("backward", "reverse")
         for s in re.findall(
@@ -125,6 +127,7 @@ def endpoint_record(segment, role):
         if (
             directions != {role}
             or len(points) < 2
+            or points[0] not in (0, 1)
             or len(frames) < len(points)
             or any(b != a + 1 for a, b in itertools.pairwise(points))
             or len(completions) != 1

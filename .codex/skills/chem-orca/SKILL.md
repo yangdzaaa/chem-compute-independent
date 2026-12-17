@@ -23,6 +23,18 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 ## 本地分子轮询与恢复
 
+如用原始 ORCA 单点核对 BSSE 分量中的复合物，向 `fragment_energies` 给出 `source_path`。系统核对同一段的能量、方法、溶剂、电荷、自旋和原子顺序及几何。ghost 单体与弛豫单体仍分别提供，原始与校正能量以 Hartree 保留，并换算 kJ/mol。若复合物几何或层级不符，改填同体系的独立分子单点。以下最小例只计算未校正的电子相互作用能。
+
+```json mcp=visualization_molecular_analysis case=fragment_reference
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"fragment_energies","engine":"orca","source_path":"dimer.out","parameters":{"complex_energy_kind":"uncorrected_electronic","complex":{"source":"dimer.out","energy":-1.1,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":1,"atom_indices":[0,1],"atomnos":[1,1],"xyz_angstrom":[[0,0,0],[0,0,0.74]]},"fragments":[{"label":"A","frozen":{"source":"A.out","energy":-0.5,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":2,"atom_indices":[0],"atomnos":[1],"xyz_angstrom":[[0,0,0]]}},{"label":"B","frozen":{"source":"B.out","energy":-0.5,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":2,"atom_indices":[1],"atomnos":[1],"xyz_angstrom":[[0,0,0.74]]}}]}}}
+```
+
+相关能量用 `output_summaries` 选择与输入回显一致的级别，方法取自有效指令。MP2 和 RI-MP2 核对 `MP2 TOTAL ENERGY`，CCSD 和 DLPNO-CCSD(T) 核对各自打印总能及耦合簇收敛，并与末行总能交叉确认。若另有色散或其他能量项使两者不一致，先核对最终能量组成。单根 CASSCF 需明确活性电子数、轨道数和收敛根。多根或 NEVPT2 的根列表可用 `import` 后查看 `data.printed_electronic.multireference`，其能量以 Hartree 保留。核对失败后修正级别或回收完整日志。[ORCA 耦合簇手册](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/mdci.html) · [ORCA NEVPT2 手册](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/NEVPT2.html)
+
+```json mcp=visualization_molecular_analysis case=correlated_totals
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"sources":[{"engine":"orca","path":"triples.out","level":"DLPNO-CCSD(T)"},{"engine":"orca","path":"casscf.out","level":"CASSCF"}]}}}
+```
+
 同位素反应按[分子自由能与 IRC 核验](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)检查两条路径。恢复末态前核对原输入、引用的坐标文件和回收输出的身份。预览新任务，检查来源和原子顺序，保留父任务。
 
 末态恢复需要能绑定父输入的单作业输出。若出现 `orca_final_geometry_requires_single_job_output`，先查各段的输入与坐标证据，再用核对过的几何新建输入。复合输出的末段可能属于另一个计算任务。

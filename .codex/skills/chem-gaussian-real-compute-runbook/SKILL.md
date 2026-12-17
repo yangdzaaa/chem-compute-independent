@@ -198,6 +198,12 @@ Report the requested operation and useful result, applicable technical checks, a
 
 ## 本地分子轮询与恢复
 
+用 `gaussian_audit_route` 检查显式 MP2、CCSD(T) 或 CASSCF route，`electronic_model_request` 回显已经识别的关键词与活性空间。活性空间和根的科学选择需另核对。相关能以日志独立总能行的 Hartree 为准，`correlated_total_labels` 保留打印标签。归档字符串和正常终止后追加的相关能不能补齐当段总能。缺证时回查原计算段。[Gaussian CASSCF 关键词](https://gaussian.com/casscf/)
+
+```json mcp=gaussian_audit_route case=casscf_active_space
+{"route":"#p CASSCF(2,2)/STO-3G SP"}
+```
+
 先查 `chem_compute_list_tools(server="visualization", tool="visualization_molecular_analysis", detail="full")`。在 `chem_compute_call_tool` 使用同一 server 和 tool，将项目绝对路径填入下列 arguments。
 
 ```json

@@ -796,6 +796,13 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
         assert run(10)["blockers"] == ["reverse_point_geometry_missing"]
         path.write_bytes(prior)
         assert run(11) == accepted
+        restarted = prior.replace(b"Number 1", b"Number 51").replace(b"Number 2", b"Number 52")
+        if engine == "orca":
+            restarted = prior.replace(b"STEP 1", b"STEP 51").replace(b"STEP 2", b"STEP 52")
+        path.write_bytes(restarted)
+        assert run(21)["blockers"] == ["reverse_incomplete_or_mixed_path"]
+        path.write_bytes(prior)
+        assert run(22) == accepted
         if engine == "gaussian":
             forward = p["sources"]["forward"]
             full_forward = (project / forward["path"]).read_text()
@@ -904,6 +911,98 @@ def test_gaussian_qst_skill_through_source_stdio(tmp_path):
         text = output.read_text()
         assert text.count("\n0 2\n") == 3
         assert "C 0 0 0\nO 2.8 0 0\nH 1.85 0 0" in text
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_correlated_evidence_skill_through_source_stdio(tmp_path):
+    import json
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from openpyxl import load_workbook
+    from packages.chem_compute_ops.tests.test_molecular_summaries import OUT
+
+    project = tmp_path / "project"
+    project.mkdir()
+    triples = project / "triples.out"
+    triples.write_text(OUT)
+    casscf = project / "casscf.out"
+    cas_log = """Program Version 6.1.0
+|  1> ! def2-SVP
+|  2> %casscf
+|  3>  nel 2
+|  4>  norb 2
+|  5>  mult 1
+|  6>  nroots 1
+|  7> end
+ E(CAS)= -1.20 Eh DE= 0.10
+ ---- THE CAS-SCF ENERGY HAS CONVERGED ----
+ CAS-SCF STATES FOR BLOCK 0 MULT= 1 NROOTS= 1
+ ROOT 0: E= -1.23400000 Eh
+ FINAL SINGLE POINT ENERGY -1.234
+ ****ORCA TERMINATED NORMALLY****
+"""
+    casscf.write_text(cas_log)
+    tool = "visualization_molecular_analysis"
+    audit = "gaussian_audit_route"
+    request = skill_example("chem-orca", tool, case="correlated_totals")
+    args = request["arguments"]
+    args["project_root"] = str(project)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        discovered = call_mcp_tool(process, "chem_compute_list_servers", {}, 2)
+        assert {"visualization", "gaussian"} <= set(discovered["servers"])
+        contracts = call_mcp_tool(process, "chem_compute_list_tools", {
+            "selections": {"visualization": [tool], "gaussian": [audit]}, "detail": "full",
+        }, 3)["tools"]
+        schemas = {row["canonical_name"]: row["inputSchema"] for row in contracts}
+        validate(args, schemas[tool])
+
+        def read(number):
+            return call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]["result"]
+
+        first = read(4)
+        assert [row["energy_hartree"] for row in first["rows"]] == [-1.076, -1.234]
+        cas = first["rows"][1]["printed_electronic"]["energy_evidence"]
+        assert cas["active_space"]["electrons"] == cas["active_space"]["orbitals"] == 2
+        assert (cas["root"]["root"], cas["root"]["multiplicity"]) == (0, 1)
+        exported = {
+            "project_root": str(project), "operation": "export_data",
+            "document": first, "output_path": "correlated.xlsx", "format": "xlsx",
+        }
+        validate(exported, schemas[tool])
+        receipt = call_mcp_tool(process, "chem_compute_call_tool", dict(request, arguments=exported), 8)
+        assert receipt["result"]["status"] == "exported"
+        book = load_workbook(project / "correlated.xlsx", read_only=True)
+        header, triples_row, _ = book["Outputs"].values
+        assert json.loads(triples_row[header.index("correlated_energy_evidence")])["label"] == "E(CCSD(T))"
+        book.close()
+        triples.write_text(OUT.replace("E(CCSD(T))", "E(CCSD)"))
+        casscf.write_text(cas_log.replace("NROOTS= 1", "NROOTS= 2"))
+        broken = read(5)
+        assert [row["reason"] for row in broken["rows"]] == [
+            "orca_correlated_energy_evidence_missing", "orca_single_root_casscf_evidence_required",
+        ]
+        root = " ROOT 0: E= -1.23400000 Eh\n"
+        casscf.write_text(cas_log.replace(root, "") + root)
+        assert read(9)["rows"][1]["reason"] == "orca_single_root_casscf_evidence_required"
+        triples.write_text(OUT.replace("! DLPNO-CCSD(T) def2-TZVP", "! HF def2-TZVP # DLPNO-CCSD(T)"))
+        assert read(10)["rows"][0]["reason"] == "orca_method_not_confirmed"
+        triples.write_text(OUT)
+        casscf.write_text(cas_log)
+        assert read(6)["analysis_id"] == first["analysis_id"]
+        route_args = skill_example("chem-gaussian-real-compute-runbook", audit, case="casscf_active_space")
+        validate(route_args, schemas[audit])
+        result = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "gaussian", "tool": audit, "arguments": route_args,
+        }, 7)["result"]["electronic_model_request"]
+        assert result == {"methods": ["CASSCF"], "active_spaces": [{"electrons": 2, "orbitals": 2}]}
     finally:
         process.terminate()
         process.wait(timeout=10)
