@@ -374,6 +374,17 @@ def _source_window(source, index, arguments, snapshot):
         return sha, frames
 
 
+def _verify_source_after_worker(source, expected, snapshot):
+    with snapshot["lock"] if snapshot is not None else nullcontext():
+        stamp = _source_stat(source)
+        if snapshot is not None and stamp != snapshot["stat"]:
+            raise ValueError("local_inference_inputs_changed")
+        with source.open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual != expected or _source_stat(source) != stamp:
+            raise ValueError("local_inference_inputs_changed")
+
+
 def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any]:
     import numpy as np
     from ase.constraints import FixAtoms, FixScaled
@@ -625,9 +636,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         computed = json.loads(completed.stdout)
     except ValueError as exc:
         raise ValueError("local_worker_invalid_json:" + completed.stderr[-1000:]) from exc
-    with source.open("rb") as stream:
-        final_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    if source_hash != final_hash or identity != verify_recipe(recipe):
+    _verify_source_after_worker(source, source_hash, snapshot)
+    if identity != verify_recipe(recipe):
         raise ValueError("local_inference_inputs_changed")
     if computed.get("status") == "budget_exhausted" and not completed.returncode:
         return {
@@ -851,6 +861,7 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "package_version": computed["package_version"],
             "model_identity": identity,
             "runtime_resources": computed.get("runtime_resources"),
+            "worker_peak_rss_bytes": computed.get("worker_peak_rss_bytes"),
             **({"rankings_by_group": rankings} if candidate_groups is not None
                else {"ranking": rankings.get(None, [])}),
             "model_load_seconds": computed.get("model_load_seconds"),

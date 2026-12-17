@@ -243,6 +243,9 @@ def test_all_arms(call):
     original["trajectory"].update(endpoint_graph_matches_initial=True, endpoint_has_more_fragments=False)
     recovered = call(req)["abc"]
     assert recovered["endpoint_counts"] == {"recombined": 1, "graph_preserved": 1}
+    (shared,) = recovered["shared_endpoints"]
+    assert shared["branch_indices"] == [0, 1]
+    assert shared["identities"] == ["recombined", "graph_preserved"]
     endpoint = next(row for row in recovered["structures"] if row.get("identity") == "recombined")
     assert endpoint["endpoint_evidence"]["endpoint_graph_matches_initial"]
     assert endpoint["endpoint_evidence"]["retain_as_alternative"]
@@ -467,6 +470,23 @@ def test_recorded_stratified_draw_preserves_withdrawal_and_pins_membership(call)
     rows[1]["sampled"], rows[3]["sampled"] = True, False
     rows[1]["valid"] = True
     assert run()["screens"][0]["false_elimination_rate"] == pytest.approx(2 / 3)
+
+
+def test_probability_change_requires_a_new_unseeded_design(call):
+    rows = [dict(candidate_id=str(i), kept=i == 0, valid=True if i < 3 else None,
+                 inclusion_probability=1 if i == 0 else 0.5) for i in range(5)]
+    screen = dict(composition="CuN", model_version="m1", dft_settings_hash="pbe",
+                  validity_rule="intact", k=1, degeneracy_ev=0,
+                  sampling="stratified_srswor", candidates=rows)
+    args = dict(result_rows=[], screens=[screen])
+    report = call(args)["screens"][0]
+    screen["expected_design_sha256"] = report["design_sha256"]
+    rows[3]["inclusion_probability"] = 0
+    assert call(args)["blockers"] == ["screening_design_drift"]
+    screen.pop("expected_design_sha256")
+    updated = call(args)["screens"][0]
+    assert updated["false_elimination_rate"] is None
+    assert updated["zero_probability_ids"] == ["3"]
 
 
 def test_finite_screening_interval_against_enumerated_sampling_design():
@@ -1110,6 +1130,20 @@ def test_coadsorbate_rigid_groups_and_parent_force_difference(call):
     assert paired["parent_mean_t95"] == pytest.approx([-2 / 3**0.5] * 2)
     args["aligned_frames"][0]["rigid_groups"]["O"] = [1, 2]
     assert call(args)["aligned"]["frames"][0]["reason"] == "rigid_groups_must_partition_adsorbate"
+
+
+def test_coadsorbate_reversal_survives_same_sign_total_and_compact_output(call):
+    row = batch()["aligned_frames"][0]
+    row.update(adsorbate_indices=[1, 2], rigid_groups={"N": [1], "O": [2]})
+    row["dft"]["forces_ev_per_angstrom"][2] = [0, 0, -2]
+    row["ml"]["forces_ev_per_angstrom"][0] = [0, 0, 1]
+    row["ml"]["forces_ev_per_angstrom"][2] = [0, 0, -2]
+    aligned = call(dict(result_rows=[], aligned_frames=[row], compact=True))["aligned"]
+    assert aligned["frames"][0]["height_review"] == "retain_alternatives"
+    assert aligned["summary"]["retain_candidates"] == [dict(comparison_group="CuNO", candidate_id="0")]
+    reversals = aligned["summary"]["net_reversals"]
+    assert {part["fragment"] for part in reversals if "fragment" in part} == {"N", "O"}
+    assert not any(part.get("group") == "adsorbate" for part in reversals)
 
 
 def test_pair_cost_attempts_are_separated_by_hardware_and_terminal_state(call):

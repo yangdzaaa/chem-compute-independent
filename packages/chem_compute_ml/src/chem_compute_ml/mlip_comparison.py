@@ -871,6 +871,7 @@ def _scan_review(models, conflicting_geometries):
         review[weight] = dict(
             minimum_geometries=sorted({geometry for geometry, _ in minima}),
             minimum_status=scan.get("minimum_status"),
+            flat_minimum_intervals=scan.get("flat_minimum_intervals", []),
             plateau=scan["plateau"]["status"],
             routes=scan.get("route_counts"),
             derivative_conflicts=scan.get("derivative_conflicts", []),

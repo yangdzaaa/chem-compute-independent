@@ -698,19 +698,36 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
             assert abs(candidate["additivity_residual"]) <= candidate["additivity_tolerance"]
         supported = matrix(70, 2, offset=70)
         candidate_context = pair_options["contexts"]["s10"]
-        inside = ml(call, dict(request, candidate_explanation=dict(
+        support_request = dict(
             feature_matrices=[supported],
             contexts={
                 "s70": dict(candidate_context, material_id="material-s70", parent_id="parent-s70"),
                 "s71": dict(candidate_context, material_id="material-s71", parent_id="parent-s71",
                             settings_hash="unmatched"),
             },
-        )))["result"]["receipt"]["portable_replay"]["candidates"]["records"]
+        )
+        inside = ml(call, dict(request, candidate_explanation=support_request))[
+            "result"
+        ]["receipt"]["portable_replay"]["candidates"]["records"]
         assert all(candidate["domain"]["status"] == "inside" for candidate in inside)
         assert inside[0]["prediction_interval"]["status"] == "empirical"
         assert inside[0]["prediction_interval"]["lower"] < inside[0]["prediction"]
         assert inside[1]["prediction_interval"] == dict(
             status="candidate_calibration_reference_unverified", lower=None, upper=None,
+        )
+        thermal_regression = dict(regression, target=dict(
+            regression["target"], name="reaction_free_energy_ev",
+        ))
+        thermal_receipt = ml(call, thermal_regression)["result"]["receipt"]
+        assert thermal_receipt["artifact"]["calibration"]["status"] == "empirical"
+        thermal = ml(call, dict(
+            request, regression=thermal_regression, regression_receipt=thermal_receipt,
+            expected_regression_receipt_sha256=digest(thermal_receipt),
+            expected_artifact_sha256=thermal_receipt["artifact_sha256"],
+            candidate_explanation=support_request,
+        ))["result"]["receipt"]["portable_replay"]["candidates"]["records"]
+        assert thermal[0]["prediction_interval"] == dict(
+            status="training_thermal_reference_unverified", lower=None, upper=None,
         )
         bad_label = deepcopy(regression)
         bad_label["additional_batches"][0]["labels"][-1]["label"] += 0.01

@@ -747,6 +747,34 @@ def test_indexed_extxyz_window_matches_ase_and_invalidates_on_rewrite(tmp_path):
     assert list(map(encode, _read_frames(path, index, pin))) == actual
 
 
+def test_model_panel_shares_post_worker_hash_and_rejects_later_change(tmp_path, monkeypatch):
+    from threading import Lock
+
+    from ase import Atoms
+    from ase.io import write
+
+    from chem_compute_ml import local_runtime as runtime
+
+    path = tmp_path / "structure.extxyz"
+    write(path, Atoms("Cu", positions=[[0, 0, 0]]))
+    snapshot = {"lock": Lock()}
+    actual_digest = runtime.hashlib.file_digest
+    calls = []
+
+    def observed_digest(stream, name):
+        calls.append(stream.name)
+        return actual_digest(stream, name)
+
+    monkeypatch.setattr(runtime.hashlib, "file_digest", observed_digest)
+    digest, _ = runtime._source_window(path, -1, {}, snapshot)
+    runtime._verify_source_after_worker(path, digest, snapshot)
+    runtime._verify_source_after_worker(path, digest, snapshot)
+    assert calls == [str(path)] * 3
+    write(path, Atoms("Cu", positions=[[1, 0, 0]]))
+    with pytest.raises(ValueError, match="local_inference_inputs_changed"):
+        runtime._verify_source_after_worker(path, digest, snapshot)
+
+
 def test_oversized_all_frames_stops_before_model_selection(local_models, monkeypatch):
     import chem_compute_ml.local_runtime as runtime
     from ase import Atoms

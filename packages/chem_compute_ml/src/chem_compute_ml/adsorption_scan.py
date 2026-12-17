@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import pairwise
+from itertools import groupby, pairwise
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -353,6 +353,20 @@ def evaluate_scan(rows, scan):
                         if not entry["fragment_contacts_complete"])
     if len(minima) > 1:
         alternatives.extend(points[entry["index"]]["candidate_id"] for entry in minima)
+    flat_minima = []
+    start = 0
+    for energy, run in groupby(energies):
+        stop = start + sum(1 for _ in run)
+        if (
+            stop - start > 1 and start > 0 and stop < len(z)
+            and energy < min(energies[start - 1], energies[stop])
+        ):
+            candidates = [p["candidate_id"] for p in points[start:stop]]
+            flat_minima.append(dict(offset_interval_A=[float(z[start]), float(z[stop - 1])],
+                                    candidate_ids=candidates, energy_eV=float(energy)))
+            alternatives.extend(candidates)
+            proposed.extend([(z[start - 1] + z[start]) / 2, (z[stop - 1] + z[stop]) / 2])
+        start = stop
     boundary = [points[i]["candidate_id"] for i in (0, len(points) - 1) if energies[i] == energies.min()]
     alternatives.extend(boundary)
     energy_ties = {}
@@ -382,6 +396,7 @@ def evaluate_scan(rows, scan):
                for route in ("orientation", "lateral", "coupled")},
         },
         "local_minima": minima,
+        "flat_minimum_intervals": flat_minima,
         "minima_count": len(minima),
         "zero_crossings_A": [left for left, right in zero_brackets if left == right],
         "zero_crossing_brackets_A": zero_brackets,

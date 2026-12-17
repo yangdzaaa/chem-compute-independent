@@ -583,6 +583,33 @@ def test_adaptive_scan_only_visits_unscored_interior_midpoints():
     assert min(r["energy_ev"] for r in rows) < 0.01
 
 
+def test_adaptive_flat_minimum_retains_interval_and_refines_both_shoulders():
+    from chem_compute_ml.adsorption_scan import evaluate_scan
+    from chem_compute_ml.local_worker import _candidates
+
+    scan = dict(offsets_A=[-2, -1, 0, 1, 2], budget=7, adaptive=True)
+    payload = dict(adaptive_scan=scan, candidates=[
+        {"positions": [[0, 0, z]]} for z in scan["offsets_A"]
+    ])
+    geometry = describe(sample(), policy)
+    rows = []
+    for i, candidate in enumerate(_candidates(payload, rows)):
+        z = candidate["positions"][0][-1]
+        shoulder = max(abs(z) - 1, 0)
+        rows.append(dict(candidate_id=str(i), energy_ev=shoulder**2, adsorption=geometry,
+                         force_metrics=dict(raw=dict(normal=-2*np.sign(z)*shoulder,
+                                                     parallel=[0, 0, 0], torque_eV=[0, 0, 0]))))
+    offsets = payload["sampled_offsets"]
+    ordered = sorted(offsets, key=offsets.get)
+    assert [offsets[i] for i in ordered] == [-2, -1.5, -1, 0, 1, 1.5, 2]
+    report = evaluate_scan([rows[i] for i in ordered], dict(scan, offsets_A=sorted(offsets.values())))
+    assert report["local_minima"] == []
+    assert report["flat_minimum_intervals"] == [
+        dict(offset_interval_A=[-1, 1], candidate_ids=["1", "2", "3"], energy_eV=0)
+    ]
+    assert report["retain_alternatives"] == ["1", "2", "3"]
+
+
 def test_surface_refinement_preserves_rigid_geometry():
     from chem_compute_ml.adsorption_scan import scan_positions
     from chem_compute_ml.local_worker import _candidates
