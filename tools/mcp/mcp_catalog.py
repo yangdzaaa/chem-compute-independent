@@ -1568,8 +1568,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                     "description": (
                         "Match A/B/C by source geometry, parent, method and hardware. Keep "
                         "optional origin rotation_group within one holdout split. With per_stratum "
-                        "and seed, finite_roster compares sampled metal/facet/adsorbate strata "
-                        "using their population sizes. Supply result_id for accepted runs."
+                        "and seed, finite_roster compares sampled strata using their population "
+                        "sizes. stratify_by optionally adds site, generator, model_version, "
+                        "weights_sha256, settings, acceptance rule, environment or hardware."
                     ),
                     "properties": {
                         "origins": {
@@ -1582,6 +1583,18 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         "runs": {"type": "array", "items": {"type": "object"}},
                         "holdout_metals": {"type": "array", "items": {"type": "string"}},
                         "per_stratum": {"type": "integer", "minimum": 1},
+                        "stratify_by": {
+                            "type": "array",
+                            "uniqueItems": True,
+                            "minItems": 1,
+                            "items": {
+                                "enum": [
+                                    "metal", "facet", "adsorbate", "site", "generator",
+                                    "model_version", "weights_sha256", "dft_settings_hash",
+                                    "acceptance_rule", "environment", "hardware",
+                                ],
+                            },
+                        },
                         "seed": {"type": "integer"},
                         "from_tasks": {"type": "boolean"},
                         "closed": {"type": "boolean"},
