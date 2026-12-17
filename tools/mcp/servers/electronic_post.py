@@ -195,6 +195,11 @@ def analysis_schema():
             "description": "Optics only. Hash-bound independent-particle XML for comparison with a BSE spectrum on the same ordered geometry.",
         },
         optical_constants=optical_constants_schema(),
+        direct_gap_ev={
+            "type": "number", "minimum": 0,
+            "description": "BSE only. Independently verified direct gap on the same ordered k-point and geometry convention.",
+        },
+        direct_gap_source={"type": "string", "minLength": 1},
         gw_iteration={
             "type": "integer", "minimum": 1,
             "description": "GW only. Select the numbered QP iteration as printed by VASP.",
@@ -266,6 +271,17 @@ def analysis_schema():
                 "required": ["unit", "source", "source_sha256", "values"],
                 "additionalProperties": False,
             },
+            "carrier_dos": object_schema({
+                "source": source_schema(),
+                "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
+                "fermi_ev": {"type": "number"},
+                "spin_degeneracy": {"type": "number", "enum": [1, 2]},
+                "targets": {"type": "array", "minItems": 1, "items": object_schema({
+                    "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "carrier_type": {"enum": ["electron", "hole", "intrinsic"]},
+                    "concentration_cm3": {"type": "number", "minimum": 0},
+                }, ["temperature_k", "carrier_type", "concentration_cm3"])},
+            }, ["source", "volume_angstrom3", "targets"]),
         }),
         input_context=object_schema(
             {

@@ -109,9 +109,12 @@ def transport(path, item, *, cache=None):
             lambda: json.dumps(run_controls(path), allow_nan=False),
         ))
     tau = controls.get("tau_fs_precise", controls.get("tau_fs"))
-    if tau is None or tau <= 0:
-        raise ValueError("boltzwann_relaxation_time_missing")
-    if "tau_fs" in controls and not math.isclose(tau, controls["tau_fs"], abs_tol=0.00051, rel_tol=0):
+    tau_issue = None
+    if tau is not None and tau <= 0:
+        raise ValueError("boltzwann_relaxation_time_invalid")
+    if tau is None:
+        tau_issue = "boltzwann_relaxation_time_missing"
+    if tau is not None and "tau_fs" in controls and not math.isclose(tau, controls["tau_fs"], abs_tol=0.00051, rel_tol=0):
         raise ValueError("boltzwann_relaxation_time_conflict")
 
     def grid(prefix):
@@ -129,6 +132,8 @@ def transport(path, item, *, cache=None):
         raise ValueError("invalid_boltzwann_grid_controls")
     tables = {}
     issues = {} if controls.get("completed") else {"completion": "boltzwann_calculation_completion_unverified"}
+    if tau_issue:
+        issues["relaxation_time"] = tau_issue
     common = None
     references = item["transport_tables"]
     for quantity in _TABLES:
@@ -182,8 +187,9 @@ def transport(path, item, *, cache=None):
         "convergence_status": "not_assessed",
         "scientific_qualification": "not_established",
         "backend": "Wannier90 BoltzWann",
-        "relaxation_time_model": "constant",
+        "relaxation_time_model": "constant" if tau is not None else "unreported",
         "relaxation_time_fs": tau,
+        "relaxation_time_reason": tau_issue,
         "same_seed_names": bool(item["transport_tables"]) and companion_names_match,
         "same_run_verified": False,
         "electrons_per_state_as_reported": controls.get("electrons_per_state"),

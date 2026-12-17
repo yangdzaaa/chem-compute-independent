@@ -718,6 +718,8 @@ def batch(root, options, *, cache=None):
                 raise ValueError("photon_grid_controls_require_optics")
             if "gw_iteration" in item and item.get("kind") != "gw":
                 raise ValueError("gw_iteration_requires_gw")
+            if ({"direct_gap_ev", "direct_gap_source"} & item.keys()) and item.get("kind") != "bse":
+                raise ValueError("direct_gap_controls_require_bse")
             if ("input_context" in item) != (kind == "many_body_input"):
                 raise ValueError("input_context_requires_many_body_input")
             if ("transport_tables" in item) != (kind == "boltzwann"):
@@ -817,6 +819,21 @@ def batch(root, options, *, cache=None):
                 from chem_compute_vasp.electronic_transport_tensors import transport_page
 
                 analysis = item["transport_analysis"]
+                if "carrier_dos" in analysis:
+                    from chem_compute_vasp.electronic_carrier_dos import carrier_reference_from_dos
+
+                    try:
+                        if "carrier_reference" in analysis:
+                            raise ValueError("carrier_dos_and_carrier_reference_are_exclusive")
+                        analysis = {
+                            **analysis,
+                            "carrier_reference": carrier_reference_from_dos(
+                                root, analysis["carrier_dos"], cache=cache,
+                            ),
+                        }
+                    except (OSError, ValueError) as exc:
+                        data["issues"]["carrier_dos"] = str(exc)[:160]
+                        data["response_status"] = "partial"
                 lattice = lattice_issue = None
                 if "lattice_phono3py" in analysis:
                     try:

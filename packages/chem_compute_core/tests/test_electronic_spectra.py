@@ -620,6 +620,29 @@ def test_native_lattice_tensor_uses_full_cartesian_direction():
     assert row["total_zt"] is not None
 
 
+def test_carrier_dos_inverts_temperature_and_doping(tmp_path):
+    import hashlib
+
+    from chem_compute_vasp.electronic_carrier_dos import carrier_reference_from_dos
+
+    path = tmp_path / "dos.csv"
+    path.write_text("energy_ev,density_states_per_ev\n-2,1\n-1,1\n0,1\n1,1\n2,1\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    result = carrier_reference_from_dos(tmp_path, {
+        "source": {"id": "dos", "path": path.name, "source_sha256": digest},
+        "volume_angstrom3": 10,
+        "fermi_ev": 0,
+        "spin_degeneracy": 2,
+        "targets": [
+            {"temperature_k": 300, "carrier_type": "electron", "concentration_cm3": 1e21},
+            {"temperature_k": 300, "carrier_type": "hole", "concentration_cm3": 1e21},
+        ],
+    })
+    assert result["energy_reference"] == "relative_to_fermi"
+    assert result["values"][0]["chemical_potential_ev"] > result["values"][1]["chemical_potential_ev"]
+    assert result["normalization"]["volume_angstrom3"] == 10
+
+
 def test_transport_reference_failures_are_explicit():
     from chem_compute_vasp.electronic_transport_references import (
         CarrierReference,
@@ -863,6 +886,14 @@ Transport properties calculated.
         incomplete = run(8)
         assert incomplete["status"] == "partial"
         assert incomplete["records"][0]["issues"]["completion"] == "boltzwann_calculation_completion_unverified"
+        missing_tau = run(81)
+        assert missing_tau["records"][0]["relaxation_time_fs"] == 10
+        tau_missing_log = original_log.replace("| Relaxation Time (fs) : 10 |\n", "")
+        bind(sample, tau_missing_log)
+        missing_tau = run(82)
+        assert missing_tau["status"] == "partial"
+        assert missing_tau["records"][0]["relaxation_time_fs"] is None
+        assert missing_tau["records"][0]["issues"]["relaxation_time"] == "boltzwann_relaxation_time_missing"
         bind(sample, original_log.replace("350 |", "390 |"))
         assert run(9)["records"][0]["table_rows"] == 4
         bind(sample, original_log)
@@ -934,6 +965,26 @@ Transport properties calculated.
         assert page["rows"][0]["conductivity_s_m"] == pytest.approx(2.4)
         assert page["rows"][0]["power_factor_w_m_k2"] == pytest.approx(0.8e-6)
         assert page["rows"][0]["open_circuit_kappa_w_m_k"] == pytest.approx(0.50376)
+        carrier_dos = tmp_path / "carrier-dos.csv"
+        carrier_dos.write_text(
+            "energy_ev,density_states_per_ev\n-2,1\n-1,1\n0,1\n1,1\n2,1\n"
+        )
+        analysis["carrier_dos"] = {
+            "source": {
+                "id": "carrier-dos", "path": carrier_dos.name,
+                "source_sha256": hashlib.sha256(carrier_dos.read_bytes()).hexdigest(),
+            },
+            "volume_angstrom3": 10,
+            "fermi_ev": 0,
+            "spin_degeneracy": 2,
+            "targets": [{
+                "temperature_k": 300, "carrier_type": "electron", "concentration_cm3": 2e23,
+            }],
+        }
+        dos_carrier = run(151)["records"][0]["transport_analysis"]["rows"][0]
+        assert dos_carrier["carrier_type"] == "electron"
+        assert dos_carrier["carrier_match_method"] == "exact"
+        analysis.pop("carrier_dos")
         analysis.update(
             lattice_thermal_conductivity={
                 "temperatures_k": [300, 350],
@@ -1489,6 +1540,14 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
         assert replay(29)["records"][0]["spin_evidence"]["issues"] == ["collinear_qp_spin_coverage_incomplete"]
         bind_spin(spin_control + spin_up + spin_down)
         assert replay(30)["records"][0]["spin_evidence"] == channels
+        matched_bse = dict(samples[0], direct_gap_ev=3.5, direct_gap_source="bands:direct-gap")
+        args["analysis_batch"].update(samples=[matched_bse], detail=True)
+        matched_record = replay(31)["records"][0]
+        assert matched_record["optical_gap_ev"] == pytest.approx(3.5)
+        assert matched_record["binding_energy_ev"] == pytest.approx(0.5)
+        invalid = dict(samples[0], direct_gap_ev=2.5, direct_gap_source="bands:direct-gap")
+        args["analysis_batch"]["samples"] = [invalid]
+        assert replay(32)["errors"][0]["reason"] == "bse_transition_above_direct_gap_required"
     finally:
         server.kill()
         server.wait()
