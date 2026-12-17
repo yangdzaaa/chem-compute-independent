@@ -47,6 +47,8 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
                 next_offset=stop if stop < len(records) else None,
             ),
         )
+        if candidates["ranking"] and request.compact and not request.include_ranking_boundary_members:
+            candidates["ranking"] = _compact_ranking(candidates["ranking"])
         replay["candidates"] = candidates
         report["portable_replay"] = replay
     report.update(
@@ -77,6 +79,22 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
             f"explanation_output_budget_exceeded: bytes={size}, max_output_bytes={request.max_output_bytes}; use an effect page or compact output"
         )
     return report
+
+
+def _compact_ranking(ranking):
+    if "feature_families" in ranking:
+        return dict(ranking, feature_families={
+            name: _compact_ranking(report) for name, report in ranking["feature_families"].items()
+        })
+    cohorts = []
+    for cohort in ranking["cohorts"]:
+        projected = cohort.copy()
+        for key in ("boundary_before", "boundary_after"):
+            if key in cohort:
+                projected[key] = {name: value for name, value in cohort[key].items()
+                                  if name != "near_boundary"}
+        cohorts.append(projected)
+    return dict(ranking, cohorts=cohorts)
 
 
 def _page_content(report):

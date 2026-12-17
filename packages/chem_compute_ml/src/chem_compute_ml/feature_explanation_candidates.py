@@ -21,17 +21,29 @@ class CandidateContext(_Record):
     coverage_ml: float = Field(gt=0)
     reference: str
     settings_hash: str
+    element: str | None = Field(
+        default=None,
+        description="Declared element for coverage against the regression training split.",
+    )
 
 
 class CandidatePair(_Record):
     left: str
     right: str
+    require_shared_parent: bool = Field(
+        default=False,
+        description="Require independent calculation identities and a matrix-linked shared parent for a context-matched comparison.",
+    )
 
 
 class DescriptorRatio(_Record):
     numerator: str
     denominator: str
     minimum_abs_denominator: float = Field(gt=0)
+    same_unit_only: bool = Field(
+        default=False,
+        description="Only report ratios with matching declared units. No unit conversion is applied.",
+    )
 
 
 class CandidateRanking(_Record):
@@ -76,16 +88,25 @@ def pair_report(pair, records, contexts, artifact, ratios, columns):
         ),
     )
     reasons = comparison_reasons([left, right], contexts, artifact)
+    identity = _pair_identity(left["source"], right["source"])
+    if identity["duplicate_calculation_fields"]:
+        reasons.append("repeated_candidate_calculation")
+    if pair.require_shared_parent and identity["status"] != "source_linked_shared_parent":
+        reasons.append("shared_parent_unverified")
     if "prediction" not in left or "prediction" not in right:
         return dict(
             left=pair.left,
             right=pair.right,
             direction="right_minus_left",
-            status="withheld_descriptor_support",
+            status=(
+                "withheld_descriptor_support"
+                if "descriptor_support_incomplete" in reasons else "withheld_element_support"
+            ),
             comparability_reasons=reasons,
             unit=artifact["target"]["unit"],
             training_reference=artifact["label_context"],
             training_label_basis=training_label_basis(artifact),
+            identity=identity,
             evidence=evidence,
         )
     base = right["baseline"] - left["baseline"]
@@ -112,6 +133,7 @@ def pair_report(pair, records, contexts, artifact, ratios, columns):
         training_reference=artifact["label_context"],
         training_label_basis=training_label_basis(artifact),
         training_median=artifact["training_median"],
+        identity=identity,
         coverage={
             key: contexts[key].coverage_ml for key in (pair.left, pair.right) if key in contexts
         },
@@ -120,13 +142,41 @@ def pair_report(pair, records, contexts, artifact, ratios, columns):
             dict(
                 numerator=ratio.numerator,
                 denominator=ratio.denominator,
-                unit=f"({columns[ratio.numerator]})/({columns[ratio.denominator]})",
+                unit="1" if columns[ratio.numerator] == columns[ratio.denominator]
+                else f"({columns[ratio.numerator]})/({columns[ratio.denominator]})",
                 left=values[pair.left],
                 right=values[pair.right],
             )
             for ratio, values in ratios
         ],
         scientific_qualification="not_assessed",
+    )
+
+
+def _pair_identity(left, right):
+    keys = ("source_sha256", "task_id")
+    repeats = [key for key in keys if left.get(key) and left[key] == right.get(key)]
+    distinct = not repeats and all(left.get(key) and right.get(key) for key in keys)
+    parents = [source.get("matrix_parent_id") for source in (left, right)]
+    substrates = [source.get("matrix_substrate_id") for source in (left, right)]
+    if repeats:
+        status = "repeated_calculation"
+    elif all(parents) and all(substrates):
+        if parents[0] != parents[1] or substrates[0] != substrates[1]:
+            status = "different_source_linked_parents"
+        else:
+            status = "source_linked_shared_parent" if distinct else "calculation_identity_incomplete"
+    elif left.get("parent_id") and left.get("parent_id") == right.get("parent_id"):
+        status = "declared_shared_parent"
+    else:
+        status = "shared_parent_unverified"
+    return dict(
+        status=status,
+        matrix_parent_ids=parents,
+        matrix_substrate_ids=substrates,
+        source_linked_identifiers=bool(all(parents) and all(substrates)),
+        parent_structure_verified=False,
+        duplicate_calculation_fields=repeats,
     )
 
 
@@ -172,19 +222,24 @@ def comparison_reasons(records, contexts, artifact):
         reasons.append("training_thermal_reference_unverified")
     if any(row["domain"]["status"] != "inside" for row in records):
         reasons.append("descriptor_support_incomplete")
+    if any(row.get("element_support", {}).get("status") == "unseen_in_fit" for row in records):
+        reasons.append("element_outside_training_coverage")
     return reasons
 
 
-def ratio_evidence(request, vectors, column_names):
-    index = {name: i for i, name in enumerate(column_names)}
+def ratio_evidence(request, vectors, columns):
+    index = {name: i for i, name in enumerate(columns)}
     result = []
     for ratio in request:
         if {ratio.numerator, ratio.denominator} - index.keys():
             raise ValueError("unknown_ratio_descriptor")
         num, den = index[ratio.numerator], index[ratio.denominator]
+        compatible = columns[ratio.numerator] == columns[ratio.denominator]
         values = {}
         for sample, vector in vectors.items():
-            if abs(vector[den]) < ratio.minimum_abs_denominator:
+            if ratio.same_unit_only and not compatible:
+                values[sample] = dict(value=None, reason="descriptor_units_differ")
+            elif abs(vector[den]) < ratio.minimum_abs_denominator:
                 values[sample] = dict(value=None, reason="denominator_below_limit")
             else:
                 value = float(vector[num]) / float(vector[den])
@@ -216,7 +271,21 @@ def _near_degenerate_groups(order, scores, tolerance):
     return groups
 
 
-def ranking_report(plan, records, alternates, contexts, artifact, bootstrap):
+def _ranking_boundary(order, scores, k, tolerance):
+    cutoff = scores[order[k - 1]]
+    if k == len(order):
+        return dict(gap=None, near_boundary=[], near_boundary_count=0, status="whole_pool_selected")
+    gap = scores[order[k]] - cutoff
+    near = [name for name in order if abs(scores[name] - cutoff) <= tolerance]
+    return dict(
+        gap=gap,
+        near_boundary=near,
+        near_boundary_count=len(near),
+        status="within_degeneracy_tolerance" if gap <= tolerance else "separated",
+    )
+
+
+def ranking_report(plan, records, contexts, artifact, fit_alternates):
     families = plan.feature_families or {"": plan.removed_features}
     cohorts = defaultdict(list)
     for row in records.values():
@@ -255,14 +324,24 @@ def ranking_report(plan, records, alternates, contexts, artifact, bootstrap):
                     ),
                     boundary_tied_before=plan.k < len(before)
                     and original[before[plan.k - 1]] == original[before[plan.k]],
+                    boundary_before=_ranking_boundary(before, original, plan.k, plan.degeneracy),
                 ),
                 original,
             )
         )
     missing = len(records) - sum(len(rows) for rows in cohorts.values())
+    eligible = {
+        name: records[name]["prediction"]
+        for _, scores in prepared if scores is not None
+        for name in scores
+    }
+    alternates, bootstrap, fits = fit_alternates(plan, eligible)
     reports = {
-        name: _rank_alternative(
-            plan, prepared, alternates[name], contexts, artifact, bootstrap, columns, missing, sign
+        name: dict(
+            _rank_alternative(
+                plan, prepared, alternates[name], contexts, artifact, bootstrap, columns, missing, sign
+            ),
+            scoring=dict(eligible_candidates=len(eligible), fit_executed=fits[name]),
         )
         for name, columns in families.items()
     }
@@ -318,6 +397,7 @@ def _rank_alternative(
                 ),
                 boundary_tied_after=plan.k < len(after)
                 and reduced[after[plan.k - 1]] == reduced[after[plan.k]],
+                boundary_after=_ranking_boundary(after, reduced, plan.k, plan.degeneracy),
                 spearman=rank_r,
                 ranked_inputs_sha256=digest([original, reduced]),
             )
@@ -345,4 +425,5 @@ def _rank_alternative(
         material_membership_change=material_interval(membership_changes),
         material_top_k_membership_change=material_interval(top_k_changes),
         estimand="Equal-material mean of fixed-pool membership flips. Bootstrap holds models and thresholds fixed.",
+        order_uncertainty="Boundary gaps describe fitted scores. Marginal prediction intervals do not establish a simultaneous ranking interval.",
     )

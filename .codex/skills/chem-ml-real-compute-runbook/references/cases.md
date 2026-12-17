@@ -10,6 +10,16 @@ XGBoost、LightGBM 和 CatBoost 的局部解释用 `local_attribution="native_tr
 
 检查每行的 `algorithm`。对最多四个入模列的 interventional 解释，使用同一背景上的精确联盟枚举核对原生贡献。差异超过数值容差时，`exact_coalition_fallback` 返回精确枚举值并保留原生残差。较宽模型的原生结果若加和失败，整项拒绝。可改用 `tree_path` 或复核原训练与背景。局部 `joint_contributions` 是各组内单列贡献之和。重叠组各自呈现，不能相加当成总贡献。 [SHAP ExactExplainer](https://shap.readthedocs.io/en/latest/generated/shap.ExactExplainer.html)
 
+在 `tree-shap` 示例的 `request` 添加 `include_shap_interactions=true`，保留默认的 `tree_path_dependent`，最多提供 16 个样本及 16 个入模列。用当前 `ml_train_evaluate_predictions` 的完整 schema 校验后提交。查看 `local[].shap_interactions`。每对为对称矩阵中的一个非对角项，与对角项和基线相加时计两次。XGBoost 和 CatBoost 用各自的交互 API，LightGBM 用 SHAP TreeExplainer 的路径统计，行和对照 LightGBM 原生贡献。所有库都对照预测总和。遇到未通过校核或依赖不足时仍可读已校核主贡献及交互失败原因。交互和联合贡献刻画拟合模型，物理耦合需独立验证。 [SHAP TreeExplainer](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html) · [CatBoost 交互接口](https://catboost.ai/docs/en/concepts/python-reference_catboost_get_feature_importance)
+
+先通过同一公开工具运行 `optuna-grouped-tuning`，再把完整训练请求作为 `tree-shap` 示例的 `request.regression`。同时提交 `regression_receipt` 和独立留存的 `expected_regression_receipt_sha256`。每折用原最佳参数重拟合并核对原回执预测，查看 `fold_reports[].tuning_replay`。最终模型用于独立测试和新材料排序时，与 `expected_artifact_sha256` 一起校核。消融、训练标签负对照和候选排序比较固定所选参数。换留出轴需先在该轴单独训练并提供对应回执。若只有折外回执，启用 `export_model=true` 重新训练可产生最终模型。导入的断点试验缺少逐折绑定，解释时用完整新试验重训。内层误差单位沿用目标单位。 [Optuna Study.best_trial](https://optuna.readthedocs.io/en/stable/reference/generated/optuna.study.Study.html#optuna.study.Study.best_trial)
+
+在候选上下文提供归属金属 `element` 可查看 `element_support`。已声明且未出现在最终训练折的元素会触发外推诊断，`supported_only` 会省略其预测和贡献。需要同母体对照时，给对应 `pairs[]` 加 `require_shared_parent=true`，用电子数据集绑定的母体、材料及不同计算身份检查配对。母体缺证时仍可审阅点预测差及加和，属于模型结果。需要无量纲的同单位比值时，给对应 `ratios[]` 加 `same_unit_only=true` 并按分母单位设置最小绝对值。排序报告中的 `boundary_before` 与 `boundary_after` 给出第 k 与第 k+1 名的分差和近边界候选。按材料重采样区间描述固定候选池的成员变动。
+
+做调参模型的跨留出轴比较时，用同一有序输入另跑训练，设置 `leave_out_by="parent_id"` 和 `folds=null`。解释请求添加 `comparison_holdouts=["parent_id"]` 与 `comparison_tuning_receipts.parent_id={receipt, expected_sha256}`。摘要或拟合结果不符会保留主分析并将该对照标为 `blocked`。修正回执后通过 `detail_holdout="parent_id"` 检查该轴成员。局部 `training_overlap` 给出两次拟合共有的训练行数，多轴贡献差可能共享训练证据。CatBoost 的原生交互边框使用模型截距，预测加和使用原生 ShapValues 的路径期望。需要导出局部交互和候选解释时用 `export_format="json"` 并绑定页摘要。
+
+默认精简排序返回近边界间隔和候选数。需要近边界候选的有序 ID 时，设置 `include_ranking_boundary_members=true` 并沿用 `expected_analysis_sha256`。详情有自己的页摘要，导出时绑定详情页的摘要。
+
 ## review:R15 · 数据泄漏与特征预处理
 
 scikit-learn 文档要求先划分数据，再用训练集拟合变换，并用该变换处理训练与测试输入。特征选择若先用全体数据拟合，同样会泄漏信息。

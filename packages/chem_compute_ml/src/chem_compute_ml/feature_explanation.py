@@ -1,6 +1,6 @@
 """Explain a grouped tree regression in one explicitly chosen evaluation scope."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from heapq import nsmallest
 from importlib.metadata import PackageNotFoundError, version
@@ -18,9 +18,11 @@ from chem_compute_ml.feature_explanation_model import (
     evaluations,
     fit_tree_regressor,
     local_contributions,
+    local_interactions,
     native_boosting_contributions,
     read_batch,
     tree_shap_contributions,
+    tuning_replay,
 )
 from chem_compute_ml.feature_explanation_output import project_report
 from chem_compute_ml.feature_explanation_statistics import (
@@ -40,8 +42,11 @@ from chem_compute_ml.portable_forest import versions
 from chem_compute_ml.regression_cache import RegressionCache as FeatureExplanationCache
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 12
+_REVISION = 13
 _SHAP_BACKGROUND_LIMIT = 100
+_INTERACTION_COLUMN_LIMIT = 16
+_INTERACTION_SAMPLE_LIMIT = 16
+Holdout = Literal["element", "material_id", "parent_id"]
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -57,16 +62,25 @@ _VIEW_FIELDS = {
     "max_output_bytes",
     "candidate_offset",
     "candidate_limit",
+    "include_ranking_boundary_members",
     "group_error_offset",
     "group_error_limit",
 }
+
+
+class ComparisonTuningReceipt(_Record):
+    receipt: dict
+    expected_sha256: str = Field(pattern="^[a-f0-9]{64}$")
 
 
 class FeatureExplanation(_Record):
     operation: Literal["feature_explanation_v1"] = "feature_explanation_v1"
     regression: dict
     scope: Literal["independent_test", "out_of_fold", "training"]
-    regression_receipt: dict | None = None
+    regression_receipt: dict | None = Field(
+        default=None,
+        description="Original grouped-regression receipt, required with its independent digest to explain an Optuna-selected fit.",
+    )
     expected_regression_receipt_sha256: str | None = Field(
         default=None,
         pattern="^[a-f0-9]{64}$",
@@ -96,10 +110,15 @@ class FeatureExplanation(_Record):
         description="Match group donors by these training-quantile feature bins before perturbing disjoint features.",
     )
     conditioning_bins: int = Field(default=3, ge=2, le=8)
-    comparison_holdouts: list[Literal["element", "material_id", "parent_id"]] = Field(
+    comparison_holdouts: list[Holdout] = Field(
         default_factory=list,
         max_length=3,
         description="Compare leave-one-category-out fits inside the original training partition.",
+    )
+    comparison_tuning_receipts: dict[Holdout, ComparisonTuningReceipt] = Field(
+        default_factory=dict,
+        max_length=3,
+        description="Independently pinned training receipts for additional tuned holdout axes.",
     )
     negative_control_repeats: int = Field(
         default=0,
@@ -123,6 +142,13 @@ class FeatureExplanation(_Record):
         default="tree_path_dependent",
         description="Forest TreeSHAP only. Interventional uses up to 100 rows from the current fit's training partition.",
     )
+    include_shap_interactions: bool = Field(
+        default=False,
+        description=(
+            "Validate pair interactions for up to 16 named local samples and 16 selected "
+            "columns per fit. Requires path-dependent SHAP. Candidate rows are excluded."
+        ),
+    )
     include_group_errors: bool = Field(
         default=False,
         description="Include paged scores by independent connected group for the primary scope.",
@@ -132,13 +158,17 @@ class FeatureExplanation(_Record):
     candidate_explanation: CandidateExplanation | None = None
     candidate_offset: int = Field(default=0, ge=0, le=1000)
     candidate_limit: int = Field(default=32, ge=1, le=128)
+    include_ranking_boundary_members: bool = Field(
+        default=False,
+        description="Include ordered IDs near each top-k boundary. Compact output retains the gap and count.",
+    )
     replay_model: bool = False
     compact: bool = True
     detail_fold: int | Literal["train", "test"] | None = Field(
         default=None,
         description="Return membership and effects for this fold of the primary or selected comparison.",
     )
-    detail_holdout: Literal["element", "material_id", "parent_id"] | None = Field(
+    detail_holdout: Holdout | None = Field(
         default=None, description="Read the folds and effects for this requested comparison."
     )
     effect_offset: int = Field(default=0, ge=0, le=1024)
@@ -183,6 +213,8 @@ class FeatureExplanation(_Record):
             raise ValueError("comparison_holdouts_require_out_of_fold_scope")
         if len(set(self.comparison_holdouts)) != len(self.comparison_holdouts):
             raise ValueError("duplicate_comparison_holdout")
+        if self.comparison_tuning_receipts.keys() - set(self.comparison_holdouts):
+            raise ValueError("comparison_tuning_receipt_requires_requested_holdout")
         if self.detail_holdout and self.detail_holdout not in self.comparison_holdouts:
             raise ValueError("detail_holdout_requires_matching_comparison")
         if self.conditional_on and not self.permutation_repeats:
@@ -191,6 +223,12 @@ class FeatureExplanation(_Record):
             raise ValueError("negative_control_requires_held_out_evaluation")
         if self.tree_shap_background != "tree_path_dependent" and self.local_attribution != "tree_shap":
             raise ValueError("interventional_background_requires_tree_shap")
+        if self.include_shap_interactions and (
+            self.local_attribution == "tree_path"
+            or self.tree_shap_background != "tree_path_dependent"
+            or not 0 < len(self.local_sample_ids) <= _INTERACTION_SAMPLE_LIMIT
+        ):
+            raise ValueError("interactions_require_path_dependent_shap_and_at_most_16_local_samples")
         if self.group_error_offset and not self.include_group_errors:
             raise ValueError("group_error_offset_requires_group_errors")
         if self.expected_regression_receipt_sha256 and self.regression_receipt is None:
@@ -235,12 +273,14 @@ def explain_grouped_regression(raw, *, cache=None):
     runtime = dict(
         **versions(), scipy=version("scipy"), ase=version("ase"), pydantic=version("pydantic")
     )
-    if request.local_attribution == "tree_shap":
+    family = request.regression.get("model_family")
+    if request.local_attribution == "tree_shap" or (
+        request.include_shap_interactions and family == "lightgbm"
+    ):
         try:
             runtime["shap_distribution"] = version("shap")
         except PackageNotFoundError:
             runtime["shap_distribution"] = None
-    family = request.regression.get("model_family")
     if isinstance(family, str) and family in FORMATS:
         runtime[family] = booster_version(family)
     serialized = request.model_dump(mode="json")
@@ -335,6 +375,10 @@ def _analyse(request, runtime, input_sha):
     allowed_attributions = {"tree_path", "tree_shap"} if forest else {"native_tree_shap"}
     if request.local_sample_ids and request.local_attribution not in allowed_attributions:
         raise ValueError("local_attribution_incompatible_with_model_family")
+    if request.include_shap_interactions and (
+        batch.select_k or len(batch.features)
+    ) > _INTERACTION_COLUMN_LIMIT:
+        raise ValueError("interaction_column_limit: select at most 16 columns in training")
     if not forest and request.candidate_explanation and len(request.candidate_explanation.sample_ids()) > 32:
         raise ValueError("native_replay_maximum_32_candidate_samples")
     if not forest and request.replay_model and len(request.local_sample_ids) > 32:
@@ -346,6 +390,10 @@ def _analyse(request, runtime, input_sha):
         raise ValueError("unknown_or_duplicate_conditioning_feature")
     condition_indices = [columns.index(feature) for feature in conditional]
     primary = evaluations(batch, groups, request.scope)
+    tuning = tuning_replay(
+        batch, groups, request.scope, request.regression_receipt,
+        request.expected_regression_receipt_sha256, primary,
+    )
     evaluated_ids = {batch.rows[i].sample_id for plan in primary for i in plan.held}
     unused_weights = request.evaluation_weights.keys() - evaluated_ids
     if unused_weights:
@@ -353,17 +401,44 @@ def _analyse(request, runtime, input_sha):
     weights = np.array([request.evaluation_weights.get(row.sample_id, 1.0) for row in batch.rows])
     comparisons = {}
     blocked = {}
+    comparison_request = request.model_copy(update={
+        "regression_receipt": None, "include_group_errors": False,
+    })
+    if request.comparison_tuning_receipts and (
+        not tuning or batch.leave_out_by in request.comparison_tuning_receipts
+    ):
+        raise ValueError("comparison_tuning_receipts_require_additional_tuned_holdouts")
     for category in request.comparison_holdouts:
+        if category == batch.leave_out_by:
+            comparisons[category] = (primary, request, tuning)
+            continue
         try:
-            comparisons[category] = evaluations(batch, groups, request.scope, comparison=category)
+            plans = evaluations(batch, groups, request.scope, comparison=category)
+            scoped_request, scoped_tuning = comparison_request, None
+            if tuning:
+                pinned = request.comparison_tuning_receipts.get(category)
+                if pinned is None:
+                    raise ValueError("tuned_comparison_requires_its_own_pinned_regression_receipt")
+                if digest(pinned.receipt) != pinned.expected_sha256:
+                    raise ValueError("comparison_tuning_receipt_digest_mismatch")
+                scoped_regression = dict(request.regression, leave_out_by=category, folds=None)
+                scoped_batch, *_ = read_batch(scoped_regression, pinned.receipt)
+                if scoped_batch != batch.model_copy(update={"leave_out_by": category, "folds": None}):
+                    raise ValueError("comparison_tuning_receipt_row_order_drift")
+                scoped_tuning = tuning_replay(
+                    scoped_batch, groups, request.scope, pinned.receipt, pinned.expected_sha256, plans
+                )
+                scoped_request = comparison_request.model_copy(update={
+                    "regression": scoped_regression, "regression_receipt": pinned.receipt,
+                })
+            comparisons[category] = (plans, scoped_request, scoped_tuning)
         except ValueError as exc:
-            blocked[category] = dict(status="blocked", reason=str(exc))
+            blocked[category] = dict(status="blocked", reason=str(exc).split("\n", 1)[0])
     budget = _work_budget(batch, request, primary, len(contrasts), len(columns))
-    comparison_request = request.model_copy(update={"regression_receipt": None})
-    for category, plans in comparisons.items():
+    for category, (plans, scoped_request, _) in comparisons.items():
         if category == batch.leave_out_by:
             continue
-        extra = _work_budget(batch, comparison_request, plans, len(contrasts), len(columns))
+        extra = _work_budget(batch, scoped_request, plans, len(contrasts), len(columns))
         for key in ("estimated_work", "max_fit_count"):
             budget[key] += extra[key]
     if budget["estimated_work"] > request.max_work:
@@ -373,17 +448,24 @@ def _analyse(request, runtime, input_sha):
 
     inputs = (batch, values, targets, groups, columns, contrasts, condition_indices, weights)
     result = _evaluate(
-        request, primary, inputs, leave_out_by=batch.leave_out_by, matrix=matrix, budget=budget
+        request, primary, inputs, leave_out_by=batch.leave_out_by, matrix=matrix, budget=budget,
+        tuning=tuning,
     )
     local_comparisons = {}
-    for category, plans in comparisons.items():
+    for category, (plans, scoped_request, scoped_tuning) in comparisons.items():
         if category == batch.leave_out_by:
             section = result
         else:
-            section = _evaluate(
-                comparison_request.model_copy(update={"include_group_errors": False}),
-                plans, inputs, leave_out_by=category, matrix=None, budget=budget,
-            )
+            try:
+                section = _evaluate(
+                    scoped_request, plans, inputs, leave_out_by=category, matrix=None, budget=budget,
+                    tuning=scoped_tuning,
+                )
+            except ValueError as exc:
+                if not scoped_tuning:
+                    raise
+                blocked[category] = dict(status="blocked", reason=str(exc).split("\n", 1)[0])
+                continue
         summary = {
             key: section[key] for key in ("metrics", "fold_reports", "effects", "negative_control")
         }
@@ -391,7 +473,7 @@ def _analyse(request, runtime, input_sha):
         blocked[category] = summary
         if category != batch.leave_out_by:
             local_comparisons[category] = section["local"]
-    _compare_local(result["local"], local_comparisons, blocked)
+    _compare_local(result["local"], local_comparisons, result["fold_reports"], blocked)
     result["ranking_stability"] = rank_stability(result["effects"], blocked)
     result.update(
         runtime=runtime,
@@ -401,6 +483,13 @@ def _analyse(request, runtime, input_sha):
         method_revision=_REVISION,
     )
     result["methods"]["local_attribution"] = request.local_attribution
+    if tuning:
+        result["methods"]["model_tuning"] = (
+            "Replay the selected hyperparameters from the pinned receipt for each fit. "
+            "The tuning score averages row MAE across the group-isolated inner folds. "
+            "If feature selection was enabled, its columns were selected on the outer training partition. "
+            "Ablation, negative controls and candidate ranking keep these parameters fixed."
+        )
     result["methods"]["local_joint_contributions"] = (
         "Sum of individual fitted-model contributions over each descriptor group. "
         "Overlapping groups are separate views of the same contributions."
@@ -410,10 +499,24 @@ def _analyse(request, runtime, input_sha):
     return result
 
 
-def _compare_local(locals_, comparisons, holdouts):
+def _compare_local(locals_, comparisons, primary_folds, holdouts):
     indexed = {
         axis: {row["sample_id"]: row for row in records} for axis, records in comparisons.items()
     }
+    local_folds = {row["fold"] for row in locals_}
+    primary = {
+        fold["fold"]: set(fold["training_ids"]) for fold in primary_folds
+        if fold["fold"] in local_folds
+    }
+    alternate = {
+        axis: {
+            fold["fold"]: set(fold["training_ids"]) for fold in holdouts[axis]["fold_reports"]
+            if fold["fold"] in used
+        }
+        for axis, records in comparisons.items()
+        if (used := {row["fold"] for row in records})
+    }
+    overlap = {}
     for local in locals_:
         paths = {}
         for axis in holdouts:
@@ -426,6 +529,13 @@ def _compare_local(locals_, comparisons, holdouts):
                 continue
             left, right = local["contributions"], record["contributions"]
             tolerance = max(local["additivity_tolerance"], record["additivity_tolerance"])
+            fold_pair = (axis, local["fold"], record["fold"])
+            if fold_pair not in overlap:
+                fit_a, fit_b = primary[local["fold"]], alternate[axis][record["fold"]]
+                overlap[fold_pair] = dict(
+                    primary_rows=len(fit_a), comparison_rows=len(fit_b),
+                    shared_rows=len(fit_a & fit_b),
+                )
             paths[axis] = dict(
                 status="compared",
                 fold=record["fold"],
@@ -434,7 +544,10 @@ def _compare_local(locals_, comparisons, holdouts):
                 baseline_delta=record["baseline"] - local["baseline"],
                 baseline_scope=record.get("baseline_scope"),
                 background=record.get("background"),
+                training_overlap=overlap[fold_pair],
+                element_support=record["element_support"],
                 max_contribution_delta=max(abs(left[name] - right[name]) for name in left),
+                total_absolute_contribution_delta=fsum(abs(left[name] - right[name]) for name in left),
                 sign_reversals=[
                     name
                     for name in left
@@ -446,7 +559,7 @@ def _compare_local(locals_, comparisons, holdouts):
             local["holdout_stability"] = paths
 
 
-def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
+def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget, tuning=None):
     import numpy as np
     from ase.data import atomic_numbers
 
@@ -488,8 +601,10 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
     for fold, plan in enumerate(plans):
         if request.include_group_errors:
             group_folds.update(dict.fromkeys(groups[plan.held].tolist(), plan.name))
+        selection = tuning.get(plan.name) if tuning else None
+        params = selection["parameters"] if selection else None
         model, selected = fit_tree_regressor(
-            batch, values[plan.train], targets[plan.train], range(len(names))
+            batch, values[plan.train], targets[plan.train], range(len(names)), params=params
         )
         if request.scope != "training":
             check_held_labels(values, targets, groups, plan.held)
@@ -554,11 +669,13 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
             conditional_exchange,
             set(condition_indices),
             outside[plan.held],
+            params=params,
         )
         control = None
         if request.negative_control_repeats:
             control, control_errors = _negative_control(
-                request, batch, plan, fold, groups, values, targets, losses, weights
+                request, batch, plan, fold, groups, values, targets, losses, weights,
+                params=params,
             )
             if control_errors is not None:
                 controls.append((plan.held, control_errors - losses))
@@ -590,12 +707,22 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
             )
         if control is not None:
             fold_report["negative_control"] = control
+        if selection is not None:
+            fold_report["tuning_replay"] = selection
         fold_report.update(
             training_ids=[rows[i].sample_id for i in plan.train],
             evaluation_ids=[row.sample_id for row in held_rows],
         )
         fold_reports.append(fold_report)
         local_indices = [index for index in plan.held if rows[index].sample_id in local_ids]
+        element_counts = Counter()
+        element_groups = defaultdict(set)
+        if local_indices:
+            for index in plan.train:
+                element = rows[index].element
+                if element:
+                    element_counts[element] += 1
+                    element_groups[element].add(groups[index])
         background_evidence = None
         if local_indices and request.local_attribution == "native_tree_shap":
             work = len(local_indices) * batch.trees * len(plan.train) * len(selected)
@@ -642,6 +769,15 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
                 local_contributions(model, values[index], selected, predictions[index])
                 for index in local_indices
             ]
+        if request.include_shap_interactions and local_indices:
+            _charge_shap_work(
+                budget, work * len(selected), "tree_shap_interaction_work",
+            )
+            interactions = local_interactions(
+                model, batch.model_family, values[local_indices], selected, names, attributions
+            )
+            for details, interaction in zip(attributions, interactions, strict=True):
+                details["shap_interactions"] = interaction
         for index, details in zip(local_indices, attributions, strict=True):
             contributions = details["contributions"]
             contrasts = sorted(group for group in declared | automatic if len(group) > 1)
@@ -660,6 +796,15 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
                 sample_id=rows[index].sample_id,
                 group=groups[index].item(),
                 element=rows[index].element,
+                element_support=dict(
+                    training_rows=element_counts[rows[index].element],
+                    training_groups=len(element_groups[rows[index].element]),
+                    status=(
+                        "represented_in_fit" if element_counts[rows[index].element]
+                        else "unseen_in_fit" if element_counts and rows[index].element
+                        else "unknown"
+                    ),
+                ),
                 fold=plan.name,
                 unit=batch.target.unit,
                 outside_features=[names[i] for i in np.flatnonzero(outside[index])],
@@ -668,21 +813,32 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
             ))
         if request.replay_model:
 
-            def ranking_fit(ranking, vectors, train_indices=plan.train, training_median=baseline):
+            def ranking_fit(
+                ranking, vectors, predictions, train_indices=plan.train,
+                training_median=baseline, params=params, selected=selected,
+            ):
                 families = ranking.feature_families or {"": ranking.removed_features}
                 if any(set(columns) - set(names) for columns in families.values()):
                     raise ValueError("invalid_candidate_ranking_removed_features")
-                candidate_values = np.asarray(list(vectors.values()))
+                candidate_values = None
                 train_values, train_targets = values[train_indices], targets[train_indices]
-                alternates = {}
+                alternates, fits = {}, {}
+                used_names = {names[index] for index in selected}
                 for family, columns in families.items():
                     removed = set(columns)
+                    fits[family] = False
+                    if not vectors or removed.isdisjoint(used_names):
+                        alternates[family] = predictions
+                        continue
                     kept = [index for index, name in enumerate(names) if name not in removed]
                     if kept:
+                        if candidate_values is None:
+                            candidate_values = np.asarray(list(vectors.values()))
                         reduced, selected_kept = fit_tree_regressor(
-                            batch, train_values, train_targets, kept
+                            batch, train_values, train_targets, kept, params=params
                         )
                         alternate = reduced.predict(candidate_values[:, selected_kept])
+                        fits[family] = True
                     else:
                         alternate = [training_median] * len(vectors)
                     alternates[family] = dict(zip(vectors, map(float, alternate), strict=True))
@@ -690,7 +846,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
                     request.bootstrap_repeats,
                     request.interval_level,
                     batch.seed,
-                )
+                ), fits
 
             portable = check_portable(
                 raw,
@@ -814,6 +970,12 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
             controls, request, groups, evaluated, batch.seed, weights
         ),
     )
+    if request.include_shap_interactions:
+        result["methods"]["shap_interactions"] = (
+            "Symmetric tree-path interactions in target units. Each reported pair is one "
+            "off-diagonal entry. Count it twice when summing with the diagonal and baseline. "
+            "Interactions describe the fitted model."
+        )
     if request.include_group_errors:
         result["group_errors"] = dict(
             unit=batch.target.unit,
@@ -878,6 +1040,8 @@ def _measure_effects(
     conditional_exchange,
     condition_indices,
     outside,
+    *,
+    params=None,
 ):
     import numpy as np
 
@@ -960,7 +1124,7 @@ def _measure_effects(
             try:
                 if columns:
                     reduced, kept = fit_tree_regressor(
-                        batch, values[plan.train], targets[plan.train], columns
+                        batch, values[plan.train], targets[plan.train], columns, params=params
                     )
                     prediction = reduced.predict(held_x[:, kept])
                 else:
@@ -991,7 +1155,9 @@ def _measure_effects(
                 )
 
 
-def _negative_control(request, batch, plan, fold, groups, values, targets, losses, weights):
+def _negative_control(
+    request, batch, plan, fold, groups, values, targets, losses, weights, *, params=None
+):
     import numpy as np
 
     train_rows = [batch.rows[i] for i in plan.train]
@@ -1030,7 +1196,7 @@ def _negative_control(request, batch, plan, fold, groups, values, targets, losse
     for key, count in distinct.items():
         shuffled = np.frombuffer(key, dtype=train_y.dtype)
         control, kept = fit_tree_regressor(
-            batch, train_x, shuffled, range(values.shape[1]), negative_control=True
+            batch, train_x, shuffled, range(values.shape[1]), negative_control=True, params=params
         )
         errors = np.abs(control.predict(values[plan.held][:, kept]) - held_y)
         error_sum += count * errors
