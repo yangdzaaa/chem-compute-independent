@@ -143,6 +143,11 @@ def test_epr_directions():
     assert a["x"] / b["x"] == pytest.approx(2.003 / 2.001)
     with pytest.raises(ValueError):
         magnetic(ORCA.replace("iso= 2.002", "iso= 2.6"), s, False)
+    tutorial = "g(tot) 2.0022245 2.0028196 2.0028196 iso= 2.0026213"
+    isotropic = magnetic(tutorial, dict(kind="epr", microwave_ghz=9.5), False)[0]
+    assert isotropic["g_principal"] == [2.0022245, 2.0028196, 2.0028196]
+    with pytest.raises(ValueError, match="principal_g_trace_mismatch"):
+        magnetic(tutorial.replace("iso= 2.0026213", "iso= 2.1026213"), dict(kind="epr", microwave_ghz=9.5), False)
 
 
 def test_sampling():
@@ -229,6 +234,83 @@ def test_native_spectral_assignment_can_pin_both_source_revisions():
     assert a["sticks"][0]["native_links"][0]["native_sha256"] == native_sha
     assert b["reason"] == "native_assignment_wavefunction_revision_mismatch"
     assert c["reason"] == "native_assignment_result_revision_mismatch"
+
+
+def test_nmr_charge_assignment_skill_checks_all_source_revisions(tmp_path):
+    import hashlib
+    import json
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from openpyxl import load_workbook
+
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "water-nmr.out"
+    source.write_text(ORCA.replace("0 H 25.2", "1 H 25.2"))
+    wave = b"fixture wavefunction"
+    (project / "water.fchk").write_bytes(wave)
+    digest = hashlib.sha256(wave).hexdigest()
+    native = json.dumps({
+        "schema_version": "molecular.native.v1", "status": "analyzed", "source_sha256": digest,
+        "analysis_id": "fixture", "family": "wavefunction",
+        "result": {"kind": "charges", "unit": "e", "method": "hirshfeld",
+                   "atoms": [{"sourceIndex": 2, "element": "H", "value": 0.16}]},
+    })
+    report = project / "water-charges.json"
+    report.write_text(native)
+    tool = "visualization_molecular_analysis"
+    request = skill_example("chem-orca", tool, case="pinned_nmr_charge")
+    args = request["arguments"]
+    args["project_root"] = str(project)
+    spec, = args["parameters"]["sources"]
+    spec.update(expected_sha256=hashlib.sha256(source.read_bytes()).hexdigest(), wavefunction_sha256=digest)
+    assignment, = spec["native_assignments"]
+    assignment["result_sha256"] = hashlib.sha256(report.read_bytes()).hexdigest()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "visualization", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        validate(args, schema)
+
+        def run(number):
+            return call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]["result"]
+
+        document = run(4)
+        first, = document["rows"]
+        stick, = first["sticks"]
+        assert stick["shielding_anisotropy_ppm"] == 1
+        linked, = stick["native_links"]
+        assert linked["method"] == "hirshfeld" and linked["charge_e"] == 0.16
+        export = dict(project_root=str(project), operation="export_data", document=document,
+                      output_path="water-nmr.xlsx", format="xlsx")
+        validate(export, schema)
+        saved = call_mcp_tool(process, "chem_compute_call_tool", dict(request, arguments=export), 8)
+        assert saved["result"]["status"] == "exported"
+        workbook = load_workbook(project / "water-nmr.xlsx", read_only=True)
+        try:
+            header, values = workbook["Sticks"].values
+            assert values[header.index("shielding_anisotropy_ppm")] == 1
+            assert json.loads(values[header.index("native_links")]) == [linked]
+        finally:
+            workbook.close()
+        with source.open("a") as stream:
+            stream.write("\n")
+        assert run(5)["rows"][0]["reason"] == "spectral_source_revision_mismatch"
+        source.write_text(ORCA.replace("0 H 25.2", "1 H 25.2"))
+        assignment["source_index"] = 1
+        assert run(6)["rows"][0]["reason"] == "native_assignment_atom_mismatch"
+        assignment["source_index"] = 2
+        assert run(7)["rows"][0] == first
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
 
 
 ORCA_UV = """Program Version 6.1.1

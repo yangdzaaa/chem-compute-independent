@@ -247,6 +247,7 @@ def molecular_sheets(book, document):
                     "atom_index",
                     "element",
                     "shielding_ppm",
+                    "shielding_anisotropy_ppm",
                     "shielding_principal_ppm",
                     "experimental",
                     "residual",

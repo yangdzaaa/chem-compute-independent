@@ -194,20 +194,14 @@ class ProjectAnalysisService:
             raw, digest = self._source(path)
             version, reader = self.readers[engine]
             # Content + reader version identifies reuse; unchanged import never reruns a parser.
-            cache = self.files.evidence_root / "molecular-analysis" / self.files.project_identity
-            cache.mkdir(parents=True, exist_ok=True)
             key = molecular.identity([digest, engine, version, path, request.get("segment_index")])
-            cached = cache / (key + ".json")
-            reused = cached.is_file()
-            if reused:
-                document = json.loads(cached.read_text())
-            else:
-                parsed = reader(path, raw, **({"segment_index": request["segment_index"]} if request.get("segment_index") is not None else {}))
-                document = molecular.result_document(parsed["data"], engine=engine,
-                    source={"path": path, "sha256": digest, "parser_version": version, **parsed["source"]})
-                from chem_compute_ops.project_field_store import ProjectFieldStore
 
-                ProjectFieldStore._write_cache(cached, document)
+            def parse():
+                parsed = reader(path, raw, **({"segment_index": request["segment_index"]} if request.get("segment_index") is not None else {}))
+                return molecular.result_document(parsed["data"], engine=engine,
+                    source={"path": path, "sha256": digest, "parser_version": version, **parsed["source"]})
+
+            document, reused = self._cached_projection("molecular-analysis", key, parse)
             if request.get("output_path"):
                 return {**self._save(request["output_path"], document, request.get("base_sha256")), "parser_reused": reused}
             return {"status": "ok", "document": document, "parser_reused": reused}

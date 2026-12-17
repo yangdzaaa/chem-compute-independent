@@ -49,6 +49,12 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 {"project_root":"/path/to/project","operation":"multiwfn","family":"wavefunction","native_operation":"run","source_path":"water.fchk","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"kind":"charges","method":"hirshfeld"}}
 ```
 
+把 Multiwfn 电荷作为 NMR 归属旁证时，先保留 `multiwfn` 分析报告。加入 `native_assignments`，用光谱输出、波函数与报告的摘要锁定三份材料。零基 `index` 选谱线，一基 `source_index` 选 Multiwfn 原子。元素和原子序号须与 NMR 位点对应，报告会记录原有荷电定义和 e 值。坐标映射仍须由使用者核对，标签按手工归属保留。文件修订发生变化时先复核对应关系。NMR 回包同时保留打印的屏蔽各向异性 ppm。EPR 各向主值与各向同性迹有冲突时，先回查本段张量，即使只请求了各向同性线。[ORCA EPR 输出](https://www.faccts.de/docs/orca/6.1/tutorials/spec/EPR.html)
+
+```json mcp=visualization_molecular_analysis case=pinned_nmr_charge
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"water-nmr.out","kind":"nmr","method":"B3LYP","basis":"def2-SVP","fwhm":0.1,"element":"H","reference_name":"TMS","reference_ppm":31,"reference_method":"B3LYP","reference_basis":"def2-SVP","expected_sha256":"<日志摘要>","wavefunction_path":"water.fchk","wavefunction_sha256":"<波函数摘要>","assignment_evidence":"同源有序原子","native_assignments":[{"result_path":"water-charges.json","result_sha256":"<报告摘要>","index":0,"source_index":2}]}]}}}
+```
+
 ```json mcp=visualization_molecular_analysis case=native_crosscheck
 {"project_root":"/path/to/project","operation":"multiwfn","family":"crosscheck","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"detail":"compact","sources":[{"path":"water.fchk","charge":0,"represented_electron_count":10,"charge_tolerance":0.00001,"charge_method":"hirshfeld","orbital_ids":["restricted:5"],"norm_tolerance":0.05,"grid":{"originBohr":[-6,-6,-6],"axesBohr":[[0.4,0,0],[0,0.4,0],[0,0,0.4]],"dimensions":[31,31,31]},"quality":{"mode":"dimensions","dimensions":[20,20,20]}}]}}
 ```
