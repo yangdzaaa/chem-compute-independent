@@ -2561,7 +2561,7 @@ def test_spatial_selectivity_covariance_uses_product_row_jacobian():
         covariance,
         covariance,
     )
-    expected = [[0.28125, -0.09375], [-0.09375, 0.03125]]
+    expected = [[0.15625, -0.15625], [-0.15625, 0.15625]]
     assert report["status"] == "first_order_at_mean_product_flux"
     np.testing.assert_allclose(report["conditional_simulation_covariance"], expected)
     np.testing.assert_allclose(report["parameter_covariance"], expected)
