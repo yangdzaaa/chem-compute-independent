@@ -6,15 +6,15 @@
 
 每个配对需要相同母结构、晶面、物种、DFT 设置、验收规则与计算环境。提供实际 DFT 硬件。有可复核标识时，在母结构和作业回执同时填写 `dft_resource_profile` 和 `clean_reference_sha256`。列明 `rotation_group`，避免亲本、相同几何或旋转变体跨金属留出边界。模型版本等抽样标签取自冻结的 `origins`。金属、晶面和物种始终划分抽样总体，`stratify_by` 可进一步细分。
 
-在 `paired-dft.v2` 中，`acceptance_attempt` 指向首个仍有效的验收，`state` 保留最近执行状态。读 `metrics.*.delta` 时以 B−A 或 C−A 为准。它先在亲本内平均，再让每个亲本贡献相同权重。t 区间要求独立亲本，样本少时仅作描述。`finite_roster` 按整体样本框的分层容量加权，缺任一已抽样的差值时，估计及标准误留空。验收和身份的 `roster_bounds` 把全名册未抽取和无标签的结果取最有利与最不利值，表示确定性上下界。读 `decision_reasons` 定位待补的对照、资源或资格证据。
+在 `paired-dft.v2` 中，`acceptance_attempt` 指向首个仍有效的验收，`state` 保留最近执行状态。读 `metrics.*.delta` 时以 B−A 或 C−A 为准。它先在亲本内平均，再让每个亲本贡献相同权重。t 区间要求独立亲本，样本少时仅作描述。`finite_roster` 按整体样本框的分层容量加权，缺任一已抽样的差值时，估计及标准误留空。验收和身份的 `roster_bounds` 对全名册每个候选等权，`parent_roster_bounds` 对全名册的亲本组等权。二者都把未抽取和无标签的结果取最有利与最不利值。跨晶面或物种时可按 `metal` 看汇总行，其 `facet` 和 `adsorbate` 为空。用各臂 `roster_acceptance_bounds` 查看分母包含未抽取候选的成功率界，再核对观测核时、已决样本和配对差值。读 `decision_reasons` 定位待补的对照、资源或资格证据。
 
 把共享洁净基底和一次性模型加载保留为独立的任务系统，设置 `cost_only=true` 使其仍计入资源统计和工作流费用。候选资格指标的分母仅包含候选系统。使用 `paired.overhead_system_ids` 引用这些系统，按 `shared` 或 A/B/C 归属，同一系统只引用一次。共享费用尚未摊给各层时，配对报告保留资源差值并暂缓给出工作流优先建议。需要端到端成本时，为各方案分别列出 `efficiency.workflows[].stages`，每个方案内共享步骤只列一次。以报告的 DFT CPU·h、MLIP CPU·h、GPU·h、模型加载秒及明确币种的费用为单位。
 
-`overhead_allocation` 可为每个 overhead 组提供实际受益权重。报告同时给出 `none`、`equal` 和 `usage` 三种敏感性方案。每种方案均保留来源上下界、每臂分配和守恒标记。未闭合的来源只给出下界，缺少任一受益方的 usage 权重会继续阻止优先级判定。权重是比例，不是额外资源，所有分摊下界和完整上界都必须回到原始账单。
+`overhead_allocation` 可为每个费用组提供实际受益权重。示例的共享账单是 2 CPU·h，`none` 保留余额 2，`equal` 每臂分得 2/3，`usage` 按 1:2:1 分得 0.5、1、0.5 CPU·h。删掉 C 的权重可复现未闭合分摊，此时 `usage` 保留未分余额下界 2，上界未知，`conserved=false`。补齐权重后用原回执重放。资源仍在消耗时，账单上界保持未知。只有观测窗完整时才设置 `closed=true`。
 
-none, equal, and usage allocation are exercised by the paired-retry-overhead MCP case. Set overhead_allocation.shared.usage to {A:1,B:2,C:1} to report arm shares and bill conservation. Omitting a beneficiary keeps the unallocated lower bound, makes the upper bound unknown, and sets conserved=false.
+每个对照的 `dft_cost_sensitivity` 报告三种口径的核时范围和可确定的每有效结果核时。覆盖全部受益候选的对照将 `usage` 计入优先级判定。局部对照只知道可能分得零到全额，实际用了多少仍未知。亲本 t 区间描述尝试回执里的直接成本差，分摊后的总账费用以三种口径分别比较。
 
-ML 选样回填使用 `mlip_compare_model_agreement` 的原始 `paired` 与 `paired_sha256`。传入更新过的、通过设计哈希复核的筛选回执，再与已有的 DFT 尝试回执配对。按 `screen_sha256` 读去重后的 `paired.screening`。池级召回上下界、错淘区间和标准误保留原标签覆盖和抽样假设。跨池差值需共同参照和可支持的联合误差模型。遇到哈希错配时重新读取原回执或按原抽样设计回填，检查母结构与方法身份后重试。排序或较低初始力本身不足以证明科学通过或节省。 [AdsorbML 对照设计](https://arxiv.org/html/2211.16486v3) · [分层抽样](https://online.stat.psu.edu/stat506/Lesson06) · [Slurm 计费字段](https://slurm.schedmd.com/sacct.html)
+ML 选样回填使用 `mlip_compare_model_agreement` 的原始 `paired` 与 `paired_sha256`。传入更新过的、通过设计哈希复核的筛选回执，再与已有的 DFT 尝试回执配对。按 `screen_sha256` 读去重后的 `paired.screening`。`finite_pool_bounds` 保留上游最坏情形界，有完整普查证据时上下界相等。抽样区间和标准误仍在独立字段。上下界需分别满足召回下限和错淘上限，才可支持优先级判定。跨池差值需共同参照和可支持的联合误差模型。遇到哈希错配时重新读取原回执或按原抽样设计回填，检查母结构与方法身份后重试。排序和初始力用于筛选候选，验收与计费看各自回执。 [AdsorbML 对照设计](https://arxiv.org/html/2211.16486v3) · [分层抽样](https://online.stat.psu.edu/stat506/Lesson06) · [Slurm 计费字段](https://slurm.schedmd.com/sacct.html)
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=paired-retry-overhead
 {
@@ -29,9 +29,11 @@ ML 选样回填使用 `mlip_compare_model_agreement` 的原始 `paired` 与 `pai
   "efficiency":{"closed":true,"workflows":[{"id":"height-with-setup","stages":["clean-slab","model-start","height"],"currency":"CNY"}]},
   "paired":{
     "from_tasks":true,
+    "closed":true,
     "holdout_metals":["Cu"],
     "origins":[{"pair_id":"pair","initial_hash":"initial","parent_id":"surface","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"host"}],
-    "overhead_system_ids":{"shared":["clean-slab"],"B":["model-start"]}
+    "overhead_system_ids":{"shared":["clean-slab"],"B":["model-start"]},
+    "overhead_allocation":{"shared":{"usage":{"A":1,"B":2,"C":1}},"B":{"usage":{"B":3}}}
   }
 }
 ```
