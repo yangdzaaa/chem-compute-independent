@@ -605,6 +605,19 @@ Bind the BSE output XML and GW OUTCAR to their own paths and digests. The BSE re
 
 For GW inputs, check the VASP version and whether NBANDS was explicitly set. VASP 6.3 and later offer a single-step route when the supported GW algorithm is used and NBANDS is omitted. In two-step calculations, check the basis, k-grid, spin and the matching WAVECAR and, where required, WAVEDER. Use the actual OUTCAR and the documented version-specific iteration tag to determine what ran. Conventional BSE also needs screening from the preceding GW calculation and explicit checks on the occupied/empty bands and electron-hole energy cutoff. Model BSE uses its own screening parameters. Parsed controls identify what was printed. Scientific checks still require convergence and verifiable parent artifacts. [VASP BSE inputs](https://vasp.at/wiki/BSE_calculations)
 
+```json mcp=sumo_band_dos_render case=many_body_input_review
+{
+  "workdir": "/path/to/vasp-input",
+  "parse_only": true,
+  "analysis_batch": {"samples": [{
+    "kind": "many_body_input", "id": "optical-setup", "path": "INCAR", "source_sha256": "<source-sha256>",
+    "input_context": {"vasp_version": "6.4.3", "system": "slab"}
+  }]}
+}
+```
+
+Provide the explicit target VASP version and system type, and inspect the GW or BSE controls reported from INCAR. Add hash-bound evidence in `input_context.artifacts` for the relevant WAVECAR, WAVEDER and screened-kernel files. A single kernel file demonstrates availability only for that file. Check screening coverage for the full q mesh, especially for surfaces and molecules that require the full kernel. A digest match establishes the bytes alone. Check parent identity, basis, k-grid and spin before using the inputs. Restore missing inputs or correct the digest, and handle submitted runs through the project workflow.
+
 When the XML contains several dielectric responses, select the exact comment, such as `density-density` or `current-current`. The parser honors reported tensor column names and accepts equivalent off-diagonal names of a symmetric tensor. Recover the original column definitions after a tensor-column error.
 
 ```json mcp=sumo_band_dos_render case=static_electric_response

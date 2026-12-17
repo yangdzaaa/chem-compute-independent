@@ -151,8 +151,8 @@ def analysis_schema():
         scf=source_schema(),
         kind={
             "type": "string",
-            "enum": ["bands", "optics", "gw", "bse", "dfpt", "wannier_eig"],
-            "description": "Default bands. XML for bands, optics, BSE transitions or static electric response (dfpt). OUTCAR for GW and .eig for Wannier.",
+            "enum": ["bands", "optics", "gw", "bse", "dfpt", "wannier_eig", "many_body_input"],
+            "description": "Default bands. XML for bands, optics, BSE and dfpt. OUTCAR for GW, .eig for Wannier, INCAR for many_body_input.",
         },
         response={
             "type": "string",
@@ -174,6 +174,16 @@ def analysis_schema():
             "type": "integer", "minimum": 1,
             "description": "GW only. Select the numbered QP iteration as printed by VASP.",
         },
+        input_context=object_schema(
+            {
+                "vasp_version": {"type": "string", "pattern": r"^\d+\.\d+(?:\.\d+[a-z]?)?$"},
+                "system": {"type": "string", "enum": ["metal", "insulator", "slab", "molecule", "unknown"]},
+                "artifacts": object_schema({
+                    "wavecar": source_schema(), "waveder": source_schema(), "screened_kernel": source_schema(),
+                }),
+            },
+            ["vasp_version"],
+        ),
         kpath={
             "type": "string",
             "description": "Optional reciprocal line-mode KPOINTS text to verify against XML.",

@@ -682,11 +682,15 @@ def bands(path, item):
 
 @lru_cache(maxsize=8)
 def parsed(path, digest, recipe, stamps):
+    from chem_compute_vasp.electronic_many_body_input import many_body_input
     from chem_compute_vasp.electronic_response import static_response
     from chem_compute_vasp.electronic_spectra import bse, gw, optics, wannier
 
     item = json.loads(recipe)
-    reader = {"bands": bands, "optics": optics, "gw": gw, "bse": bse, "dfpt": static_response, "wannier_eig": wannier}[
+    reader = {
+        "bands": bands, "optics": optics, "gw": gw, "bse": bse, "dfpt": static_response,
+        "wannier_eig": wannier, "many_body_input": many_body_input,
+    }[
         item.get("kind", "bands")
     ]
     data = reader(path, item)
@@ -705,16 +709,34 @@ def batch(root, options, *, cache=None):
             raise ValueError("duplicate_sample")
         ids.add(key)
         try:
+            kind = item.get("kind", "bands")
             if "photon_window_ev" in item and item.get("kind") != "optics":
                 raise ValueError("photon_window_requires_optics")
             if "gw_iteration" in item and item.get("kind") != "gw":
                 raise ValueError("gw_iteration_requires_gw")
+            if ("input_context" in item) != (kind == "many_body_input"):
+                raise ValueError("input_context_requires_many_body_input")
             stamps = (
                 verified_file(
-                    root, item, 512_000_000, incremental=options.get("incremental", False)
+                    root, item, 1_000_000 if kind == "many_body_input" else 512_000_000,
+                    incremental=options.get("incremental", False),
                 ),
             )
             path = stamps[0][0]
+            if kind == "many_body_input":
+                for role, artifact in item["input_context"].get("artifacts", {}).items():
+                    if role not in ("wavecar", "waveder", "screened_kernel"):
+                        raise ValueError("unexpected_many_body_artifact_role")
+                    checked = verified_file(root, artifact, 512_000_000, incremental=cache is not None)
+                    filename = checked[0].name
+                    if role == "screened_kernel":
+                        import re
+
+                        if not re.fullmatch(r"W(?:FULL)?\d+\.tmp", filename):
+                            raise ValueError("screened_kernel_filename_unrecognized")
+                    elif filename != role.upper():
+                        raise ValueError("many_body_artifact_filename_mismatch:" + role)
+                    stamps += (checked,)
             if "scf" in item:
                 stamps += (verified_file(
                     root, item["scf"], 512_000_000, incremental=options.get("incremental", False),
