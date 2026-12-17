@@ -106,6 +106,9 @@ if manifest.get("release_id") != expected_release_id:
     fail("manifest_launcher_release_mismatch")
 if os.environ.pop("CHEM_COMPUTE_EXPECTED_RELEASE_ID", expected_release_id) != expected_release_id:
     fail("manager_launcher_release_mismatch", manifest_verified=True)
+manifest_digest = hashlib.sha256(manifest_raw).hexdigest()
+if os.environ.pop("CHEM_COMPUTE_EXPECTED_MANIFEST_SHA256", manifest_digest) != manifest_digest:
+    fail("manager_release_manifest_mismatch", manifest_verified=True)
 
 # A read transaction excludes a cooperating installer until this server exits.
 lock_path = root.with_name("." + root.name + runtime_lock_suffix)
@@ -135,6 +138,7 @@ if not verify_mode or (not files_only and lock_path.exists()):
         ) from None
 
 runtime_files = {}
+known_src = set()
 hash_buffer = memoryview(bytearray(256 * 1024))
 verified_bytes = 0
 generated_caches = 0
@@ -173,20 +177,18 @@ for relative, expected in files.items():
     if relative.endswith(".py"):
         if relative.startswith("tools/mcp/"):
             runtime_files[relative] = expected["sha256"]
-        elif relative.startswith("packages/") and Path(relative).parts[2:3] == ("src",):
-            runtime_files[relative.removeprefix("packages/")] = expected["sha256"]
+        elif relative.startswith("packages/"):
+            parts = relative.split("/", 3)
+            if len(parts) == 4 and parts[2] == "src":
+                runtime_files[relative.removeprefix("packages/")] = expected["sha256"]
+                known_src.add("/".join(parts[:3]))
 
 # Check the selectable package roots and files as well as the hashes supplied by the manifest.
 package_dirs = sorted((root / "packages").glob("*/src"))
-known_src = {
-    Path(*parts[:2])
-    for name in runtime_files
-    if (parts := Path(name).parts)[1:2] == ("src",)
-}
 for directory in package_dirs:
-    relative = directory.relative_to(root)
-    if relative.relative_to("packages") not in known_src:
-        fail("installed_package_not_in_manifest", manifest_verified=True, relative=relative.as_posix())
+    relative = directory.relative_to(root).as_posix()
+    if relative not in known_src:
+        fail("installed_package_not_in_manifest", manifest_verified=True, relative=relative)
 
 try:
     pending = [root]
@@ -258,6 +260,7 @@ if verify_mode:
         "source_commit": manifest.get("source_commit"),
         "source_tree_dirty": manifest.get("source_tree_dirty"),
         "release_id": expected_release_id,
+        "manifest_sha256": manifest_digest,
         "runtime_sha256": hashlib.sha256(
             json.dumps(runtime_files, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest(),
@@ -291,7 +294,11 @@ release_prefix = str(root) + os.sep
 def verified_source_code(loader, fullname):
     filename = loader.get_filename(fullname)
     if filename.startswith(release_prefix):
-        return loader.source_to_code(loader.get_data(filename), filename)
+        relative = Path(filename).relative_to(root).as_posix()
+        source = loader.get_data(filename)
+        if hashlib.sha256(source).hexdigest() != files.get(relative, {}).get("sha256"):
+            raise ImportError("installed_source_changed_since_verification: " + relative)
+        return loader.source_to_code(source, filename)
     return original_get_code(loader, fullname)
 
 source_loader.get_code = verified_source_code
@@ -306,9 +313,9 @@ elif sys.argv[1:2] == ["--cli"]:
     from chem_compute_cli.main import app
     app()
 elif sys.argv[1:] == ["--runtime-probe"]:
-    runpy.run_path(str(root / "tools" / "mcp" / "runtime_probe.py"), run_name="__main__")
+    runpy.run_module("runtime_probe", run_name="__main__")
 else:
-    runpy.run_path(str(root / "tools" / "mcp" / "chem_mcp_server.py"), run_name="__main__")
+    runpy.run_module("chem_mcp_server", run_name="__main__", alter_sys=True)
 """
 
 
@@ -587,10 +594,27 @@ def registered_manager_launcher(launcher: Path) -> Path | None:
         if handle.readline().rstrip() != REDIRECT_MARKER:
             return None
         target = json.loads(handle.readline().removeprefix("# "))
+    if not isinstance(target, str):
+        raise ValueError("portable_manager_redirect_invalid")
     manager_launch = Path(target)
     if not manager_launch.is_absolute() or manager_launch.name != "launch_active.py":
         raise ValueError("portable_manager_redirect_invalid")
     return manager_launch
+
+
+def _verify_manager_state(manage: dict, target: Path, binding: dict) -> None:
+    if (
+        target.is_symlink() or not target.is_file() or not isinstance(binding, dict)
+        or not isinstance(binding.get("release"), str) or not isinstance(binding.get("python"), str)
+    ):
+        raise ValueError("portable_existing_manager_invalid")
+    verified = manage["diagnose"](Path(binding["release"]), Path(binding["python"]))
+    probe = verified.get("probe_output", {})
+    if verified["status"] != "ok" or any(
+        binding.get(key) not in (None, probe.get(key))
+        for key in ("release_id", "manifest_sha256")
+    ):
+        raise ValueError("portable_existing_manager_invalid")
 
 
 def _snapshot_existing_release(root: Path, destination: Path) -> None:
@@ -633,6 +657,9 @@ def migrate_to_manager(install_root: Path, manager_root: Path, releases_root: Pa
     manage = runpy.run_path(str(SOURCE_ROOT / "tools" / "mcp" / "manage_portable_mcp.py"))
     launch = root / "launch.py"
     target = manager / "launch_active.py"
+    checkpoint = releases / ".migration-ready.json"
+    previous = releases / "previous"
+    current = releases / "current"
     with _install_lock(root):
         if launch.is_symlink():
             raise ValueError("portable_migration_requires_plain_install")
@@ -640,39 +667,51 @@ def migrate_to_manager(install_root: Path, manager_root: Path, releases_root: Pa
             if redirect != target:
                 raise ValueError("portable_migration_already_redirected")
             state = manage["_read_state"](manager / "active-release.json")
-            current = state.get("current", {})
-            if (
-                not target.is_file() or not isinstance(current, dict)
-                or not isinstance(current.get("release"), str)
-                or not isinstance(current.get("python"), str)
-            ):
-                raise ValueError("portable_existing_manager_invalid")
-            verified = manage["diagnose"](Path(current["release"]), Path(current["python"]))
-            if verified["status"] != "ok" or (
-                current.get("release_id")
-                and verified.get("probe_output", {}).get("release_id") != current["release_id"]
-            ):
-                raise ValueError("portable_existing_manager_invalid")
+            binding = state.get("current")
+            _verify_manager_state(manage, target, binding)
             return {
                 "status": "already_migrated", "manager_root": str(manager),
-                "registered_launcher": str(launch), "current": current["release"],
+                "registered_launcher": str(launch), "current": binding["release"],
             }
-        if not root.is_dir() or launch.is_symlink() or (root / MANAGED_RELEASE_MARKER).exists():
+        if not launch.is_file() or (root / MANAGED_RELEASE_MARKER).exists():
             raise ValueError("portable_migration_requires_plain_install")
-        if manager.exists() or releases.exists():
-            raise ValueError("portable_migration_roots_must_be_new")
-        # The old process keeps resolving imports at the original root. Copy only
-        # the verified payload to create a separate rollback target.
-        releases.mkdir(parents=True)
-        previous = releases / "previous"
-        current = releases / "current"
+        original = {
+            "entry": str(launch), "manager": str(manager), "releases": str(releases),
+            "launcher_sha256": _file_record(launch)["sha256"],
+            "manifest_sha256": _file_record(root / "install-manifest.json")["sha256"],
+        }
+        resumed = manager.exists() or releases.exists()
         try:
-            _snapshot_existing_release(root, previous)
-            install(current)
-            manage["activate"](manager, previous, Path(sys.executable))
-            state = manage["activate"](manager, current, Path(sys.executable))
-            if state["previous"]["release"] != str(previous):
-                raise ValueError("portable_migration_rollback_unverified")
+            if resumed:
+                if checkpoint.is_symlink() or not checkpoint.is_file():
+                    raise ValueError("portable_migration_roots_must_be_new")
+                try:
+                    prepared = json.loads(checkpoint.read_bytes())
+                except (UnicodeError, json.JSONDecodeError) as error:
+                    raise ValueError("portable_migration_checkpoint_invalid") from error
+                if not isinstance(prepared, dict) or prepared.get("original") != original:
+                    raise ValueError("portable_migration_checkpoint_mismatch")
+                state = prepared.get("state")
+                if not isinstance(state, dict):
+                    raise ValueError("portable_migration_checkpoint_invalid")
+                for field, directory in (("current", current), ("previous", previous)):
+                    binding = state.get(field, {})
+                    if not isinstance(binding, dict) or binding.get("release") != str(directory):
+                        raise ValueError("portable_migration_checkpoint_mismatch")
+                    _verify_manager_state(manage, target, binding)
+            else:
+                # The old process keeps resolving imports at the original root.
+                releases.mkdir(parents=True)
+                _snapshot_existing_release(root, previous)
+                install(current)
+                manage["activate"](manager, previous, Path(sys.executable))
+                activated = manage["activate"](manager, current, Path(sys.executable))
+                state = {key: activated[key] for key in ("version", "current", "previous")}
+                if state["previous"]["release"] != str(previous):
+                    raise ValueError("portable_migration_rollback_unverified")
+                manage["_replace_text"](
+                    checkpoint, json.dumps({"original": original, "state": state}), prefix=".migration-",
+                )
             source = (
                 f"{REDIRECT_MARKER}\n# {json.dumps(str(target))}\n"
                 "import os, subprocess, sys\n"
@@ -680,7 +719,19 @@ def migrate_to_manager(install_root: Path, manager_root: Path, releases_root: Pa
                 "if os.name != 'nt':\n    os.execv(sys.executable, args)\n"
                 "raise SystemExit(subprocess.run(args, check=False).returncode)\n"
             )
-            manage["_replace_text"](launch, source, prefix=".portable-redirect-")
+
+            @manage["serialized_activation"]
+            def publish(manager_path: Path) -> None:
+                live = manage["_read_state"](manager_path / "active-release.json")
+                if (
+                    live != state
+                    or _file_record(launch)["sha256"] != original["launcher_sha256"]
+                    or _file_record(root / "install-manifest.json")["sha256"] != original["manifest_sha256"]
+                ):
+                    raise ValueError("portable_migration_binding_changed_before_publication")
+                manage["_replace_text"](launch, source, prefix=".portable-redirect-")
+
+            publish(manager)
         except Exception as exc:
             # Keep complete candidates for diagnosis. The registered entrypoint
             # changes only after both release paths and rollback have verified.
@@ -688,6 +739,7 @@ def migrate_to_manager(install_root: Path, manager_root: Path, releases_root: Pa
     return {
         "status": "migrated", "manager_root": str(manager),
         "registered_launcher": str(launch), "current": str(current), "previous": str(previous),
+        "resumed": resumed,
     }
 
 
