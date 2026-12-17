@@ -113,6 +113,25 @@ def test_mbar_converts_reduced_energy_to_kj_per_mole():
     )
     assert sampled["target_state_indices"] == []
     assert sampled["free_energy_differences_kj_mol"][0][1] == pytest.approx(2.4943387854)
+    constant = mbar_delta(
+        dict(
+            temperature_k=300,
+            reduced_potentials=[[0] * 8, [7] * 8],
+            sample_counts=[4, 4],
+        )
+    )
+    assert constant["overlap_diagnostics"]["identifiability"] == "connected"
+    with pytest.raises(ValueError, match="numerically disconnected"):
+        mbar_delta(
+            dict(
+                temperature_k=300,
+                reduced_potentials=[
+                    [0, 0, 0, 0, 50, 50, 50, 50],
+                    [50, 50, 50, 50, 0, 0, 0, 0],
+                ],
+                sample_counts=[4, 4],
+            )
+        )
 
 
 def test_ti_equal_duration_blocks_weight_irregular_samples():
@@ -145,6 +164,26 @@ def test_ti_equal_duration_blocks_weight_irregular_samples():
     assert uncertainty["windows"][1]["block_means_kj_mol"] == pytest.approx([1.5, 4.5])
     assert uncertainty["sem_kj_mol"] == pytest.approx(np.hypot(0.125, 0.5 * 1.5))
     assert uncertainty["ci95_kj_mol"][0] < result["delta_kj_mol"]
+
+
+def test_mbar_identifies_endpoints_through_an_intermediate_window():
+    from chem_compute_md.free_energy import FreeEnergyIdentifiabilityError, mbar_delta
+
+    # Two equal-volume basins. State 1 samples both, states 0 and 2 one each.
+    spec = dict(
+        temperature_k=300,
+        reduced_potentials=[[0] * 8 + [80] * 8, [0] * 16, [80] * 8 + [0] * 8],
+        sample_counts=[4, 8, 4],
+    )
+    for threshold in (0, 0.1):
+        result = mbar_delta(dict(spec, minimum_sampled_overlap=threshold))
+        assert result["overlap"][0][2] < np.finfo(float).eps
+        assert result["overlap_diagnostics"]["identifiability"] == "connected"
+        assert result["free_energy_differences_kj_mol"][0][2] == pytest.approx(0)
+        assert result["uncertainty_kj_mol"][0][2] > 0
+    with pytest.raises(FreeEnergyIdentifiabilityError) as exc:
+        mbar_delta(dict(spec, minimum_sampled_overlap=0.3))
+    assert exc.value.diagnostic["status"] == "disconnected_at_requested_threshold"
 
 
 def test_mbar_tracks_decorrelated_columns_and_checks_sampled_overlap():
@@ -504,6 +543,191 @@ def test_alchemlyb_references_for_time_block_ti_bar_and_mbar():
     assert bar["delta_kj_mol"] == pytest.approx(bar_ref.delta_f_.iloc[0, 1] * rt)
 
 
+def test_openmm_lambda_sampling_feeds_ti_bar_and_mbar_over_mcp(tmp_path):
+    openmm = pytest.importorskip("openmm")
+    from mcp.client.stdio import stdio_client
+    from openmm import app, unit
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        router_stdio_parameters,
+        skill_example,
+    )
+
+    from mcp import ClientSession
+
+    temperature = 300.0
+    force_constant = 0.01
+    lambdas = [0.0, 0.5, 1.0]
+    topology = app.Topology()
+    chain = topology.addChain()
+    residue = topology.addResidue("X", chain)
+    topology.addAtom("X", app.element.carbon, residue)
+    system = openmm.System()
+    system.addParticle(39.0 * unit.dalton)
+    force = openmm.CustomExternalForce("0.5*k*(x-lambda)^2")
+    force.addGlobalParameter("k", force_constant)
+    force.addGlobalParameter("lambda", 0.0)
+    force.addParticle(0, [])
+    system.addForce(force)
+    integrator = openmm.LangevinMiddleIntegrator(
+        temperature * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds
+    )
+    integrator.setRandomNumberSeed(2027)
+    simulation = app.Simulation(
+        topology, system, integrator, openmm.Platform.getPlatformByName("Reference")
+    )
+    reduced_by_window = []
+    derivative_by_window = []
+    time_by_window = []
+    for state_lambda in lambdas:
+        simulation.context.setParameter("lambda", state_lambda)
+        simulation.context.setPositions([[state_lambda, 0, 0]] * unit.nanometer)
+        simulation.context.setVelocitiesToTemperature(
+            temperature * unit.kelvin, 100 + int(state_lambda * 10)
+        )
+        simulation.step(200)
+        positions = []
+        derivatives = []
+        times = []
+        for frame in range(120):
+            simulation.step(2)
+            x = float(
+                simulation.context.getState(getPositions=True).getPositions(asNumpy=True)[0, 0]
+                / unit.nanometer
+            )
+            positions.append(x)
+            derivatives.append(-force_constant * (x - state_lambda))
+            times.append(frame * 0.004)
+        energies = []
+        for target_lambda in lambdas:
+            simulation.context.setParameter("lambda", target_lambda)
+            target_energies = []
+            for x in positions:
+                simulation.context.setPositions([[x, 0, 0]] * unit.nanometer)
+                target_energies.append(
+                    float(
+                        simulation.context.getState(getEnergy=True).getPotentialEnergy()
+                        / unit.kilojoule_per_mole
+                    )
+                )
+            energies.append(target_energies)
+        reduced_by_window.append(np.asarray(energies) / (0.00831446261815324 * temperature))
+        derivative_by_window.append(derivatives)
+        time_by_window.append(times)
+    reduced = np.concatenate(reduced_by_window, axis=1)
+    counts = [values.shape[1] for values in reduced_by_window]
+    forward = reduced[1, : counts[0]] - reduced[0, : counts[0]]
+    reverse = reduced[0, -counts[1] :] - reduced[1, -counts[1] :]
+    ti_windows = [
+        {"lambda": value, "time_ps": times, "dudlambda_kj_mol": derivatives}
+        for value, times, derivatives in zip(
+            lambdas, time_by_window, derivative_by_window, strict=True
+        )
+    ]
+
+    async def invoke():
+        async with (
+            stdio_client(router_stdio_parameters(tmp_path)) as streams,
+            ClientSession(*streams) as session,
+        ):
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            tool = "md_analysis_free_energy"
+
+            async def call(arguments):
+                response = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=tool, arguments=arguments),
+                )
+                assert response.structuredContent["status"] == "ok", response.structuredContent
+                return response.structuredContent["result"]
+
+            mbar = await call(
+                skill_example("chem-md-real-compute-runbook", tool, case="openmm_lambda_windows")
+                | dict(reduced_potentials=reduced.tolist(), sample_counts=counts)
+            )
+            bar = await call(
+                dict(
+                    method="bar",
+                    temperature_k=temperature,
+                    forward_delta_u_kj_mol=forward.tolist(),
+                    reverse_delta_u_kj_mol=reverse.tolist(),
+                )
+            )
+            ti = await call(
+                dict(method="ti", temperature_k=temperature, ti_windows=ti_windows, blocks=4)
+            )
+            return mbar, bar, ti
+
+    mbar, bar, ti = asyncio.run(invoke())
+    assert mbar["overlap_diagnostics"]["identifiability"] in {"connected", "weak_overlap"}
+    assert np.max(np.abs(np.asarray(mbar["free_energy_differences_kj_mol"]))) < 1.0
+    assert abs(bar["delta_kj_mol"]) < 1.0
+    assert abs(ti["delta_kj_mol"]) < 1.0
+
+
+def test_gromacs_dhdl_xvg_ti_matches_explicit_window_input(tmp_path):
+    from mcp.client.stdio import stdio_client
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        router_stdio_parameters,
+        skill_example,
+    )
+
+    from mcp import ClientSession
+
+    rows = ["# synthetic GROMACS dhdl", '@ s0 legend "dH/dl"']
+    for time, value in zip(range(8), [0, 1, 2, 3, 0, 1, 2, 3], strict=True):
+        rows.append(f"{time} {value}")
+    left = tmp_path / "lambda0.dhdl.xvg"
+    right = tmp_path / "lambda1.dhdl.xvg"
+    left.write_text("\n".join(rows) + "\n")
+    right.write_text(
+        "\n".join(
+            f"{time} {value + 2}"
+            for time, value in zip(range(8), [0, 1, 2, 3, 0, 1, 2, 3], strict=True)
+        )
+        + "\n"
+    )
+    args = skill_example(
+        "chem-md-real-compute-runbook", "md_analysis_free_energy", case="gromacs_dhdl_ti"
+    )
+    args["gromacs_dhdl_windows"] = [
+        {"path": str(left), "lambda": 0},
+        {"path": str(right), "lambda": 1},
+    ]
+    explicit = dict(
+        method="ti",
+        temperature_k=300,
+        blocks=2,
+        ti_windows=[
+            {"lambda": 0, "time_ps": list(range(8)), "dudlambda_kj_mol": [0, 1, 2, 3, 0, 1, 2, 3]},
+            {"lambda": 1, "time_ps": list(range(8)), "dudlambda_kj_mol": [2, 3, 4, 5, 2, 3, 4, 5]},
+        ],
+    )
+
+    async def invoke():
+        async with (
+            stdio_client(router_stdio_parameters(tmp_path)) as streams,
+            ClientSession(*streams) as session,
+        ):
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+
+            async def call(arguments):
+                response = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_free_energy", arguments=arguments),
+                )
+                assert response.structuredContent["status"] == "ok", response.structuredContent
+                return response.structuredContent["result"]
+
+            return await call(args), await call(explicit)
+
+    parsed, reference = asyncio.run(invoke())
+    assert parsed["delta_kj_mol"] == pytest.approx(reference["delta_kj_mol"])
+    assert parsed["uncertainty"]["windows"][0]["sample_count"] == 8
+    assert parsed["scientific_qualification_passed"] is False
+
+
 def test_green_kubo_stream_matches_full_centered_result():
     from chem_compute_md.transport_properties import green_kubo
 
@@ -610,6 +834,38 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
             mbar = await call(free_tool, skill_example(skill, free_tool, case="mbar_targets"))
             assert mbar["target_state_indices"] == [2, 3]
             assert mbar["selected_input_column_indices"] == [[1, 2, 3], [5, 6, 7]]
+            bridged = await call(free_tool, skill_example(skill, free_tool, case="mbar_bridge"))
+            assert bridged["overlap_diagnostics"]["identifiability"] == "connected"
+            assert bridged["free_energy_differences_kj_mol"][0][2] == pytest.approx(0)
+            disconnected = skill_example(skill, free_tool, case="mbar_targets")
+            disconnected["reduced_potentials"] = [
+                [0, 0, 0, 0, 50, 50, 50, 50],
+                [50, 50, 50, 50, 0, 0, 0, 0],
+            ]
+            disconnected["sample_counts"] = [4, 4]
+            disconnected.pop("include_sample_indices", None)
+            blocked = (
+                await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=free_tool, arguments=disconnected),
+                )
+            ).structuredContent
+            assert blocked["status"] == "blocked"
+            assert blocked["result"]["identifiability"]["status"] == "numerically_disconnected"
+            assert "intermediate lambda" in blocked["result"]["identifiability"]["suggestion"]
+            explicit = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool=free_tool,
+                    arguments=disconnected | {"minimum_sampled_overlap": 1e-12},
+                ),
+            )
+            assert explicit.structuredContent["status"] == "blocked"
+            assert (
+                explicit.structuredContent["result"]["identifiability"]["status"]
+                == "disconnected_at_requested_threshold"
+            )
             sampled_only = skill_example(skill, free_tool, case="mbar_targets")
             sampled_only["reduced_potentials"] = sampled_only["reduced_potentials"][:2]
             assert (await call(free_tool, sampled_only))["target_state_indices"] == []
