@@ -11,6 +11,78 @@ import pytest
 from ase.io.vasp import read_vasp
 
 
+def test_qha_volume_temperature_stdio(tmp_path, monkeypatch):
+    repo = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(repo / "packages/chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from chem_compute_vasp.modeling.specialized import fit_static_eos
+
+    temperatures = [0, 100, 200, 300, 400, 500, 600]
+    volumes = [95, 100, 105, 110, 115]
+    points = [
+        {
+            "source_ref": f"fixture:volume:{volume}",
+            "structure_sha256": hashlib.sha256(f"NaCl-{volume}".encode()).hexdigest(),
+            "volume_angstrom3": volume,
+            "static_energy_ev": -10 + 0.0005 * (volume - 105) ** 2,
+            "unit_cell_atoms": 2,
+            "free_energy_kj_mol": [-0.001 * value for value in temperatures],
+            "entropy_j_mol_k": [0 if value == 0 else 0.01 * value for value in temperatures],
+            "heat_capacity_j_mol_k": [0 if value == 0 else 20 for value in temperatures],
+        }
+        for volume in volumes
+    ]
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="phonon_qha")
+    example["arguments"]["workdir"] = str(tmp_path)
+    example["arguments"]["qha"].update(
+        volume_points=points, temperatures_k=temperatures, pressure_gpa=0
+    )
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"),
+    })
+    try:
+        initialize_mcp(process)
+        definition = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": "vasp_parse_phonon", "detail": "full",
+        })
+        assert "qha" in definition["tools"][0]["inputSchema"]["properties"]
+        response = call_mcp_tool(process, "chem_compute_call_tool", example)
+        result = response["result"]
+        assert response["call_status"] == "ok"
+        assert result["status"] == "review"
+        assert result["temperature_k"] == [float(value) for value in temperatures[:-1]]
+        assert result["unit_cell_atoms"] == 2
+        assert result["pressure_gpa"] == 0
+        assert result["equilibrium_volume_angstrom3"][0] == pytest.approx(105, abs=1e-3)
+        static = fit_static_eos(volumes, [point["static_energy_ev"] for point in points], "vinet")
+        assert static["volume_angstrom3"] == pytest.approx(105, abs=1e-3)
+        assert result["equilibrium_volume_angstrom3"][0] == pytest.approx(
+            static["volume_angstrom3"], abs=1e-3
+        )
+        second_difference = (
+            points[1]["static_energy_ev"] - 2 * points[2]["static_energy_ev"] + points[3]["static_energy_ev"]
+        ) / 25
+        finite_difference_bulk_gpa = 105 * second_difference * 160.21766208
+        assert result["bulk_modulus_gpa"][0] == pytest.approx(finite_difference_bulk_gpa, rel=2e-3)
+        points[-1].pop("entropy_j_mol_k")
+        incomplete = call_mcp_tool(process, "chem_compute_call_tool", example)["result"]
+        assert incomplete["status"] == "incomplete"
+        assert incomplete["retry_points"][0]["source_ref"] == "fixture:volume:115"
+        points[-1]["entropy_j_mol_k"] = [0 if value == 0 else 0.01 * value for value in temperatures]
+        points[-1]["imaginary_mode_count"] = 1
+        blocked = call_mcp_tool(process, "chem_compute_call_tool", example)["result"]
+        assert blocked["status"] == "blocked"
+        assert blocked["blockers"] == ["imaginary_modes_require_anharmonic_review"]
+    finally:
+        process.kill()
+        process.wait()
+
+
 def _xml(atoms, forces):
     def vectors(name, rows):
         return f'<varray name="{name}">' + "".join(

@@ -1296,6 +1296,36 @@ def _native_phonon_schema() -> JsonDict:
                  "temperatures_k", "dos_sigma_thz", "imaginary_tolerance_thz", "enforce_acoustic_sum_rule"])
 
 
+def _phonon_qha_schema() -> JsonDict:
+    point = object_schema(
+        {
+            "source_ref": {"type": "string", "minLength": 1},
+            "structure_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
+            "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
+            "static_energy_ev": {"type": "number"},
+            "unit_cell_atoms": {"type": "integer", "minimum": 1},
+            "free_energy_kj_mol": {"type": "array", "minItems": 3, "maxItems": 128, "items": {"type": "number"}},
+            "entropy_j_mol_k": {"type": "array", "minItems": 3, "maxItems": 128, "items": {"type": "number"}},
+            "heat_capacity_j_mol_k": {"type": "array", "minItems": 3, "maxItems": 128, "items": {"type": "number"}},
+            "imaginary_mode_count": {"type": "integer", "minimum": 0},
+        },
+        required=["source_ref", "volume_angstrom3", "static_energy_ev", "unit_cell_atoms"],
+    )
+    return object_schema(
+        {
+            "volume_points": {"type": "array", "minItems": 5, "maxItems": 32, "items": point},
+            "temperatures_k": {
+                "type": "array", "minItems": 3, "maxItems": 128, "uniqueItems": True,
+                "items": {"type": "number", "minimum": 0},
+            },
+            "pressure_gpa": {"type": "number", "minimum": 0},
+            "eos": {"enum": ["vinet", "murnaghan", "birch_murnaghan"]},
+            "t_max": {"type": "number", "minimum": 0},
+        },
+        required=["volume_points", "temperatures_k"],
+    )
+
+
 def output_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
@@ -1404,6 +1434,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "qha": {
+                        **_phonon_qha_schema(),
+                        "description": "Run native Phonopy QHA over same-composition volume points. Static energy is eV/cell, phonon free energy is kJ/mol, entropy and Cv are J/(mol K).",
+                    },
                     "native_force_series": _native_phonon_schema(),
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},

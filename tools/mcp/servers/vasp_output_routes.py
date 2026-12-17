@@ -761,6 +761,13 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import find_frequency_outcar, observe_frequency_outcar
 
     workdir = Path(arguments["workdir"]).resolve()
+    if spec := arguments.get("qha"):
+        try:
+            from chem_compute_vasp.modeling.phonon_qha import solve_qha
+
+            return solve_qha(spec)
+        except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError) as exc:
+            return {"status": "unavailable", "reason": str(exc), "scientific_qualification_status": "not_evaluated"}
     if spec := arguments.get("native_force_series"):
         from chem_compute_vasp.modeling.phonon_native import solve_collected_phonons
 
