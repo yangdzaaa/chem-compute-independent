@@ -271,6 +271,8 @@ def test_orca_dipole_table_keeps_its_columns_and_ignores_the_soc_title():
     2 32262.2 309.96 spin forbidden
     """
     assert transitions(legacy, False)[1]["strength_evidence"] == "printed_spin_forbidden"
+    triplet = transitions(legacy.replace("spin forbidden", "spin forbidden (mult=3)"), False)[1]
+    assert triplet["multiplicity"] == 3 and triplet["f"] == 0
     with pytest.raises(ValueError, match="unverified_orca_transition_row"):
         transitions(legacy.replace("spin forbidden", "missing"), False)
 
@@ -284,6 +286,109 @@ def test_orca_vibration_tables_in_one_energy_step_are_ambiguous():
     request = dict(sources=[dict(engine="orca", kind="ir", path="mixed.out", method="HF", basis="def2-SVP", fwhm=10)])
     row, = batch(request, lambda _: (text.encode(), "mixed"), {"orca": (VERSION, read_scientific)})["rows"]
     assert row["status"] == "blocked" and row["reason"] == "ambiguous_orca_vibration_blocks"
+
+
+def test_orca_legacy_spectrum_headers_and_export_through_source_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from openpyxl import load_workbook
+
+    project = tmp_path / "project"
+    project.mkdir()
+    # Table layout modeled on the public cclib ORCA 4.2 fixtures.
+    body = """|  1> ! rks b3lyp sto-3g numfreq
+FINAL SINGLE POINT ENERGY -1
+VIBRATIONAL FREQUENCIES
+  6: 76.62 cm**-1
+  7: 120.35 cm**-1
+NORMAL MODES
+IR SPECTRUM
+-----------
+
+ Mode    freq (cm**-1)   T**2         TX         TY         TZ
+-------------------------------------------------------------------
+  6: 76.62 0.077434 ( -0.000002 -0.000002 0.278270)
+  7: 120.35 0.000000 ( 0 0 0)
+
+RAMAN SPECTRUM
+--------------
+
+ Mode    freq (cm**-1)   Activity   Depolarization
+-------------------------------------------------------------------
+  6:  76.62  0.000000  0.597149
+  7: 120.35  2.483069  0.750000
+
+****ORCA TERMINATED NORMALLY****
+"""
+    source = project / "orca.out"
+    source.write_text(body)
+    tool = "visualization_molecular_analysis"
+    request = skill_example("chem-orca", tool, case="legacy_raman")
+    args = request["arguments"]
+    args["project_root"] = str(project)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "visualization", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+
+        def call(arguments, number):
+            validate(arguments, schema)
+            return call_mcp_tool(
+                process, "chem_compute_call_tool", dict(request, arguments=arguments), number,
+            )["result"]
+
+        report = call(args, 4)["result"]
+        raman, infrared = report["rows"]
+        assert raman["status"] == "available", raman
+        assert infrared["reason"] == "orca_ir_reports_transition_moment_squared"
+        assert [stick["mode_index"] for stick in raman["sticks"]] == [6, 7]
+        assert [stick["activity_angstrom4_dalton"] for stick in raman["sticks"]] == [0, 2.483069]
+        assert raman["sticks"][1]["depolarization_ratio"] == 0.75
+        assert call(dict(project_root=str(project), operation="export_data", format="xlsx",
+                         output_path="raman.xlsx", document=report), 5)["status"] == "exported"
+        book = load_workbook(project / "raman.xlsx", read_only=True)
+        header, _, row = book["Sticks"].values
+        assert row[header.index("activity_angstrom4_dalton")] == 2.483069
+        assert row[header.index("depolarization_ratio")] == 0.75
+        book.close()
+        source.write_text(body.replace("2.483069  0.750000", "2.483069"))
+        invalid = call(args, 6)["result"]["rows"][0]
+        assert invalid["reason"] == "unverified_orca_raman_row"
+        source.write_text(body)
+        recovered = call(args, 7)["result"]
+        assert recovered["rows"] == report["rows"] and recovered["reused_spectra"] == 1
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_orca_legacy_nmr_separator_allows_blank_lines_but_rejects_partial_sites():
+    from chem_compute_core.molecular_spectra import magnetic
+
+    request = dict(kind="nmr", element="C", method="B3LYP", basis="STO-3G",
+                   reference_name="TMS", reference_ppm=180, reference_method="B3LYP",
+                   reference_basis="STO-3G")
+    text = """CHEMICAL SHIELDING SUMMARY (ppm)
+--------------------------------
+
+
+ Nucleus  Element    Isotropic     Anisotropy
+ -------  -------  ------------   ------------
+  0 C 114.054 147.521
+  1 C 117.720 132.276
+
+"""
+    lines = magnetic(text, request, False)
+    assert [line["atom_index"] for line in lines] == [0, 1]
+    assert [line["x"] for line in lines] == pytest.approx([65.946, 62.280])
+    with pytest.raises(ValueError, match="unverified_orca_shielding_row"):
+        magnetic(text.replace("117.720 132.276", "117.720"), request, False)
 
 
 def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):

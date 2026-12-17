@@ -75,6 +75,12 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `co
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"run.out","method":"B3LYP","basis":"def2-SVP","kind":"uv_vis","fwhm":0.1,"expected_roots":[1,2]}]}}}
 ```
 
+ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `Depolarization`（无量纲）。`Sticks` 页保留原值，展宽仍由激光波长和温度决定。若同一日志的 IR 表只打印 `T**2`，该行返回 `orca_ir_reports_transition_moment_squared`。需比较 km/mol 时，使用打印了该单位的 `Int` 列。旧 UV-Vis 表的 `spin forbidden (mult=3)` 保留零振子强度和三重态标签，NMR 表按 ppm 列和指定参考物换算。[公开 ORCA 4.2 样本](https://github.com/cclib/cclib-data/tree/master/ORCA/ORCA4.2) · [ORCA 振动光谱文档](https://orca-manual.mpi-muelheim.mpg.de/contents/spectroscopyproperties/vibrations.html)
+
+```json mcp=visualization_molecular_analysis case=legacy_raman
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"cache_projections":true,"sources":[{"engine":"orca","path":"orca.out","method":"B3LYP","basis":"STO-3G","kind":"raman","fwhm":10,"options":{"temperature_k":298.15,"laser_wavelength_nm":532,"activity_convention":"static"}},{"engine":"orca","path":"orca.out","method":"B3LYP","basis":"STO-3G","kind":"ir","fwhm":10}]}}}
+```
+
 确定振动或磁谱的线数时，可用 `expected_stick_count` 复核实际返回的线数。需要同时复核 IRC 和极小值的方法时，在 `irc_endpoints` 加 `parameters.electronic_model`，显式给出 `method`、`basis` 和 `environment`。逐点核对 `IRC STEP n` 或 `IRC POINT n` 到下一点或收敛标志之间的坐标，并确认首个点之前有起始几何。缺向或缺帧时按 `recovery` 定位角色，使用该角色的输入或输出恢复。两向都满足方可比较端点。
 
 ```json mcp=visualization_molecular_analysis case=poll

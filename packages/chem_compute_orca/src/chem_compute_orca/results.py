@@ -176,6 +176,8 @@ def printed_vibrations(text: str) -> dict[str, Any]:
                     (i for i, token in enumerate(tokens) if token.lower() in {"int", "intensity"}),
                     None,
                 )
+                if column is None and "t**2" in line.lower() and "freq" in line.lower():
+                    reason = "orca_ir_reports_transition_moment_squared"
             elif "km/mol" in line:
                 unit = (
                     column is not None and len(tokens) >= column and tokens[column - 1] == "km/mol"
@@ -184,7 +186,8 @@ def printed_vibrations(text: str) -> dict[str, Any]:
             if row:
                 index = int(row[1])
                 if column is None or not unit:
-                    reason = "ir_km_mol_intensity_column_unavailable"
+                    if reason != "orca_ir_reports_transition_moment_squared":
+                        reason = "ir_km_mol_intensity_column_unavailable"
                     continue
                 if index not in modes or not math.isclose(
                     float(row[2]), modes[index]["frequency_cm1"], abs_tol=0.02
