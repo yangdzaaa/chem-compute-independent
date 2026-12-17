@@ -10,6 +10,7 @@ from typing import Any
 from cclib.parser import FChk, Gaussian
 from chem_compute_core.molecular_analysis import scientific_json
 
+from chem_compute_gaussian.electronic_summary import route_methods
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
 VERSION = "gaussian.scientific-reader.v20"
@@ -62,6 +63,12 @@ def _accepted_energy(parsed, level):
         energies = {"ONIOM": family.get("oniom_extrapolated_energy_hartree")} if family.get("oniom_layers_complete") else {}
     else:
         energies = {**parsed["printed_electronic"]["correlated_total_hartree"], "SCF": parsed["last_scf_energy_hartree"]}
+    route = parsed.get("route_metadata") or {}
+    requested = str(level).upper()
+    methods = {str(method).upper() for method in route_methods(route.get("route_line", ""))["methods"]}
+    normalized = re.sub(r"^(?:RO|R|U)(?=MP)", "", requested)
+    if methods and requested != "SCF" and normalized not in methods and requested not in methods:
+        raise ValueError("gaussian_method_not_confirmed")
     if energies.get(level) is None:
         raise ValueError("requested_gaussian_total_unavailable")
     return energies[level]

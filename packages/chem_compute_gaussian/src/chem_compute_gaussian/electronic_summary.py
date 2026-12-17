@@ -4,13 +4,22 @@ import re
 
 from .family_evidence import NUMBER, finite_numbers
 
+_COMPOSITE_METHODS = (
+    "CBS-APNO", "CBS-QB3", "G3MP2B3", "G3B3", "G4MP2", "W1BD", "G4", "G3",
+)
 _METHOD = re.compile(
-    r"(?i)(?<![\w-])(?P<method>(?:RO|R|U)?MP2|CCSD(?:\(T\))?|CASSCF|CASPT2|NEVPT2)"
-    r"(?=\s|/|\(|=|$)"
+    r"(?i)(?<![\w-])(?P<method>"
+    + "|".join((*_COMPOSITE_METHODS, r"(?:RO|R|U)?MP[234]", r"CCSD(?:\(T\))?", "CASSCF", "CASPT2", "NEVPT2"))
+    + r")(?=\s|/|\(|=|$)"
 )
 _ACTIVE_SPACE = re.compile(r"(?i)\bCASSCF\s*\(\s*(\d+)\s*,\s*(\d+)(?=[,\s)])")
-_MP2_TOTAL = re.compile(rf"^[ \t]*(?:E2\s*=\s*{NUMBER}\s+)?E((?:RO|R|U)?MP2)\s*=\s*({NUMBER})[ \t\r]*$")
+_MP_TOTAL = re.compile(rf"^[ \t]*(?:E2\s*=\s*{NUMBER}\s+)?E((?:RO|R|U)?MP[234])\s*=\s*({NUMBER})[ \t\r]*$")
 _CC_TOTAL = re.compile(rf"^[ \t]*(CCSD(?:\(T\))?)\s*=\s*({NUMBER})[ \t\r]*$")
+_COMPOSITE_TOTAL = re.compile(
+    rf"^[ \t]*(?:E\()?(CBS-APNO|CBS-QB3|G3MP2B3|G3B3|G4MP2|W1BD|G4|G3)"
+    rf"(?:\))?[ \t]*(?:\(0[ \t]*K\))?[ \t]*=[ \t]*({NUMBER})[ \t\r]*$",
+    re.I,
+)
 _NORMAL_END = re.compile(r"^[ \t]*Normal termination of Gaussian\b", re.I)
 
 
@@ -36,7 +45,7 @@ class ElectronicSummary:
         if "SCF Done:" in line:
             self.energies.clear()
             self.energy_labels.clear()
-        if "MP2" in line or "CCSD" in line:
+        if any(marker in line.upper() for marker in ("MP", "CCSD", "CBS-", "G3", "G4", "W1")):
             self.consume_correlated(line)
         if _NORMAL_END.match(line):
             self.terminated = True
@@ -71,10 +80,14 @@ class ElectronicSummary:
                         self.bonds[(i, j)] = value
 
     def consume_correlated(self, line):
-        if (match := _MP2_TOTAL.match(line)) and (values := finite_numbers(match[2])):
-            level, label = "MP2", "E" + match[1]
+        if (match := _MP_TOTAL.match(line)) and (values := finite_numbers(match[2])):
+            level = re.sub(r"^(?:RO|R|U)(?=MP)", "", match[1].upper())
+            label = "E" + match[1]
         elif (match := _CC_TOTAL.match(line)) and (values := finite_numbers(match[2])):
             level = label = match[1]
+        elif (match := _COMPOSITE_TOTAL.match(line)) and (values := finite_numbers(match[2])):
+            level = match[1].upper()
+            label = match[0].split("=", 1)[0].strip()
         else:
             return
         if self.terminated:
