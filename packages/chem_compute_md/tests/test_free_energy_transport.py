@@ -1,7 +1,4 @@
 import asyncio
-import os
-import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -325,26 +322,19 @@ def test_helfand_matches_explicit_origins_with_shear_and_blocks():
         einstein_helfand(dict(spec, time_ps=[*time[:-1], time[-1] + 0.05]))
 
 
-def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path, monkeypatch):
+def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
     from mcp.client.stdio import stdio_client
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        router_stdio_parameters,
+        skill_example,
+    )
 
-    from mcp import ClientSession, StdioServerParameters
-
-    root = Path(__file__).resolve().parents[3]
-    monkeypatch.syspath_prepend(str(root / "packages/chem_compute_core/tests"))
-    from _mcp_test_helpers import skill_example
+    from mcp import ClientSession
 
     skill = "chem-md-real-compute-runbook"
 
     async def invoke():
-        server = StdioServerParameters(
-            command=sys.executable,
-            args=[str(root / "tools/mcp/chem_mcp_server.py")],
-            env={
-                "PYTHONPATH": os.pathsep.join(str(p) for p in (root / "packages").glob("*/src")),
-                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
-            },
-        )
+        server = router_stdio_parameters(tmp_path)
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             await session.call_tool("chem_compute_list_servers", {})

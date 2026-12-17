@@ -138,7 +138,7 @@ def test_source_stdio_deployed_scoring_and_recovery(deployed_model):
 async def _deployed_stdio(case):
     from mcp.client.stdio import stdio_client
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     weight, source, _, recipe = case
     root = Path(__file__).resolve().parents[3]
@@ -147,11 +147,9 @@ async def _deployed_stdio(case):
         "chem-ml-real-compute-runbook", "mlip_score_structure", case="deployed_nequip"
     )
     request = {**sample, "structure": str(source), "project_root": str(source.parent)}
-    server = StdioServerParameters(command=sys.executable, args=[str(root / "tools/mcp/chem_mcp_server.py")], cwd=root, env={
-        **os.environ, "PYTHONPATH": os.pathsep.join(map(str, sorted((root / "packages").glob("*/src")))),
-        "CHEM_COMPUTE_REPO_ROOT": str(root), "CHEM_COMPUTE_PROJECT_ROOT": str(source.parent),
-        "CHEM_COMPUTE_EVIDENCE_ROOT": str(source.parent), "OMP_NUM_THREADS": "1",
-    })
+    server = helpers["router_stdio_parameters"](
+        source.parent, CHEM_LOCAL_MODELS_CONFIG=os.environ["CHEM_LOCAL_MODELS_CONFIG"]
+    )
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()
         inventory = await client.call_tool("chem_compute_list_servers", {"compact": True})

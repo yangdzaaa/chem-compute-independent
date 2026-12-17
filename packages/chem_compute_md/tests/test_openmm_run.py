@@ -6,11 +6,13 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
-from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+from packages.chem_compute_core.tests._mcp_test_helpers import (
+    router_stdio_parameters,
+    skill_example,
+)
 
 
 def test_openmm_engine_stdio(tmp_path):
@@ -19,7 +21,7 @@ def test_openmm_engine_stdio(tmp_path):
     import numpy as np
     from mcp.client.stdio import stdio_client
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     gro = tmp_path / "input.gro"
     gro.write_text(
@@ -42,18 +44,9 @@ def test_openmm_engine_stdio(tmp_path):
     for key in ("coordinate", "topology", "output_dir"):
         arguments[key] = str(tmp_path / arguments[key])
     run = Path(arguments["output_dir"])
-    root = Path(__file__).resolve().parents[3]
 
     async def invoke():
-        server = StdioServerParameters(
-            command=sys.executable,
-            args=[str(root / "tools/mcp/chem_mcp_server.py")],
-            env={
-                "PYTHONPATH": os.pathsep.join(map(str, (root / "packages").glob("*/src"))),
-                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
-                "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
-            },
-        )
+        server = router_stdio_parameters(tmp_path)
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             await session.call_tool("chem_compute_list_servers", {})
@@ -246,7 +239,7 @@ def test_amber_openmm_engine_checkpoint(tmp_path):
     mdtraj = pytest.importorskip("mdtraj")
     from mcp.client.stdio import stdio_client
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     structure = parmed.Structure()
     atom_type = parmed.AtomType("AR", 1, 39.948, 18)
@@ -265,18 +258,9 @@ def test_amber_openmm_engine_checkpoint(tmp_path):
     structure.save(arguments["coordinate"], format="rst7")
     bad_coordinates = tmp_path / "mismatch.rst7"
     structure[:1].save(str(bad_coordinates), format="rst7")
-    root = Path(__file__).resolve().parents[3]
 
     async def invoke():
-        server = StdioServerParameters(
-            command=sys.executable,
-            args=[str(root / "tools/mcp/chem_mcp_server.py")],
-            env={
-                "PYTHONPATH": os.pathsep.join(map(str, (root / "packages").glob("*/src"))),
-                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
-                "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
-            },
-        )
+        server = router_stdio_parameters(tmp_path)
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             await session.call_tool("chem_compute_list_servers", {})
@@ -324,7 +308,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
     import numpy as np
     from mcp.client.stdio import stdio_client
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages/chem_compute_core/tests"))
@@ -384,15 +368,7 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
     )
 
     async def invoke():
-        server = StdioServerParameters(
-            command=sys.executable,
-            args=[str(root / "tools/mcp/chem_mcp_server.py")],
-            env={
-                "PYTHONPATH": os.pathsep.join(map(str, (root / "packages").glob("*/src"))),
-                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
-            },
-            cwd=str(tmp_path),
-        )
+        server = router_stdio_parameters(tmp_path)
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             await session.call_tool("chem_compute_list_servers", {})

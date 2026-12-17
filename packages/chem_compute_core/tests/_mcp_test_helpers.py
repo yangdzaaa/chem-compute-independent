@@ -42,6 +42,26 @@ def portable_test_binding() -> tuple[Path, Path] | None:
     return entrypoint, release
 
 
+def router_stdio_parameters(project: Path, **overrides: str):
+    """Use the same installation for SDK calls and Skill fixtures."""
+    from mcp import StdioServerParameters
+
+    binding = portable_test_binding()
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(project),
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        **overrides,
+    }
+    if binding is None:
+        env["PYTHONPATH"] = os.pathsep.join(map(str, sorted((ROOT / "packages").glob("*/src"))))
+        args = [str(ROOT / "tools" / "mcp" / "chem_mcp_server.py")]
+    else:
+        args = ["-I", str(binding[0])]
+    return StdioServerParameters(command=sys.executable, args=args, env=env, cwd=project)
+
+
 def skill_example(
     skill: str,
     example: str,

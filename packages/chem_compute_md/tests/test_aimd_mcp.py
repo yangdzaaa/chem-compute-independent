@@ -13,27 +13,17 @@ from pathlib import Path
 import pytest
 from ase.io import read
 from mcp.client.stdio import stdio_client
+from packages.chem_compute_core.tests._mcp_test_helpers import router_stdio_parameters
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession
 
-ROOT = Path(__file__).resolve().parents[3]
 CELL = [[6, 0, 0], [1.5, 5, 0], [0, 0, 6]]
 TOOL = "md_analysis_aimd"
 
 
 @asynccontextmanager
 async def _router(project):
-    server = StdioServerParameters(
-        command=sys.executable,
-        args=[str(ROOT / "tools/mcp/chem_mcp_server.py")],
-        env={
-            "PYTHONPATH": os.pathsep.join(str(path) for path in (ROOT / "packages").glob("*/src")),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "CHEM_COMPUTE_EVIDENCE_ROOT": str(project),
-            "OPENBLAS_NUM_THREADS": "1",
-            "OMP_NUM_THREADS": "1",
-        },
-    )
+    server = router_stdio_parameters(project, PYTHONDONTWRITEBYTECODE="1")
     async with stdio_client(server) as stream, ClientSession(*stream) as client:
         await client.initialize()
         yield client
