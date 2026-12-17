@@ -265,6 +265,8 @@ Supply a complete reversible open network for this finite-layer fragment. The ex
 
 For piecewise constant potential, pH or bulk activity, discover `schema=potential_protocol` with `task_family=microkinetics`. Supply a complete open network and a CHE or tabulated-energy convention when varying potential. Only CHE supports a pH override. Each stage starts from the baseline potential, pH and bulk activities and applies the overrides stated in that stage. Supply dimensionless `reservoir.activities` with evidence for their standard state and any concentration conversion. For a finite film the bulk activity may jump, while the protocol carries the layer activity and surface amounts through the jump. Each segment's times are in seconds from that segment's start. The top-level yield sums reaction exchange over the protocol. Capacitive current, migration and transient double-layer physics require separate models. On failure inspect the segment index, correct the conditions and rerun.
 
+For a film coupled to an electrochemical stage sequence, inspect `film_inventory` across the complete sequence. Its signed reaction exchange and integrated bulk influx must account for the final minus initial film inventory in molecules per reference site. Supply unchanged film capacity and exchange coefficient across stages. Set a distinct evidence-backed stage bulk activity if the inlet changes with the potential. An explicit `exchange_s_inv=0` closes that layer to the bulk while retaining exchange with the surface. Such a layer conserves its inventory plus the amount transferred to the surface by reaction.
+
 ```json mcp=chem_compute_campaign_plan_followups case=reservoir-step
 {
   "task": {
@@ -399,6 +401,8 @@ Supply the complete species and reaction steps for the pools in this review frag
 
 Discover the fit document by calling `chem_compute_campaign_plan_followups` directly with `{"task":{"task_family":"microkinetics","schema":"fit_kinetics"}}`. The following synthetic example fits one transition-state shift using two transient coverages with specified correlated errors. It uses a 1 bar standard state, a unit reservoir activity and one site per reference site. The supplied observation times are in seconds and the energy inputs are in eV.
 
+For ideal-solution reservoirs, full fit receipts retain the input concentration, standard concentration (mol L⁻¹), and conversion evidence under `input_conditions[].reservoirs`. Use these fields when recreating the activity for a follow-up condition.
+
 ```json mcp=chem_compute_campaign_plan_followups case=correlated_adsorption
 {
   "task": {
@@ -465,6 +469,8 @@ For a temperature model, add a transition-state shift with `entropy_reference_te
 To propagate converged bootstrap samples, set `settings.sample_replay` with known condition IDs, a sample count limit and a holdout weighted-RMSE limit. The pooled score and each independently held-out condition must meet the limit. An unresolved replay needs revised model or holdout evidence. Inspect nonlinear empirical quantiles alongside the local intervals. Supply one lattice mapping or a list keyed by condition ID in `sample_replay.lattice`. Each mapping needs a lattice document with open-network rate rules, the site-pool mapping, the event budget and named net products. Set `independent_sample_streams` to generate separate kMC simulations even for repeated draws of an identical rate network. `lattice_uncertainty` compares distinct networks, averages repeated independent simulations within each network, and reports `conditional_simulation_estimates`. The correction for replica uncertainty requires known conditional errors and disjoint recorded seeds. Forward and lattice rankings use their separately reported observation windows. Finite-sample reversals and marginal extrapolation flags require sampling and applicability review. A partial lattice receipt contains a `resume_handoff` for the direct kMC operation.
 
 Apply this fragment to a fit document with an existing condition `low` and independent holdout measurements. The optional `require_training_marginal_support` withholds replay outside the measured marginal ranges or where a comparison axis lacks training evidence. For mapped kMC, `lattice_extrapolation` assesses the end of the lattice trajectory against measured horizons separately. If only the lattice horizon is outside support, the forward samples remain available. Rebind to a supported time window or extend the independent measurement coverage. Marginal checks leave joint support unassessed.
+
+For a full lattice sample result, retain `rate_context` and `effective_rates` with the source network SHA-256. The forward and reverse rates are per matching lattice assignment in s⁻¹, after applying the named reservoir activities. Fixed activities remain part of the mapping. A film inventory, unrepresented time-dependent conditions or coverage-dependent rates need a separately modeled spatial boundary.
 
 ```json mcp=chem_compute_campaign_plan_followups case=fit-bootstrap-holdout
 {
@@ -743,7 +749,22 @@ To cross-check your own open network, use `{"cantera_schema":"mapped"}` and pass
 
 In the mapped example, the optional `sensitivity` reports finite-time coverage and net flux derivatives per eV for a paired change to the named transition-state energy. It moves both barriers consistently. Repeat with a smaller step before interpreting the derivative in a new network. If the perturbed barrier is invalid, use a smaller step or revise the sourced model.
 
+Use the gated `{"cantera_schema":"compare"}` query to inspect the multi-condition input. Supply each condition with its own complete temperature, gas partial and standard pressures, and source. Compare coverage and signed production over the sampled history, site balance at each sample, and the standard-state log ratio of forward to reverse rates. `detail="summary"` keeps endpoints and comparison metrics. Resubmit individual failed conditions with corrected inputs. Positive resolved product fluxes support the optional selectivity derivative at the endpoint. That derivative describes the specified finite-time state. A steady-state control analysis requires stationary baseline and perturbed trajectories.
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-compare-conditions
+{"task":{"task_id":"native-comparison","task_family":"microkinetics","gate_status":"PASS",
+  "handoff":{"cantera_compare":{"detail":"summary","conditions":[]}}}}
+```
+
+Complete the example by adding named `conditions` with `id` and `input` in the mapped-network schema.
+
+With at least two samples in the final stationary window of each baseline and perturbed run, `steady_control` may report dimensionless derivatives of log net rate and log selectivity. It estimates `-kBT × d ln(observable)/dG‡` while holding species energies and reservoirs fixed. The diagnostic withholds coefficients for unresolved steady residuals or nonpositive product fluxes. Consider longer windows and smaller energy perturbations when assessing a new system.
+
 For a data-only CatMAP handoff, discover `{"catmap_schema":"export"}` or `{"catmap_schema":"readback"}`. The export records ordered descriptors, species, conditions and reversible barriers at the declared reference descriptor in a Chem Compute JSON receipt. Use the payload and its SHA-256 together for `catmap_readback`. You can attach a `result` with the CatMAP version, source SHA-256 and coverage points indexed by the exact exported descriptor values. Read back the missing point count and retain any original solver diagnostics. A native CatMAP setup needs separately reviewed species definitions, energy scaling and a descriptor model that reproduces the supplied conditions. This JSON format has no executable setup code and cannot express potential-dependent energetics. [CatMAP model setup](https://catmap.readthedocs.io/en/latest/tutorials/creating_a_microkinetic_model.html)
+
+For cross-checking CatMAP at the barrier reference descriptor, supply `catmap_readback.comparison` with the matched open `network` and `flux_tolerance_per_site_s`. Bind explicit gas partial pressures to the export and use a matching 1 bar standard for every gas. Specify identical elementary-step IDs, directions, and two barriers. A single unreported surface species can be recovered by the unit site inventory. Include signed `net_gas_flux_per_site_s` for each gas when comparing rates. The comparison checks stationarity of the supplied coverage and the sampled terminal window of the internal trajectory. When either is unresolved, retain the external coverage receipt and revisit the solver residual, model or observation horizon.
+
+To reproduce the external run and round trip with CatMAP 0.3.1 at `ed04f914`, run `chem-compute-test packages/chem_compute_core/tests/test_campaign_handoffs.py -k native_catmap_dissociative_adsorption_replay` from a source checkout with the reviewed CatMAP source on the test interpreter's Python path. The test authors a fixed H₂ dissociation mechanism with frozen free energies, four temperature/pressure coordinates and a known equilibrium. It reads `coverage_map` and signed `turnover_frequency_map` from the external engine, then compares each reference condition through source MCP. This equilibrium example tests zero net flux and site occupancy. It does not qualify finite catalytic turnover or electrochemical kinetics. [CatMAP source revision](https://github.com/SUNCAT-Center/catmap/tree/ed04f9146a787b0e63b6febd96d8fe3b314c251b)
 
 ```json mcp=chem_compute_campaign_plan_followups case=catmap-data-export
 {"task":{"task_id":"catmap-data-only","task_family":"microkinetics","gate_status":"PASS",

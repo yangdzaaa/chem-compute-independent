@@ -4,10 +4,11 @@ import json
 import math
 from hashlib import sha256
 
+import numpy as np
 from pydantic import Field, model_validator
 
 from .kinetic_handoff import Input, Name
-from .open_kinetics import Amount, Count, Positive
+from .open_kinetics import Amount, Count, OpenNetwork, Positive, _compile, open_transient
 
 _FORMAT = "chem.compute.catmap-data.v1"
 
@@ -112,6 +113,7 @@ def catmap_export(data):
 class CatMapCoveragePoint(Input):
     descriptor: list[float] = Field(min_length=1, max_length=32)
     coverage: dict[Name, float] = Field(min_length=1, max_length=128)
+    net_gas_flux_per_site_s: dict[Name, float] | None = None
 
 
 class CatMapCoverageResult(Input):
@@ -120,10 +122,16 @@ class CatMapCoverageResult(Input):
     points: list[CatMapCoveragePoint] = Field(min_length=1, max_length=4096)
 
 
+class CatMapComparison(Input):
+    network: OpenNetwork
+    flux_tolerance_per_site_s: Positive
+
+
 class CatMapReadbackInput(Input):
     payload: dict
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     result: CatMapCoverageResult | None = None
+    comparison: CatMapComparison | None = None
 
 
 def catmap_schema(mode):
@@ -174,7 +182,12 @@ def catmap_readback(data):
                 value < 0 or value > 1 for value in row.coverage.values()
             ):
                 raise ValueError("catmap_result_requires_declared_coverage_fractions")
-        canonical["result"] = receipt.result.model_dump(mode="json")
+            if row.net_gas_flux_per_site_s is not None and (
+                not checked.gas_partial_pressures_bar
+                or row.net_gas_flux_per_site_s.keys() != checked.gas_partial_pressures_bar.keys()
+            ):
+                raise ValueError("catmap_result_requires_fluxes_for_declared_gas_species")
+        canonical["result"] = receipt.result.model_dump(mode="json", exclude_none=True)
         canonical["readback"].update(
             status="external_coverage_replayed",
             coverage_source="caller_supplied_catmap_result",
@@ -182,7 +195,131 @@ def catmap_readback(data):
             evaluated_points=len(seen),
             missing_points=len(expected - seen),
         )
+    if receipt.comparison is not None:
+        point = (
+            next(
+                (
+                    row
+                    for row in receipt.result.points
+                    if row.descriptor == checked.barrier_reference_descriptor
+                ),
+                None,
+            )
+            if receipt.result is not None
+            else None
+        )
+        if point is None:
+            canonical["comparison"] = dict(status="reference_descriptor_result_missing")
+        else:
+            try:
+                canonical["comparison"] = _compare_reference(checked, point, receipt.comparison)
+            except (ValueError, ArithmeticError) as exc:
+                canonical["comparison"] = dict(status="comparison_failed", reason=str(exc))
     return dict(
         canonical,
         type="catmap_data_readback",
+    )
+
+
+def _compare_reference(export, point, comparison):
+    net = comparison.network
+    if not export.gas_partial_pressures_bar:
+        return dict(status="gas_pressure_context_missing")
+    if (
+        list(net.pools.values()) != [1.0]
+        or net.film_boundary
+        or net.lateral_interactions
+        or any(step.coverage_barrier for step in net.steps)
+        or any(
+            row.charge or (row.sites and list(row.sites.values()) != [1])
+            for row in net.species.values()
+        )
+    ):
+        return dict(status="unsupported_network", reason="requires_neutral_fixed_monodentate_pool")
+    _, reservoir, left, right, rates = _compile(net)
+    if (
+        set(net.species) != set(export.species_names)
+        or net.steps[0].temperature_k != export.temperature_k
+        or set(reservoir) != export.gas_partial_pressures_bar.keys()
+        or any(
+            net.species[name].pressure_bar != pressure
+            or net.species[name].standard_pressure_bar != 1.0
+            for name, pressure in export.gas_partial_pressures_bar.items()
+        )
+        or not point.coverage.keys() <= net.initial.keys()
+    ):
+        return dict(
+            status="condition_mismatch", reason="species_temperature_pressure_or_standard_state"
+        )
+    reference_steps = {step.id: step for step in export.steps}
+    if reference_steps.keys() != {row["ts"] for row in rates} or any(
+        any(
+            row[side] != getattr(reference_steps[row["ts"]], side)
+            for side in ("reactants", "products")
+        )
+        or any(
+            not math.isclose(
+                row[field], getattr(reference_steps[row["ts"]], field), rel_tol=0, abs_tol=1e-10
+            )
+            for field in ("forward_barrier_ev", "reverse_barrier_ev")
+        )
+        for row in rates
+    ):
+        return dict(status="condition_mismatch", reason="stoichiometry_or_reference_barriers")
+    missing = net.initial.keys() - point.coverage.keys()
+    total = math.fsum(point.coverage.values())
+    if len(missing) > 1 or total > 1.0 + 1e-10 or (not missing and abs(total - 1) > 1e-10):
+        return dict(status="external_site_inventory_unresolved", declared_coverage_sum=total)
+    external_state = point.coverage | dict.fromkeys(missing, max(1.0 - total, 0.0))
+    activity = np.array([*(external_state[name] for name in net.initial), *reservoir.values()])
+    with np.errstate(over="raise", invalid="raise"):
+        forward = np.array([row["forward_s_inv"] for row in rates]) * np.prod(
+            activity**left, axis=1
+        )
+        reverse = np.array([row["reverse_s_inv"] for row in rates]) * np.prod(
+            activity**right, axis=1
+        )
+        surface_stoich = (right - left)[:, : len(net.initial)].T
+        external_residual = float(np.max(np.abs(surface_stoich @ (forward - reverse))))
+        resolution = float(np.max(np.spacing(np.abs(surface_stoich) @ (forward + reverse)))) * len(
+            rates
+        )
+    if max(external_residual, resolution) > net.residual_tolerance_s_inv:
+        return dict(
+            status="external_steady_state_unresolved",
+            residual_s_inv=external_residual,
+            residual_resolution_s_inv=resolution,
+        )
+    solved = open_transient(net.model_dump(mode="json", exclude_none=True))
+    if solved["steady_window"] != "within_tolerance":
+        return dict(
+            status="internal_steady_window_unresolved", residual_s_inv=solved["residual_s_inv"]
+        )
+    coverage_delta = {n: value - solved["coverage"][n] for n, value in point.coverage.items()}
+    flux_delta = (
+        {
+            n: value - solved["reservoir_production_per_site_s"][n]
+            for n, value in point.net_gas_flux_per_site_s.items()
+        }
+        if point.net_gas_flux_per_site_s is not None
+        else None
+    )
+    return dict(
+        status="compared",
+        descriptor=point.descriptor,
+        coverage_external_minus_internal=coverage_delta,
+        net_gas_flux_external_minus_internal_per_site_s=flux_delta,
+        flow_status="not_supplied"
+        if flux_delta is None
+        else "within_tolerance"
+        if all(
+            abs(v) <= comparison.flux_tolerance_per_site_s
+            and solved["flux_resolution_per_site_s"][n] <= comparison.flux_tolerance_per_site_s
+            for n, v in flux_delta.items()
+        )
+        else "unresolved_or_disagrees",
+        flux_tolerance_per_site_s=comparison.flux_tolerance_per_site_s,
+        internal_residual_s_inv=solved["residual_s_inv"],
+        external_residual_s_inv=external_residual,
+        external_residual_resolution_s_inv=resolution,
     )

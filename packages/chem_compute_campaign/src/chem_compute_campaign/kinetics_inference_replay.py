@@ -189,6 +189,7 @@ def lattice_sample(mapping, forward, sample_id):
                 log_ratio_residual=difference,
             )
         )
+    convention = forward["network"]["steps"][0]
     receipt = dict(
         status=sampled["status"],
         event_budget_per_replica=mapping.event_budget,
@@ -200,6 +201,22 @@ def lattice_sample(mapping, forward, sample_id):
         scientific_qualification=sampled["scientific_qualification"],
         normalization=sampled["normalization"],
         rate_ratio_checks=reversible,
+        rate_context=dict(
+            upstream_network_sha256=forward["network_sha256"],
+            temperature_k=convention["temperature_k"],
+            reference_state=convention["reference_state"],
+            rate_unit="s^-1 per matching lattice assignment",
+            reservoir_boundary="fixed_activity",
+        ),
+        effective_rates=[
+            dict(
+                rule_id=rule["rule_id"],
+                forward_s_inv=rule["forward_s_inv"],
+                reverse_s_inv=rule["reverse_s_inv"],
+                reservoir_activities=rule["provenance"]["reservoir_activities"],
+            )
+            for rule in sampled["rates"]
+        ],
         independent_sample_streams=mapping.independent_sample_streams,
         replica_selectivity=[
             dict(

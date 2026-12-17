@@ -103,7 +103,7 @@ class LateralInteractions(Input):
 
 class FilmBoundary(Input):
     initial_activity: Amount
-    exchange_s_inv: Positive
+    exchange_s_inv: Amount
     amount_per_site_per_activity: Positive
     evidence: Name
 

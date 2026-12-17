@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 import numpy as np
 from ase.formula import Formula
 from pydantic import Field, model_validator
-from scipy.constants import Avogadro, elementary_charge
+from scipy.constants import Avogadro, Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
 from .kinetics_inference_forward import digest
@@ -66,12 +66,30 @@ class CanteraMappedInput(Input):
     sensitivity: CanteraBarrierSensitivity | None = None
 
 
+class CanteraCondition(Input):
+    id: Name
+    input: CanteraMappedInput
+
+
+class CanteraComparisonInput(Input):
+    conditions: list[CanteraCondition] = Field(min_length=1, max_length=16)
+    detail: Literal["summary", "full"] = "summary"
+
+    @model_validator(mode="after")
+    def distinct_conditions(self):
+        if len({row.id for row in self.conditions}) != len(self.conditions):
+            raise ValueError("cantera_comparison_condition_ids_must_be_distinct")
+        return self
+
+
 def cantera_schema(mode):
     if mode == "surface":
         return CanteraSurfaceInput.model_json_schema()
     if mode == "mapped":
         return CanteraMappedInput.model_json_schema()
-    raise ValueError("cantera_schema_requires_surface_or_mapped")
+    if mode == "compare":
+        return CanteraComparisonInput.model_json_schema()
+    raise ValueError("cantera_schema_requires_surface_mapped_or_compare")
 
 
 def _load_cantera():
@@ -403,7 +421,15 @@ def _mapped_integration(config, ct):
             for powers in right
         ]
         native_reverse = surface.reverse_rate_constants * np.asarray(reverse_scale) / density
+        forward_scale = [
+            math.prod(standards[name] ** power for name, power in zip(order, powers, strict=True))
+            for powers in left
+        ]
+        native_forward = surface.forward_rate_constants * np.asarray(forward_scale) / density
+        expected_forward = np.array([r["forward_s_inv"] for r in rates])
         expected_reverse = np.array([r["reverse_s_inv"] for r in rates])
+        if not np.allclose(native_forward, expected_forward, rtol=2e-9, atol=0):
+            raise ValueError("cantera_mapped_forward_rate_mismatch")
         if not np.allclose(native_reverse, expected_reverse, rtol=2e-9, atol=0):
             raise ValueError("cantera_mapped_reverse_rate_mismatch")
 
@@ -414,6 +440,9 @@ def _mapped_integration(config, ct):
                 surface.advance_coverages(time_s - elapsed, rtol=1e-10, atol=1e-13, max_steps=20000)
             elapsed = time_s
             coverage = dict(zip(network.initial, surface.coverages.tolist(), strict=True))
+            site_error = math.fsum(coverage.values()) - 1.0
+            if abs(site_error) > 1e-9 or min(coverage.values()) < -1e-11:
+                raise ValueError("cantera_mapped_site_inventory_violation")
             gas_flux = dict(
                 zip(
                     reservoir,
@@ -424,11 +453,16 @@ def _mapped_integration(config, ct):
             fwd = surface.forward_rates_of_progress / density
             rev = surface.reverse_rates_of_progress / density
             gross = surface_stoichiometry_abs @ (fwd + rev)
+            gross_gas = (surface.creation_rates + surface.destruction_rates)[gas_indices] / density
             snapshots.append(
                 dict(
                     time_s=time_s,
                     coverage=coverage,
+                    site_balance_error=site_error,
                     reservoir_production_per_site_s=gas_flux,
+                    gas_flux_resolution_per_site_s=dict(
+                        zip(reservoir, (np.spacing(gross_gas) * len(rates)).tolist(), strict=True)
+                    ),
                     residual_s_inv=float(
                         np.max(np.abs(surface.get_net_production_rates(surface) / density))
                     ),
@@ -447,6 +481,11 @@ def _mapped_integration(config, ct):
     except (RuntimeError, ArithmeticError) as exc:
         raise ValueError(f"cantera_mapped_integration_failed:{exc}") from exc
     final = snapshots[-1]
+    matched_history = {row["time_s"]: row for row in internal["history"]}
+    matched_history[network.time_s] = {
+        "coverage": internal["coverage"],
+        "production_per_site_s": internal["reservoir_production_per_site_s"],
+    }
     return dict(
         type="cantera_mapped_open_network",
         status="evaluated",
@@ -483,6 +522,27 @@ def _mapped_integration(config, ct):
             max_relative_reverse_rate_difference=float(
                 np.max(np.abs(native_reverse / expected_reverse - 1))
             ),
+            max_relative_forward_rate_difference=float(
+                np.max(np.abs(native_forward / expected_forward - 1))
+            ),
+            max_abs_log_equilibrium_ratio_difference=float(
+                np.max(
+                    np.abs(
+                        np.log(native_forward / expected_forward)
+                        - np.log(native_reverse / expected_reverse)
+                    )
+                )
+            ),
+            history_max_abs_coverage_difference=max(
+                abs(value - matched_history[row["time_s"]]["coverage"][name])
+                for row in snapshots
+                for name, value in row["coverage"].items()
+            ),
+            history_max_abs_reservoir_flux_difference_per_site_s=max(
+                abs(value - matched_history[row["time_s"]]["production_per_site_s"][name])
+                for row in snapshots
+                for name, value in row["reservoir_production_per_site_s"].items()
+            ),
             scipy_residual_s_inv=internal["residual_s_inv"],
         ),
         scientific_qualification="not_assessed",
@@ -499,7 +559,10 @@ def cantera_mapped_transient(data):
         if network.get("film_boundary"):
             raise ValueError("cantera_mapping_does_not_support_dynamic_inventory: use model=open")
     config = CanteraMappedInput.model_validate(data)
-    ct = _load_cantera()
+    return _mapped_with_sensitivity(config, _load_cantera())
+
+
+def _mapped_with_sensitivity(config, ct):
     measurement = config.sensitivity
     if measurement is None:
         return _mapped_integration(config, ct)
@@ -513,11 +576,19 @@ def cantera_mapped_transient(data):
         for step in changed["network"]["steps"]:
             if step["ts"] == measurement.transition_state:
                 step["forward_barrier_ev"] += sign * measurement.shift_ev
-        perturbed = _mapped_integration(CanteraMappedInput.model_validate(changed), ct)
-        endpoints.append(perturbed["endpoint"])
-    low, high = endpoints
+        try:
+            perturbed = _mapped_integration(CanteraMappedInput.model_validate(changed), ct)
+        except (ValueError, ArithmeticError) as exc:
+            result["sensitivity"] = dict(
+                status="unresolved", **measurement.model_dump(), reason=str(exc)
+            )
+            return result
+        endpoints.append(perturbed)
+    low_run, high_run = endpoints
+    low, high = (row["endpoint"] for row in endpoints)
     span = 2 * measurement.shift_ev
     result["sensitivity"] = dict(
+        status="evaluated",
         method="paired_transition_state_energy_central_difference",
         scope="finite_time_fixed_initial_and_reservoirs",
         **measurement.model_dump(),
@@ -528,5 +599,71 @@ def cantera_mapped_transient(data):
             name: (value - low["reservoir_production_per_site_s"][name]) / span
             for name, value in high["reservoir_production_per_site_s"].items()
         },
+        selectivity_per_ev={
+            name: (value - low["selectivity"][name]) / span
+            for name, value in high["selectivity"].items()
+        }
+        if low["selectivity"] is not None and high["selectivity"] is not None
+        else None,
     )
+    if config.selectivity_products:
+        result["sensitivity"]["steady_control"] = _steady_control(
+            config, low_run, result, high_run, span
+        )
     return result
+
+
+def _steady_control(config, low, baseline, high, span):
+    runs = (low, baseline, high)
+    tolerance = config.network.residual_tolerance_s_inv
+    if any(
+        len(run["history"]) < 2
+        or any(
+            max(row["residual_s_inv"], row["residual_resolution_s_inv"]) > tolerance
+            for row in run["history"][-2:]
+        )
+        for run in runs
+    ):
+        return dict(status="steady_window_unresolved")
+    factor = -Boltzmann * baseline["temperature_k"] / (elementary_charge * span)
+    products = {}
+    for name in config.selectivity_products:
+        endpoints = [run["endpoint"] for run in runs]
+        fluxes = [row["reservoir_production_per_site_s"][name] for row in endpoints]
+        selectivities = [(row["selectivity"] or {}).get(name, 0.0) for row in endpoints]
+        if any(
+            flux <= row["gas_flux_resolution_per_site_s"][name] or fraction <= 0
+            for row, flux, fraction in zip(endpoints, fluxes, selectivities, strict=True)
+        ):
+            products[name] = dict(status="positive_resolved_production_required")
+            continue
+        products[name] = dict(
+            status="evaluated",
+            rate_control=factor * (math.log(fluxes[-1]) - math.log(fluxes[0])),
+            selectivity_control=factor * (math.log(selectivities[-1]) - math.log(selectivities[0])),
+        )
+    return dict(status="sampled_window_stationary", products=products, dimensionless=True)
+
+
+def cantera_compare(data):
+    """Evaluate each complete condition independently and retain point failures."""
+    config = CanteraComparisonInput.model_validate(data)
+    ct = _load_cantera()
+    rows = []
+    for row in config.conditions:
+        try:
+            result = _mapped_with_sensitivity(row.input, ct)
+        except (ValueError, ArithmeticError) as exc:
+            rows.append(dict(id=row.id, status="failed", reason=str(exc)))
+            continue
+        if config.detail == "summary":
+            result.pop("history")
+        rows.append(dict(id=row.id, **result))
+    return dict(
+        type="cantera_condition_comparison",
+        detail=config.detail,
+        evaluated=sum(row["status"] == "evaluated" for row in rows),
+        failed=sum(row["status"] == "failed" for row in rows),
+        conditions=rows,
+        scientific_qualification="not_assessed",
+    )

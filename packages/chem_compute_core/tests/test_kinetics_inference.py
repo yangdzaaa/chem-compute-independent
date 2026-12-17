@@ -1212,6 +1212,29 @@ def test_batch_repeated_conditions_resume_to_identical_fit(problem):
     assert resumed["independent_validation"] == cold["independent_validation"]
 
 
+def test_fit_receipt_preserves_ideal_solution_reservoir_standard_state(problem):
+    before = evaluate_kinetics(problem, TRUTH)
+    condition = problem["conditions"][-1]
+    gas = condition["network"]["species"]["A"]
+    activity = gas.pop("pressure_bar") / gas.pop("standard_pressure_bar")
+    gas["ideal_solution"] = dict(
+        concentration_mol_L=activity * 0.2,
+        standard_concentration_mol_L=0.2,
+        evidence="synthetic equivalence at the same activity",
+    )
+    converted = evaluate_kinetics(problem, TRUTH)
+    assert converted["status"] == before["status"] == "complete"
+    assert converted["problem_sha256"] != before["problem_sha256"]
+    observations = converted["evaluation"]["conditions"][-1]["observations"]
+    previous = before["evaluation"]["conditions"][-1]["observations"]
+    assert [row["predicted"] for row in observations] == pytest.approx(
+        [row["predicted"] for row in previous], abs=1e-10
+    )
+    assert converted["input_conditions"][-1]["reservoirs"]["A"] == {
+        "ideal_solution": gas["ideal_solution"]
+    }
+
+
 def test_native_cantera_mapped_fit_and_held_out_validation(problem, tmp_path):
     pytest.importorskip("cantera")
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -1339,6 +1362,73 @@ def test_native_cantera_mapped_fit_and_held_out_validation(problem, tmp_path):
         )
         assert rescaled["endpoint"]["reservoir_production_per_site_s"] == pytest.approx(
             results[-1]["endpoint"]["reservoir_production_per_site_s"], abs=5e-9
+        )
+        batch = skill_example("chem-reaction-kinetics", tool, case="cantera-compare-conditions")
+        compare = batch["task"]["handoff"]["cantera_compare"]
+        missing_pressure = deepcopy(mapped)
+        missing_pressure["network"]["species"]["A"].pop("pressure_bar")
+        missing_pressure["network"]["species"]["A"].pop("standard_pressure_bar")
+        missing_pressure["network"]["species"]["A"]["activity"] = 0.75
+        compare["conditions"] = [
+            dict(id="original", input=mapped),
+            dict(id="pressure-scaled", input=scaled),
+            dict(id="missing-pressure", input=missing_pressure),
+        ]
+        comparison_schema = {"task": dict(batch["task"], handoff={"cantera_schema": "compare"})}
+        assert "conditions" in call_mcp_tool(process, tool, comparison_schema, 13)[
+            "required_followups"
+        ][0]["properties"]
+        summary = call_mcp_tool(process, tool, batch, 14)["required_followups"][0]
+        assert (summary["evaluated"], summary["failed"]) == (2, 1)
+        assert "explicit_ideal_gas_pressure" in summary["conditions"][-1]["reason"]
+        row = summary["conditions"][0]
+        assert "history" not in row and row["endpoint"] == results[-1]["endpoint"]
+        assert row["comparison"]["history_max_abs_coverage_difference"] < 5e-8
+        assert row["comparison"]["max_abs_log_equilibrium_ratio_difference"] < 1e-10
+        assert row["sensitivity"]["selectivity_per_ev"]["B"] == pytest.approx(
+            -row["sensitivity"]["selectivity_per_ev"]["C"], abs=1e-9
+        )
+        assert row["sensitivity"]["steady_control"]["status"] == "steady_window_unresolved"
+        compare.update(detail="full", conditions=[dict(id="missing-pressure", input=mapped)])
+        fixed = call_mcp_tool(process, tool, batch, 15)["required_followups"][0]
+        assert (fixed["evaluated"], fixed["failed"]) == (1, 0)
+        assert fixed["conditions"][0]["history"] == results[-1]["history"]
+        stationary = deepcopy(args)
+        candidate = stationary["task"]["handoff"]["cantera_mapped"]
+        candidate["network"].update(time_s=50.0, sample_times_s=[25.0, 50.0])
+        candidate["sensitivity"]["transition_state"] = "B_exit"
+        stationary_reply = call_mcp_tool(process, tool, stationary, 16)["required_followups"][0]
+        control = stationary_reply["sensitivity"]["steady_control"]
+        assert control["status"] == "sampled_window_stationary"
+        b_control = control["products"]["B"]
+        assert b_control["status"] == "evaluated"
+        high = candidate["network"]
+        temperature = stationary_reply["temperature_k"]
+        thermal_ev = Boltzmann * temperature / elementary_charge
+        dt = candidate["sensitivity"]["shift_ev"]
+        g = high["species"]["X*"]["g_ev"]
+        a, b, c = [high["species"][name]["pressure_bar"] for name in "ABC"]
+
+        def steady_rates(shift):
+            forward_ads, forward_b, forward_c = (
+                Boltzmann * temperature / Planck * math.exp(-(step["forward_barrier_ev"] + delta) / thermal_ev)
+                for step, delta in zip(high["steps"], (0, shift, 0), strict=True)
+            )
+            ratio = math.exp(g / thermal_ev)
+            adsorption = a * forward_ads + (b * forward_b + c * forward_c) / ratio
+            desorption = forward_ads * ratio + forward_b + forward_c
+            x = adsorption / (adsorption + desorption)
+            b_flux = forward_b * (x - b * (1 - x) / ratio)
+            c_flux = forward_c * (x - c * (1 - x) / ratio)
+            return b_flux, b_flux / (b_flux + c_flux)
+
+        low, high = steady_rates(-dt), steady_rates(dt)
+        assert [b_control["rate_control"], b_control["selectivity_control"]] == pytest.approx(
+            [
+                -thermal_ev * math.log(upper / lower) / (2 * dt)
+                for lower, upper in zip(low, high, strict=True)
+            ],
+            abs=2e-6,
         )
         fit = {"task": dict(args["task"], handoff=dict(
             model="fit_kinetics", document=problem, max_forward_solves=4000,
@@ -1766,6 +1856,11 @@ def test_sample_replay_selectivity_and_extrapolation_through_source_mcp(problem,
         assert replay["lattice_extrapolation"]["outside"]["observation_end_s"]["value"] == 20.0
         assert replay["forward_product_rankings"]["selectivity"]["reversal_observed"]
         assert replay["lattice_product_ranking"] is not None
+        completed = next(row for row in replay["samples"] if row["lattice"]["status"] == "complete")
+        lattice = completed["lattice"]
+        assert lattice["rate_context"]["upstream_network_sha256"] == completed["forward"]["network_sha256"]
+        assert lattice["rate_context"]["reservoir_boundary"] == "fixed_activity"
+        assert all(rate["forward_s_inv"] >= 0 for rate in lattice["effective_rates"])
         components = replay["lattice_uncertainty"]
         assert components["distinct_completed_parameter_samples"] <= replay["sample_count"]
         assert components["products"]["B"]["mean_conditional_replica_estimator_variance"] > 0

@@ -213,6 +213,75 @@ def test_stdio_reservoir_step_transports_layer_and_surface_state():
         assert prediction["film_boundary"]["CO"]["activity"] == pytest.approx(state[2] / 2, abs=5e-10)
 
 
+def test_stdio_potential_and_film_inventory_against_independent_radau(tmp_path):
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-step")
+    net = redox()
+    competing = competition.__wrapped__()
+    context = {key: net["species"]["*"][key] for key in ("reference_state", "method_profile")}
+    for name in ("CO", "CO*"):
+        net["species"][name] = dict(competing["species"][name], **context)
+    net["steps"].append(dict(competing["steps"][0], **context, ts="neutral-adsorption"))
+    net["initial"]["CO*"] = 0.0
+    net["film_boundary"] = {"CO": dict(initial_activity=0.2, exchange_s_inv=0.7,
+        amount_per_site_per_activity=2.0, evidence="synthetic film")}
+    net.pop("time_s")
+    net.update(args["task"]["handoff"])
+    args["task"]["handoff"] = net
+    stages = net["potential_protocol"]["stages"]
+    for stage, bulk in zip(stages, (0.3, 2.8), strict=True):
+        stage["reservoir"] = dict(activities={"CO": bulk}, evidence="synthetic inlet")
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)
+    })
+    try:
+        assert "potential_protocol" in _discover_mkm(process, "potential_protocol")["required"]
+        response = call_mcp_tool(process, CAMPAIGN, args, 5)
+        assert response["status"] == "ok", response
+        prediction = response["required_followups"][0]
+        stages[1]["reservoir"]["activities"]["H+"] = 0.2
+        failed = call_mcp_tool(process, CAMPAIGN, args, 6)
+        assert "activity_override_requires_non_CHE_reservoir:H+" in repr(failed["caveats"])
+        del stages[1]["reservoir"]["activities"]["H+"]
+        assert call_mcp_tool(process, CAMPAIGN, args, 7)["required_followups"][0] == prediction
+        net["film_boundary"]["CO"]["exchange_s_inv"] = 0.0
+        closed = call_mcp_tool(process, CAMPAIGN, args, 8)["required_followups"][0]
+        seal = closed["film_inventory"]["CO"]
+        assert seal["integrated_bulk_influx_per_site"] == 0.0
+        adsorbed = closed["segments"][-1]["prediction"]["coverage"]["CO*"]
+        assert seal["final_inventory_per_site"] + adsorbed == pytest.approx(0.4, abs=1e-11)
+        assert seal["closure_error_per_site"] == pytest.approx(0.0, abs=1e-11)
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+    kt = Boltzmann * 300 / elementary_charge
+    prefactor = Boltzmann * 300 / Planck
+    co_rate = prefactor * math.exp(-0.76 / kt)
+    state = [0.0, 0.0, 0.4, 0.0]
+    for stage, row in zip(stages, prediction["segments"], strict=True):
+        bulk = stage["reservoir"]["activities"]["CO"]
+        shift = 0.5 * (stage["potential_v"] + kt * math.log(10) * stage.get("ph", 0.0))
+        h_forward = prefactor * math.exp(-(0.65 + shift) / kt)
+        h_reverse = prefactor * math.exp(-(0.65 - shift) / kt)
+
+        def derivative(_time, values, bulk, h_forward, h_reverse):
+            h, co, film, _ = values
+            vacant = 1 - co - h
+            adsorption = co_rate * (vacant * film / 2 - co)
+            exchange = 0.7 * (2 * bulk - film)
+            return h_forward * vacant - h_reverse * h, adsorption, exchange - adsorption, exchange
+
+        independent = solve_ivp(derivative, (0, stage["duration_s"]), state, method="Radau",
+                                rtol=1e-12, atol=1e-14, args=(bulk, h_forward, h_reverse))
+        assert independent.success
+        state = independent.y[:, -1]
+        assert row["prediction"]["coverage"]["H*"] == pytest.approx(state[0], abs=5e-9)
+        assert row["prediction"]["coverage"]["CO*"] == pytest.approx(state[1], abs=5e-9)
+    inventory = prediction["film_inventory"]["CO"]
+    assert inventory["final_inventory_per_site"] == pytest.approx(state[2], abs=5e-9)
+    assert inventory["integrated_bulk_influx_per_site"] == pytest.approx(state[3], abs=5e-9)
+    assert inventory["closure_error_per_site"] == pytest.approx(0, abs=1e-10)
+
+
 def test_stdio_reservoir_sweep_pages_keep_named_activity_controls():
     args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="reservoir-grid")
     data = competition.__wrapped__()
