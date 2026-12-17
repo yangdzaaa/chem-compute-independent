@@ -5,7 +5,7 @@ import io
 import json
 from collections import Counter
 from dataclasses import dataclass
-from math import fsum
+from math import fsum, isfinite
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -28,7 +28,6 @@ from chem_compute_ml.grouped_regression import (
     _cv_splits,
     _dataset_version,
     _Record,
-    fit_numeric_regressor,
     label_provenance,
 )
 from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest
@@ -59,7 +58,7 @@ class CandidateExplanation(_Record):
     ranking: CandidateRanking | None = None
     domain_policy: Literal["diagnostic", "supported_only"] = Field(
         default="diagnostic",
-        description="With supported_only, withhold predictions and attributions outside the recorded descriptor support.",
+        description="With supported_only, withhold predictions and attributions outside descriptor support or for a declared element absent from the fit.",
     )
 
     @model_validator(mode="after")
@@ -101,11 +100,6 @@ def read_batch(raw, reference):
     batch = GroupedRegression.model_validate(raw)
     if batch.model_family != "random_forest" and batch.model_family not in FORMATS:
         raise ValueError(f"feature_explanation_requires_tree_regressor:{batch.model_family}")
-    if batch.tuning is not None:
-        raise ValueError(
-            "feature_explanation_refit_does_not_replay_nested_tuning: "
-            "for a final boosted model use predict_grouped_v1.local_sample_ids with the pinned artifact"
-        )
     if reference is not None and reference.get("matrix") is not None:
         supplied_matrix = reference["matrix"]
         keys = (
@@ -274,7 +268,102 @@ def check_held_labels(values, targets, groups, indices):
         raise ValueError("label_copy_in_held_features")
 
 
-def fit_tree_regressor(batch, values, targets, columns, *, negative_control=False):
+def tuning_replay(batch, groups, scope, reference, pin, plans):
+    """Bind the selected parameters to the matching grouped-regression partition."""
+    if batch.tuning is None:
+        return {}
+    if reference is None or pin is None:
+        raise ValueError("tuned_explanation_requires_pinned_regression_receipt")
+    options = batch.tuning
+    if options.completed_trials:
+        raise ValueError("tuned_explanation_requires_fold_bound_trials: rerun without imported trials")
+    outer_count = len(plans) if scope == "out_of_fold" else len(
+        evaluations(batch, groups, "out_of_fold")
+    )
+    has_final = bool(batch.coverage is not None or batch.candidates or batch.verify_reload
+                     or batch.export_model)
+    reports = reference.get("tuning")
+    if not isinstance(reports, list) or len(reports) != outer_count + has_final:
+        raise ValueError("reference_tuning_partition_count_mismatch")
+    if scope != "out_of_fold" and not has_final:
+        raise ValueError("tuned_final_fit_missing: rerun grouped regression with export_model")
+    defaults = {
+        "random_forest": {"max_depth", "min_samples_leaf"},
+        "xgboost": {"max_depth", "learning_rate"},
+        "lightgbm": {"num_leaves", "learning_rate"},
+        "catboost": {"depth", "learning_rate"},
+    }
+    allowed_extras = {
+        "random_forest": {"max_features", "max_samples"},
+        "xgboost": {"subsample", "colsample_bytree", "min_child_weight"},
+        "lightgbm": {"max_depth", "min_child_samples", "feature_fraction"},
+        "catboost": {"l2_leaf_reg", "random_strength", "bagging_temperature"},
+    }
+    family = batch.model_family
+    keys = set(options.search_space) or defaults[family]
+    if not keys <= defaults[family] | allowed_extras[family]:
+        raise ValueError("reference_tuning_unknown_parameter")
+
+    def valid_params(params):
+        return isinstance(params, dict) and params.keys() == keys and all(
+            type(value) in (int, float, str)
+            and (type(value) is not float or isfinite(value))
+            and (key not in options.search_space or value in options.search_space[key])
+            for key, value in params.items()
+        )
+
+    selected = {}
+    for plan in plans:
+        report = reports[plan.name if scope == "out_of_fold" else -1]
+        if not isinstance(report, dict):
+            raise ValueError(f"invalid_reference_tuning_report: {plan.name}")
+        trials = report.get("completed_trials")
+        if (
+            report.get("inner_folds") != options.inner_folds
+            or report.get("seed") != options.seed
+            or report.get("outer_labels_used") is not False
+            or not isinstance(trials, list)
+            or not 0 < len(trials) <= options.n_trials
+            or report.get("trial_count") != len(trials)
+        ):
+            raise ValueError(f"invalid_reference_tuning_report: {plan.name}")
+        complete = []
+        for number, trial in enumerate(trials):
+            if (
+                not isinstance(trial, dict)
+                or trial.get("number") != number
+                or trial.get("state") not in ("COMPLETE", "PRUNED", "FAIL")
+                or not valid_params(trial.get("params"))
+            ):
+                raise ValueError(f"invalid_reference_tuning_trial: {plan.name}")
+            if trial["state"] == "COMPLETE":
+                score = trial.get("value")
+                if type(score) not in (int, float) or not 0 <= score < float("inf"):
+                    raise ValueError(f"invalid_reference_tuning_trial: {plan.name}")
+                complete.append(trial)
+        best = min(complete, key=lambda trial: trial["value"], default=None)
+        if (
+            best is None
+            or report.get("best_params") != best["params"]
+            or report.get("best_value") != best["value"]
+        ):
+            raise ValueError(f"reference_tuning_best_trial_mismatch: {plan.name}")
+        if scope != "out_of_fold":
+            fitted = reference.get("parameters")
+            if not isinstance(fitted, dict) or any(
+                fitted.get(key) != value for key, value in best["params"].items()
+            ):
+                raise ValueError("reference_final_model_parameter_drift")
+        selected[plan.name] = dict(
+            parameters=best["params"],
+            best_mean_inner_fold_row_mae=best["value"],
+            trial_number=best["number"],
+            report_sha256=digest(report),
+        )
+    return selected
+
+
+def fit_tree_regressor(batch, values, targets, columns, *, negative_control=False, params=None):
     import numpy as np
     from sklearn.feature_selection import r_regression
 
@@ -292,8 +381,8 @@ def fit_tree_regressor(batch, values, targets, columns, *, negative_control=Fals
         scores = np.abs(r_regression(centered, targets - targets.mean(), center=False))
         ranked = np.argsort(-scores, kind="stable")[: batch.select_k]
         selected = [selected[i] for i in ranked]
-    model = _build_regressor(batch)
-    fit_numeric_regressor(model, batch.model_family, values[:, selected], targets)
+    model = _build_regressor(batch, params)
+    model.fit(values[:, selected], targets)
     return model, selected
 
 
@@ -377,6 +466,8 @@ def check_portable(
         if batch.rows[0].reference
         else None,
     )
+    if batch.tuning is not None:
+        snapshot["tuning"] = reference["tuning"]
     forest = batch.model_family == "random_forest"
     export(model, snapshot, batch.model_copy(update={"export_model": True}), spec)
     native = snapshot["artifact"]
@@ -415,6 +506,8 @@ def check_portable(
         "native_format",
         "native_sha256",
     )
+    if batch.tuning is not None:
+        keys += ("tuning",)
     if any(artifact.get(key) != native.get(key) for key in (*keys, "label_provenance")):
         raise ValueError("portable_forest_refit_drift" if forest else "portable_booster_refit_drift")
     query = dict(
@@ -482,13 +575,13 @@ def check_portable(
         dataset_sha256=native["dataset_version"]["sha256"],
         independently_pinned=expected_pin is not None,
         origin_authenticated=False,
-        candidates=_explain_candidates(candidates, artifact, names, query, ranking_fit)
+        candidates=_explain_candidates(candidates, artifact, names, query, ranking_fit, batch)
         if candidates
         else None,
     )
 
 
-def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
+def _explain_candidates(request, artifact, names, replay_query, ranking_fit, batch):
     from ase.formula import Formula
 
     query = {
@@ -527,10 +620,12 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
                 sample_id = source["id"]
                 metadata = metadata_by_id.get(sample_id, {})
                 sources[sample_id] = dict(
-                    source_sha256=source["source_sha256"],
+                    source_sha256=source["source_sha256"].lower(),
                     task_id=source.get("task_id"),
                     material_id=metadata.get("material_id"),
                     parent_id=metadata.get("parent_id"),
+                    matrix_parent_id=metadata.get("parent_id"),
+                    matrix_substrate_id=metadata.get("substrate_id"),
                     ordered_elements=metadata.get("ordered_elements"),
                     site_label=metadata.get("site_label"),
                     source_elements=sorted(
@@ -582,6 +677,15 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
                 consistent = False
             if not consistent:
                 raise ValueError(f"candidate_context_source_mismatch: {sample_id}:composition")
+        if context.element is not None:
+            try:
+                element_in_formula = context.element in Formula(
+                    context.composition, strict=True
+                ).count()
+            except ValueError:
+                element_in_formula = False
+            if not element_in_formula:
+                raise ValueError(f"candidate_element_not_in_composition: {sample_id}")
         if (
             parent_material.setdefault(context.parent_id, context.material_id)
             != context.material_id
@@ -611,6 +715,15 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
         background = next(iter(baselines)) if len(baselines) == 1 else None
         background_scope = "native_tree_training_path_distribution"
     thermal_unverified = training_label_basis(artifact)["basis"] == "thermal_reference_unverified"
+    training_rows = [row for row in batch.rows if row.split in (None, "train")]
+    training_elements = Counter(row.element for row in training_rows if row.element)
+    element_groups = {}
+    for row, group in zip(training_rows, components(training_rows), strict=True):
+        if row.element:
+            element_groups.setdefault(row.element, set()).add(group)
+    supported_strata = {(row.element, row.species) for row in training_rows} & {
+        (row.element, row.species) for row in batch.rows if row.split == "calibration"
+    }
     for row, domain in zip(predicted["predictions"], predicted["domain"], strict=True):
         sample_id = row["sample_id"]
         source = sources.get(sample_id, {})
@@ -619,7 +732,19 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
             raise ValueError(f"candidate_prediction_vector_mismatch: {sample_id}")
         calibrated = "lower" in row and "upper" in row
         in_support = domain["status"] == "inside"
-        withheld = request.domain_policy == "supported_only" and not in_support
+        context = request.contexts.get(sample_id)
+        element = context.element if context else None
+        element_rows = training_elements.get(element, 0)
+        unseen_element = element is not None and bool(training_elements) and not element_rows
+        element_support = dict(
+            element=element,
+            identity_basis="candidate_context" if element is not None else "unavailable",
+            status=("unseen_in_fit" if unseen_element else "represented_in_fit" if element_rows
+                    else "unknown"),
+            training_rows=element_rows if element is not None else None,
+            training_groups=len(element_groups.get(element, ())) if element is not None else None,
+        )
+        withheld = request.domain_policy == "supported_only" and (not in_support or unseen_element)
         path = {}
         if not withheld and trees is not None:
             path = portable_contributions(
@@ -631,19 +756,23 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
             local = native_local[sample_id]
             path = {key: value for key, value in local.items() if key not in {"domain", "sample_id"}}
             path["reconstructed"] = local["prediction"] + local["additivity_residual"]
-        context = request.contexts.get(sample_id)
         reference = artifact["label_context"]
         same_reference = (
             context is not None and reference is not None
             and context.reference == reference["reference"]
             and context.settings_hash == reference["settings_hash"]
         )
-        show_interval = calibrated and in_support and same_reference and not thermal_unverified
+        show_interval = (
+            calibrated and in_support and same_reference and not thermal_unverified
+            and (element is None or (element, context.species) in supported_strata)
+        )
         interval = dict(
             status="empirical" if show_interval
             else "descriptor_support_incomplete" if not in_support
+            else "element_outside_training_coverage" if unseen_element
             else "training_thermal_reference_unverified" if calibrated and thermal_unverified
-            else "candidate_calibration_reference_unverified" if calibrated
+            else "candidate_calibration_reference_unverified" if calibrated and not same_reference
+            else "candidate_calibration_stratum_unverified" if calibrated
             else "calibration_unavailable",
             lower=row["lower"] if show_interval else None,
             upper=row["upper"] if show_interval else None,
@@ -652,11 +781,15 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
             dict(
                 sample_id=sample_id,
                 **path,
-                explanation_status="withheld_descriptor_support" if withheld else "model_diagnostic",
+                explanation_status=(
+                    "withheld_descriptor_support" if withheld and not in_support
+                    else "withheld_element_support" if withheld else "model_diagnostic"
+                ),
                 unit=predicted["target"]["unit"],
                 source=source,
                 material_identity="declared_unseen" if source.get("material_id") else "unverified",
                 domain=domain,
+                element_support=element_support,
                 prediction_interval=interval,
                 label_evidence="unavailable",
                 feature_vector_sha256=vector_sha,
@@ -664,17 +797,19 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
         )
     by_sample = {record["sample_id"]: record for record in records}
     used_pairs = {sample for pair in request.pairs for sample in (pair.left, pair.right)}
-    ratios = ratio_evidence(request.ratios, {key: vectors[key] for key in used_pairs}, names)
     columns = {column["name"]: column["unit"] for column in artifact["features"]}
+    ratios = ratio_evidence(request.ratios, {key: vectors[key] for key in used_pairs}, columns)
     pairs = [
         pair_report(pair, by_sample, request.contexts, artifact, ratios, columns)
         for pair in request.pairs
     ]
     ranking = None
     if request.ranking:
-        alternates, bootstrap = ranking_fit(request.ranking, vectors)
+        def fit_alternates(plan, eligible):
+            return ranking_fit(plan, {name: vectors[name] for name in eligible}, eligible)
+
         ranking = ranking_report(
-            request.ranking, by_sample, alternates, request.contexts, artifact, bootstrap
+            request.ranking, by_sample, request.contexts, artifact, fit_alternates
         )
     return dict(
         scope="unlabelled_candidate_prediction",
@@ -682,6 +817,14 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
         records_sha256=digest(records),
         domain_policy=request.domain_policy,
         feature_columns=artifact["features"],
+        model_reference=dict(
+            artifact_sha256=query["expected_sha256"],
+            dataset_sha256=query["expected_dataset_sha256"],
+            selected_features=artifact["selected_features"],
+            final_tuned_parameters=(
+                artifact["tuning"][-1]["best_params"] if batch.tuning is not None else None
+            ),
+        ),
         pairs=pairs,
         ranking=ranking,
         input_links_sha256=predicted.get("input_links_sha256"),
@@ -702,7 +845,10 @@ def _candidate_adsorption_metadata(dataset):
     tagged = {
         key
         for key, row in metadata.items()
-        if any(field in row for field in ("parent_id", "species", "ordered_elements", "site_label"))
+        if any(
+            field in row
+            for field in ("parent_id", "substrate_id", "species", "ordered_elements", "site_label")
+        )
     }
     if not tagged:
         return metadata
@@ -850,6 +996,99 @@ def native_boosting_contributions(model, family, values, selected, predictions):
                 method="native_tree_shap",
             )
         )
+    return result
+
+
+def _raw_interactions(model, family, values):
+    if family == "xgboost":
+        from xgboost import DMatrix
+
+        scores = model.get_booster().predict(DMatrix(values, nthread=1), pred_interactions=True)
+        return "xgboost_pred_interactions", scores, None
+    if family == "catboost":
+        from catboost import Pool
+
+        scores = model.get_feature_importance(
+            Pool(values), type="ShapInteractionValues", thread_count=1
+        )
+        return "catboost_shap_interaction_values", scores, model.get_scale_and_bias()[1]
+    from shap import TreeExplainer
+
+    fitted = model.booster_ if family == "lightgbm" else model
+    explainer = TreeExplainer(fitted, feature_perturbation="tree_path_dependent")
+    scores = explainer.shap_interaction_values(values)
+    return "shap_tree_path_dependent", scores, explainer.expected_value
+
+
+def local_interactions(model, family, values, selected, names, main):
+    """Validate a square model-interaction decomposition against its main SHAP output."""
+    import numpy as np
+
+    try:
+        source, raw, bias = _raw_interactions(model, family, values[:, selected])
+        raw = np.asarray(raw)
+    except (ImportError, OSError):
+        return [dict(status="unavailable", reason="interaction_dependency_unavailable")] * len(main)
+    except Exception as exc:
+        return [
+            dict(status="unavailable", reason="backend_interaction_failed", error_type=type(exc).__name__)
+        ] * len(main)
+    width = len(selected)
+    padded = family in {"xgboost", "catboost"}
+    side = width + int(padded)
+    if raw.shape != (len(main), side, side) or not np.issubdtype(raw.dtype, np.floating):
+        return [dict(status="unavailable", reason="unexpected_interaction_shape", algorithm=source)] * len(main)
+    if family != "xgboost":
+        bias = np.asarray(bias).reshape(-1)
+        if bias.size != 1:
+            return [dict(status="unavailable", reason="unexpected_interaction_baseline", algorithm=source)] * len(main)
+    result = []
+    for row, details in zip(raw, main, strict=True):
+        tol = details["additivity_tolerance"]
+        base = details["baseline"]
+        target = np.asarray(details["contributions"])[selected]
+        matrix = row[:width, :width]
+        if not np.isfinite(row).all():
+            result.append(dict(status="unavailable", reason="nonfinite_interactions", algorithm=source))
+            continue
+        if family == "catboost":
+            # The border contains the model intercept. The path expectation
+            # also includes weighted leaf values, so take it from ShapValues.
+            intercept = float(bias[0])
+            border_error = max(
+                abs(row[-1, -1]), np.max(abs(row[-1, :-1] - intercept)),
+                np.max(abs(row[:-1, -1] - intercept)),
+            )
+        elif family == "xgboost":
+            border_error = max(
+                abs(row[-1, -1] - base), np.max(abs(row[-1, :-1])),
+                np.max(abs(row[:-1, -1])),
+            )
+        else:
+            border_error = abs(float(bias[0]) - base)
+        symmetry_error = float(np.max(abs(matrix - matrix.T)))
+        row_error = float(np.max(abs(matrix.sum(axis=1, dtype=float) - target)))
+        residual = float(base + matrix.sum(dtype=float) - details["prediction"])
+        if not isfinite(border_error) or max(border_error, symmetry_error, row_error, abs(residual)) > tol:
+            result.append(dict(status="unavailable", reason="interaction_decomposition_mismatch",
+                               algorithm=source))
+            continue
+        result.append(dict(
+            status="checked",
+            algorithm=source,
+            main_effect_diagonal={names[column]: float(matrix[i, i])
+                                  for i, column in enumerate(selected)},
+            pairs=[
+                dict(features=[names[selected[i]], names[selected[j]]],
+                     interaction=float(matrix[i, j]))
+                for i in range(width) for j in range(i + 1, width)
+            ],
+            max_symmetry_error=symmetry_error,
+            max_row_sum_error=row_error,
+            additivity_residual=residual,
+            baseline=base,
+            **({"backend_model_intercept": intercept} if family == "catboost" else {}),
+        ))
     return result
 
 

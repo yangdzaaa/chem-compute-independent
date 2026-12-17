@@ -143,6 +143,57 @@ def effect(report, kind, *features):
     )
 
 
+@pytest.mark.parametrize("family", ["random_forest", "xgboost", "lightgbm", "catboost"])
+def test_shap_interactions_recover_exact_binary_coalitions(family, monkeypatch):
+    from chem_compute_ml.grouped_regression import GroupedRegression, _build_regressor
+
+    from chem_compute_ml import feature_explanation_model as explanations
+
+    pytest.importorskip("shap" if family == "random_forest" else family, exc_type=ImportError)
+    if family == "lightgbm":
+        pytest.importorskip("shap", exc_type=ImportError)
+    batch = GroupedRegression.model_validate(dict(regression(), model_family=family))
+    # Fully crossed independent inputs with identical node cover under either split order.
+    cells = np.array([[0., 0., 1.], [1., 0., 1.], [0., 1., 1.], [1., 1., 1.]])
+    x = np.repeat(cells, 24, axis=0)
+    y = x[:, 0] * x[:, 1] + .13 * x[:, 0] + 3.
+    params = {
+        "random_forest": {"bootstrap": False, "max_depth": 2},
+        "xgboost": {"max_depth": 2},
+        "lightgbm": {"min_child_samples": 2},
+        "catboost": {"depth": 2, "bootstrap_type": "No", "random_strength": 0},
+    }
+    model = _build_regressor(batch, params[family])
+    model.fit(x, y)
+    prediction = model.predict(cells)
+    selected = [0, 1, 2]
+    names = ["first", "second", "constant"]
+    if family == "random_forest":
+        main = explanations.tree_shap_contributions(model, cells, selected, prediction)
+    else:
+        main = explanations.native_boosting_contributions(model, family, cells, selected, prediction)
+    out = explanations.local_interactions(model, family, cells, selected, names, main)
+    assert all(row["status"] == "checked" for row in out), out
+    second_difference = float(prediction[3] - prediction[2] - prediction[1] + prediction[0])
+    assert second_difference > 0.1
+    for i, row in enumerate(out):
+        # For independent balanced binary support, each off-diagonal term is
+        # one half the second difference of the four coalition expectations.
+        expected = (-1 if i in (1, 2) else 1) * second_difference / 8
+        assert row["pairs"][0]["features"] == names[:2]
+        assert row["pairs"][0]["interaction"] == pytest.approx(expected, abs=2e-6)
+        assert all(pair["interaction"] == pytest.approx(0) for pair in row["pairs"][1:])
+        assert row["main_effect_diagonal"]["constant"] == pytest.approx(0)
+        assert abs(row["additivity_residual"]) <= main[i]["additivity_tolerance"]
+    source, corrupted, bias = explanations._raw_interactions(model, family, cells)
+    corrupted = np.asarray(corrupted).copy()
+    corrupted[0, 0, 1] += 1
+    monkeypatch.setattr(explanations, "_raw_interactions", lambda *_: (source, corrupted, bias))
+    checked = explanations.local_interactions(model, family, cells, selected, names, main)
+    assert checked[0]["reason"] == "interaction_decomposition_mismatch"
+    assert checked[1:] == out[1:]
+
+
 def test_independent_joint_permutation_ablation_and_roundtrip():
     batch = regression()
     selected_id = "test-00-CO"
@@ -533,6 +584,15 @@ def test_metal_holdout_comparison_carries_its_own_background_and_rejects_parent_
     assert metal["background"]["sample_ids_sha256"] != local["background"]["sample_ids_sha256"]
     assert metal["baseline_scope"] == "training_interventional"
     assert {row["element"] for row in batch["rows"] if row["sample_id"] in expected} == {"Ni"}
+    assert metal["element_support"] == dict(
+        status="unseen_in_fit", training_rows=0, training_groups=0
+    )
+    primary = result["fold_reports"][local["fold"]]
+    assert metal["training_overlap"] == dict(
+        primary_rows=len(primary["training_ids"]),
+        comparison_rows=len(expected),
+        shared_rows=len(set(primary["training_ids"]) & set(expected)),
+    )
 
     contaminated = copy.deepcopy(batch)
     contaminated["rows"][2]["parent_id"] = contaminated["rows"][0]["parent_id"]
@@ -664,9 +724,9 @@ def test_budget_cache_repeatability_content_and_version_invalidation(monkeypatch
     original_fit = explanation.fit_tree_regressor
     calls = []
 
-    def observe(*args):
+    def observe(*args, **kwargs):
         calls.append(True)
-        return original_fit(*args)
+        return original_fit(*args, **kwargs)
 
     monkeypatch.setattr(explanation, "fit_tree_regressor", observe)
     report = explanation.explain_grouped_regression(options, cache=cache)
