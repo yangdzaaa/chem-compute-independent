@@ -714,7 +714,7 @@ def batch(root, options, *, cache=None):
             kind = item.get("kind", "bands")
             if "photon_window_ev" in item and item.get("kind") != "optics":
                 raise ValueError("photon_window_requires_optics")
-            if ({"max_photon_step_ev", "optical_regime", "optical_reference"} & item.keys()) and kind != "optics":
+            if ({"max_photon_step_ev", "optical_regime", "optical_reference", "optical_constants"} & item.keys()) and kind != "optics":
                 raise ValueError("photon_grid_controls_require_optics")
             if "gw_iteration" in item and item.get("kind") != "gw":
                 raise ValueError("gw_iteration_requires_gw")
@@ -790,11 +790,11 @@ def batch(root, options, *, cache=None):
                     return json.dumps(data, allow_nan=False, separators=(",", ":"))
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
-            version = "analysis_optics.v6" if kind == "optics" else "analysis.v7"
+            version = "analysis_optics.v7" if kind == "optics" else "analysis.v7"
             if item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:
-                version = "analysis_many_body.v4"
+                version = "analysis_many_body.v5"
             elif kind == "boltzwann":
                 version = "analysis_boltzwann.v6"
             cache_key = [version, item["source_sha256"], recipe]
@@ -813,11 +813,24 @@ def batch(root, options, *, cache=None):
                 data["response_status"] = "partial"
                 item["transport_tables"] = requested_transport_tables | item["transport_tables"]
             if "transport_analysis" in item:
+                from chem_compute_vasp.electronic_transport_references import lattice_artifact
                 from chem_compute_vasp.electronic_transport_tensors import transport_page
 
+                analysis = item["transport_analysis"]
+                lattice = lattice_issue = None
+                if "lattice_phono3py" in analysis:
+                    try:
+                        lattice_recipe = analysis["lattice_phono3py"]
+                        if lattice_recipe["electronic_source_sha256"].lower() != item["source_sha256"].lower():
+                            raise ValueError("lattice_pair_electronic_source_mismatch")
+                        lattice = lattice_artifact(root, lattice_recipe, cache=cache)
+                    except (OSError, ValueError) as exc:
+                        lattice_issue = str(exc)[:160]
+                        data["issues"]["lattice_phono3py"] = lattice_issue
+                        data["response_status"] = "partial"
                 page = transport_page(
                     data["transport"], data["coordinates"], data["two_dimensional_nonperiodic_axis_as_reported"],
-                    item["transport_analysis"],
+                    analysis, artifact=lattice, artifact_issue=lattice_issue,
                 )
                 data["transport_analysis"] = page
                 data["open_circuit_thermal_conductivity_computed"] = bool(page["rows_with_open_circuit_kappa"])
@@ -849,6 +862,8 @@ def batch(root, options, *, cache=None):
                     data["born_effective_charges"].pop("atoms")
                 for table in data.get("transport", {}).values():
                     table.pop("values")
+                if "optical_constants" in data:
+                    data["optical_constants"].pop("values")
             if item.get("kind", "bands") == "bands":
                 actions = []
                 if data.get("reference_warning"):

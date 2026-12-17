@@ -1206,10 +1206,12 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
     pairing = any("pair" in spec for spec in config["files"].values())
     spectral = "spectra" in config and not clean_run
     quantities = set()
+    photon_quantities = set()
     if spectral:
-        from servers.electronic_spectral_export import spectral_quantities
+        from servers.electronic_spectral_export import QUANTITIES_BY_REFERENCE, spectral_quantities
 
         quantities = spectral_quantities(config["spectra"])
+        photon_quantities = QUANTITIES_BY_REFERENCE["photon"]
     spectral_bands = bool(quantities & {"projection", "occupation"})
     strict_static = config.get("require_static_evidence", False)
     has_static = any("static_evidence" in spec for spec in config["files"].values())
@@ -1363,12 +1365,12 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             except (KeyError, OSError, ValueError) as exc:
                 record["issues"]["static_evidence"] = str(exc)[:120]
         projected = None
-        if quantities & {"epsilon_real", "epsilon_imag", "absorption"} and "polarization" in config["spectra"] and key in sources:
+        if quantities & photon_quantities and "polarization" in config["spectra"] and key in sources:
             from chem_compute_vasp.electronic_bands import batch as band_batch
 
             job = {k: prov[k] for k in ("id", "path", "source_sha256")}
             job.update(
-                {k: v for k, v in config["spectra"].items() if k in ("polarization", "response")}
+                {k: v for k, v in config["spectra"].items() if k in ("polarization", "response", "optical_constants")}
             )
             analysis = band_batch(
                 root,

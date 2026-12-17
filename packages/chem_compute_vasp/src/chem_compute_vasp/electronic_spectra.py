@@ -11,6 +11,7 @@ GW_ALGORITHMS = {"g0w0", "gw0", "gw", "evgw0", "evgw", "qpgw0", "qpgw", "gw0r", 
 TENSOR_COMPONENTS = ("energy", "xx", "yy", "zz", "xy", "yz", "zx")
 _BSE_CONTROLS = {"IBSE", "NBANDS", "NBANDSO", "NBANDSV", "OMEGAMAX", "ANTIRES", "LMODELHF"}
 _OPTICS_CONTROLS = {"NBANDS", "NEDOS", "ISMEAR", "SIGMA", "CSHIFT", "OMEGAMAX", "ENCUTGW", "WPLASMAI"}
+_SPIN_CONTROLS = {"ISPIN", "LSORBIT", "LNONCOLLINEAR"}
 
 
 class ResponseTarget:
@@ -61,7 +62,9 @@ class ResponseTarget:
                     )
             elif not geometry_section and (tag != "i" or (name not in {"ALGO", "LOPTICS", "LEPSILON", "LCALCEPS"} and not (
                 (self.scope == ["modeling", "generator", "i"] and name == "version")
-                or (self.scope[1:2] == ["parameters"] and name in (_BSE_CONTROLS if self.transitions else _OPTICS_CONTROLS))
+                or (self.scope[1:2] == ["parameters"] and name in (
+                    _SPIN_CONTROLS | (_BSE_CONTROLS if self.transitions else _OPTICS_CONTROLS)
+                ))
             ))):
                 return
             self.builder = ET.TreeBuilder()
@@ -95,7 +98,7 @@ class ResponseTarget:
                         self.algorithm = value
                     elif flag == "version":
                         self.version = value
-                    elif flag in _BSE_CONTROLS | _OPTICS_CONTROLS:
+                    elif flag in _BSE_CONTROLS | _OPTICS_CONTROLS | _SPIN_CONTROLS:
                         section = "/".join(self.separators)
                         scoped = self.settings_by_scope.setdefault(flag, {})
                         if scoped.setdefault(section, value) != value:
@@ -210,7 +213,7 @@ def optical_source(path, item, cache):
         *metadata, real, imag = dielectric_tables(path, stamp, response)
         return json.dumps([*metadata, real.tolist(), imag.tolist()], allow_nan=False)
 
-    key = ["dielectric_tables.v6", path.suffix.lower(), item["source_sha256"].lower(), response]
+    key = ["dielectric_tables.v7", path.suffix.lower(), item["source_sha256"].lower(), response]
     *metadata, real, imag = json.loads(cache.get(key, read))
     unchanged([(path, stamp)])
     return (*metadata, np.asarray(real), np.asarray(imag))
@@ -229,6 +232,11 @@ def paired_optics(path, item, cache, weights, geometry, family, label, lo, hi, e
         raise ValueError("bse_and_independent_particle_spectra_required")
     if label != other_label:
         raise ValueError("optical_pair_response_convention_mismatch")
+    if any(
+        settings[flag].casefold() != other_settings[flag].casefold()
+        for flag in _SPIN_CONTROLS & settings.keys() & other_settings.keys()
+    ):
+        raise ValueError("optical_pair_spin_setting_mismatch")
     species = geometry.get("species")
     if not species or species != other_geometry.get("species") or not all(species):
         raise ValueError("optical_pair_ordered_species_unverified")
@@ -292,6 +300,13 @@ def optics(path, item, *, cache=None):
     if allowed_step is not None and maximum_step > allowed_step:
         raise ValueError("dielectric_frequency_segment_exceeds_requested_step")
     issues = {}
+    constants = None
+    if "optical_constants" in item:
+        from chem_compute_vasp.electronic_optical_constants import optical_constants
+
+        constants = optical_constants(
+            energy, real[:, 1:], imag[:, 1:], np.array([x, y, z]), geometry, item["optical_constants"], (lo, hi),
+        )
     if item.get("optical_regime") == "metal":
         issues["static_limit"] = "metallic_static_dielectric_limit_not_finite"
     family = optical_method(algorithm, controls)
@@ -328,6 +343,8 @@ def optics(path, item, *, cache=None):
         "effective_optical_parameters_as_stored": settings,
         "method_evidence": {"response_family": family, "flags": controls},
         "response": label,
+        "energy_reference": "photon",
+        **({"optical_constants": constants} if constants is not None else {}),
         "unit_vector": [x, y, z],
         "photon_ev": energy.tolist(),
         "tensor_order": list(TENSOR_COMPONENTS[1:]),

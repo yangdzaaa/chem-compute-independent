@@ -1,0 +1,124 @@
+"""Source and coordinate matching for derived transport quantities."""
+
+import json
+from bisect import bisect_left
+from collections import defaultdict
+
+import numpy as np
+
+from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+from chem_compute_vasp.phonon_transport import read_thermal_conductivity
+
+
+def lattice_artifact(root, recipe, *, cache=None):
+    """Use the phonon reader's native tensor convention and verify the source revision."""
+    ref = recipe["source"]
+    path, stamp = verified_file(root, ref, 512_000_000, incremental=True)
+    spec = {
+        "kappa_file": str(path.relative_to(root)),
+        "thermal_conductivity_unit": recipe["unit"],
+    }
+    if "solver" in recipe:
+        spec["solver"] = recipe["solver"]
+    digest = ref["source_sha256"].lower()
+
+    def read():
+        report = read_thermal_conductivity(root, spec)
+        if report["source_sha256"] != digest:
+            raise ValueError("lattice_thermal_conductivity_digest_mismatch")
+        return json.dumps({
+            "source_sha256": digest,
+            "temperatures_k": report["temperature_k"],
+            "tensors_w_m_k": report["kappa_tensors_w_m_k"],
+            "mesh": report["mesh"],
+            "dataset": report["kappa_dataset"],
+            "solver_evidence": report["solver_evidence"],
+        }, allow_nan=False)
+
+    key = ["transport_phono3py.v1", digest, recipe["unit"], recipe.get("solver")]
+    raw = cache.get(key, read, count=False) if cache is not None else read()
+    unchanged([(path, stamp)])
+    return json.loads(raw)
+
+
+def lattice_series(options, artifact, direction, inactive):
+    legacy = options.get("lattice_thermal_conductivity")
+    native = options.get("lattice_phono3py")
+    if native and legacy:
+        raise ValueError("select_one_lattice_thermal_conductivity_reference")
+    if native:
+        if inactive:
+            return (), (), "low_dimensional_lattice_normalization_unverified"
+        if artifact is None:
+            return (), (), "phono3py_lattice_source_unavailable"
+        rotation = np.asarray(native.get("phonon_to_electronic_rotation", np.eye(3)), dtype=float)
+        if (rotation.shape != (3, 3) or not np.isfinite(rotation).all()
+                or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-8, rtol=0)
+                or not np.isclose(np.linalg.det(rotation), 1, atol=1e-8, rtol=0)):
+            return (), (), "lattice_cartesian_rotation_invalid"
+        if direction is None:
+            return (), (), "direction_required_for_total_zt"
+        phonon_direction = rotation.T @ direction
+        tensors = np.asarray(artifact["tensors_w_m_k"])
+        return artifact["temperatures_k"], phonon_direction @ tensors @ phonon_direction, None
+    if legacy:
+        temperatures = legacy["temperatures_k"]
+        values = legacy["values_w_m_k"]
+        if (len(temperatures) != len(values) or not temperatures
+                or not np.isfinite(temperatures).all() or not np.isfinite(values).all()
+                or min(temperatures) < 0 or min(values) < 0
+                or len(set(temperatures)) != len(temperatures)):
+            return (), (), "lattice_thermal_conductivity_reference_invalid"
+        axis, conductivity = zip(*sorted(zip(temperatures, values, strict=True)), strict=True)
+        return axis, conductivity, None
+    return (), (), "lattice_thermal_conductivity_unavailable"
+
+
+def bracket(axis, coordinate, *, interpolate):
+    index = bisect_left(axis, coordinate)
+    if index < len(axis) and axis[index] == coordinate:
+        return index, index, 0.0
+    if interpolate and 0 < index < len(axis):
+        return index - 1, index, (coordinate - axis[index - 1]) / (axis[index] - axis[index - 1])
+    return None
+
+
+class CarrierReference:
+    def __init__(self, reference):
+        self.series = {}
+        self.interpolate = False
+        if reference is None:
+            return
+        self.interpolate = reference.get("interpolation") == "linear_mu"
+        if self.interpolate and reference.get("energy_reference") is None:
+            raise ValueError("carrier_interpolation_requires_energy_reference")
+        shift = reference.get("offset_to_wannier_ev", 0.0)
+        if reference.get("energy_reference") == "relative_to_fermi" and "offset_to_wannier_ev" not in reference:
+            raise ValueError("carrier_fermi_reference_requires_offset")
+        if reference.get("energy_reference") != "relative_to_fermi" and shift != 0:
+            raise ValueError("carrier_offset_requires_relative_to_fermi_reference")
+        groups = defaultdict(dict)
+        for row in reference["values"]:
+            temperature = row["temperature_k"]
+            mu = row["chemical_potential_ev"] + shift
+            concentration = row["concentration_cm3"]
+            if not all(np.isfinite([mu, temperature, concentration])) or temperature <= 0 or concentration < 0:
+                raise ValueError("carrier_reference_invalid_coordinate_or_concentration")
+            if mu in groups[temperature]:
+                raise ValueError("carrier_reference_duplicate_coordinate")
+            groups[temperature][mu] = (row["carrier_type"], concentration)
+        self.series = {temperature: (sorted(rows), rows) for temperature, rows in groups.items()}
+
+    def at(self, mu, temperature):
+        axis, series = self.series.get(temperature, ((), {}))
+        match = bracket(axis, mu, interpolate=self.interpolate)
+        if match is None:
+            return None, None, "unmatched"
+        left, right, fraction = match
+        first_type, first = series[axis[left]]
+        if left == right:
+            return first_type, first, "exact"
+        last_type, last = series[axis[right]]
+        if first_type != last_type or first_type not in {"electron", "hole", "intrinsic"}:
+            return None, None, "carrier_type_changes_or_unresolved"
+        return first_type, (1 - fraction) * first + fraction * last, "interpolated_mu"
