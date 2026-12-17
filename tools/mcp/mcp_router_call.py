@@ -30,7 +30,7 @@ from mcp_discovery import raw_compute_server_name as raw_compute_server_name
 from mcp_discovery import suggest_compute_server as suggest_compute_server
 from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
 from mcp_operation_values import ordered_local_reads
-from mcp_profiles import LOCAL_BATCH_TOOLS
+from mcp_profiles import LOCAL_BATCH_TOOLS, PURE_LOCAL_READS
 from mcp_read_cache import LocalReadCache
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_results import mcp_invocation_envelope as mcp_invocation_envelope
@@ -141,6 +141,26 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
                 details={"supported_tools": list(LOCAL_BATCH_TOOLS.get(server, ()))},
             ),
         }, server=server, requested_server=arguments["server"], execution_mode=mode.value)
+    if arguments.get("reuse_execution") is True and (server, tool) not in PURE_LOCAL_READS:
+        return mcp_invocation_envelope(
+            {
+                "requested_tool": tool,
+                "canonical_tool": tool,
+                "compatibility_alias_used": False,
+                "handler_executed": False,
+                "call_status": "error",
+                "result_status": "failed",
+                "payload": None,
+                "error": canonical_mcp_error(
+                    code="execution_reuse_unavailable",
+                    message="The selected tool does not advertise deterministic local execution reuse.",
+                    details={"server": server, "tool": tool, "retry_with": {"reuse_execution": False}},
+                ),
+            },
+            server=server,
+            requested_server=arguments["server"],
+            execution_mode=mode.value,
+        )
     rows = []
     unsuccessful = []
     workers = min(len(calls), arguments.get("max_workers", 1))

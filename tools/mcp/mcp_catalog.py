@@ -347,7 +347,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "reuse_execution": {
                         "type": "boolean", "default": False,
-                        "description": "With batch, opt into execution reuse for definitions advertising execution_reuse_available. Each item is validated again. execution_cache_available reports whether the batch could open a cache; row execution_reused reports a hit.",
+                        "description": "With batch, opt into execution reuse only for definitions advertising execution_reuse_available. Each item is validated again. execution_cache_available reports whether the batch could open a cache; row execution_reused reports a hit. An unsupported request fails with execution_reuse_unavailable and retry_with.reuse_execution=false before any item runs.",
                     },
                     "known_result_versions": {
                         "type": "object", "maxProperties": 100,
