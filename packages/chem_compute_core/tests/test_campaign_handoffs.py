@@ -310,9 +310,15 @@ def test_source_mcp_kinetics_backend_probe_and_replay(kinetics):
         assert result["status"] == "ok" and not result["can_promote_to_success"]
         assert result["scientific_qualification"] == "not_assessed"
         assert set(result["backends"]) == {"catmap", "cantera"}
-        assert {item["import_status"] for item in result["backends"].values()} == {"not_tested"}
-        assert result["backends"]["catmap"]["execution"] == "external"
-        assert result["backends"]["cantera"]["native_handoff_schemas"]["cantera_surface"] == {
+        ready = result["backends"]["cantera"]
+        external = result["backends"]["catmap"]
+        assert external["import_status"] == "not_tested"
+        assert external["runtime_status"] == "external_replay_only"
+        assert external["condition_limits"]["electrochemical_potential"] == "unsupported"
+        assert external["recovery"]["sequence"][-1] == "catmap_readback"
+        assert ready["runtime_status"] in {"available", "unavailable"}
+        assert not ready["native_model_executed"]
+        assert ready["native_handoff_schemas"]["cantera_surface"] == {
             "cantera_schema": "surface"
         }
         bad = call_mcp_tool(process, tool, {"task": dict(args["task"], run_model=True)}, 5)
@@ -342,6 +348,72 @@ def test_source_mcp_kinetics_backend_probe_and_replay(kinetics):
         process.wait(timeout=10)
 
 
+def test_source_mcp_kinetics_probe_import_failure_keeps_replay_reachable(
+    kinetics, tmp_path, monkeypatch
+):
+    from _mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        portable_test_binding,
+        skill_example,
+        start_mcp_server,
+    )
+
+    if portable_test_binding() is not None:
+        pytest.skip("fault injection requires a source stdio server with configurable import path")
+    (tmp_path / "cantera.py").write_text("raise ImportError('injected binary import failure')\n")
+    (tmp_path / "catmap.py").write_text("raise RuntimeError('external adapter must not import')\n")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="kinetics-backend-probe")
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)
+    })
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "chem-compute", "tool": tool, "detail": "full"
+        }, 2)
+        assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
+        backends = call_mcp_tool(process, tool, args, 3)["backends"]
+        result = backends["cantera"]
+        assert backends["catmap"]["module_discovery"] == "found"
+        assert backends["catmap"]["import_status"] == "not_tested"
+        assert backends["catmap"]["runtime_status"] == "external_replay_only"
+        assert result["module_discovery"] == "found"
+        assert result["import_status"] == "import_failed"
+        assert result["runtime_status"] == "unavailable"
+        assert result["unavailable_reason"] == "dependency_import_failed"
+        assert result["recovery"]["retry_discovery"] == args
+        native = skill_example("chem-reaction-kinetics", tool, case="cantera-surface-native")
+        failure = call_mcp_tool(process, tool, native, 4)
+        assert failure["status"] == "BLOCK"
+        assert "cantera_dependency_unavailable" in repr(failure["caveats"])
+        schema = {"task": {"task_family": "microkinetics", "schema": result["evidence_schema"]}}
+        recovered = call_mcp_tool(process, tool, schema, 5)
+        assert "Cantera" in recovered["schema"]["$defs"]
+        replay = skill_example("chem-reaction-kinetics", tool, case="external-kinetics-replay")
+        handoff = replay["task"]["handoff"]
+        replay["task"]["handoff"] = dict(kinetics, **handoff)
+        replayed = call_mcp_tool(process, tool, replay, 6)["required_followups"][0]["observations"]
+        assert [row["evidence_kind"] for row in replayed] == ["caller_supplied_replay"] * 2
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_kinetics_probe_distinguishes_missing_cantera_from_external_catmap(monkeypatch):
+    from chem_compute_campaign import kinetic_handoff
+
+    monkeypatch.setattr(kinetic_handoff, "find_spec", lambda name: None)
+    backends = kinetic_handoff.kinetics_backend_probe()["backends"]
+    assert backends["cantera"]["runtime_status"] == "unavailable"
+    assert backends["cantera"]["unavailable_reason"] == "module_not_found"
+    assert backends["catmap"]["module_discovery"] == "not_found"
+    assert backends["catmap"]["runtime_status"] == "external_replay_only"
+
+
 def test_stdio_cantera_surface_native_transient_and_rejects_unlisted_mechanism(tmp_path):
     pytest.importorskip("cantera")
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -364,6 +436,11 @@ def test_stdio_cantera_surface_native_transient_and_rejects_unlisted_mechanism(t
         schema = {"task": dict(arguments["task"], handoff={"cantera_schema": "surface"})}
         fields = call_mcp_tool(process, tool, schema, 8)["required_followups"][0]["properties"]
         assert "gas_mole_fractions" in fields and "expected_site_density_mol_cm2" in fields
+        probe_args = skill_example("chem-reaction-kinetics", tool, case="kinetics-backend-probe")
+        runtime = call_mcp_tool(process, tool, probe_args, 9)["backends"]["cantera"]
+        assert runtime["runtime_status"] == "available"
+        assert "ptcombust.yaml" in runtime["native_operations"]["cantera_surface"]["mechanisms"]
+        assert runtime["native_operations"]["cantera_mapped"]["status"] == "available"
         result = call_mcp_tool(process, tool, arguments, 3)
         assert result["status"] == "ok"
         prediction = result["required_followups"][0]

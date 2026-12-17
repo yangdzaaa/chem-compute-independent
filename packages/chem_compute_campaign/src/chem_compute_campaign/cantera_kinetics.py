@@ -77,9 +77,87 @@ def cantera_schema(mode):
 def _load_cantera():
     try:
         import cantera as ct
-    except ImportError as exc:
-        raise ValueError("cantera_dependency_unavailable") from exc
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            "cantera_dependency_unavailable: use schema=backend_probe; retry in a compatible "
+            "runtime or use schema=external_kinetics_replay for matched closed-network evidence"
+        ) from exc
     return ct
+
+
+def _bundled_data(ct):
+    return Path(ct.__file__).resolve().parent / "data"
+
+
+def cantera_capabilities(*, module_found):
+    runtime = dict(
+        runtime_status="unavailable",
+        import_status="not_found",
+        runtime_version=None,
+        native_model_executed=False,
+        native_operations={
+            "cantera_surface": {"status": "unavailable", "mechanisms": []},
+            "cantera_mapped": {"status": "unavailable"},
+        },
+        condition_limits={
+            "electrochemical_potential": "unsupported",
+            "standard_state": "fixed_ideal_gas_partial_and_standard_pressures_for_mapping",
+            "dynamic_inventory": "unsupported_use_internal_open_kinetics",
+        },
+        recovery={
+            "retry_discovery": {
+                "task": {"task_family": "microkinetics", "schema": "backend_probe"}
+            },
+            "other_runtime": "retry_the_same_handoff_in_a_compatible_mcp_runtime",
+            "coverage_replay": "matched_closed_network_only",
+            "unsupported_conditions": "use_internal_open_kinetics_with_original_inputs",
+        },
+    )
+    if not module_found:
+        runtime["unavailable_reason"] = "module_not_found"
+        return runtime
+    try:
+        ct = _load_cantera()
+    except ValueError:
+        runtime.update(import_status="import_failed", unavailable_reason="dependency_import_failed")
+        return runtime
+    runtime.update(import_status="importable", runtime_version=ct.__version__)
+    interface = getattr(ct, "Interface", None)
+    if not all(
+        callable(getattr(interface, method, None))
+        for method in ("advance_coverages", "get_net_production_rates")
+    ):
+        runtime["unavailable_reason"] = "required_interface_api_missing"
+        return runtime
+    bundle = _bundled_data(ct)
+    mechanisms = [
+        name
+        for name in _MECHANISMS
+        if (bundle / name).is_file() and (bundle / "gri30.yaml").is_file()
+    ]
+    native = runtime["native_operations"]
+    if mechanisms and callable(getattr(interface, "advance_coverages_to_steady_state", None)):
+        native["cantera_surface"] = {"status": "available", "mechanisms": mechanisms}
+    else:
+        native["cantera_surface"]["reason"] = "bundled_mechanism_or_steady_api_missing"
+    if all(
+        callable(getattr(ct, name, None))
+        for name in (
+            "Solution",
+            "Species",
+            "ConstantCp",
+            "Reaction",
+            "InterfaceArrheniusRate",
+        )
+    ):
+        native["cantera_mapped"]["status"] = "available"
+    else:
+        native["cantera_mapped"]["reason"] = "required_network_construction_api_missing"
+    if any(row["status"] == "available" for row in native.values()):
+        runtime["runtime_status"] = "available"
+    else:
+        runtime["unavailable_reason"] = "no_supported_native_operation"
+    return runtime
 
 
 def _rates(surface, gas):
@@ -128,7 +206,7 @@ def _state_selectivity(surface, products, rates, indices, scale=1.0):
 def cantera_surface_transient(data):
     config = CanteraSurfaceInput.model_validate(data)
     ct = _load_cantera()
-    bundle = Path(ct.__file__).resolve().parent / "data"
+    bundle = _bundled_data(ct)
     source = bundle / config.mechanism
     try:
         surface = ct.Interface(str(source), config.surface_phase)
@@ -412,6 +490,14 @@ def _mapped_integration(config, ct):
 
 
 def cantera_mapped_transient(data):
+    network = data.get("network") if isinstance(data, dict) else None
+    if isinstance(network, dict):
+        if {"che", "potential_response", "potential_protocol"} & network.keys():
+            raise ValueError(
+                "cantera_mapping_does_not_support_electrochemical_conditions: use model=open"
+            )
+        if network.get("film_boundary"):
+            raise ValueError("cantera_mapping_does_not_support_dynamic_inventory: use model=open")
     config = CanteraMappedInput.model_validate(data)
     ct = _load_cantera()
     measurement = config.sensitivity

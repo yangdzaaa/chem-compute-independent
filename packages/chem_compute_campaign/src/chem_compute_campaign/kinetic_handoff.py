@@ -92,15 +92,17 @@ class Network(Input):
 
 
 def kinetics_backend_probe():
-    """Discover optional local packages and the supported evidence route."""
+    """Report runtime checks separately from the supported execution and replay routes."""
+    from .cantera_kinetics import cantera_capabilities
+
     backends = {}
-    for name, comparison in (
-        ("catmap", "descriptor_coverage_point"),
-        ("cantera", "matched_transient_coverage"),
+    for name, distribution, comparison in (
+        ("catmap", "python-catmap", "descriptor_coverage_point"),
+        ("cantera", "cantera", "matched_transient_coverage"),
     ):
         found = find_spec(name) is not None
         try:
-            installed_version = version(name)
+            installed_version = version(distribution)
         except PackageNotFoundError:
             installed_version = None
         backends[name] = dict(
@@ -112,6 +114,9 @@ def kinetics_backend_probe():
             evidence_entrypoint="chem_compute_campaign_plan_followups",
             evidence_schema="external_kinetics_replay",
         )
+    backends["cantera"].update(
+        cantera_capabilities(module_found=backends["cantera"]["module_discovery"] == "found")
+    )
     backends["cantera"]["native_handoff_schemas"] = {
         "cantera_surface": {"cantera_schema": "surface"},
         "cantera_mapped": {"cantera_schema": "mapped"},
@@ -120,6 +125,20 @@ def kinetics_backend_probe():
         "catmap_export": {"catmap_schema": "export"},
         "catmap_readback": {"catmap_schema": "readback"},
     }
+    backends["catmap"].update(
+        runtime_status="external_replay_only",
+        native_model_executed=False,
+        condition_limits={
+            "electrochemical_potential": "unsupported",
+            "standard_state": "preserve_supplied_pressure_and_reference_descriptor",
+            "dynamic_inventory": "unsupported",
+        },
+        recovery={
+            "sequence": ["catmap_export", "run_reviewed_external_model", "catmap_readback"],
+            "readback_requires": ["payload", "payload_sha256", "result"],
+            "potential_dependent_model": "use_internal_open_kinetics",
+        },
+    )
     return dict(
         type="kinetics_backend_probe",
         scope="current_mcp_python",

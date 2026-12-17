@@ -1308,8 +1308,22 @@ def test_native_cantera_mapped_fit_and_held_out_validation(problem, tmp_path):
         mapped["network"]["che"] = {"potential_v": 0.2}
         blocked = call_mcp_tool(process, tool, args, 7)
         assert blocked["status"] == "BLOCK"
-        assert "extra_forbidden" in repr(blocked["caveats"])
+        assert "cantera_mapping_does_not_support_electrochemical_conditions" in repr(blocked["caveats"])
         del mapped["network"]["che"]
+        mapped["network"]["film_boundary"] = {"A": {
+            "initial_activity": 0.1, "exchange_s_inv": 1.0,
+            "amount_per_site_per_activity": 1.0, "evidence": "synthetic closed-film boundary"
+        }}
+        film = call_mcp_tool(process, tool, args, 11)
+        assert film["status"] == "BLOCK"
+        assert "cantera_mapping_does_not_support_dynamic_inventory" in repr(film["caveats"])
+        internal = {"task": dict(args["task"], handoff=mapped["network"])}
+        recovered = call_mcp_tool(process, tool, internal, 12)["required_followups"][0]
+        assert recovered["film_boundary"]["A"]["initial_activity"] == 0.1
+        assert recovered["film_boundary"]["A"]["inventory_balance_error_per_site"] == pytest.approx(
+            0.0, abs=1e-10
+        )
+        del mapped["network"]["film_boundary"]
         assert call_mcp_tool(process, tool, args, 8)["required_followups"][0] == results[-1]
         changed = deepcopy(args)
         scaled = changed["task"]["handoff"]["cantera_mapped"]
