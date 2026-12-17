@@ -214,6 +214,203 @@ def test_tuned_electronic_model_explanation_skill_through_stdio(tmp_path, monkey
               f"warm export={warm_seconds:.4f}s bytes={len(json.dumps(oof).encode())}")
 
 
+def test_multi_model_candidate_ranking_skill_through_source_stdio(tmp_path, monkeypatch):
+    from itertools import count
+
+    import jsonschema
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_feature_explanation import regression
+
+    tool = "ml_train_evaluate_predictions"
+    example = skill_example("chem-ml-real-compute-runbook", tool, case="tree-shap")
+    base = regression(explicit=False)
+    base.update(folds=2, export_model=True, trees=8)
+    alternate = deepcopy(base)
+    alternate["target"] = dict(name="free_energy", unit="kJ/mol", source="analytic")
+    for row in alternate["rows"]:
+        row["label"] = -row["label"]
+    candidates = [
+        dict(sample_id=f"candidate-{i}", values=[float(i) / 2, -float(i) / 2, 0.1, 1.0])
+        for i in range(4)
+    ]
+    env = dict(
+        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+        CHEM_COMPUTE_AUTHORITY_DB="", CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
+    )
+    with ExitStack() as stack:
+        server = stack.enter_context(start_mcp_server("compute", env_overrides=env))
+        stack.callback(server.terminate)
+        initialize_mcp(server)
+        ids = count(2)
+
+        def call(request):
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                dict(
+                    server="ml-train", tool=tool,
+                    arguments=dict(project_root=str(tmp_path), request=request),
+                ),
+                next(ids),
+            )
+            return response.get("result")
+
+        assert "ml-train" in call_mcp_tool(
+            server, "chem_compute_list_servers", {"compact": True}, next(ids)
+        )["servers"]
+        definition = call_mcp_tool(
+            server, "chem_compute_list_tools", dict(server="ml-train", tool=tool, detail="full"),
+            next(ids),
+        )["tools"][0]
+        assert "multi_model_ranking" in json.dumps(definition["inputSchema"])
+
+        def train(request):
+            response = call(request)
+            assert response["status"] == "ok", response.get("message")
+            return response["receipt"]
+
+        first = train(base)
+        second = train(alternate)
+        request = dict(
+            example["request"],
+            regression=base,
+            regression_receipt=first,
+            expected_regression_receipt_sha256=digest(first),
+            expected_artifact_sha256=first["artifact_sha256"],
+            scope="training",
+            replay_model=True,
+            local_sample_ids=[],
+            local_attribution="tree_path",
+            permutation_repeats=0,
+            ablate=False,
+            bootstrap_repeats=0,
+            candidate_limit=2,
+            candidate_explanation=dict(
+                candidates=candidates,
+                multi_model_ranking=dict(
+                    models=[
+                        dict(
+                            name="energy", artifact=first["artifact"],
+                            expected_artifact_sha256=first["artifact_sha256"], direction="lower",
+                        ),
+                        dict(
+                            name="free_energy", artifact=second["artifact"],
+                            expected_artifact_sha256=second["artifact_sha256"], direction="lower",
+                        ),
+                    ],
+                    k=2,
+                    degeneracy=0.05,
+                ),
+            ),
+            show_cache_status=True,
+        )
+        jsonschema.validate(
+            dict(project_root=str(tmp_path), request=request), definition["inputSchema"]
+        )
+        response = call(request)
+        assert response["status"] == "ok", response.get("message")
+        candidates_report = response["receipt"]["portable_replay"]["candidates"]
+        multi = candidates_report["multi_model_ranking"]
+        assert multi["status"] == "descriptive"
+        assert multi["target_units"] == {"energy": "eV", "free_energy": "kJ/mol"}
+        assert multi["aggregation"] == "pareto_only_no_unit_conversion"
+        assert multi["objective_conflicts"][0]["status"] == "conflicting"
+        assert len(multi["records"]) == 2
+        assert multi["page"] == dict(total=4, offset=0, returned=2, next_offset=2)
+        broken = deepcopy(request)
+        broken["candidate_explanation"]["multi_model_ranking"]["models"][1][
+            "expected_artifact_sha256"
+        ] = "f" * 64
+        degraded = call(broken)
+        assert degraded["status"] == "ok"
+        single = degraded["receipt"]["portable_replay"]["candidates"]["multi_model_ranking"]
+        assert single["status"] == "single_objective_only"
+        assert single["successful_models"] == ["energy"]
+
+
+def test_multi_model_matrix_artifacts_keep_electronic_contract(tmp_path, monkeypatch):
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_regression_chain import matrix, training
+
+    tool = "ml_train_evaluate_predictions"
+    reg = training()
+    alternate = deepcopy(reg)
+    alternate["target"] = dict(name="free_energy", unit="kJ/mol", source="dft")
+    for row in alternate["labels"]:
+        row["label"] = -row["label"]
+    example = skill_example("chem-ml-real-compute-runbook", tool, case="tree-shap")
+    example["project_root"] = str(tmp_path)
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+    with ExitStack() as stack:
+        server = stack.enter_context(start_mcp_server("compute", env_overrides=env))
+        stack.callback(server.terminate)
+        initialize_mcp(server)
+        ids = count(2)
+
+        def call(request):
+            response = call_mcp_tool(
+                server,
+                "chem_compute_call_tool",
+                dict(
+                    server="ml-train", tool=tool,
+                    arguments=dict(project_root=str(tmp_path), request=request),
+                ),
+                next(ids),
+            )
+            return response.get("result")
+
+        first = call(reg)
+        second = call(alternate)
+        assert first["status"] == second["status"] == "ok"
+        receipt = first["receipt"]
+        alternate_receipt = second["receipt"]
+        request = dict(
+            example["request"],
+            regression=reg,
+            regression_receipt=receipt,
+            expected_regression_receipt_sha256=digest(receipt),
+            expected_artifact_sha256=receipt["artifact_sha256"],
+            scope="training",
+            replay_model=True,
+            local_sample_ids=[],
+            local_attribution="tree_path",
+            permutation_repeats=0,
+            ablate=False,
+            bootstrap_repeats=0,
+            candidate_explanation=dict(
+                feature_matrices=[matrix(20, 2)],
+                multi_model_ranking=dict(
+                    models=[
+                        dict(
+                            name="energy", artifact=receipt["artifact"],
+                            expected_artifact_sha256=receipt["artifact_sha256"],
+                        ),
+                        dict(
+                            name="free_energy", artifact=alternate_receipt["artifact"],
+                            expected_artifact_sha256=alternate_receipt["artifact_sha256"],
+                        ),
+                    ],
+                    k=1,
+                    degeneracy=0.01,
+                ),
+            ),
+        )
+        result = call(request)
+        assert result["status"] == "ok", result.get("message")
+        multi = result["receipt"]["portable_replay"]["candidates"]["multi_model_ranking"]
+        assert multi["status"] == "descriptive"
+        assert multi["feature_association"]["shared_feature_contract"] is True
+        assert multi["eligible_candidates"] == 0
+        assert multi["excluded_candidates"] == 2
+
+
 @pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
 def test_tuned_native_shap_interactions_from_source_stdio(family, tmp_path, monkeypatch):
     pytest.importorskip(family, exc_type=ImportError)

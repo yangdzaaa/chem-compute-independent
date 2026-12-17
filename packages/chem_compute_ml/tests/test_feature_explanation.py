@@ -44,6 +44,115 @@ def test_ranking_agreement_reports_reversal_and_sparse_overlap():
     assert result["holdout_comparisons"]["parent_id"] == dict(shared_effects=2, spearman=None)
 
 
+def test_multi_model_ranking_keeps_units_contributions_and_pareto_conflicts():
+    batch = regression()
+    batch["export_model"] = True
+    first = grouped_regression(batch)
+    second_batch = copy.deepcopy(batch)
+    second_batch["target"] = dict(name="free_energy", unit="kJ/mol", source="analytic")
+    for row in second_batch["rows"]:
+        row["label"] = -row["label"]
+    second = grouped_regression(second_batch)
+    candidates = [
+        dict(sample_id=f"candidate-{i}", values=[float(i) / 2, -float(i) / 2, 0.1, 1.0])
+        for i in range(4)
+    ]
+    models = [
+        dict(
+            name="energy",
+            artifact=first["artifact"],
+            expected_artifact_sha256=first["artifact_sha256"],
+            direction="lower",
+        ),
+        dict(
+            name="free_energy",
+            artifact=second["artifact"],
+            expected_artifact_sha256=second["artifact_sha256"],
+            direction="lower",
+        ),
+    ]
+    report = explanation.explain_grouped_regression(
+        dict(
+            regression=batch,
+            regression_receipt=first,
+            expected_regression_receipt_sha256=digest(first),
+            expected_artifact_sha256=first["artifact_sha256"],
+            scope="training",
+            replay_model=True,
+            permutation_repeats=0,
+            ablate=False,
+            bootstrap_repeats=0,
+            candidate_explanation=dict(
+                candidates=candidates,
+                multi_model_ranking=dict(models=models, k=2, degeneracy=0.1),
+            ),
+        )
+    )
+    multi = report["portable_replay"]["candidates"]["multi_model_ranking"]
+    assert multi["status"] == "descriptive"
+    assert multi["aggregation"] == "pareto_only_no_unit_conversion"
+    assert multi["target_units"] == {"energy": "eV", "free_energy": "kJ/mol"}
+    assert multi["models"]["energy"]["contribution_status"] == "checked"
+    assert multi["objective_conflicts"][0]["status"] == "conflicting"
+    assert multi["cohorts"][0]["status"] == "descriptive"
+    assert all(
+        row["pareto_rank"] is not None
+        for row in multi["records"] if row["status"] == "eligible"
+    )
+    assert all(
+        "energy" in row["internal_contributions"]
+        for row in multi["records"] if row["status"] == "eligible"
+    )
+    conflict_artifact = copy.deepcopy(second["artifact"])
+    conflict_artifact["label_context"]["reference"] = "unmatched-reference"
+    conflict_models = copy.deepcopy(models)
+    conflict_models[1]["artifact"] = conflict_artifact
+    conflict_models[1]["expected_artifact_sha256"] = digest(conflict_artifact)
+    conflict = explanation.explain_grouped_regression(
+        dict(
+            regression=batch,
+            regression_receipt=first,
+            expected_regression_receipt_sha256=digest(first),
+            expected_artifact_sha256=first["artifact_sha256"],
+            scope="training",
+            replay_model=True,
+            permutation_repeats=0,
+            ablate=False,
+            bootstrap_repeats=0,
+            candidate_explanation=dict(
+                candidates=candidates,
+                multi_model_ranking=dict(models=conflict_models, k=2, degeneracy=0.1),
+            ),
+        )
+    )
+    conflict_report = conflict["portable_replay"]["candidates"]["multi_model_ranking"]
+    assert conflict_report["status"] == "target_reference_conflict"
+    assert all(row["pareto_rank"] is None for row in conflict_report["records"])
+    broken = copy.deepcopy(models)
+    broken[1]["expected_artifact_sha256"] = "f" * 64
+    fallback = explanation.explain_grouped_regression(
+        dict(
+            regression=batch,
+            regression_receipt=first,
+            expected_regression_receipt_sha256=digest(first),
+            expected_artifact_sha256=first["artifact_sha256"],
+            scope="training",
+            replay_model=True,
+            permutation_repeats=0,
+            ablate=False,
+            bootstrap_repeats=0,
+            candidate_explanation=dict(
+                candidates=candidates,
+                multi_model_ranking=dict(models=broken, k=2, degeneracy=0.1),
+            ),
+        )
+    )
+    degraded = fallback["portable_replay"]["candidates"]["multi_model_ranking"]
+    assert degraded["status"] == "single_objective_only"
+    assert degraded["successful_models"] == ["energy"]
+    assert "free_energy" in degraded["failed_models"]
+
+
 def test_metal_donor_scope_distinguishes_between_element_signal():
     batch = regression()
     for row in batch["rows"]:
