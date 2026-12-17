@@ -517,6 +517,11 @@ def test_optical_window_skill_example_stdio(tmp_path):
         assert run(18)["errors"][0]["reason"] == "optical_pair_positions_mismatch"
         bind_reference(ip)
         assert run(19)["records"][0]["independent_particle_comparison"] == paired
+        sample.pop("optical_reference")
+        write(gzip.compress(xml.replace("modeling", "unrelated").encode()))
+        assert run(20)["errors"][0]["reason"] == "vasp_modeling_xml_required"
+        write(payload)
+        assert run(21)["records"][0]["spectral_weight"] == record["spectral_weight"]
     finally:
         server.kill()
         server.wait()

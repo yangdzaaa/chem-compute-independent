@@ -629,7 +629,7 @@ For GW inputs, check the VASP version and whether NBANDS was explicitly set. VAS
 
 Provide the explicit target VASP version and system type, and inspect the GW or BSE controls reported from INCAR. Add hash-bound evidence in `input_context.artifacts` for the relevant WAVECAR, WAVEDER and screened-kernel files. A single kernel file demonstrates availability only for that file. Check screening coverage for the full q mesh, especially for surfaces and molecules that require the full kernel. A digest match establishes the bytes alone. Check parent identity, basis, k-grid and spin before using the inputs. Restore missing inputs or correct the digest, and handle submitted runs through the project workflow.
 
-When the XML contains several dielectric responses, select the exact comment, such as `density-density` or `current-current`. The parser honors reported tensor column names and accepts equivalent off-diagonal names of a symmetric tensor. Recover the original column definitions after a tensor-column error.
+When the XML contains several dielectric responses, select the exact comment, such as `density-density` or `current-current`. Supply a complete VASP `modeling` XML document. The parser honors reported tensor column names and accepts equivalent off-diagonal names of a symmetric tensor. Recover the original VASP document and column definitions after a document-root or tensor-column error.
 
 ```json mcp=sumo_band_dos_render case=static_electric_response
 {

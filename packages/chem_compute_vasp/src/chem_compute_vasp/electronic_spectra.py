@@ -34,6 +34,8 @@ class ResponseTarget:
 
     def start(self, tag, attrs):
         self.scope.append(tag)
+        if self.scope[0] != "modeling":
+            raise ValueError("vasp_modeling_xml_required")
         if tag == "separator":
             self.separators.append(attrs.get("name", "unnamed"))
         if len(self.scope) > 128:
@@ -208,7 +210,7 @@ def optical_source(path, item, cache):
         *metadata, real, imag = dielectric_tables(path, stamp, response)
         return json.dumps([*metadata, real.tolist(), imag.tolist()], allow_nan=False)
 
-    key = ["dielectric_tables.v5", path.suffix.lower(), item["source_sha256"].lower(), response]
+    key = ["dielectric_tables.v6", path.suffix.lower(), item["source_sha256"].lower(), response]
     *metadata, real, imag = json.loads(cache.get(key, read))
     unchanged([(path, stamp)])
     return (*metadata, np.asarray(real), np.asarray(imag))
