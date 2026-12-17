@@ -551,7 +551,6 @@ def test_native_potential_protocol_through_stdio(tmp_path, backend):
     finally:
         process.terminate()
         process.wait(timeout=10)
-
     process = start_mcp_server("compute", env_overrides=environment)
     try:
         initialize_mcp(process)
@@ -616,6 +615,47 @@ def test_native_potential_protocol_through_stdio(tmp_path, backend):
         assert competition["outcomes"].get("absorbed_without_hit", 0) == 0
         assert competition["channels"][1]["cumulative_incidence"][-1]["probability"] == 0
         assert not list(tmp_path.glob("lattice-*"))
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_spatial_inventory_skill_mcp_resume_and_native_boundary(tmp_path):
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_inventory")
+    handoff = args["task"]["handoff"]
+    process = start_mcp_server(
+        "compute",
+        env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)},
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process, tool, {"task": {"task_family": "microkinetics", "schema": "lattice_kmc"}}, 2
+        )["schema"]
+        assert "inventory" in schema["document"]["properties"]
+        first = call_mcp_tool(process, tool, args, 3)
+        assert first["status"] == "partial", first["caveats"]
+        partial = first["required_followups"][0]
+        assert partial["replicas"][0]["inventory_events"][0]["after"]["C(g)"] == 0
+        handoff["checkpoint"] = partial["checkpoint"]
+        handoff["options"]["event_budget"] = 1000
+        resumed = call_mcp_tool(process, tool, args, 4)
+        assert resumed["status"] == "ok", resumed["caveats"]
+        result = resumed["required_followups"][0]
+        assert any(
+            event["after"]["C(g)"] > event["before"]["C(g)"]
+            for event in result["replicas"][0]["inventory_events"]
+        )
+        del handoff["checkpoint"]
+        direct = call_mcp_tool(process, tool, args, 5)["required_followups"][0]
+        assert result["checkpoint"] == direct["checkpoint"]
+        assert result["windows"] == direct["windows"]
+        handoff["options"]["backend"] = "kmos"
+        blocked = call_mcp_tool(process, tool, args, 6)
+        assert blocked["status"] == "BLOCK"
+        assert "lattice_native_inventory_feedback_requires_internal_backend" in blocked["caveats"]
     finally:
         process.terminate()
         process.wait(timeout=10)

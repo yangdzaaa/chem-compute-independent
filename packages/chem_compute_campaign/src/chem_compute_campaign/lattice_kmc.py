@@ -100,6 +100,12 @@ class ReplicaCheckpoint(Input):
     rng_state: str
     rng_increment: str
     diagnostics: DiagnosticHistory | None = None
+    inventory: dict[str, float] = Field(default_factory=dict)
+    inventory_time_s: Seconds = 0.0
+    inventory_events: list[dict] = Field(default_factory=list, max_length=4096)
+    inventory: dict[str, float] = Field(default_factory=dict)
+    inventory_time_s: Seconds = 0.0
+    inventory_events: list[dict] = Field(default_factory=list, max_length=4096)
 
 
 class Checkpoint(Input):
@@ -128,12 +134,17 @@ def lattice_kmc_schema() -> dict:
 class _PropensityTree:
     """Fixed reduction order, so a local update yields the full rebuild's sums."""
 
-    def __init__(self, compiled, state, update, interactions=None, rates=None):
+    def __init__(
+        self, compiled, state, update, interactions=None, rates=None,
+        inventory=None, inventory_specs=None,
+    ):
         self.compiled = compiled
         self.state = state
         self.update = update
         self.interactions = interactions
         self.rates = compiled.rates if rates is None else rates
+        self.inventory = inventory or {}
+        self.inventory_specs = inventory_specs or {}
         self.base = 1 << (len(compiled.instances) - 1).bit_length()
         self.sums = [0.0] * (2 * self.base)
         self.evaluations = 0
@@ -160,7 +171,17 @@ class _PropensityTree:
             correction = self.interactions.corrections[index]
             if correction is not None:
                 factor = correction.forward_factor if forward else correction.reverse_factor
-                return corrected_rate(base, factor, correction.delta(self.state))
+                base = corrected_rate(base, factor, correction.delta(self.state))
+        if base and self.inventory_specs:
+            changes = rate.reservoir_change if forward else {
+                name: -count for name, count in rate.reservoir_change.items()
+            }
+            for name, delta in changes.items():
+                if delta < 0:
+                    amount = self.inventory.get(name, 0.0)
+                    if amount < -delta:
+                        return 0.0
+                    base *= amount ** (-delta)
         return base
 
     @property
@@ -266,6 +287,7 @@ def _initial_record(seed, initial, compiled, layout, sampling, tracked):
         event_count=0,
         rng_state=format(bits["state"], "032x"),
         rng_increment=format(bits["inc"], "032x"),
+        inventory={},
     )
 
 
@@ -318,6 +340,12 @@ def _load_checkpoint(
             )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
+        if (
+            record.inventory.keys() != model.inventory.keys()
+            or record.inventory_time_s > record.time_s
+            or any(amount < 0 for amount in record.inventory.values())
+        ):
+            raise ValueError("invalid_lattice_checkpoint_inventory")
         anchor = (
             protocol.anchor(record.time_s, record.last_event_time_s)
             if protocol else record.last_event_time_s
@@ -416,11 +444,27 @@ def _advance(
 ):
     generator = np.random.Generator(_bit_generator(record.seed, record))
     residence = Residence(layout, compiled, record.state)
+    inventory = (
+        {name: spec.initial_amount for name, spec in model.inventory.items()}
+        if not record.inventory else record.inventory.copy()
+    )
+    record.inventory = inventory
+    record.inventory_time_s = max(record.inventory_time_s, record.last_event_time_s)
+
+    def refill_inventory(target):
+        elapsed = max(0.0, target - record.inventory_time_s)
+        if elapsed:
+            for name, spec in model.inventory.items():
+                amount = inventory[name] + spec.refill_rate_per_s * elapsed
+                inventory[name] = min(spec.capacity, amount) if spec.capacity is not None else amount
+            record.inventory_time_s = target
+
     stage = protocol.stage_at(record.time_s) if protocol else 0
     anchor = protocol.anchor(record.time_s, record.last_event_time_s) if protocol else record.last_event_time_s
     propensities = _PropensityTree(
         compiled, record.state, options.rate_update, interactions,
         protocol.rates[stage] if protocol else None,
+        inventory=inventory, inventory_specs=model.inventory,
     )
     start_total = propensities.total
     if horizon < record.time_s:
@@ -439,6 +483,8 @@ def _advance(
             _accumulate_exposure(record.exposure[index], tracked_rates, duration)
 
     while record.time_s < horizon:
+        refill_inventory(record.time_s)
+        propensities.inventory = inventory
         total = propensities.total
         boundary = (
             protocol.boundaries[stage]
@@ -465,12 +511,31 @@ def _advance(
             propensities.rebuild()
             continue
         if event_time >= horizon:
+            refill_inventory(horizon)
             record.time_s = horizon
             break
         if used == options.event_budget:
             break
         instance = propensities.choose(generator.random())
         forward = propensities.forward(instance)
+        if model.inventory:
+            before_inventory = inventory.copy()
+            changes = compiled.rates[instance.rule_index].reservoir_change
+            signed = {name: count if forward else -count for name, count in changes.items()}
+            if any(
+                delta < 0 and inventory.get(name, 0.0) < -delta
+                for name, delta in signed.items()
+            ):
+                raise ValueError("lattice_inventory_underflow")
+            for name, delta in signed.items():
+                inventory[name] = inventory.get(name, 0.0) + delta
+            record.inventory_events.append({
+                "time_s": event_time,
+                "rule_id": model.rules[instance.rule_index].id,
+                "direction": "forward" if forward else "reverse",
+                "before": before_inventory,
+                "after": inventory.copy(),
+            })
         close_residence(event_time)
         tracked_column = tracked_columns.get(instance.rule_index)
         rows = sampling.count_rows(event_time)
@@ -527,6 +592,9 @@ def _advance(
             "starting_total_propensity_s_inv": start_total,
             "final_total_propensity_s_inv": total,
             "absorbed_at_s": absorbed_at,
+            "inventory": inventory.copy(),
+            "inventory_event_count": len(record.inventory_events),
+            "inventory_events": record.inventory_events[-256:],
             "stop_reason": (
                 "event_budget"
                 if record.time_s < horizon

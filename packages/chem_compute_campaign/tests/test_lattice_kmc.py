@@ -365,6 +365,64 @@ def test_absorbing_state_and_zero_event_window():
     }
 
 
+def test_finite_inventory_depletion_refill_event_readback_and_resume():
+    document = model(1, seeds=(1, 3, 7, 9), end=4.0)
+    document["inventory"] = {
+        "C(g)": {
+            "initial_amount": 1.0,
+            "capacity": 2.0,
+            "refill_rate_per_s": 0.5,
+            "source": "synthetic feed controller",
+        }
+    }
+    document["rules"] = [
+        {**supplied("adsorb", [role("*", "C")], 8.0, 0.0, {"C(g)": -1}), "pathway": "feed"},
+        {**supplied("desorb", [role("C", "*")], 2.0, 0.0, {"C(g)": 1}), "pathway": "product"},
+    ]
+    first = run(document, budget=1, detail="replicas", include_checkpoint=True)
+    assert first["status"] == "partial"
+    assert all(row["inventory_event_count"] == 1 for row in first["replicas"])
+    for row in first["replicas"]:
+        event = row["inventory_events"][0]
+        assert event["before"]["C(g)"] == pytest.approx(1)
+        assert event["after"]["C(g)"] == pytest.approx(0)
+        assert row["inventory"]["C(g)"] >= 0
+    resumed = run(
+        document,
+        checkpoint=json.loads(json.dumps(first["checkpoint"])),
+        detail="replicas",
+        include_checkpoint=True,
+        budget=1000,
+    )
+    direct = run(document, detail="replicas", include_checkpoint=True, budget=1000)
+    assert resumed["checkpoint"] == direct["checkpoint"]
+    assert resumed["windows"] == direct["windows"]
+    for resumed_row, direct_row in zip(resumed["replicas"], direct["replicas"], strict=True):
+        assert resumed_row["inventory"] == pytest.approx(direct_row["inventory"])
+        assert resumed_row["inventory_events"] == direct_row["inventory_events"]
+        assert resumed_row["events_total"] == direct_row["events_total"]
+    assert any(
+        event["after"]["C(g)"] > event["before"]["C(g)"]
+        for event in resumed["replicas"][0]["inventory_events"]
+    )
+    exhausted = copy.deepcopy(document)
+    exhausted["inventory"]["C(g)"]["refill_rate_per_s"] = 0
+    exhausted["rules"] = [exhausted["rules"][0]]
+    exhausted["seeds"] = [11, 13]
+    no_feed = run(exhausted, budget=1000, detail="replicas")
+    assert all(row["events_total"] == 1 for row in no_feed["replicas"])
+    assert all(row["absorbed_at_s"] is not None for row in no_feed["replicas"])
+
+
+def test_native_inventory_feedback_has_explicit_boundary():
+    document = model(1, seeds=(1, 3), end=1.0)
+    document["inventory"] = {
+        "C(g)": {"initial_amount": 1.0, "source": "synthetic"}
+    }
+    with pytest.raises(ValueError, match="lattice_native_inventory_feedback_requires_internal_backend"):
+        run(document, backend="kmos", budget=10)
+
+
 def test_duplicate_or_ambiguous_events_and_periodic_alias():
     request = model(4, neighbours=True)
     request["rules"] = [supplied("reverse", [role("C", "*"), role("*", "C")], 2.0, 1.0)]

@@ -513,6 +513,8 @@ def _event_page(page, model, compiled, catalog, traces, protocol):
 
 
 def run_native_lattice(model: Model, controls, raw_checkpoint):
+    if model.inventory:
+        raise ValueError("lattice_native_inventory_feedback_requires_internal_backend")
     diagnostics = controls.diagnostics
     if (
         controls.rate_study is not None or controls.size_study is not None

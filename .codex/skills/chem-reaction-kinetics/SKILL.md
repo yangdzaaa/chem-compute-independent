@@ -81,6 +81,31 @@ Expect a partial native receipt. Remove `stop_time_s` and copy `required_followu
 
 After `ok`, inspect `windows.production.competition.channels[].cumulative_incidence` for the first configured directional event among independent replicas through the same physical horizon. Read `outcomes` for prior hits, absorption and censoring. A partial window withholds incidence. Check `chemical_balance.status` against the declared surface and reservoir compositions. In this fixture, each forward adsorption adds one surface C and consumes one gas-phase C, desorption reverses that exchange, and diffusion preserves both counts. Reconstruct inventories from accepted events when checking an individual trajectory. Compare equilibrated coverage and forward/reverse fluxes with an independent finite-state calculation. Scientific qualification remains `not_evaluated`.
 
+For finite feed or product inventories, add `document.inventory` with `initial_amount`, optional `capacity`, nonnegative `refill_rate_per_s`, and an evidence `source` for each reservoir named by a rule's signed `reservoir_change`. Internal kMC multiplies a consuming direction's propensity by the available amount, disables it at zero, integrates linear refill in physical seconds, and applies production in the reverse direction. Replica detail returns `inventory`, `inventory_events`, and `inventory_event_count`. The checkpoint stores the same inventory state and event prefix. Compare depletion, refill, reverse production, competition and resumed output against the direct run. A zero-feed absorbing segment is distinct from a partial window with no exposure. The kmos/kmcos finite-cell adapters block inventory feedback with `lattice_native_inventory_feedback_requires_internal_backend` because their generated process rates cannot express arbitrary per-trajectory reservoir state without a backend-specific callback. Zacros and KMCLib remain probe-only in this package.
+
+```json mcp=chem_compute_campaign_plan_followups case=spatial_inventory
+{
+  "task":{"task_id":"finite-feed","task_family":"microkinetics","gate_status":"PASS","handoff":{
+    "model":"lattice_kmc",
+    "document":{
+      "lattice":{"mode":"explicit","source":"synthetic finite-feed site","sites":[{"id":"a","site_type":"A","initial":"*"}]},
+      "site_types":{"A":["*","C"]},
+      "rules":[
+        {"id":"adsorb","pathway":"feed","roles":[{"site_type":"A","before":"*","after":"C"}],
+         "rate":{"mode":"supplied","forward_s_inv":8,"reverse_s_inv":0,"unit":"s^-1","source":"analytic","evidence_kind":"synthetic","reservoir_change":{"C(g)":-1}}},
+        {"id":"desorb","pathway":"product","roles":[{"site_type":"A","before":"C","after":"*"}],
+         "rate":{"mode":"supplied","forward_s_inv":2,"reverse_s_inv":0,"unit":"s^-1","source":"analytic","evidence_kind":"synthetic","reservoir_change":{"C(g)":1}}}
+      ],
+      "inventory":{"C(g)":{"initial_amount":1,"capacity":2,"refill_rate_per_s":0.5,"source":"synthetic feed controller"}},
+      "seeds":[1,3,7,9],"equilibration_s":0,"end_time_s":4
+    },
+    "options":{"event_budget":1,"detail":"replicas","include_checkpoint":true}
+  }}
+}
+```
+
+Call this example with the internal backend. After the partial response, copy its checkpoint into the handoff and raise the event budget. Verify each event's `before` and `after` inventory, nonnegative depletion, refill between events, and equality of direct and resumed checkpoints. Add `backend="kmos"` or `backend="kmcos"` only to receive the explicit unsupported-feedback blocker.
+
 For rates at a fixed potential, use `document.network.potential_response` with the unshifted reference MKM, matched surface-state and transition-state grand energies in eV, the potential scale, and evidence per grid point. The same interpolation as the open MKM yields both directional standard-state rates. Spatial mapping then applies activities and the assignment factor once. If you declare `local_balance`, supply the grand-energy change at the **run** potential and reservoir activities. Pair-energy parameters still need their own evidence at those conditions. A target outside the supplied bracket, a reference mismatch or a request for verified constant-potential evidence blocks the run.
 
 ```json mcp=chem_compute_campaign_plan_followups case=spatial_fixed_potential
