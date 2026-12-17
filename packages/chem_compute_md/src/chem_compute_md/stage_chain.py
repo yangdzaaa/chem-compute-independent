@@ -297,6 +297,14 @@ def stage_plan(options, coordinate, topology):
                 continue
             if name == restart:
                 lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
+                if name == "production" and dhdl_path:
+                    lines.extend(
+                        [
+                            f"test -s {dhdl_path} && test ! -L {dhdl_path}",
+                            f"dhdl_bytes_before=$(wc -c < {dhdl_path})",
+                            'test "$dhdl_bytes_before" -gt 0',
+                        ]
+                    )
                 lines.append(f"sha256sum -c {base}.sha256")
                 lines.append(
                     f"if test -s {base}.restart.sha256; then sha256sum -c {base}.restart.sha256 && mv {base}.restart.sha256 {base}.prior.sha256 || exit 67; fi"
@@ -337,6 +345,14 @@ def stage_plan(options, coordinate, topology):
                     f"if grep -Ei 'LINCS WARNING|Fatal error|constraint error|non-finite' {base}.log; then exit 68; fi",
                 ]
             )
+            if name == restart and name == "production" and dhdl_path:
+                lines.extend(
+                    [
+                        f"test -s {dhdl_path} && test ! -L {dhdl_path}",
+                        f"dhdl_bytes_after=$(wc -c < {dhdl_path})",
+                        'test "$dhdl_bytes_after" -ge "$dhdl_bytes_before" || { echo DHDL_TRUNCATED_ON_RESUME >&2; exit 71; }',
+                    ]
+                )
             if not i:
                 lines.append(
                     "awk -v limit="

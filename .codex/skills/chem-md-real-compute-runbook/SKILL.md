@@ -399,7 +399,7 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 }
 ```
 
-在已授权的集群工作区为每个 λ 窗准备独立的运行目录。生产 MDP 声明 `free-energy=yes`、`init-lambda-state`、λ 序列及 `nstdhdl`。分阶段入口在预览中返回 `alchemical_output`，按种子保存 `r<seed>_production.dhdl.xvg`，并与 EDR 一同列入回收清单。已有 TPR 的单任务可在 `artifact_names` 显式追加 `<deffnm>.dhdl.xvg`。提交前核对输出间隔及 `calc-lambda-neighbors`。计算停止时查看阶段日志、Slurm stderr 和已回收的产物，修正首个失败阶段后依现有检查点规则恢复。
+在已授权的集群工作区为每个 λ 窗准备独立的运行目录。生产 MDP 声明 `free-energy=yes`、`init-lambda-state`、λ 序列及 `nstdhdl`。分阶段入口在预览中返回 `alchemical_output`，按种子保存 `r<seed>_production.dhdl.xvg`，并与 EDR 一同列入回收清单。已有 TPR 的单任务可在 `artifact_names` 显式追加 `<deffnm>.dhdl.xvg`。提交前核对输出间隔及 `calc-lambda-neighbors`。生产阶段从检查点续算时必须保留已有 DHDL 文件，入口记录续算前字节数并拒绝续算后文件缩短，以防窗口数据被静默截断。计算停止时查看阶段日志、Slurm stderr 和已回收的产物，修正首个失败阶段后依现有检查点规则恢复。
 
 从集群回收原始 XVG 后，给出 `gromacs_lambda_states` 和各文件的 `state_index`。状态索引按 GROMACS 运行输入顺序，向量数值和分量顺序与 XVG 显示的标签一致。工具核对温度、采样态和外态列，并保留文件 SHA-256 和实际时间范围。原生标记的单分量导数可接 TI。BAR 需要每对相邻窗两个方向的外态能量列，返回逐对估计和区间，跨窗总误差需另评共享样本的协方差。MBAR 需要每个采样窗都能回评所有状态，通常使用 `calc-lambda-neighbors=-1`。同温、同系综和相同压强设定下，每帧共同的能量基线在态间相消。核对集群各窗的拓扑、热力学条件和重启来源。 [GROMACS 2022 MDP 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
 

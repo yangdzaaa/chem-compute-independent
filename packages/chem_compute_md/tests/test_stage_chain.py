@@ -117,6 +117,38 @@ def test_grompp_berendsen_warning_is_rejected_before_submission():
         )
 
 
+def test_production_resume_preserves_and_appends_existing_dhdl():
+    from chem_compute_md.stage_chain import stage_plan
+
+    common = "integrator=md\nnsteps=20\ndt=.002\ntcoupl=v-rescale\n"
+    production = (
+        common
+        + "pcoupl=C-rescale\ncontinuation=yes\ngen-vel=no\n"
+        + "nstxout-compressed=10\nfree-energy=yes\ninit-lambda-state=1\n"
+        + "fep-lambdas=0 0.5 1\ncalc-lambda-neighbors=-1\nnstdhdl=10\n"
+    )
+    result = stage_plan(
+        {
+            "mdp": {
+                "em": "integrator=steep\nemtol=100\nnsteps=10",
+                "nvt": common + "gen-vel=yes\npcoupl=no",
+                "npt": common + "pcoupl=C-rescale\ncontinuation=yes\ngen-vel=no",
+                "production": production,
+            },
+            "seeds": [17],
+            "resume": "production",
+        },
+        "input.gro",
+        "system.top",
+    )
+    script = result["replicas"][0]["bash"]
+    assert "test -s r17_production.dhdl.xvg" in script
+    assert "dhdl_bytes_before=$(wc -c < r17_production.dhdl.xvg)" in script
+    assert "-cpi r17_production.cpt -append" in script
+    assert "dhdl_bytes_after=$(wc -c < r17_production.dhdl.xvg)" in script
+    assert "DHDL_TRUNCATED_ON_RESUME" in script
+
+
 def test_pipeline(tmp_path):
     checks = {"npt": {"Density": [990, 1010, 5, 4]}}
     result = plan(equilibration=checks)["pipeline"]
