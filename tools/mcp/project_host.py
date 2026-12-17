@@ -109,6 +109,23 @@ def _monitor_action(arguments):
     return application.call("monitor", arguments)
 
 
+def _monitor_engine(arguments):
+    """Read a native local AIMD attempt through the existing MD state reader."""
+    if str(arguments.get("engine") or "md").lower() != "md":
+        return {"status": "blocked", "blockers": ["project_monitor_engine_not_supported"]}
+    run_id = arguments.get("aimd_run_id") or arguments.get("run_id")
+    if not run_id:
+        return {"status": "blocked", "blockers": ["aimd_run_id_required"]}
+    from servers.md_engine import md_engine_aimd_run
+
+    return md_engine_aimd_run({
+        "operation": "status",
+        "project_root": arguments["project_root"],
+        "run_id": run_id,
+        "attempt": int(arguments.get("aimd_attempt") or 1),
+    })
+
+
 def _layout_operations():
     module = importlib.import_module("project_layout_migration")
     return module.inventory, module.organize_project
@@ -151,6 +168,7 @@ def mcp_task_integrations():
         thread_identity=_thread_identity,
         register_monitor=_register_monitor,
         monitor_action=_monitor_action,
+        monitor_engine=_monitor_engine,
         engine_tools=_engine_tools,
         layout_operations=_layout_operations,
         recover_geometry=_recover_geometry,

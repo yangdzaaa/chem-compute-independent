@@ -594,6 +594,7 @@ def test_native_local_gaussian_irc_uses_stdin_and_keeps_direction(native_case, d
     env["CHEM_COMPUTE_LOCAL_GAUSSIAN_EXECUTABLE"] = str(executable)
     with _server(env) as process:
         schemas = _discover(process, [PREPARE, SUBMIT, STATUS, MONITOR, COLLECT, ANALYZE, RECOVER, RECONCILE, TASKS])
+        assert {"aimd_run_id", "aimd_attempt"} <= set(schemas[MONITOR]["properties"])
         common = {"project_root": str(root), "task_id": "irc-local", "engine": "gaussian",
                   "backend": "local", "input_path": "irc.gjf", "task_family": "irc",
                   "resources": {"nodes": 1, "ntasks": 1, "mem": "256M", "partition": "local",

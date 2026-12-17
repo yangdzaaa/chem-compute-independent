@@ -164,12 +164,33 @@ Use the returned `next_action` to choose `monitor`, `collect`, `analyze`,
 `reconcile`, or an explicit `chem_compute_project_recover` call with a new task
 ID. A missing parser marker remains `unknown` and is not treated as convergence.
 
+For the existing local CP2K or Quantum ESPRESSO AIMD runner, pass
+`aimd_run_id` and optional `aimd_attempt` to the same monitor. It calls the
+native `md_engine_aimd_run(operation="status")` reader once and reports the
+bounded tail step, receipt state, checkpoint identity and output-verification
+diagnostic. `exit_unconfirmed` remains a live or uncertain process state. A
+finished receipt exposes a continuation card that requires a new run ID and the
+verified receipt SHA-256. The monitor does not infer convergence from an exit
+code alone.
+
 ```json mcp=chem_compute_project_monitor case=one_shot_non_vasp_monitor
 {
   "project_root": "/path/to/project",
   "task_id": "water-local",
   "include_progress": true,
   "include_logs": true,
+  "execute": true
+}
+```
+
+```json mcp=chem_compute_project_monitor case=local_cp2k_snapshot
+{
+  "project_root": "/path/to/project",
+  "task_id": "cp2k-md",
+  "engine": "md",
+  "backend": "local",
+  "aimd_run_id": "cp2k-md",
+  "aimd_attempt": 1,
   "execute": true
 }
 ```
