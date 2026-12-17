@@ -879,6 +879,26 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
         accepted = run(4)
         assert accepted["status"] == "matched" and not accepted["scientifically_qualified"]
         assert accepted["assignment"] == p["expected_assignment"]
+        product = p["sources"]["product"]
+        product_file = project / product["path"]
+        original_product = product_file.read_bytes()
+        if engine == "orca":
+            ordered = b" C 0 0 0\n O 2.8 0 0\n H 1.85 0 0\n"
+            permuted = b" O 2.8 0 0\n H 1.85 0 0\n C 0 0 0\n"
+        else:
+            ordered = b" 1 6 0 0 0 0\n 2 8 0 2.8 0 0\n 3 1 0 1.85 0 0\n"
+            permuted = b" 1 8 0 2.8 0 0\n 2 1 0 1.85 0 0\n 3 6 0 0 0 0\n"
+        assert ordered in original_product
+        revised_product = original_product.replace(ordered, permuted)
+        product_file.write_bytes(revised_product)
+        product["expected_sha256"] = hashlib.sha256(revised_product).hexdigest()
+        assert run(24)["blockers"] == ["product_atom_map_mismatch"]
+        product["atom_map"] = [2, 0, 1]
+        mapped = run(25)
+        assert mapped["assignment"] == accepted["assignment"]
+        assert mapped["records"]["product"]["last_angstrom"] == accepted["records"]["product"]["last_angstrom"]
+        product_file.write_bytes(original_product)
+        product.update(atom_map=[0, 1, 2], expected_sha256=hashlib.sha256(original_product).hexdigest())
         if engine == "gaussian":
             path = project / p["sources"]["product"]["path"]
             original = path.read_bytes()
