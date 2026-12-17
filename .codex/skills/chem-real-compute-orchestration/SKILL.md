@@ -509,11 +509,39 @@ For a completed MD-backed MKM item, add `md_elapsed` to the inspection. This exa
 }
 ```
 
+For a time-resolved local-exposure prediction, use `snapshot_page.inspect.local_exposure` to retrieve one site and common window in ps. It carries the recorded profiles, sampling reference and per-replica censoring if retained. Request up to 16 named paired fields to return their covariance in request order. If the estimate lacked independent samples, the projection retains the recorded reason. Use the exact site and window from the stored result. Repair a missing detail shard with the recovery inputs listed by `unavailable_only` before repeating the inspection.
+
+```json mcp=chem_compute_campaign_plan_followups case=inspect-local-exposure
+{
+  "task": {
+    "task_family": "bridge_batch", "batch_ref": "local-exposure", "project_id": "fixture",
+    "source_ref": "synthetic", "changes_only": true, "since_token": "replace-with-snapshot-token",
+    "snapshot_page": {"inspect": {
+      "task_id": "windows",
+      "local_exposure": {
+        "site_particle_id": 1, "window_ps": [1.0, 4.0],
+        "paired_fields": ["concentration_mol_L:C", "concentration_mol_L:N"]
+      }
+    }}
+  }
+}
+```
+
 Persistent replay rechecks MD source hashes and resolved paths for reusable open networks. Conditions with unchanged submitted inputs, sources and dependencies reuse their recorded result. Use changed task IDs as `efficiency.focus_system_ids` in `chem_compute_campaign_evidence_matrix` only when the receipt `system_id` refers to the same condition. The focused view counts observed attempts and distinguishes missing receipts from measured costs. Solver calls and cache hits describe local replay work.
 
 For an open network bound through a passing MD-to-periodic parent, the bridge can reuse its recorded prediction after that parent is rechecked and the parent fingerprints match. Check `solver_invocations` for the parent-render and solver evaluations in the current call. A changed parent, a separate inline artifact, or an unavailable parent blocks this reuse.
 
 Set `handoff.replica_seed` on an MD interface parent when the condition consumes one specific trajectory from a multi-replica receipt. Keep the full source receipt in the request and choose the seed explicitly. Its frame and downstream open-network exposure use that replica only. The ensemble uncertainty and other replicas' evidence are outside that condition. Use a whole-ensemble parent to estimate a replica-level uncertainty. A changed or missing selected trajectory requires a refreshed receipt for its seed before retry.
+
+For a short local MLP trajectory, use `mlp_read_receipt` with `section="trajectory_extxyz"`, offset zero and a limit covering the full segment. Save the returned text byte for byte as the local extxyz input to `md_analysis_interface`. Run interface analysis with a declared fs timestep and step grid, joint source digests and coordinates for all analyzed frames. Put the read tool's result in `handoff.md_analysis.mlp_trajectory`. The bridge checks page coverage, byte identity, model and parent IDs, time and step, periodic cell and coordinates. The compact lineage follows the selected frame and the spatial prediction. The geometry is labeled `unlabeled_geometry`; reaction energies and rates still require their own accepted input. Retry a mismatch with the original complete page and a fresh interface result for those same bytes. This route handles one segment with up to 128 saved frames.
+
+```json mcp=chem_compute_campaign_plan_followups case=mlp-trajectory-source
+{
+  "task": {"handoff": {"md_analysis": {"mlp_trajectory": {
+    "section": "trajectory_extxyz"
+  }}}}
+}
+```
 
 If `md_analysis_interface` returns `partial` with `incomplete_replicas` after isolating failures, a seed-specific condition can use a surviving complete member with joint source digests. Select the member by its actual seed. A failed seed and an ensemble analysis remain blocked until the trajectory is recovered. Verify the selected member's native path and digest before reusing downstream observations.
 
@@ -615,7 +643,7 @@ If the network writes a reversible NEB channel in the opposite direction from it
 }
 ```
 
-For a periodic producer's fixed-cell enthalpy, the bridge reads the three records from `harmonic_barriers.enthalpy_evidence` and retains the pressure, common pV term and energy basis. It checks the absolute state enthalpies and both activation enthalpies at the working temperature and every supplied grid point. Use independently aligned G/S evidence only when the absolute H and kinetic G share a common zero. A distinct caller H record requires resolving the discrepancy before replay.
+For a periodic producer's fixed-cell enthalpy, the bridge reads the three records from `harmonic_barriers.enthalpy_evidence` and retains the pressure, common pV term and energy basis. It checks the absolute state enthalpies and both activation enthalpies at the working temperature and every supplied grid point. The open-network rate rows report reaction and activation enthalpies in kJ/mol in network order, including when the NEB channel is reversed. The original three-state evidence stays in producer order. A missing independent enthalpy leaves the reaction enthalpy null. The spatial comparison reports the recorded reference state, temperature and any participating reservoir activities alongside that reaction enthalpy. Activities affect the mapped rates through the reaction stoichiometry. Use independently aligned G/S evidence when the absolute H and kinetic G share a common zero. A distinct caller H record requires resolving the discrepancy before replay.
 
 To pair fit and kMC draws, select a converged draw with `fit_from_task.bootstrap_index` for each forward item and give its spatial item separate replica seeds. A batch item with `spatial_bootstrap=true`, `handoff.model=lattice_kmc` and those spatial items as dependencies groups results by condition. Within each condition, use the same spatial design and at least three eligible draw indices. Inspect conditional simulation variance and between-draw variation before interpreting the estimated parameter contribution. The Fieller interval applies to the ratio of ensemble production rates and can be unbounded near a zero denominator. A paused kMC draw can be resumed through `resume_ids` before repeating aggregation.
 

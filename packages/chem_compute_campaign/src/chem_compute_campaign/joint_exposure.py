@@ -10,6 +10,7 @@ from pydantic import Field
 
 from .bridge_md_elapsed import (
     MDClockOffset,
+    check_window_duration,
     native_boundaries,
     residence_entries,
     snap_time_boundaries,
@@ -30,6 +31,66 @@ class Exposure(Input):
     clock_offsets: list[MDClockOffset] = Field(default_factory=list, max_length=64)
     paired_covariance: bool = False
     retain_window_observations: bool = False
+
+
+def inspect_exposure(result, request):
+    """Read one recorded site/window with an optional projection of paired fields."""
+    if (
+        not isinstance(request, dict)
+        or request.keys() - {"site_particle_id", "window_ps", "paired_fields"}
+        or type(request.get("site_particle_id")) is not int
+        or not isinstance(window := request.get("window_ps"), list)
+        or len(window) != 2
+        or any(type(value) not in (float, int) or not math.isfinite(value) for value in window)
+        or not window[0] < window[1]
+    ):
+        raise ValueError("local_exposure_inspection_requires_exact_site_and_window")
+    fields = request.get("paired_fields", [])
+    if (
+        not isinstance(fields, list)
+        or len(fields) > 16
+        or any(not isinstance(name, str) or not name for name in fields)
+        or len(set(fields)) != len(fields)
+    ):
+        raise ValueError("local_exposure_inspection_requires_unique_paired_fields")
+    if result.get("type") != "time_resolved_local_exposure":
+        return dict(status="missing_local_exposure")
+    site = request["site_particle_id"]
+    rows = [
+        row
+        for row in result["strata"]
+        if row["site_particle_id"] == site and row["window_ps"] == window
+    ]
+    if len(rows) != 1:
+        raise ValueError("local_exposure_inspection_requires_exact_site_and_window")
+    row = dict(rows[0])
+    paired = row.pop("paired_window_uncertainty", None)
+    if fields:
+        if paired is None or paired["covariance"] is None:
+            row["paired_window_uncertainty"] = paired or dict(
+                status="not_requested", covariance=None
+            )
+        else:
+            order = paired["fields"]
+            if not set(fields) <= set(order):
+                raise ValueError("local_exposure_inspection_unknown_paired_field")
+            indices = [order.index(name) for name in fields]
+            matrix = paired["covariance"]
+            row["paired_window_uncertainty"] = dict(
+                status=paired["status"],
+                fields=fields,
+                covariance=[[matrix[i][j] for j in indices] for i in indices],
+            )
+    source = result["md_source"]
+    return dict(
+        status="recorded",
+        **row,
+        source_profiles=[
+            dict(seed=replica.get("seed"), profile_sha256=replica["profile_sha256"])
+            for replica in (source.get("replicas") or [source])
+        ],
+        sampling_ref=result["local_activity"]["exposure"]["sampling_ref"],
+    )
 
 
 def _local(md, frame, site, cfg, charges):
@@ -185,11 +246,11 @@ def _constant_activity_spans(activities, durations):
     return activities[starts], np.add.reduceat(durations, starts)
 
 
-def _residence(times, bounds, occupied, *, preceding_occupied):
+def _residence(times, bounds, occupied, *, preceding_occupied, endpoint_occupied):
     start, end = bounds
     grid = np.r_[start, times[1:], end]
-    # Left-hold makes the last sampled state cover the open interval up to end.
-    flags = np.r_[occupied, occupied[-1]][:, None]
+    # A sample at end can close an episode. An entry at end belongs to the next window.
+    flags = np.r_[occupied, occupied[-1] and endpoint_occupied is not False][:, None]
     entries, summaries = residence_entries(
         grid, bounds, flags, observed_at_start=preceding_occupied is False
     )
@@ -239,7 +300,9 @@ def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
                 raise ValueError("local_exposure_requires_aligned_coordinates")
             times_ps = np.asarray(r.time_ps)
             if exp.clock_offsets:
+                requested = native
                 native = snap_time_boundaries(times_ps, native)
+                check_window_duration(requested, native)
             first, last, intervals = _window_intervals(times_ps, native, exp.max_sample_gap_ps)
             charges = (
                 np.asarray(md.charge_mapping.charges_e)
@@ -336,6 +399,9 @@ def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
                                 [lo, hi],
                                 cooccupied[interval],
                                 preceding_occupied=preceding,
+                                endpoint_occupied=bool((all_values[end - offset] > 0).all())
+                                if times_ps[end] == hi
+                                else None,
                             ),
                         ),
                     )

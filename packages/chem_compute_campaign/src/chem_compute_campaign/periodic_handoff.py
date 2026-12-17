@@ -517,6 +517,11 @@ def bind_neb(data):
                 state_enthalpies_kj_mol=values,
                 source_refs={name: supplied[name]["evidence_ref"] for name in states},
             )
+            evidence[row["ts"]]["network_enthalpy"] = directional_enthalpy(
+                values["initial" if direction == "forward" else "final"],
+                values["transition"],
+                values["final" if direction == "forward" else "initial"],
+            )
             if producer_enthalpy is not None:
                 evidence[row["ts"]]["enthalpy"]["producer_conditions"] = _producer_enthalpy(
                     r, h, states, binding["reference_state"], values

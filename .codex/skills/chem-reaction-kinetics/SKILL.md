@@ -512,13 +512,15 @@ For `competition_channels`, enable the same `options.diagnostics.competition` de
 
 With `joint_simulation_covariance=true`, use `options.detail="replicas"` for each kMC draw. The reducer estimates the covariance of the mean product flux across independent seeds within each draw. It reports between-draw parameter contributions separately for spatial flux and the paired spatial-minus-MKM difference when removing mean simulation covariance leaves a positive-semidefinite matrix within numerical tolerance. For a bounded Fieller denominator, it propagates seed and parameter contributions to selectivity via the first derivative of the ratio at the mean flux. Missing paired replica fluxes or insufficient separation from simulation noise withholds the parameter covariance.
 
-For design contrasts with disjoint seeds, `joint_variance` retains cross-product covariance by adding the two designs' conditional seed covariance per matched draw. A missing replica flux withholds the joint contrast. For one mapped production window, read `kmc_window_selectivity.conditional_simulation_ratio_evidence` to distinguish a point fraction from a resolved Fieller interval. This interval only describes kMC seed sampling at the fixed input. A sparse denominator can leave a fraction with an unresolved interval even when some product events were recorded.
+For design contrasts with disjoint seeds, `joint_variance` retains cross-product covariance by adding the two designs' conditional seed covariance per matched draw. A missing replica flux withholds the joint contrast. When both denominators have bounded Fieller intervals, `joint_variance.selectivity` compares the designs' ratios of mean product fluxes. Its first-order covariance retains the pairing across parameter draws and reports conditional seed variability separately. Covariance rows and columns follow `products`.
+
+For one mapped production window, read `kmc_window_selectivity.conditional_simulation_ratio_evidence` and `conditional_simulation_covariance` for the fixed-input seed uncertainty. Covariance follows the comparison's `products` order and is dimensionless. A sparse denominator can leave a point fraction with an unresolved interval and null covariance even when some events were recorded. Extend the observation window or include more independent seeds before interpreting that interval.
 
 For an MD interface handoff, preserve the source selection and time grid. Check `temporal_weighting` when using `occupied_fraction`. If `elapsed_blocks_share_samples` is reported, retain the point estimate and withhold independent error bars. Do not convert exposure to activity without an explicit physical model.
 
 To compare unequal-duration replicas over common support, add this fragment to a complete MD-backed open network. Choose a common window in the reported native ps coordinate and justify the maximum interval over which a snapshot may be carried forward. Every replica needs verified elapsed coordinates and valid input digests. A gap above the bound or a replica that does not cover both endpoints blocks the calculation. Check the window-specific residence and charge in `joint_exposure_observation.replicas`. Full-source block inspections retain their original windows. Kinetic uncertainty continues to require independent replicas or declared independent groups.
 
-For delayed or differently indexed observations, optionally supply one clock offset per seed, with evidence for each origin. The native time is the requested common time plus the offset, in ps. The bridge checks each translated window against its own native coverage and reports both windows. A translated endpoint within floating-point roundoff of a sample time uses that sample time. A boundary entry counts as observed when the preceding sample supports the transition within the gap bound. Episodes already underway at the window start are left-censored.
+For delayed or differently indexed observations, optionally supply one clock offset per seed, with evidence for each origin. The native time is the requested common time plus the offset, in ps. The bridge checks each translated window against its own native coverage and reports both windows. A translated endpoint within floating-point roundoff of a sample time uses that sample time. If the native clock cannot preserve the requested durations at the given precision, re-export the time axis relative to a nearby documented origin and update the offsets before retry. A boundary entry counts as observed when the preceding sample supports the transition within the gap bound. Episodes already underway at the window start are left-censored.
 
 To compare distinct classical MD and AIMD sources, evaluate each with the same `local_activity.support_window`, physical network and activity model. Give the open conditions and comparison item the same explicit `system_ref`. The comparison returns activity, net flux and selectivity differences with their original per-source uncertainties. Check `native_trajectory_windows` for the native ranges, seeds and digests. The difference reports shared trajectory digests and requires paired replay evidence for joint covariance. A withdrawn or blocked condition withholds the comparison.
 
@@ -601,6 +603,17 @@ Adjacent spans with identical activities share an integration inside each report
 ```
 
 For local cylinders on shifted replica clocks, supply every seed's offset in ps and its source. The observation times in each replica are the common boundaries plus that replica's offset. With `retain_window_observations`, read the realized native time window, co-occupancy residence with boundary censoring, and mean charge density in e/nm³ for each replica. The charge projection requires a complete charge mapping for the trajectory. Missing charge stays null and omits its column from the paired covariance. Charge density is an observation and activity still uses the declared concentration model.
+
+An exit on an observed endpoint closes an episode when the available samples support it. An endpoint inside a held interval censors an episode that is still active. The kinetic integral uses elapsed time up to that endpoint in both cases. Apply this fragment to a complete local-exposure request that spans 5 ps and has coordinates on the indicated time axis.
+
+```json mcp=chem_compute_campaign_plan_followups case=local-exposure-endpoint
+{
+  "task": {"handoff": {"local_activity": {"exposure": {
+    "boundaries_ps": [1.0, 4.0, 6.0], "max_sample_gap_ps": 2.0,
+    "retain_window_observations": true
+  }}}}
+}
+```
 
 ```json mcp=chem_compute_campaign_plan_followups case=local-exposure-clocks
 {
@@ -707,7 +720,7 @@ Discover `schema=external_kinetics_replay` and apply this fragment to the matchi
 }
 ```
 
-For a mapped MKM network, inspect `rates[].provenance.reservoir_activity_exponents` and the recorded standard-state and reservoir activities. The solver applies the activity powers once, with separate forward and reverse stoichiometries. Use `factor_per_assignment` for the spatial mapping factor. With an MD-conditioned or fitted network, carry the recorded activities through the bridge and verify effective rates against the normalized upstream condition.
+For a mapped MKM network, inspect `rates[].provenance.reservoir_activity_exponents` and the recorded standard-state and reservoir activities. The solver applies the activity powers once, with separate forward and reverse stoichiometries. Use `factor_per_assignment` for the spatial mapping factor. With an MD-conditioned or fitted network, carry the recorded activities through the bridge and verify effective rates against the normalized upstream condition. Use the same numeric end time in seconds for both runs, including sub-picosecond windows. Set a nonzero spatial equilibration time to a recorded MKM sample time. Correct either time in the submitted inputs and retry a blocked comparison.
 
 For three roles specify `motif="open_chain"` with the central site second, or `"triangle"`. Check [per-assignment rates and degeneracy](references/kmc-three-site-degeneracy.md), spectator contributions and the periodic span. Declare directed edges and use `orientation="along"` or `"against"` for directed chains. Choose `options.rate_update="full"` as a reference for the default `"local"` updates. Inspect `options.detail="replicas"` for residence-time coverage, adjacent probabilities, event counts and production blocks. Treat window stability, dimension sensitivity and uncertainty as separate evidence checks before drawing a scientific conclusion.
 

@@ -147,6 +147,9 @@ def test_clock_offsets_reject_nonfinite_or_collapsed_windows():
         native_boundaries([0.0, 0.0], [1], [])
     with pytest.raises(ValueError, match="MD_replica_seeds_must_be_unique"):
         native_boundaries([0.0, 1.0], [1, 1], [])
+    coarse = MDClockOffset(seed=1, native_minus_common_ps=1e16, evidence="coarse clock")
+    with pytest.raises(ValueError, match="MD_native_clock_cannot_resolve_common_window_duration"):
+        native_boundaries([0.0, 3.0], [1], [coarse])
 
 
 def test_sites_and_periodic_images():
@@ -172,6 +175,7 @@ def test_clipped_exposure_windows_covariance_and_gap_stdio(tmp_path, monkeypatch
     from test_bridge_workflows import _md_receipt, task
 
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
     call = "chem_compute_campaign_plan_followups"
     process = start_mcp_server("compute")
     try:
@@ -237,9 +241,69 @@ def test_clipped_exposure_windows_covariance_and_gap_stdio(tmp_path, monkeypatch
             "MD_clock_offsets_must_cover_each_replica_once"
         ]
         exposure["clock_offsets"] = offsets
+        for entry in offsets:
+            entry["native_minus_common_ps"] = 1e16
+        assert call_mcp_tool(process, call, args, 19)["caveats"] == [
+            "MD_native_clock_cannot_resolve_common_window_duration"
+        ]
+        offsets[0]["native_minus_common_ps"] = 0.0
+        offsets[1]["native_minus_common_ps"] = 4.0
+        assert call_mcp_tool(process, call, args, 18)["caveats"] == [
+            "local_exposure_window_outside_replica_support"
+        ]
+        offsets[1]["native_minus_common_ps"] = 0.5
         assert call_mcp_tool(process, call, args, 15) == shifted_result
         for name in patch:
             exposure.pop(name)
+        boundary_case = skill_example(
+            "chem-reaction-kinetics", call, case="local-exposure-endpoint"
+        )
+        boundary = boundary_case["task"]["handoff"]["local_activity"]["exposure"]
+        old_exposure = exposure.copy()
+        exposure.update(boundary)
+        exact = call_mcp_tool(process, call, args, 16)["required_followups"][0]["strata"][0]
+        residence = exact["replica_observations"][0]["residence"]
+        assert residence["observed_entries"] == residence["complete_events"] == 1
+        assert residence["mean_complete_residence_ps"] == pytest.approx(3.0)
+        assert residence["right_censored"] is False
+        inspection = skill_example(
+            "chem-real-compute-orchestration", call, case="inspect-local-exposure"
+        )["task"]
+        envelope = {
+            k: v for k, v in inspection.items() if k not in {"snapshot_page", "since_token"}
+        }
+        stored = call_mcp_tool(process, call, {"task": dict(envelope, items=[args["task"]])}, 17)
+        inspection["since_token"] = stored["snapshot_token"]
+        reader = start_mcp_server("compute")
+        try:
+            initialize_mcp(reader)
+            assert call_mcp_tool(reader, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+            assert call_mcp_tool(
+                reader,
+                "chem_compute_list_tools",
+                dict(server="chem-compute", tool=call, detail="full"),
+                2,
+            )["tools"][0]["inputSchema"]
+            selected = call_mcp_tool(reader, call, {"task": inspection}, 3)
+            assert selected["status"] == "ok", selected
+            point = selected["local_exposure"]
+            assert selected["solver_invocations"] == selected["snapshot_io"]["written_bytes"] == 0
+            assert point["replica_observations"] == exact["replica_observations"]
+            assert point["paired_window_uncertainty"] == exact["paired_window_uncertainty"]
+            assert len(point["source_profiles"]) == 2
+            query = inspection["snapshot_page"]["inspect"]["local_exposure"]
+            query["window_ps"][0] += 0.125
+            blocked = call_mcp_tool(reader, call, {"task": inspection}, 4)
+            assert blocked["caveats"] == [
+                "local_exposure_inspection_requires_exact_site_and_window"
+            ]
+            query["window_ps"][0] -= 0.125
+            assert call_mcp_tool(reader, call, {"task": inspection}, 5) == selected
+        finally:
+            reader.terminate()
+            reader.communicate(timeout=10)
+        exposure.clear()
+        exposure.update(old_exposure)
         activity = data["local_activity"]
         activity["weighting"] = "elapsed_time"
         explicit = call_mcp_tool(process, call, args, 11)["required_followups"][0]
@@ -264,12 +328,13 @@ def test_clipped_exposure_windows_covariance_and_gap_stdio(tmp_path, monkeypatch
 
 def test_exposure_covariance_has_signed_selectivity_cross_terms(multi):
     import numpy as np
+    from chem_compute_campaign.joint_exposure import inspect_exposure
 
     data = example(multi)
     exposure = data["local_activity"]["exposure"]
     exposure["paired_covariance"] = True
-    rows = plan(data, "microkinetics")["required_followups"][0]["strata"]
-    row = rows[-1]
+    result = plan(data, "microkinetics")["required_followups"][0]
+    row = result["strata"][-1]
     report = row["paired_window_uncertainty"]
     covariance = np.asarray(report["covariance"])
     i, j = [report["fields"].index(f"selectivity:{k}") for k in ("COout", "NH3out")]
@@ -280,6 +345,17 @@ def test_exposure_covariance_has_signed_selectivity_cross_terms(multi):
     )
     flux = report["fields"].index("net_flux_per_site_s:tsC")
     assert covariance[flux, flux] == pytest.approx(row["flux_sem_per_site_s"]["tsC"] ** 2)
+    projected = inspect_exposure(
+        result,
+        dict(
+            site_particle_id=row["site_particle_id"],
+            window_ps=row["window_ps"],
+            paired_fields=[report["fields"][k] for k in [j, flux, i]],
+        ),
+    )["paired_window_uncertainty"]
+    np.testing.assert_allclose(
+        projected["covariance"], covariance[np.ix_([j, flux, i], [j, flux, i])]
+    )
 
     for step in data["steps"]:
         step["forward_barrier_ev"] = 0.65

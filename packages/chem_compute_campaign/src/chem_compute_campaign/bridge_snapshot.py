@@ -58,7 +58,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v20", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v21", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
         self.previous = None
         self.unavailable_ids = set()
@@ -441,11 +441,10 @@ class Snapshot:
         )
 
     def _inspect(self, token, request):
-        from .bridge_md_elapsed import inspect_md_layer
-
         if (
             not isinstance(request, dict)
-            or request.keys() - {"task_id", "input", "md_elapsed"}
+            or request.keys() - {"task_id", "input", "md_elapsed", "local_exposure"}
+            or {"md_elapsed", "local_exposure"} <= request.keys()
             or not isinstance(request.get("task_id"), str)
             or request["task_id"] not in self.manifest["task_ids"]
             or type(request.get("input", False)) is not bool
@@ -476,14 +475,20 @@ class Snapshot:
         )
         if request.get("input"):
             reply["input"] = record["item"]
+        followups = response["required_followups"]
+        result = followups[0] if followups else {}
         if "md_elapsed" in request:
-            followups = response["required_followups"]
-            result = followups[0] if followups else {}
+            from .bridge_md_elapsed import inspect_md_layer
+
             reply["md_elapsed"] = (
                 inspect_md_layer(result, request["md_elapsed"])
                 if result.get("md_source")
                 else {"status": "missing_md_evidence"}
             )
+        if "local_exposure" in request:
+            from .joint_exposure import inspect_exposure
+
+            reply["local_exposure"] = inspect_exposure(result, request["local_exposure"])
         return reply
 
     @staticmethod
