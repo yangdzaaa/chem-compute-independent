@@ -888,11 +888,10 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                             "frequency_input_sha256": {
                                 "type": "object", "additionalProperties": False,
                                 "description": "Bind each collected frequency INCAR, KPOINTS and POTCAR to a reviewed digest. Requires frequency_structures and the matching POSCAR beside each OUTCAR.",
-                                "required": ["initial", "transition", "final"],
                                 "properties": {
                                     role: {
                                         "type": "object", "additionalProperties": False,
-                                        "required": ["INCAR", "KPOINTS", "POTCAR"],
+                                        "minProperties": 1,
                                         "properties": {
                                             name: {"type": "string", "pattern": "^[a-f0-9]{64}$"}
                                             for name in ("INCAR", "KPOINTS", "POTCAR")
@@ -1409,6 +1408,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
                             "select_temperature_k": {
                                 "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                                 "items": {"type": "number", "minimum": 0},
+                            },
+                            "allow_partial_temperatures": {
+                                "type": "boolean",
+                                "description": "With selected temperatures, return readable rows and identify rows requiring recollection after isolated HDF5 read or tensor failures.",
                             },
                             "solver": {"enum": ["lbte", "rta"]},
                             "cartesian_direction": {"type": "array", "minItems": 3, "maxItems": 3,

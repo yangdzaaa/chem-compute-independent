@@ -770,7 +770,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
             if check := spec.get("harmonic_mesh"):
                 _review_transport_harmonic_mesh(workdir, transport, check)
             result["phono3py"] = transport
-            if transport["status"] == "blocked":
+            if transport["status"] != "review":
                 result["status"] = "partial"
         except (ImportError, OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
             result["phono3py"] = {"status": "unavailable", "reason": str(exc)}

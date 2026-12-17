@@ -505,6 +505,68 @@ def test_phono3py_transport_selection_stdio(tmp_path, monkeypatch, public_vasp_r
     assert run()["reason"] == "phono3py_lbte_companion_dataset_missing"
 
 
+def test_phono3py_chunk_damage_and_recovery_stdio(tmp_path, public_vasp_route):
+    import hashlib
+
+    import h5py
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="phono3py_partial")
+    spec = example["arguments"]["phono3py"]
+    path = tmp_path / spec["kappa_file"]
+    with h5py.File(path, "w") as handle:
+        handle["temperature"] = [300, 400, 600]
+        conductivity = handle.create_dataset(
+            "kappa", data=[[2, 3, 4, 0, 0, 0], [3, 4, 5, 0, 0, 0], [4, 5, 6, 0, 0, 0]],
+            chunks=(1, 6), fletcher32=True,
+        )
+        handle.flush()
+        offset = conductivity.id.get_chunk_info_by_coord((1, 0)).byte_offset
+    intact = path.read_bytes()
+    with path.open("r+b") as stream:
+        stream.seek(offset)
+        first = stream.read(1)
+        stream.seek(offset)
+        stream.write(bytes([first[0] ^ 1]))
+    partial = public_vasp_route(example)["phono3py"]
+    assert partial["status"] == "partial"
+    assert partial["temperature_k"] == [600, 300]
+    assert partial["retry_temperatures"] == [{
+        "temperature_k": 400, "dataset_row": 1, "reason": "phono3py_conductivity_row_unreadable",
+    }]
+    assert partial["source_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    spec["allow_partial_temperatures"] = False
+    assert public_vasp_route(example)["phono3py"]["status"] == "unavailable"
+    spec["select_temperature_k"] = [600, 300]
+    assert public_vasp_route(example)["phono3py"]["kappa_tensors_w_m_k"] == partial["kappa_tensors_w_m_k"]
+    path.write_bytes(intact)
+    spec["select_temperature_k"] = [600, 400, 300]
+    recovered = public_vasp_route(example)["phono3py"]
+    assert recovered["status"] == "review"
+    assert recovered["temperature_k"] == spec["select_temperature_k"]
+    assert recovered["kappa_tensors_w_m_k"][1][0][0] == 3
+
+
+def test_phono3py_partial_rejects_malformed_chunked_tensor(tmp_path, public_vasp_route):
+    import h5py
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="phono3py_partial")
+    spec = example["arguments"]["phono3py"]
+    path = tmp_path / spec["kappa_file"]
+    with h5py.File(path, "w") as handle:
+        handle["temperature"] = [300, 400]
+        handle.create_dataset(
+            "kappa", data=[[2, 3, 4, 0, 0, 0], [float("nan"), 4, 5, 0, 0, 0]],
+            chunks=(1, 6), fletcher32=True,
+        )
+    spec["select_temperature_k"] = [300, 400]
+    result = public_vasp_route(example)["phono3py"]
+    assert result["status"] == "partial"
+    assert result["temperature_k"] == [300]
+    assert result["retry_temperatures"][0]["reason"] == "phono3py_kappa_tensor_invalid"
+
+
 def test_elastic_tensor_stdio(tmp_path, route):
     out = tmp_path / "OUTCAR"
     axes = ["XX", "YY", "ZZ", "XY", "YZ", "ZX"]

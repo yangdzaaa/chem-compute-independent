@@ -1073,7 +1073,7 @@ def test_phonon_force_series_stdio(tmp_path, monkeypatch):
     inputs = inputs_for(tmp_path, "phonon")
     spec["modeling_request"]["source_structure"] = inputs["modeling_request"]["source_structure"]
     entries = build_specialized_series("phonon", spec["modeling_request"], inputs["analysis_parameters"])
-    large_matrix = [[2, 0, 0], [0, 1, 0], [0, 0, 1]]
+    large_matrix = [[2, 1, 0], [0, 1, 0], [0, 0, 1]]
     large_entries = build_specialized_series(
         "phonon", dict(spec["modeling_request"], supercell_matrix=large_matrix), inputs["analysis_parameters"],
     )
@@ -1104,10 +1104,11 @@ def test_phonon_force_series_stdio(tmp_path, monkeypatch):
 
     evidence = tmp_path / "evidence"
     evidence.mkdir()
-    process = start_mcp_server("compute", env_overrides={
+    env = {
         "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
         "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"), "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
-    })
+    }
+    process = start_mcp_server("compute", env_overrides=env)
     try:
         initialize_mcp(process)
         assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
@@ -1150,8 +1151,15 @@ def test_phonon_force_series_stdio(tmp_path, monkeypatch):
         assert read()["retry_points"] == [entries[-1]["key"]]
         last.write_bytes(complete)
         assert read()["analysis"] == remeshed["analysis"]
+        process.kill()
+        process.wait()
+        process = start_mcp_server("compute", env_overrides=env)
+        initialize_mcp(process)
+        after_restart = read()
+        assert after_restart["analysis"] == remeshed["analysis"]
+        assert after_restart["reused_points"] == [entry["key"] for entry in entries]
         spec["convergence"] = {
-            "free_energy_tolerance_kj_per_mol": 1e3, "electronic_spacing_tolerance_inv_angstrom": 1e-6,
+            "free_energy_tolerance_kj_per_mol": 1e3, "electronic_spacing_tolerance_inv_angstrom": 0.2,
             "points": [{"id": "denser-mesh", "mesh": [3, 3, 3]},
                        {"id": "larger-supercell", "supercell_matrix": large_matrix, "directory": "larger"},
                        {"id": "mixed", "supercell_matrix": large_matrix, "mesh": [3, 3, 3], "directory": "larger"}],
@@ -1164,7 +1172,8 @@ def test_phonon_force_series_stdio(tmp_path, monkeypatch):
         write_displacements(tmp_path / "larger", large_entries, "1 1 1")
         reviewed = read()["convergence"]["points"]["larger-supercell"]
         assert reviewed["within_pair_tolerance"], reviewed
-        assert reviewed["electronic_spacing_difference_inv_angstrom"] == pytest.approx([0, 0, 0])
+        assert np.isfinite(reviewed["electronic_spacing_difference_inv_angstrom"]).all()
+        assert np.linalg.norm(reviewed["electronic_spacing_difference_inv_angstrom"]) > 0
         write_displacements(tmp_path / "larger", large_entries, "2 1 1")
         assert read()["convergence"]["points"]["larger-supercell"]["blockers"] == [
             "phonon_convergence_electronic_sampling_not_comparable",

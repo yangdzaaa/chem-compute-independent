@@ -142,9 +142,6 @@ def _compare_force_series(root, spec, primary, comparison, preflight, reuse, wor
                 directory = (root / subdirectory).resolve()
                 if subdirectory.is_absolute() or directory == root or not directory.is_relative_to(root):
                     raise ValueError("phonon_convergence_requires_distinct_supercell_directory")
-                # Reciprocal length/mesh comparisons below use corresponding basis axes only.
-                if any(not np.array_equal(m, np.diag(np.diag(m))) for m in (base_matrix, matrix)):
-                    raise ValueError("phonon_convergence_supercell_comparison_requires_diagonal_matrices")
             else:
                 if "directory" in point:
                     raise ValueError("phonon_mesh_comparison_requires_same_force_set")

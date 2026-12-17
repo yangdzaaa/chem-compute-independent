@@ -709,7 +709,8 @@ def _bind_frequency_structures(request, result, locations):
     harmonic = result["harmonic_barriers"]
     failures = {}
     for state, image in candidates.items():
-        path = Path(locations[state])
+        raw_path = locations.get(state)
+        path = Path(raw_path) if raw_path else Path("<missing-frequency-geometry>")
         try:
             if path.is_symlink() or image.structure is None:
                 raise OSError("missing frequency geometry")
@@ -732,9 +733,20 @@ def _check_frequency_inputs(harmonic, expected):
         raise ValueError("frequency_inputs_require_bound_geometry")
     failures = {}
     for role, state in harmonic["states"].items():
-        for name, digest in {
-            **expected[role], "POSCAR": state["frequency_poscar_sha256"],
-        }.items():
+        declared = expected.get(role)
+        if not isinstance(declared, dict):
+            failures[role] = [{
+                "reason": f"frequency_input_expectation_missing:{role}",
+                "artifact": "INCAR/KPOINTS/POTCAR",
+            }]
+            continue
+        missing_digests = {"INCAR", "KPOINTS", "POTCAR"} - declared.keys()
+        if missing_digests:
+            failures[role] = [{
+                "reason": f"frequency_input_expectation_missing:{role}:{name}",
+                "artifact": name,
+            } for name in sorted(missing_digests)]
+        for name, digest in {**declared, "POSCAR": state["frequency_poscar_sha256"]}.items():
             path = Path(state["outcar"]).with_name(name)
             try:
                 if path.is_symlink() or not path.is_file():

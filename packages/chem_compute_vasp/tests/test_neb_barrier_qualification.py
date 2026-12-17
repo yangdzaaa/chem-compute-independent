@@ -454,7 +454,9 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         schema = call_mcp_tool(process, "chem_compute_list_tools", {
             "server": "vasp", "tool": "vasp_neb_qualify_barrier", "detail": "full",
         })
-        assert "temperatures_k" in schema["tools"][0]["inputSchema"]["properties"]["harmonic_correction"]["properties"]
+        harmonic_schema = schema["tools"][0]["inputSchema"]["properties"]["harmonic_correction"]
+        assert "temperatures_k" in harmonic_schema["properties"]
+        assert "required" not in harmonic_schema["properties"]["frequency_input_sha256"]
 
         def run():
             reply = call_mcp_tool(process, "chem_compute_call_tool", {
@@ -571,6 +573,13 @@ def test_neb_thermal_endpoint_closure_stdio(tmp_path, monkeypatch):
         assert final_artifact["expected_sha256"] == method_inputs["final"]["INCAR"]
         assert all(row["reused"] for row in mismatch["frequency_replay"].values())
         transition_kpoints.write_bytes(original_kpoints)
+        method.write_bytes(original_method)
+        transition_expected = correction["frequency_input_sha256"].pop("transition")
+        missing_expectation = run()["harmonic_barriers"]
+        assert missing_expectation["reason"] == "frequency_input_expectation_missing:transition"
+        assert missing_expectation["ready_frequency_states"] == ["initial", "final"]
+        assert missing_expectation["retry_frequency_artifacts"]["transition"][0]["artifact"] == "INCAR/KPOINTS/POTCAR"
+        correction["frequency_input_sha256"]["transition"] = transition_expected
         method.write_bytes(original_method)
         assert run()["harmonic_barriers"]["frequency_input_binding"] == "collected_files_match_declared_sha256"
         original_final = final_freq.read_bytes()
