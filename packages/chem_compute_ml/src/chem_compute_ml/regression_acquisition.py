@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
+from itertools import groupby
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -31,6 +32,12 @@ class AcquisitionRow(_Record):
         return "candidate"
 
 
+class BayesianSelection(_Record):
+    direction: Literal["minimize", "maximize"]
+    length_scale: float = Field(default=0.5, gt=0, le=10)
+    noise_variance: float = Field(default=0.01, ge=1e-5, le=1)
+
+
 class Acquisition(_Record):
     rows: list[AcquisitionRow] = Field(min_length=1)
     count: int = Field(ge=1)
@@ -39,9 +46,10 @@ class Acquisition(_Record):
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
     predicted_at: str | None = None
-    selection_mode: Literal["greedy", "pareto"] = Field(
+    selection_mode: Literal["greedy", "pareto", "bayesian"] = Field(
         default="greedy", exclude_if=lambda value: value == "greedy"
     )
+    bayesian: BayesianSelection | None = Field(default=None, exclude_if=lambda value: value is None)
     objectives: dict[
         Literal["prediction", "tree_std", "cost"], Literal["minimize", "maximize"]
     ] = Field(default_factory=dict, exclude_if=lambda value: not value)
@@ -51,6 +59,13 @@ class Acquisition(_Record):
 
     @model_validator(mode="after")
     def validate_selection(self):
+        if (self.selection_mode == "bayesian") != (self.bayesian is not None):
+            raise ValueError("acquisition_bayesian_mode_and_options_must_match")
+        if self.bayesian:
+            if len(self.rows) > 10000:
+                raise ValueError("acquisition_bayesian_maximum_10000_rows")
+            if any(row.cost > 2**53 for row in self.rows):
+                raise ValueError("acquisition_bayesian_cost_exceeds_exact_float_range")
         if self.selection_mode == "pareto":
             if len(self.objectives) < 2:
                 raise ValueError("acquisition_pareto_requires_two_objectives")
@@ -74,6 +89,24 @@ def _pareto_ranks(keys, objectives):
     scores = np.asarray(objectives)
     order = np.lexsort(scores.T[::-1])
     sorted_scores = scores[order]
+    if scores.shape[1] == 2:
+        ordinates = {value: i for i, value in enumerate(sorted(set(scores[:, 1])), start=1)}
+        prefix_max = [-1] * (len(ordinates) + 1)
+        result = {}
+        for point, tied in groupby(order, key=lambda i: tuple(scores[i])):
+            i = ordinates[point[1]]
+            rank = -1
+            while i:
+                rank = max(rank, prefix_max[i])
+                i -= i & -i
+            rank += 1
+            for original in tied:
+                result[keys[original]] = rank
+            i = ordinates[point[1]]
+            while i < len(prefix_max):
+                prefix_max[i] = max(prefix_max[i], rank)
+                i += i & -i
+        return result
     ranks = np.zeros(len(keys), dtype=int)
     for i, point in enumerate(sorted_scores):
         preceding = sorted_scores[:i]
@@ -106,7 +139,121 @@ def _verify_front(backend, values, expected):
     return dict(backend=backend, version=version(backend), matching=True, front_count=len(front))
 
 
-def propose(request, predictions, input_links, domain, scale, vectors, context):
+def bayesian_reference(batch, dataset_version):
+    """Use one actual train observation nearest each group's descriptor center."""
+    import numpy as np
+
+    from chem_compute_ml.matrix_regression import digest
+
+    train = [row for row in batch.rows if row.split in (None, "train")]
+    groups = defaultdict(list)
+    for group, row in zip(components(train), train, strict=True):
+        groups[group].append(row)
+    if not 4 <= len(groups) <= 256:
+        raise ValueError("bayesian_reference_requires_4_to_256_training_groups")
+    values = np.asarray([row.values for row in train])
+    center, scale = np.median(values, axis=0), np.ptp(values, axis=0)
+    scale[scale == 0] = 1
+    if not np.isfinite(center).all() or not np.isfinite(scale).all():
+        raise ValueError("invalid_bayesian_descriptor_reference")
+    representatives = []
+    for group in groups.values():
+        vectors = np.asarray([row.values for row in group])
+        distances = np.linalg.norm((vectors - np.median(vectors, axis=0)) / scale, axis=1)
+        row = min(zip(distances, group, strict=True), key=lambda item: (item[0], item[1].sample_id))[1]
+        representatives.append(
+            dict(sample_id=row.sample_id, source_sha256=row.source_sha256, values=row.values, label=row.label)
+        )
+    reference = dict(
+        representatives=sorted(representatives, key=lambda row: row["sample_id"]),
+        center=center.tolist(), scale=scale.tolist(),
+        train_partition=dataset_version["partitions"]["train" if batch.coverage else "grouped_cv"],
+        scope="One observed representative per connected training group.",
+    )
+    return reference | {"sha256": digest(reference)}
+
+
+def _bayesian_scores(artifact, options, keys, vectors, costs):
+    from importlib.metadata import version
+
+    import numpy as np
+
+    from chem_compute_ml.matrix_regression import digest
+
+    reference = artifact.get("bayesian_reference")
+    if not reference:
+        raise ValueError("acquisition_bayesian_requires_exported_training_reference")
+    partition = artifact["dataset_version"]["partitions"]
+    if (
+        digest({k: v for k, v in reference.items() if k != "sha256"}) != reference["sha256"]
+        or reference["train_partition"] != partition.get("train", partition.get("grouped_cv"))
+    ):
+        raise ValueError("acquisition_bayesian_reference_mismatch")
+    rows = reference["representatives"]
+    ids = [row["sample_id"] for row in rows]
+    if (
+        not 4 <= len(ids) <= 256 or len(set(ids)) != len(ids)
+        or not set(ids) <= set(artifact["seen"]["sample_id"])
+    ):
+        raise ValueError("invalid_bayesian_representatives")
+    if not keys:
+        return {}, dict(training_groups=len(rows), reference_sha256=reference["sha256"])
+    try:
+        import torch
+        from botorch.acquisition.analytic import LogExpectedImprovement
+        from botorch.models import SingleTaskGP
+        from gpytorch.kernels import RBFKernel
+        from gpytorch.means import ZeroMean
+    except (ImportError, OSError) as exc:
+        raise ValueError("acquisition_bayesian_requires_botorch") from exc
+    y = np.asarray([row["label"] for row in rows])
+    if not np.isfinite(y).all() or not np.std(y) > 0:
+        raise ValueError("bayesian_reference_requires_label_variation")
+    center, scale = np.asarray(reference["center"]), np.asarray(reference["scale"])
+    column_count = len(artifact["features"])
+    train = np.asarray([row["values"] for row in rows])
+    candidates = np.asarray([vectors[key] for key in keys])
+    if (
+        center.shape != (column_count,) or scale.shape != (column_count,)
+        or not np.isfinite(center).all() or not np.isfinite(scale).all() or np.any(scale <= 0)
+        or train.shape != (len(rows), column_count) or not np.isfinite(train).all()
+        or candidates.shape != (len(keys), column_count) or not np.isfinite(candidates).all()
+    ):
+        raise ValueError("invalid_bayesian_descriptor_reference")
+    dtype = torch.float64
+    target = torch.tensor(((y - y.mean()) / y.std())[:, None], dtype=dtype, device="cpu")
+    kernel = RBFKernel().to(dtype=dtype, device="cpu")
+    kernel.lengthscale = torch.tensor(options.length_scale, dtype=dtype, device="cpu")
+    gp = SingleTaskGP(
+        torch.tensor((train - center) / scale, dtype=dtype, device="cpu"), target,
+        train_Yvar=torch.full_like(target, options.noise_variance),
+        covar_module=kernel, mean_module=ZeroMean(), outcome_transform=None,
+    ).eval()
+    maximize = options.direction == "maximize"
+    improvement = LogExpectedImprovement(
+        gp, best_f=(target.max() if maximize else target.min()), maximize=maximize
+    )
+    with torch.no_grad():
+        scores = np.concatenate([
+            improvement(torch.tensor((chunk - center) / scale, dtype=dtype, device="cpu")[:, None, :])
+            .numpy()
+            for chunk in np.array_split(candidates, (len(keys) + 255) // 256)
+        ])
+    if not np.isfinite(scores).all():
+        raise ValueError("nonfinite_bayesian_acquisition")
+    log_efficiency = scores - np.log([costs[key] for key in keys])
+    weights = np.exp(log_efficiency - log_efficiency.max())
+    return dict(zip(keys, weights.tolist(), strict=True)), dict(
+        training_groups=len(rows), reference_sha256=reference["sha256"],
+        backend="botorch", version=version("botorch"),
+        dependencies={name: version(name) for name in ("gpytorch", "torch")},
+        quantity="Fixed RBF GP log expected improvement per unit cost, standardized target.",
+        scope="Single-candidate posterior frozen across batch selection. No calibrated coverage.",
+        log_expected_improvement=dict(zip(keys, scores.tolist(), strict=True)),
+    )
+
+
+def propose(request, predictions, input_links, domain, scale, center, vectors, context):
     import numpy as np
 
     from chem_compute_ml.matrix_regression import digest
@@ -130,10 +277,7 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
     seen = {field: set(values) for field, values in artifact["seen"].items()}
     held_out = set(artifact.get("held_out_categories", []))
     category = artifact.get("leave_out_by")
-    lookup = {
-        key: np.asarray(vector, dtype=float) / scale
-        for key, vector in zip(by_id, vectors, strict=True)
-    }
+    by_vector = dict(zip(by_id, vectors, strict=True))
     eligible, unavailable = {}, Counter()
     protected_groups = set()
     for group, row in zip(groups, plan.rows, strict=True):
@@ -171,13 +315,18 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
             del eligible[key]
             unavailable["linked_to_seen_or_holdout_family"] += 1
     pareto = plan.selection_mode == "pareto"
+    bayesian = plan.bayesian is not None
     verification = None
-    if pareto:
+    if pareto or bayesian:
         # A candidate that cannot fit the initial budget cannot define a feasible front.
-        eligible = {
+        feasible = {
             key: entry for key, entry in eligible.items()
             if entry[1]["cost"] <= plan.budget
         }
+        if len(feasible) != len(eligible):
+            unavailable["over_initial_budget"] += len(eligible) - len(feasible)
+        eligible = feasible
+    if pareto:
         if "tree_std" in plan.objectives and any(
             by_id[key].get("tree_std") is None for key in eligible
         ):
@@ -197,18 +346,31 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
             )
     else:
         ranks = {key: 0 for key in eligible}
+    indices = {key: index for index, key in enumerate(eligible)}
+    normalized = (np.asarray([by_vector[key] for key in eligible]) - center) / scale if eligible else None
 
     # Rank by tree disagreement, then favor descriptor distance from the chosen batch.
-    spreads = {key: by_id[key]["tree_std"] for key in eligible}
+    has_spread = all(by_id[key].get("tree_std") is not None for key in eligible)
+    if not pareto and not bayesian and not has_spread:
+        raise ValueError("acquisition_requires_ensemble_uncertainty")
+    spreads = {key: by_id[key].get("tree_std") or 0.0 for key in eligible}
     maximum = max(spreads.values(), default=0) or 1
+    bayes_report = None
+    if bayesian:
+        priorities, bayes_report = _bayesian_scores(
+            artifact, plan.bayesian, list(eligible), by_vector,
+            {key: identity["cost"] for key, (_, identity) in eligible.items()},
+        )
+    else:
+        priorities = {key: value / maximum for key, value in spreads.items()}
     selected = []
     remaining = plan.budget
     selected_groups = set()
-    novelty = {key: 0.0 for key in eligible}
+    novelty = np.zeros(len(indices))
 
     def score(key):
-        distance = novelty[key]
-        return (1 - plan.diversity_weight) * spreads[key] / maximum + (
+        distance = float(novelty[indices[key]])
+        return (1 - plan.diversity_weight) * priorities[key] + (
             plan.diversity_weight * distance / (1 + distance)
         )
 
@@ -228,12 +390,14 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
         ))
         selected_groups.add(group)
         remaining -= identity["cost"]
-        for other in pool:
-            distance = float(np.linalg.norm(lookup[key] - lookup[other]))
-            novelty[other] = distance if len(selected) == 1 else min(novelty[other], distance)
+        if plan.diversity_weight and len(selected) < plan.count:
+            distances = np.linalg.norm(normalized - normalized[indices[key]], axis=1)
+            novelty = distances if len(selected) == 1 else np.minimum(novelty, distances)
     result = dict(
-        method="pareto_tree_disagreement_and_diversity_v1"
-        if pareto else "tree_disagreement_and_greedy_feature_diversity_v1",
+        method=(
+            "pareto_tree_disagreement_and_diversity_v1" if has_spread
+            else "pareto_prediction_cost_and_diversity_v1"
+        ) if pareto else "tree_disagreement_and_greedy_feature_diversity_v1",
         parameters=plan.model_dump(exclude={"rows"}),
         artifact_sha256=request.expected_sha256,
         parent_request_sha256=artifact["request_sha256"],
@@ -244,7 +408,9 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
         excluded=dict(unavailable),
         cost=plan.budget - remaining,
         cost_unit=plan.cost_unit,
-        uncertainty_basis="Tree prediction spread is a heuristic.",
+        uncertainty_basis=(
+            "Tree prediction spread is a heuristic." if has_spread else "unavailable"
+        ),
         selection_scope=(
             "Deterministic Pareto-front budget selection. Inclusion probabilities are unavailable."
             if pareto
@@ -256,6 +422,15 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
                       pareto_front_ids=sorted(key for key, rank in ranks.items() if rank == 0))
         if plan.front_verification:
             result["front_verification"] = verification
+    if bayesian:
+        scores = bayes_report.pop("log_expected_improvement", {})
+        for row in selected:
+            row["log_expected_improvement"] = scores[row["sample_id"]]
+        result.update(
+            method="botorch_log_ei_cost_and_diversity_v1", selection_mode="bayesian",
+            bayesian=bayes_report, uncertainty_basis="Exploratory fixed GP posterior.",
+            selection_scope="Deterministic budget selection with a fixed posterior across the batch.",
+        )
     return result | {"plan_sha256": digest(result)}
 
 
@@ -283,6 +458,8 @@ def bind_feedback(previous, incoming, provenance, raw):
         plan.get("method") not in (
             "tree_disagreement_and_greedy_feature_diversity_v1",
             "pareto_tree_disagreement_and_diversity_v1",
+            "pareto_prediction_cost_and_diversity_v1",
+            "botorch_log_ei_cost_and_diversity_v1",
         )
         or digest(plan) != feedback.expected_plan_sha256
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256

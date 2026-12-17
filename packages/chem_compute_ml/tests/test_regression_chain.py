@@ -380,8 +380,46 @@ def test_boosted_backends_use_same_matrix_split_and_calibration(call, family):
     assert result["test_metrics"]["count"] == 2
     assert all(row["tree_std"] is None for row in result["predictions"])
     assert "artifact" not in result
-    assert f"model_family_portable_export_unavailable:{family}" in call(
-        dict(training(), model_family=family)
+    saved = call(dict(training(), model_family=family, select_k=1))["receipt"]
+    assert saved["reload"]["identical_predictions"]
+    replay = dict(
+        operation="predict_grouped_v1", artifact=saved["artifact"],
+        expected_sha256=saved["artifact_sha256"], feature_matrix=matrix(0, 9),
+        local_sample_ids=["s0", "s8"], page_size=4,
+    )
+    first = call(replay)["receipt"]
+    assert first["model_family"] == family
+    assert first["calibration"]["radius"] == saved["calibration"]["radius"]
+    assert first["page"]["next_offset"] == 4
+    for row in first["local_attribution"]:
+        assert abs(row["additivity_residual"]) <= row["additivity_tolerance"]
+        assert set(row["contributions"]) == {col["name"] for col in saved["artifact"]["features"]}
+        assert row["domain"]["seen_id"]
+    full = call({key: value for key, value in replay.items() if key != "page_size"})["receipt"]
+    assert [(row["sample_id"], row["prediction"]) for row in full["predictions"]] == [
+        (row["sample_id"], row["prediction"]) for row in saved["export_check"]
+    ]
+    tail = call(dict(
+        replay, page_offset=8, expected_pool_sha256=first["page"]["pool_sha256"]
+    ))["receipt"]
+    assert tail["predictions"] == full["predictions"][8:]
+    assert tail["page"]["prediction_sha256"] == first["page"]["prediction_sha256"]
+    assert "prediction_pool_digest_mismatch" in call(
+        dict(replay, expected_pool_sha256="0" * 64)
+    )["message"]
+
+    from chem_compute_ml.matrix_regression import digest
+
+    tampered = deepcopy(saved["artifact"])
+    tampered["native_model"] += " "
+    assert "artifact_digest_mismatch" in call(dict(replay, artifact=tampered))["message"]
+    assert "native_model_digest_mismatch" in call(
+        dict(replay, artifact=tampered, expected_sha256=digest(tampered))
+    )["message"]
+    tampered = deepcopy(saved["artifact"])
+    tampered["versions"][family] = "0.0.0"
+    assert "dependency_version_mismatch" in call(
+        dict(replay, artifact=tampered, expected_sha256=digest(tampered))
     )["message"]
 
 
@@ -392,6 +430,219 @@ def test_symbolic_regression_does_not_bootstrap_a_runtime(call, family, monkeypa
     monkeypatch.setitem(sys.modules, "pysr", None)
     result = call(dict(training(), model_family=family, export_model=False))
     assert f"symbolic_regression_requires_external_workflow:{family}" in result["message"]
+
+
+@pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
+def test_booster_skill_cross_process(tmp_path, monkeypatch, family):
+    from itertools import count
+
+    pytest.importorskip(family, exc_type=ImportError)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "ml_train_evaluate_predictions"
+    options = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+
+    def invoke(source, request, number):
+        return call_mcp_tool(source, "chem_compute_call_tool", dict(
+            server="ml-train", tool=tool, arguments=dict(project_root=str(tmp_path), request=request),
+        ), number)["result"]
+
+    request = skill_example("chem-ml-real-compute-runbook", tool, case="boosted-matrix")["request"]
+    fixture = training()
+    request.update(
+        feature_matrix=fixture["feature_matrix"], labels=fixture["labels"], model_family=family
+    )
+    source = start_mcp_server("compute", env_overrides=options)
+    sequence = count(2)
+    try:
+        initialize_mcp(source)
+        assert "ml-train" in call_mcp_tool(
+            source, "chem_compute_list_servers", {"compact": True}, next(sequence)
+        )["servers"]
+        schema = call_mcp_tool(source, "chem_compute_list_tools", dict(
+            server="ml-train", tool=tool, detail="full",
+        ), next(sequence))
+        assert "expected_pool_sha256" in str(
+            schema["tools"][0]["inputSchema"]["properties"]["request"]
+        )
+        fit = invoke(source, request, next(sequence))["receipt"]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+
+    replay = skill_example("chem-ml-real-compute-runbook", tool, case="boosted-replay")["request"]
+    replay.update(
+        artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"],
+        feature_matrix=fixture["feature_matrix"], local_sample_ids=["s8"], page_size=4,
+    )
+    source = start_mcp_server("compute", env_overrides=options)
+    try:
+        initialize_mcp(source)
+        failure = invoke(source, dict(replay, expected_sha256="0" * 64), 2)
+        assert "artifact_digest_mismatch" in failure["message"]
+        first = invoke(source, replay, 3)["receipt"]
+        assert first["page"]["next_offset"] == 4
+        assert first["cache_status"] == "miss"
+        second = invoke(source, dict(
+            replay, page_offset=4, expected_pool_sha256=first["page"]["pool_sha256"]
+        ), 4)["receipt"]
+        assert second["cache_status"] == "hit"
+        assert second["page"]["prediction_sha256"] == first["page"]["prediction_sha256"]
+        assert [r["prediction"] for r in first["predictions"] + second["predictions"]] == [
+            r["prediction"] for r in fit["export_check"][:8]
+        ]
+        (local,) = second["local_attribution"]
+        assert abs(local["additivity_residual"]) <= local["additivity_tolerance"]
+        assert local["domain"]["status"] == "outside"
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+
+
+def test_lightgbm_native_shap_matches_two_feature_coalitions(call):
+    lightgbm = pytest.importorskip("lightgbm", exc_type=ImportError)
+    features = [
+        dict(name="energy", unit="eV", source="fixture"),
+        dict(name="distance", unit="Å", source="fixture"),
+    ]
+    rows = [
+        dict(
+            sample_id=f"r{i}", material_id=f"r{i}", parent_id=f"r{i}",
+            values=[float(i % 16), float(i // 16)], label=1.3 * (i % 16) + 4.2 * (i // 16),
+        )
+        for i in range(128)
+    ]
+    fit = call(dict(
+        operation="grouped_regression_v1", features=features, model_family="lightgbm",
+        target=dict(name="response", unit="eV", source="fixture"), rows=rows,
+        folds=2, seed=4, trees=8, export_model=True,
+    ))["receipt"]
+    vector = [13.5, 2.5]
+    result = call(dict(
+        operation="predict_grouped_v1", features=features, artifact=fit["artifact"],
+        expected_sha256=fit["artifact_sha256"], candidates=[dict(sample_id="new", values=vector)],
+        local_sample_ids=["new"],
+    ))["receipt"]
+    loaded = lightgbm.Booster(model_str=fit["artifact"]["native_model"])
+    trees = [part["tree_structure"] for part in loaded.dump_model()["tree_info"]]
+
+    def expectation(tree, known):
+        if "leaf_value" in tree:
+            return tree["leaf_value"]
+        left, right = tree["left_child"], tree["right_child"]
+        column = tree["split_feature"]
+        if column in known:
+            assert tree["decision_type"] == "<="
+            return expectation(left if vector[column] <= tree["threshold"] else right, known)
+        count_left = left.get("leaf_count", left.get("internal_count"))
+        count_right = right.get("leaf_count", right.get("internal_count"))
+        return (count_left * expectation(left, known) + count_right * expectation(right, known)) / (
+            count_left + count_right
+        )
+
+    (local,) = result["local_attribution"]
+    baseline, a, b, full = [
+        sum(expectation(tree, known) for tree in trees) for known in (set(), {0}, {1}, {0, 1})
+    ]
+    assert local["baseline"] == pytest.approx(baseline)
+    assert local["prediction"] == pytest.approx(full)
+    assert local["contributions"]["energy"] == pytest.approx((a - baseline + full - b) / 2)
+    assert local["contributions"]["distance"] == pytest.approx((b - baseline + full - a) / 2)
+    assert all(abs(value) > 0.1 for value in local["contributions"].values())
+
+
+def test_symbolic_formula_units_and_singularity():
+    import numpy as np
+    from chem_compute_ml.grouped_regression import Column
+    from chem_compute_ml.symbolic_regression import _formula, evaluate_formula
+
+    length = Column(name="r", unit="Å", source="geometry")
+    force = Column(name="f", unit="eV/Å", source="reference")
+    energy = Column(name="energy", unit="eV", source="reference")
+    x = np.array([[2., 3.], [1., 0.]])
+    assert evaluate_formula(
+        ["product", ["column", 0], ["column", 1]], x, [length, force], energy
+    ).tolist() == [6., 0.]
+    with pytest.raises(ValueError, match="addition_dimension_mismatch"):
+        evaluate_formula(["sum", ["column", 0], ["column", 1]], x, [length, force], energy)
+    with pytest.raises(ValueError, match="nonfinite_symbolic_prediction"):
+        scalar = Column(name="ratio", unit="1", source="reference")
+        evaluate_formula(["power", ["column", 1], -1], x, [length, scalar], scalar)
+    with pytest.raises(ValueError, match="nonfinite_symbolic_prediction"):
+        evaluate_formula(
+            _formula("x1 / x1", {"x1": 1}), x, [length, scalar], scalar,
+        )
+
+
+def test_dimensional_symbolic_skill_source_stdio(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "ml_train_evaluate_predictions"
+    options = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    request = skill_example(
+        "chem-ml-real-compute-runbook", tool, case="symbolic-dimensional"
+    )["request"]
+    request["rows"] = [
+        dict(
+            sample_id=f"r{i}", values=[float(i)], label=2.0 * i,
+            material_id=f"m{i}", parent_id=f"p{i}", rotation_group=f"p{i}",
+            split=split, element=elem, species="O", source_sha256=hashlib.sha256(str(i).encode()).hexdigest(),
+        )
+        for i, (split, elem) in enumerate(
+            [("train", "Fe")] * 4 + [("train", "Ni")] * 4
+            + [("calibration", "Cu")] * 3 + [("test", "Ag")] * 2, start=1
+        )
+    ]
+    request.update(coverage=0.75, leave_out_by="element")
+
+    def invoke(source, value, number):
+        return call_mcp_tool(source, "chem_compute_call_tool", dict(
+            server="ml-train", tool=tool, arguments=dict(project_root=str(tmp_path), request=value),
+        ), number)["result"]
+
+    source = start_mcp_server("compute", env_overrides=options)
+    try:
+        initialize_mcp(source)
+        assert "ml-train" in call_mcp_tool(
+            source, "chem_compute_list_servers", {"compact": True}, 2
+        )["servers"]
+        schema = call_mcp_tool(source, "chem_compute_list_tools", dict(
+            server="ml-train", tool=tool, detail="full",
+        ), 3)
+        assert "SymbolicOptions" in schema["tools"][0]["inputSchema"]["$defs"]
+        bad = dict(request, target=dict(request["target"], unit="meV"))
+        assert "unsupported_symbolic_unit:meV" in invoke(source, bad, 4)["message"]
+        result = invoke(source, request, 5)
+        if not os.environ.get("PYTHON_JULIAPKG_PROJECT"):
+            assert "pysr_requires_configured_offline_julia" in result["message"]
+            return
+        assert result["status"] == "ok", result
+        fit = result["receipt"]
+        assert fit["symbolic"]["runtime"]["julia_manifest_sha256"]
+        assert fit["symbolic"]["unit"] == "eV"
+        assert fit["test_metrics"]["mae"] < 1e-6
+        assert [r["held_out"] for r in fit["folds"]] == ["Fe", "Ni"]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+
+    source = start_mcp_server("compute", env_overrides=options | {"PYTHON_JULIAPKG_OFFLINE": "no"})
+    try:
+        initialize_mcp(source)
+        replay = dict(
+            operation="predict_grouped_v1", artifact=fit["artifact"],
+            expected_sha256=fit["artifact_sha256"], features=request["features"],
+            candidates=[dict(sample_id="new", values=[2.5])],
+        )
+        predictions = invoke(source, replay, 2)["receipt"]["predictions"]
+        assert predictions[0]["prediction"] == pytest.approx(5.0, abs=1e-6)
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
 
 
 def test_pareto_acquisition_preserves_group_and_budget_contract(call):
@@ -433,6 +684,141 @@ def test_pareto_fronts_match_exhaustive_dominance_with_ties():
 
     points = [(0, 3), (3, 0), (2, 2), (3, 3), (4, 4), (0, 3), (2, 4)]
     assert _pareto_ranks(list("abcdefg"), points) == dict(a=0, b=0, c=0, d=1, e=2, f=0, g=1)
+
+
+def test_bayesian_skill_log_ei_budget_and_feedback(tmp_path, monkeypatch):
+    from itertools import count
+
+    import numpy as np
+    from scipy.stats import norm
+
+    pytest.importorskip("botorch", exc_type=ImportError)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "ml_train_evaluate_predictions"
+    options = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    source = start_mcp_server("compute", env_overrides=options)
+    sequence = count(2)
+
+    def invoke(request):
+        return call_mcp_tool(source, "chem_compute_call_tool", dict(
+            server="ml-train", tool=tool, arguments=dict(project_root=str(tmp_path), request=request),
+        ), next(sequence))["result"]
+
+    try:
+        initialize_mcp(source)
+        assert "ml-train" in call_mcp_tool(
+            source, "chem_compute_list_servers", {"compact": True}, next(sequence)
+        )["servers"]
+        schema = call_mcp_tool(source, "chem_compute_list_tools", dict(
+            server="ml-train", tool=tool, detail="full",
+        ), next(sequence))
+        assert "BayesianSelection" in schema["tools"][0]["inputSchema"]["$defs"]
+        request = training()
+        unprepared = invoke(request)["receipt"]
+        request["export_bayesian_reference"] = True
+        fit = invoke(request)["receipt"]
+        reference = fit["artifact"]["bayesian_reference"]
+        reps = reference["representatives"]
+        assert {row["sample_id"] for row in reps} == {"s0", "s1", "s2", "s3"}
+        query = skill_example(
+            "chem-ml-real-compute-runbook", tool, case="bayesian-acquisition"
+        )["request"]
+        candidates = matrix(10, 4, offset=10)
+        query.update(
+            artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"], feature_matrix=candidates,
+        )
+        rows = [
+            dict(sample_id=k, parent_id=k, rotation_group=k, material_id=k, cost=1, element="Fe", species="O")
+            for k in candidates["samples"]
+        ]
+        rows[0]["parent_id"] = "s8"
+        rows[1]["rotation_group"] = rows[0]["rotation_group"]
+        rows[-1]["cost"] = 2
+        query["acquisition"]["rows"] = rows
+        missing = invoke(dict(
+            query, artifact=unprepared["artifact"], expected_sha256=unprepared["artifact_sha256"],
+        ))
+        assert "acquisition_bayesian_requires_exported_training_reference" in missing["message"]
+        plan = invoke(query)["receipt"]["acquisition"]
+        assert plan["cost"] == 3
+        assert {row["sample_id"] for row in plan["selected"]} == {"s12", "s13"}
+        assert plan["excluded"]["linked_to_seen_or_holdout_family"] == 1
+        assert plan["bayesian"]["training_groups"] == 4
+
+        center, scale = np.asarray(reference["center"]), np.asarray(reference["scale"])
+        train = (np.asarray([row["values"] for row in reps]) - center) / scale
+        y = np.asarray([row["label"] for row in reps])
+        target = (y - y.mean()) / y.std()
+        covariance = np.exp(-0.5 * np.sum((train[:, None] - train[None, :]) ** 2, axis=-1) / 0.5**2)
+        covariance += 0.01 * np.eye(len(reps))
+        by_candidate = dict(zip(candidates["samples"], candidates["values"], strict=True))
+        for row in plan["selected"]:
+            val = (by_candidate[row["sample_id"]] - center) / scale
+            k = np.exp(-0.5 * np.sum((train - val) ** 2, axis=-1) / 0.5**2)
+            mean = k @ np.linalg.solve(covariance, target)
+            std = np.sqrt(1 - k @ np.linalg.solve(covariance, k))
+            delta = target.min() - mean
+            z = delta / std
+            truth = np.log(delta * norm.cdf(z) + std * norm.pdf(z))
+            assert row["log_expected_improvement"] == pytest.approx(truth, abs=1e-7)
+
+        choice, failed = plan["selected"]
+        label = {
+            k: choice[k] for k in (
+                "sample_id", "source_sha256", "task_id", "material_id", "parent_id", "rotation_group",
+                "element", "species",
+            )
+        } | dict(label=1.1, split="train", reference="clean+O", settings_hash="pbe-450")
+        request.update(
+            additional_batches=[dict(feature_matrix=candidates, labels=[label])],
+            feedback=dict(
+                plan=plan, expected_plan_sha256=plan["plan_sha256"],
+                outcomes=[dict(sample_id=failed["sample_id"], status="failed", reason="scf")],
+            ),
+        )
+        updated = invoke(request)["receipt"]
+        assert updated["dataset_version"]["partitions"]["test"] == fit["dataset_version"]["partitions"]["test"]
+        assert len(updated["artifact"]["bayesian_reference"]["representatives"]) == 5
+        assert updated["matrix"]["feedback"]["failed"] == {failed["sample_id"]: "scf"}
+        assert invoke(request)["receipt"]["artifact_sha256"] == updated["artifact_sha256"]
+        label["rotation_group"] = "s8"
+        assert "acquisition_feedback_source_or_split_mismatch" in invoke(request)["message"]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+
+
+def test_prediction_cache_corruption_and_pool_binding(call, monkeypatch):
+    from chem_compute_ml.regression_cache import RegressionCache
+
+    from chem_compute_ml import portable_forest
+
+    cache = RegressionCache()
+    monkeypatch.setattr(portable_forest, "_CACHE", cache)
+    fit = call(training())["receipt"]
+    query = dict(
+        operation="predict_grouped_v1", artifact=fit["artifact"],
+        expected_sha256=fit["artifact_sha256"], feature_matrix=matrix(10, 4, offset=10),
+        page_size=2, cache_policy="use",
+    )
+    first = call(query)["receipt"]
+    assert first["cache_status"] == "miss"
+    second = call(dict(query, page_offset=2, expected_pool_sha256=first["page"]["pool_sha256"]))["receipt"]
+    assert second["cache_status"] == "hit"
+    assert [r["sample_id"] for r in second["predictions"]] == ["s12", "s13"]
+    assert "prediction_pool_digest_mismatch" in call(
+        dict(query, expected_pool_sha256="0" * 64)
+    )["message"]
+    key, = cache._reports
+    payload, digest, checksum = cache._reports[key]
+    cache._reports[key] = payload[:-1], digest, checksum
+    repaired = call(query)["receipt"]
+    assert repaired == first
+    changed = call(dict(query, feature_matrix=matrix(10, 4, offset=9)))["receipt"]
+    assert changed["cache_status"] == "miss"
+    assert changed["page"]["pool_sha256"] != first["page"]["pool_sha256"]
 
 
 def test_pareto_skill_example_through_source_stdio(tmp_path, monkeypatch):

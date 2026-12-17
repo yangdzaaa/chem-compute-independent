@@ -4,6 +4,7 @@ import hashlib
 import json
 import platform
 from datetime import datetime
+from itertools import islice
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -59,6 +60,13 @@ class Sample(Candidate):
     label_evidence: LabelEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class SymbolicOptions(_Record):
+    operators: list[Literal["+", "-", "*", "/"]] = Field(min_length=1, max_length=4)
+    iterations: int = Field(default=8, ge=1, le=25)
+    max_complexity: int = Field(default=9, ge=3, le=15)
+    training_rmse_tolerance: float = Field(default=0.0, ge=0)
+
+
 class GroupedRegression(_Record):
     select_k: int | None = Field(default=None, ge=1)
     permutation_repeats: int = Field(default=0, ge=0, le=100)
@@ -78,6 +86,8 @@ class GroupedRegression(_Record):
     model_family: ModelFamily = Field(
         default="random_forest", exclude_if=lambda value: value == "random_forest"
     )
+    symbolic: SymbolicOptions | None = Field(default=None, exclude_if=lambda value: value is None)
+    export_bayesian_reference: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 def timestamp(value):
@@ -299,8 +309,12 @@ def _build_regressor(batch):
         return RandomForestRegressor(n_estimators=batch.trees, random_state=batch.seed, n_jobs=1)
     # PySR can provision a Julia runtime during import. Both symbolic workflows
     # need an explicit operator, unit and runtime contract before fitting.
-    if family in ("sisso", "pysr"):
+    if family == "sisso" or (family == "pysr" and batch.symbolic is None):
         raise ValueError(f"symbolic_regression_requires_external_workflow:{family}")
+    if family == "pysr":
+        from chem_compute_ml.symbolic_regression import SymbolicRegressor
+
+        return SymbolicRegressor(batch)
     try:
         if family == "xgboost":
             from xgboost import XGBRegressor
@@ -371,12 +385,17 @@ def _permutation(model, x, y, groups, names, repeats, seed):
     return dict(zip(names, deltas.mean(axis=0).tolist(), strict=True))
 
 
-def grouped_regression(raw, *, matrix_spec=None):
+def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
     import numpy as np
     import sklearn
 
     batch = GroupedRegression.model_validate(raw)
     forest = batch.model_family == "random_forest"
+    symbolic = batch.model_family == "pysr" and batch.symbolic is not None
+    if not symbolic and batch.symbolic is not None:
+        raise ValueError("symbolic_options_require_pysr")
+    if batch.export_bayesian_reference and not batch.export_model:
+        raise ValueError("bayesian_reference_requires_export_model")
     names = [c.name for c in batch.features]
     keys = {name.casefold() for name in names}
     if len(keys) != len(names) or keys.intersection(
@@ -415,9 +434,18 @@ def grouped_regression(raw, *, matrix_spec=None):
     y = np.array([r.label for r in rows])
     if np.unique(y).size > 1 and np.any(np.all(x == y[:, None], axis=0)):
         raise ValueError("label_copy_in_training_features")
+    splits = _cv_splits(batch, rows, groups)
+    if symbolic:
+        if len(batch.rows) > 4096 or len(names) > 12:
+            raise ValueError("symbolic_fit_exceeds_local_budget")
+        splits = list(islice(splits, 7))
+        if len(splits) > 6:
+            raise ValueError("symbolic_fit_exceeds_local_budget")
+    if symbolic and not _symbolic_worker:
+        from chem_compute_ml.symbolic_regression import run_symbolic_worker
+
+        return run_symbolic_worker(batch, matrix_spec)
     model = _build_regressor(batch)
-    if not forest and (batch.verify_reload or batch.export_model):
-        raise ValueError(f"model_family_portable_export_unavailable:{batch.model_family}")
 
     def fit(train):
         from sklearn.feature_selection import r_regression
@@ -430,7 +458,10 @@ def grouped_regression(raw, *, matrix_spec=None):
             centered[:, np.ptp(x[train], axis=0) == 0] = 0
             scores = np.abs(r_regression(centered, y[train] - y[train].mean(), center=False))
             selected = np.argsort(-scores, kind="stable")[: batch.select_k].tolist()
-        model.fit(x[train][:, selected], y[train])
+        if symbolic:
+            model.fit_selected(x[train][:, selected], y[train], selected)
+        else:
+            model.fit(x[train][:, selected], y[train])
         return selected
 
     def predict(train, samples):
@@ -456,7 +487,7 @@ def grouped_regression(raw, *, matrix_spec=None):
 
     predictions = []
     folds = []
-    for fold, (train, test) in enumerate(_cv_splits(batch, rows, groups)):
+    for fold, (train, test) in enumerate(splits):
         held = [rows[i] for i in test]
         selected = fit(train)
         results = predict(train, held)
@@ -497,6 +528,8 @@ def grouped_regression(raw, *, matrix_spec=None):
                 batch.permutation_repeats,
                 [batch.seed, fold],
             )
+        if symbolic:
+            summary["symbolic"] = model.report
         summary["support"] = (
             "descriptive"
             if min(summary["train_groups"], summary["test_groups"]) >= 2
@@ -511,7 +544,8 @@ def grouped_regression(raw, *, matrix_spec=None):
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
     request = batch.model_dump(mode="json")
-    if independent or batch.candidates or batch.verify_reload or batch.export_model:
+    final_fit = independent or batch.candidates or batch.verify_reload or batch.export_model or symbolic
+    if final_fit:
         selected = fit(np.arange(len(rows)))
     parameters = model.get_params()
     if batch.model_family == "xgboost":
@@ -541,7 +575,7 @@ def grouped_regression(raw, *, matrix_spec=None):
         candidates=predict(np.arange(len(rows)), batch.candidates) if batch.candidates else [],
         interpretation="OOF metrics only. Candidates use all labels. Marginal feature ranges and tree spread are uncalibrated screening diagnostics.",
     )
-    if independent or batch.candidates or batch.verify_reload or batch.export_model:
+    if final_fit:
         result["selected_features"] = [names[j] for j in selected]
         result["training_bounds"] = [x.min(axis=0).tolist(), x.max(axis=0).tolist()]
     if lineage is not None:
@@ -610,8 +644,10 @@ def grouped_regression(raw, *, matrix_spec=None):
             model_family=batch.model_family,
             model_family_version=version(batch.model_family),
             uncertainty_basis="group_residual_calibration_only" if independent else "unavailable",
-            interpretation="Boosted point predictions. Empirical intervals require separate calibration groups.",
+            interpretation="Point predictions. Empirical intervals require separate calibration groups.",
         )
+    if symbolic:
+        result["symbolic"] = model.report
     if batch.leave_out_by:
         result.update(
             cv_method="LeaveOneGroupOut",
@@ -622,11 +658,11 @@ def grouped_regression(raw, *, matrix_spec=None):
         )
         if not independent:
             result["split"] = "LeaveOneGroupOut by " + batch.leave_out_by
-    if batch.verify_reload:
+    if batch.verify_reload and forest:
         result["reload"] = _roundtrip(
             model, batch.features, batch.rows + batch.candidates, selected
         )
-    if batch.export_model:
+    if batch.export_model or (batch.verify_reload and not forest):
         from chem_compute_ml.portable_forest import export
 
         export(model, result, batch, matrix_spec)
