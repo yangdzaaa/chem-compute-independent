@@ -1,4 +1,4 @@
-"""Forest fitting and prediction checks against existing grouped-regression receipts."""
+"""Tree fitting and prediction checks against existing grouped-regression receipts."""
 
 import csv
 import io
@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass
 from math import fsum
+from typing import Literal
 
 from pydantic import Field, model_validator
 
@@ -22,6 +23,7 @@ from chem_compute_ml.feature_explanation_candidates import (
 from chem_compute_ml.grouped_regression import (
     Candidate,
     GroupedRegression,
+    _build_regressor,
     _check_groups,
     _cv_splits,
     _dataset_version,
@@ -29,8 +31,12 @@ from chem_compute_ml.grouped_regression import (
     label_provenance,
 )
 from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest
+from chem_compute_ml.portable_boosting import FORMATS, booster_version, score_booster
 from chem_compute_ml.portable_forest import export, predict, versions
 from chem_compute_ml.split_calibration import components
+
+EXACT_SHAP_MAX_COLUMNS = 4
+_INTERVENTIONAL_RELATIVE_TOLERANCE = 1e-6
 
 
 @dataclass
@@ -50,6 +56,10 @@ class CandidateExplanation(_Record):
     pairs: list[CandidatePair] = Field(default_factory=list, max_length=64)
     ratios: list[DescriptorRatio] = Field(default_factory=list, max_length=16)
     ranking: CandidateRanking | None = None
+    domain_policy: Literal["diagnostic", "supported_only"] = Field(
+        default="diagnostic",
+        description="With supported_only, withhold predictions and attributions outside the recorded descriptor support.",
+    )
 
     @model_validator(mode="after")
     def check_input(self):
@@ -70,7 +80,14 @@ class CandidateExplanation(_Record):
             raise ValueError("candidate_pair_duplicate_or_self_pair")
         if self.ratios and not self.pairs:
             raise ValueError("candidate_ratios_require_pairs")
+        if self.ranking and self.domain_policy == "supported_only":
+            raise ValueError("candidate_ranking_requires_complete_diagnostic_pool")
         return self
+
+    def sample_ids(self):
+        if self.candidates is not None:
+            return [row.sample_id for row in self.candidates]
+        return [sample_id for matrix in self.feature_matrices for sample_id in matrix.samples]
 
 
 def read_batch(raw, reference):
@@ -81,8 +98,8 @@ def read_batch(raw, reference):
     if raw.get("operation") == "matrix_regression_v1":
         raw, matrix = convert(raw)
     batch = GroupedRegression.model_validate(raw)
-    if batch.model_family != "random_forest":
-        raise ValueError(f"feature_explanation_requires_random_forest:{batch.model_family}")
+    if batch.model_family != "random_forest" and batch.model_family not in FORMATS:
+        raise ValueError(f"feature_explanation_requires_tree_regressor:{batch.model_family}")
     if reference is not None and reference.get("matrix") is not None:
         supplied_matrix = reference["matrix"]
         keys = (
@@ -140,7 +157,7 @@ def read_batch(raw, reference):
     if tasks and (len(tasks) != len(rows) or len(set(tasks)) != len(tasks)):
         raise ValueError("duplicate_or_missing_label_task")
     _check_groups(rows, batch.leave_out_by)
-    label_provenance(batch)
+    labels = label_provenance(batch)
     groups = components(rows)
     ids = {}
     for group, row in zip(groups, rows, strict=True):
@@ -150,7 +167,7 @@ def read_batch(raw, reference):
     targets = np.asarray([row.label for row in rows], dtype=np.float64)
     if np.max(np.abs(values)) > np.finfo(np.float32).max or np.max(np.abs(targets)) > 1e140:
         raise ValueError("numeric_range_exceeds_forest_explanation")
-    return batch, matrix, values, targets, groups
+    return batch, matrix, values, targets, groups, labels
 
 
 def _restore_reference_order(batch, reference):
@@ -163,6 +180,11 @@ def _restore_reference_order(batch, reference):
         raise ValueError("reference_request_digest_mismatch")
     expected = versions()
     if any(reference.get(key) != value for key, value in expected.items()):
+        raise ValueError("reference_dependency_version_mismatch")
+    if batch.model_family in FORMATS and (
+        reference.get("model_family") != batch.model_family
+        or reference.get("model_family_version") != booster_version(batch.model_family)
+    ):
         raise ValueError("reference_dependency_version_mismatch")
     ranked = {row.sample_id: row for row in batch.rows}
     if set(ranked) != {row.sample_id for row in original.rows}:
@@ -246,9 +268,8 @@ def check_held_labels(values, targets, groups, indices):
         raise ValueError("label_copy_in_held_features")
 
 
-def fit_forest(batch, values, targets, columns, *, negative_control=False):
+def fit_tree_regressor(batch, values, targets, columns, *, negative_control=False):
     import numpy as np
-    from sklearn.ensemble import RandomForestRegressor
     from sklearn.feature_selection import r_regression
 
     if np.unique(targets).size < 2:
@@ -265,7 +286,7 @@ def fit_forest(batch, values, targets, columns, *, negative_control=False):
         scores = np.abs(r_regression(centered, targets - targets.mean(), center=False))
         ranked = np.argsort(-scores, kind="stable")[: batch.select_k]
         selected = [selected[i] for i in ranked]
-    model = RandomForestRegressor(n_estimators=batch.trees, random_state=batch.seed, n_jobs=1)
+    model = _build_regressor(batch)
     model.fit(values[:, selected], targets)
     return model, selected
 
@@ -350,7 +371,8 @@ def check_portable(
         if batch.rows[0].reference
         else None,
     )
-    export(model, snapshot, batch, spec)
+    forest = batch.model_family == "random_forest"
+    export(model, snapshot, batch.model_copy(update={"export_model": True}), spec)
     native = snapshot["artifact"]
     supplied = reference is not None and "artifact" in reference
     artifact, pin = (
@@ -383,9 +405,12 @@ def check_portable(
         "leave_out_by",
         "held_out_categories",
         "feature_domain",
+        "model_family",
+        "native_format",
+        "native_sha256",
     )
     if any(artifact.get(key) != native.get(key) for key in (*keys, "label_provenance")):
-        raise ValueError("portable_forest_refit_drift")
+        raise ValueError("portable_forest_refit_drift" if forest else "portable_booster_refit_drift")
     query = dict(
         operation="predict_grouped_v1",
         artifact=artifact,
@@ -402,19 +427,32 @@ def check_portable(
         query["feature_matrices"] = [part["feature_matrix"] for part in parts]
         if parts[0].get("dataset") is not None:
             query["datasets"] = [part["dataset"] for part in parts]
+    if not forest:
+        query["local_sample_ids"] = [record["sample_id"] for record in local]
     replay = predict(query)
     _match_predictions(replay["predictions"], batch.rows, expected)
     by_id = {row["sample_id"]: row["prediction"] for row in replay["predictions"]}
     values_by_id = {row.sample_id: row.values for row in batch.rows}
-    path_count = 0
+    native_local = {record["sample_id"]: record for record in replay.get("local_attribution", [])}
+    component_checks = 0
     for record in local:
         sample_id = record["sample_id"]
         if record.get("method") == "tree_shap":
             record["portable_replay"] = dict(
-                prediction=by_id[sample_id], attribution_status="requires_fitted_tree_frequencies"
+                prediction=by_id[sample_id], attribution_status=(
+                    "requires_training_background_and_fitted_tree"
+                    if record.get("background") else "requires_fitted_tree_frequencies"
+                )
             )
             continue
-        path = portable_contributions(artifact["trees"], values_by_id[sample_id], by_id[sample_id])
+        if forest:
+            path = portable_contributions(artifact["trees"], values_by_id[sample_id], by_id[sample_id])
+        else:
+            restored = native_local[sample_id]
+            path = dict(
+                restored, contributions=[restored["contributions"][name] for name in names],
+                reconstructed=restored["prediction"] + restored["additivity_residual"],
+            )
         original = [record["baseline"], *(record["contributions"][name] for name in names)]
         reloaded = [path["baseline"], *path["contributions"]]
         difference = max(abs(a - b) for a, b in zip(original, reloaded, strict=True))
@@ -426,13 +464,14 @@ def check_portable(
             additivity_residual=path["additivity_residual"],
             max_component_difference=difference,
         )
-        path_count += 1
+        component_checks += 1
     return dict(
-        status="predictions_and_tree_structure_checked",
+        status="predictions_and_tree_structure_checked" if forest else "native_model_replay_checked",
         artifact_sha256=pin,
         input="supplied_receipt" if supplied else "serialized_in_memory",
         rows=len(batch.rows),
-        local_paths_checked=path_count,
+        local_paths_checked=component_checks if forest else 0,
+        **({} if forest else {"native_local_attributions_checked": component_checks}),
         format=native["format"],
         dataset_sha256=native["dataset_version"]["sha256"],
         independently_pinned=expected_pin is not None,
@@ -464,6 +503,9 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
         query["feature_matrices"] = matrices
         if request.datasets is not None:
             query["datasets"] = request.datasets
+    trees = artifact.get("trees")
+    if trees is None:
+        query["local_sample_ids"] = request.sample_ids()
     predicted = predict(query)
     if request.feature_matrices is not None:
         for matrix, dataset in zip(matrices, datasets, strict=True):
@@ -554,21 +596,35 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
     input_hashes = {
         row["sample_id"]: row["values_sha256"] for row in predicted.get("input_links", ())
     }
-    trees = artifact["trees"]
-    background = fsum(tree[0][4] for tree in trees) / len(trees)
+    native_local = {record["sample_id"]: record for record in predicted.get("local_attribution", [])}
+    if trees is not None:
+        background = fsum(tree[0][4] for tree in trees) / len(trees)
+        background_scope = "mean_tree_root_prediction"
+    else:
+        baselines = {record["baseline"] for record in native_local.values()}
+        background = next(iter(baselines)) if len(baselines) == 1 else None
+        background_scope = "native_tree_training_path_distribution"
     thermal_unverified = training_label_basis(artifact)["basis"] == "thermal_reference_unverified"
     for row, domain in zip(predicted["predictions"], predicted["domain"], strict=True):
         sample_id = row["sample_id"]
-        path = portable_contributions(
-            trees, vectors[sample_id], row["prediction"], background=background
-        )
-        path["contributions"] = dict(zip(names, path["contributions"], strict=True))
         source = sources.get(sample_id, {})
         vector_sha = digest(vectors[sample_id])
         if input_hashes and input_hashes[sample_id] != vector_sha:
             raise ValueError(f"candidate_prediction_vector_mismatch: {sample_id}")
         calibrated = "lower" in row and "upper" in row
         in_support = domain["status"] == "inside"
+        withheld = request.domain_policy == "supported_only" and not in_support
+        path = {}
+        if not withheld and trees is not None:
+            path = portable_contributions(
+                trees, vectors[sample_id], row["prediction"], background=background
+            )
+            path["contributions"] = dict(zip(names, path["contributions"], strict=True))
+            path["method"] = "tree_path"
+        elif not withheld:
+            local = native_local[sample_id]
+            path = {key: value for key, value in local.items() if key not in {"domain", "sample_id"}}
+            path["reconstructed"] = local["prediction"] + local["additivity_residual"]
         context = request.contexts.get(sample_id)
         reference = artifact["label_context"]
         same_reference = (
@@ -590,6 +646,7 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
             dict(
                 sample_id=sample_id,
                 **path,
+                explanation_status="withheld_descriptor_support" if withheld else "model_diagnostic",
                 unit=predicted["target"]["unit"],
                 source=source,
                 material_identity="declared_unseen" if source.get("material_id") else "unverified",
@@ -617,11 +674,14 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit):
         scope="unlabelled_candidate_prediction",
         records=records,
         records_sha256=digest(records),
+        domain_policy=request.domain_policy,
+        feature_columns=artifact["features"],
         pairs=pairs,
         ranking=ranking,
         input_links_sha256=predicted.get("input_links_sha256"),
         background=dict(
             baseline=background,
+            scope=background_scope,
             label_median=artifact["training_median"],
             unit=artifact["target"]["unit"],
             reference=artifact["label_context"],
@@ -691,28 +751,100 @@ def local_contributions(model, values, selected, prediction):
     return _check_additivity(base, contributions, prediction)
 
 
-def tree_shap_contributions(model, values, selected, predictions):
-    """Use fitted-tree path frequencies as the reference distribution."""
+def tree_shap_contributions(model, values, selected, predictions, *, background=None):
+    """Return TreeSHAP values using path frequencies or a training background."""
     import numpy as np
 
     try:
-        from shap import TreeExplainer
+        from shap import ExactExplainer, TreeExplainer, maskers
     except (ImportError, OSError) as exc:
         raise ValueError("tree_shap_dependency_unavailable") from exc
 
-    explainer = TreeExplainer(model, feature_perturbation="tree_path_dependent")
+    if background is None:
+        explainer = TreeExplainer(model, feature_perturbation="tree_path_dependent")
+        background_scope = "tree_path_dependent"
+    else:
+        # sklearn tree predictions cast features to float32 before threshold
+        # comparison. Give the masker and native explainer those same values.
+        background = np.asarray(background, dtype=np.float32)
+        if background.ndim != 2 or not len(background) or background.shape[1] != len(selected):
+            raise ValueError("tree_shap_background_shape_mismatch")
+        if not np.isfinite(background).all():
+            raise ValueError("tree_shap_background_nonfinite")
+        masker = maskers.Independent(background, max_samples=len(background))
+        explainer = TreeExplainer(model, data=masker, feature_perturbation="interventional")
+        background_scope = "training_interventional"
     selected_values = values[:, selected]
-    scores = np.asarray(explainer.shap_values(selected_values))
+    scores = np.asarray(explainer.shap_values(selected_values, check_additivity=False))
     bases = np.asarray(explainer.expected_value).reshape(-1)
     if scores.shape != selected_values.shape or bases.size != 1:
         raise ValueError("tree_shap_unexpected_regression_output")
-    base = bases[0]
-    contributions = np.zeros_like(values)
-    contributions[:, selected] = scores
-    return [
-        _check_additivity(float(base), row, prediction)
-        for row, prediction in zip(contributions, predictions, strict=True)
-    ]
+    exact = None
+    if background is not None and len(selected) <= EXACT_SHAP_MAX_COLUMNS:
+        class TreeBackground(maskers.Independent):
+            def invariants(self, x):
+                # Close coordinates can still straddle a fitted split.
+                return self.data == x
+
+        exact_masker = TreeBackground(background, max_samples=len(background))
+        exact = ExactExplainer(model.predict, exact_masker)(
+            selected_values.astype(np.float32), max_evals=2 ** len(selected), silent=True
+        )
+        if exact.values.shape != scores.shape or exact.base_values.shape != (len(values),):
+            raise ValueError("exact_shap_unexpected_regression_output")
+    result = []
+    tolerance = _INTERVENTIONAL_RELATIVE_TOLERANCE if background is not None else 1e-12
+    for i, (score, prediction) in enumerate(zip(scores, predictions, strict=True)):
+        base = float(bases[0])
+        evidence = {"algorithm": "native_tree_shap", "baseline_scope": background_scope}
+        if exact is not None:
+            exact_base = float(exact.base_values[i])
+            exact_score = exact.values[i]
+            gap = max(abs(base - exact_base), float(np.max(np.abs(score - exact_score))))
+            scale = max(1.0, abs(prediction), abs(exact_base) + np.abs(exact_score).sum())
+            evidence["exact_comparison_max_difference"] = float(gap)
+            native_residual = float(base + score.sum() - prediction)
+            if not np.isfinite(gap) or not np.isfinite(native_residual):
+                raise ValueError("nonfinite_tree_shap_output")
+            if max(gap, abs(native_residual)) > tolerance * scale:
+                base, score = exact_base, exact_score
+                evidence["algorithm"] = "exact_coalition_fallback"
+                evidence["native_additivity_residual"] = native_residual
+        contributions = np.zeros(values.shape[1])
+        contributions[selected] = score
+        result.append(dict(
+            _check_additivity(base, contributions, prediction, relative_tolerance=tolerance),
+            **evidence,
+        ))
+    return result
+
+
+def native_boosting_contributions(model, family, values, selected, predictions):
+    """Use the backend's native SHAP output for a fitted boosting model."""
+    import numpy as np
+
+    values = np.asarray(values)
+    if family == "xgboost":
+        model = model.get_booster()
+    elif family == "lightgbm":
+        model = model.booster_
+    scores = np.asarray(score_booster(model, family, values[:, selected], contributions=True))
+    if scores.shape != (len(values), len(selected) + 1) or not np.isfinite(scores).all():
+        raise ValueError("native_shap_unexpected_regression_output")
+    result = []
+    for prediction, score in zip(predictions, scores, strict=True):
+        contributions = np.zeros(values.shape[1])
+        contributions[selected] = score[:-1]
+        result.append(
+            dict(
+                **_check_additivity(
+                    float(score[-1]), contributions, prediction, relative_tolerance=2e-5
+                ),
+                baseline_scope="native_tree_training_path_distribution",
+                method="native_tree_shap",
+            )
+        )
+    return result
 
 
 def portable_contributions(trees, values, prediction, *, background=None):
@@ -733,14 +865,18 @@ def portable_contributions(trees, values, prediction, *, background=None):
     return _check_additivity(background, contributions / len(trees), prediction)
 
 
-def _check_additivity(base, contributions, prediction):
+def _check_additivity(base, contributions, prediction, *, relative_tolerance=1e-12):
     import numpy as np
 
     reconstructed = float(base + contributions.sum())
     residual = reconstructed - prediction
-    tolerance = 1e-12 * max(1.0, abs(prediction), abs(base) + np.abs(contributions).sum())
+    tolerance = relative_tolerance * max(
+        1.0, abs(prediction), abs(base) + np.abs(contributions).sum()
+    )
     if not np.isfinite(residual) or abs(residual) > tolerance:
-        raise ValueError("local_contribution_additivity_failed")
+        raise ValueError(
+            f"local_contribution_additivity_failed: residual={residual:.8g}, tolerance={tolerance:.8g}"
+        )
     return dict(
         baseline=float(base),
         contributions=contributions.tolist(),

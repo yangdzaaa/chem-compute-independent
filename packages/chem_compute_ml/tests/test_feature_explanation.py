@@ -352,6 +352,270 @@ def test_bootstrap_shared_group_weights_and_analytic_local_decomposition():
         local_contributions(model, row, [1], 4.01)
 
 
+def test_tree_shap_references_match_exact_two_feature_enumeration():
+    pytest.importorskip("shap", exc_type=ImportError)
+    from chem_compute_ml.feature_explanation_model import tree_shap_contributions
+    from sklearn.tree import DecisionTreeRegressor
+
+    train = [[0, 0], [0, 2], [2, 0], [2, 2], [2, 2], [2, 2]]
+    model = DecisionTreeRegressor(max_depth=2, random_state=3).fit(train, [0, 2, 3, 8, 8, 8])
+    point = np.asarray([[2.0, 2.0]])
+    background = np.asarray(train, dtype=float)
+    prediction = float(model.predict(point)[0])
+    (actual,) = tree_shap_contributions(
+        model, point, [0, 1], [prediction], background=background
+    )
+
+    def interventional(known):
+        filled = background.copy()
+        for index in known:
+            filled[:, index] = point[0, index]
+        return float(model.predict(filled).mean())
+
+    tree = model.tree_
+
+    def path_expectation(known, node=0):
+        left, right = tree.children_left[node], tree.children_right[node]
+        if left == right:
+            return tree.value[node, 0, 0]
+        feature = tree.feature[node]
+        if feature in known:
+            child = left if point[0, feature] <= tree.threshold[node] else right
+            return path_expectation(known, child)
+        counts = tree.weighted_n_node_samples
+        return sum(
+            counts[child] * path_expectation(known, child) for child in (left, right)
+        ) / counts[node]
+
+    def exact(value):
+        return [
+            0.5 * (value({feature}) - value(set()))
+            + 0.5 * (value({0, 1}) - value({1 - feature}))
+            for feature in range(2)
+        ]
+
+    assert actual["baseline_scope"] == "training_interventional"
+    assert actual["algorithm"] == "native_tree_shap"
+    assert actual["baseline"] == pytest.approx(interventional(set()))
+    assert actual["contributions"] == pytest.approx(exact(interventional))
+    assert actual["prediction"] == pytest.approx(prediction)
+    (path,) = tree_shap_contributions(model, point, [0, 1], [prediction])
+    assert path["baseline"] == pytest.approx(path_expectation(set()))
+    assert path["contributions"] == pytest.approx(exact(path_expectation))
+    assert path["contributions"] != pytest.approx(actual["contributions"])
+
+
+def test_native_shap_drift_uses_small_exact_check_and_fails_closed_for_wider_models(monkeypatch):
+    shap = pytest.importorskip("shap", exc_type=ImportError)
+    from chem_compute_ml.feature_explanation_model import tree_shap_contributions
+    from sklearn.tree import DecisionTreeRegressor
+
+    original = shap.TreeExplainer.shap_values
+
+    def corrupted(self, *args, **kwargs):
+        scores = original(self, *args, **kwargs)
+        # Preserve the sum while misallocating two contributions.
+        scores[:, :2] += [1.0, -1.0]
+        if scores.shape[1] > 4:
+            scores[:, 0] += 1.0
+        return scores
+
+    monkeypatch.setattr(shap.TreeExplainer, "shap_values", corrupted)
+    background = np.array([[0, 0], [0, 2], [2, 0], [2, 2]], dtype=float)
+    model = DecisionTreeRegressor(max_depth=2).fit(background, [0, 2, 3, 5])
+    point = background[-1:]
+    (actual,) = tree_shap_contributions(
+        model, point, [0, 1], model.predict(point), background=background
+    )
+    assert actual["algorithm"] == "exact_coalition_fallback"
+    assert abs(actual["native_additivity_residual"]) < 1e-6
+    assert actual["exact_comparison_max_difference"] > 0.9
+    assert actual["contributions"] == pytest.approx([1.5, 1.0])
+
+    expanded = np.pad(background, ((0, 0), (0, 3)))
+    model = DecisionTreeRegressor(max_depth=2).fit(expanded, [0, 2, 3, 5])
+    with pytest.raises(ValueError, match="local_contribution_additivity_failed"):
+        tree_shap_contributions(
+            model, expanded[-1:], list(range(5)), model.predict(expanded[-1:]),
+            background=expanded,
+        )
+
+
+def test_exact_masking_distinguishes_near_equal_values_across_a_split():
+    pytest.importorskip("shap", exc_type=ImportError)
+    from chem_compute_ml.feature_explanation_model import tree_shap_contributions
+    from sklearn.tree import DecisionTreeRegressor
+
+    background = np.array([[1.0], [1.000003]])
+    assert np.isclose(*background[:, 0])
+    model = DecisionTreeRegressor(max_depth=1).fit(background, [1.0, 9.0])
+    point = background[1:]
+    (local,) = tree_shap_contributions(model, point, [0], model.predict(point), background=background)
+    assert local["baseline"] == pytest.approx(5.0)
+    assert local["contributions"] == pytest.approx([4.0])
+    assert local["exact_comparison_max_difference"] < 1e-6
+
+
+@pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
+def test_boosting_native_explanation_and_reloaded_additivity(family, monkeypatch):
+    pytest.importorskip(family, exc_type=ImportError)
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    from test_regression_chain import training
+
+    batch = dict(training(), model_family=family)
+    inputs, matrix = convert(batch)
+    receipt = grouped_regression(inputs, matrix_spec=matrix["spec"]) | {"matrix": matrix}
+    options = dict(
+        regression=batch,
+        regression_receipt=receipt,
+        expected_regression_receipt_sha256=digest(receipt),
+        expected_artifact_sha256=receipt["artifact_sha256"],
+        scope="training",
+        local_attribution="native_tree_shap",
+        replay_model=True,
+        local_sample_ids=["s0"],
+        permutation_repeats=0,
+        ablate=False,
+        bootstrap_repeats=0,
+    )
+    report = explanation.explain_grouped_regression(options)
+    (local,) = report["local"]
+    assert local["method"] == "native_tree_shap"
+    assert local["baseline_scope"] == "native_tree_training_path_distribution"
+    assert abs(local["additivity_residual"]) <= local["additivity_tolerance"]
+    assert local["portable_replay"]["max_component_difference"] <= local["additivity_tolerance"]
+
+
+def test_interventional_background_is_training_fold_only():
+    pytest.importorskip("shap", exc_type=ImportError)
+    batch = regression()
+    options = dict(
+        regression=batch,
+        scope="independent_test",
+        local_sample_ids=["test-00-CO"],
+        local_attribution="tree_shap",
+        tree_shap_background="training_interventional",
+        permutation_repeats=0,
+        ablate=False,
+        bootstrap_repeats=0,
+    )
+    report = explanation.explain_grouped_regression(options)
+    (local,) = report["local"]
+    assert local["baseline_scope"] == "training_interventional"
+    assert abs(local["additivity_residual"]) <= local["additivity_tolerance"]
+    for row in batch["rows"]:
+        if row["split"] != "train" and row["sample_id"] != "test-00-CO":
+            row["values"][2] += 800
+            row["label"] += 50
+    on_changed_holdout = explanation.explain_grouped_regression(options)
+    assert on_changed_holdout["local"] == [local]
+    assert on_changed_holdout["metrics"] != report["metrics"]
+
+
+def test_metal_holdout_comparison_carries_its_own_background_and_rejects_parent_overlap():
+    pytest.importorskip("shap", exc_type=ImportError)
+    batch = regression(explicit=False)
+    batch["folds"] = 4
+    options = dict(
+        regression=batch, scope="out_of_fold", comparison_holdouts=["element", "parent_id"],
+        compact=False, permutation_repeats=3, bootstrap_repeats=0, ablate=False,
+        local_sample_ids=["train-00-CO"], local_attribution="tree_shap",
+        tree_shap_background="training_interventional",
+    )
+    result = explanation.explain_grouped_regression(options)
+    (local,) = result["local"]
+    metal = local["holdout_stability"]["element"]
+    comparison = result["holdout_comparisons"]["element"]
+    fold = comparison["fold_reports"][metal["fold"]]
+    assert fold["held_out_category"] == "Fe"
+    expected = sorted(fold["training_ids"], key=lambda sample: digest([batch["seed"], sample]))
+    assert metal["background"]["sample_ids_sha256"] == digest(expected)
+    assert metal["background"]["sample_ids_sha256"] != local["background"]["sample_ids_sha256"]
+    assert metal["baseline_scope"] == "training_interventional"
+    assert {row["element"] for row in batch["rows"] if row["sample_id"] in expected} == {"Ni"}
+
+    contaminated = copy.deepcopy(batch)
+    contaminated["rows"][2]["parent_id"] = contaminated["rows"][0]["parent_id"]
+    after = explanation.explain_grouped_regression(dict(options, regression=contaminated))
+    assert after["holdout_comparisons"]["element"]["status"] == "blocked"
+    assert "spans element categories" in after["holdout_comparisons"]["element"]["reason"]
+    assert after["local"][0]["holdout_stability"]["element"]["status"] == "blocked"
+
+
+def test_correlated_proxy_attribution_does_not_identify_a_causal_feature():
+    pytest.importorskip("shap", exc_type=ImportError)
+    batch = regression()
+    # Both columns observe latent z. The known generator reads z for the
+    # label, so changing only the measured proxies leaves the label fixed.
+    for row in batch["rows"]:
+        z = row["values"][0]
+        row["label"] = 4 * z + 3
+    options = request(
+        batch, local_attribution="tree_shap", tree_shap_background="training_interventional",
+        local_sample_ids=["test-00-CO"], negative_control_repeats=5, ablate=False,
+    )
+    ordinary = explanation.explain_grouped_regression(options)
+    changed = copy.deepcopy(batch)
+    selected = next(row for row in changed["rows"] if row["sample_id"] == "test-00-CO")
+    selected["values"][:2] = [1.4, -2.8]
+    moved = explanation.explain_grouped_regression(dict(options, regression=changed))
+    assert moved["local"][0]["prediction"] != ordinary["local"][0]["prediction"]
+    assert ordinary["scope_evidence"]["claim_ceiling"] == "fitted_model_behavior"
+    assert ordinary["scope_evidence"]["scientific_qualification"] == "not_assessed"
+    assert ordinary["negative_control"]["signal_check"] == "original_labels_lower_error"
+    assert effect(ordinary, "permutation", "signal", "collinear")["delta_group_mae"] > 0
+    (local,) = ordinary["local"]
+    (joint,) = local["joint_contributions"]
+    assert joint["features"] == ["signal", "collinear"]
+    assert joint["contribution_sum"] == pytest.approx(
+        sum(local["contributions"][name] for name in joint["features"])
+    )
+
+
+def test_public_sklearn_diabetes_software_replay():
+    pytest.importorskip("shap", exc_type=ImportError)
+    from sklearn.datasets import load_diabetes
+
+    data = load_diabetes(scaled=False)
+    batch = dict(
+        operation="grouped_regression_v1", folds=3, seed=3, trees=6,
+        features=[
+            dict(name=name, unit=unit, source="scikit-learn load_diabetes(scaled=False)")
+            for name, unit in (("age", "years"), ("bmi", "kg/m^2"))
+        ],
+        target=dict(name="progression", unit="dataset scale", source="diabetes benchmark"),
+        rows=[
+            dict(sample_id=f"r{i}", material_id=f"r{i}", parent_id=f"r{i}",
+                 values=[float(row[0]), float(row[2])], label=float(data.target[i]))
+            for i, row in enumerate(data.data[:180])
+        ],
+    )
+    report = explanation.explain_grouped_regression(dict(
+        regression=batch, scope="out_of_fold", source_kind="replay",
+        permutation_repeats=0, ablate=False, bootstrap_repeats=0,
+        local_sample_ids=["r10"], local_attribution="tree_shap",
+        tree_shap_background="training_interventional",
+    ))
+    (local,) = report["local"]
+    assert local["unit"] == "dataset scale"
+    assert report["fold_reports"][local["fold"]]["training_rows"] == 120
+    assert local["background"]["rows"] == 100
+    full = explanation.explain_grouped_regression(dict(
+        regression=batch, scope="out_of_fold", source_kind="replay",
+        permutation_repeats=0, ablate=False, bootstrap_repeats=0, compact=False,
+        local_sample_ids=["r10"], local_attribution="tree_shap",
+        tree_shap_background="training_interventional",
+        expected_analysis_sha256=report["analysis_sha256"],
+    ))
+    fold = full["fold_reports"][local["fold"]]
+    chosen = sorted(fold["training_ids"], key=lambda sample: digest([3, sample]))[:100]
+    assert local["background"]["sample_ids_sha256"] == digest(chosen)
+    assert set(chosen).isdisjoint(fold["evaluation_ids"])
+    assert local["exact_comparison_max_difference"] >= 0
+    assert abs(local["additivity_residual"]) <= local["additivity_tolerance"]
+    assert report["scope_evidence"]["scientific_qualification"] == "not_assessed"
+
+
 @pytest.mark.parametrize(
     "fault, diagnostic",
     [
@@ -397,14 +661,14 @@ def test_budget_cache_repeatability_content_and_version_invalidation(monkeypatch
     cache = explanation.FeatureExplanationCache()
     batch = regression()
     options = request(batch)
-    original_fit = explanation.fit_forest
+    original_fit = explanation.fit_tree_regressor
     calls = []
 
     def observe(*args):
         calls.append(True)
         return original_fit(*args)
 
-    monkeypatch.setattr(explanation, "fit_forest", observe)
+    monkeypatch.setattr(explanation, "fit_tree_regressor", observe)
     report = explanation.explain_grouped_regression(options, cache=cache)
     assert len(calls) <= report["budget"]["max_fit_count"]
     calls.clear()
@@ -444,6 +708,13 @@ def test_electronic_producer_matrix_and_data_only_forest_replay():
                 reference="relative to clean",
                 settings_hash="method-a",
                 element=row["resolved_sites"][0]["species"][0],
+                label_evidence=dict(
+                    kind="electronic_structure",
+                    method="synthetic test labels",
+                    unit="eV",
+                    artifact_sha256=digest(["synthetic labels", row["id"]]),
+                    observation_id=row["id"],
+                ),
             )
             for row in reversed(matrix["provenance"])
         ],
@@ -466,6 +737,8 @@ def test_electronic_producer_matrix_and_data_only_forest_replay():
     report = explanation.explain_grouped_regression(options)
     assert report["matrix_evidence"]["matrix_sha256"] == digest(matrix)
     assert report["matrix_evidence"]["spec"]["reference"] == "E-E_F per sample"
+    assert report["label_provenance"] == previous["label_provenance"]
+    assert not report["label_provenance"]["source_verified"]
     assert report["portable_replay"]["artifact_sha256"] == previous["artifact_sha256"]
     assert report["portable_replay"]["input"] == "supplied_receipt"
     assert report["scope_evidence"]["reference_prediction_rows_checked"] == 2
@@ -1027,14 +1300,14 @@ def test_joint_ablation_matched_fold_and_isolated_fit_failure(monkeypatch):
     assert joint["delta_group_mae"] == pytest.approx(
         ablation["delta_group_mae"] - permutation["delta_group_mae"]
     )
-    original = explanation.fit_forest
+    original = explanation.fit_tree_regressor
 
     def failing(*args, **kwargs):
         if list(args[3]) == [2, 3]:
             raise ValueError("injected_reduced_fit")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(explanation, "fit_forest", failing)
+    monkeypatch.setattr(explanation, "fit_tree_regressor", failing)
     refit = explanation.explain_grouped_regression(dict(opts, cache_policy="bypass"))
     matched = effect(refit, "ablation_minus_permutation", "signal", "collinear")
     assert matched["failed_fits"] == 1

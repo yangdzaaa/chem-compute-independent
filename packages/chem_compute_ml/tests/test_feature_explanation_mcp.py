@@ -13,6 +13,126 @@ from chem_compute_ml.feature_explanation_output import read_explanation_export
 from chem_compute_ml.matrix_regression import digest
 
 
+def test_training_background_skill_through_stdio(tmp_path, monkeypatch):
+    pytest.importorskip("shap", exc_type=ImportError)
+    from importlib.util import find_spec
+    from itertools import count
+
+    import jsonschema
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from test_regression_chain import matrix, training
+
+    name = "ml_train_evaluate_predictions"
+    example = skill_example("chem-ml-real-compute-runbook", name, case="tree-shap")
+    example["project_root"] = str(tmp_path)
+    base = dict(example["request"], regression=training(), local_sample_ids=["s0"],
+                show_cache_status=True)
+    options = dict(base, tree_shap_background="training_interventional")
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+               CHEM_COMPUTE_AUTHORITY_DB="", CHEM_COMPUTE_TASK_AUTHORITY_DSN="")
+    with ExitStack() as stack:
+        process = stack.enter_context(start_mcp_server("compute", env_overrides=env))
+        stack.callback(process.terminate)
+        initialize_mcp(process)
+        ids = count(2)
+        assert "ml-train" in call_mcp_tool(
+            process, "chem_compute_list_servers", {"compact": True}, next(ids)
+        )["servers"]
+        (definition,) = call_mcp_tool(
+            process, "chem_compute_list_tools", dict(server="ml-train", tool=name, detail="full"),
+            next(ids),
+        )["tools"]
+
+        def invoke(request):
+            args = dict(example, request=request)
+            jsonschema.validate(args, definition["inputSchema"])
+            return call_mcp_tool(
+                process, "chem_compute_call_tool",
+                dict(server="ml-train", tool=name, arguments=args), next(ids),
+            )
+
+        started = perf_counter()
+        path_dependent = invoke(base)["result"]["receipt"]
+        path_seconds = perf_counter() - started
+        started = perf_counter()
+        first = invoke(options)
+        interventional_seconds = perf_counter() - started
+        assert first["result_status"] == "ok", first.get("result")
+        report = first["result"]["receipt"]
+        (row,) = report["local"]
+        assert row["baseline_scope"] == "training_interventional" and row["unit"] == "eV"
+        assert row["prediction"] == path_dependent["local"][0]["prediction"]
+        assert abs(row["additivity_residual"]) <= row["additivity_tolerance"]
+        assert not first["stage_response"]["scientific_qualification_passed"]
+        # s0 is held out with Fe; the two Ni rows are the only background.
+        membership = sorted(("s2", "s3"), key=lambda sample: digest([7, sample]))
+        assert row["background"]["sample_ids_sha256"] == digest(membership)
+        assert row["background"]["rows"] == row["background"]["groups"] == 2
+        denied = invoke(dict(options, local_attribution="tree_path"))
+        assert "interventional_background_requires_tree_shap" in denied["result"]["message"]
+        fallback = invoke(dict(base, local_attribution="tree_path"))["result"]["receipt"]
+        assert fallback["local"][0]["prediction"] == row["prediction"]
+        pin = dict(options, expected_analysis_sha256=report["analysis_sha256"],
+                   expected_page_sha256=report["page_sha256"], export_format="json")
+        started = perf_counter()
+        exported = invoke(pin)["result"]["receipt"]
+        export_seconds = perf_counter() - started
+        assert exported["cache_status"] == "hit"
+        assert read_explanation_export(
+            exported, expected_sha256=exported["export"]["sha256"],
+            expected_page_sha256=report["page_sha256"],
+        )["local"] == [row]
+        print(
+            f"TreeSHAP source stdio initial path={path_seconds:.4f}s "
+            f"interventional after import={interventional_seconds:.4f}s "
+            f"warm export={export_seconds:.4f}s"
+        )
+
+        # Reuse the registered training route and exercise native contributions
+        # through feature_explanation_v1, including the portable replay worker.
+        if find_spec("xgboost") is not None:
+            regression = dict(options["regression"], model_family="xgboost")
+            fit = invoke(regression)["result"]["receipt"]
+            native = dict(
+                base, regression=regression, regression_receipt=fit,
+                scope="training", local_attribution="native_tree_shap", replay_model=True,
+                expected_regression_receipt_sha256=digest(fit),
+                expected_artifact_sha256=fit["artifact_sha256"],
+            )
+            blocked = invoke(dict(native, expected_artifact_sha256="a" * 64))
+            assert "external_artifact_pin_mismatch" in blocked["result"]["message"]
+            receipt = invoke(native)["result"]["receipt"]
+            assert receipt["portable_replay"]["native_local_attributions_checked"] == 1
+            (local,) = receipt["local"]
+            assert local["method"] == "native_tree_shap"
+            assert local["portable_replay"]["max_component_difference"] <= local["additivity_tolerance"]
+            candidates = dict(
+                feature_matrices=[matrix(20, 2, offset=20), matrix(80, 2)],
+                pairs=[dict(left="s20", right="s21"), dict(left="s20", right="s80")],
+                domain_policy="supported_only",
+            )
+            native_pool = dict(native, candidate_explanation=candidates)
+            reply = invoke(native_pool)
+            assert reply["result_status"] == "ok", reply["result"].get("message")
+            pool = reply["result"]["receipt"]["portable_replay"]["candidates"]
+            first, second, withheld, _ = pool["records"]
+            assert first["method"] == second["method"] == "native_tree_shap"
+            accepted_pair, blocked_pair = pool["pairs"]
+            assert abs(accepted_pair["additivity_residual"]) <= accepted_pair["additivity_tolerance"]
+            assert accepted_pair["prediction_delta"] == second["prediction"] - first["prediction"]
+            assert withheld["explanation_status"] == blocked_pair["status"] == "withheld_descriptor_support"
+            assert "contributions" not in withheld and "prediction_delta" not in blocked_pair
+            assert pool["feature_columns"] == fit["artifact"]["features"]
+            too_many = dict(
+                native, candidate_explanation={"feature_matrices": [matrix(100, 33)]},
+            )
+            denied_pool = invoke(too_many)
+            assert "native_replay_maximum_32_candidate_samples" in denied_pool["result"]["message"]
+
+
 def test_chon_stdio_explanation_replay_pages_and_tampering(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "chem_compute_core" / "tests"))
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
@@ -674,6 +794,31 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
         assert "descriptor_support_incomplete" in pair["comparability_reasons"]
         assert pair["descriptor_ratios"][0]["left"]["reason"] == "denominator_below_limit"
         assert abs(pair["additivity_residual"]) <= pair["additivity_tolerance"]
+        strict_request = dict(
+            request, candidate_explanation=dict(pair_options, domain_policy="supported_only")
+        )
+        strict = ml(call, strict_request)["result"]["receipt"]["portable_replay"]["candidates"]
+        assert strict["feature_columns"] == trained["artifact"]["features"]
+        assert strict["input_links_sha256"] == candidates_report["input_links_sha256"]
+        assert all(
+            row["explanation_status"] == "withheld_descriptor_support"
+            and "prediction" not in row and "contributions" not in row
+            for row in strict["records"]
+        )
+        assert strict["pairs"][0]["status"] == "withheld_descriptor_support"
+        assert "prediction_delta" not in strict["pairs"][0]
+        assert strict["pairs"][0]["evidence"] == pair["evidence"]
+        strict_receipt = ml(call, strict_request)["result"]["receipt"]
+        strict_export = ml(call, dict(
+            strict_request, export_format="json",
+            expected_analysis_sha256=strict_receipt["analysis_sha256"],
+            expected_page_sha256=strict_receipt["page_sha256"],
+        ))["result"]["receipt"]
+        exported = read_explanation_export(
+            strict_export, expected_sha256=strict_export["export"]["sha256"],
+            expected_page_sha256=strict_receipt["page_sha256"],
+        )
+        assert exported["portable_replay"]["candidates"] == strict
         predicted = ml(
             call,
             dict(
@@ -715,6 +860,11 @@ def test_multibatch_candidate_skill_example_and_restart(tmp_path, monkeypatch):
         assert inside[1]["prediction_interval"] == dict(
             status="candidate_calibration_reference_unverified", lower=None, upper=None,
         )
+        guarded_request = dict(
+            request, candidate_explanation=dict(support_request, domain_policy="supported_only")
+        )
+        guarded = ml(call, guarded_request)["result"]["receipt"]["portable_replay"]["candidates"]
+        assert guarded["records"] == inside
         thermal_regression = dict(regression, target=dict(
             regression["target"], name="reaction_free_energy_ev",
         ))

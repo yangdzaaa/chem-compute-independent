@@ -1,20 +1,24 @@
-"""Explain a grouped forest regression in one explicitly chosen evaluation scope."""
+"""Explain a grouped tree regression in one explicitly chosen evaluation scope."""
 
 from collections import defaultdict
 from dataclasses import dataclass
+from heapq import nsmallest
 from importlib.metadata import PackageNotFoundError, version
+from math import fsum
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
 from chem_compute_ml.feature_explanation_model import (
+    EXACT_SHAP_MAX_COLUMNS,
     CandidateExplanation,
     check_held_labels,
     check_portable,
     check_reference,
     evaluations,
-    fit_forest,
+    fit_tree_regressor,
     local_contributions,
+    native_boosting_contributions,
     read_batch,
     tree_shap_contributions,
 )
@@ -31,11 +35,13 @@ from chem_compute_ml.feature_explanation_statistics import (
 )
 from chem_compute_ml.grouped_regression import _Record
 from chem_compute_ml.matrix_regression import digest
+from chem_compute_ml.portable_boosting import FORMATS, booster_version
 from chem_compute_ml.portable_forest import versions
 from chem_compute_ml.regression_cache import RegressionCache as FeatureExplanationCache
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 11
+_REVISION = 12
+_SHAP_BACKGROUND_LIMIT = 100
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -108,8 +114,15 @@ class FeatureExplanation(_Record):
     ablate: bool = True
     bootstrap_repeats: int = Field(default=200, ge=0, le=2000)
     interval_level: float = Field(default=0.95, gt=0, lt=1)
-    local_sample_ids: list[str] = Field(default_factory=list, max_length=64)
-    local_attribution: Literal["tree_path", "tree_shap"] = "tree_path"
+    local_sample_ids: list[str] = Field(
+        default_factory=list, max_length=64,
+        description="Samples in the evaluation scope. Native booster replay checks at most 32.",
+    )
+    local_attribution: Literal["tree_path", "tree_shap", "native_tree_shap"] = "tree_path"
+    tree_shap_background: Literal["tree_path_dependent", "training_interventional"] = Field(
+        default="tree_path_dependent",
+        description="Forest TreeSHAP only. Interventional uses up to 100 rows from the current fit's training partition.",
+    )
     include_group_errors: bool = Field(
         default=False,
         description="Include paged scores by independent connected group for the primary scope.",
@@ -176,6 +189,8 @@ class FeatureExplanation(_Record):
             raise ValueError("conditional_effect_requires_permutation_repeats")
         if self.negative_control_repeats and self.scope == "training":
             raise ValueError("negative_control_requires_held_out_evaluation")
+        if self.tree_shap_background != "tree_path_dependent" and self.local_attribution != "tree_shap":
+            raise ValueError("interventional_background_requires_tree_shap")
         if self.group_error_offset and not self.include_group_errors:
             raise ValueError("group_error_offset_requires_group_errors")
         if self.expected_regression_receipt_sha256 and self.regression_receipt is None:
@@ -185,7 +200,7 @@ class FeatureExplanation(_Record):
         ):
             raise ValueError("missing_pinned_portable_artifact")
         if self.candidate_explanation and not (self.replay_model and self.expected_artifact_sha256):
-            raise ValueError("candidate_explanation_requires_pinned_final_forest")
+            raise ValueError("candidate_explanation_requires_pinned_final_model")
         if (
             self.candidate_explanation
             and self.candidate_explanation.ranking
@@ -225,6 +240,9 @@ def explain_grouped_regression(raw, *, cache=None):
             runtime["shap_distribution"] = version("shap")
         except PackageNotFoundError:
             runtime["shap_distribution"] = None
+    family = request.regression.get("model_family")
+    if isinstance(family, str) and family in FORMATS:
+        runtime[family] = booster_version(family)
     serialized = request.model_dump(mode="json")
     input_sha = digest(serialized)
     if (
@@ -291,12 +309,10 @@ def _work_budget(batch, request, plans, count, columns):
     if request.replay_model:
         estimated += len(batch.rows) * batch.trees * 4
     if candidate := request.candidate_explanation:
-        count = (
-            len(candidate.candidates)
-            if candidate.candidates
-            else sum(len(m.samples) for m in candidate.feature_matrices)
-        )
+        count = len(candidate.sample_ids())
         estimated += count * batch.trees * 4
+        if batch.model_family != "random_forest":
+            estimated += count * batch.trees * len(plans[0].train) * columns
         if candidate.ranking:
             alternatives = len(candidate.ranking.feature_families or {"": None})
             estimated += alternatives * (
@@ -312,9 +328,17 @@ def _work_budget(batch, request, plans, count, columns):
 def _analyse(request, runtime, input_sha):
     import numpy as np
 
-    batch, matrix, values, targets, groups = read_batch(
+    batch, matrix, values, targets, groups, labels = read_batch(
         request.regression, request.regression_receipt
     )
+    forest = batch.model_family == "random_forest"
+    allowed_attributions = {"tree_path", "tree_shap"} if forest else {"native_tree_shap"}
+    if request.local_sample_ids and request.local_attribution not in allowed_attributions:
+        raise ValueError("local_attribution_incompatible_with_model_family")
+    if not forest and request.candidate_explanation and len(request.candidate_explanation.sample_ids()) > 32:
+        raise ValueError("native_replay_maximum_32_candidate_samples")
+    if not forest and request.replay_model and len(request.local_sample_ids) > 32:
+        raise ValueError("native_replay_maximum_32_local_samples")
     columns = [column.name for column in batch.features]
     contrasts = _contrasts(request, columns)
     conditional = request.conditional_on
@@ -376,11 +400,13 @@ def _analyse(request, runtime, input_sha):
         holdout_comparisons=blocked,
         method_revision=_REVISION,
     )
-    result["methods"]["shap"] = (
-        "TreeSHAP with fitted tree-path frequencies for the requested local samples."
-        if request.local_attribution == "tree_shap"
-        else "Local attributions use tree-path decomposition."
+    result["methods"]["local_attribution"] = request.local_attribution
+    result["methods"]["local_joint_contributions"] = (
+        "Sum of individual fitted-model contributions over each descriptor group. "
+        "Overlapping groups are separate views of the same contributions."
     )
+    if labels is not None:
+        result["label_provenance"] = labels
     return result
 
 
@@ -406,6 +432,8 @@ def _compare_local(locals_, comparisons, holdouts):
                 prediction=record["prediction"],
                 prediction_delta=record["prediction"] - local["prediction"],
                 baseline_delta=record["baseline"] - local["baseline"],
+                baseline_scope=record.get("baseline_scope"),
+                background=record.get("background"),
                 max_contribution_delta=max(abs(left[name] - right[name]) for name in left),
                 sign_reversals=[
                     name
@@ -433,8 +461,8 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
         raise ValueError(
             f"duplicate_or_out_of_scope_local_sample: {sorted(local_ids - eligible_ids)}"
         )
-    if request.local_attribution == "tree_shap" and not local_ids:
-        raise ValueError("tree_shap_requires_local_sample_ids")
+    if request.local_attribution != "tree_path" and not local_ids:
+        raise ValueError(f"{request.local_attribution}_requires_local_sample_ids")
     if request.permutation_row_keys.keys() - {row.sample_id for row in rows}:
         raise ValueError("unknown_permutation_row_key_sample")
     if any(
@@ -453,10 +481,14 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
     group_folds = {}
     prediction_checks = 0
     portable = None
+    background_keys = (
+        [digest([batch.seed, row.sample_id]) for row in rows]
+        if request.tree_shap_background == "training_interventional" else None
+    )
     for fold, plan in enumerate(plans):
         if request.include_group_errors:
             group_folds.update(dict.fromkeys(groups[plan.held].tolist(), plan.name))
-        model, selected = fit_forest(
+        model, selected = fit_tree_regressor(
             batch, values[plan.train], targets[plan.train], range(len(names))
         )
         if request.scope != "training":
@@ -540,7 +572,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
             evaluated=error_summary(losses, groups[plan.held], weights[plan.held]),
             selected_features=[names[i] for i in selected],
             correlation_sets=[[names[i] for i in group] for group in sorted(automatic)],
-            feature_diagnostics=_feature_diagnostics(values[plan.train], names),
+            feature_diagnostics=_feature_diagnostics(values[plan.train], names, batch.model_family),
             exchange=exchange.coverage,
         )
         if request.scope == "out_of_fold" and leave_out_by:
@@ -564,21 +596,46 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
         )
         fold_reports.append(fold_report)
         local_indices = [index for index in plan.held if rows[index].sample_id in local_ids]
-        if local_indices and request.local_attribution == "tree_shap":
+        background_evidence = None
+        if local_indices and request.local_attribution == "native_tree_shap":
+            work = len(local_indices) * batch.trees * len(plan.train) * len(selected)
+            _charge_shap_work(budget, work, "native_tree_shap_work")
+            attributions = native_boosting_contributions(
+                model, batch.model_family, values[local_indices], selected, predictions[local_indices]
+            )
+        elif local_indices and request.local_attribution == "tree_shap":
+            background = None
+            if background_keys is not None:
+                # Rank IDs independently of labels, feature values and input order.
+                chosen = nsmallest(_SHAP_BACKGROUND_LIMIT, plan.train, key=background_keys.__getitem__)
+                background = values[np.ix_(chosen, selected)].astype(np.float32)
+                background_ids = [rows[i].sample_id for i in chosen]
+                background_evidence = dict(
+                    rows=len(chosen),
+                    groups=len(set(groups[chosen])),
+                    sample_ids_sha256=digest(background_ids),
+                    selected_values_sha256=digest(background.tolist()),
+                    precision="float32",
+                    selection="training rows in seed-and-ID digest order; uniform row weights",
+                    limit=_SHAP_BACKGROUND_LIMIT,
+                )
             work = len(local_indices) * int(sum(
                 tree.get_n_leaves() * max(1, tree.get_depth()) ** 2
                 for tree in model.estimators_
             ))
-            remaining = budget["max_work"] - budget["estimated_work"]
-            if work > remaining:
-                raise ValueError(
-                    f"explanation_shap_budget_exceeded: estimated_tree_work={work}, "
-                    f"remaining={remaining}; select fewer local_sample_ids or use tree_path"
-                )
-            budget["estimated_work"] += work
-            budget["tree_shap_work"] = budget.get("tree_shap_work", 0) + work
+            if background is not None:
+                work *= len(background)
+                if len(selected) <= EXACT_SHAP_MAX_COLUMNS:
+                    work += len(local_indices) * len(background) * (2 ** len(selected)) * int(sum(
+                        max(1, tree.get_depth()) for tree in model.estimators_
+                    ))
+            _charge_shap_work(budget, work, "tree_shap_work")
             attributions = tree_shap_contributions(
-                model, values[local_indices], selected, predictions[local_indices]
+                model,
+                values[local_indices],
+                selected,
+                predictions[local_indices],
+                background=background,
             )
         else:
             attributions = [
@@ -586,14 +643,25 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
                 for index in local_indices
             ]
         for index, details in zip(local_indices, attributions, strict=True):
-            details["contributions"] = dict(zip(names, details["contributions"], strict=True))
-            if request.local_attribution == "tree_shap":
+            contributions = details["contributions"]
+            contrasts = sorted(group for group in declared | automatic if len(group) > 1)
+            if contrasts:
+                details["joint_contributions"] = [
+                    dict(features=[names[j] for j in group],
+                         contribution_sum=fsum(contributions[j] for j in group))
+                    for group in contrasts
+                ]
+            details["contributions"] = dict(zip(names, contributions, strict=True))
+            if request.local_attribution == "tree_shap" and batch.model_family == "random_forest":
                 details["method"] = "tree_shap"
+            if background_evidence is not None:
+                details["background"] = background_evidence
             local.append(dict(
                 sample_id=rows[index].sample_id,
                 group=groups[index].item(),
                 element=rows[index].element,
                 fold=plan.name,
+                unit=batch.target.unit,
                 outside_features=[names[i] for i in np.flatnonzero(outside[index])],
                 outside_selected_features=[names[i] for i in selected if outside[index, i]],
                 **details,
@@ -611,7 +679,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
                     removed = set(columns)
                     kept = [index for index, name in enumerate(names) if name not in removed]
                     if kept:
-                        reduced, selected_kept = fit_forest(
+                        reduced, selected_kept = fit_tree_regressor(
                             batch, train_values, train_targets, kept
                         )
                         alternate = reduced.predict(candidate_values[:, selected_kept])
@@ -668,7 +736,8 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
         schema_version=_METHOD,
         regression_request_sha256=digest(batch.model_dump(mode="json")),
         evaluation_scope=request.scope,
-        estimator=dict(name="RandomForestRegressor", trees=batch.trees, seed=batch.seed, threads=1),
+        estimator=dict(name=type(model).__name__, family=batch.model_family,
+                       trees=batch.trees, seed=batch.seed, threads=1),
         scope_evidence=dict(
             source_kind=request.source_kind,
             source_kind_basis="caller_declaration",
@@ -710,7 +779,7 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
             conditional_permutation="Matched donor roles and training quantile bins, with complete groups inside training marginal ranges on model-selected and perturbed columns.",
             negative_control="training labels cycled by complete matched groups; scoring uses original held-out labels",
             ablation="refit after removing columns, with training-only selection and median fallback",
-            local="mean tree-root prediction plus signed split-path changes in target units",
+            local="signed fitted-model contributions in target units with a method-specific baseline",
             domain="marginal training ranges; joint support and perturbation validity unevaluated",
             interval="paired connected-group resampling conditional on fitted models and realized donors",
             cross_element="descriptive sign agreement across supported evaluation elements",
@@ -762,11 +831,23 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix, budget):
     return result
 
 
-def _feature_diagnostics(values, names):
+def _charge_shap_work(budget, work, counter):
+    remaining = budget["max_work"] - budget["estimated_work"]
+    if work > remaining:
+        raise ValueError(
+            f"explanation_shap_budget_exceeded: estimated_tree_work={work}, "
+            f"remaining={remaining}; select fewer local_sample_ids"
+        )
+    budget["estimated_work"] += work
+    budget[counter] = budget.get(counter, 0) + work
+
+
+def _feature_diagnostics(values, names, family):
     import numpy as np
 
-    # Forest thresholds use float32 columns. Signed zero is numerically identical.
-    effective = values.astype(np.float32)
+    # LightGBM's numeric interface retains double precision. Signed zero is identical.
+    precision = "float64" if family == "lightgbm" else "float32"
+    effective = values.astype(precision)
     effective[effective == 0] = 0
     constant = np.all(effective == effective[0], axis=0)
     groups = defaultdict(list)
@@ -776,7 +857,7 @@ def _feature_diagnostics(values, names):
     return dict(
         constant=[name for name, same in zip(names, constant, strict=True) if same],
         duplicate_sets=[group for group in groups.values() if len(group) > 1],
-        precision="forest_float32",
+        precision="forest_float32" if family == "random_forest" else precision,
     )
 
 
@@ -804,6 +885,7 @@ def _measure_effects(
     original_model_input = held_x[:, selected]
     model_positions = {column: position for position, column in enumerate(selected)}
     available = set(range(values.shape[1]))
+    precision = np.float64 if batch.model_family == "lightgbm" else np.float32
 
     def design(donor, seed):
         orders = donor.weighted_orders(request.permutation_repeats, [batch.seed, fold, seed])
@@ -851,10 +933,10 @@ def _measure_effects(
         for kind, eligible, orders, support in designs:
             deltas = np.zeros(len(held_y))
             changed = np.zeros(len(held_y), dtype=bool)
-            original = held_x[:, contrast].astype(np.float32)
+            original = held_x[:, contrast].astype(precision, copy=False)
             for order, weight in orders:
                 donors = held_x[np.ix_(order, contrast)]
-                changed |= np.any(donors.astype(np.float32) != original, axis=1)
+                changed |= np.any(donors.astype(precision, copy=False) != original, axis=1)
                 if affected:
                     perturbed = original_model_input.copy()
                     for column, model_column in affected_columns:
@@ -877,7 +959,7 @@ def _measure_effects(
             columns = sorted(available.difference(contrast))
             try:
                 if columns:
-                    reduced, kept = fit_forest(
+                    reduced, kept = fit_tree_regressor(
                         batch, values[plan.train], targets[plan.train], columns
                     )
                     prediction = reduced.predict(held_x[:, kept])
@@ -947,7 +1029,7 @@ def _negative_control(request, batch, plan, fold, groups, values, targets, losse
         distinct[key] = distinct.get(key, 0) + count
     for key, count in distinct.items():
         shuffled = np.frombuffer(key, dtype=train_y.dtype)
-        control, kept = fit_forest(
+        control, kept = fit_tree_regressor(
             batch, train_x, shuffled, range(values.shape[1]), negative_control=True
         )
         errors = np.abs(control.predict(values[plan.held][:, kept]) - held_y)
