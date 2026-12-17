@@ -31,6 +31,7 @@ from chem_compute_ops.project_task_store import (
     project_task_call,
     read_task_authority_scope,
     read_task_record,
+    task_integrations,
     task_integrations_scope,
 )
 from chem_compute_ops.project_task_store import (
@@ -90,7 +91,10 @@ class ProjectApplication:
                     "side_effects_executed": False}
         with (
             project_authorization_scope(str(self.project_root)),
-            task_integrations_scope(TaskIntegrations(recover_geometry=self.recover_geometry)),
+            task_integrations_scope(TaskIntegrations(
+                recover_geometry=self.recover_geometry,
+                monitor_engine=task_integrations().monitor_engine,
+            )),
             execution_mode_scope(mode),
         ):
             if action == "history":
@@ -196,7 +200,12 @@ class ProjectApplication:
         if engine == "vasp":
             return {"status": "blocked", "blockers": ["project_monitor_non_vasp_only"],
                     "next_action": "status", "retry_permitted": False}
-        observed = self._engine_action("status", arguments)
+        if engine == "md" and (arguments.get("aimd_run_id") or arguments.get("run_id")):
+            observed = self._normalize_aimd_observation(
+                task_integrations().monitor_engine({**arguments, "engine": "md"})
+            )
+        else:
+            observed = self._engine_action("status", arguments)
         raw_status = str(observed.get("status") or "unknown")
         local_status = str(observed.get("local_process_status") or "")
         scheduler_states = observed.get("scheduler_states") or []
@@ -248,6 +257,16 @@ class ProjectApplication:
             "requires_explicit_new_task_id": True,
             "source_preserved": True,
         }
+        if engine == "md" and (arguments.get("aimd_run_id") or arguments.get("run_id")):
+            recovery = {
+                "tool": "md_engine_aimd_run",
+                "required_fields": ["operation=run", "project_root", "run_id", "protocol",
+                                     "expected_input_sha256", "continuation.receipt_sha256"],
+                "continuation": {"run_id": arguments.get("aimd_run_id") or arguments.get("run_id"),
+                                  "receipt_sha256": observed.get("receipt_sha256")},
+                "requires_new_run_id": True,
+                "source_preserved": True,
+            }
         return {
             **observed,
             "monitor": {
@@ -267,6 +286,53 @@ class ProjectApplication:
             "task_engine": context.get("engine") or arguments.get("engine"),
             "task_site": context.get("target") or arguments.get("target"),
         }
+
+    @staticmethod
+    def _normalize_aimd_observation(observed: Any) -> JsonDict:
+        """Map the native CP2K/QE AIMD receipt onto the project monitor contract."""
+        if not isinstance(observed, dict):
+            return {"status": "blocked", "blockers": ["aimd_observation_invalid"]}
+        state = str(observed.get("state") or "")
+        raw_status = str(observed.get("status") or "unknown")
+        if observed.get("blockers"):
+            lifecycle = "blocked"
+        elif state in {"exit_unconfirmed", "start_unconfirmed"}:
+            lifecycle = "running"
+        elif raw_status == "ok" and state in {"finished", "stopped"}:
+            lifecycle = "completed"
+        elif raw_status == "failed" or state == "failed":
+            lifecycle = "failed"
+        elif raw_status == "partial":
+            lifecycle = "unknown"
+        else:
+            lifecycle = raw_status
+        step = observed.get("last_reported_tail_step")
+        if step is None:
+            trajectory = observed.get("parsed_trajectory") or {}
+            step = trajectory.get("last_native_step") or trajectory.get("last_step")
+        progress = {"latest_valid_step": step} if isinstance(step, int) and step >= 0 else {}
+        if observed.get("parsed_trajectory"):
+            progress["parsed_trajectory"] = observed["parsed_trajectory"]
+        convergence = "converged" if lifecycle == "completed" else "unknown"
+        failure = observed.get("failure") or observed.get("diagnostic")
+        result = {
+            **observed,
+            "status": lifecycle,
+            "local_process_status": lifecycle,
+            "local_terminal_confirmed": lifecycle in {"completed", "failed"},
+            "progress": progress,
+            "observed_at": observed.get("observed_at"),
+            "monitor_snapshot": {
+                "engine": (observed.get("inspection") or {}).get("engine") or "md",
+                "state": state or raw_status,
+                "latest_valid_step": progress.get("latest_valid_step"),
+                "convergence": {"status": convergence, "evidence": ["native_aimd_receipt"]},
+                "checkpoint": observed.get("checkpoint"),
+            },
+        }
+        if failure:
+            result["blockers"] = [str(failure)] if not isinstance(failure, list) else failure
+        return result
 
     def _enrich_listing(self, result: dict[str, Any]) -> Any:
         from chem_compute_ops.project_execution import (

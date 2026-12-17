@@ -30,13 +30,16 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         *_store.task_integrations().engine_tools(executor, facade=facade),
         ToolSpec(
             "chem_compute_project_monitor",
-            "Observe one indexed non-VASP task once and return scheduler/process state, bounded engine progress, convergence evidence, collection state, failure details and the next recovery action. It never resubmits and recovery remains an explicit follow-up.",
+            "Observe one indexed non-VASP task once and return scheduler/process state, bounded engine progress, convergence evidence, collection state, failure details and the next recovery action. For local CP2K or QE AIMD, aimd_run_id reads the existing native attempt receipt. It never resubmits and recovery remains an explicit follow-up.",
             object_schema(
                 {
                     **common,
                     "include_progress": {"type": "boolean", "default": True},
                     "include_logs": {"type": "boolean", "default": True},
                     "execution_mode": {"type": "string", "enum": ["assist", "reproducible"]},
+                    "aimd_run_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
+                                    "description": "Existing local CP2K or QE AIMD run ID for a bounded status snapshot."},
+                    "aimd_attempt": {"type": "integer", "minimum": 1, "maximum": 3},
                 },
                 required=["project_root", "task_id"],
             ),

@@ -16,7 +16,11 @@ from chem_compute_ops.project_execution import (
     file_identity,
     project_files_lock,
 )
-from chem_compute_ops.project_task_store import latest_task
+from chem_compute_ops.project_task_store import (
+    TaskIntegrations,
+    latest_task,
+    task_integrations_scope,
+)
 from chem_compute_ops.task_record_storage import task_event
 
 
@@ -502,6 +506,26 @@ def test_one_shot_monitor_returns_lifecycle_progress_and_recovery_card(applicati
     assert finished["monitor"]["lifecycle"] == "completed", finished
     assert finished["monitor"]["collection"]["status"] == "ready"
     assert finished["next_action"] == "collect"
+
+
+def test_one_shot_monitor_normalizes_local_cp2k_snapshot_and_recovery(application):
+    app, _runtime, root, _ = application
+    from chem_compute_ops.project_task_store import save_task_event
+
+    arguments = {"project_root": str(root), "task_id": "cp2k-md", "engine": "md",
+                 "backend": "local", "aimd_run_id": "cp2k-md", "execute": True}
+    save_task_event(arguments, action="submit", result={
+        "status": "submitted", "aimd_run_id": "cp2k-md", "job_ids": [],
+    })
+    snapshot = {"status": "partial", "state": "exit_unconfirmed",
+                "last_reported_tail_step": 7, "receipt_sha256": None}
+    with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _args: snapshot)):
+        observed = app.call("monitor", {**arguments, "include_progress": True})
+    assert observed["monitor"]["lifecycle"] == "running", observed
+    assert observed["monitor"]["latest_valid_step"] == {"name": "latest_valid_step", "value": 7, "unit": "step"}
+    assert observed["next_action"] == "monitor"
+    assert observed["recovery"]["tool"] == "md_engine_aimd_run"
+    assert observed["recovery"]["requires_new_run_id"] is True
 
 
 def test_historical_unbound_job_keeps_observed_facts_without_mutation_actions(application):

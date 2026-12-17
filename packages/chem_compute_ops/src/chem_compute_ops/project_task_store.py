@@ -48,6 +48,10 @@ def _no_monitor_action(arguments: dict[str, Any]) -> Any:
     return {"status": "blocked", "blockers": ["project_monitor_integration_not_configured"]}
 
 
+def _no_monitor_engine(arguments: dict[str, Any]) -> Any:
+    return {"status": "blocked", "blockers": ["project_monitor_engine_integration_not_configured"]}
+
+
 def _no_engine_tools(executor: Any, *, facade: Any=None) -> Any:
     return []
 
@@ -67,6 +71,7 @@ class TaskIntegrations:
     thread_identity: Callable[[], Any] = _no_thread_identity
     register_monitor: Callable[[dict[str, Any], dict[str, Any]], Any] = _no_monitor
     monitor_action: Callable[[dict[str, Any]], Any] = _no_monitor_action
+    monitor_engine: Callable[[dict[str, Any]], Any] = _no_monitor_engine
     engine_tools: Callable[..., Any] = _no_engine_tools
     layout_operations: Callable[[], Any] = _no_layout_operations
     recover_geometry: Callable[[dict[str, Any], Any, Any, Any], Any] = _no_geometry_recovery
@@ -155,6 +160,8 @@ CONTEXT_FIELDS = (
     "source_directory",
     "input_path",
     "input_paths",
+    "aimd_run_id",
+    "aimd_attempt",
 )
 IDENTITY_FIELDS = ("engine", "target", "remote_workdir")
 TASK_AUTHORITY_SCHEMA = "chem_compute.task-authority.v1"
