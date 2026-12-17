@@ -329,12 +329,59 @@ If the trajectory records dissociation followed by recombination, check `endpoin
 
 ## Local batches and paired screening
 
+- For local family availability, call `mlip/mlip_runtime_profile` with `execution_site="local"` and `availability_only=true`. `weights_and_runtime` confirms file presence and distribution metadata in a matching environment. `worker_support` identifies supported routes. `verify_weights=true` additionally hashes the selected weights and can read large files. A mismatched digest excludes that weight from the count. Check `package` when an environment is missing or the metadata probe fails. Keep the receipt digest with the observation. Model loading, numerical validation and hardware qualification require separate execution evidence.
+- On this machine, the local CPU `mlip_score_structure` route completed a two-atom periodic silicon smoke with registered MACE `mace/mpa-existing` and SevenNet `7net-0-11jul2024`, each with one model load, one frame evaluation, one thread and raw forces in eV/Å. The two models produced different energies and force magnitudes. This is an adapter and provenance check only. It does not calibrate either model or qualify silicon, surfaces or DFT accuracy. MACE and SevenNet have registered workers. DeepMD, NequIP and Allegro have no registered local worker in this route. NEP is catalogued through the local Calorine installation and remains package-only here.
+
+```json mcp=mlip_runtime_profile case=local_family_availability
+{
+  "execution_site": "local",
+  "availability_only": true,
+  "families": ["mace", "deepmd", "nep", "sevennet", "nequip", "allegro"]
+}
+```
+
 - For AIMD feedback, call `ml-train/ml_train_mlp` through `chem_compute_call_tool`. Use `import_aimd` with the label report path and SHA-256, the matching frame bindings and an explicit energy reference. Keep the original parent and trajectory split. Pass `feedback_plan` and `previous_import` for cumulative results, and check the missing and rejected frame IDs before fitting. Use `fit` on the desired splits and `validate` on unseen trajectories. Keep each fit receipt and model SHA-256 together. Pass independent validation receipts in `independent_holdouts` during fine-tuning. For `fine_tune_overlaps_prior_holdout`, remove overlapping training sources and rebuild the split.
-- After an interrupted fit, repeat the same request in the same output directory. A completed training stage saves the model and audit under `training_receipt`. If the final fit receipt is absent, `training_reused=true` indicates that the worker resumed reload and evaluation from those weights. `training_recovery` explicitly reports that this CHGNet loop persists model weights only. Optimizer, Torch RNG and NumPy RNG states are not persisted. The recorded NumPy permutation is replayable under the same software, CPU and thread settings, but an interruption before the completed training stage requires full optimization restart. Set the outer `training_checkpoint_sha256` to an independently retained digest to require that exact checkpoint. A missing or changed checkpoint blocks that pinned retry. `phase_seconds` records input checks, preparation, optimization, weight packaging, reload and evaluation. `training_checkpoint_io` records checkpoint bytes and elapsed I/O. [PyTorch 2.5 reproducibility](https://docs.pytorch.org/docs/2.5/notes/randomness.html)
+- For local CPU CHGNet, set `checkpoint_every_epochs` on `fit` to publish model weights, Adam moments, the completed epoch and both RNG states. Retrying the same request in its original evidence directory restores the latest complete epoch with the same ordered labels, seed, fixed learning rate, runtime and thread environment. The unfinished interval repeats. For damage, restore the affected file from a verified copy or repeat in a fresh evidence directory. Check `training_recovery.resumed_epochs` and retain `optimizer_checkpoint`. Without epoch checkpoints, recovery starts from `training_receipt` if the completed training stage exists. The optional `training_checkpoint_sha256` pins that completed stage. [PyTorch 2.5 reproducibility](https://docs.pytorch.org/docs/2.5/notes/randomness.html)
+
+```json mcp=ml_train_mlp case=epoch_checkpoint
+{
+  "project_root": "<project root>",
+  "output_dir": "<evidence directory>",
+  "artifact_read_root": "<evidence directory>",
+  "request": {
+    "operation": "fit",
+    "frames": {"imports": [{"path": "<labeled import>", "sha256": "<receipt SHA-256>"}]},
+    "settings": {"seed": 11, "epochs": 4, "learning_rate": 0.004, "force_weight": 1, "min_distance_angstrom": 1.4, "stress_weight": 5},
+    "checkpoint_every_epochs": 2
+  }
+}
+```
 - Use `revise_dataset` to append AIMD imports in the revision's evidence directory. Keep the revision receipt and its sibling `mlp-dataset-shard-*.json` artifacts. Revisions read the affected label buckets and validate changed source and split keys against immutable index buckets. To correct or withdraw a frame, pin its prior label SHA-256 from `dataset_labels` in `expected_labels`. Corrections preserve the geometry identity, split and groups. Withdrawn frames and superseded source references retain their split identity in descendants. Select an earlier receipt to roll back or branch. The first revision of a v2 receipt reads its retained label shards to build the index. Use that indexed revision to filter pages by split.
 - Pass the selected revision and ordered `frame_ids` in `fit.frames` or `validate.frames`. A call uses up to 128 selected frames. Fit also protects validation and test groups declared in the revision, including those outside the chosen training subset. Declare `metal_group` or `rotation_group` when that group must stay wholly in one split. For an alternative label at the same periodic geometry, revise the existing frame ID with its prior label digest.
 - Repeat the same `revise_dataset` request in its original directory if a label or index shard introduced by that revision is missing. Keep the original inputs and parent revision available. A successful retry reports `dataset_shard_bytes_restored` and returns the original receipt. For a digest mismatch, restore the reported shard from a verified copy. If the missing shard came from an earlier revision, replay the request that introduced it.
 - Read `dataset_labels` with an optional `dataset_split` to locate active frame IDs and label checksums. Use `dataset_diff` with both receipt hashes to find added, changed or withdrawn labels. Identical shards are skipped. For external evaluation, `dataset_export` returns up to sixteen complete labels per page as JSON with their original units, atom order and source. Continue with `next_offset` on the same receipt and filter. Keep exported test labels separate from training.
+- The fitted CHGNet workflow runs on CPU in one process. For `score`, pass a batch of geometries to share one load. Exact repeats with the same atom order reuse the result. `evaluated_frames`, `reused_frames` and `torch_threads` report the observed work. The separate `mlip_score_structure` route uses registered pretrained weights and supports bounded CPU model-worker concurrency. Select GPU-capable adapters only where their own execution schema and runtime evidence support the device. Distributed and multi-GPU training have no execution route in this workflow.
+- Use `relax` for fixed-cell ASE FIRE with fitted CHGNet weights. Supply a force tolerance, a maximum step length and the fixed atom indices. Read `converged`, `stop` and the active force norm. Use `mlp_read_receipt` with `section="frames"` to recover the last accepted geometry and raw forces. That geometry can initialize a new `dynamics` run or seed a separate DFT structure check. Retain the cell, atom order, electronic state and constraints. An ML force tolerance is a model result with DFT qualification pending. [ASE FIRE](https://ase-lib.org/ase/optimize.html#fire)
+
+```json mcp=ml_train_mlp case=relax_fitted
+{
+  "project_root": "<project root>",
+  "output_dir": "<evidence directory>",
+  "artifact_read_root": "<evidence directory>",
+  "request": {
+    "operation": "relax",
+    "model": {"receipt": {"path": "<fit receipt>", "sha256": "<receipt SHA-256>"}, "model_sha256": "<model SHA-256>"},
+    "settings": {
+      "geometry": {"species": ["Na", "Cl"], "positions_angstrom": [[0, 0, 0], [2.54, 0, 0]], "cell_angstrom": [[9, 0, 0], [0, 9, 0], [0, 0, 9]], "pbc": [true, true, true]},
+      "electronic_state": {"charge": 0, "multiplicity": 1},
+      "fixed_indices": [0],
+      "steps": 3,
+      "fmax_ev_per_angstrom": 0.01,
+      "max_step_angstrom": 0.05
+    }
+  }
+}
+```
 
 ```json mcp=mlp_read_receipt case=dataset_diff
 {

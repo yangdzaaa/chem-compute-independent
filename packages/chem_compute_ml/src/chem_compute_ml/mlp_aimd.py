@@ -23,6 +23,7 @@ from chem_compute_ml.mlp_fitting_data import (
     Voigt,
     canonical_labels,
     digest,
+    frame_groups,
     geometry_key,
     split_geometry_key,
 )
@@ -476,10 +477,14 @@ def plan_relabel_candidates(
     for row in known_frames:
         frame = MlpLabeledFrame.model_validate(row)
         state = frame.source.electronic_state
+        if state is None and frame.split == "train":
+            continue
+        key = split_geometry_key(frame.geometry.to_ase())
         if state is not None:
-            seen.add(
-                (split_geometry_key(frame.geometry.to_ase()), digest(state.model_dump(mode="json")))
-            )
+            seen.add((key, digest(state.model_dump(mode="json"))))
+        if frame.split != "train":
+            protected_groups.update(frame_groups(frame))
+            protected_geometries.add(key)
     previous_times = {}
     retry_ids = {row["frame_id"] for row in retry_frames}
     for manifest in prior_manifests:

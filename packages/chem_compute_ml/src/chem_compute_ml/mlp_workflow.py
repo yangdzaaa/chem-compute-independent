@@ -39,6 +39,8 @@ from chem_compute_ml.mlp_dataset import (
 )
 from chem_compute_ml.mlp_dynamics import (
     DynamicsRequest,
+    RelaxationSettings,
+    relax_mlp_geometry,
     run_mlp_dynamics,
     trajectory_segment_extxyz,
 )
@@ -68,7 +70,7 @@ from chem_compute_ml.mlp_fitting_data import (
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 12
+OPERATION_REVISION = 13
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
 FORCE_PAGE_LIMIT = 16
@@ -145,6 +147,10 @@ class FitOperation(MlpInput):
     settings: FitSettings
     initial: ModelRef | None = None
     independent_holdouts: tuple[FileRef, ...] = Field(default=(), max_length=8)
+    checkpoint_every_epochs: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Local CPU. Publish Adam and RNG state at this epoch interval and at the final epoch.",
+    )
 
 
 class EvaluateOperation(MlpInput):
@@ -194,6 +200,12 @@ class DynamicsOperation(MlpInput):
         if self.restart_mode == "fork" and self.previous is None:
             raise ValueError("fork requires previous")
         return self
+
+
+class RelaxOperation(MlpInput):
+    operation: Literal["relax"]
+    settings: RelaxationSettings
+    model: ModelRef
 
 
 class AimdEventRef(MlpInput):
@@ -294,6 +306,7 @@ Operation = Annotated[
     | EvaluateOperation
     | ScoreOperation
     | DynamicsOperation
+    | RelaxOperation
     | PlanOperation
     | AimdOperation
     | ReviseDatasetOperation,
@@ -607,6 +620,8 @@ def _perform(
     runtime=None,
     trained=None,
     on_trained=None,
+    snapshot=None,
+    on_epoch=None,
     dataset_loader=None,
     dataset_identities=None,
     selected_frames=None,
@@ -661,6 +676,8 @@ def _perform(
                 dataset_holdout=dataset_holdout,
                 trained=trained,
                 on_trained=on_trained,
+                snapshot=snapshot,
+                on_epoch=on_epoch,
             )
         case EvaluateOperation():
             artifact, sha = _model(operation.model, receipts)
@@ -695,6 +712,8 @@ def _perform(
                     operation.electronic_state,
                 )
             return score_mlp_frames(artifact, sha, operation.geometries)
+        case RelaxOperation():
+            return relax_mlp_geometry(operation.settings, *_model(operation.model, receipts))
         case DynamicsOperation():
             previous, previous_sha = None, None
             fork = None
@@ -843,7 +862,7 @@ def _without_stale_disagreement(row, prior_models):
 def _runtime(operation):
     names = (
         ("numpy", "ase", "chgnet", "torch")
-        if operation.operation in {"fit", "score", "validate", "dynamics"}
+        if operation.operation in {"fit", "score", "validate", "dynamics", "relax"}
         or (isinstance(operation, PlanOperation) and operation.comparison_models)
         else ("numpy", "ase")
     )
@@ -1245,11 +1264,11 @@ def run_mlp_workflow(arguments, *, project: Path):
                     directory, result["manifest"], receipt_sha, request_sha
                 )
         comparison = result.get("manifest", {}).get("comparison", {})
-        requested = name in {"fit", "score", "validate", "dynamics"} or bool(
+        requested = name in {"fit", "score", "validate", "dynamics", "relax"} or bool(
             isinstance(operation, PlanOperation) and operation.comparison_models
         )
         performed = not reused and (
-            name in {"fit", "score", "validate", "dynamics"} or bool(comparison.get("model_loads"))
+            name in {"fit", "score", "validate", "dynamics", "relax"} or bool(comparison.get("model_loads"))
         )
         response = _summary(result) if spec.compact else dict(result)
         response.pop("entries", None)
@@ -1326,6 +1345,7 @@ def _fit_with_checkpoint(
     checkpoint_raw = None
     trained = None
     checkpoint_write_seconds = None
+    snapshot, on_epoch, epoch_receipt = None, None, None
 
     def publish(result):
         nonlocal checkpoint_raw, checkpoint_write_seconds
@@ -1362,11 +1382,58 @@ def _fit_with_checkpoint(
         ):
             raise MlpError("mlp_training_checkpoint_binding_mismatch")
     checkpoint_read_seconds = perf_counter() - read_started if trained is not None else None
+    interval = operation.checkpoint_every_epochs
+    if trained is None and interval is not None:
+        def epoch_name(epoch):
+            return f"mlp-fit-epoch-{request_sha}-{epoch:03d}.json"
+
+        def publish_epoch(epoch, state):
+            nonlocal epoch_receipt
+            name = epoch_name(epoch)
+            payload = _receipt_bytes(
+                state, operation="fit_epoch", request_sha256=request_sha, epoch=epoch,
+                runtime_versions=runtime, training_environment=training_environment,
+            )
+            if len(payload) > MAX_ARTIFACT_BYTES:
+                raise MlpError("mlp_result_byte_budget_exceeded")
+            directory.verify()
+            publish_new_bytes(Path(name), payload, parent_fd=directory.fd)
+            directory.verify()
+            epoch_receipt = {"path": str(directory.path / name), "sha256": _file_sha(payload)}
+
+        epochs = operation.settings.epochs
+        for epoch in sorted({*range(interval, epochs + 1, interval), epochs}, reverse=True):
+            name = epoch_name(epoch)
+            try:
+                raw, _ = directory.read_bytes(name, max_bytes=MAX_ARTIFACT_BYTES)
+            except FileNotFoundError:
+                continue
+            envelope = _decode(raw)
+            snapshot = _result_envelope(envelope, "fit_epoch", request_sha)
+            if (
+                envelope.get("runtime_versions") != runtime
+                or envelope.get("training_environment") != training_environment
+                or envelope.get("epoch") != epoch
+                or not isinstance(snapshot.get("losses"), list)
+                or len(snapshot["losses"]) != epoch
+            ):
+                raise MlpError("mlp_epoch_checkpoint_binding_mismatch", name)
+            epoch_receipt = {"path": str(directory.path / name), "sha256": _file_sha(raw)}
+            break
+        on_epoch = (interval, publish_epoch)
+
+    def publish_completed(result):
+        if epoch_receipt is not None:
+            result["optimizer_checkpoint"] = epoch_receipt
+        publish(result)
+
     result = _perform(
         operation,
         decoded,
         trained=trained,
-        on_trained=publish,
+        on_trained=publish_completed,
+        snapshot=snapshot,
+        on_epoch=on_epoch,
         runtime=runtime,
         selected_frames=selected_frames,
         dataset_holdout=dataset_holdout,
