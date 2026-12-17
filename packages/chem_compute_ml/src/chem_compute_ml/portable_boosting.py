@@ -1,9 +1,14 @@
 """Native prediction-only artifacts for CPU numeric gradient boosting."""
 
 import json
+import os
+import subprocess
+import sys
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from chem_compute_core import local_process
 
 FORMATS = {
     "xgboost": "xgboost_json",
@@ -11,6 +16,7 @@ FORMATS = {
     "catboost": "catboost_json",
 }
 MAX_MODEL_BYTES = 32 * 1024 * 1024
+NATIVE_REPLAY_TIMEOUT_SECONDS = 120
 
 
 def export_booster(model, family):
@@ -152,3 +158,60 @@ def check_booster(model, family, payload, values):
         preprocessing="ordered selected columns in declared units",
         persisted=False,
     )
+
+
+def replay_booster(family, payload, values, local_rows):
+    """Run the native loader and predictor outside the MCP process."""
+    env = local_process.local_science_environment(1)
+    roots = [Path(__file__).resolve().parents[1], Path(local_process.__file__).resolve().parents[1]]
+    env["PYTHONPATH"] = os.pathsep.join(
+        [*(str(root) for root in roots), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
+    )
+    request = dict(family=family, payload=payload, values=values.tolist(), local_rows=local_rows)
+    try:
+        temp_root = env.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+        with TemporaryDirectory(prefix="chem-boost-replay-", dir=temp_root) as directory:
+            run = local_process.run_local_process(
+                [sys.executable, "-m", "chem_compute_ml.portable_boosting"],
+                input_text=json.dumps(request, allow_nan=False),
+                timeout=NATIVE_REPLAY_TIMEOUT_SECONDS,
+                cwd=Path(directory),
+                env=env,
+            )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"native_model_worker_timeout:{family}") from exc
+    if run.returncode:
+        raise ValueError(f"native_model_worker_failed:{family}:exit={run.returncode}")
+    try:
+        response = json.loads(run.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"native_model_worker_invalid_response:{family}") from exc
+    if "error" in response:
+        raise ValueError(response["error"])
+    return response["predictions"], response["contributions"]
+
+
+def _run_worker():
+    import numpy as np
+
+    request = json.load(sys.stdin)
+    family = request["family"]
+    values = np.asarray(request["values"], dtype=float)
+    rows = request["local_rows"]
+    try:
+        model = load_booster(family, request["payload"], columns=values.shape[1])
+        predictions = np.asarray(score_booster(model, family, values))
+        contributions = np.asarray(
+            score_booster(model, family, values[rows], contributions=True) if rows else []
+        )
+        if not np.isfinite(predictions).all() or not np.isfinite(contributions).all():
+            raise ValueError("nonfinite_native_model_output")
+    except (ValueError, RuntimeError, ImportError, OSError) as exc:
+        response = {"error": str(exc)[:250]}
+    else:
+        response = dict(predictions=predictions.tolist(), contributions=contributions.tolist())
+    print(json.dumps(response, allow_nan=False))
+
+
+if __name__ == "__main__":
+    _run_worker()

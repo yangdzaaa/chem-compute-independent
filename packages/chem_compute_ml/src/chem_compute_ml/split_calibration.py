@@ -1,6 +1,7 @@
 """Split conformal intervals based on one maximum residual per independent group."""
 
 from collections import defaultdict
+from fractions import Fraction
 from math import ceil, isfinite
 from statistics import mean
 from typing import Literal
@@ -73,7 +74,7 @@ def intervals(records, coverage):
         if row["split"] == "calibration":
             group = row["group"]
             scores[group] = max(scores[group], abs(row["prediction"] - row["label"]))
-    index = ceil((len(scores) + 1) * coverage)
+    index = ceil((len(scores) + 1) * Fraction(str(coverage)))
     if index > len(scores):
         return dict(status="insufficient_calibration_groups", calibration_groups=len(scores))
     radius = sorted(scores.values())[index - 1]

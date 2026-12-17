@@ -15,21 +15,28 @@ from chem_compute_ml.grouped_regression import (
     _Record,
     label_provenance,
 )
-from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, electronic_features
+from chem_compute_ml.matrix_regression import (
+    DescriptorMatrix,
+    candidate_metadata_matches,
+    digest,
+    electronic_features,
+)
 from chem_compute_ml.portable_boosting import (
     FORMATS,
     MAX_MODEL_BYTES,
     booster_version,
     check_booster,
     export_booster,
-    load_booster,
-    score_booster,
+    replay_booster,
 )
 from chem_compute_ml.regression_acquisition import Acquisition, propose
 from chem_compute_ml.regression_cache import RegressionCache
 from chem_compute_ml.regression_screen import Screen, evaluate_screen
 
-_VIEW_FIELDS = {"cache_policy", "compact", "page_offset", "page_size", "expected_pool_sha256"}
+_VIEW_FIELDS = {
+    "cache_policy", "compact", "page_offset", "page_size", "expected_pool_sha256",
+    "expected_prediction_sha256", "expected_analysis_sha256",
+}
 _CACHE = RegressionCache()
 
 
@@ -38,7 +45,16 @@ class _PredictionView(_Record):
     page_offset: int = Field(default=0, ge=0)
     page_size: int | None = Field(default=None, ge=1, le=1000)
     expected_pool_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    expected_prediction_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    expected_analysis_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     cache_policy: Literal["bypass", "use", "refresh", "discard"] = "bypass"
+
+
+class IntervalContext(_Record):
+    element: str
+    species: str
+    settings_hash: str
+    reference: str
 
 
 class PredictGrouped(_PredictionView):
@@ -56,6 +72,8 @@ class PredictGrouped(_PredictionView):
     features: list[Column] | None = None
     candidates: list[Candidate] | None = None
     local_sample_ids: list[str] = Field(default_factory=list, max_length=32)
+    interval_policy: Literal["diagnostic", "supported_only"] = "diagnostic"
+    interval_contexts: dict[str, IntervalContext] = Field(default_factory=dict)
 
 
 def versions():
@@ -178,6 +196,21 @@ def export(model, result, batch, spec):
         if not artifact["identity_bound"]:
             raise ValueError("bayesian_reference_requires_bound_electronic_matrix")
         artifact["bayesian_reference"] = bayesian_reference(batch, dataset_version)
+    if artifact["calibration"].get("status") == "empirical":
+        artifact["interval_support"] = {
+            split: [
+                list(pair) for pair in sorted({
+                    (row.element, row.species) for row in batch.rows
+                    if row.split == split and row.element and row.species
+                })
+            ]
+            for split in ("train", "calibration")
+        }
+    if "label_provenance" in artifact:
+        artifact["label_observation_sha256"] = sorted({
+            digest([row.label_evidence.artifact_sha256, row.label_evidence.observation_id])
+            for row in batch.rows
+        })
     result.update(
         artifact=artifact,
         artifact_sha256=digest(artifact),
@@ -309,14 +342,10 @@ def _score_forest(trees, values, spread_rows):
     return means, spread
 
 
-def _local_booster(model, family, values, selected, features, ids, predictions, requested):
+def _local_booster(scores, rows, selected, features, ids, predictions):
     import numpy as np
 
-    index = {key: i for i, key in enumerate(ids)}
-    if len(set(requested)) != len(requested) or not set(requested) <= index.keys():
-        raise ValueError("invalid_local_prediction_sample_ids")
-    rows = [index[key] for key in requested]
-    scores = np.asarray(score_booster(model, family, values[rows], contributions=True))
+    scores = np.asarray(scores)
     if scores.shape != (len(rows), len(selected) + 1) or not np.isfinite(scores).all():
         raise ValueError("invalid_native_shap_result")
     result = []
@@ -343,7 +372,8 @@ def predict(raw, *, cache=None):
     if view.page_offset and view.page_size is None:
         raise ValueError("prediction_page_offset_requires_page_size")
     bind_pool = (
-        view.expected_pool_sha256 is not None or view.page_size is not None
+        view.expected_pool_sha256 is not None or view.expected_prediction_sha256 is not None
+        or view.expected_analysis_sha256 is not None or view.page_size is not None
         or view.cache_policy != "bypass"
     )
 
@@ -355,6 +385,7 @@ def predict(raw, *, cache=None):
 
     if view.cache_policy == "bypass":
         analysis = compute()
+        checksum = digest(analysis) if bind_pool else None
         status = None
     else:
         if digest(raw.get("artifact")) != raw.get("expected_sha256"):
@@ -364,8 +395,66 @@ def predict(raw, *, cache=None):
             field: value for field, value in raw.items()
             if field not in _VIEW_FIELDS and field != "artifact"
         })
-        analysis, _, status = cache.resolve(key, compute, view.cache_policy)
-    return _page_prediction(analysis, view, status)
+        analysis, checksum, status = cache.resolve(key, compute, view.cache_policy)
+    return _page_prediction(analysis, view, status, checksum)
+
+
+def _qualify_intervals(request, predictions, domains, metadata, provenance, calibration):
+    """Filter numeric bounds to candidates with matching declared evidence."""
+    pool = {row["sample_id"] for row in predictions}
+    if request.interval_contexts.keys() - pool:
+        raise ValueError("interval_context_sample_mismatch")
+    if request.interval_policy == "diagnostic":
+        if request.interval_contexts:
+            raise ValueError("interval_context_requires_supported_only")
+        return
+    artifact = request.artifact
+    support = artifact.get("interval_support", {})
+    train = {tuple(pair) for pair in support.get("train", [])}
+    calibrated = {tuple(pair) for pair in support.get("calibration", [])}
+    by_id = {row["sample_id"]: row for row in domains}
+    previous = artifact.get("seen", {})
+    seen_sources = set(previous.get("source_sha256", []))
+    seen_tasks = set(previous.get("task_id", []))
+    replayed = {
+        source["id"] for source in provenance
+        if source["source_sha256"].lower() in seen_sources or source.get("task_id") in seen_tasks
+    }
+    for prediction in predictions:
+        key = prediction["sample_id"]
+        domain = by_id.get(key, {})
+        context = request.interval_contexts.get(key)
+        reasons = []
+        if calibration.get("status") != "empirical":
+            reasons.append("calibration_unavailable")
+        if domain.get("status") != "inside":
+            reasons.append("descriptor_support_outside_or_unverified")
+        if domain.get("seen_id") or key in replayed:
+            reasons.append("replayed_sample")
+        if context is None:
+            reasons.append("missing_candidate_context")
+        else:
+            declared = context.model_dump()
+            if not candidate_metadata_matches(declared, metadata.get(key, {})):
+                raise ValueError(f"interval_candidate_metadata_mismatch:{key}")
+            reference = {"reference": context.reference, "settings_hash": context.settings_hash}
+            if (
+                reference != artifact.get("label_context")
+                or any(value.lower() in {"unknown", "none", "?", "n/a"} for value in reference.values())
+            ):
+                reasons.append("label_reference_or_settings_unmatched")
+            pair = (context.element, context.species)
+            if pair not in train:
+                reasons.append("element_species_absent_from_train")
+            if pair not in calibrated:
+                reasons.append("element_species_absent_from_calibration")
+        if reasons:
+            prediction.pop("lower", None)
+            prediction.pop("upper", None)
+        prediction["interval_evidence"] = {
+            "status": "withheld" if reasons else "empirical_radius",
+            "reasons": reasons,
+        }
 
 
 def _predict(request, *, bind_pool):
@@ -425,7 +514,7 @@ def _predict(request, *, bind_pool):
             ids.extend(matrix.samples)
             values.extend(vectors)
             provenance.extend(matrix.provenance)
-            if request.acquisition and data:
+            if data is not None:
                 candidate_context.update(data["sample_metadata"])
         bindings = artifact.get("replay_inputs", {})
         for src, vector in zip(provenance, values, strict=True):
@@ -495,8 +584,13 @@ def _predict(request, *, bind_pool):
                 Column.model_validate(artifact["target"]),
             )
         else:
-            model = load_booster(family, artifact["native_model"], columns=len(selected))
-            means = np.asarray(score_booster(model, family, x))
+            index = {key: i for i, key in enumerate(ids)}
+            requested = request.local_sample_ids
+            if len(set(requested)) != len(requested) or not set(requested) <= index.keys():
+                raise ValueError("invalid_local_prediction_sample_ids")
+            local_rows = [index[key] for key in requested]
+            means, contributions = replay_booster(family, artifact["native_model"], x, local_rows)
+            means = np.asarray(means)
     if means.shape != (len(x),) or not np.isfinite(means).all():
         raise ValueError("nonfinite_prediction")
     predictions = [
@@ -600,18 +694,22 @@ def _predict(request, *, bind_pool):
         )
     if request.local_sample_ids:
         attribution = _local_booster(
-            model, family, x, selected, features, ids, predictions, request.local_sample_ids
+            contributions, local_rows, selected, features, ids, predictions
         )
         domains = {row["sample_id"]: row for row in result.get("domain", [])}
         for item in attribution:
             item["domain"] = domains.get(item["sample_id"], {"status": "unverified"})
         result["local_attribution"] = attribution
+    _qualify_intervals(
+        request, predictions, result.get("domain", []), candidate_context, provenance, calibration
+    )
     if request.screen:
         result.update(
             evaluate_screen(
                 request,
                 predictions,
                 provenance,
+                candidate_context,
             )
         )
     if request.acquisition:
@@ -637,7 +735,7 @@ def _predict(request, *, bind_pool):
     return result
 
 
-def _page_prediction(analysis, request, status):
+def _page_prediction(analysis, request, status, checksum):
     result = analysis.copy()
     predictions = result["predictions"]
     count = len(predictions)
@@ -645,6 +743,10 @@ def _page_prediction(analysis, request, status):
     prediction_sha = result.pop("_prediction_sha256", None)
     if request.expected_pool_sha256 is not None and request.expected_pool_sha256 != pool_sha:
         raise ValueError("prediction_pool_digest_mismatch")
+    if request.expected_prediction_sha256 is not None and request.expected_prediction_sha256 != prediction_sha:
+        raise ValueError("prediction_records_digest_mismatch")
+    if request.expected_analysis_sha256 is not None and request.expected_analysis_sha256 != checksum:
+        raise ValueError("prediction_analysis_digest_mismatch")
     if request.page_size is not None and request.page_offset >= count:
         raise ValueError("prediction_page_offset_out_of_range")
     if status is not None:
@@ -668,6 +770,7 @@ def _page_prediction(analysis, request, status):
             offset=start, next_offset=stop if stop < count else None, count=count,
             pool_sha256=pool_sha,
             prediction_sha256=prediction_sha or digest(predictions),
+            analysis_sha256=checksum,
         )
         for key in ("predictions", "input_links", "domain", "grid_sensitivity"):
             if key in result:

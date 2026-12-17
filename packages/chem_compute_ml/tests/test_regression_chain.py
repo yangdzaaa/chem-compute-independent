@@ -481,11 +481,22 @@ def test_booster_skill_cross_process(tmp_path, monkeypatch, family):
         initialize_mcp(source)
         failure = invoke(source, dict(replay, expected_sha256="0" * 64), 2)
         assert "artifact_digest_mismatch" in failure["message"]
+        from chem_compute_ml.matrix_regression import digest
+
+        malformed = deepcopy(fit["artifact"])
+        malformed["native_model"] = "{}" if family != "lightgbm" else "tree\n"
+        malformed["native_sha256"] = hashlib.sha256(malformed["native_model"].encode()).hexdigest()
+        failure = invoke(source, dict(
+            replay, artifact=malformed, expected_sha256=digest(malformed)
+        ), 5)
+        assert f"invalid_{family}_regression_header" in failure["message"]
         first = invoke(source, replay, 3)["receipt"]
         assert first["page"]["next_offset"] == 4
         assert first["cache_status"] == "miss"
         second = invoke(source, dict(
-            replay, page_offset=4, expected_pool_sha256=first["page"]["pool_sha256"]
+            replay, page_offset=4, expected_pool_sha256=first["page"]["pool_sha256"],
+            expected_prediction_sha256=first["page"]["prediction_sha256"],
+            expected_analysis_sha256=first["page"]["analysis_sha256"],
         ), 4)["receipt"]
         assert second["cache_status"] == "hit"
         assert second["page"]["prediction_sha256"] == first["page"]["prediction_sha256"]
@@ -550,6 +561,29 @@ def test_lightgbm_native_shap_matches_two_feature_coalitions(call):
     assert local["contributions"]["energy"] == pytest.approx((a - baseline + full - b) / 2)
     assert local["contributions"]["distance"] == pytest.approx((b - baseline + full - a) / 2)
     assert all(abs(value) > 0.1 for value in local["contributions"].values())
+
+
+def test_native_worker_timeout_can_be_retried(call, monkeypatch):
+    from subprocess import TimeoutExpired
+
+    from chem_compute_ml import portable_boosting
+
+    pytest.importorskip("xgboost", exc_type=ImportError)
+    fit = call(dict(training(), model_family="xgboost"))["receipt"]
+    replay = dict(
+        operation="predict_grouped_v1", artifact=fit["artifact"],
+        expected_sha256=fit["artifact_sha256"], feature_matrix=matrix(10, 2),
+        cache_policy="use",
+    )
+
+    def timeout(command, **kwargs):
+        raise TimeoutExpired(command, kwargs["timeout"])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(portable_boosting.local_process, "run_local_process", timeout)
+        assert "native_model_worker_timeout:xgboost" in call(replay)["message"]
+    assert call(replay)["receipt"]["cache_status"] == "miss"
+    assert call(replay)["receipt"]["cache_status"] == "hit"
 
 
 def test_symbolic_formula_units_and_singularity():
@@ -677,6 +711,11 @@ def test_pareto_acquisition_preserves_group_and_budget_contract(call):
         checked = call(query)["receipt"]["acquisition"]
         assert checked["selected"] == plan["selected"]
         assert checked["front_verification"]["matching"]
+    rows[0]["element"] = "unknown"
+    blocked_family = call(query)["receipt"]["acquisition"]
+    assert blocked_family["excluded"]["holdout_category_or_missing"] == 1
+    assert blocked_family["excluded"]["linked_to_seen_or_holdout_family"] == 1
+    assert {row["sample_id"] for row in blocked_family["selected"]} == {"s12", "s13"}
 
 
 def test_pareto_fronts_match_exhaustive_dominance_with_ties():
@@ -819,6 +858,79 @@ def test_prediction_cache_corruption_and_pool_binding(call, monkeypatch):
     changed = call(dict(query, feature_matrix=matrix(10, 4, offset=9)))["receipt"]
     assert changed["cache_status"] == "miss"
     assert changed["page"]["pool_sha256"] != first["page"]["pool_sha256"]
+
+
+def test_supported_interval_skill_and_changed_result_pin(tmp_path, monkeypatch):
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "ml_train_evaluate_predictions"
+    source = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    sequence = count(2)
+
+    def invoke(request):
+        return call_mcp_tool(source, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": tool,
+            "arguments": {"project_root": str(tmp_path), "request": request},
+        }, next(sequence))["result"]
+
+    try:
+        initialize_mcp(source)
+        assert "ml-train" in call_mcp_tool(
+            source, "chem_compute_list_servers", {"compact": True}, next(sequence)
+        )["servers"]
+        schema = call_mcp_tool(source, "chem_compute_list_tools", {
+            "server": "ml-train", "tool": tool, "detail": "full",
+        }, next(sequence))
+        assert "IntervalContext" in schema["tools"][0]["inputSchema"]["$defs"]
+        train = training()
+        train.update(leave_out_by=None, folds=2)
+        for label in train["labels"][4:7]:
+            label["element"] = "Fe"
+        fit = invoke(train)["receipt"]
+        assert fit["artifact"]["interval_support"]["calibration"] == [["Fe", "O"]]
+        replay = skill_example(
+            "chem-ml-real-compute-runbook", tool, case="supported-intervals"
+        )["request"]
+        context = replay["interval_contexts"]["candidate-1"]
+        replay.update(
+            artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"],
+            feature_matrix=matrix(10, 3, offset=10), page_size=2,
+            interval_contexts=dict(s10=context, s11=dict(context, element="Cu")),
+        )
+        first = invoke(replay)["receipt"]
+        supported, withheld = first["predictions"]
+        assert supported["interval_evidence"]["status"] == "empirical_radius"
+        assert supported["upper"] - supported["lower"] == pytest.approx(2 * fit["calibration"]["radius"])
+        assert withheld["interval_evidence"]["status"] == "withheld"
+        assert "element_species_absent_from_train" in withheld["interval_evidence"]["reasons"]
+        assert "lower" not in withheld
+        continuation = dict(
+            replay, page_offset=2, expected_pool_sha256=first["page"]["pool_sha256"],
+            expected_prediction_sha256=first["page"]["prediction_sha256"],
+        )
+        changed = dict(continuation, interval_contexts={"s10": dict(context, reference="other")})
+        assert "prediction_records_digest_mismatch" in invoke(changed)["message"]
+        tail = invoke(continuation)["receipt"]["predictions"]
+        assert tail[0]["interval_evidence"]["reasons"] == ["missing_candidate_context"]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+
+
+def test_conformal_rank_uses_decimal_boundary():
+    from chem_compute_ml.split_calibration import intervals
+
+    calibration = [
+        dict(split="calibration", group=i, element="Fe", prediction=0.0, label=float(i))
+        for i in range(1, 100)
+    ]
+    test = dict(split="test", group=100, element="Ni", species="O", prediction=0.0, label=14.0)
+    calibrated = intervals([*calibration, test], 0.14)
+    assert calibrated["radius"] == 14.0
+    assert calibrated["group_coverage"] == 1
 
 
 def test_pareto_skill_example_through_source_stdio(tmp_path, monkeypatch):
@@ -1025,6 +1137,46 @@ def test_screen_chain(call):
         bad = deepcopy(req)
         bad["screen"]["rows"][0][field] = value
         assert call(bad)["status"] == "BLOCK"
+
+
+def test_screen_rejects_reused_or_mismatched_reference_observation(call):
+    train = training()
+    label_source = "a" * 64
+    for row in train["labels"]:
+        row["label_evidence"] = dict(
+            kind="dft", method="PBE", unit="eV",
+            artifact_sha256=label_source, observation_id=row["sample_id"],
+        )
+    fit = call(train)["receipt"]
+    screen = screening_request(call)
+    screen.update(artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"])
+    assert "screen_missing_label_evidence:s10" in call(screen)["message"]
+    for row in screen["screen"]["rows"]:
+        row["label_evidence"] = dict(
+            kind="dft", method="PBE", unit="eV",
+            artifact_sha256=label_source, observation_id=row["sample_id"],
+        )
+    first, second, *_ = screen["screen"]["rows"]
+    first["label_evidence"]["observation_id"] = "s8"
+    assert "screen_label_observation_reused:s10" in call(screen)["message"]
+    first["label_evidence"]["observation_id"] = second["sample_id"]
+    assert "screen_label_observation_reused:s11" in call(screen)["message"]
+    first["label_evidence"]["observation_id"] = first["sample_id"]
+    first["label_evidence"]["unit"] = "kJ/mol"
+    assert "screen_label_evidence_mismatch:s10" in call(screen)["message"]
+    first["label_evidence"]["unit"] = "eV"
+    result = call(screen)["receipt"]
+    assert len(result["screens"]) == 2
+    assert result["generalization_verified"] is False
+    first_page = call(dict(screen, page_size=3))["receipt"]["page"]
+    followup = dict(
+        screen, page_size=3, page_offset=3,
+        expected_prediction_sha256=first_page["prediction_sha256"],
+        expected_analysis_sha256=first_page["analysis_sha256"],
+    )
+    assert call(followup)["status"] == "ok"
+    first["dft_ev"] += 0.01
+    assert "prediction_analysis_digest_mismatch" in call(followup)["message"]
 
 
 def test_sampled_chain(call):
