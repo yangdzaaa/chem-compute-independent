@@ -201,10 +201,22 @@ class ProjectApplication:
             return {"status": "blocked", "blockers": ["project_monitor_non_vasp_only"],
                     "next_action": "status", "retry_permitted": False}
         aimd_run_id = arguments.get("aimd_run_id") if engine == "md" else None
+        if aimd_run_id and not record:
+            for entry in read_task_authority_scope(arguments, limit=10000):
+                bound = entry.get("payload", {}).get("record", entry.get("payload", {}))
+                bound_context = bound.get("context") or {}
+                if bound_context.get("aimd_run_id") == aimd_run_id and bound.get("task_id") != arguments.get("task_id"):
+                    return {"status": "blocked", "blockers": ["aimd_run_id_bound_to_other_task"],
+                            "next_action": "use_bound_task", "retry_permitted": False,
+                            "bound_task_id": bound.get("task_id")}
         if aimd_run_id:
             observed = self._normalize_aimd_observation(
                 task_integrations().monitor_engine({**arguments, "engine": "md"})
             )
+        elif engine == "md" and str(context.get("backend") or arguments.get("backend") or "") == "local":
+            observed = self._local_md_record_observation(record)
+            if observed is None:
+                observed = self._engine_action("status", arguments)
         else:
             observed = self._engine_action("status", arguments)
         raw_status = str(observed.get("status") or "unknown")
@@ -276,6 +288,12 @@ class ProjectApplication:
                 recovery["required_fields"] = ["operation=prepare", "project_root", "protocol", "continuation"]
                 if lifecycle == "stopped":
                     next_action = "prepare"
+        elif engine == "md" and observed.get("run_id"):
+            recovery["restart"] = {
+                "run_id": observed["run_id"],
+                "checkpoint": observed.get("checkpoint"),
+                "requires_new_run_id": True,
+            }
         return {
             **observed,
             "monitor": {
@@ -343,6 +361,48 @@ class ProjectApplication:
         if failure:
             result["blockers"] = [str(failure)] if not isinstance(failure, list) else failure
         return result
+
+    @staticmethod
+    def _local_md_record_observation(record: JsonDict) -> JsonDict | None:
+        """Reuse a persisted local MD receipt without rerunning the engine."""
+        operations = record.get("operation_results") or {}
+        if not isinstance(operations, dict):
+            return None
+        result = next(
+            (value for value in reversed(list(operations.values())) if isinstance(value, dict)
+             and (value.get("run_id") or value.get("segments") or value.get("checkpoint_chain"))),
+            None,
+        )
+        if result is None:
+            return None
+        status = str(result.get("status") or record.get("status") or "unknown").lower()
+        if result.get("complete") is True or status in {"ok", "completed"}:
+            lifecycle = "completed"
+        elif status in {"failed", "error", "blocked"}:
+            lifecycle = "failed" if status != "blocked" else "blocked"
+        else:
+            lifecycle = "running"
+        segments = result.get("segments") if isinstance(result.get("segments"), list) else []
+        step = result.get("last_step") or result.get("end_step")
+        if step is None and segments:
+            ends = [item.get("end_step") for item in segments if isinstance(item, dict)
+                    and type(item.get("end_step")) is int]
+            step = max(ends) if ends else None
+        return {
+            "status": lifecycle,
+            "local_process_status": lifecycle,
+            "local_terminal_confirmed": lifecycle in {"completed", "failed"},
+            "progress": {"latest_valid_step": step} if type(step) is int and step >= 0 else {},
+            "checkpoint": result.get("checkpoint_chain") or result.get("checkpoint"),
+            "run_id": result.get("run_id"),
+            "observed_at": record.get("recorded_at"),
+            "blockers": list(result.get("blockers") or []),
+            "failure": result.get("failure") or result.get("diagnostic"),
+            "monitor_snapshot": {"source": "persisted_local_md_receipt",
+                                  "run_id": result.get("run_id"),
+                                  "latest_valid_step": step,
+                                  "checkpoint": result.get("checkpoint_chain") or result.get("checkpoint")},
+        }
 
     def _enrich_listing(self, result: dict[str, Any]) -> Any:
         from chem_compute_ops.project_execution import (

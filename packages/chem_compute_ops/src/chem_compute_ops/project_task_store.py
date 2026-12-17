@@ -163,7 +163,7 @@ CONTEXT_FIELDS = (
     "aimd_run_id",
     "aimd_attempt",
 )
-IDENTITY_FIELDS = ("engine", "target", "remote_workdir")
+IDENTITY_FIELDS = ("engine", "target", "remote_workdir", "aimd_run_id")
 TASK_AUTHORITY_SCHEMA = "chem_compute.task-authority.v1"
 TASK_AUTHORITY_SCOPE = TASK_SCOPE
 _AUTHORITY_MAX_TEXT_LENGTH = 160
