@@ -5,11 +5,12 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,35 @@ from chem_compute_ops.project_task_store import task_directory
 
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,159}")
 _WALLTIME = re.compile(r"(?:(\d+)-)?(\d+):([0-5]\d):([0-5]\d)")
+_LOG_TAIL_BYTES = 32 * 1024
+
+
+def local_log_tail(workdir: Path, name: str) -> dict[str, Any]:
+    """Read bounded engine progress from a regular task-local log."""
+    if not _NAME.fullmatch(name):
+        return {"name": name, "status": "unsafe"}
+    path = workdir / name
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode):
+                return {"name": name, "status": "unsafe"}
+            offset = max(0, before.st_size - _LOG_TAIL_BYTES)
+            stream.seek(offset)
+            raw = stream.read(before.st_size - offset)
+            current = path.stat(follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino) or len(raw) != before.st_size - offset:
+                return {"name": name, "status": "changed"}
+    except FileNotFoundError:
+        return {"name": name, "status": "missing"}
+    except OSError:
+        return {"name": name, "status": "unavailable"}
+    if offset:
+        raw = raw.partition(b"\n")[2]
+    return {"name": name, "status": "observed", "text": raw.decode("utf-8", errors="replace"),
+            "bytes_read": before.st_size - offset, "mtime_ns": before.st_mtime_ns,
+            "truncated": bool(offset), "last_line_complete": raw.endswith(b"\n")}
 
 
 def _publish(path: Path, payload: dict[str, Any]) -> None:
@@ -62,28 +92,33 @@ def _walltime(arguments: dict[str, Any]) -> int:
     return duration
 
 
-def _orca_command(arguments: dict[str, Any], workdir: Path, record: dict[str, Any]) -> tuple[Path, str]:
-    configured = os.environ.get("CHEM_COMPUTE_LOCAL_ORCA_EXECUTABLE")
-    if arguments["engine"] != "orca" or os.name != "posix" or not configured:
+def _engine_command(arguments: dict[str, Any], workdir: Path, record: dict[str, Any]) -> tuple[Path, str, str]:
+    engine = str(arguments.get("engine") or "").lower()
+    configured = {
+        "orca": os.environ.get("CHEM_COMPUTE_LOCAL_ORCA_EXECUTABLE"),
+        "gaussian": os.environ.get("CHEM_COMPUTE_LOCAL_GAUSSIAN_EXECUTABLE"),
+    }.get(engine)
+    if engine not in {"orca", "gaussian"} or os.name != "posix" or not configured:
         raise ValueError("local_engine_execution_not_configured")
     executable = Path(configured)
     requested = arguments.get("executable")
     if (
         not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK)
-        or (requested and requested not in {"orca", configured})
+        or (requested and requested not in {"g16" if engine == "gaussian" else engine, configured})
         or arguments.get("module") or arguments.get("launcher")
         or arguments.get("scheduler_dependency")
     ):
-        raise ValueError("local_orca_execution_configuration_invalid")
+        raise ValueError("local_" + engine + "_execution_configuration_invalid")
     plan = record["preparation_plan"]
     name = plan.get("input_file")
     if (
-        not isinstance(name, str) or not _NAME.fullmatch(name) or not name.lower().endswith(".inp")
+        not isinstance(name, str) or not _NAME.fullmatch(name)
+        or not name.lower().endswith((".gjf", ".com") if engine == "gaussian" else (".inp",))
         or name not in record["input_identity"]
         or Path(plan["local_bundle_dir"]) != workdir
     ):
         raise ValueError("local_run_requires_matching_prepared_bundle")
-    return executable.resolve(strict=True), name
+    return executable.resolve(strict=True), name, engine
 
 
 def _uncertain(code: str, **fields: Any) -> dict[str, Any]:
@@ -94,37 +129,54 @@ def _uncertain(code: str, **fields: Any) -> dict[str, Any]:
 def submit_local_run(arguments: dict[str, Any], record: dict[str, Any], outputs: list[str]) -> dict[str, Any]:
     from chem_compute_ops.project_execution import file_identity
 
-    if arguments.get("engine") != "orca":
+    if arguments.get("engine") not in {"orca", "gaussian"}:
         return {"status": "blocked", "blockers": ["local_engine_execution_not_implemented"],
                 "can_submit": False, "submit_executed": False}
     directory, workdir = _paths(arguments)
-    executable, name = _orca_command(arguments, workdir, record)
+    executable, name, engine = _engine_command(arguments, workdir, record)
     timeout = _walltime(arguments)
-    if any(not _NAME.fullmatch(item) or item in record["input_identity"] for item in outputs):
+    input_names = {item.casefold() for item in record["input_identity"]}
+    if any(not _NAME.fullmatch(item) or item.casefold() in input_names for item in outputs):
         raise ValueError("local_run_output_names_invalid")
+    if engine == "gaussian":
+        deck = record["_prepared_contents"][name].decode("utf-8")
+        checkpoints = re.findall(r"(?im)^[ \t]*%chk\s*=\s*([^\r\n]+)", deck)
+        if checkpoints and checkpoints != [Path(name).stem + ".chk"]:
+            raise ValueError("gaussian_new_checkpoint_must_match_input_stem")
     if any((workdir / item).exists() or (workdir / item).is_symlink() for item in outputs):
         raise ValueError("local_run_existing_output")
     if arguments.get("execute") is not True or arguments.get("dry_run") is True:
         return {"status": "planned", "can_submit": True, "submit_executed": False,
-                "local_runtime": "orca", "walltime_seconds": timeout}
+                "local_runtime": engine, "walltime_seconds": timeout}
     spec_path = directory / "local-run.json"
+    observed_directory = workdir.stat()
+    claim_path = workdir / ".chem-compute-local-run"
     spec = {
         "id": uuid.uuid4().hex,
         "project": str(Path(arguments["project_root"]).resolve()),
         "workdir": str(workdir),
-        "workdir_identity": [workdir.stat().st_dev, workdir.stat().st_ino],
+        "workdir_identity": [observed_directory.st_dev, observed_directory.st_ino],
+        "directory_claim": True,
         "executable": str(executable),
         "executable_identity": file_identity(executable),
         "input_file": name,
+        "engine": engine,
         "inputs": {key: {k: item[k] for k in ("bytes", "sha256")}
                    for key, item in record["input_identity"].items()},
         "outputs": outputs,
         "timeout_seconds": timeout,
     }
     try:
-        _publish(spec_path, spec)
+        _publish(claim_path, {"id": spec["id"]})
     except FileExistsError:
-        return _uncertain("local_run_intent_already_exists")
+        return {"status": "blocked", "blockers": ["local_run_directory_already_claimed"],
+                "submit_executed": False, "can_submit": False}
+    except OSError:
+        return _uncertain("local_run_directory_claim_unconfirmed", local_run_id=spec["id"])
+    try:
+        _publish(spec_path, spec)
+    except OSError:
+        return _uncertain("local_run_intent_publication_unconfirmed", local_run_id=spec["id"])
     # Keep wrapper diagnostics with its evidence and keep MCP stdio detached.
     # Import from the same source paths as this server, including editable roots.
     import_root = str(Path(__file__).resolve().parents[1])
@@ -166,27 +218,37 @@ def _run_engine(spec: dict[str, Any], directory: Path) -> dict[str, Any]:
     from chem_compute_ops.project_execution import file_identity
 
     workdir = Path(spec["workdir"])
-    assert_no_reparse_path(Path(spec["project"]), workdir)
-    workdir_stat = workdir.stat()
-    if [workdir_stat.st_dev, workdir_stat.st_ino] != spec["workdir_identity"]:
+    if not _workdir_matches(spec, workdir):
         return {"status": "failed", "reason": "local_run_directory_changed", "exit_code": None}
     executable = Path(spec["executable"])
     name = spec["input_file"]
+    engine = spec.get("engine", "orca")
     for leaf, expected in spec["inputs"].items():
         path = workdir / leaf
-        if not _NAME.fullmatch(leaf) or path.is_symlink() or file_identity(path) != expected:
+        if not _NAME.fullmatch(leaf) or path.is_symlink() or not path.is_file() or file_identity(path) != expected:
             return {"status": "failed", "reason": "local_run_input_identity_changed", "exit_code": None}
     if file_identity(executable) != spec["executable_identity"]:
         return {"status": "failed", "reason": "local_run_executable_changed", "exit_code": None}
     if any((workdir / item).exists() or (workdir / item).is_symlink() for item in spec["outputs"]):
         return {"status": "failed", "reason": "local_run_existing_output", "exit_code": None}
-    stdout_path = workdir / (Path(name).stem + ".out")
+    output_name = Path(name).stem + (".log" if engine == "gaussian" else ".out")
+    stdout_path = workdir / output_name
     stderr_path = workdir / "stderr"
     try:
-        with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr, subprocess.Popen(
-            [str(executable), name], cwd=workdir, stdin=subprocess.DEVNULL,
-            stdout=stdout, stderr=stderr, start_new_session=True,
-        ) as process:
+        with ExitStack() as resources:
+            env = None
+            stdin = subprocess.DEVNULL
+            if engine == "gaussian":
+                scratch = directory / "gaussian-scratch"
+                scratch.mkdir(mode=0o700)
+                env = {**os.environ, "GAUSS_SCRDIR": str(scratch)}
+                stdin = resources.enter_context((workdir / name).open("rb"))
+            stdout = resources.enter_context(stdout_path.open("xb"))
+            stderr = resources.enter_context(stderr_path.open("xb"))
+            process = resources.enter_context(subprocess.Popen(
+                [str(executable)] if engine == "gaussian" else [str(executable), name],
+                cwd=workdir, stdin=stdin, stdout=stdout, stderr=stderr, env=env, start_new_session=True,
+            ))
             # Failure to write the live receipt cannot remove the walltime
             # bound or postpone reaping this exact child.
             with suppress(OSError):
@@ -205,6 +267,8 @@ def _run_engine(spec: dict[str, Any], directory: Path) -> dict[str, Any]:
         return {"status": "failed", "reason": "local_run_engine_launch_failed", "exit_code": None}
     if exit_code != 0:
         return {"status": "failed", "exit_code": exit_code}
+    if not _workdir_matches(spec, workdir):
+        return {"status": "failed", "reason": "local_run_directory_changed", "exit_code": 0}
     identities = {}
     for item in spec["outputs"]:
         path = workdir / item
@@ -217,6 +281,15 @@ def _run_engine(spec: dict[str, Any], directory: Path) -> dict[str, Any]:
     return {"status": "completed", "exit_code": 0, "outputs": identities}
 
 
+def _workdir_matches(spec: dict[str, Any], workdir: Path) -> bool:
+    assert_no_reparse_path(Path(spec["project"]), workdir)
+    current = workdir.stat()
+    return [current.st_dev, current.st_ino] == spec["workdir_identity"] and (
+        not spec.get("directory_claim")
+        or _read(workdir / ".chem-compute-local-run") == {"id": spec["id"]}
+    )
+
+
 def observe_local_run(arguments: dict[str, Any]) -> dict[str, Any] | None:
     directory, _ = task_directory(arguments)
     path = directory / "local-run.json"
@@ -226,15 +299,29 @@ def observe_local_run(arguments: dict[str, Any]) -> dict[str, Any] | None:
             return None
         _, workdir = _paths(arguments)
         identifier = spec["id"]
-        if spec["workdir"] != str(workdir) or not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        expected = arguments.get("_project_local_run_id")
+        if (
+            spec["workdir"] != str(workdir) or spec["project"] != str(Path(arguments["project_root"]).resolve())
+            or not re.fullmatch(r"[a-f0-9]{32}", identifier) or (expected and expected != identifier)
+            or not _workdir_matches(spec, workdir)
+        ):
             raise ValueError("local_run_receipt_invalid")
         exit_receipt = _read(directory / "local-run-exit.json")
         if exit_receipt is not None:
-            if exit_receipt["id"] != identifier or exit_receipt["status"] not in {"completed", "failed", "timeout"}:
+            status = exit_receipt["status"]
+            outputs = exit_receipt.get("outputs", {})
+            if (
+                exit_receipt["id"] != identifier or status not in {"completed", "failed", "timeout"}
+                or (status == "completed" and (exit_receipt.get("exit_code") != 0 or not outputs))
+                or not isinstance(outputs, dict) or outputs.keys() - set(spec["outputs"])
+                or any(not isinstance(row, dict) or type(row.get("bytes")) is not int
+                       or row["bytes"] < 0 or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sha256")))
+                       for row in outputs.values())
+            ):
                 raise ValueError("local_run_receipt_invalid")
             return {"status": exit_receipt["status"], "local_run_id": identifier,
                     "local_process_status": exit_receipt["status"], "local_terminal_confirmed": True,
-                    "exit_code": exit_receipt["exit_code"], "local_output_receipt": exit_receipt.get("outputs", {}),
+                    "exit_code": exit_receipt["exit_code"], "local_output_receipt": outputs,
                     "blockers": [exit_receipt["reason"]] if exit_receipt.get("reason") else [],
                     "submission_uncertain": False, "retry_permitted": False,
                     "next_action": "collect" if exit_receipt["status"] == "completed" else "review"}

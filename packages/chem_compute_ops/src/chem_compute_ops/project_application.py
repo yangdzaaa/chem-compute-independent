@@ -160,14 +160,16 @@ class ProjectApplication:
                 or plan.get("configuration_sha256") != _signature(resource_configuration(hydrated))
             )
             can_submit = bool(plan.get("check_id")) and check.get("can_submit") is True and not stale and not (
-                full.get("job_ids") or full.get("submission_uncertain")
+                full.get("job_ids") or full.get("local_run_id") or full.get("submission_uncertain")
             )
             actions = ["status", "history", "check"]
             if full.get("job_ids"):
                 actions.append("logs")
                 if not full.get("scheduler_terminal_confirmed") and full.get("scheduler_identity"):
                     actions.append("cancel")
-            if not full.get("job_ids") and not full.get("submission_uncertain"):
+            if full.get("local_run_id"):
+                actions.append("logs")
+            if not (full.get("job_ids") or full.get("local_run_id") or full.get("submission_uncertain")):
                 actions.append("prepare")
             if can_submit:
                 actions.append("submit")
@@ -175,6 +177,10 @@ class ProjectApplication:
                 actions.append("reconcile")
             if full.get("scheduler_terminal_confirmed") or full.get("mlip_batch"):
                 actions.extend(["collect", "recover"])
+            elif full.get("local_terminal_confirmed") and not full.get("submission_uncertain"):
+                actions.append("recover")
+                if full.get("local_process_status") == "completed":
+                    actions.append("collect")
             if full.get("output_identity"):
                 actions.append("analyze")
             context = full.get("context") or {}
@@ -214,7 +220,7 @@ class ProjectApplication:
             }
             if stale:
                 action_reasons["submit"] = "输入或资源配置已变化。请重新检查。"
-            elif full.get("job_ids"):
+            elif full.get("job_ids") or full.get("local_run_id"):
                 action_reasons["submit"] = "本任务已经提交。不能重复提交。"
             if full.get("submission_uncertain"):
                 action_reasons["submit"] = "原提交结果尚未确认。请先核对提交。"
@@ -313,6 +319,20 @@ class ProjectApplication:
                 "engine": engine_id,
                 "execution_allowed": False,
             }
+        if action == "submit" and arguments.get("backend") == "local" and engine_id == "gaussian":
+            from chem_compute_ops.project_execution import ProjectExecutionRuntime
+
+            plan = arguments.get("_project_preparation_plan") or {}
+            if not plan or plan.get("engine_adapter_version") != port.adapter_version:
+                return {"status": "blocked", "blockers": ["checked_input_revision_required"]}
+            # Local Gaussian inherits the adapter's checked input and output
+            # contract. Its adapter's script generator requires a Slurm path.
+            try:
+                return ProjectExecutionRuntime().submit(
+                    arguments, "", port.output_names({**arguments, "input_file": plan["input_file"]}),
+                )
+            except (ValueError, OSError) as exc:
+                return {"status": "blocked", "blockers": [str(exc)], "can_submit": False}
         return port.call(action, arguments)
 
     def _task_action(self, action: str, arguments: JsonDict) -> JsonDict:

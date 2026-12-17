@@ -154,6 +154,39 @@ evidence. The exit code reports process outcome. An energy in Hartree or other
 scientific result requires a complete native output and the engine's analysis.
 After a confirmed failed or timed-out run, `chem_compute_project_recover` with
 a new task ID can prepare another run from the verified original inputs.
+
+For local Gaussian 16, configure `CHEM_COMPUTE_LOCAL_GAUSSIAN_EXECUTABLE` with
+an absolute executable or site wrapper. Prepare each directional IRC as its
+own task using the same checked transition-state geometry and electronic method.
+Use an explicit `IRC=(CalcFC,Forward)` or `IRC=(CalcFC,Reverse)` when calculating
+the initial force constants. Use a task-local checkpoint with the same stem as
+the input. Set the checked CPU and memory resources to match Link 0. Gaussian
+reads the prepared `.gjf` or `.com` via stdin and writes a `.log`.
+
+```json mcp=chem_compute_project_submit case=local_gaussian_irc
+{
+  "task_id": "irc-local",
+  "engine": "gaussian",
+  "backend": "local",
+  "execute": true
+}
+```
+
+Use `include_progress=true` on `chem_compute_project_status` to see the most
+recent directional points. The bounded excerpt can omit early points. Reconcile
+using the same task after a lost receipt, then collect the verified log and use
+the Gaussian parser for complete directional evidence. Check convergence,
+mapped endpoints, and stationary-point frequency evidence before assigning
+reactants and products. Forward and reverse labels depend on the mode phase.
+Original-input recovery creates a new task for the same direction. A checkpoint
+continuation requires a separate checked input referencing the verified checkpoint.
+[Gaussian IRC keyword](https://gaussian.com/irc/)
+
+Use `chem_compute_project_tasks` with `view="results"` and `task_ids` for one
+read of recorded stages across local and remote tasks. Check each row's backend,
+target, process or job identity, and observation time. Use single-task status
+or reconciliation to refresh an unresolved row.
+
 When the receipt survived but the task write failed, preserve its job ID and check
 accounting against the owner and scheduler work directory. A recorded submission
 time also distinguishes reused job IDs. Slurm can reset that time when requeuing.
