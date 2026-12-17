@@ -154,6 +154,10 @@ class ProjectAnalysisService:
                 evidence.update(path=path, sha256=digest, reader=version)
             return self._finish(request, analyze_fragments(engine,request["parameters"],evidence))
         if operation == "irc_endpoints":
+            if "prepare" in (request.get("parameters") or {}):
+                from chem_compute_ops.molecular_irc_jobs import prepare_irc_jobs
+
+                return prepare_irc_jobs(self, request)
             from chem_compute_core.molecular_irc import assess_paths
 
             engine = request["engine"]

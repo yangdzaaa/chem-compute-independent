@@ -842,6 +842,126 @@ def test_mixed_output_pages_retry_and_export_through_source_stdio(tmp_path):
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_irc_preparation_skill_through_source_stdio(tmp_path, engine):
+    import hashlib
+    from pathlib import Path
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    project = tmp_path / "project"
+    project.mkdir()
+    reaction = batch(project, engine)
+    path_tool = "visualization_molecular_analysis"
+    prepare_tool = "chem_compute_project_prepare"
+    collect_tool = "chem_compute_project_collect"
+    submit_tool = "chem_compute_project_submit"
+    skill = "chem-orca" if engine == "orca" else "chem-gaussian-real-compute-runbook"
+    request = skill_example(skill, path_tool, case="irc_prepare")
+    args = request["arguments"]
+    args["project_root"] = str(project)
+    original = (project / "ts.out").read_text()
+    settings = args["parameters"]["prepare"]
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        assert "visualization" in servers
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {
+            "selections": {
+                "visualization": [path_tool],
+                "chem-compute": [prepare_tool, collect_tool, submit_tool],
+            },
+            "detail": "full",
+        }, 3)
+        schemas = {tool["name"]: tool["inputSchema"] for tool in catalog["tools"]}
+        validate(args, schemas[path_tool])
+
+        def run(number):
+            return call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]
+
+        (project / "ts.out").write_text(original.replace("-100", "100"))
+        assert run(4)["blockers"] == ["irc_seed_requires_one_confirmed_imaginary_frequency"]
+        (project / "ts.out").write_text(original)
+        result = run(5)["result"]
+        assert result["status"] == "inputs_ready" and not result["scientifically_qualified"]
+        assert [job["direction"] for job in result["jobs"]] == ["forward", "reverse"]
+        original_hash = hashlib.sha256(original.encode()).hexdigest()
+        assert result["source"]["sha256"] == original_hash
+        texts = [(project / job["input"]["path"]).read_text() for job in result["jobs"]]
+        assert all(result["input_origin_marker"] in deck for deck in texts)
+        if engine == "orca":
+            assert ["Direction forward" in texts[0], "Direction backward" in texts[1]] == [True, True]
+            assert all("InitHess calc_numfreq" in deck for deck in texts)
+        else:
+            assert "IRC=(CalcFC,Forward,MaxPoints=30)" in texts[0] and "%chk=path-forward.chk" in texts[0]
+            assert "IRC=(CalcFC,Reverse,MaxPoints=30)" in texts[1] and "%chk=path-reverse.chk" in texts[1]
+        assert all(job["input"]["reused"] for job in run(6)["result"]["jobs"])
+
+        resources = {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "test", "walltime": "00:01:00"}
+        job = result["jobs"][0]
+        prepare = {
+            "project_root": str(project), "engine": engine, "task_id": job["task_id"],
+            "backend": "local", "input_path": job["input"]["path"], "task_family": job["task_family"],
+            "resources": resources, "execute": True,
+        }
+        validate(prepare, schemas[prepare_tool])
+        prepared = call_mcp_tool(process, prepare_tool, prepare, 7)
+        assert prepared["status"] == "prepared", prepared
+        assert prepared["input_identity"][job["input"]["path"]]["sha256"] == job["input"]["sha256"]
+
+        # Local collection binds a simulated output to the sealed task without a scheduler.
+        forward = project / "forward.out"
+        output_name = Path(job["input"]["path"]).with_suffix(".log" if engine == "gaussian" else ".out").name
+        bundle = Path(prepared["preparation_plan"]["local_bundle_dir"])
+        (bundle / output_name).write_bytes(forward.read_bytes())
+        project_task = {
+            "project_root": str(project), "engine": engine, "task_id": job["task_id"],
+            "backend": "local", "execute": True,
+        }
+        collect = {**project_task, "artifact_names": [output_name]}
+        validate(collect, schemas[collect_tool])
+        collected = call_mcp_tool(process, collect_tool, collect, 8)
+        assert collected["status"] == "collected", collected
+
+        settings.update(phase="endpoint", direction="forward")
+        args.update(source_path=str((bundle / output_name).relative_to(project)), task_id=job["task_id"])
+        endpoint = run(9)["result"]
+        assert endpoint["source"]["task_id"] == job["task_id"]
+        assert endpoint["source"]["output_origin"] == "local_import"
+        assert len(endpoint["jobs"]) == 1 and endpoint["jobs"][0]["task_family"] == "opt_freq"
+        deck = (project / endpoint["jobs"][0]["input"]["path"]).read_text()
+        assert "Opt Freq" in deck and "H 1.8500000000" in deck
+        (bundle / output_name).write_bytes(forward.read_bytes() + b"\n")
+        assert run(10)["blockers"] == ["irc_preparation_parent_output_identity_mismatch"]
+        (bundle / output_name).write_bytes(forward.read_bytes())
+        assert run(11)["result"]["jobs"][0]["input"]["reused"]
+
+        del args["task_id"]
+        args.update(source_path="ts.out", output_stem="retry")
+        settings.update(phase="paths", directions=["reverse"], expected_sha256=original_hash)
+        retry = run(12)["result"]
+        assert retry["input_origin_marker"] == result["input_origin_marker"]
+        assert [job["task_id"] for job in retry["jobs"]] == ["retry-reverse"]
+        settings["expected_sha256"] = "0" * 64
+        assert run(13)["blockers"] == ["irc_preparation_source_revision_mismatch"]
+
+        downstream = {"server": "visualization", "tool": path_tool, "arguments": {
+            **reaction, "project_root": str(project),
+        }}
+        rates = call_mcp_tool(process, "chem_compute_call_tool", downstream, 14)["result"]["result"]
+        assert rates["status"] == "complete", rates
+        assert rates["reactions"][0]["status"] == "complete"
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
     import hashlib
     import re
@@ -963,6 +1083,24 @@ def test_irc_identity_skill_through_source_stdio(tmp_path, engine):
         assert run(21)["blockers"] == ["reverse_incomplete_or_mixed_path"]
         path.write_bytes(prior)
         assert run(22) == accepted
+        if engine == "orca":
+            same_job = skill_example("chem-orca", tool, case="irc_same_job")
+            same_job["arguments"]["project_root"] = str(project)
+            validate(same_job["arguments"], schema)
+            first = witness("orca", "forward").partition("FINAL SINGLE POINT ENERGY")[0]
+            first = first.replace("IRC FORWARD", "* FORWARD IRC *")
+            second = prior.decode().split("IRC REVERSE", 1)[1]
+            combined = project / "both.out"
+            joined = first + "* BACKWARD IRC *" + second
+            combined.write_text(joined.replace("IRC HAS CONVERGED\nFINAL", "FINAL"))
+            blocked = call_mcp_tool(process, "chem_compute_call_tool", same_job, 31)["result"]["result"]
+            assert blocked["blockers"] == ["reverse_incomplete_or_mixed_path"], blocked
+            assert blocked["recovery"][0]["roles"] == ["reverse"]
+            combined.write_text(joined)
+            recovered = call_mcp_tool(process, "chem_compute_call_tool", same_job, 32)["result"]["result"]
+            assert recovered["assignment"] == accepted["assignment"]
+            for direction in ("forward", "reverse"):
+                assert recovered["records"][direction]["path_direction"] == direction
         if engine == "gaussian":
             forward = p["sources"]["forward"]
             full_forward = (project / forward["path"]).read_text()

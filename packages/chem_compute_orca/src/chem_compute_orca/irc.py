@@ -1,14 +1,78 @@
-"""ORCA separated path and optimized endpoint output evidence."""
+"""ORCA path and optimized endpoint output evidence."""
 
 import itertools
 import re
 
 from ase.data import atomic_numbers
-from chem_compute_core.molecular_irc import printed_path_frames
+from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
 
 from .results import IRC_POINT, NUMBER, electronic_route, printed_vibrations, without_credits
 
+
+def render_continuation(record, role, settings, segment):
+    from .inputs import conformer_input
+
+    seed = continuation_seed(record, role, settings)
+    model = settings["electronic_model"]
+    method_basis = f"{model['method']} {model['basis']}"
+    task_words = {"opt", "optts", "freq", "anfreq", "numfreq", "irc", "noautostart"}
+    model_words = [word for word in record["route"].casefold().split() if word not in task_words]
+    if sorted(model_words) != sorted(method_basis.casefold().split()):
+        raise ValueError("orca_irc_seed_route_contains_additional_options")
+    echoed_blocks = set(re.findall(r"(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%(\w+)", segment))
+    if {name.casefold() for name in echoed_blocks} - {"pal", "maxcore", "irc"}:
+        raise ValueError("orca_irc_seed_has_unhandled_input_blocks")
+    jobs = {}
+    for direction in settings["stems"]:
+        if role == "transition_state":
+            orca_direction = "backward" if direction == "reverse" else direction
+            irc = (
+                f"%irc\n  Direction {orca_direction}\n"
+                f"  InitHess calc_numfreq\n  MaxIter {settings['max_steps']}\nend\n"
+            )
+            keywords = f"{method_basis} IRC NoAutoStart"
+        else:
+            irc = ""
+            keywords = f"{method_basis} Opt Freq NoAutoStart"
+        text = conformer_input(
+            {**seed, "candidate_id": settings["title"]},
+            {**settings, "keywords": keywords},
+        )
+        jobs[direction] = text.replace("* xyz ", irc + "* xyz ", 1)
+    return jobs
+
 _LINE = re.compile(r"[^\r\n]*(?:\r?\n|\r|$)")
+_DIRECTION = re.compile(
+    r"(?im)^[ \t*=-]*(?:IRC[ \t]+(?:DIRECTION[ \t]*[:=]?[ \t]*)?"
+    r"(FORWARD|REVERSE|BACKWARD)|(FORWARD|REVERSE|BACKWARD)[ \t]+IRC)"
+    r"[ \t*=\r-]*$"
+)
+_CONVERGED = re.compile(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b")
+
+
+def _path_section(segment, directions, role, termination):
+    labels = [(match[1] or match[2]).lower().replace("backward", "reverse") for match in directions]
+    if len(labels) != len(set(labels)) or role not in labels:
+        raise ValueError(role + "_incomplete_or_mixed_path")
+    index = labels.index(role)
+    start = directions[index].end() if index else 0
+    end = directions[index + 1].start() if index + 1 < len(directions) else termination
+    # A repeated point sequence before the first banner cannot be placed on either branch.
+    if IRC_POINT.search(segment, 0, directions[0].start()):
+        raise ValueError(role + "_incomplete_or_mixed_path")
+    steps = list(IRC_POINT.finditer(segment, start, end))
+    completions = list(_CONVERGED.finditer(segment, start, end))
+    points = [int(step[1]) for step in steps]
+    if (
+        len(points) < 2
+        or points[0] not in (0, 1)
+        or any(b != a + 1 for a, b in itertools.pairwise(points))
+        or len(completions) != 1
+        or completions[0].start() < steps[-1].end()
+    ):
+        raise ValueError(role + "_incomplete_or_mixed_path")
+    return start, completions[0].start(), steps, points
+
 
 def _printed_masses(segment, numbers):
     headers = list(
@@ -49,6 +113,7 @@ def endpoint_record(segment, role):
         r"error termination|NOT CONVERGED|QMMM|QM/MM", segment, re.I
     ):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
+    directions = list(_DIRECTION.finditer(segment, 0, termination.start()))
     if role != "observation" and re.search(
         r"(?im)^[ \t*-]*(?:IRC\b|ORCA TERMINATED NORMALLY|FINAL SINGLE POINT ENERGY|"
         r"CARTESIAN COORDINATES \(ANGSTROEM\)|VIBRATIONAL FREQUENCIES|THERMOCHEMISTRY\b|"
@@ -64,6 +129,15 @@ def endpoint_record(segment, role):
         state.append(int(values.pop()))
     frames = []
     headers = list(re.finditer(r"(?im)^[ \t]*CARTESIAN COORDINATES \(ANGSTROEM\)[ \t\r]*$", segment))
+    if role in ("forward", "reverse"):
+        if re.search(
+            r"(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?Constraints\s*(?:$|\{)|"
+            r"(?im:^[ \t]*Number of (?:active )?constraints\s*[:.]\s*[1-9])",
+            segment,
+        ):
+            raise ValueError(role + "_unconstrained_irc_required")
+        start, completion, steps, points = _path_section(segment, directions, role, termination.start())
+        headers = [header for header in headers if start <= header.start() < completion]
     if role == "observation":
         headers = headers[-1:]
     for i, header in enumerate(headers):
@@ -94,12 +168,6 @@ def endpoint_record(segment, role):
         if not frames or "THE OPTIMIZATION HAS CONVERGED" in segment:
             raise ValueError("independent_molecular_single_point_required")
         return {**record, "route": route}
-    directions = {
-        s.lower().replace("backward", "reverse")
-        for s in re.findall(
-            r"(?im)^[ *-]*IRC\s+(?:DIRECTION\s*[:=]?\s*)?(FORWARD|REVERSE|BACKWARD)\b", segment
-        )
-    }
     if role in ("optimization", "frequency"):
         if (
             not frames
@@ -115,30 +183,13 @@ def endpoint_record(segment, role):
         if opt or not re.search(r"\b(?:freq|anfreq|numfreq)\b", route, re.I):
             raise ValueError("independent_orca_frequency_required")
     if role in ("forward", "reverse"):
-        if re.search(
-            r"(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?Constraints\s*(?:$|\{)|"
-            r"(?im:^[ \t]*Number of (?:active )?constraints\s*[:.]\s*[1-9])",
-            segment,
-        ):
-            raise ValueError(role + "_unconstrained_irc_required")
-        steps = list(IRC_POINT.finditer(segment))
-        completions = list(re.finditer(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b", segment))
-        points = [int(m[1]) for m in steps]
-        if (
-            directions != {role}
-            or len(points) < 2
-            or points[0] not in (0, 1)
-            or len(frames) < len(points)
-            or any(b != a + 1 for a, b in itertools.pairwise(points))
-            or len(completions) != 1
-            or completions[0].start() < steps[-1].end()
-        ):
-            raise ValueError(role + "_incomplete_or_mixed_path")
         record["frames"] = printed_path_frames(
             frames, [header.start() for header in headers], [step.end() for step in steps],
-            completions[0].start(), role,
+            completion, role,
         )
         record["points"] = points
+        if len(directions) == 2:
+            record["path_direction"] = role
     else:
         opt = 0 if role == "frequency" else segment.rfind("THE OPTIMIZATION HAS CONVERGED")
         if opt < 0 or directions:

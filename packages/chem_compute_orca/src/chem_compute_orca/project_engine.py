@@ -23,6 +23,10 @@ from chem_compute_orca.results import (
 )
 from chem_compute_orca.workbench_adapter import OrcaWorkbenchAdapter
 
+_IRC_OUTPUT_SUFFIXES = (
+    "_IRC_F.xyz", "_IRC_B.xyz", "_IRC_F_trj.xyz", "_IRC_B_trj.xyz", "_IRC_Full_trj.xyz",
+)
+
 
 def memory_mb(value: str) -> int:
     match = re.fullmatch(r"(\d+)([KMGT])B?", value, re.I)
@@ -124,6 +128,8 @@ class OrcaProjectEngine(NativeProjectEngine):
         output_suffixes = [".out", ".gbw", ".hess"]
         if audit["optimization_requested"] or audit["irc_requested"]:
             output_suffixes.extend((".xyz", "_trj.xyz"))
+        if audit["irc_requested"]:
+            output_suffixes.extend(_IRC_OUTPUT_SUFFIXES)
         for suffix in output_suffixes:
             output = output_stem + suffix
             if output.casefold() in staged_names:
@@ -195,6 +201,7 @@ class OrcaProjectEngine(NativeProjectEngine):
                 ".opt",
                 ".densities",
                 ".densitiesinfo",
+                *_IRC_OUTPUT_SUFFIXES,
             )
         ] + ["stdout", "stderr"]
 

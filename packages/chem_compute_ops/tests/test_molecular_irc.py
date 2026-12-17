@@ -193,3 +193,52 @@ def test_path_source_revision_expected_assignment_and_constraints(application, e
     ).hexdigest()
     args["parameters"]["expected_assignment"] = {"forward": "reactant", "reverse": "product"}
     assert service.execute(args)["result"]["blockers"] == ["irc_endpoint_assignment_mismatch"]
+
+
+def test_orca_same_job_direction_boundaries(application):
+    from chem_compute_orca import scientific_reader
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"orca": (scientific_reader.VERSION, scientific_reader.read_scientific)},
+    )
+    args = request("orca")
+    sources = args["parameters"]["sources"]
+    normal = "FINAL SINGLE POINT ENERGY -112.5\n****ORCA TERMINATED NORMALLY****\n"
+    forward = witness("orca", "forward").removesuffix(normal).replace(
+        "IRC FORWARD", "         *                          FORWARD IRC                      *",
+    )
+    state, _, reverse = witness("orca", "reverse").partition("IRC REVERSE\n")
+    reverse_header = "         *                          BACKWARD IRC                     *\n"
+    original_atoms = " C 0 0 0\n O 2.8 0 0\n"
+    reverse = reverse.removesuffix(normal).replace(original_atoms, " O 2.8 0 0\n C 0 0 0\n")
+    for direction in ("forward", "reverse"):
+        sources[direction].update(path="both.out", segment_index=0)
+    sources["reverse"]["atom_map"] = [1, 0, 2]
+    for role in ("reactant", "product"):
+        (root / sources[role]["path"]).write_text(witness("orca", role))
+
+    combined = root / "both.out"
+    joined = forward + reverse_header + reverse
+    combined.write_text(joined)
+    assert service.execute(args)["result"]["blockers"] == ["forward_orca_termination_or_layer_invalid"]
+
+    combined.write_text(joined + normal)
+    accepted = service.execute(args)["result"]
+    assert accepted["status"] == "matched", accepted
+    assert accepted["assignment"] == {"forward": "product", "reverse": "reactant"}
+    assert [accepted["records"][role]["path_direction"] for role in ("forward", "reverse")] == [
+        "forward", "reverse",
+    ]
+    assert accepted["origin_rmsd_angstrom"] == pytest.approx(0.0)
+    assert not accepted["scientifically_qualified"]
+
+    combined.write_text(joined.replace("IRC HAS CONVERGED", "", 1) + normal)
+    assert service.execute(args)["result"]["blockers"] == ["forward_incomplete_or_mixed_path"]
+    combined.write_text(forward + reverse_header + reverse[reverse.index("IRC STEP 1"):] + normal)
+    assert service.execute(args)["result"]["blockers"] == ["reverse_point_geometry_missing"]
+    combined.write_text(joined + reverse_header + reverse + normal)
+    assert service.execute(args)["result"]["blockers"] == ["forward_incomplete_or_mixed_path"]
+    combined.write_text(state + reverse_header + reverse + forward.removeprefix(state) + normal)
+    assert service.execute(args)["result"]["assignment"] == accepted["assignment"]

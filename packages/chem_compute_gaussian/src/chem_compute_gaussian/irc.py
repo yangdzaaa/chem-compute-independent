@@ -4,7 +4,7 @@ import re
 from bisect import bisect_left
 from itertools import pairwise
 
-from chem_compute_core.molecular_irc import printed_path_frames
+from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
 
 from .family_evidence import (
     IRC_COMPLETION,
@@ -266,3 +266,31 @@ def endpoint_record(segment, role, *, family_evidence=None):
                 raise ValueError("gaussian_single_gibbs_correction_required")
             record["printed_gibbs_correction_hartree"] = float(re.sub(r"[dD]", "E", corrections[0]))
     return record
+def render_continuation(record, role, settings):
+    from .toolkit import render_gaussian_input
+
+    seed = continuation_seed(record, role, settings)
+    model = settings["electronic_model"]
+    method_basis = f"{model['method']}/{model['basis']}"
+    source_route = re.sub(r"(?i)^\s*#(?:[pnt](?=\s))?\s*", "", record["route"]).strip()
+    source_route = re.sub(
+        r"(?i)(?<!\S)(?:opt|freq|irc)(?:\s*=\s*(?:\([^()]*\)|[\w-]+))?(?!\S)",
+        "", source_route,
+    )
+    if source_route.strip().casefold() != method_basis.casefold():
+        raise ValueError("gaussian_irc_seed_route_contains_additional_options")
+    cores, memory = settings["nprocshared"], settings["memory"]
+    if type(cores) is not int or not 1 <= cores <= 256 or not re.fullmatch(r"[1-9]\d*[KMGT]B", memory, re.I):
+        raise ValueError("valid_gaussian_irc_resources_required")
+    jobs = {}
+    for direction, stem in settings["stems"].items():
+        if role == "transition_state":
+            job = f"IRC=(CalcFC,{direction.title()},MaxPoints={settings['max_steps']})"
+        else:
+            job = "Opt Freq"
+        input_text = render_gaussian_input("irc" if role == "transition_state" else "opt_freq", {
+            **seed, "route": f"#p {method_basis} {job}", "title": settings["title"],
+            "checkpoint": f"{stem}.chk", "memory": memory, "nprocshared": cores,
+        }).text
+        jobs[direction] = input_text
+    return jobs
