@@ -120,8 +120,12 @@ result is `submission_not_dispatched`, the local reservation proves dispatch had
 not begun. A fresh submission can then use the same task. Cancel and queue
 adjustment share the same task/job reservation while either outcome is pending.
 For arrays, match `ArrayJobID`, `ArrayTaskID`, cluster, `SLUID`,
-`OriginalSLUID` and `Restarts` when the scheduler returns them. A matching
-numeric job ID with a different array or allocation identity remains unresolved.
+`OriginalSLUID` and `Restarts` when the scheduler returns them. A changed submit
+time can be reconciled after accounting confirms the same cluster and original
+SLUID, a different run SLUID and a higher restart count. Other conflicting
+allocations remain unresolved. Inspect `allocation_conflict_job_ids` for
+the exact jobs to recheck. Heterogeneous component IDs such as `123+1` can
+be adopted and reconciled individually. [Slurm heterogeneous jobs](https://slurm.schedmd.com/heterogeneous_jobs.html)
 Continue only the independent items permitted by the batch failure policy.
 
 ```json mcp=chem_compute_project_reconcile case=scheduler_receipt
@@ -143,6 +147,24 @@ For native final-geometry recovery, an identical request reuses the recorded chi
 after verifying the parent artifact, lineage, and child input hashes. Inspect the
 child task card for current progress. If the inputs or requested INCAR settings
 change, use a fresh child task and review its recovery report before submitting.
+For a VASP relaxation, use the explicit parameter overrides and reasons from
+the current request. The recovery report preserves input provenance and does
+not establish convergence of the parent or child.
+
+```json mcp=chem_compute_project_recover case=vasp_relaxation_replay
+{
+  "task_id": "vasp-relax",
+  "new_task_id": "vasp-relax-continued",
+  "recovery_mode": "final_geometry",
+  "incar_overrides": {"IBRION": 1, "NSW": 60},
+  "parameter_reasons": {
+    "IBRION": "Use the requested ionic algorithm for the continuation.",
+    "NSW": "Use the requested maximum of sixty ionic steps."
+  },
+  "execute": true
+}
+```
+
 For VASPKIT 402 on a relaxation geometry with a recognized CONTCAR ionic velocity
 block, use a geometry-only POSCAR in a separate preparation directory. Verify the
 derived constraint mask against that copy and retain the complete parent CONTCAR.
