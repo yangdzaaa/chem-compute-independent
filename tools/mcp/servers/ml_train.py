@@ -39,6 +39,7 @@ from chem_compute_ml.mlp_workflow import (
 from chem_compute_ml.multiobjective_regression import (
     MultiobjectiveFit,
     MultiobjectivePredict,
+    MultiobjectiveTuningInterrupted,
     fit_multiobjective,
     predict_multiobjective,
 )
@@ -253,6 +254,9 @@ def tools() -> list[ToolSpec]:
                 " and new labelled additional_batches. Preserve the original split and request."
                 " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
                 " predict_multiobjective_v1 scores one common pool and ranks target objectives with explicit thresholds, costs and optional supported interval endpoints. "
+                " blind_objectives also reports observed all-target interval coverage by independent group. "
+                " A partial multiobjective tuning receipt names the target to resume. "
+                " Optional disagreement compares a digest-pinned model for the same target and frozen dataset to prioritize within Pareto fronts. "
                 " Verify the Pareto front with BoTorch or Optuna and resume feedback using its plan digest. "
                 " compact=true omits individual predictions in screening and acquisition summaries."
             ),
@@ -623,12 +627,14 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 else:
                     receipt = grouped_regression(raw)
             except TuningInterrupted as exc:
+                target = {"target": exc.target} if isinstance(exc, MultiobjectiveTuningInterrupted) else {}
                 return _preview_result(
                     operation, mode, status="partial",
                     blockers=[str(exc).split(":", 1)[0]], message=str(exc),
                     receipt=dict(
                         tuning_checkpoint=exc.checkpoint, tuning_checkpoint_sha256=exc.sha256,
                         tuning_work=exc.work,
+                        **target,
                     ),
                 )
             except ImportError as exc:
