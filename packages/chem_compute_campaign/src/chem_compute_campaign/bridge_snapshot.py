@@ -310,6 +310,12 @@ class Snapshot:
             if set(page) != {"trajectory_block"} or detail_ids or token is not None:
                 raise ValueError("trajectory_block_requires_standalone_projection")
             return project_trajectory_block(page["trajectory_block"])
+        if isinstance(page, dict) and "inventory_audit" in page:
+            from .bridge_inventory import audit_inventory_trace
+
+            if set(page) != {"inventory_audit"} or detail_ids or token is not None:
+                raise ValueError("inventory_audit_requires_standalone_projection")
+            return audit_inventory_trace(page["inventory_audit"])
         if self.manifest is None:
             raise ValueError("snapshot_page_requires_available_baseline")
         if isinstance(page, dict) and "inspect" in page:

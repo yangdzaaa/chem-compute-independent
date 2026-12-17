@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from copy import deepcopy
 
 import numpy as np
@@ -768,7 +769,7 @@ def test_project_mlp_pages_to_interface_without_full_trajectory(tmp_path, monkey
         old_step = block["cursor"]["last_step"]
         block["cursor"]["last_step"] -= 2
         rejected = call_mcp_tool(process, call, {"task": args}, 16)
-        assert rejected["caveats"] == ["trajectory_block_cursor_native_grid_mismatch"]
+        assert rejected["caveats"] == ["trajectory_block_cursor_digest_mismatch"]
         block["cursor"]["last_step"] = old_step
         truncated = deepcopy(second)
         truncated["value"]["extxyz"] = "".join(
@@ -792,6 +793,180 @@ def test_project_mlp_pages_to_interface_without_full_trajectory(tmp_path, monkey
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+@contextmanager
+def _bridge_process():
+    call = "chem_compute_campaign_plan_followups"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        listing = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=call, detail="full"),
+            2,
+        )
+        assert listing["tools"][0]["inputSchema"]
+        yield process
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_mlp_contact_statistics_resume_across_processes(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    call = "chem_compute_campaign_plan_followups"
+    args = kinetics_case("mlp-contact-statistics")
+    request = args["snapshot_page"]["trajectory_block"]
+    xyz = np.zeros((7, 3, 3))
+    xyz[:, 1, 2] = [0.1, 0.5, 0.1, 0.1, 0.5, 0.5, 0.1]
+    xyz[:, 2, 2] = [0.55, 0.15, 0.15, 0.55, 0.15, 0.15, 0.15]
+    with _bridge_process() as producer:
+        pages = _mlp_geometry_page(producer, tmp_path, xyz, page_limit=3)["pages"]
+        request["page"] = pages[0]
+        first = call_mcp_tool(producer, call, {"task": args}, 10)
+        assert first["contact_statistics"]["coverage"] == "contiguous_receipt_prefix", first
+        assert first["contact_statistics"]["joint_all_neighbors"]["time_fs"] == 0
+        assert first["next_cursor"]["selected_count"] == 2
+    with _bridge_process() as resumed:
+        assert resumed.pid != producer.pid
+        request["cursor"] = first["next_cursor"]
+        repeated = call_mcp_tool(resumed, call, {"task": args}, 11)
+        assert repeated["caveats"] == ["trajectory_block_duplicate_or_overlapping_page"]
+        request.update(page=pages[2], selection=[6])
+        missing = call_mcp_tool(resumed, call, {"task": args}, 12)
+        assert missing["caveats"] == ["trajectory_block_missing_page"]
+        invented = deepcopy(pages[1])
+        invented["value"]["extxyz"] = invented["value"]["extxyz"].replace(
+            "md_step=20", "md_step=22"
+        )
+        request.update(page=invented, selection=[4])
+        gap = call_mcp_tool(resumed, call, {"task": args}, 13)
+        assert gap["caveats"] == ["trajectory_block_missing_frame_or_changed_native_stride"]
+        duplicate = deepcopy(pages[1])
+        duplicate["value"]["extxyz"] = duplicate["value"]["extxyz"].replace(
+            "md_step=18", "md_step=16"
+        )
+        request["page"] = duplicate
+        rejected = call_mcp_tool(resumed, call, {"task": args}, 18)
+        assert rejected["caveats"] == ["trajectory_block_duplicate_or_out_of_order_native_frame"]
+        request["page"] = pages[1]
+        original_cutoff = request["contact_statistics"]["cutoff_angstrom"]
+        request["contact_statistics"]["cutoff_angstrom"] = 3.0
+        changed = call_mcp_tool(resumed, call, {"task": args}, 14)
+        assert changed["caveats"] == ["trajectory_block_contact_statistics_request_changed"]
+        request["contact_statistics"]["cutoff_angstrom"] = original_cutoff
+        second = call_mcp_tool(resumed, call, {"task": args}, 15)
+        assert second["selection"][0]["series_selection_index"] == 2
+        assert second["contact_statistics"]["joint_all_neighbors"]["time_fs"] == pytest.approx(2)
+        request.update(page=pages[2], selection=[6], cursor=second["next_cursor"])
+        last = call_mcp_tool(resumed, call, {"task": args}, 16)
+        assert last["selection"][0]["series_selection_index"] == 3
+        report = last["contact_statistics"]
+        assert report["coverage"] == "complete_receipt_segment" and not last["complete_trajectory"]
+        assert report["duration_fs"] == pytest.approx(12)
+        assert report["observed_frames"] == 7 and report["uncertainty_status"] == "not_estimated"
+        assert report["neighbors"]["2"]["frame_fraction"] == pytest.approx(4 / 7)
+        assert report["neighbors"]["2"]["time_fraction"] == pytest.approx(3 / 6)
+        assert report["neighbors"]["3"]["frame_fraction"] == pytest.approx(5 / 7)
+        assert report["neighbors"]["3"]["time_fraction"] == pytest.approx(4 / 6)
+        assert report["joint_all_neighbors"]["time_fraction"] == pytest.approx(1 / 6)
+
+        one_page = _mlp_geometry_page(resumed, tmp_path, xyz)
+        assert one_page["receipt"] == pages[0]["receipt"]
+        request.update(page=one_page, selection=[0, 2, 4, 6], cursor=None)
+        whole = call_mcp_tool(resumed, call, {"task": args}, 17)
+        assert whole["contact_statistics"] == report
+
+        # Single-frame pages cannot infer their own interval. The cursor must retain it.
+        one_per_page = _mlp_geometry_page(resumed, tmp_path, xyz, page_limit=1)["pages"]
+        for i, page in enumerate(one_per_page):
+            request.update(page=page, selection=[i])
+            viewed = call_mcp_tool(resumed, call, {"task": args}, 20 + i)
+            assert viewed["status"] == "ok", viewed
+            request["cursor"] = viewed["next_cursor"]
+        assert viewed["contact_statistics"] == report
+
+
+def test_spatial_inventory_trace_audit_across_processes(tmp_path, monkeypatch):
+    from random import Random
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    call = "chem_compute_campaign_plan_followups"
+    args = kinetics_case("spatial-inventory-audit")
+    audit = args["snapshot_page"]["inventory_audit"]
+    with _bridge_process() as first:
+        verified = call_mcp_tool(first, call, {"task": args}, 10)
+        assert verified["status"] == "verified", verified
+        assert verified["scientific_qualification"] == "not_evaluated"
+        assert verified["balance_residual_count"] == 0 and verified["minimum_count"] == 1
+        assert verified["net_event_change_count"] == -1
+    with _bridge_process() as second:
+        assert second.pid != first.pid
+        # Direct-method reference for two sites exchanging with a three-particle cell.
+        rng = Random(7)
+        occupied, time = 0, 0.0
+        events = []
+        horizon = 8.0
+        while True:
+            count = 3 - occupied
+            consume = (2 - occupied) * count
+            release = occupied / 2
+            time += rng.expovariate(consume + release)
+            if time > horizon:
+                break
+            consuming = rng.random() * (consume + release) < consume
+            occupied += 1 if consuming else -1
+            events.append(
+                dict(
+                    index=len(events),
+                    time_s=time,
+                    direction="consume" if consuming else "release",
+                    before_count=count,
+                    after_count=3 - occupied,
+                    rate_per_assignment_s_inv=float(count) if consuming else 0.5,
+                )
+            )
+        assert {event["direction"] for event in events} == {"consume", "release"}
+        reference = audit | dict(
+            events=events,
+            event_count=len(events),
+            end_time_s=horizon,
+            final_count=3 - occupied,
+            source_ref="independent two-site direct-method reference",
+        )
+        args["snapshot_page"]["inventory_audit"] = reference
+        audited = call_mcp_tool(second, call, {"task": args}, 17)
+        assert audited["status"] == "verified" and audited["final_count"] == 3 - occupied
+
+        wrong = deepcopy(audit)
+        wrong["events"][1]["rate_per_assignment_s_inv"] = 3.0
+        args["snapshot_page"]["inventory_audit"] = wrong
+        blocked = call_mcp_tool(second, call, {"task": args}, 11)
+        assert blocked["caveats"] == ["inventory_trace_rate_inconsistent_with_pre_event_activity"]
+        wrong["events"][1]["rate_per_assignment_s_inv"] = 2.0
+        wrong["events"][1]["index"] = 0
+        blocked = call_mcp_tool(second, call, {"task": args}, 12)
+        assert blocked["caveats"] == ["inventory_trace_event_order_or_time_mismatch"]
+        wrong["events"].pop()
+        blocked = call_mcp_tool(second, call, {"task": args}, 13)
+        assert blocked["caveats"] == ["inventory_trace_missing_or_extra_events"]
+        args["snapshot_page"]["inventory_audit"] = deepcopy(audit)
+        incomplete = args["snapshot_page"]["inventory_audit"]
+        incomplete["events_complete"] = False
+        assert call_mcp_tool(second, call, {"task": args}, 14)["status"] == "unknown"
+        exhausted = deepcopy(audit)
+        exhausted["initial_count"] = 0
+        exhausted["events"][0]["before_count"] = 0
+        args["snapshot_page"]["inventory_audit"] = exhausted
+        blocked = call_mcp_tool(second, call, {"task": args}, 16)
+        assert blocked["caveats"] == ["inventory_trace_discontinuous_or_negative_inventory"]
+        args["snapshot_page"]["inventory_audit"] = audit
+        assert call_mcp_tool(second, call, {"task": args}, 15) == verified
 
 
 def _spatial_task(predictor, frame):
@@ -2389,6 +2564,14 @@ def _check_film_spatial_chain(process, call, options, fixed):
         reason="spatial_events_do_not_update_prescribed_film",
         amount_per_site=None,
         balance_error_per_site=None,
+    )
+    audit = kinetics_case("spatial-inventory-audit")
+    audit["snapshot_page"]["inventory_audit"] = comparison["film_replay"]
+    unknown = call_mcp_tool(process, call, dict(task=audit), 106)
+    assert unknown == dict(
+        status="unknown",
+        reason="prescribed_activity_contains_no_event_inventory",
+        can_promote_to_success=False,
     )
     assert comparison["film_replay"]["stage_start_activity"] == [
         {"C": 0.0},
