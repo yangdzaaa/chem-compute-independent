@@ -144,6 +144,7 @@ def test_inline_msd_reuses_execution_and_keeps_current_receipts(tmp_path, monkey
         portable_override = None
         if portable_root:
             from tools.mcp import install_portable_mcp as installer
+
             portable_override = installer.install(tmp_path / "another-version-release")
             changed = portable_override / "tools/mcp/servers/services.py"
             updated = changed.read_bytes() + b"\n# second installed runtime\n"
@@ -151,7 +152,8 @@ def test_inline_msd_reuses_execution_and_keeps_current_receipts(tmp_path, monkey
             manifest_path = portable_override / "install-manifest.json"
             manifest = json.loads(manifest_path.read_bytes())
             manifest["files"]["tools/mcp/servers/services.py"] = {
-                "sha256": sha256(updated).hexdigest(), "bytes": len(updated),
+                "sha256": sha256(updated).hexdigest(),
+                "bytes": len(updated),
             }
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         for isolated in isolated_cases:
@@ -430,7 +432,8 @@ runpy.run_path("tools/mcp/chem_mcp_server.py", run_name="__main__")
         assert not list((tmp_path / "mcp-inline-reads").glob("*.tmp"))
 
 
-def test_cancelled_local_batch_drops_remaining_work(tmp_path):
+@pytest.mark.parametrize("saturate", [False, True], ids=["one-cancellation", "saturated"])
+def test_cancelled_local_batch_drops_remaining_work(tmp_path, saturate):
     import os
     import subprocess
     import sys
@@ -521,16 +524,43 @@ runpy.run_path("tools/mcp/chem_mcp_server.py", run_name="__main__")
             while not gate.exists() and monotonic() < deadline:
                 sleep(0.01)
             assert gate.exists()
-            mcp_notification(
-                proc,
-                dict(
-                    jsonrpc="2.0",
-                    method="notifications/cancelled",
-                    params={"requestId": 4},
-                ),
-            )
-            assert proc.stdout is not None and select([proc.stdout], [], [], 5)[0]
-            assert json.loads(proc.stdout.readline())["error"]["message"] == "Request cancelled"
+            ids = [4]
+            if saturate:
+                for rid in range(6, 14):
+                    ids.append(rid)
+                    mcp_notification(
+                        proc,
+                        dict(
+                            jsonrpc="2.0",
+                            method="tools/call",
+                            id=rid,
+                            params=dict(name="chem_compute_call_tool", arguments=batch),
+                        ),
+                    )
+                assert proc.stdout is not None and select([proc.stdout], [], [], 5)[0]
+                overflow = json.loads(proc.stdout.readline())
+                ids.remove(overflow["id"])
+                body = overflow["result"]["structuredContent"]
+                assert not body["handler_executed"]
+                assert body["error"]["code"] == "local_batch_busy"
+                assert body["error"]["retryable"]
+                assert mcp_request(proc, dict(jsonrpc="2.0", method="ping", id=14))["id"] == 14
+            for rid in sorted(ids, reverse=True):
+                mcp_notification(
+                    proc,
+                    dict(
+                        jsonrpc="2.0",
+                        method="notifications/cancelled",
+                        params={"requestId": rid},
+                    ),
+                )
+                assert proc.stdout is not None and select([proc.stdout], [], [], 5)[0]
+                cancelled = json.loads(proc.stdout.readline())
+                assert (
+                    cancelled["id"] == rid and cancelled["error"]["message"] == "Request cancelled"
+                )
+            if saturate:
+                (tmp_path / "release").touch()
             other = dict(batch, batch=[dict(id="other", arguments={"mesh": [2, 2, 1]})])
             received = call_mcp_tool(proc, "chem_compute_call_tool", other, 5)
             assert received["result"]["items"][0]["result"]["mesh"] == [2, 2, 1]
@@ -1268,11 +1298,17 @@ def test_structured_discovery_skill_keeps_full_schemas_across_stdio_processes(tm
         )
         jsonschema.validate(structured, published["outputSchema"])
         search = dict(search_servers=["compute", "vasp", "md-analysis"], stage="analyze", limit=4)
-        first_page = call(first, search, 6)["structuredContent"]
+        short_page = call(first, dict(search, text_mode="summary"), 6)
+        first_page = short_page["structuredContent"]
+        page_cursor = json.loads(short_page["content"][0]["text"])["next_call"]
+        assert page_cursor == first_page["next_call"]
         second = start()
         second_page = call(second, search, 3)["structuredContent"]
         assert second_page["catalog_cache_hits"] == 3
         assert second_page["tools"] == first_page["tools"]
+        continued = call(second, page_cursor["arguments"], 20)["structuredContent"]
+        assert continued["offset"] == len(first_page["tools"])
+        assert continued["catalog_version"] == first_page["catalog_version"]
         engine_stages = call(
             second,
             {
@@ -1317,6 +1353,24 @@ def test_structured_discovery_skill_keeps_full_schemas_across_stdio_processes(tm
         vasp = next(row for row in structured["tools"] if row["server"] == "vasp")
         (tool,) = full["tools"]
         assert tool["name"] == vasp["name"] and tool["inputSchema"] == vasp["inputSchema"]
+        partial_args = skill_example(
+            "chem-real-compute-orchestration",
+            "chem_compute_list_tools",
+            case="partial-named-selection",
+        )
+        jsonschema.validate(partial_args, published["inputSchema"])
+        partial_reply = call(second, partial_args, 21)
+        partial = partial_reply["structuredContent"]
+        jsonschema.validate(partial, published["outputSchema"])
+        assert partial["status"] == "partial"
+        assert [row["name"] for row in partial["tools"]] == ["vasp_kpoints_plan"]
+        assert partial["error"]["code"] == "unknown_tool"
+        follow = json.loads(partial_reply["content"][0]["text"])["next_call"]
+        corrected = call(second, follow["arguments"], 22)["structuredContent"]
+        assert [row["name"] for row in corrected["tools"]] == ["spectroscopy_broaden_ir"]
+        held = {"vasp": {"vasp_kpoints_plan": partial["tools"][0]["schema_version"]}}
+        delta = call(second, dict(partial_args, known_tool_versions=held), 23)["structuredContent"]
+        assert delta["tools"] == [] and delta["reused_tools"][0]["position"] == 0
         gamma = {"strategy": "gamma"}
         jsonschema.validate(gamma, tool["inputSchema"])
         planned = call_mcp_tool(
@@ -1388,17 +1442,21 @@ def test_discovery_isolates_failed_optional_catalog_and_retries(failure, reason)
     assert [row["server"] for row in call(proposed)["tools"]] == ["md-analysis", "vasp"]
 
 
-def test_catalog_recovers_after_index_description_changes_with_same_tool_names():
+@pytest.mark.parametrize("detail", ["index", "full"])
+def test_catalog_recovers_after_definition_changes_with_same_tool_names(detail):
     discovery = load_mcp_module("mcp_discovery")
     router = load_chem_mcp_server()
     descriptions = {"one": "initial", "two": "unchanged"}
+    default = 1
 
     def catalog(_):
         return {
             name: router.ToolSpec(
                 name=name,
                 description=description,
-                input_schema=router.object_schema({}),
+                input_schema=router.object_schema(
+                    {"count": {"type": "integer", "default": default}}
+                ),
                 handler=lambda _: None,
             )
             for name, description in descriptions.items()
@@ -1407,15 +1465,20 @@ def test_catalog_recovers_after_index_description_changes_with_same_tool_names()
     def call(args):
         return discovery.chem_compute_list_tools(args, catalog=catalog)
 
-    args = dict(search_servers=["vasp"], limit=1, refresh=True)
+    args = dict(search_servers=["vasp"], limit=1, detail=detail, refresh=True)
     first = call(args)
     cursor = first["next_call"]["arguments"]
     assert call(cursor)["tools"][0]["name"] == "two"
-    descriptions["one"] = "updated description"
+    if detail == "index":
+        descriptions["one"] = "updated description"
+    else:
+        default = 2
     changed = call(dict(cursor, refresh=True))
     assert changed["error"]["code"] == "catalog_version_mismatch"
     recovered = call(changed["next_call"]["arguments"])
     assert recovered["tools"][0]["description"] == descriptions["one"]
+    if detail == "full":
+        assert recovered["tools"][0]["defaults"]["count"] == 2
     assert call(dict(args, offset=3))["empty_reason"] == "catalog_offset_exhausted"
 
 
@@ -1924,6 +1987,7 @@ def test_stdio_read_batch_revalidates_current_file_and_excludes_persistent_curso
             proc.wait(timeout=10)
 
     (original,) = run(evidence, [request])
+    assert original["result"]["execution_cache_available"] is False
     item = original["result"]["items"][0]
     pin = dict(request, known_result_versions={"ionic": item["result_version"]})
     (isolated,) = run(tmp_path / "other-evidence", [pin])
@@ -1959,6 +2023,7 @@ def test_stdio_read_batch_revalidates_current_file_and_excludes_persistent_curso
     assert item["result"]["last_free_energy"] == -1.0
     assert reread["result"]["last_free_energy"] == -2.0
     assert reread["result_version"] != item["result_version"]
+    assert reread["handler_executed"] and not reread.get("execution_reused")
     assert refused["handler_executed"] is False
     assert refused["error"]["code"] == "invalid_local_batch"
     assert "if_observation_version" in refused["error"]["message"]
@@ -1971,6 +2036,129 @@ def test_stdio_read_batch_revalidates_current_file_and_excludes_persistent_curso
     assert "result_version" not in expired
     assert unaffected["result"]["last_free_energy"] == -2.0
     assert recovered["result_status"] == "ok"
+
+
+def test_stdio_local_retrieval_without_qdrant(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    from _mcp_test_helpers import ROOT
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "report.md").write_text("Copper adsorption fixture, not a measured energy.\n")
+    config = tmp_path / "absent-config.json"
+    marker = tmp_path / "qdrant-import"
+    env = dict(
+        os.environ,
+        CHEM_COMPUTE_PROJECT_ROOT=str(project),
+        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "evidence"),
+        CHEM_COMPUTE_AUTHORITY_DB="",
+        CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
+        PYTHONPATH=os.pathsep.join(
+            map(str, [ROOT / "tools/mcp", *sorted((ROOT / "packages").glob("*/src"))])
+        ),
+    )
+    script = """
+import runpy, sys
+from importlib.abc import MetaPathFinder
+from pathlib import Path
+
+marker = Path(sys.argv.pop())
+
+class MissingQdrant(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] == "qdrant_client":
+            marker.touch()
+            raise ModuleNotFoundError("fixture without Qdrant", name=fullname)
+
+sys.meta_path.insert(0, MissingQdrant())
+runpy.run_path("tools/mcp/chem_mcp_server.py", run_name="__main__")
+"""
+    with ExitStack() as stack:
+        proc = stack.enter_context(
+            subprocess.Popen(
+                [sys.executable, "-B", "-c", script, str(marker)],
+                cwd=ROOT,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        )
+        stack.callback(proc.terminate)
+        initialize_mcp(proc)
+        available = call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "services" in available["servers"]
+        names = [
+            "services_search_query",
+            "services_search_import",
+            "services_connect",
+            "services_configure",
+        ]
+        definitions = call_mcp_tool(
+            proc,
+            "chem_compute_list_tools",
+            dict(server="services", tools=names, detail="full"),
+            3,
+        )
+        schemas = {row["name"]: row["inputSchema"] for row in definitions["tools"]}
+        query = dict(
+            skill_example(
+                "chem-real-compute-orchestration",
+                "services_search_query",
+                case="local-without-qdrant",
+            ),
+            project_root=str(project),
+            config_path=str(config),
+        )
+        imported = dict(
+            project_root=str(project),
+            config_path=str(config),
+            source="report.md",
+            format="documents",
+            activate=True,
+        )
+
+        def routed(tool, args, request_id):
+            jsonschema.validate(args, schemas[tool])
+            return call_mcp_tool(
+                proc,
+                "chem_compute_call_tool",
+                dict(
+                    server="services",
+                    tool=tool,
+                    arguments=args,
+                ),
+                request_id,
+            )["result"]
+
+        missing = routed("services_search_query", query, 4)
+        assert missing["status"] == "error"
+        saved = routed("services_search_import", imported, 5)
+        assert saved["activated"] and not saved["qdrant_verified"]
+        result = routed("services_search_query", query, 6)
+        assert result["backend"] == "local"
+        assert result["results"][0]["source_ref"] == "report.md"
+        assert not marker.exists()
+
+        scope = dict(project_root=str(project), config_path=str(config))
+        connected = routed(
+            "services_connect",
+            dict(scope, service="qdrant", connection={"endpoint": "http://127.0.0.1:6333"}),
+            7,
+        )
+        assert connected["status"] == "ok"
+        selected = routed("services_configure", dict(scope, settings={"retrieval": "qdrant"}), 8)
+        assert selected["status"] == "ok" and not marker.exists()
+        blocked = routed("services_search_import", imported, 9)
+        assert blocked["status"] == "error" and blocked["error_type"] == "ModuleNotFoundError"
+        assert marker.exists()
+        restored = routed("services_configure", dict(scope, settings={"retrieval": "local"}), 10)
+        assert restored["status"] == "ok"
+        after = routed("services_search_query", query, 11)
+        assert after["results"] == result["results"]
 
 
 def test_stdio_mixed_domain_reads_without_torch_or_sklearn(tmp_path):

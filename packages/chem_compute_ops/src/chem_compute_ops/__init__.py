@@ -1,5 +1,7 @@
 """Ops, health, deployment, runner profiles."""
 
+from typing import TYPE_CHECKING
+
 from chem_compute_ops.artifact_backed_evidence_store import (
     ArtifactBackedEvidenceStore,
 )
@@ -120,7 +122,6 @@ from chem_compute_ops.projection_surface import (
     build_projection_gap_audit,
     build_projection_surface_from_dry_run_payload,
 )
-from chem_compute_ops.qdrant_vector_index import QdrantVectorIndexAdapter
 from chem_compute_ops.recovery_reconstruction import (
     DurableRecoveryReconstructionModel,
     DurableRecoveryReconstructionRequest,
@@ -353,3 +354,18 @@ __all__ = [
     "write_local_metadata_records",
 ]
 __version__ = "0.1.0"
+
+if TYPE_CHECKING:
+    from chem_compute_ops.qdrant_vector_index import QdrantVectorIndexAdapter
+
+
+def __getattr__(name: str):
+    if name == "QdrantVectorIndexAdapter":
+        from chem_compute_ops.qdrant_vector_index import QdrantVectorIndexAdapter
+
+        return QdrantVectorIndexAdapter
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

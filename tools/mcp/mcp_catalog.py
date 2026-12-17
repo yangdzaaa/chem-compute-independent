@@ -253,6 +253,10 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "items": {"type": "string", "minLength": 1},
                         "description": "Ordered tool names on one server. Defaults to full schemas. Omit tool.",
                     },
+                    "allow_partial": {
+                        "type": "boolean", "default": False,
+                        "description": "For named selections, return the exact definitions found alongside diagnostics for unknown tool names.",
+                    },
                     "detail": {
                         "type": "string",
                         "enum": list(MCP_DISCOVERY_DETAILS),
@@ -343,13 +347,13 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "reuse_execution": {
                         "type": "boolean", "default": False,
-                        "description": "With batch, opt into execution reuse for definitions advertising execution_reuse_available. Each item is validated again. Row execution_reused indicates a cache hit.",
+                        "description": "With batch, opt into execution reuse for definitions advertising execution_reuse_available. Each item is validated again. execution_cache_available reports whether the batch could open a cache; row execution_reused reports a hit.",
                     },
                     "known_result_versions": {
                         "type": "object", "maxProperties": 100,
                         "propertyNames": {"minLength": 1, "maxLength": 128},
                         "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-                        "description": "Map batch IDs to versions of result bodies you retain. Each item is executed again. Matching bodies are omitted with result_reused=true.",
+                        "description": "Map batch IDs to versions of result bodies you retain. Each item is validated again. Matching bodies are omitted with result_reused=true. Use reuse_execution separately for eligible inline computations.",
                     },
                     "batch": {
                         "type": "array", "minItems": 1, "maxItems": 100,
@@ -357,7 +361,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                             "id": {"type": "string", "minLength": 1, "maxLength": 128},
                             "arguments": {"type": "object"},
                         }, required=["id", "arguments"]),
-                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions or output writes. VASP persistent parser cursors use per-item if_observation_version and exclude result_versions and known_result_versions.",
+                        "description": "For local_batch=true in named discovery. One tool, unique IDs, per-item arguments override shared arguments. No remote actions or output writes. Retry local_batch_busy after an outstanding batch finishes. VASP persistent cursors use per-item if_observation_version and exclude result_versions and known_result_versions.",
                     },
                     "execution_mode": {
                         "type": "string",

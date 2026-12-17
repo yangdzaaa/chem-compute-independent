@@ -829,6 +829,17 @@ On `install_runtime_in_use`, leave the current session on its installed bytes an
 
 For a bound plain `launch.py`, use `tools/codex_install.py migrate --install-root ... --manager-root ... --releases-root ...` to preserve the registration while moving new launches to an independent release. Keep the original program directory while any earlier session may still load its modules. If publication stops after `.migration-ready.json` is written, retry with the same paths. If it stops earlier, keep the candidate directories and choose two new paths. Verify the registered path, inspect `binding_layout` and `launcher.release_root`, then initialize a fresh stdio session and compare versions. Verify manager rollback against the retained independent release. For `manager_release_manifest_mismatch`, `rollback_release_identity_mismatch`, or `installed_source_changed_since_verification`, inspect the reported release and use a verified copy before reconnecting.
 
+A missing Qdrant client leaves MCP discovery and local document retrieval available. With the local retrieval profile, use the following call after importing the documents. Replace the path with the project root. Inspect each result's source reference before drawing a conclusion from the matched text. If a Qdrant-specific operation fails to import its client, verify that dependency in the interpreter running the MCP server and retry that operation.
+
+```json mcp=services_search_query case=local-without-qdrant
+{
+  "project_root": "/absolute/project",
+  "query": "copper adsorption",
+  "mode": "lexical",
+  "top_k": 3
+}
+```
+
 For known tools on multiple servers, request their complete schemas in one discovery call. The example checks a direct project tool and a routed VASP tool together.
 
 ```json mcp=chem_compute_list_tools case=grouped-schema-reuse
@@ -846,7 +857,21 @@ For known tools on multiple servers, request their complete schemas in one disco
 - When you lack a retained schema, omit its version to fetch the whole row. Use the discovery `next_call` to find a missing tool or server. Use `refresh=true` on the affected domain to rebuild its catalog and return the requested definitions in full. Other domains can still use their cached definitions. Server-side `schema_cache_hits` counts cached definitions and says nothing about the client's retained rows or authorization to execute.
 - In the next session, send the revised `selections` and the versions of the rows you retained. `invalidated_tools` identifies changed definitions and names unavailable in the inspected servers. Replace changed definitions with the returned rows, discard unavailable ones, and use `position` to restore the requested order. A missing requested name returns `unknown_tool`. Inspect `missing_tools` for corrections and use `next_call` to recover the remaining selection or open a suggested exact schema. Keep `index`, `summary`, `input` and `full` versions distinct.
 
-Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection and carries held versions for the remaining matches. Apply any invalidations as you read each page. If the selection changes, use the returned restart call and add the versions you still hold for the new selection. Reuse positions are relative to the current page. If a grouped exact request returns `correction_call`, it can retrieve the proposed definitions together. Check the canonical names and routes before invocation.
+For named selections assembled from older tool names, set `allow_partial=true` to receive the exact matches in the same call even when a name is absent. On `status="partial"`, use only the verified rows and inspect `error.details.missing_tools` before following a suggested correction. Reuse positions count the successfully matched tools in request order.
+
+```json mcp=chem_compute_list_tools case=partial-named-selection
+{
+  "selections": {
+    "vasp": ["vasp_kpoints_plan"],
+    "spectroscopy": ["spectroscopy_broaden_iir"]
+  },
+  "detail": "full",
+  "allow_partial": true,
+  "text_mode": "summary"
+}
+```
+
+Use `search_servers`, `stage` or `query` to narrow a catalog search before opening complete schemas. `limit` bounds each page. Continue with `next_call`, which pins the ordered catalog selection and carries held versions for the remaining matches. Pages above `detail="index"` also bind the registered schema definitions. Apply any invalidations as you read each page. If a cursor expires after a change, use the returned restart call and add the versions you still hold for the new selection. Reuse positions are relative to the current page. If a grouped exact request returns `correction_call`, it can retrieve the proposed definitions together. Check the canonical names and routes before invocation.
 
 In an `analyze` search, `md` resolves to `md-analysis`. Use the canonical server and tool from the returned row when requesting exact schemas and running the operation.
 
@@ -859,7 +884,7 @@ In an `analyze` search, `md` resolves to `md-analysis`. Use the canonical server
 }
 ```
 
-Use the following exact selection with clients that read `structuredContent`. It retains the full input definitions and returns a short status in the text block. Text-only clients use the default `text_mode="full"`. Use `detail="contract"` for complete input and output definitions with annotations. Use `detail="full"` for examples, extracted defaults and aliases as well. A `partial` result identifies a catalog that could not be loaded under `unavailable_servers`. Keep successful entries and retain held versions for unavailable domains. Retry those domains using `retry_call` for paged searches or `next_call` for exact selections. Catalog visibility is separate from execution authorization.
+Use the following exact selection with clients that read `structuredContent`. It retains the full input definitions and returns a short status in the text block. Text-only clients use the default `text_mode="full"`. Paged summaries include the `next_call` cursor in both response channels. Use `detail="contract"` for complete input and output definitions with annotations. Use `detail="full"` for examples, extracted defaults and aliases as well. A `partial` result identifies a catalog that could not be loaded under `unavailable_servers`. Keep successful entries and retain held versions for unavailable domains. Retry those domains using `retry_call` for paged searches or `next_call` for exact selections. Catalog visibility is separate from execution authorization.
 
 ```json mcp=chem_compute_list_tools case=structured-schema-reuse
 {
@@ -876,11 +901,11 @@ For an eligible local read, `chem_compute_call_tool` also accepts `text_mode="su
 
 To recover full diagnostics for one row, send only that row in `batch` with the original common arguments. Omit `fields` and `known_result_versions`. A text-only client can request `text_mode="full"`.
 
-On a client deadline, send MCP `notifications/cancelled` for the outstanding local read if the client supports it. An already running synchronous read may finish its cleanup. Retry the affected read through the same tool after reconnecting. Cluster jobs have their own cancellation workflow and are outside this local batch path.
+On a client deadline, send MCP `notifications/cancelled` for the outstanding local read if the client supports it. An already running synchronous read may finish its cleanup. Retry the affected read through the same tool after reconnecting. A saturated server returns `local_batch_busy` before running any item. Retry that batch after an outstanding batch finishes. Cluster jobs have their own cancellation workflow and are outside this local batch path.
 
 If an execution row reports `domain_catalog_unavailable`, use its `next_call` to refresh and verify the selected tool before retrying those rows.
 
-Check `execution_reuse_available` in the exact definition. Set `reuse_execution=true` for POSIX local batches of inline `vasp_kpoints_plan`, `md_analysis_diffusion_from_msd`, or `spectroscopy_broaden_ir` calls in assist or reproducible mode. This opts into reuse under the current project and evidence root. Each item passes current argument validation and authorization. A cache hit has a fresh `run_id`, `execution_reused=true`, and `handler_executed=false`. Use `result_versions` independently to track reply bodies. Omit `fields` to recover all diagnostics. Set `reuse_execution=false` to run the handler again. The KPOINTS plan gives the requested mesh and shift. MSD diagnostics preserve the declared units, fit window and limitations. Scientific qualification requires evidence from the underlying calculation.
+Check `execution_reuse_available` in the exact definition. Set `reuse_execution=true` for POSIX local batches of inline `vasp_kpoints_plan`, `md_analysis_diffusion_from_msd`, or `spectroscopy_broaden_ir` calls in assist or reproducible mode. This opts into reuse under the current project and evidence root. If `execution_cache_available=false`, the batch used the normal handler path. Each item passes current argument validation and authorization. A cache hit has a fresh `run_id`, `execution_reused=true`, and `handler_executed=false`. Use `result_versions` independently to track reply bodies. Omit `fields` to recover all diagnostics. Set `reuse_execution=false` to run the handler again. The KPOINTS plan gives the requested mesh and shift. MSD diagnostics preserve the declared units, fit window and limitations. Scientific qualification requires evidence from the underlying calculation.
 
 For IR broadening, supply peak positions, widths and grid coordinates in the same wavenumber units. The example uses cm⁻¹ and a peak intensity of 2 in the input intensity units. Use the projected point count to check the grid and retrieve `xy` for plotting. This operation generates a numerical broadening trace. Peak identity, calibration and experimental agreement require separate evidence. Correct invalid grid or work-budget errors before retrying the affected item.
 

@@ -146,9 +146,10 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
     workers = min(len(calls), arguments.get("max_workers", 1))
     base = {k: v for k, v in arguments.items() if k not in {"batch", "fields", "max_workers"}}
     base["execution_mode"] = mode.value
+    reuse_requested = arguments.get("reuse_execution") is True
     read_cache = (
         LocalReadCache.open(server, tool, mode.value)
-        if arguments.get("reuse_execution") is True and "decision_context" not in arguments else None
+        if reuse_requested and "decision_context" not in arguments else None
     )
     # Every row uses the same registered definition, including when another
     # client refreshes discovery during this batch.
@@ -184,6 +185,7 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
         "call_status": "ok", "result_status": status, "error": None,
         "payload": {"status": status, "items": rows, "unsuccessful_ids": unsuccessful,
                     "max_workers": workers,
+                    **({"execution_cache_available": read_cache is not None} if reuse_requested else {}),
                     "fields": arguments.get("fields"), "can_promote_to_success": False},
     }, server=server, requested_server=arguments["server"], execution_mode=mode.value)
 
