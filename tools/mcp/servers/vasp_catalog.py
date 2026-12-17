@@ -1410,6 +1410,10 @@ def output_tools(_handlers) -> list[ToolSpec]:
                                 "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
                                 "items": {"type": "number", "minimum": 0},
                             },
+                            "allow_partial_temperatures": {
+                                "type": "boolean",
+                                "description": "With selected temperatures, return readable rows and identify rows requiring recollection after isolated HDF5 read or tensor failures.",
+                            },
                             "solver": {"enum": ["lbte", "rta"]},
                             "cartesian_direction": {"type": "array", "minItems": 3, "maxItems": 3,
                                                     "items": {"type": "number"}},

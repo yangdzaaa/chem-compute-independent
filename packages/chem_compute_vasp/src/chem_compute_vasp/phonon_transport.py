@@ -34,25 +34,57 @@ def _dataset(handle, name, *, required=True):
     return dataset
 
 
-def _tensor(dataset, count):
-    import numpy as np
-
+def _tensor_layout(dataset, count):
     if dataset.dtype.kind not in "iuf":
         raise ValueError("phono3py_kappa_tensor_invalid")
-    if dataset.shape == (count, 6):
-        # phono3py writes xx, yy, zz, yz, xz, xy.
-        voigt = np.asarray(dataset, dtype=float)
-        tensor = voigt[:, [[0, 5, 4], [5, 1, 3], [4, 3, 2]]]
-    elif dataset.shape == (count, 3, 3):
-        tensor = np.asarray(dataset, dtype=float)
-    else:
+    if dataset.shape not in {(count, 6), (count, 3, 3)}:
         raise ValueError("phono3py_kappa_shape_invalid")
+
+
+def _tensor(values):
+    import numpy as np
+
+    tensor = np.asarray(values, dtype=float)
+    if tensor.ndim == 2:
+        # phono3py writes xx, yy, zz, yz, xz, xy.
+        tensor = tensor[:, [[0, 5, 4], [5, 1, 3], [4, 3, 2]]]
     if (not np.isfinite(tensor).all()
             or not np.allclose(tensor, tensor.swapaxes(1, 2), atol=1e-10, rtol=0)):
         raise ValueError("phono3py_kappa_tensor_invalid")
     if np.any(np.linalg.eigvalsh(tensor) < -1e-10):
         raise ValueError("phono3py_kappa_tensor_not_positive_semidefinite")
     return tensor
+
+
+def _selected_tensors(dataset, temperatures, spec):
+    import numpy as np
+
+    _tensor_layout(dataset, len(temperatures))
+    requested = spec.get("select_temperature_k")
+    recover = spec.get("allow_partial_temperatures", False)
+    if requested is None:
+        if recover:
+            raise ValueError("phono3py_partial_requires_temperature_selection")
+        return temperatures, _tensor(dataset[:]), []
+    indices = np.searchsorted(temperatures, requested)
+    if np.any(indices == len(temperatures)) or not np.array_equal(temperatures[indices], requested):
+        raise ValueError("phono3py_requested_temperature_missing")
+    if not recover:
+        order = np.argsort(indices)
+        tensors = _tensor(dataset[indices[order]])[np.argsort(order)]
+        return temperatures[indices], tensors, []
+    selected, tensors, retry = [], [], []
+    for index in indices:
+        temperature = float(temperatures[index])
+        try:
+            tensor = _tensor(dataset[index:index + 1])[0]
+        except (OSError, ValueError) as exc:
+            retry.append({"temperature_k": temperature, "dataset_row": int(index),
+                          "reason": "phono3py_conductivity_row_unreadable" if isinstance(exc, OSError) else str(exc)})
+        else:
+            selected.append(temperature)
+            tensors.append(tensor)
+    return np.asarray(selected), np.asarray(tensors).reshape(-1, 3, 3), retry
 
 
 def _scalar(handle, name):
@@ -105,6 +137,8 @@ def _selection(handle, spec, temperatures):
     solver = spec.get("solver")
     if solver == "lbte" and rta is None:
         raise ValueError("phono3py_lbte_companion_dataset_missing")
+    if solver == "lbte":
+        _tensor_layout(rta, len(temperatures))
     if solver == "rta" and rta is None:
         raise ValueError("phono3py_rta_dataset_unverified")
     if solver == "rta" and rta is not None:
@@ -112,20 +146,15 @@ def _selection(handle, spec, temperatures):
     else:
         dataset, dataset_name = primary, "kappa"
         solver_evidence = "lbte_with_rta_companion" if rta is not None else "primary_solver_unverified"
-    tensors = _tensor(dataset, len(temperatures))
-    requested = spec.get("select_temperature_k")
-    if requested is not None:
-        indices = np.searchsorted(temperatures, requested)
-        if np.any(indices == len(temperatures)) or not np.array_equal(temperatures[indices], requested):
-            raise ValueError("phono3py_requested_temperature_missing")
-        temperatures = temperatures[indices]
-        tensors = tensors[indices]
+    temperatures, tensors, retry = _selected_tensors(dataset, temperatures, spec)
     report = {
         "temperature_k": temperatures.tolist(), "kappa_tensors_w_m_k": tensors.tolist(),
         "kappa_dataset": dataset_name, "solver_requested": solver,
         "solver_evidence": solver_evidence, "sigma_thz": None if sigma is None else float(sigma),
         "sigma_cutoff_width": None if cutoff is None else float(cutoff),
     }
+    if retry:
+        report.update(retry_temperatures=retry, status="partial" if len(temperatures) else "unavailable")
     if "cartesian_direction" in spec:
         direction = np.asarray(spec["cartesian_direction"], dtype=float)
         if direction.shape != (3,) or not np.isfinite(direction).all() or not np.any(direction):
@@ -191,7 +220,7 @@ def read_thermal_conductivity(workdir: Path, spec: dict[str, Any]) -> dict[str, 
     except OSError as exc:
         raise ValueError("phono3py_hdf5_unreadable") from exc
     report.update(
-        status="review", source=str(source), source_sha256=digest, mesh=mesh,
+        status=report.get("status", "review"), source=str(source), source_sha256=digest, mesh=mesh,
         thermal_conductivity_unit=unit, scattering_rate_dataset_present=gamma_present,
         scattering_rate_scope="dataset_present_without_unit_interpretation" if gamma_present else "unavailable",
         scientific_qualification_status="not_evaluated",

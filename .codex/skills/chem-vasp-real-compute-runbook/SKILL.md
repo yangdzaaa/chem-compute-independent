@@ -101,6 +101,12 @@ To review transport at selected temperatures, supply exact HDF5 temperatures and
 {"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/collected-phono3py","phono3py":{"kappa_file":"kappa-m111111-s0.1.hdf5","thermal_conductivity_unit":"W/m/K","expected_mesh":[11,11,11],"select_temperature_k":[600],"cartesian_direction":[1,1,0],"solver":"lbte","expected_sigma_thz":0.1,"expected_sigma_cutoff_width":3,"primitive_cell":{"phono3py_yaml":"phono3py.yaml","kappa_sha256":"0000000000000000000000000000000000000000000000000000000000000000","yaml_sha256":"0000000000000000000000000000000000000000000000000000000000000000","volume_angstrom3":24,"volume_tolerance_angstrom3":0.0001},"harmonic_mesh":{"source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","soft_mode_threshold_thz":0.1,"maximum_frequency_thz":20,"lattice_tolerance_angstrom":0.00001}}}}
 ```
 
+For a damaged chunked conductivity file with readable metadata, pass explicit `select_temperature_k` values and enable `allow_partial_temperatures`. Each readable row retains its native temperature and conductivity in W/m/K. Use `retry_temperatures` to locate the affected rows, recollect the aggregate HDF5 and retry against the new digest. The digest in a partial result identifies the file as read, including any damaged bytes. File-level errors and mismatched reference hashes still block the requested review. [h5py chunk filters](https://docs.h5py.org/en/stable/high/dataset.html#fletcher32-filter)
+
+```json mcp=vasp_parse_phonon case=phono3py_partial
+{"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/collected-phono3py","phono3py":{"kappa_file":"kappa.hdf5","thermal_conductivity_unit":"W/m/K","select_temperature_k":[600,400,300],"allow_partial_temperatures":true}}}
+```
+
 Use `configuration_statistics` for distinct configurations of the same cell with reviewed free energies referenced at the same temperature and standard state. Supply each degeneracy once. Results include each state's population, the ensemble free energy and entropy from mixing those configurations. Correct the references or duplicate state IDs and repeat the analysis if the state set is invalid.
 
 ```json mcp=vasp_parse_phonon case=configuration_statistics
