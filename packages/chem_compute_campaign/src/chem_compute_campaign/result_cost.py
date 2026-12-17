@@ -77,6 +77,7 @@ ACTIVE_STATES = frozenset(
         "UNKNOWN",
     }
 )
+_OPEN_ACCOUNTING_STATES = ACTIVE_STATES | {"SUBMISSION_UNCERTAIN"}
 INPUT_ONLY_STATES = frozenset({"DRAFTED", "PLANNED", "PREPARED", "VALIDATED", "STAGED"})
 OPEN_STATES = (
     ACTIVE_STATES
@@ -323,7 +324,20 @@ def _decision(row):
 
 def _cost_bounds(rows, key, complete):
     exact = _stats(rows, key)
-    partial = _stats([r for r in rows if r.get(key) is None], key + "_lower")
+    lower_key = key + "_lower"
+    partial_rows = []
+    for row in rows:
+        value = row.get(lower_key)
+        if value is None:
+            continue
+        total = row.get(key)
+        if not _number(value) or value < 0:
+            raise ValueError(f"invalid_cost_or_count:{lower_key}")
+        if total is None:
+            partial_rows.append(row)
+        elif value > total and not isclose(value, total):
+            raise ValueError(f"observed_lower_bound_exceeds_total:{key}")
+    partial = _stats(partial_rows, lower_key, validate=False)
     lower = (exact["sum"] or 0) + (partial["sum"] or 0)
     if not _number(lower):
         raise ValueError(f"cost_sum_overflow: {key}")
@@ -433,8 +447,15 @@ def _scheduler_observation(job):
             raise ValueError("invalid_scheduler_accounting_observation")
         if cutoff is not None and stamp > cutoff:
             continue
-        if by_time.setdefault(stamp, obs) != obs:
-            raise ValueError("conflicting_scheduler_accounting_observation")
+        previous = by_time.setdefault(stamp, obs)
+        if previous != obs:
+            excluded = {"steps", "source_ref"}
+            if {k: v for k, v in previous.items() if k not in excluded} != {
+                k: v for k, v in obs.items() if k not in excluded
+            }:
+                raise ValueError("conflicting_scheduler_accounting_observation")
+            if source < previous["source_ref"]:
+                by_time[stamp] = obs
     if not by_time:
         raise ValueError("scheduler_accounting_observation_missing_at_cutoff")
     return by_time[max(by_time)]
@@ -676,10 +697,18 @@ def observed_attempt(task):
     return row
 
 
-def summarize(rows, closed, attempts, gaps, costs):
+def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
     first = [r for r in rows if r["attempt"] == 1 and r.get("submitted") is True]
-    outcomes = _outcomes((r["_scientific_decision"] for r in first), closed)
-    received = _outcomes((r.get("scheduler_accepted") for r in first), closed)
+    first_systems = {row["system_id"] for row in first}
+    missing_first = {
+        row["system_id"] for row in rows if row.get("submitted") is True
+    } - first_systems
+    outcomes = _outcomes(
+        [r["_scientific_decision"] for r in first] + [None] * len(missing_first), closed
+    )
+    received = _outcomes(
+        [r.get("scheduler_accepted") for r in first] + [None] * len(missing_first), closed
+    )
     passed = [r for r in rows if r["_scientific_decision"] is True]
     results = {r["result_id"] for r in passed if r.get("result_id")}
     pending = [r for r in rows if r["_scientific_decision"] is None]
@@ -729,14 +758,18 @@ def summarize(rows, closed, attempts, gaps, costs):
         for group in attempts.values()
     ]
     c_valid_denominator = len(attempts)
+    identified_systems = {row["system_id"] for row in passed if row.get("result_id")}
+    possible_systems = identified_systems | {row["system_id"] for row in passed + pending}
     c_valid = {
         "value": len(results),
         "lower": len(results),
         "upper": maximum_results,
         "denominator": c_valid_denominator,
         "rate_bounds": [
-            _rate(len(results), c_valid_denominator),
-            _rate(maximum_results, c_valid_denominator),
+            _rate(len(identified_systems), c_valid_denominator),
+            _rate(len(possible_systems), c_valid_denominator)
+            if maximum_results is not None
+            else None,
         ],
         "resolved": complete,
     }
@@ -749,6 +782,30 @@ def summarize(rows, closed, attempts, gaps, costs):
         "final_rate": outcomes["final_rate"],
         "resolved": closed and outcomes["pending"] == 0,
     }
+    resource_closed = (
+        closed
+        and not gaps
+        and all(
+            (row.get("scheduler_state") or str(row.get("state") or "UNKNOWN").strip().upper())
+            not in _OPEN_ACCOUNTING_STATES
+            for row in rows
+        )
+    )
+    per_result = {}
+    for metric in (
+        "dft_core_hours",
+        "mlip_cpu_hours",
+        "gpu_hours",
+        "transfer_s",
+        "queue_s",
+        "human_s",
+    ):
+        if metric == "queue_s":
+            lower, upper = queue_bounds
+            upper = upper if resource_closed else None
+        else:
+            lower, upper = _cost_bounds(rows, metric, resource_closed)
+        per_result[metric] = [_rate(lower, maximum_results), _rate(upper, len(results))]
     return {
         "attempts": len(rows),
         "systems": len(attempts),
@@ -761,12 +818,15 @@ def summarize(rows, closed, attempts, gaps, costs):
         "unique_valid": len(results),
         "unique_valid_bounds": [len(results), maximum_results],
         "accepted_without_result_id": unidentified,
+        "first_submission_evidence_missing": len(missing_first),
+        "systems_with_identified_valid_result": len(identified_systems),
         "systems_with_attempt_gaps": len(gaps),
         "retry_by_system": _outcomes(retries, closed),
         "dft_core_hours_per_valid_bounds": [
             _rate(_cost_bounds(rows, "dft_core_hours", False)[0], maximum_results),
             _rate(core, len(results)) if core is not None else None,
         ],
+        "cost_per_valid_result_bounds": per_result,
         "traceability": {
             "complete": len(traced),
             "total": len(results),
@@ -880,7 +940,7 @@ def _workflow_cost(spec, attempts, history):
             executions.extend(group)
             active |= any(
                 (r.get("scheduler_state") or str(r.get("state") or "").upper())
-                in (ACTIVE_STATES | {"SUBMISSION_UNCERTAIN"})
+                in _OPEN_ACCOUNTING_STATES
                 for r in group
             )
         accepted = [r for r in group if r["_scientific_decision"] is True]
@@ -940,6 +1000,9 @@ def _workflow_cost(spec, attempts, history):
             key: _cost_bounds(billed, key, complete)
             for key in ("dft_core_hours", "gpu_hours", "mlip_cpu_hours")
         },
+        "queue_s": _queue_bounds(billed, complete),
+        "human_s": _cost_bounds(billed, "human_s", complete),
+        "transfer_s": _cost_bounds(billed, "transfer_s", complete),
     }
     caps = spec.get("upper_bounds", {})
     if not isinstance(caps, dict) or caps.keys() - bounds.keys():
@@ -981,6 +1044,9 @@ def _workflow_cost(spec, attempts, history):
         gpu_hours_bounds=bounds["gpu_hours"],
         observed_mlip_cpu_hours=mlip_hours,
         mlip_cpu_hours_bounds=bounds["mlip_cpu_hours"],
+        queue_s_bounds=bounds["queue_s"],
+        human_s_bounds=bounds["human_s"],
+        transfer_s_bounds=bounds["transfer_s"],
         upper_bound_sources=caps_used,
         **(
             dict(
@@ -1043,6 +1109,19 @@ def _queue_episode_cost(row):
         queue_open_episodes=len(ongoing),
         queue_episodes=episodes,
     )
+
+
+def _queue_bounds(rows, complete):
+    observed = _stats(
+        [{"seconds": row.get("queue_observed_s", row.get("queue_s"))} for row in rows],
+        "seconds",
+    )
+    exact = (
+        complete
+        and not observed["unknown"]
+        and not any(row.get("queue_open_episodes") or row.get("open_wait_s") for row in rows)
+    )
+    return [observed["sum"] or 0, observed["sum"] if exact else None]
 
 
 def _stratum(rows, closed):
@@ -1214,15 +1293,7 @@ def evaluate_efficiency(tasks, options):
                 for k in ("queue_count", "queue_s")
             }
         )
-    observed_queue = _stats(
-        [{"seconds": r.get("queue_observed_s", r.get("queue_s"))} for r in rows],
-        "seconds",
-    )
-    exact_queue = (
-        closed
-        and not any(r.get("queue_open_episodes") or r.get("open_wait_s") for r in rows)
-        and all(r["queue_s"] is not None for r in queue_totals)
-    )
+    queue_bounds = _queue_bounds(rows, closed and not gaps)
     buckets = defaultdict(list)
     for r in rows:
         buckets[(r.get("phase", "unknown"), "retry" if r["attempt"] > 1 else "initial")].append(r)
@@ -1288,7 +1359,7 @@ def evaluate_efficiency(tasks, options):
             if "workflows" in options
             else {}
         ),
-        **summarize(rows, closed, queue, gaps, costs),
+        **summarize(rows, closed, queue, gaps, costs, queue_bounds),
         **(
             {"comparison_window": _comparison_window(rows, options["comparison_window"], closed)}
             if "comparison_window" in options
@@ -1305,10 +1376,7 @@ def evaluate_efficiency(tasks, options):
             for (phase, kind), g in buckets.items()
         ],
         "queue_per_system": {k: _stats(queue_totals, k) for k in ("queue_count", "queue_s")},
-        "queue_s_bounds": [
-            observed_queue["sum"] or 0,
-            observed_queue["sum"] if exact_queue else None,
-        ],
+        "queue_s_bounds": queue_bounds,
         "queue_history": [
             {"system_id": r["system_id"], "attempt": r["attempt"], "episodes": r["queue_episodes"]}
             for r in rows

@@ -17,6 +17,7 @@ from .result_cost import (
     _number,
     _outcomes,
     _stats,
+    check_distinct_allocations,
     observed_attempt,
 )
 
@@ -238,11 +239,13 @@ class HistoricalSnapshot:
         else:
             groups = list(self.groups(manifest, start, stop)) if limit else []
         changes = self.change_page(token, manifest, spec)
+        details = self.details(manifest, ids)
         return dict(
             manifest["summary"],
             groups=groups,
             snapshot_ref=token,
-            details=self.details(manifest, ids),
+            details=details,
+            report_boundary=_report_boundary(ids, details),
             **changes,
             **_observation_age(manifest["metadata"], spec),
             **(
@@ -312,6 +315,16 @@ def _detail_ids(spec):
     if not isinstance(ids, list) or any(type(jid) not in (str, int) for jid in ids):
         raise ValueError("invalid_historical_detail_ids")
     return list(dict.fromkeys(map(str, ids)))
+
+
+def _report_boundary(requested, details):
+    return dict(
+        scope="supplied historical archive",
+        summary_includes="cohort totals and selected groups",
+        details_requested=sorted(requested),
+        details_returned=len(details),
+        scientific_claim_release=False,
+    )
 
 
 def _group_totals(groups):
@@ -440,6 +453,18 @@ def history(spec):
             ):
                 raise ValueError("historical_snapshot_observation_reversed")
             if changes == [] and all(manifest["metadata"].get(k) == v for k, v in metadata.items()):
+                return saved.page(token, manifest, spec)
+            if changes == []:
+                updated = {**manifest["metadata"], **metadata}
+                _validate_observation_metadata(updated)
+                _observation_age(updated, spec)
+                summary = {
+                    **manifest["summary"],
+                    "snapshot_observed_s": updated.get("snapshot_observed_s"),
+                    "snapshot_error": updated.get("snapshot_error"),
+                }
+                manifest = dict(manifest, parent=token, metadata=updated, summary=summary)
+                token = saved._write(manifest)
                 return saved.page(token, manifest, spec)
             if not isinstance(changes, list):
                 raise ValueError("invalid_historical_snapshot_changes")
@@ -618,6 +643,16 @@ def _group_page(keys, limit, cursor, selection, indices):
     return keys[start:stop], f"{digest}:{stop}" if stop < len(keys) else None
 
 
+def _validate_observation_metadata(spec):
+    observed = spec.get("snapshot_observed_s")
+    if observed is not None and (not _number(observed) or observed < 0):
+        raise ValueError("invalid_historical_snapshot_time")
+    error = spec.get("snapshot_error")
+    if error is not None and not isinstance(error, str):
+        raise ValueError("invalid_historical_snapshot_error")
+    return observed, error
+
+
 def _historical_report(spec):
     inputs = _index(spec["inputs"], "rel")
     receipts = _index(spec["receipts"], "job_id")
@@ -649,15 +684,11 @@ def _historical_report(spec):
             remote_root = prefix
         elif remote_root != prefix:
             raise ValueError("historical_job_directory_mismatch")
-    snapshot_observed = spec.get("snapshot_observed_s")
-    if snapshot_observed is not None and (not _number(snapshot_observed) or snapshot_observed < 0):
-        raise ValueError("invalid_historical_snapshot_time")
-    snapshot_error = spec.get("snapshot_error")
-    if snapshot_error is not None and not isinstance(snapshot_error, str):
-        raise ValueError("invalid_historical_snapshot_error")
+    snapshot_observed, snapshot_error = _validate_observation_metadata(spec)
     jobs = []
     details = {}
     excluded = 0
+    chargeable = []
     requested = set(_detail_ids(spec))
     if not requested <= receipts.keys():
         raise ValueError("unknown_historical_job")
@@ -694,6 +725,10 @@ def _historical_report(spec):
                     scheduler_receipt=allocation,
                 )
             )
+            if row.get("_verified_allocation_epoch") is not None and row.get("target"):
+                chargeable.append(
+                    {key: row[key] for key in ("job_id", "target", "_verified_allocation_epoch")}
+                )
         allocation_state = row.get("scheduler_state")
         key = labels[rel]
         if hardware_pos is not None and row.get("hardware"):
@@ -716,6 +751,7 @@ def _historical_report(spec):
             )
         jobs.append(job)
 
+    check_distinct_allocations(chargeable)
     keys = sorted({row["group"] for row in jobs}) if group_by else []
     selected, next_cursor = _group_page(
         keys,
@@ -751,13 +787,19 @@ def _historical_report(spec):
         **_observation_age(spec, spec),
         scientific_acceptance=science,
         causal_savings=None,
-        report_boundary=dict(
-            scope="supplied historical archive",
-            summary_includes="cohort totals and selected groups",
-            details_requested=sorted(requested),
-            details_returned=len(details),
-            scientific_claim_release=False,
+        evidence_coverage=dict(
+            submitted_receipts=len(jobs),
+            scheduler_snapshots=sum(
+                1 for jid in snapshots if receipts[jid]["workdir"] not in references
+            ),
+            allocation_receipts=sum(
+                1 for jid in allocations if receipts[jid]["workdir"] not in references
+            ),
+            final_core_hour_receipts=summary["dft_core_hours"]["n"],
+            final_gpu_hour_receipts=summary["gpu_hours"]["n"],
+            resolved_scientific_reviews=decisions.get("accepted", 0) + decisions.get("rejected", 0),
         ),
+        report_boundary=_report_boundary(requested, details),
         unit="CPU h",
         comparison_coverage="no_matched_arms_in_submission_receipts",
         details=details,

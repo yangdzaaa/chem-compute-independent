@@ -35,6 +35,15 @@ def test_accounting_observations_stdio(tmp_path):
         assert result["costs"]["dft_core_hours"]["sum"] == 2
         evidence = result["focused_attempts"]["static"]["accounting_sources"][0]
         assert evidence["accounting_source_ref"] == "accounting-20"
+        job["accounting_observations"].append(
+            dict(
+                latest,
+                source_ref="accounting-20-duplicate",
+                steps=[{"JobId": "12_3.batch", "AllocCPUS": 999}],
+            )
+        )
+        assert call_mcp_tool(process, tool, request, 19)["efficiency"] == result
+        job["accounting_observations"].pop()
         job["accounting_observations"].append(dict(latest, ElapsedRaw=3600))
         assert (
             call_mcp_tool(process, tool, request, 4)["reason"]
@@ -233,6 +242,185 @@ def test_same_window_three_arm_comparison():
         matrix(tasks=rows, efficiency=options)["reason"]
         == "comparison_origin_shared_across_parents"
     )
+
+
+def test_stratified_pair_estimate_and_rotation_holdout_stdio(tmp_path):
+    tool = "chem_compute_campaign_evidence_matrix"
+    args = skill_example("chem-real-compute-orchestration", tool, case="paired-sampled-cost")
+    plan = args["paired"]
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+            "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process, "chem_compute_list_tools", dict(server="compute", tool=tool, detail="full"), 2
+        )
+        assert (
+            schema["tools"][0]["inputSchema"]["properties"]["paired"]["properties"]["per_stratum"][
+                "minimum"
+            ]
+            == 1
+        )
+        draw = call_mcp_tool(process, tool, args, 3)["paired"]["design"]
+        assert sorted(row["inclusion_probability"] for row in draw) == [0.5, 1]
+        plan["runs"] = [
+            dict(
+                row,
+                arm=arm,
+                accepted=True,
+                result_id=row["pair_id"],
+                hardware="cpu0",
+                dft_core_hours=hours,
+            )
+            for row in draw
+            for arm, hours in (
+                ("A", 10),
+                ("B", 12 if row["facet"] == "111" else 18),
+            )
+        ]
+        result = call_mcp_tool(process, tool, args, 4)
+        aggregate = next(
+            row
+            for row in result["paired"]["comparisons"]
+            if row["metal"] is None and row["arm"] == "B"
+        )
+        stat = aggregate["metrics"]["dft_core_hours"]
+        assert stat["delta"] == 5
+        assert stat["finite_roster"] == dict(
+            population=3, observed_pairs=2, delta=4, standard_error=None
+        )
+        assert aggregate["decision"] == "insufficient_evidence"
+        assert result["paired"]["causal_savings"] is None
+
+        plan["origins"].append(
+            dict(
+                plan["origins"][0],
+                pair_id="leak",
+                parent_id="independent",
+                initial_hash="sha4",
+                metal="Ag",
+            )
+        )
+        blocked = call_mcp_tool(process, tool, args, 5)
+        assert blocked["status"] == "BLOCK" and blocked["reason"] == "parent_or_geometry_leakage"
+        plan["origins"].pop()
+        assert call_mcp_tool(process, tool, args, 6)["paired"] == result["paired"]
+        selected = {row["pair_id"] for row in draw}
+        shared = [row for row in plan["origins"] if row["pair_id"] in selected]
+        for row in shared + plan["runs"]:
+            row["rotation_group"] = "within-holdout"
+        merged = call_mcp_tool(process, tool, args, 7)["paired"]
+        aggregate = next(
+            row for row in merged["comparisons"] if row["metal"] is None and row["arm"] == "B"
+        )
+        stat = aggregate["metrics"]["dft_core_hours"]
+        assert stat["parents"] == 1 and stat["parent_mean_t95"] is None
+        plan["runs"].pop()
+        missing = call_mcp_tool(process, tool, args, 8)["paired"]
+        aggregate = next(
+            row for row in missing["comparisons"] if row["metal"] is None and row["arm"] == "B"
+        )
+        assert aggregate["metrics"]["dft_core_hours"]["finite_roster"]["delta"] is None
+
+        plan["per_stratum"] = 2
+        plan["runs"] = []
+        plan["origins"].extend(
+            dict(
+                plan["origins"][0], pair_id=f"extra-{i}", parent_id=f"p{i}", initial_hash=f"sha{i}"
+            )
+            for i in (5, 6)
+        )
+        draw = call_mcp_tool(process, tool, args, 9)["paired"]["design"]
+        assert sorted(row["inclusion_probability"] for row in draw) == [0.5, 0.5, 1]
+        deltas = iter((2, 6))
+        for row in draw:
+            delta = next(deltas) if row["facet"] == "111" else 10
+            for arm, hours in (("A", 10), ("B", 10 + delta)):
+                plan["runs"].append(
+                    dict(
+                        row,
+                        arm=arm,
+                        accepted=True,
+                        result_id=row["pair_id"],
+                        hardware="cpu0",
+                        dft_core_hours=hours,
+                    )
+                )
+        estimated = call_mcp_tool(process, tool, args, 10)["paired"]
+        aggregate = next(
+            row for row in estimated["comparisons"] if row["metal"] is None and row["arm"] == "B"
+        )
+        roster = aggregate["metrics"]["dft_core_hours"]["finite_roster"]
+        assert roster == dict(
+            population=5, observed_pairs=3, delta=26 / 5, standard_error=32**0.5 / 5
+        )
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+def test_first_attempt_missing_and_unique_results_are_distinct_from_system_coverage():
+    from test_bridge_replay import matrix
+
+    rows = [
+        dict(
+            system_id="gap",
+            attempt=2,
+            state="COMPLETED",
+            submitted=True,
+            accepted=True,
+            result_id="one",
+            dft_core_hours=4,
+        ),
+        dict(
+            system_id="multiple",
+            attempt=1,
+            state="COMPLETED",
+            submitted=True,
+            accepted=True,
+            result_id="two",
+            dft_core_hours=2,
+        ),
+        dict(
+            system_id="multiple",
+            attempt=2,
+            state="COMPLETED",
+            submitted=True,
+            accepted=True,
+            result_id="three",
+            dft_core_hours=1,
+        ),
+    ]
+    report = matrix(tasks=rows, efficiency={"closed": True})["efficiency"]
+    assert report["P_first"]["bounds"] == [0.5, 1]
+    assert report["P_first"]["final_rate"] is None
+    assert report["first_submission_evidence_missing"] == 1
+    assert report["C_valid"]["value"] == 3
+    assert report["C_valid"]["rate_bounds"] == [1, None]
+    assert report["cost_per_valid_result_bounds"]["dft_core_hours"] == [None, None]
+    rows[0]["attempt"] = 1
+    complete = matrix(tasks=rows, efficiency={"closed": True})["efficiency"]
+    assert complete["C_valid"]["rate_bounds"] == [1, 1]
+    assert complete["cost_per_valid_result_bounds"]["dft_core_hours"] == [7 / 3, 7 / 3]
+    assert complete["cost_per_valid_result_bounds"]["gpu_hours"][1] is None
+
+    pending = rows[-1]
+    pending.pop("accepted")
+    pending.pop("result_id")
+    pending["state"] = "SUBMISSION_UNCERTAIN"
+    partial = matrix(tasks=rows, efficiency={"closed": True})["efficiency"]
+    assert partial["cost_per_valid_result_bounds"]["dft_core_hours"] == [7 / 3, None]
+    pending["state"] = "COMPLETED"
+    awaiting_review = matrix(tasks=rows, efficiency={"closed": True})["efficiency"]
+    assert awaiting_review["cost_per_valid_result_bounds"]["dft_core_hours"] == [7 / 3, 7 / 2]
+    assert awaiting_review["dft_core_hours_per_valid"] is None
 
 
 def test_cross_stage_retry_and_reuse():
@@ -1019,6 +1207,8 @@ def test_efficiency_delivery_and_queue_reference_values():
     assert report["observations"]["human_interventions"]["sum"] == 2
     assert report["observations"]["queue_cancelled_episodes"]["sum"] == 1
     assert report["queue_s_bounds"] == [15, 15]
+    assert workflow["queue_s_bounds"] == [15, 15]
+    assert report["cost_per_valid_result_bounds"]["queue_s"] == [7.5, 7.5]
     assert workflow["elapsed_s_bounds"] == [28, 28]
     assert workflow["dft_core_hours_bounds"] == [4, 4]
     assert workflow["mlip_cpu_hours_bounds"] == [1, 1]
