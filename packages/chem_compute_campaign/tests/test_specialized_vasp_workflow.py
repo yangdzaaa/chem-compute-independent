@@ -1059,3 +1059,116 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
     finally:
         process.kill()
         process.wait()
+
+
+def test_phonon_force_series_stdio(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="phonon_force_series")
+    args = example["arguments"]
+    args["workdir"] = str(tmp_path)
+    spec = args["phonon_force_series"]
+    inputs = inputs_for(tmp_path, "phonon")
+    spec["modeling_request"]["source_structure"] = inputs["modeling_request"]["source_structure"]
+    entries = build_specialized_series("phonon", spec["modeling_request"], inputs["analysis_parameters"])
+    large_matrix = [[2, 0, 0], [0, 1, 0], [0, 0, 1]]
+    large_entries = build_specialized_series(
+        "phonon", dict(spec["modeling_request"], supercell_matrix=large_matrix), inputs["analysis_parameters"],
+    )
+
+    def write_displacements(folder, series, kmesh):
+        forces = []
+        for entry in series:
+            directory = folder / entry["key"]
+            write_outputs(directory, entry)
+            natoms = len(entry["structure"]["species"])
+            (directory / "INCAR").write_text("NSW=0;IBRION=-1;ENCUT=400\n")
+            (directory / "KPOINTS").write_text(f"Gamma\n0\nGamma\n{kmesh}\n0 0 0\n")
+            (directory / "POTCAR").write_text("fixture potential")
+            xml = directory / "vasprun.xml"
+            candidate = entry["metadata"]["candidate"]["metadata"]
+            direction = np.asarray(candidate["displacement_cartesian_angstrom"])
+            rows = np.tile(direction / (natoms - 1), (natoms, 1))
+            rows[candidate["displaced_atom_index"]] = -direction
+            forces.append(rows.tolist())
+            force_tags = "".join("<v>" + " ".join(map(str, row)) + "</v>" for row in rows)
+            xml.write_text(xml.read_text()
+                           .replace('divisions" type="int">1 1 1', f'divisions" type="int">{kmesh}')
+                           .replace("</parameters>", '<i name="ENCUT">400</i></parameters>')
+                           .replace("</atominfo>", f'<array name="atomtypes"><set><rc><c>{natoms}</c><c>Si</c>'
+                                    '<c>28</c><c>4</c><c>PAW_PBE Si</c></rc></set></array></atominfo>')
+                           .replace("<v>0.4 0.5 0.6</v>" * natoms, force_tags))
+        return forces
+
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"), "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    })
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schemas = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tools": ["vasp_task_family_check", "vasp_modeling_phonon_analyze"], "detail": "full",
+        })
+        assert "phonon_force_series" in schemas["tools"][0]["inputSchema"]["properties"]
+
+        def read():
+            response = call_mcp_tool(process, "chem_compute_call_tool", example)
+            assert response["call_status"] == "ok", response
+            return response["result"]
+
+        planned = read()
+        assert [row["key"] for row in planned["points"]] == [row["key"] for row in entries]
+        args["mode"] = "acceptance"
+        forces = write_displacements(tmp_path, entries, "2 1 1")
+        last = tmp_path / entries[-1]["key"] / "vasprun.xml"
+        complete = last.read_bytes()
+        last.unlink()
+        missing = read()
+        assert missing["retry_points"] == [entries[-1]["key"]]
+        last.write_bytes(complete)
+        recovered = read()
+        assert recovered["status"] == "ok", recovered
+        assert recovered["reused_points"] == [entry["key"] for entry in entries[:-1]]
+        spec["mesh"] = [2, 2, 2]
+        remeshed = read()
+        assert remeshed["reused_points"] == [entry["key"] for entry in entries]
+        assert sum(remeshed["analysis"]["weights"]) == 8
+        reference = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "vasp", "tool": "vasp_modeling_phonon_analyze", "arguments": {
+                **spec["modeling_request"], **{k: v for k, v in spec.items() if k != "modeling_request"},
+                "forces": forces,
+            },
+        })
+        assert reference["call_status"] == "ok", reference
+        assert remeshed["analysis"]["frequencies_cm1"] == reference["result"]["frequencies_cm1"]
+        last.write_bytes(complete.replace(b">400</i>", b">500</i>"))
+        assert read()["retry_points"] == [entries[-1]["key"]]
+        last.write_bytes(complete)
+        assert read()["analysis"] == remeshed["analysis"]
+        spec["convergence"] = {
+            "free_energy_tolerance_kj_per_mol": 1e3, "electronic_spacing_tolerance_inv_angstrom": 1e-6,
+            "points": [{"id": "denser-mesh", "mesh": [3, 3, 3]},
+                       {"id": "larger-supercell", "supercell_matrix": large_matrix, "directory": "larger"},
+                       {"id": "mixed", "supercell_matrix": large_matrix, "mesh": [3, 3, 3], "directory": "larger"}],
+        }
+        compared = read()["convergence"]["points"]
+        assert compared["denser-mesh"]["within_pair_tolerance"]
+        assert compared["larger-supercell"]["retry_points"] == [row["key"] for row in large_entries]
+        assert compared["mixed"]["blockers"] == ["phonon_convergence_requires_one_changed_axis"]
+        spec["convergence"]["points"].pop()
+        write_displacements(tmp_path / "larger", large_entries, "1 1 1")
+        reviewed = read()["convergence"]["points"]["larger-supercell"]
+        assert reviewed["within_pair_tolerance"], reviewed
+        assert reviewed["electronic_spacing_difference_inv_angstrom"] == pytest.approx([0, 0, 0])
+        write_displacements(tmp_path / "larger", large_entries, "2 1 1")
+        assert read()["convergence"]["points"]["larger-supercell"]["blockers"] == [
+            "phonon_convergence_electronic_sampling_not_comparable",
+        ]
+    finally:
+        process.kill()
+        process.wait()

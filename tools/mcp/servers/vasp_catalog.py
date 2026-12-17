@@ -30,6 +30,32 @@ def _magnetic_axis_review_schema() -> JsonDict:
     }
 
 
+def _surface_phase_schema() -> JsonDict:
+    refs = {name: {"type": "string", "minLength": 1}
+            for name in ("reference_ref", "method_ref", "solvent_ref", "surface_ref")}
+    point = {"potential_v": {"type": "number"}, "ph": {"type": "number"}}
+    scale = {"enum": ["SHE", "RHE"]}
+    temperature = {"type": "number", "exclusiveMinimum": 0}
+    bounds = {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}
+    baseline = {**refs, **point, "potential_scale": scale, "temperature_k": temperature}
+    phase = {
+        **refs, "temperature_k": temperature, "id": {"type": "string", "minLength": 1},
+        "source_ref": {"type": "string", "minLength": 1}, "energy_model": {"const": "fixed_charge_che"},
+        "reference_surface_free_energy_ev": {"type": "number"},
+        "exposed_area_angstrom2": {"type": "number", "exclusiveMinimum": 0},
+        "electrons_consumed": {"type": "integer"}, "protons_consumed": {"type": "integer"},
+    }
+    return object_schema({
+        "baseline": object_schema(baseline, required=list(baseline)),
+        "potential_scale": scale, "potential_bounds_v": bounds, "ph_bounds": bounds,
+        "tie_tolerance_ev_per_angstrom2": {"type": "number", "minimum": 0},
+        "phases": {"type": "array", "minItems": 2, "maxItems": 32,
+                   "items": object_schema(phase, required=list(phase))},
+        "conditions": {"type": "array", "maxItems": 128, "items": object_schema(point, required=list(point))},
+    }, required=["baseline", "potential_scale", "potential_bounds_v", "ph_bounds",
+                 "tie_tolerance_ev_per_angstrom2", "phases"])
+
+
 def vasp_submit_chain_schema_properties(_handlers: dict[str, Any]) -> JsonDict:
     return {
         **adsorption_policy_schema_properties(),
@@ -284,6 +310,19 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "retain": {"type": "boolean", "description": "Save one page in the private evidence root and return a page_ref. Up to 500 entries, offset zero."},
                             "page_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$",
                                          "description": "Poll a saved page without resending entries. Reuse the original parser options."},
+                            "edit_entries": {
+                                "type": "object", "minProperties": 1, "additionalProperties": False,
+                                "description": "With page_ref, remove existing IDs and add or replace paths. Unchanged IDs keep their observations.",
+                                "properties": {
+                                    "remove_ids": {"type": "array", "minItems": 1, "maxItems": 500, "uniqueItems": True,
+                                                   "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+                                    "upsert_entries": {"type": "array", "minItems": 1, "maxItems": 500,
+                                                       "items": object_schema({
+                                                           "id": {"type": "string", "minLength": 1, "maxLength": 256},
+                                                           "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                                       }, required=["id", "path"])},
+                                },
+                            },
                         },
                     },
                     "backend": {"type": "string"},
@@ -431,6 +470,39 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "description": "Reviewed INCAR tag values. Compare the plan to collected INCAR in preflight and to executed OUTCAR echoes in acceptance.",
                     },
                     "compare_magnetic_axes": _magnetic_axis_review_schema(),
+                    "surface_phase_diagram": {
+                        **_surface_phase_schema(),
+                        "description": "Compare declared fixed-charge CHE surface free energies with one reviewed reference and normalization. Return stable boundary segments and minima.",
+                    },
+                    "phonon_force_series": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Replay generated local static VASP displacements and analyze collected forces with phonopy.",
+                        "required": ["modeling_request", "mesh", "temperatures_k", "imaginary_frequency_tolerance_cm1"],
+                        "properties": {
+                            "modeling_request": {"type": "object",
+                                                 "description": "vasp_modeling_phonon_displacements arguments."},
+                            "mesh": {"type": "array", "minItems": 3, "maxItems": 3,
+                                     "items": {"type": "integer", "minimum": 1, "maximum": 128}},
+                            "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                                               "items": {"type": "number", "minimum": 0}},
+                            "imaginary_frequency_tolerance_cm1": {"type": "number", "exclusiveMinimum": 0},
+                            "convergence": object_schema({
+                                "free_energy_tolerance_kj_per_mol": {"type": "number", "exclusiveMinimum": 0},
+                                "electronic_spacing_tolerance_inv_angstrom": {"type": "number", "minimum": 0},
+                                "points": {"type": "array", "minItems": 1, "maxItems": 6,
+                                           "items": object_schema({
+                                               "id": {"type": "string", "minLength": 1},
+                                               "directory": {"type": "string", "minLength": 1},
+                                               "supercell_matrix": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                                    "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                                              "items": {"type": "integer"}}},
+                                               "mesh": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                        "items": {"type": "integer", "minimum": 1, "maximum": 128}},
+                                           }, required=["id"])},
+                            }, required=["free_energy_tolerance_kj_per_mol",
+                                         "electronic_spacing_tolerance_inv_angstrom", "points"]),
+                        },
+                    },
                     "charge_scan": {
                         "type": "object", "additionalProperties": False,
                         "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",
@@ -466,7 +538,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             },
                             "finite_size_evidence": {
                                 "type": "object", "additionalProperties": False,
-                                "description": "Bind a finite-size correction model to every charge state. The dielectric tensor and supercell lengths are evidence metadata.",
+                                "description": "Bind the finite-size correction model, dielectric response and observed supercell lengths to the charge series.",
                                 "properties": {
                                     "correction_model": {"type": "string", "minLength": 1},
                                     "source_ref": {"type": "string", "minLength": 1},
@@ -475,16 +547,35 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                                                                    "items": {"type": "number"}}},
                                     "cell_lengths_angstrom": {"type": "array", "minItems": 3, "maxItems": 3,
                                                               "items": {"type": "number", "exclusiveMinimum": 0}},
+                                    "potential_alignment": {
+                                        "type": "object", "additionalProperties": False,
+                                        "description": "Check an already listed q times delta_v_ev term for every charged state. Does not add a correction.",
+                                        "required": ["reference_ref", "tolerance_ev", "states"],
+                                        "properties": {
+                                            "reference_ref": {"type": "string", "minLength": 1},
+                                            "tolerance_ev": {"type": "number", "minimum": 0},
+                                            "states": {"type": "object", "minProperties": 1, "additionalProperties": {
+                                                "type": "object", "additionalProperties": False,
+                                                "required": ["delta_v_ev", "correction_term_index", "source_ref"],
+                                                "properties": {
+                                                    "delta_v_ev": {"type": "number"},
+                                                    "correction_term_index": {"type": "integer", "minimum": 0},
+                                                    "source_ref": {"type": "string", "minLength": 1},
+                                                },
+                                            }},
+                                        },
+                                    },
                                 },
                                 "required": ["correction_model", "source_ref", "dielectric_tensor",
                                              "cell_lengths_angstrom"],
                             },
                             "phase_constraints": {
                                 "type": "array", "minItems": 1, "maxItems": 128,
-                                "description": "Each competing phase requires sum(coefficients * chemical potentials) <= upper_ev.",
+                                "description": "Constrain sum(coefficients * chemical potentials) <= upper_ev, or require equality using relation=equal for host equilibrium.",
                                 "items": {"type":"object","additionalProperties":False,
                                           "properties":{"coefficients":{"type":"object","additionalProperties":{"type":"number"}},
-                                                        "upper_ev":{"type":"number"}, "reference":{"type":"string","minLength":1}},
+                                                        "upper_ev":{"type":"number"}, "reference":{"type":"string","minLength":1},
+                                                        "relation":{"enum":["at_most","equal"]}},
                                           "required":["coefficients","upper_ev","reference"]},
                             },
                             "chemical_bounds_ev": {"type": "object", "additionalProperties": {
@@ -1306,7 +1397,7 @@ def output_tools(_handlers) -> list[ToolSpec]:
                     },
                     "phono3py": {
                         "type": "object", "additionalProperties": False,
-                        "description": "Read a phono3py HDF5 thermal-conductivity result. The caller must declare the W/m/K unit and may bind the temperature and mesh grids.",
+                        "description": "Review aggregate phono3py HDF5 conductivity in W/m/K. Select observed temperatures, solver datasets and a Cartesian direction. Optionally bind the mesh, smearing and companion primitive cell.",
                         "required": ["kappa_file", "thermal_conductivity_unit"],
                         "properties": {
                             "kappa_file": {"type": "string", "minLength": 1},
@@ -1314,7 +1405,39 @@ def output_tools(_handlers) -> list[ToolSpec]:
                             "expected_mesh": {"type": "array", "minItems": 3, "maxItems": 3,
                                               "items": {"type": "integer", "minimum": 1}},
                             "expected_temperature_k": {"type": "array", "minItems": 1, "maxItems": 128,
-                                                       "items": {"type": "number", "exclusiveMinimum": 0}},
+                                                       "items": {"type": "number", "minimum": 0}},
+                            "select_temperature_k": {
+                                "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                                "items": {"type": "number", "minimum": 0},
+                            },
+                            "solver": {"enum": ["lbte", "rta"]},
+                            "cartesian_direction": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                    "items": {"type": "number"}},
+                            "expected_sigma_thz": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                            "expected_sigma_cutoff_width": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                            "harmonic_mesh": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Review harmonic mesh.yaml on the bound primitive lattice. Tolerances are caller-specified.",
+                                "required": ["source_sha256", "soft_mode_threshold_thz", "lattice_tolerance_angstrom"],
+                                "properties": {
+                                    "source_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
+                                    "soft_mode_threshold_thz": {"type": "number", "minimum": 0},
+                                    "maximum_frequency_thz": {"type": "number", "exclusiveMinimum": 0},
+                                    "lattice_tolerance_angstrom": {"type": "number", "minimum": 0},
+                                },
+                            },
+                            "primitive_cell": {
+                                "type": "object", "additionalProperties": False,
+                                "required": ["phono3py_yaml", "kappa_sha256", "yaml_sha256",
+                                             "volume_angstrom3", "volume_tolerance_angstrom3"],
+                                "properties": {
+                                    "phono3py_yaml": {"type": "string", "minLength": 1},
+                                    "kappa_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
+                                    "yaml_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
+                                    "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
+                                    "volume_tolerance_angstrom3": {"type": "number", "minimum": 0},
+                                },
+                            },
                         },
                     },
                     "frequency_outcar": {

@@ -591,6 +591,7 @@ def test_retained_observation_pages_stdio(tmp_path, record_property):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="retained_progress_page")
+    edit_example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_outcar_summary", case="edit_retained_progress_page")
     evidence = tmp_path / "evidence"
     fixture = tmp_path / "runs"
     shards = []
@@ -612,7 +613,8 @@ def test_retained_observation_pages_stdio(tmp_path, record_property):
         discovery = call_mcp_tool(process, "chem_compute_list_tools", {
             "server": "vasp", "tool": example["tool"], "detail": "full",
         })
-        assert "page_ref" in discovery["tools"][0]["inputSchema"]["properties"]["observation_page"]["properties"]
+        props = discovery["tools"][0]["inputSchema"]["properties"]["observation_page"]["properties"]
+        assert {"page_ref", "edit_entries"} <= props.keys()
         return process
 
     def call(process, **kwargs):
@@ -675,6 +677,38 @@ def test_retained_observation_pages_stdio(tmp_path, record_property):
         assert changed[7]["changes"][0]["blockers"] == ["incremental_source_missing"]
         assert all(not row["checkpoint_bytes_read"] for index, row in enumerate(changed) if index != 0)
         assert changed[0]["page_ref"] != references[0]
+        extra = fixture / "new" / "OUTCAR"
+        extra.parent.mkdir()
+        extra.write_text("free energy TOTEN = -3 eV\n")
+        patch = edit_example["arguments"]["observation_page"]["edit_entries"]
+        patch["remove_ids"] = ["0"]
+        patch["upsert_entries"] = [{"id": "new", "path": str(extra)}]
+        patched, request_bytes, response_bytes = call(process, page_ref=references[3], edit_entries=patch)
+        record_property("retained_edit_request_bytes", request_bytes)
+        record_property("retained_edit_reply_bytes", response_bytes)
+        record_property("retained_edit_source_bytes", patched["source_bytes_read"])
+        assert request_bytes < 1_000
+        assert [row["id"] for row in patched["changes"]] == ["new"]
+        assert patched["changes"][0]["total_energy_ev"] == -3
+        assert patched["unchanged_count"] == 499
+        assert patched["checkpoint_bytes_read"] == 0
+        assert extra.stat().st_size <= patched["source_bytes_read"] <= 2 * extra.stat().st_size
+        full_manifest = [
+            {**item, "if_observation_version": row["observation_version"]}
+            for item, row in zip(shards[3][1:], cold[3]["changes"][1:], strict=True)
+        ] + patch["upsert_entries"]
+        inline, inline_bytes, _ = call(process, entries=full_manifest)
+        record_property("inline_edit_request_bytes", inline_bytes)
+        record_property("inline_edit_checkpoint_bytes", inline["checkpoint_bytes_read"])
+        assert inline_bytes > 100 * request_bytes
+        assert inline["checkpoint_bytes_read"] > 0
+        assert inline["changes"][0]["observation_version"] == patched["changes"][0]["observation_version"]
+        assert inline["changes"][0]["total_energy_ev"] == patched["changes"][0]["total_energy_ev"]
+        assert call(process, page_ref=references[3])[0]["unchanged_count"] == 500
+        assert call(process, page_ref=patched["page_ref"])[0]["unchanged_count"] == 500
+        assert call(process, page_ref=patched["page_ref"], edit_entries=patch)[0]["blockers"] == [
+            "observation_page_invalid_edits",
+        ]
         bad_ref = references[4]
         (evidence / "vasp-outcar-pages-v1" / bad_ref).write_bytes(b"broken")
         assert call(process, page_ref=bad_ref)[0]["blockers"] == ["observation_page_corrupt_ref"]
