@@ -13,7 +13,7 @@ from pydantic import Field, model_validator
 from scipy.constants import Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
-from .open_kinetics import OpenNetworkContext
+from .open_kinetics import Amount, OpenNetworkContext
 
 
 class Conditions(Input):
@@ -239,10 +239,36 @@ def condition(data):
     )
 
 
+class ReservoirActivities(Input):
+    activities: dict[Name, Amount] = Field(min_length=1, max_length=128)
+    evidence: Name
+
+
+def validate_reservoir_targets(network, controls):
+    protected = {network.che.electron, network.che.proton} if network.che else set()
+    for control in controls:
+        if control is None:
+            continue
+        for name in control.activities:
+            if name not in network.species or network.species[name].sites or name in protected:
+                raise ValueError(f"activity_override_requires_non_CHE_reservoir:{name}")
+
+
+def with_reservoir_activities(document, control):
+    species = document["species"].copy()
+    for name, activity in control.activities.items():
+        species[name] = dict(
+            species[name], activity=activity, pressure_bar=None,
+            standard_pressure_bar=None, ideal_solution=None,
+        )
+    return dict(document, species=species)
+
+
 class PotentialStage(Input):
     duration_s: float = Field(gt=0)
-    potential_v: float
+    potential_v: float | None = None
     ph: float | None = None
+    reservoir: ReservoirActivities | None = None
     sample_times_s: list[Annotated[float, Field(ge=0)]] = Field(
         default_factory=list, max_length=100
     )
@@ -267,36 +293,56 @@ class ProtocolNetwork(OpenNetworkContext):
 
     @model_validator(mode="after")
     def check_convention(self):
-        if (self.che is None) == (self.potential_response is None):
+        stages = self.potential_protocol.stages
+        if self.che is not None and self.potential_response is not None:
             raise ValueError("potential_protocol_requires_one_electrochemical_convention")
+        if self.che is None and any(stage.ph is not None for stage in stages):
+            raise ValueError("potential_protocol_ph_requires_CHE")
+        if not (self.che or self.potential_response):
+            if any(stage.potential_v is not None for stage in stages):
+                raise ValueError("potential_protocol_requires_one_electrochemical_convention")
+            if all(stage.reservoir is None for stage in stages):
+                raise ValueError("protocol_requires_electrochemical_or_reservoir_conditions")
+        validate_reservoir_targets(self, (stage.reservoir for stage in stages))
         return self
 
 
 def potential_protocol(data, solve):
-    """Apply piecewise constant CHE or tabulated potentials with a continuous state."""
+    """Apply piecewise constant electrochemical or reservoir inputs with continuous state."""
     cfg = ProtocolNetwork.model_validate(data)
     protocol = cfg.potential_protocol
     request = cfg.model_dump(
         exclude={"che", "potential_response", "potential_protocol"}, exclude_none=True
     )
-    convention = "che" if cfg.che else "potential_response"
-    conditions = (cfg.che or cfg.potential_response).model_dump(exclude_none=True)
+    convention = "che" if cfg.che else "potential_response" if cfg.potential_response else None
+    condition_model = cfg.che or cfg.potential_response
+    conditions = condition_model.model_dump(exclude_none=True) if condition_model else {}
     stages = []
     elapsed = 0.0
     for i, stage in enumerate(protocol.stages):
         end = elapsed + stage.duration_s
         if not math.isfinite(end) or end <= elapsed:
             raise ValueError(f"potential_protocol_duration_out_of_range:{i}")
-        local = dict(conditions, potential_v=stage.potential_v)
+        local = conditions.copy()
+        if stage.potential_v is not None:
+            local["potential_v"] = stage.potential_v
         if stage.ph is not None:
-            if convention != "che":
-                raise ValueError("potential_protocol_ph_requires_CHE")
             local["ph"] = stage.ph
-        binding = condition if convention == "che" else potential_response
+        document = (
+            with_reservoir_activities(request, stage.reservoir)
+            if stage.reservoir is not None
+            else request.copy()
+        )
+        evidence = {}
         try:
-            document, evidence = binding(dict(request, **{convention: local}))
+            if convention:
+                binding = condition if convention == "che" else potential_response
+                document, electrochemical = binding(dict(document, **{convention: local}))
+                evidence[convention] = electrochemical
         except (ValueError, ArithmeticError, KeyError) as exc:
             raise ValueError(f"potential_protocol_condition_failed:{i}:{exc}") from exc
+        if stage.reservoir is not None:
+            evidence["reservoir"] = stage.reservoir.model_dump()
         stages.append((document, evidence, elapsed, end))
         elapsed = end
 
@@ -322,7 +368,7 @@ def potential_protocol(data, solve):
                 name: dict(row, initial_activity=result["film_boundary"][name]["activity"])
                 for name, row in film.items()
             }
-        receipts.append(dict(start_s=start, end_s=end, **{convention: evidence}, prediction=result))
+        receipts.append(dict(start_s=start, end_s=end, **evidence, prediction=result))
     return dict(
         type="open_potential_protocol",
         kind="prediction",

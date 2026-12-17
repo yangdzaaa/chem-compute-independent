@@ -1,6 +1,8 @@
 """Closed, one-site isomerization networks from project_free_energy receipts."""
 
 import math
+from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
 from typing import Annotated, Literal
 
 import numpy as np
@@ -64,6 +66,8 @@ class Observation(Input):
     method_profile: Name
     site: Name
     species_names: list[Name]
+    source_version: Name | None = None
+    source_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class CatMap(Observation):
@@ -85,6 +89,35 @@ class Network(Input):
     steps: list[Step] = Field(min_length=1)
     initial: dict[Name, Annotated[float, Field(ge=0, le=1)]] = Field(max_length=128)
     time_s: float = Field(gt=0)
+
+
+def kinetics_backend_probe():
+    """Discover optional local packages and the supported evidence route."""
+    backends = {}
+    for name, comparison in (
+        ("catmap", "descriptor_coverage_point"),
+        ("cantera", "matched_transient_coverage"),
+    ):
+        found = find_spec(name) is not None
+        try:
+            installed_version = version(name)
+        except PackageNotFoundError:
+            installed_version = None
+        backends[name] = dict(
+            module_discovery="found" if found else "not_found",
+            distribution_version=installed_version,
+            import_status="not_tested",
+            execution="external",
+            supported_evidence=comparison,
+            evidence_entrypoint="chem_compute_campaign_plan_followups",
+            evidence_schema="external_kinetics_replay",
+        )
+    return dict(
+        type="kinetics_backend_probe",
+        scope="current_mcp_python",
+        backends=backends,
+        scientific_qualification="not_assessed",
+    )
 
 
 def _checked_states(network):
@@ -153,7 +186,8 @@ def _compare(obs, network, coverage, generator):
         or set(obs.species_names) != coverage.keys()
     ):
         raise ValueError("incompatible_coverage_context")
-    result = obs.model_dump(exclude={"coverage_map", "coverages"})
+    result = obs.model_dump(exclude={"coverage_map", "coverages"}, exclude_none=True)
+    result["evidence_kind"] = "caller_supplied_replay"
     if isinstance(obs, CatMap):
         matches = [values for point, values in obs.coverage_map if point == obs.descriptor]
         if len(matches) != 1:

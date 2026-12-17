@@ -558,7 +558,12 @@ def test_design_exposes_null_direction_and_declared_candidate_budget(problem):
             candidates=[
                 dict(id="one-end", training_template="low", observation_times_s={"coverage": 1.0}),
                 dict(
-                    id="two-ends", training_template="low", observation_times_s={"coverage": 0.17}
+                    id="shared-coverage",
+                    training_template="low",
+                    observation_times_s={"coverage": 0.17},
+                ),
+                dict(
+                    id="two-ends", training_template="low", observation_times_s={"B-flux": 0.17}
                 ),
             ],
         ),
@@ -570,10 +575,11 @@ def test_design_exposes_null_direction_and_declared_candidate_budget(problem):
     design = fit["experiment_design"]
     assert design["baseline_rank"] == 2
     assert design["status"] == "partial"
-    assert design["ranking"] == ["one-end"]
+    assert set(design["ranking"]) == {"one-end", "shared-coverage"}
     assert design["candidates"][0]["rank_gain"] == 0
     assert design["candidates"][0]["log_determinant_gain"] is None
-    assert "candidate_forward_solve_limit_reached" in design["candidates"][1]["reason"]
+    assert design["candidates"][0]["forward_cases"] == design["candidates"][1]["forward_cases"]
+    assert "candidate_forward_solve_limit_reached" in design["candidates"][2]["reason"]
     problem["settings"]["experiment_design"]["candidates"][0]["training_template"] = "withheld"
     rejected = fit_kinetics(problem)
     assert rejected["status"] == "invalid_input"
@@ -598,6 +604,8 @@ def test_seeded_noise_intervals_and_serialized_resume(problem):
     interval = complete["uncertainty"]
     assert interval["status"] == "estimated"
     assert interval["usable"] == 12
+    assert interval["confidence_status"] == "unknown"
+    assert "sparse_bootstrap_tails" in interval["confidence_limitations"]
     assert all(lo < hi for lo, hi in interval["interval_ev"].values())
     first_five_solves = sum(r["forward_solves"] for r in saved[4]["records"])
     paused = fit_kinetics(problem, max_forward_solves=first_five_solves + 1)
@@ -1202,6 +1210,91 @@ def test_batch_repeated_conditions_resume_to_identical_fit(problem):
     assert solved == cold["forward_solves"] == resumed["total_committed_forward_solves"]
     assert resumed["parameter_values_ev"] == cold["parameter_values_ev"]
     assert resumed["independent_validation"] == cold["independent_validation"]
+
+
+def test_mixed_coverage_and_flux_share_trajectory_and_resume(problem):
+    problem["settings"].update(starts=1, cross_validate=False)
+    row = problem["conditions"][0]
+    coverage, window, products = analytic(row["network"])
+    row["observations"] = [
+        *(
+            observed(f"early-{i}", COVERAGE, coverage(t) / 0.8, end=t)
+            for i, t in enumerate((0.08, 0.12, 0.2, 0.45, 0.8))
+        ),
+        observed("early-flux", FLUX_B, products(coverage(0.2))["B"], end=0.2),
+        observed("late-flux", FLUX_B, products(window(0.45, 1))["B"],
+                 mode="window_mean", start=0.45),
+    ]
+    spec, _ = bind_inference_document(problem)
+    prepared = forward.prepare(spec)[row["id"]]
+    read = np.array(list(TRUTH.values()))
+
+    def execute(with_endpoints):
+        calls = []
+
+        def integrate(key, operation):
+            calls.append(key)
+            return operation()
+
+        return forward.predict(
+            prepared, spec.parameters, read, integrate, with_endpoints=with_endpoints
+        ), len(calls)
+
+    sequential, before = execute(True)
+    shared, after = execute(False)
+    assert (before, after) == (6, 3)
+    for observation, reference, fixture in zip(
+        shared["observations"], sequential["observations"], row["observations"], strict=True
+    ):
+        assert observation["predicted"] == pytest.approx(reference["predicted"], abs=2e-9)
+        assert observation["predicted"] == pytest.approx(fixture["value"], abs=2e-9)
+        assert observation["flux_resolution"] == reference["flux_resolution"]
+    partial = fit_kinetics(problem, max_forward_solves=1)
+    assert partial["status"] == "paused" and partial["forward_solves"] == 1
+    recovered = fit_kinetics(problem, checkpoint=json.loads(json.dumps(partial["checkpoint"])))
+    cold = fit_kinetics(problem)
+    assert recovered["status"] == cold["status"] == "converged"
+    assert recovered["forward_solves"] + partial["forward_solves"] == cold["forward_solves"]
+    assert recovered["parameter_values_ev"] == cold["parameter_values_ev"]
+    assert recovered["independent_validation"] == cold["independent_validation"]
+
+
+def test_failed_integration_in_active_unit_preserves_progress_with_single_solve_budget():
+    from chem_compute_campaign.kinetics_inference import _Budget, _FitUnits, _Paused
+
+    calls = []
+    rejection_key, success_key = "1" * 64, "2" * 64
+
+    def evaluate(budget):
+        def rejection():
+            calls.append("reject")
+            raise ValueError("negative_instantaneous_barrier")
+
+        def success():
+            calls.append("solve")
+            return {"coverage": {"*": 1.0}}
+
+        with pytest.raises(ValueError, match="negative_instantaneous_barrier"):
+            budget.solve(rejection_key, rejection)
+        return budget.solve(success_key, success)
+
+    first = _Budget(1, None)
+    units = _FitUnits("problem", "training", {}, first, None, None)
+    with pytest.raises(_Paused, match="forward_solve_budget_exhausted"):
+        units.run("condition-diagnostics", evaluate, first)
+    checkpoint = json.loads(json.dumps(units.checkpoint()))
+    assert checkpoint["active"]["failed_solves"] == {
+        rejection_key: "negative_instantaneous_barrier"
+    }
+    second = _Budget(1, None)
+    restored = _FitUnits("problem", "training", {}, second, checkpoint, None)
+    result = restored.run("condition-diagnostics", evaluate, second)
+    assert result == {"coverage": {"*": 1.0}}
+    assert calls == ["reject", "solve"]
+    assert second.reused == 1 and restored.records[0]["forward_solves"] == 2
+    checkpoint["active"]["failed_solves"][rejection_key] = "tampered diagnostic"
+    with pytest.raises(ValueError, match="checkpoint_mismatch_or_corruption"):
+        _FitUnits("problem", "training", {}, _Budget(1, None), checkpoint, None)
 
 
 def test_holdout_intervals_match_independent_least_squares(problem):

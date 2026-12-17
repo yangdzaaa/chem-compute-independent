@@ -420,6 +420,28 @@ def fitted_network(prepared, parameters, values):
     )
 
 
+def _share_coverage_integrations(plan, observations):
+    # Flux receipts keep their own endpoints and resolution checks. Dense
+    # coverage samples can be read from the longest integration.
+    required = set()
+    for row in observations:
+        if not isinstance(row.observable, Coverage) or row.time.mode != "instantaneous":
+            required.add(row.time.end_s)
+            if row.time.mode == "window_mean" and row.time.start_s:
+                required.add(row.time.start_s)
+    horizon = max(plan)
+    shared = set(plan) - required - {horizon}
+    if not shared:
+        return plan, set()
+    samples = tuple(sorted(shared | set(plan[horizon])))
+    if len(samples) > 1000:
+        return plan, set()
+    return (
+        {t: samples if t == horizon else times for t, times in plan.items() if t not in shared},
+        shared,
+    )
+
+
 def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=False):
     network = fitted_network(prepared, parameters, values)
     energy_key = digest(
@@ -432,19 +454,9 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
     item = prepared.specification
     outputs = {}
     plan = prepared.solves
-    coverage_times = ()
-    if (
-        not with_endpoints
-        and len(plan) > 1
-        and all(
-            isinstance(row.observable, Coverage) and row.time.mode == "instantaneous"
-            for row in item.observations
-        )
-    ):
-        # The forward solver already provides a dense BDF trajectory. Flux and
-        # rate receipts use their own endpoint solves and resolution checks.
-        coverage_times = tuple(plan)
-        plan = {coverage_times[-1]: coverage_times}
+    coverage_times = set()
+    if not with_endpoints and len(plan) > 1:
+        plan, coverage_times = _share_coverage_integrations(plan, item.observations)
     for time, samples in plan.items():
         try:
             request = dict(network, time_s=time, sample_times_s=list(samples))
@@ -470,7 +482,11 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             raise PredictionError(item.id, "forward_solver", str(exc), time_s=time) from exc
     if coverage_times:
-        outputs = {row["time_s"]: row for row in outputs[coverage_times[-1]]["history"]}
+        outputs.update(
+            (row["time_s"], row)
+            for row in outputs[max(plan)]["history"]
+            if row["time_s"] in coverage_times
+        )
 
     observations = []
     for row in item.observations:

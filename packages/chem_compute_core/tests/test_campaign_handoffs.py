@@ -266,6 +266,8 @@ def test_external_coverages(kinetics):
         method_profile="test",
         site="top",
         species_names=["B", "A"],
+        source_version="synthetic fixture version",
+        source_sha256="0" * 64,
     )
     cantera = dict(
         common, engine="cantera", time_s=1, coverages=[0.2, 0.8], initial=kinetics["initial"]
@@ -276,6 +278,9 @@ def test_external_coverages(kinetics):
     kinetics["observations"] = [cantera, catmap]
     result = plan(kinetics, "microkinetics")["required_followups"][0]
     a, b = result["observations"]
+    assert a["source_version"] == b["source_version"] == "synthetic fixture version"
+    assert a["source_sha256"] == b["source_sha256"] == "0" * 64
+    assert a["evidence_kind"] == b["evidence_kind"] == "caller_supplied_replay"
     assert a["coverage"]["B"] == 0.2
     assert a["max_abs_difference"] == pytest.approx(abs(result["coverage"]["B"] - 0.2))
     assert "max_abs_difference" not in b and b["residual_s_inv"] > 0
@@ -283,3 +288,51 @@ def test_external_coverages(kinetics):
     assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
     kinetics["observations"] = [dict(cantera, time_s=2)]
     assert plan(kinetics, "microkinetics")["status"] == "BLOCK"
+
+
+def test_source_mcp_kinetics_backend_probe_and_replay(kinetics):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="kinetics-backend-probe")
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        found = call_mcp_tool(
+            process, "chem_compute_list_tools",
+            dict(server="chem-compute", tool=tool, detail="full"), 3,
+        )
+        assert found["tools"][0]["inputSchema"]["required"] == ["task"]
+        assert "backend_probe" in found["tools"][0]["description"]
+        result = call_mcp_tool(process, tool, args, 4)
+        assert result["status"] == "ok" and not result["can_promote_to_success"]
+        assert result["scientific_qualification"] == "not_assessed"
+        assert set(result["backends"]) == {"catmap", "cantera"}
+        assert {item["import_status"] for item in result["backends"].values()} == {"not_tested"}
+        assert {item["execution"] for item in result["backends"].values()} == {"external"}
+        bad = call_mcp_tool(process, tool, {"task": dict(args["task"], run_model=True)}, 5)
+        assert bad["status"] == "BLOCK"
+        assert call_mcp_tool(process, tool, args, 6) == result
+        replay_schema = result["backends"]["cantera"]["evidence_schema"]
+        schema = call_mcp_tool(
+            process, tool, {"task": {"task_family": "microkinetics", "schema": replay_schema}}, 7
+        )["schema"]
+        assert "source_sha256" in schema["$defs"]["Cantera"]["properties"]
+        replay = skill_example("chem-reaction-kinetics", tool, case="external-kinetics-replay")
+        observations = replay["task"]["handoff"]["observations"]
+        replay["task"]["handoff"] = dict(kinetics, observations=observations)
+        receipt = call_mcp_tool(process, tool, replay, 8)
+        cantera, catmap = receipt["required_followups"][0]["observations"]
+        assert cantera["evidence_kind"] == catmap["evidence_kind"] == "caller_supplied_replay"
+        assert cantera["coverage"]["B"] == 0.2 and catmap["coverage"]["B"] == 0.3
+        observations[0]["time_s"] = 2.0
+        rejected = call_mcp_tool(process, tool, replay, 9)
+        assert rejected["status"] == "BLOCK"
+        assert "transient_context_mismatch" in rejected["caveats"]
+        observations[0]["time_s"] = 1.0
+        assert call_mcp_tool(process, tool, replay, 10) == receipt
+        print({name: row["module_discovery"] for name, row in result["backends"].items()})
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

@@ -4,10 +4,15 @@ import json
 from hashlib import sha256
 from typing import Literal
 
-from chem_compute_core.evidence_resolution import canonical_model_bytes
 from pydantic import Field, model_validator
 
-from .kinetic_conditions import Conditions, PotentialResponse
+from .kinetic_conditions import (
+    Conditions,
+    PotentialResponse,
+    ReservoirActivities,
+    validate_reservoir_targets,
+    with_reservoir_activities,
+)
 from .kinetic_handoff import Input, Name
 from .open_kinetics import OpenNetwork, Positive
 
@@ -19,10 +24,15 @@ class TemperatureCase(Input):
     evidence: Name
 
 
+class ReservoirCase(ReservoirActivities):
+    id: Name
+
+
 class SweepGrid(Input):
     temperatures: list[TemperatureCase] = Field(default_factory=list, max_length=64)
     potentials_v: list[float] = Field(default_factory=list, max_length=256)
     ph_values: list[float] = Field(default_factory=list, max_length=256)
+    reservoir_cases: list[ReservoirCase] = Field(default_factory=list, max_length=256)
 
     @model_validator(mode="after")
     def distinct_axis_values(self):
@@ -30,6 +40,7 @@ class SweepGrid(Input):
             [row.temperature_k for row in self.temperatures],
             self.potentials_v,
             self.ph_values,
+            [row.id for row in self.reservoir_cases],
         ):
             if len(set(values)) != len(values):
                 raise ValueError("duplicate_sweep_axis_value")
@@ -81,6 +92,7 @@ class SweepNetwork(OpenNetwork):
             raise ValueError("sweep_ph_axis_requires_CHE")
         if grid.temperatures and self.potential_response:
             raise ValueError("potential_response_sweep_is_isothermal")
+        validate_reservoir_targets(self, grid.reservoir_cases)
         for row in grid.temperatures:
             if row.species_g_ev.keys() != self.species.keys() or set(row.forward_barriers_ev) != {
                 step.ts for step in self.steps
@@ -113,7 +125,11 @@ def _position_hash(grid_sha256, offset):
 def condition_sweep(data, solve):
     """Solve just the selected Cartesian product slice, starting each condition independently."""
     cfg = SweepNetwork.model_validate(data)
-    serialized = canonical_model_bytes(cfg.model_copy(update={"page": SweepPage()}))
+    canonical = cfg.model_dump(mode="json")
+    canonical["page"] = SweepPage().model_dump(mode="json")
+    if not cfg.condition_sweep.reservoir_cases:
+        del canonical["condition_sweep"]["reservoir_cases"]
+    serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     # Match the canonical identity's mapping order in floating-point accumulation.
     base = json.loads(serialized)
     for key in ("condition_sweep", "page", "che", "potential_response"):
@@ -123,7 +139,9 @@ def condition_sweep(data, solve):
     convention = cfg.che or cfg.potential_response
     potentials = grid.potentials_v or [convention.potential_v if convention else None]
     ph_values = grid.ph_values or [cfg.che.ph if cfg.che else None]
-    per_temperature = len(ph_values) * len(potentials)
+    reservoirs = grid.reservoir_cases or [None]
+    per_potential = len(ph_values) * len(reservoirs)
+    per_temperature = len(potentials) * per_potential
     total = len(cases) * per_temperature
     version = "chem.compute.kinetic-sweep.v1"
     grid_sha256 = sha256(serialized).hexdigest()
@@ -137,11 +155,14 @@ def condition_sweep(data, solve):
     rows = []
     for index in range(start, stop):
         ti, rest = divmod(index, per_temperature)
-        vi, pi = divmod(rest, len(ph_values))
-        case, voltage, ph = cases[ti], potentials[vi], ph_values[pi]
+        vi, rest = divmod(rest, per_potential)
+        pi, ri = divmod(rest, len(reservoirs))
+        case, voltage, ph, reservoir = cases[ti], potentials[vi], ph_values[pi], reservoirs[ri]
         if ti not in by_temperature:
             by_temperature[ti] = _temperature_document(base, case)
         document = by_temperature[ti].copy()
+        if reservoir is not None:
+            document = with_reservoir_activities(document, reservoir)
         t = case.temperature_k if case else cfg.steps[0].temperature_k
         if convention:
             local = dict(
@@ -158,6 +179,8 @@ def condition_sweep(data, solve):
             "ph": ph,
             "temperature_evidence": case.evidence if case else None,
         }
+        if reservoir is not None:
+            row["reservoir"] = reservoir.model_dump()
         try:
             prediction = solve(document)
             row["status"] = "evaluated"
