@@ -714,6 +714,8 @@ def batch(root, options, *, cache=None):
             kind = item.get("kind", "bands")
             if "photon_window_ev" in item and item.get("kind") != "optics":
                 raise ValueError("photon_window_requires_optics")
+            if ({"max_photon_step_ev", "optical_regime", "optical_reference"} & item.keys()) and kind != "optics":
+                raise ValueError("photon_grid_controls_require_optics")
             if "gw_iteration" in item and item.get("kind") != "gw":
                 raise ValueError("gw_iteration_requires_gw")
             if ("input_context" in item) != (kind == "many_body_input"):
@@ -727,6 +729,11 @@ def batch(root, options, *, cache=None):
                 ),
             )
             path = stamps[0][0]
+            if "optical_reference" in item:
+                reference = item["optical_reference"]
+                companion = verified_file(root, reference, 512_000_000, incremental=cache is not None)
+                stamps += (companion,)
+                item = {**item, "optical_reference": {**reference, "path": str(companion[0])}}
             if kind == "boltzwann":
                 tables = {}
                 for quantity, source in item["transport_tables"].items():
@@ -769,11 +776,11 @@ def batch(root, options, *, cache=None):
                     return json.dumps(data, allow_nan=False, separators=(",", ":"))
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
-            version = "analysis_optics.v2" if item.get("kind") in {"optics", "bse"} else "analysis.v7"
+            version = "analysis_optics.v4" if kind == "optics" else "analysis.v7"
             if item.get("kind") == "dfpt":
                 version = "analysis_static_response.v2"
             elif item.get("kind") in {"gw", "bse"}:
-                version = "analysis_many_body.v1"
+                version = "analysis_many_body.v2"
             raw = (
                 cache.get([version, item["source_sha256"], recipe], compute)
                 if cache
@@ -799,6 +806,7 @@ def batch(root, options, *, cache=None):
                     "epsilon_real",
                     "epsilon_imag",
                     "absorption_cm_inverse",
+                    "longitudinal_loss",
                     "eigenvalues_ev",
                     "coordinates",
                 ):

@@ -419,6 +419,10 @@ def test_optical_window_skill_example_stdio(tmp_path):
         record = run(4)["records"][0]
         assert record["photon_ev"] == [.6]
         assert record["epsilon_imag"] == pytest.approx([1.2])
+        assert record["longitudinal_loss"] == pytest.approx([1.2 / (1 + 1.2**2)])
+        assert record["static_limit"]["status"] == "zero_frequency_sample"
+        assert record["static_limit"]["projected_real"] == pytest.approx(1)
+        assert record["energy_grid"]["maximum_step_in_window_ev"] == pytest.approx(1.4)
         assert record["method_evidence"] == {"response_family": "independent_particle", "flags": {"LOPTICS": True}}
         assert record["spectral_weight"]["loss_integral_ev"] == pytest.approx(1.5**2 - .25**2)
         sample["photon_window_ev"] = [0, 3]
@@ -464,6 +468,55 @@ def test_optical_window_skill_example_stdio(tmp_path):
         assert run(13)["errors"][0]["reason"] == "invalid_dielectric_tensor_columns"
         write(payload)
         assert run(14)["records"][0] == record
+        sample["max_photon_step_ev"] = 1.3
+        assert run(15)["errors"][0]["reason"] == "dielectric_frequency_segment_exceeds_requested_step"
+        sample["max_photon_step_ev"] = 1.5
+        sample["optical_regime"] = "metal"
+        metal = run(16)["records"][0]
+        assert metal["static_limit"] == {"status": "unavailable", "projected_real": None}
+        assert metal["longitudinal_loss"] == record["longitudinal_loss"]
+        structure = (
+            '<atominfo><array name="atoms"><set><rc><c>Si</c></rc></set></array></atominfo>'
+            '<structure name="finalpos"><crystal><varray name="basis">'
+            '<v>3 0 0</v><v>0 4 0</v><v>0 0 5</v></varray></crystal>'
+            '<varray name="positions"><v>0 0 0</v></varray></structure>'
+        )
+        bse = xml.replace('>Normal<', '>BSE<').replace("</modeling>", structure + "</modeling>")
+        ip = xml.replace("<r>.6 .6 .6 0 .6 0 0</r>", "<r>1 1 1 0 1 0 0</r>").replace(
+            "<r>.6 1 1 1 0 0 0</r>", "<r>1 1 1 1 0 0 0</r>",
+        )
+        ip = ip.replace("</modeling>", structure.replace("<v>0 0 0</v>", "<v>1 0 0</v>") + "</modeling>")
+        ip = ip.replace(
+            "</modeling>",
+            '<parameters><i name="CSHIFT">0.2</i>'
+            '<separator name="linear response parameters"><i name="OMEGAMAX">20</i></separator>'
+            '<separator name="response functions"><i name="OMEGAMAX">-30</i></separator>'
+            '</parameters></modeling>',
+        )
+        ref = tmp_path / "ip.xml.gz"
+
+        def bind_reference(text):
+            payload = gzip.compress(text.encode(), mtime=0)
+            ref.write_bytes(payload)
+            sample["optical_reference"] = {
+                "id": "ip", "path": ref.name, "source_sha256": hashlib.sha256(payload).hexdigest(),
+                "response": "density",
+            }
+
+        write(gzip.compress(bse.encode(), mtime=0))
+        sample.pop("optical_regime")
+        bind_reference(ip)
+        report = run(17)
+        assert not report["errors"], report
+        paired = report["records"][0]["independent_particle_comparison"]
+        assert paired["same_ordered_geometry"] and not paired["matched_convergence_verified"]
+        assert paired["difference_integral_ev"] == pytest.approx(0, abs=1e-14)
+        assert paired["effective_parameter_differences"]["CSHIFT"] == [None, "0.2"]
+        assert paired["effective_parameter_differences"]["response functions/OMEGAMAX"] == [None, "-30"]
+        bind_reference(ip.replace("<v>1 0 0</v>", "<v>.25 0 0</v>"))
+        assert run(18)["errors"][0]["reason"] == "optical_pair_positions_mismatch"
+        bind_reference(ip)
+        assert run(19)["records"][0]["independent_particle_comparison"] == paired
     finally:
         server.kill()
         server.wait()
@@ -890,6 +943,28 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
         assert replay(25)["errors"][0]["reason"] == "requested_gw_iteration_missing"
         selected["gw_iteration"] = iteration
         assert replay(26)["records"] == recovered["records"]
+        name = "polarized.OUTCAR"
+        spin_up = " spin component 1\n" + qp
+        spin_down = " spin component 2\n" + qp
+        spin_control = method + " ISPIN = 2; NKPTS = 1\n"
+
+        def bind_spin(payload):
+            (tmp_path / name).write_text(payload)
+            args["analysis_batch"]["samples"] = [{
+                "id": name, "kind": "gw", "path": name,
+                "source_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+                "gw_iteration": iteration,
+            }]
+
+        bind_spin(spin_control + spin_up + spin_down)
+        channels = replay(27)["records"][0]["spin_evidence"]
+        assert channels["printed_channels"] == [1, 2] and channels["issues"] == []
+        bind_spin(spin_control + spin_up + spin_down.replace("1 : 0 0 0", "1 : .5 0 0"))
+        assert replay(28)["records"][0]["spin_evidence"]["issues"] == ["collinear_qp_kpoint_grids_unmatched"]
+        bind_spin(spin_control + spin_up)
+        assert replay(29)["records"][0]["spin_evidence"]["issues"] == ["collinear_qp_spin_coverage_incomplete"]
+        bind_spin(spin_control + spin_up + spin_down)
+        assert replay(30)["records"][0]["spin_evidence"] == channels
     finally:
         server.kill()
         server.wait()

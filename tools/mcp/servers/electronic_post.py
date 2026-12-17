@@ -147,6 +147,8 @@ def dos_schema():
 
 def analysis_schema():
     sample = source_schema()
+    optical_reference = source_schema()
+    optical_reference["properties"]["response"] = {"type": "string"}
     sample["properties"].update(
         scf=source_schema(),
         kind={
@@ -169,6 +171,18 @@ def analysis_schema():
             "type": "array", "minItems": 2, "maxItems": 2,
             "items": {"type": "number", "minimum": 0},
             "description": "Optics only. Integrate projected dielectric loss inside a covered interval and retain native points in that interval.",
+        },
+        max_photon_step_ev={
+            "type": "number", "exclusiveMinimum": 0,
+            "description": "Optics only. Reject a native interpolation segment wider than this bound within the photon window.",
+        },
+        optical_regime={
+            "type": "string", "enum": ["metal", "insulator", "unknown"],
+            "description": "Optics only. Caller-declared metallic regime suppresses interpretation of a finite static limit.",
+        },
+        optical_reference={
+            **optical_reference,
+            "description": "Optics only. Hash-bound independent-particle XML for comparison with a BSE spectrum on the same ordered geometry.",
         },
         gw_iteration={
             "type": "integer", "minimum": 1,

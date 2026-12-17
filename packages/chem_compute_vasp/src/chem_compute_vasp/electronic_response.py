@@ -216,7 +216,11 @@ def piezoelectric(path, item):
                 if version and version != match[1]:
                     raise ValueError("conflicting_piezoelectric_version")
                 version = match[1]
-            if line.startswith("PIEZOELECTRIC TENSOR"):
+            if line.startswith("PIEZOELECTRIC TENSOR") and "FIELD DIRECTION" not in line:
+                # VASP can print the same summary in e Å immediately before the SI table.
+                if re.search(r"\(e\s+Angst\)", line, re.I):
+                    active = None
+                    continue
                 kind = "ionic" if "IONIC CONTR" in line else "ion_clamped"
                 if "excluding" in line.casefold():
                     kind += "_excluding_local_fields"
