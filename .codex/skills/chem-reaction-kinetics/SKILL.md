@@ -777,8 +777,7 @@ In the mapped example, the optional `sensitivity` reports finite-time coverage a
 Use the gated `{"cantera_schema":"compare"}` query to inspect the multi-condition input. Supply each condition with its own complete temperature, gas partial and standard pressures, and source. Compare coverage and signed production over the sampled history, site balance at each sample, and the standard-state log ratio of forward to reverse rates. `detail="summary"` keeps endpoints and comparison metrics. Resubmit individual failed conditions with corrected inputs. Positive resolved product fluxes support the optional selectivity derivative at the endpoint. That derivative describes the specified finite-time state. A steady-state control analysis requires stationary baseline and perturbed trajectories.
 
 ```json mcp=chem_compute_campaign_plan_followups case=cantera-compare-conditions
-{"task":{"task_id":"native-comparison","task_family":"microkinetics","gate_status":"PASS",
-  "handoff":{"cantera_compare":{"detail":"summary","conditions":[]}}}}
+{"task":{"task_family":"microkinetics","handoff":{"cantera_schema":"compare"}}}
 ```
 
 Complete the example by adding named `conditions` with `id` and `input` in the mapped-network schema.
