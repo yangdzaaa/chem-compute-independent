@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -19,6 +21,8 @@ MANIFEST_SCHEMA = "chem.compute.portable-install.v1"
 ERROR_SCHEMA = "chem.compute.portable_manager_error.v1"
 MANAGED_RELEASE_MARKER = ".chem-compute-managed-release"
 LOCK_OPEN_FLAGS = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY if hasattr(os, "O_DIRECTORY") else None
+STORAGE_ERRNOS = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
 
 
 class ManagerFailure(ValueError):
@@ -54,7 +58,7 @@ def _manager_failure(error_code: str, repair_hint: str, **fields: Any) -> Manage
     return ManagerFailure(error_code, repair_hint, fields=fields)
 
 
-def _load_manifest(manifest_path: Path, release_label: str) -> dict[str, Any]:
+def _load_manifest(manifest_path: Path, release_label: str) -> tuple[dict[str, Any], str]:
     try:
         if manifest_path.is_symlink() or manifest_path.is_junction():
             raise _manager_failure(
@@ -63,7 +67,8 @@ def _load_manifest(manifest_path: Path, release_label: str) -> dict[str, Any]:
                 release=release_label,
                 release_path_redacted=True,
             )
-        raw = manifest_path.read_text(encoding="utf-8")
+        raw = manifest_path.read_bytes()
+        text = raw.decode("utf-8")
     except FileNotFoundError as exc:
         raise _manager_failure(
             "manifest_missing",
@@ -94,7 +99,7 @@ def _load_manifest(manifest_path: Path, release_label: str) -> dict[str, Any]:
         ) from exc
 
     try:
-        manifest = json.loads(raw)
+        manifest = json.loads(text)
     except json.JSONDecodeError as exc:
         raise _manager_failure(
             "manifest_invalid_json",
@@ -172,12 +177,22 @@ def _load_manifest(manifest_path: Path, release_label: str) -> dict[str, Any]:
             release=release_label,
             release_path_redacted=True,
         )
-    return manifest
+    return manifest, hashlib.sha256(raw).hexdigest()
 
 
 def diagnose(release: Path, python: Path) -> dict[str, Any]:
     release_input = release.expanduser()
     try:
+        if release_input.is_symlink() or release_input.is_junction():
+            return _error_payload(
+                "diagnose",
+                _manager_failure(
+                    "release_unsafe_path",
+                    "将 --release 指向独立发行目录的实际路径。",
+                    release=release_input.name,
+                    release_path_redacted=True,
+                ),
+            )
         release = release_input.resolve(strict=True)
     except FileNotFoundError:
         return _error_payload(
@@ -199,7 +214,7 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
                 release_path_redacted=True,
             ),
         )
-    except OSError:
+    except (OSError, RuntimeError):
         return _error_payload(
             "diagnose",
             _manager_failure(
@@ -221,7 +236,7 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
         )
 
     try:
-        manifest = _load_manifest(release / "install-manifest.json", release.name)
+        manifest, manifest_digest = _load_manifest(release / "install-manifest.json", release.name)
     except ManagerFailure as failure:
         return _error_payload("diagnose", failure)
 
@@ -293,9 +308,18 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
             ),
         )
 
+    python = python.expanduser()
+    if not python.is_absolute() and python.parent == Path("."):
+        python = Path(shutil.which(str(python)) or python)
+    # Keep a venv's executable symlink. Resolving it would select the base Python.
+    python = python.absolute()
+    environment = os.environ.copy()
+    environment.pop("CHEM_COMPUTE_EXPECTED_RELEASE_ID", None)
+    environment.pop("CHEM_COMPUTE_EXPECTED_MANIFEST_SHA256", None)
     try:
         probe = subprocess.run(
             [str(python), "-I", str(release / "launch.py"), "--verify-install"],
+            env=environment,
             capture_output=True,
             text=True,
             timeout=120,
@@ -346,6 +370,7 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
         and probe_payload.get("source_commit") == manifest["source_commit"]
         and probe_payload.get("source_tree_dirty") == manifest["source_tree_dirty"]
     )
+    binding_ok = binding_ok and probe_payload.get("manifest_sha256", manifest_digest) == manifest_digest
     successful = (
         probe.returncode == 0 and probe_payload.get("status") == "ok"
         and launcher_integrity is not False and binding_ok
@@ -355,6 +380,8 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
     )
     if successful:
         repair_hint = None
+    elif error_code in {"runtime_dependency_missing", "runtime_dependency_import_failed"}:
+        repair_hint = "用 diagnose 实际选中的 Python 检查锁定核心依赖。修复导入问题后重试。"
     elif error_code in {"installed_file_integrity_failed", "installed_file_not_in_manifest",
                         "manifest_launcher_release_mismatch", "release_verification_identity_mismatch"}:
         repair_hint = "从可信源创建新的发行目录并验证。检查 affected_file 或 probe_output。"
@@ -370,9 +397,13 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
         "python": str(python),
         "source_commit": manifest["source_commit"],
         "source_tree_dirty": manifest["source_tree_dirty"],
+        "manifest_sha256": manifest_digest if successful else None,
         "verified_files": probe_payload.get("verified_files", 0) if guarded else len(files),
         "probe_exit_code": probe.returncode,
         "probe_output": probe_payload,
+        **({"dependency": dependency} if (
+            dependency := probe_payload.get("missing_dependency") or probe_payload.get("dependency")
+        ) else {}),
         "probe_error": None if successful else "release verification process failed",
         "source_integrity_verified": False,
         "source_integrity_status": "not_checked",
@@ -380,6 +411,7 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
         "installed_integrity_verified": (
             launcher_integrity is True if guarded else launcher_integrity is not False
         ),
+        "runtime_imports_verified": probe_payload.get("runtime_imports_verified", successful) is True,
         "runtime_handshake_verified": False,
         "runtime_handshake_status": "not_checked",
     }
@@ -388,11 +420,18 @@ def diagnose(release: Path, python: Path) -> dict[str, Any]:
 def state_path(root: Path) -> Path:
     if root.is_symlink() or root.is_junction() or not root.is_absolute():
         raise ValueError("manager_root_must_be_absolute_non_symlink")
-    if any((parent / "docs" / "ARCHITECTURE_MAP.md").is_file() for parent in [root, *root.parents]):
-        raise ValueError("manager_root_must_be_outside_source_repository")
+    try:
+        root = root.resolve()
+    except RuntimeError as exc:
+        raise ValueError("manager_root_must_be_absolute_non_symlink") from exc
+    for parent in (root, *root.parents):
+        if (parent / "docs" / "ARCHITECTURE_MAP.md").is_file():
+            raise ValueError("manager_root_must_be_outside_source_repository")
+        if (parent / "install-manifest.json").is_file() and (parent / "launch.py").is_file():
+            raise ValueError("manager_root_inside_release")
     root.mkdir(parents=True, exist_ok=True)
     path = root / "active-release.json"
-    if path.is_symlink() or (root / "launch_active.py").is_symlink():
+    if any(entry.is_symlink() or entry.is_junction() for entry in (path, root / "launch_active.py")):
         raise ValueError("manager_pointer_or_launcher_symlink")
     return path
 
@@ -479,12 +518,12 @@ def _read_state(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
     except json.JSONDecodeError as exc:
         raise _manager_failure(
             "active_state_invalid_json",
-            "备份损坏的 active-release.json, 并从已知有效的 release 重新 activate.",
+            "先将损坏的 active-release.json 移到保留位置。然后用已知有效的 release 重新 activate。",
         ) from exc
     if not isinstance(payload, dict):
         raise _manager_failure(
             "active_state_invalid_shape",
-            "备份当前状态, 并使用 activate 重建 active-release.json.",
+            "先将损坏的 active-release.json 移到保留位置。然后使用 activate 重建。",
         )
     return payload
 
@@ -506,14 +545,26 @@ def _replace_text(path: Path, text: str, *, prefix: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(name, path)
+        if DIRECTORY_OPEN_FLAGS is not None:
+            try:
+                directory_fd = os.open(path.parent, DIRECTORY_OPEN_FLAGS)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError as exc:
+                if exc.errno not in {errno.EINVAL, errno.ENOTSUP}:
+                    raise _manager_failure(
+                        "publication_sync_failed",
+                        "更改已对运行中的进程可见。先核对当前入口和生效版本再重试。",
+                        published_file=path.name,
+                    ) from exc
     finally:
         Path(name).unlink(missing_ok=True)
 
 
 def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict | None = None) -> dict:
     path = state_path(root)
-    if release.resolve() == root.resolve() or root.resolve().is_relative_to(release.resolve()):
-        raise ValueError("active_release_contains_manager")
     verification = diagnose(release, python)
     if verification["status"] != "ok":
         raise ManagerFailure(
@@ -522,17 +573,25 @@ def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict
             status="invalid" if verification["status"] == "invalid" else "failed",
             fields={
                 "verification_error_code": verification.get("error_code"),
+                **({"dependency": verification["dependency"]} if verification.get("dependency") else {}),
                 "release": verification.get("release", Path(release).name),
                 "release_path_redacted": True,
             },
             message="release_verification_failed",
         )
+    release_root = Path(verification["release"])
+    if path.parent.is_relative_to(release_root):
+        raise ValueError("active_release_contains_manager")
     previous = _read_state(path, missing_ok=True)
-    current = {"release": verification["release"], "python": str(python.absolute())}
+    current = {
+        "release": verification["release"],
+        "python": verification.get("python") or str(python.absolute()),
+    }
     probe = verification.get("probe_output", {})
-    for key in ("release_id", "manifest_sha256"):
-        if value := probe.get(key):
-            current[key] = value
+    if release_id := probe.get("release_id"):
+        current["release_id"] = release_id
+    if manifest_digest := verification.get("manifest_sha256"):
+        current["manifest_sha256"] = manifest_digest
     if expected_binding and any(
         expected_binding.get(key) not in (None, current.get(key))
         for key in ("release_id", "manifest_sha256")
@@ -541,7 +600,7 @@ def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict
             "rollback_release_identity_mismatch",
             "核对原发行标识和清单。恢复已知的上一发行后重试。",
         )
-    current_before = previous.get("current") or {}
+    current_before = previous.get("current", {})
     if not isinstance(current_before, dict):
         raise _manager_failure(
             "active_state_invalid_shape", "保留当前状态文件并复核已知发行目录。"
@@ -555,7 +614,7 @@ def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict
             "active_release_identity_mismatch",
             "当前发行目录的内容已更换。使用独立发行目录重新启用。",
         )
-    launcher = root / "launch_active.py"
+    launcher = path.with_name("launch_active.py")
     launcher_header = """from pathlib import Path
 import json, os, sys
 root=Path(__file__).resolve().parent
@@ -599,11 +658,56 @@ else:
     else:
         os.environ.pop(key, None)
 """
+    checks = """def fail_binding(code, repair, affected_file=None):
+    if sys.argv[1:] == ["--verify-install"]:
+        payload = {"status": "failed", "error_code": code, "repair_hint": repair}
+        if affected_file is not None:
+            payload["affected_file"] = affected_file
+        print(json.dumps(payload))
+    else:
+        print(f"{code}: {repair}", file=sys.stderr)
+    raise SystemExit(2)
+
+if (root / "active-release.json").is_symlink():
+    fail_binding("manager_active_binding_invalid", "move the linked state aside and activate a verified release")
+if not python.is_file() or not os.access(python, os.X_OK):
+    fail_binding("manager_active_interpreter_unavailable", "diagnose and activate with a working --python")
+try:
+    safe_release = release.resolve(strict=True) == release and not launch.is_symlink()
+except (OSError, RuntimeError, ValueError):
+    safe_release = False
+if not safe_release:
+    fail_binding("manager_active_release_unsafe", "diagnose and activate the actual release directory")
+if "manifest_sha256" in state:
+    import hashlib
+
+    manifest_path = release / "install-manifest.json"
+    try:
+        if manifest_path.is_symlink():
+            raise OSError("manifest symlink")
+        raw = manifest_path.read_bytes()
+    except OSError:
+        fail_binding("manager_release_manifest_unavailable", "restore the verified release", "install-manifest.json")
+    if hashlib.sha256(raw).hexdigest() != state["manifest_sha256"]:
+        fail_binding("manager_release_manifest_mismatch", "restore the verified release", "install-manifest.json")
+    try:
+        launch_digest = json.loads(raw)["files"]["launch.py"]["sha256"]
+        with launch.open("rb") as stream:
+            matched = hashlib.file_digest(stream, "sha256").hexdigest() == launch_digest
+    except (OSError, ValueError, TypeError, KeyError):
+        matched = False
+    if not matched:
+        fail_binding("installed_file_integrity_failed", "restore the verified launcher", "launch.py")
+"""
     argv = 'args = [str(python), "-I", str(launch), *sys.argv[1:]]\n'
     posix_tail = 'os.execv(str(python), args)\n'
     windows_tail = 'import subprocess\nraise SystemExit(subprocess.run(args, check=False).returncode)\n'
-    prior = (source + prior_identity + argv + posix_tail, source + prior_identity + argv + windows_tail)
-    source += identity + argv
+    prior = {
+        source + block + argv + tail
+        for block in (prior_identity, identity)
+        for tail in (posix_tail, windows_tail)
+    }
+    source += checks + identity + argv
     posix_source, windows_source = source + posix_tail, source + windows_tail
     source = windows_source if os.name == "nt" else posix_source
     if not launcher.exists():
@@ -618,15 +722,13 @@ else:
                 )
             _replace_text(launcher, source, prefix=".launcher-")
 
-    release_root = Path(verification["release"])
     if "source_commit" in verification:
         with _transition_lock(release_root.with_name(f".{release_root.name}.install-lock")):
             manifest_path = release_root / "install-manifest.json"
-            manifest = _load_manifest(manifest_path, release_root.name)
-            digest = current.get("manifest_sha256")
+            manifest, digest = _load_manifest(manifest_path, release_root.name)
             if (
                 current.get("release_id", manifest.get("release_id")) != manifest.get("release_id")
-                or (digest and digest != hashlib.sha256(manifest_path.read_bytes()).hexdigest())
+                or current.get("manifest_sha256", digest) != digest
             ):
                 raise _manager_failure(
                     "active_release_changed_during_verification",
@@ -646,7 +748,7 @@ else:
 
 def pin_release(release: Path) -> None:
     marker = release / MANAGED_RELEASE_MARKER
-    if marker.is_symlink():
+    if marker.is_symlink() or marker.is_junction() or (marker.exists() and not marker.is_file()):
         raise ValueError("managed_release_marker_unsafe")
     if not marker.exists():
         _replace_text(marker, "chem.compute.managed-release.v1\n", prefix=".release-marker-")
@@ -662,7 +764,10 @@ def rollback(root: Path) -> dict:
             "previous_release_missing",
             "先 activate 另一个有效 release, 或检查 active-release.json 的 previous 指针.",
         )
-    if not isinstance(previous, dict) or not previous.get("release") or not previous.get("python"):
+    if not isinstance(previous, dict) or any(
+        not isinstance(previous.get(field), str) or not Path(previous[field]).is_absolute()
+        for field in ("release", "python")
+    ):
         raise _manager_failure(
             "previous_release_invalid",
             "检查 active-release.json 的 previous.release 和 previous.python 字段。",
@@ -674,6 +779,10 @@ def rollback(root: Path) -> dict:
 
 
 def _unexpected_os_failure(operation: str, exc: OSError) -> dict[str, Any]:
+    if exc.errno in STORAGE_ERRNOS:
+        return _error_payload(
+            operation, ManagerFailure("insufficient_storage", "释放目标卷的可用空间后核对当前绑定再重试。")
+        )
     code = "permission_denied" if isinstance(exc, PermissionError) else "filesystem_operation_failed"
     hint = (
         "检查当前用户对 manager root、release 和 Python 解释器的读写权限。"
@@ -739,6 +848,7 @@ def main(argv: list[str] | None = None) -> int:
             code_map = {
                 "manager_root_must_be_absolute_non_symlink": "invalid_manager_root",
                 "manager_root_must_be_outside_source_repository": "manager_root_inside_source_repository",
+                "manager_root_inside_release": "manager_root_inside_release",
                 "manager_pointer_or_launcher_symlink": "manager_pointer_symlink",
                 "manager_pointer_symlink": "manager_pointer_symlink",
             }

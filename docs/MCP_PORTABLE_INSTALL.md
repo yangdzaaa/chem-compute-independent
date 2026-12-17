@@ -228,12 +228,21 @@ python /absolute/path/release/manage.py diagnose --release /absolute/path/releas
 python /absolute/path/release/manage.py activate --manager-root /absolute/path/manager --release /absolute/path/release --python /absolute/path/env/bin/python
 ```
 
-诊断核对启动器及其发行标识，并由启动器在新进程校验完整文件清单及运行依赖。
-启用时记录当前与上一发行的路径、解释器和可用的清单 SHA-256，并以独占锁保护原子指针切换。
+诊断核对启动器及其发行标识，并由启动器在新进程校验完整文件清单及运行依赖。使用发行目录的实际路径。
+`--python` 可填解释器路径或 PATH 中的名字。启用时记录诊断实际使用的绝对路径，保留虚拟环境的解释器入口。
+如果 `dependency` 指出核心依赖缺失或导入失败，用该解释器核对锁定依赖，再执行诊断。可选科学库由实际域工具报告。
+启用时记录当前与上一发行的路径、解释器和清单 SHA-256，并以独占锁保护原子指针切换。
+较早绑定位可能缺少清单摘要。用新版 manager 重新启用并核验该发行后，后续启动会核对清单和启动器字节。
 重复启用同一发行保留回滚目标。若启动报 `manager_release_manifest_mismatch`，或回滚报
 `rollback_release_identity_mismatch`，用 `verify` 核对生效入口，再对照原发行的清单和回执。
 可恢复与原绑定相符的发行，或将完整的可信发行安装到独立路径并启用。
 下一次启动才使用新副本，已经运行的客户端继续从各自的发行目录加载。回滚会重新验证上一副本：
+
+写入 manager 指针、迁移准备记录和转接启动器时，先同步临时文件再原子替换。支持目录同步的 POSIX
+文件系统还会同步这些文件的父目录。若返回 `publication_sync_failed`，替换可能已经对新进程可见。
+先核对当前入口和生效版本，再选择重试或回滚。若返回 `insufficient_storage`，先释放目标卷空间并核对
+当前绑定或保留的候选目录。整个发行目录的落盘仍取决于文件系统及存储设备。进程中断回归覆盖进程和目录切换，
+断电后应先用 `verify` 复查实际发行。 [Linux fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html) · [Apple fsync(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html)
 
 `diagnose`、`activate`、`rollback` 的运行错误在 stdout 返回 JSON，字段包括稳定的
 `status`、`error_code` 和可行动的 `repair_hint`，错误时退出码为 2 且 stderr 不输出 traceback；
@@ -248,7 +257,7 @@ python /absolute/path/release/manage.py rollback --manager-root /absolute/path/m
 
 命令行的 `chem-compute project <action> --request /absolute/path/request.json [--manager-root /absolute/path/manager]` 使用同一已安装 MCP 项目入口，支持准备、提交、状态、回收、分析、列任务、取消、核查和恢复。未提供 flag 时也可用 `CHEM_COMPUTE_MANAGER_ROOT`；两者都未设置时采用上方平台默认与旧路径回退规则。便携副本也可直接运行 `python -I /absolute/path/manager/launch_active.py --cli project tasks --request /absolute/path/request.json`；JSON 中仍需明确项目范围，写入仍检查许可。`chem-compute run` 仅为开发模拟，不生成真实计算证据。
 
-持续验证脚本 `tools/portable_install_smoke.py` 用官方 MCP Python SDK 在隔离环境启动源码、迁移后的 `launch.py` 和 manager 入口。它比较全域工具与完整定义，解析并绑定项目 Skill 的已标记 JSON，按测试代码明确选择本地示例调用。复用令牌同一部署跨进程验证，跨部署时重新取定义。切换和回滚时分别查询旧、新进程首次加载的域，记录实际版本和安装、验证、首查、切换、回滚耗时。`verify` 的 `runtime_sha256` 前 12 位对应新进程报告的运行版本后缀，`source_commit` 记录安装时的源码提交。测试使用构造输入。自动工作流配置了 macOS、Windows 和 Linux 的 Python 3.12、3.13、3.14，验收以对应 runner 的实际执行为准。 [MCP 2025-11-25 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [Python SDK 1.28](https://github.com/modelcontextprotocol/python-sdk/tree/v1.28.0)
+持续验证脚本 `tools/portable_install_smoke.py` 用官方 MCP Python SDK 在隔离环境启动源码、迁移后的 `launch.py` 和 manager 入口。它比较全域工具与完整定义，解析并绑定项目 Skill 的已标记 JSON。实际调用由测试中的固定清单选择，包含 MD 自由能和输运、周期构型统计、成本回执、路由纠正及 ML 目录恢复。复用令牌同一部署跨进程验证，跨部署时重新取定义。切换和回滚时分别查询旧、新进程首次加载的域，记录实际版本和安装、验证、首查、切换、回滚耗时。`verify` 的 `runtime_sha256` 前 12 位对应新进程报告的运行版本后缀，`source_commit` 记录安装时的源码提交。构造输入验证工具行为和量的单位。科学资格仍需独立证据。自动工作流配置了 macOS、Windows 和 Linux 的 Python 3.12、3.13、3.14，验收以对应 runner 的实际执行为准。 [MCP 2025-11-25 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [Python SDK 1.30](https://github.com/modelcontextprotocol/python-sdk/tree/v1.30.0)
 
 ## 项目和远程配置
 

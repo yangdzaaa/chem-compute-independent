@@ -9,6 +9,7 @@ cluster software.
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.metadata
 import json
 import os
@@ -23,6 +24,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PYTHON = (3, 12)
 _REQUIREMENT_NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[[^]]+\])?(?:[<>=!~].*)?$")
+_STORAGE_ERRNOS = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
 
 
 def _requirement_names(path: Path) -> list[str]:
@@ -269,6 +271,10 @@ def install_project(
                 ],
                 repair_hint="原路径缺失时选定可信备份。运行 recover --install-root <原路径> --backup <备份>。",
             )
+        elif isinstance(exc, OSError) and exc.errno in _STORAGE_ERRNOS:
+            result.update(error_code="insufficient_storage", repair_hint="释放目标卷的可用空间后重试安装。")
+        elif category in {"install_in_progress", "install_lock_unsafe", "install_root_must_not_be_symlink"}:
+            result.update(error_code=category, repair_hint="核对安装目录及锁路径。已有安装在进行时等其结束再重试。")
         return result
 
     installed_requirements = installed / "requirements.txt"
@@ -351,23 +357,43 @@ def migrate_install(install_root: Path, manager_root: Path, releases_root: Path)
     try:
         result = _load_installer(ROOT).migrate_to_manager(install_root, manager_root, releases_root)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        return {"operation": "migrate", "status": "failed", "error": str(exc)}
+        result = {"operation": "migrate", "status": "failed", "error": str(exc)}
+        cause = exc.__cause__ or exc
+        if isinstance(cause, OSError) and cause.errno in _STORAGE_ERRNOS:
+            result.update(
+                error_code="insufficient_storage",
+                repair_hint="释放目标卷的可用空间。保留候选发行并按迁移准备记录恢复。",
+            )
+        elif getattr(cause, "error_code", None) == "publication_sync_failed":
+            result.update(
+                error_code=cause.error_code, repair_hint=cause.repair_hint, **cause.fields,
+            )
+        return result
     return {"operation": "migrate", "codex_config_changed": False, **result}
 
 
 def verify_install(install_root: Path) -> dict[str, Any]:
-    install_root = install_root.resolve()
+    install_root = install_root.expanduser().absolute()
+    root_is_link = install_root.is_symlink() or install_root.is_junction()
+    if not root_is_link:
+        try:
+            install_root = install_root.resolve()
+        except RuntimeError:
+            root_is_link = True
     manager_launcher = install_root / "launch_active.py"
     launch = install_root / "launch.py"
     layout = "portable_release"
-    if manager_launcher.is_file() and not launch.is_file():
+    if not root_is_link and not (launch.exists() or launch.is_symlink()) and (
+        manager_launcher.is_file() or manager_launcher.is_symlink() or manager_launcher.is_junction()
+    ):
         launch = manager_launcher
         layout = "manager"
-    if not launch.is_file():
+    unsafe = root_is_link or launch.is_symlink() or launch.is_junction()
+    if unsafe or not launch.is_file():
         return {
             "schema_version": "chem.compute.codex_install_verify.v1",
             "operation": "verify",
-            "status": "missing_install",
+            "status": "needs_attention" if unsafe else "missing_install",
             "install_root": str(install_root),
             "integrity_verified": False,
             "source_integrity_verified": False,
@@ -376,9 +402,12 @@ def verify_install(install_root: Path) -> dict[str, Any]:
             "installed_integrity_verified": False,
             "runtime_handshake_verified": False,
             "runtime_handshake_status": "not_checked",
-            "error_code": "installed_launcher_missing",
-            "repair_hint": "使用当前仓库的 tools/codex_install.py install 创建安装副本。",
-            "error": "launch.py not found",
+            "error_code": "installed_launcher_unsafe" if unsafe else "installed_launcher_missing",
+            "repair_hint": (
+                "使用安装目录和启动器的实际路径。"
+                if unsafe else "使用当前仓库的 tools/codex_install.py install 创建安装副本。"
+            ),
+            "error": "unsafe installation path" if unsafe else "launch.py not found",
         }
     try:
         if layout == "portable_release":
@@ -482,10 +511,18 @@ def verify_install(install_root: Path) -> dict[str, Any]:
         payload["repair_hint"] = (
             "核对当前入口与发行目录。升级完成后在新进程验证。若发行标识不同请从可信源重新安装。"
         )
+    if launcher and isinstance(launcher.get("repair_hint"), str):
+        payload["repair_hint"] = launcher["repair_hint"]
     if payload["error_code"] == "manager_release_manifest_mismatch":
         payload["repair_hint"] = (
             "当前发行清单与 manager 绑定的 SHA-256 不符。可以恢复已核验的原发行。"
             "也可将可信发行安装到独立目录后启用。"
+        )
+    if payload["error_code"] in {"runtime_dependency_missing", "runtime_dependency_import_failed"}:
+        name = launcher.get("missing_dependency") or launcher.get("dependency")
+        payload.update(
+            dependency=name,
+            repair_hint="用该发行实际绑定的 Python 检查锁定核心依赖。缺失或导入失败修复后重新运行 verify。",
         )
     if launcher is not None:
         payload["launcher"] = launcher

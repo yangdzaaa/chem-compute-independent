@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib
 import json
+import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -181,6 +184,107 @@ def test_manager_pins_manifest_revision_on_start_and_rollback(tmp_path):
     assert manage_portable_mcp.rollback(manager)["current"]["release"] == str(first)
 
 
+def test_manager_launch_rechecks_pinned_launcher_and_interpreter(tmp_path, monkeypatch):
+    from tools import codex_install
+    from tools.mcp import install_portable_mcp, manage_portable_mcp
+
+    release = install_portable_mcp.install(tmp_path / "发行")
+    manager = tmp_path / "manager"
+    python = Path(sys.executable)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(python.parent) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setenv("CHEM_COMPUTE_EXPECTED_MANIFEST_SHA256", "inherited-invalid-digest")
+    activated = manage_portable_mcp.activate(manager, release, Path(python.name))
+    assert Path(activated["current"]["python"]) == python
+    assert codex_install.verify_install(manager)["status"] == "verified"
+
+    launcher = release / "launch.py"
+    original = launcher.read_bytes()
+    launcher.write_text("raise AssertionError('modified launcher ran')", encoding="utf-8")
+    rejected = codex_install.verify_install(manager)
+    assert rejected["error_code"] == "installed_file_integrity_failed"
+    assert rejected["affected_file"] == "launch.py"
+    launcher.write_bytes(original)
+
+    pointer = manager / "active-release.json"
+    state = pointer.read_bytes()
+    broken = json.loads(state)
+    broken["current"]["python"] = str(tmp_path / "missing-python")
+    pointer.write_text(json.dumps(broken), encoding="utf-8")
+    rejected = codex_install.verify_install(manager)
+    assert rejected["error_code"] == "manager_active_interpreter_unavailable"
+    pointer.write_bytes(state)
+    assert codex_install.verify_install(manager)["status"] == "verified"
+
+
+def test_activation_rejects_release_and_manager_links(tmp_path):
+    from tools import codex_install
+    from tools.mcp import install_portable_mcp
+    from tools.mcp import manage_portable_mcp as manager
+
+    release = install_portable_mcp.install(tmp_path / "release")
+    root = tmp_path / "manager"
+    python = Path(sys.executable)
+    manager.activate(root, release, python)
+    pointer = root / "active-release.json"
+    before = pointer.read_bytes()
+    with pytest.raises(ValueError, match="manager_root_inside_release"):
+        manager.activate(release / "nested-manager", release, python)
+    assert not (release / "nested-manager").exists()
+    link = tmp_path / "release-link"
+    try:
+        link.symlink_to(release, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"directory symlinks unavailable: {error}")
+    assert manager.diagnose(link, python)["error_code"] == "release_unsafe_path"
+    assert codex_install.verify_install(link)["error_code"] == "installed_launcher_unsafe"
+    with pytest.raises(ValueError, match="release_verification_failed"):
+        manager.activate(root, link, python)
+    assert pointer.read_bytes() == before
+
+    checkout_link = tmp_path / "source-link"
+    checkout_link.symlink_to(ROOT, target_is_directory=True)
+    with pytest.raises(ValueError, match="manager_root_must_be_outside_source_repository"):
+        manager.activate(checkout_link / "temporary-manager", release, python)
+    assert not (ROOT / "temporary-manager").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory fsync")
+def test_activation_retries_after_storage_failure_before_and_after_publication(tmp_path, monkeypatch):
+    from tools.mcp import manage_portable_mcp as manager
+
+    root = tmp_path / "manager"
+    first, second = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setattr(manager, "diagnose", lambda release, python: {
+        "status": "ok", "release": str(release),
+    })
+    python = Path(sys.executable)
+    manager.activate(root, first, python)
+    pointer = root / "active-release.json"
+    before = pointer.read_bytes()
+    real_sync = os.fsync
+
+    def fail_sync(directory):
+        def inject(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) == directory:
+                raise OSError(errno.ENOSPC, "simulated storage failure")
+            return real_sync(fd)
+        return inject
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "fsync", fail_sync(False))
+        with pytest.raises(OSError, match="simulated storage failure"):
+            manager.activate(root, second, python)
+    assert pointer.read_bytes() == before
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "fsync", fail_sync(True))
+        with pytest.raises(ValueError, match="publication_sync_failed"):
+            manager.activate(root, second, python)
+    assert json.loads(pointer.read_bytes())["current"]["release"] == str(second)
+    assert manager.activate(root, second, python)["previous"]["release"] == str(first)
+
+
 def test_manager_cli_returns_json_for_missing_release_without_traceback(tmp_path):
     missing = tmp_path / "private-name" / "absent-release"
     result = _manager_cli("diagnose", "--release", str(missing))
@@ -334,14 +438,14 @@ def test_manager_cli_returns_json_for_manifest_permission_error(monkeypatch, tmp
     release = tmp_path / "release"
     release.mkdir()
     manifest_path = release / "install-manifest.json"
-    original_read_text = Path.read_text
+    original_read_bytes = Path.read_bytes
 
     def denied(path, *args, **kwargs):
         if path == manifest_path:
             raise PermissionError("sensitive directory path")
-        return original_read_text(path, *args, **kwargs)
+        return original_read_bytes(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", denied)
+    monkeypatch.setattr(Path, "read_bytes", denied)
     code = manager.main(["diagnose", "--release", str(release)])
     captured = capsys.readouterr()
     payload = json.loads(captured.out)

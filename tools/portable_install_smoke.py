@@ -386,6 +386,119 @@ async def exercise_kinetics(session, helpers, skill_root, snapshot):
     return result["windows"]
 
 
+async def exercise_recent_examples(session, helpers, skill_root, snapshot, project, model_config):
+    from math import isclose
+
+    from jsonschema import validate
+
+    orchestration = "chem-real-compute-orchestration"
+    md = "chem-md-real-compute-runbook"
+    periodic = "chem-vasp-real-compute-runbook"
+    ml = "chem-ml-real-compute-runbook"
+    metrics = {"calls": 0, "response_bytes": 0}
+
+    def example(skill, tool, case):
+        return helpers.skill_example(skill, tool, case=case, skills_root=skill_root)
+
+    async def routed(server, tool, arguments):
+        validate(arguments, snapshot["rows"][server][tool]["inputSchema"])
+        return await call(session, "chem_compute_call_tool", {
+            "server": server, "tool": tool, "arguments": arguments,
+        }, metrics=metrics)
+
+    def compare_correction(text, body):
+        assert text["next_call"] == body["next_call"]
+
+    partial_args = example(orchestration, DISCOVER, "partial-named-selection")
+    validate(partial_args, snapshot["public"][DISCOVER]["inputSchema"])
+    partial = await call(
+        session, DISCOVER, partial_args, text_full=False, metrics=metrics,
+        inspect_summary=compare_correction,
+    )
+    assert partial["status"] == "partial" and partial["error"]["code"] == "unknown_tool"
+    assert [row["name"] for row in partial["tools"]] == ["vasp_kpoints_plan"]
+    corrected = await call(session, DISCOVER, {
+        **partial["next_call"]["arguments"], "text_mode": "full",
+    }, metrics=metrics)
+    assert [row["name"] for row in corrected["tools"]] == ["spectroscopy_broaden_ir"]
+
+    free_tool = "md_analysis_free_energy"
+    free_args = example(md, free_tool, "bar_bidirectional")
+    free = await routed("md-analysis", free_tool, free_args)
+    assert isclose(free["result"]["delta_kj_mol"], 1.0, rel_tol=1e-10)
+    assert free["result"]["scientific_qualification_passed"] is False
+    transport_tool = "md_analysis_transport_properties"
+    transport_args = example(md, transport_tool, "green_kubo_viscosity")
+    transport = (await routed("md-analysis", transport_tool, transport_args))["result"]
+    assert transport["units"] == "mPa*s" and transport["qualification"] == "not_evaluated"
+    assert isclose(transport["estimate"][0], 1.8026948839921577e-5, rel_tol=1e-10)
+    bad_transport = await routed("md-analysis", transport_tool, {
+        **transport_args, "time_ps": [*transport_args["time_ps"][:-1], 17],
+    })
+    assert bad_transport["result_status"] != "ok"
+    assert (await routed("md-analysis", transport_tool, transport_args))["result"] == transport
+
+    phonon_tool = "vasp_parse_phonon"
+    phonon_args = example(periodic, phonon_tool, "configuration_statistics")["arguments"]
+    workdir = project / "phonon fixture"
+    workdir.mkdir(exist_ok=True)
+    (workdir / "mesh.yaml").write_text(
+        "mesh: [1,1,1]\nnqpoint: 1\nnatom: 1\nphonon:\n"
+        "- q-position: [0,0,0]\n  weight: 1\n  band: [{frequency: 1}, {frequency: 2}, {frequency: 3}]\n",
+        encoding="utf-8",
+    )
+    phonon_args["workdir"] = str(workdir)
+    phonon = (await routed("vasp", phonon_tool, phonon_args))["result"]
+    assert phonon["mesh_review"]["status"] == "review"
+    statistics = phonon["configuration_statistics"]
+    populations = [row["population"] for row in statistics["populations"]]
+    assert all(isclose(value, expected) for value, expected in zip(populations, [.25, .75], strict=True))
+    states = phonon_args["configuration_statistics"]["states"]
+    states[1]["id"] = states[0]["id"]
+    invalid = (await routed("vasp", phonon_tool, phonon_args))["result"]["configuration_statistics"]
+    assert invalid["reason"] == "invalid_configurational_state_or_reference"
+    states[1]["id"] = "b"
+    restored = (await routed("vasp", phonon_tool, phonon_args))["result"]
+    assert restored["configuration_statistics"] == statistics
+
+    matrix_tool = "chem_compute_campaign_evidence_matrix"
+    matrix_args = example(orchestration, matrix_tool, "allocation-observations")
+    validate(matrix_args, snapshot["public"][matrix_tool]["inputSchema"])
+    matrix = await call(session, matrix_tool, matrix_args, metrics=metrics)
+    assert matrix["efficiency"]["costs"]["dft_core_hours"]["sum"] == 2
+    observations = matrix_args["tasks"][0]["scheduler_receipt"]["accounting_observations"]
+    observations.append({**observations[-1], "ElapsedRaw": 3600})
+    conflict = await call(session, matrix_tool, matrix_args, metrics=metrics)
+    assert conflict["reason"] == "conflicting_scheduler_accounting_observation"
+    observations.pop()
+    repaired = await call(session, matrix_tool, matrix_args, metrics=metrics)
+    assert repaired["efficiency"] == matrix["efficiency"]
+
+    profile_tool = "mlip_runtime_profile"
+    profile_args = example(ml, profile_tool, "local_family_availability")
+    model_config.unlink(missing_ok=True)
+    missing = (await routed("mlip", profile_tool, profile_args))["result"]
+    assert missing["code"] == "mlip_catalog_unavailable"
+    handoff = model_config.with_name("model-handoff.json")
+    handoff.write_text('{"environments": [], "models": [], "native_tools": []}', encoding="utf-8")
+    model_config.write_text(json.dumps({"handoff_path": str(handoff)}), encoding="utf-8")
+    profile = (await routed("mlip", profile_tool, profile_args))["result"]
+    assert profile["status"] == "ok" and not profile["publication_ready"]
+    assert set(profile["families"]) == set(profile_args["families"])
+    assert all(
+        row["availability"] == "unavailable" and row["scientific_qualification"] == "not_assessed"
+        for row in profile["families"].values()
+    )
+    return {
+        "calls": metrics["calls"], "response_bytes": metrics["response_bytes"],
+        "free_energy_kj_mol": free["result"]["delta_kj_mol"],
+        "viscosity_mpa_s": transport["estimate"],
+        "configuration_populations": populations,
+        "allocation_core_hours": matrix["efficiency"]["costs"]["dft_core_hours"]["sum"],
+        "model_families": profile["families"],
+    }
+
+
 async def smoke(base: Path):
     from mcp.client.stdio import stdio_client
 
@@ -460,6 +573,8 @@ async def smoke(base: Path):
     evidence.mkdir()
     env["CHEM_COMPUTE_EVIDENCE_ROOT"] = str(evidence)
     env["CHEM_COMPUTE_PROJECT_ROOT"] = str(project)
+    model_config = base / "portable-model-catalog.json"
+    env["CHEM_LOCAL_MODELS_CONFIG"] = str(model_config)
     source_skills = ROOT / ".codex" / "skills"
     installed_skills = moved / "skills"
     source_params = StdioServerParameters(
@@ -471,6 +586,9 @@ async def smoke(base: Path):
         _, source_version, _ = await exercise_read_only(session, helpers, source_skills, project)
         source_force = await exercise_status_and_batch(session, helpers, source_skills, source_catalog, project)
         source_windows = await exercise_kinetics(session, helpers, source_skills, source_catalog)
+        source_examples = await exercise_recent_examples(
+            session, helpers, source_skills, source_catalog, project, model_config,
+        )
     params = StdioServerParameters(
         command=sys.executable,
         args=["-I", str(moved / "launch.py")],
@@ -495,6 +613,12 @@ async def smoke(base: Path):
             session, helpers, installed_skills, installed_catalog, project
         )
         assert installation_force == source_force
+        installed_examples = await exercise_recent_examples(
+            session, helpers, installed_skills, installed_catalog, project, model_config,
+        )
+        assert {k: v for k, v in installed_examples.items() if k != "response_bytes"} == {
+            k: v for k, v in source_examples.items() if k != "response_bytes"
+        }
     examples = skill_bindings(source_catalog, source_skills, installed_skills, helpers)
     source_origin = parity.probe_new_process(ROOT / "tools" / "mcp")
     installed_origin = parity.probe_new_process(moved)
@@ -626,6 +750,10 @@ async def smoke(base: Path):
         "source_catalog": source_metrics,
         "installed_catalog": installed_metrics,
         "skill_examples_checked": examples,
+        "executed_recent_examples": {
+            "source": source_examples, "installed": installed_examples,
+            "fixture_kind": "constructed_local_inputs_and_synthetic_accounting",
+        },
         "timings": timings,
         "files_verification": files_receipt,
         "migrated_verify": migrated_verify,

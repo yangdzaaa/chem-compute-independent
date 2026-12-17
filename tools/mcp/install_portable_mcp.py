@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -611,7 +612,7 @@ def _verify_manager_state(manage: dict, target: Path, binding: dict) -> None:
     verified = manage["diagnose"](Path(binding["release"]), Path(binding["python"]))
     probe = verified.get("probe_output", {})
     if verified["status"] != "ok" or any(
-        binding.get(key) not in (None, probe.get(key))
+        binding.get(key) not in (None, verified.get(key, probe.get(key)))
         for key in ("release_id", "manifest_sha256")
     ):
         raise ValueError("portable_existing_manager_invalid")
@@ -772,7 +773,10 @@ def recover_interrupted_install(install_root: Path, backup: Path) -> Path:
             raise ValueError("install_recovery_root_occupied")
         launcher = backup / "launch.py"
         manifest_path = backup / "install-manifest.json"
-        if launcher.is_symlink() or manifest_path.is_symlink():
+        if (
+            launcher.is_symlink() or launcher.is_junction() or not launcher.is_file()
+            or manifest_path.is_symlink() or manifest_path.is_junction() or not manifest_path.is_file()
+        ):
             raise ValueError("install_recovery_backup_unsafe")
         manifest = json.loads(manifest_path.read_bytes())
         if (
@@ -801,7 +805,7 @@ def recover_interrupted_install(install_root: Path, backup: Path) -> Path:
 def _install_lock(root: Path):
     """Serialize writers and release the lock automatically if an installer is interrupted."""
     path = root.parent / f".{root.name}.install-lock"
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if path.is_symlink() or path.is_junction() or (path.exists() and not path.is_file()):
         raise ValueError("install_lock_unsafe")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags, 0o600), "r+b") as stream:
@@ -814,8 +818,12 @@ def _install_lock(root: Path):
                 import fcntl
 
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
+        except BlockingIOError as exc:
             raise ValueError("install_in_progress") from exc
+        except OSError as exc:
+            if os.name == "nt" and exc.errno == errno.EACCES:
+                raise ValueError("install_in_progress") from exc
+            raise
         yield
 
 
@@ -823,7 +831,7 @@ def _install_lock(root: Path):
 def _session_guard(root: Path):
     """Prevent replacement while a guarded process has this root on sys.path."""
     path = root.with_name("." + root.name + RUNTIME_LOCK_SUFFIX)
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if path.is_symlink() or path.is_junction() or (path.exists() and not path.is_file()):
         raise ValueError("install_runtime_lock_unsafe")
     try:
         with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as connection:
@@ -833,6 +841,8 @@ def _session_guard(root: Path):
             connection.execute("BEGIN EXCLUSIVE")
             yield
     except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+            raise OSError(errno.ENOSPC, "runtime guard storage is full") from exc
         if getattr(exc, "sqlite_errorcode", None) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
             raise ValueError("install_runtime_in_use") from exc
         raise ValueError("install_runtime_lock_unavailable") from exc

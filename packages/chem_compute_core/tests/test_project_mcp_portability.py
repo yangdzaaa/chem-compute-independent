@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib
 import json
@@ -114,8 +115,6 @@ def test_installer_keeps_current_launcher_available_while_copying_update(tmp_pat
 
 
 def test_install_retries_after_disk_full_without_publishing_partial_copy(tmp_path, monkeypatch):
-    import errno
-
     installer = importlib.import_module("install_portable_mcp")
     root = tmp_path / "试验 install"
     real_write = installer._write_snapshot
@@ -787,6 +786,7 @@ def test_registered_launch_migrates_while_old_process_keeps_lazy_modules(tmp_pat
 
 
 def test_migration_resumes_after_redirect_publication_fails(tmp_path, monkeypatch):
+    from tools import codex_install
     from tools.mcp import install_portable_mcp as installer
 
     root = installer.install(tmp_path / "注册入口")
@@ -798,13 +798,14 @@ def test_migration_resumes_after_redirect_publication_fails(tmp_path, monkeypatc
 
     def fail_publish(source, destination):
         if Path(destination) == launch:
-            raise OSError("registration publication interrupted")
+            raise OSError(errno.ENOSPC, "registration publication interrupted")
         replace(source, destination)
 
     with monkeypatch.context() as context:
         context.setattr(os, "replace", fail_publish)
-        with pytest.raises(ValueError, match="registration publication interrupted"):
-            installer.migrate_to_manager(root, manager, releases)
+        failed = codex_install.migrate_install(root, manager, releases)
+        assert failed["error_code"] == "insufficient_storage"
+        assert "registration publication interrupted" in failed["error"]
     assert launch.read_bytes() == before
     checkpoint = releases / ".migration-ready.json"
     checkpoint_bytes = checkpoint.read_bytes()

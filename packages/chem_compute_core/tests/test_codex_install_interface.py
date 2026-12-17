@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import shlex
@@ -162,6 +163,7 @@ def test_verify_preserves_integrity_pass_when_import_dependency_is_missing(tmp_p
         "import json, sys\n"
         "print(json.dumps({"
         "'status':'failed','error_code':'runtime_dependency_missing',"
+        "'missing_dependency':'mcp',"
         "'manifest_integrity_verified':True,'installed_integrity_verified':True,"
         "'runtime_imports_verified':False,'verified_files':12}))\n"
         "sys.exit(2)\n",
@@ -174,6 +176,33 @@ def test_verify_preserves_integrity_pass_when_import_dependency_is_missing(tmp_p
     assert result["installed_integrity_verified"] is True
     assert result["runtime_imports_verified"] is False
     assert result["runtime_handshake_verified"] is False
+    assert result["dependency"] == "mcp"
+
+
+def test_install_and_migrate_classify_full_storage(monkeypatch, tmp_path):
+    interface = _load_interface()
+
+    def full(_root):
+        raise OSError(errno.ENOSPC, "simulated full volume")
+
+    def interrupted(root, _manager, _releases):
+        try:
+            full(root)
+        except OSError as error:
+            raise ValueError("portable_migration_incomplete") from error
+
+    monkeypatch.setattr(
+        interface, "_load_installer",
+        lambda _root: SimpleNamespace(install=full, migrate_to_manager=interrupted),
+    )
+    root = tmp_path / "install"
+    install = interface.install_project(root)
+    migration = interface.migrate_install(root, tmp_path / "manager", tmp_path / "releases")
+    for result in (install, migration):
+        assert result["status"] == "failed"
+        assert result["error_code"] == "insufficient_storage"
+        assert result["repair_hint"]
+    assert not root.exists()
 
 
 @pytest.mark.parametrize(
