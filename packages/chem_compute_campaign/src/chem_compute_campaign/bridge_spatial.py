@@ -471,7 +471,7 @@ def _selectivity_covariance(selection, ratios, noise, parameter):
             parameter_covariance=None,
         )
     shares = np.array(list(selection["values"].values()))
-    gradient = (np.eye(len(shares)) - shares[:, None]) / selection["denominator_per_site_s"]
+    gradient = (np.eye(len(shares)) - shares[None, :]) / selection["denominator_per_site_s"]
     return dict(
         status="first_order_at_mean_product_flux",
         conditional_simulation_covariance=(gradient @ noise @ gradient.T).tolist(),
