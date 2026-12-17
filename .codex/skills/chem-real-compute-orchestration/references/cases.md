@@ -1,5 +1,37 @@
 # 快照 73 既有 AI 审阅笔记，待人工确认
 
+## A/B/C 配对回放
+
+在 `chem_compute_list_tools` 找到 `chem_compute_campaign_evidence_matrix` 的完整定义后调用。以下是受控回执样例，A 为直接 DFT，B 为高度扫描后 DFT。C 缺失。B 首次失败、第二次验收、随后重复执行失败。回放预期 B 首次最大活动原子力为 3 eV/Å，三次共 15 次 SCF，4 CPU·h。验收撤回时提供 `withdrawal_source_ref`，从同一组原始回执重放，仍计入失败和重复执行的资源。
+
+每个配对需要相同母结构、晶面、物种、DFT 设置、验收规则与计算环境。提供实际 DFT 硬件。有可复核标识时，在母结构和作业回执同时填写 `dft_resource_profile` 和 `clean_reference_sha256`。列明 `rotation_group`，避免亲本、相同几何或旋转变体跨金属留出边界。模型版本等抽样标签取自冻结的 `origins`。金属、晶面和物种始终划分抽样总体，`stratify_by` 可进一步细分。
+
+在 `paired-dft.v2` 中，`acceptance_attempt` 指向首个仍有效的验收，`state` 保留最近执行状态。读 `metrics.*.delta` 时以 B−A 或 C−A 为准。它先在亲本内平均，再让每个亲本贡献相同权重。t 区间要求独立亲本，样本少时仅作描述。`finite_roster` 按整体样本框的分层容量加权，缺任一已抽样的差值时，估计及标准误留空。验收和身份的 `roster_bounds` 把全名册未抽取和无标签的结果取最有利与最不利值，表示确定性上下界。读 `decision_reasons` 定位待补的对照、资源或资格证据。
+
+把共享洁净基底和一次性模型加载保留为独立的任务系统，设置 `cost_only=true` 使其仍计入资源统计和工作流费用。候选资格指标的分母仅包含候选系统。使用 `paired.overhead_system_ids` 引用这些系统，按 `shared` 或 A/B/C 归属，同一系统只引用一次。共享费用尚未摊给各层时，配对报告保留资源差值并暂缓给出工作流优先建议。需要端到端成本时，为各方案分别列出 `efficiency.workflows[].stages`，每个方案内共享步骤只列一次。以报告的 DFT CPU·h、MLIP CPU·h、GPU·h、模型加载秒及明确币种的费用为单位。
+
+ML 选样回填使用 `mlip_compare_model_agreement` 的原始 `paired` 与 `paired_sha256`。传入更新过的、通过设计哈希复核的筛选回执，再与已有的 DFT 尝试回执配对。按 `screen_sha256` 读去重后的 `paired.screening`。池级召回上下界、错淘区间和标准误保留原标签覆盖和抽样假设。跨池差值需共同参照和可支持的联合误差模型。遇到哈希错配时重新读取原回执或按原抽样设计回填，检查母结构与方法身份后重试。排序或较低初始力本身不足以证明科学通过或节省。 [AdsorbML 对照设计](https://arxiv.org/html/2211.16486v3) · [分层抽样](https://online.stat.psu.edu/stat506/Lesson06) · [Slurm 计费字段](https://slurm.schedmd.com/sacct.html)
+
+```json mcp=chem_compute_campaign_evidence_matrix case=paired-retry-overhead
+{
+  "tasks": [
+    {"system_id":"direct","pair_id":"pair","arm":"A","attempt":1,"state":"COMPLETED","submitted":true,"accepted":true,"result_id":"r-a","initial_hash":"initial","parent_id":"surface","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"host","first_force":2,"scf_iterations":20,"ionic_steps":4,"dft_core_hours":4},
+    {"system_id":"height","pair_id":"pair","arm":"B","attempt":1,"state":"FAILED","submitted":true,"initial_hash":"initial","parent_id":"surface","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"host","first_force":3,"scf_iterations":5,"ionic_steps":1,"dft_core_hours":1},
+    {"system_id":"height","pair_id":"pair","arm":"B","attempt":2,"state":"COMPLETED","accepted":true,"result_id":"r-b","initial_hash":"initial","parent_id":"surface","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"host","first_force":1,"scf_iterations":8,"ionic_steps":2,"dft_core_hours":2},
+    {"system_id":"height","pair_id":"pair","arm":"B","attempt":3,"state":"FAILED","initial_hash":"initial","parent_id":"surface","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"host","first_force":4,"scf_iterations":2,"ionic_steps":1,"dft_core_hours":1},
+    {"system_id":"clean-slab","attempt":1,"state":"COMPLETED","cost_only":true,"submitted":true,"dft_core_hours":2,"mlip_cpu_hours":0,"gpu_hours":0,"model_load_s":0},
+    {"system_id":"model-start","attempt":1,"state":"COMPLETED","cost_only":true,"dft_core_hours":0,"mlip_cpu_hours":1,"gpu_hours":0.5,"model_load_s":18}
+  ],
+  "efficiency":{"closed":true,"workflows":[{"id":"height-with-setup","stages":["clean-slab","model-start","height"],"currency":"CNY"}]},
+  "paired":{
+    "from_tasks":true,
+    "holdout_metals":["Cu"],
+    "origins":[{"pair_id":"pair","initial_hash":"initial","parent_id":"surface","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"host"}],
+    "overhead_system_ids":{"shared":["clean-slab"],"B":["model-start"]}
+  }
+}
+```
+
 ## review:R17 · Slurm 批作业退出码的含义
 
 Slurm 的 ExitCode 用冒号分隔进程退出状态和终止信号。sbatch 记录批处理脚本状态，srun 记录它所执行命令的状态。

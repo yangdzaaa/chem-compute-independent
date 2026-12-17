@@ -322,6 +322,19 @@ def _decision(row):
     return row.get("accepted") if type(row.get("accepted")) is bool else None
 
 
+def scientific_attempt_decisions(ordered_attempts):
+    """Revoke earlier copies of the same result within the ordered system history."""
+    withdrawn = set()
+    decisions = []
+    for row in reversed(ordered_attempts):
+        result_id = row.get("result_id")
+        decision = _decision(row)
+        if row.get("acceptance_withdrawn") is True and result_id:
+            withdrawn.add(result_id)
+        decisions.append(None if decision is True and result_id in withdrawn else decision)
+    return list(reversed(decisions))
+
+
 def _cost_bounds(rows, key, complete):
     exact = _stats(rows, key)
     lower_key = key + "_lower"
@@ -537,6 +550,8 @@ def _transfer_cost(summary, bind):
 def observed_attempt(task):
     """Join explicit project and allocation receipts, never scheduler steps or inferred labels."""
     row = dict(task)
+    if "cost_only" in row and type(row["cost_only"]) is not bool:
+        raise ValueError("cost_only_must_be_boolean")
     row.pop("_verified_allocation_epoch", None)
     row.pop("_allocation_share_basis", None)
     if row.get("acceptance_withdrawn") is True and (
@@ -698,10 +713,13 @@ def observed_attempt(task):
 
 
 def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
-    first = [r for r in rows if r["attempt"] == 1 and r.get("submitted") is True]
+    scientific = [r for r in rows if not r.get("cost_only")]
+    candidates = {key: group for key, group in attempts.items() if not group[0].get("cost_only")}
+    scientific_gaps = gaps & candidates.keys()
+    first = [r for r in scientific if r["attempt"] == 1 and r.get("submitted") is True]
     first_systems = {row["system_id"] for row in first}
     missing_first = {
-        row["system_id"] for row in rows if row.get("submitted") is True
+        row["system_id"] for row in scientific if row.get("submitted") is True
     } - first_systems
     outcomes = _outcomes(
         [r["_scientific_decision"] for r in first] + [None] * len(missing_first), closed
@@ -709,9 +727,9 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
     received = _outcomes(
         [r.get("scheduler_accepted") for r in first] + [None] * len(missing_first), closed
     )
-    passed = [r for r in rows if r["_scientific_decision"] is True]
+    passed = [r for r in scientific if r["_scientific_decision"] is True]
     results = {r["result_id"] for r in passed if r.get("result_id")}
-    pending = [r for r in rows if r["_scientific_decision"] is None]
+    pending = [r for r in scientific if r["_scientific_decision"] is None]
     total = costs["dft_core_hours"]
     delivered_systems = {
         r["system_id"] for r in passed if r.get("result_id") and r.get("accepted_s") is not None
@@ -726,8 +744,7 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
             earliest = stamp if earliest is None else min(earliest, stamp)
             prepared_by_attempt[system, r["attempt"]] = earliest
     unidentified = sum(not r.get("result_id") for r in passed)
-    complete = closed and not gaps and not pending and not unidentified
-    core = total["sum"] if complete and not total["unknown"] else None
+    complete = closed and not scientific_gaps and not pending and not unidentified
     discarded = [r for r in rows if r.get("invalid_cost") is True]
     traced = {
         r["result_id"]
@@ -748,7 +765,9 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
             if not _number(elapsed) or elapsed < 0:
                 raise ValueError("invalid_result_time")
             spans.append(elapsed)
-    maximum_results = len(results) + len(pending) + unidentified if closed and not gaps else None
+    maximum_results = (
+        len(results) + len(pending) + unidentified if closed and not scientific_gaps else None
+    )
     retries = [
         True
         if any(row["attempt"] > 1 for row in group)
@@ -757,7 +776,7 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
         else None
         for group in attempts.values()
     ]
-    c_valid_denominator = len(attempts)
+    c_valid_denominator = len(candidates)
     identified_systems = {row["system_id"] for row in passed if row.get("result_id")}
     possible_systems = identified_systems | {row["system_id"] for row in passed + pending}
     c_valid = {
@@ -791,6 +810,7 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
             for row in rows
         )
     )
+    core = total["sum"] if complete and resource_closed and not total["unknown"] else None
     per_result = {}
     for metric in (
         "dft_core_hours",
@@ -809,6 +829,14 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
     return {
         "attempts": len(rows),
         "systems": len(attempts),
+        **(
+            {
+                "cost_only_attempts": len(rows) - len(scientific),
+                "cost_only_systems": len(attempts) - len(candidates),
+            }
+            if len(scientific) != len(rows)
+            else {}
+        ),
         "states": dict(Counter(r.get("state") or "unknown" for r in rows)),
         "first_scheduler_acceptance": received,
         "first_scientific_acceptance": outcomes,
@@ -938,11 +966,18 @@ def _workflow_cost(spec, attempts, history):
             retries += len(group) - 1
             billed.extend(group)
             executions.extend(group)
-            active |= any(
+            group_active = any(
                 (r.get("scheduler_state") or str(r.get("state") or "").upper())
                 in _OPEN_ACCOUNTING_STATES
                 for r in group
             )
+            active |= group_active
+            if group[0].get("cost_only"):
+                if key in history:
+                    raise ValueError("cost_only_stage_cannot_supply_scientific_reuse")
+                if group_active or gaps:
+                    missing.append(key)
+                continue
         accepted = [r for r in group if r["_scientific_decision"] is True]
         pending_attempts = [r for r in group if r["_scientific_decision"] is None]
         if key in history:
@@ -982,7 +1017,7 @@ def _workflow_cost(spec, attempts, history):
     if not _number(span):
         raise ValueError("workflow_time_overflow")
     elapsed = None
-    if window_complete and not missing and None not in starts + ends:
+    if window_complete and ends and not missing and None not in starts + ends:
         elapsed = max(ends) - min(starts)
         span = elapsed
     if any(r.get("currency") != currency for r in billed if r.get("fee") is not None):
@@ -1132,7 +1167,9 @@ def _stratum(rows, closed):
         "input_only": sum(
             count for state, count in states.items() if str(state).upper() in INPUT_ONLY_STATES
         ),
-        "accepted": _outcomes((r["_scientific_decision"] for r in rows), closed),
+        "accepted": _outcomes(
+            (r["_scientific_decision"] for r in rows if not r.get("cost_only")), closed
+        ),
         **{
             k: _stats(rows, k, validate=False)
             for k in ("dft_core_hours", "mlip_cpu_hours", "gpu_hours")
@@ -1262,8 +1299,16 @@ def evaluate_efficiency(tasks, options):
         if type(row["attempt"]) is not int or row["attempt"] < 1:
             raise ValueError("invalid_attempt_number")
         row["_scientific_decision"] = _decision(row)
-        queue[row["system_id"]].append(row)
+        group = queue[row["system_id"]]
+        if group and bool(group[0].get("cost_only")) != bool(row.get("cost_only")):
+            raise ValueError("mixed_cost_only_attempts")
+        group.append(row)
     closed = options.get("closed") is True
+    for group in queue.values():
+        if any(row.get("acceptance_withdrawn") is True for row in group):
+            ordered = sorted(group, key=lambda row: row["attempt"])
+            for row, decision in zip(ordered, scientific_attempt_decisions(ordered), strict=True):
+                row["_scientific_decision"] = decision
     costs = {k: _stats(rows, k) for k in COSTS}
     strata = {}
     for field in options.get("group_by", DIMENSIONS):
