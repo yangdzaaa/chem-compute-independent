@@ -78,6 +78,19 @@ def test_two_cv_surface_stdio(tmp_path):
             replay = request | dict(colvar_segment_state=first["colvar_segment_state"])
             warm = await call(replay)
             assert [row["reused_segments"] for row in warm["sources"]] == [1, 1]
+            packed = await call(replay | dict(colvar_state_encoding="gzip_base64"))
+            receipt = packed["colvar_segment_state"]
+            assert receipt["encoding"] == "gzip_base64"
+            decoded = await call(replay | dict(colvar_segment_state=receipt))
+            assert decoded["probability_mass"] == warm["probability_mass"]
+            assert [row["reused_segments"] for row in decoded["sources"]] == [1, 1]
+            damaged = receipt | dict(sha256="0" * 64)
+            assert "damaged packed" in await call(
+                replay | dict(colvar_segment_state=damaged), "error"
+            )
+            assert (await call(replay | dict(colvar_segment_state={})))[
+                "probability_mass"
+            ] == decoded["probability_mass"]
             write(right, [2, 5], 1)
             partial = await call(replay)
             assert [row["reused_segments"] for row in partial["sources"]] == [1, 0]

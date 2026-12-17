@@ -100,6 +100,10 @@ def tools() -> list[ToolSpec]:
                     "type": "object",
                     "description": "Opt-in reuse of closed COLVAR segments, sampling diagnostics and compatible WHAM histograms. Pass {} initially.",
                 },
+                "colvar_state_encoding": {
+                    "enum": ["json", "gzip_base64"],
+                    "description": "Optional compact transport of COLVAR segment state. Return the complete packed object on a subsequent request. Default json.",
+                },
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "contrast_path_bins": {**indices, "minItems": 2, "description": "Ordered contiguous zero-based bins for endpoint difference and path maximum above the first bin. May cross the seam on a periodic grid."},
@@ -490,6 +494,15 @@ def md_analysis_bias(arguments: JsonDict) -> JsonDict:
     if readiness["blockers"]:
         return md_analysis_blocked_payload(readiness)
     options = {k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    encoding = options.pop("colvar_state_encoding", "json")
+    state = options.get("colvar_segment_state")
+    if encoding != "json" or (state and "encoding" in state):
+        from chem_compute_md.trajectory_state import ENCODING, pack_state, unpack_state
+
+        if state is None or encoding not in ("json", ENCODING):
+            raise ValueError("compact COLVAR transport requires colvar_segment_state")
+        if "encoding" in state:
+            options["colvar_segment_state"] = unpack_state(state)
     if "surface" in options:
         from chem_compute_md.bias_surface import surface_profile
 
@@ -500,6 +513,8 @@ def md_analysis_bias(arguments: JsonDict) -> JsonDict:
         from chem_compute_md.bias import profile
 
         result = profile(**options)
+    if encoding != "json" and "colvar_segment_state" in result:
+        result["colvar_segment_state"] = pack_state(result["colvar_segment_state"])
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 

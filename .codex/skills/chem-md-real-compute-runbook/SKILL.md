@@ -344,7 +344,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `contrast_path_bins` 按顺序列出连续箱，可跨周期缝。输出终箱减起箱的自由能差和路径最大值减起箱的离散势垒。路径含空箱时势垒留空。区间用同一副本或同一时间块内的成对差值计算，按各块独立解释。势垒分辨率受反应坐标和分箱限制。
 
-在同一观测帧上有两个反应坐标时，用 `surface.axes` 声明各自单位、网格和周期。数组外层按第一轴分箱，内层按第二轴分箱。`surface.windows` 支持同温、同一无偏 Hamiltonian 的可分离双轴谐和窗，每个 `k` 对应 kJ/mol/该轴单位²。求解在原始 CV 对上进行，输出两轴联合概率质量及按箱面积归一的 PMF。空格留空。报告 `state_overlap` 的谱隙和窗口矩阵，若窗口失联，按报错的窗编号核对二维覆盖与偏置强度。补窗后使用上次的 `colvar_segment_state` 重用未变的闭合来源，再重解耦合 MBAR 权重；缓存以 `{}` 启用。窗口编号按输入顺序。
+在同一观测帧上有两个反应坐标时，用 `surface.axes` 声明各自单位、网格和周期。数组外层按第一轴分箱，内层按第二轴分箱。`surface.windows` 支持同温、同一无偏 Hamiltonian 的可分离双轴谐和窗，每个 `k` 对应 kJ/mol/该轴单位²。求解在原始 CV 对上进行，输出两轴联合概率质量及按箱面积归一的 PMF。空格留空。报告 `state_overlap` 的谱隙和窗口矩阵，若窗口失联，按报错的窗编号核对二维覆盖与偏置强度。补窗后使用上次的 `colvar_segment_state` 重用未变的闭合来源，再重解耦合 MBAR 权重。缓存以 `{}` 启用，使用 `colvar_state_encoding="gzip_base64"` 可压缩跨会话回执。下次传完整对象；校验失败时恢复正确回执或传 `{}` 重读。窗口编号按输入顺序。
 
 下例使用相同的显式平衡后时窗读取两列 COLVAR。续段可用 `continuations`，任一非周期 CV、周期等价值或 `rbias` 在重复时间戳不一致时都须先核对重启源。若已有 `V-c(t)`，可改用 `surface.reweight.colvar` 声明 `bias` 和 `energy_unit`。也可直接输入成对 `samples` 与 `rbias_kj_mol`，时间筛选限于文件来源。`weight_ess` 衡量权重集中，另查每轴时间相关诊断。声明 `blocks` 和 `surface.reference_cell` 可得到成对块区间，仍需验证各块独立、覆盖及平衡性。[PyMBAR FES](https://pymbar.readthedocs.io/en/master/fes_with_pymbar.html)
 
