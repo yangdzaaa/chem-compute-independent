@@ -139,6 +139,22 @@ def _summary(samples, groups, independent, products, duration, *, covariance, se
         result["replica_observations"] = [
             dict(seed=seed, **row["observation"]) for seed, row in samples.items()
         ]
+    film = next(iter(samples.values())).get("film")
+    if film:
+        result["film_boundary"] = {
+            name: {
+                key: float(
+                    np.mean(
+                        [
+                            np.mean([samples[seed]["film"][name][key] for seed in group])
+                            for group in groups
+                        ]
+                    )
+                )
+                for key in fields
+            }
+            for name, fields in film.items()
+        }
     for field, names, label, error in [
         ("concentration", ["C", "N"], "concentration_mol_L", "concentration_sem_mol_L"),
         ("production", products, "production_per_site_s", "production_sem_per_site_s"),
@@ -207,6 +223,21 @@ def _summary(samples, groups, independent, products, duration, *, covariance, se
                 charge = averages("charge_density")
                 fields.append("charge_density_e_nm3")
                 omitted = np.column_stack((omitted, (charge.sum() - charge) / (n - 1)))
+            if film:
+                matrix = np.asarray(
+                    [
+                        np.mean(
+                            [
+                                [samples[seed]["film"][name]["end_activity"] for name in film]
+                                for seed in group
+                            ],
+                            axis=0,
+                        )
+                        for group in groups
+                    ]
+                )
+                fields.extend(f"film_end_activity:{name}" for name in film)
+                omitted = np.column_stack((omitted, (matrix.sum(0) - matrix) / (n - 1)))
             if leave_selectivity is not None:
                 fields.extend(f"selectivity:{name}" for name in products)
                 omitted = np.column_stack((omitted, leave_selectivity))
@@ -346,12 +377,35 @@ def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
                 extent = np.zeros(len(net.steps))
                 produced = np.zeros(len(cfg.products))
                 resolution = np.zeros(len(cfg.products))
+                film = req["film_boundary"] or {}
+                film_window = {
+                    name: dict(
+                        initial_activity=row["initial_activity"],
+                        end_activity=row["initial_activity"],
+                        integrated_bulk_influx_per_site=0.0,
+                        integrated_reaction_exchange_per_site=0.0,
+                        inventory_balance_error_per_site=0.0,
+                    )
+                    for name, row in film.items()
+                }
                 for pair, h in zip(merged_activities, spans, strict=True):
                     for label, activity in zip(("C", "N"), pair, strict=True):
                         req["species"][cfg.markers[label]]["activity"] = float(activity)
                     req["time_s"] = float(h)
                     out = solve(req, integrate_flux=True)
                     req["initial"] = out["coverage"]
+                    for name, window in film_window.items():
+                        layer = out["film_boundary"][name]
+                        film[name]["initial_activity"] = window["end_activity"] = layer["activity"]
+                        window["integrated_bulk_influx_per_site"] += layer[
+                            "integrated_bulk_influx_per_site"
+                        ]
+                        window["integrated_reaction_exchange_per_site"] += out["yield_per_site"][
+                            name
+                        ]
+                        window["inventory_balance_error_per_site"] += layer[
+                            "inventory_balance_error_per_site"
+                        ]
                     extent += out["extent"]
                     produced += [out["yield_per_site"][k] for k in cfg.products]
                     resolution += [
@@ -368,6 +422,7 @@ def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
                     coverage=list(out["coverage"].values()),
                     surface=list(out["coverage"]),
                     steps=[s.ts for s in net.steps],
+                    **({"film": film_window} if film_window else {}),
                 )
                 if exp.retain_window_observations:
                     lo, hi = native[w : w + 2]

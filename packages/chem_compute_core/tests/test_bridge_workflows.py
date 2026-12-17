@@ -389,6 +389,7 @@ def _md_receipt(
     isolate_seed_two=False,
     delayed_aimd=False,
     mlp=False,
+    mlp_segments=False,
 ):
     top = workdir / "top.gro"
     top.write_text(
@@ -400,10 +401,10 @@ def _md_receipt(
         + " 5 5 5\n"
     )
     path = workdir / "samples.xtc"
-    times = np.arange(6, dtype=np.float32)
+    times = np.arange(132 if mlp_segments else 6, dtype=np.float32)
     symbols = ["Pt", "C", "N", "Pt"] if two_surface_sites else ["Pt", "C", "N"]
     surface = [0, 3] if two_surface_sites else [0]
-    coords = np.zeros((6, len(symbols), 3), np.float32)
+    coords = np.zeros((len(times), len(symbols), 3), np.float32)
     coords[:, 1, 2] = np.where(times % 3 == 0, 0.4, 0.1)
     coords[:, 2, 2] = 0.15
     if two_surface_sites:
@@ -425,8 +426,25 @@ def _md_receipt(
 
         top = path = workdir / "trajectory.extxyz"
         if mlp:
-            page = _mlp_geometry_page(process, workdir, coords)
-            path.write_bytes(page["value"]["extxyz"].encode())
+            if mlp_segments:
+                segments = [
+                    _mlp_geometry_page(process, workdir, coords[:129], page_limit=128),
+                    _mlp_geometry_page(process, workdir, coords[129:], offset=129, page_limit=128),
+                ]
+                page = kinetics_case("mlp-contiguous-segments")["handoff"]["md_analysis"][
+                    "mlp_trajectory"
+                ]
+                page["segments"] = segments
+                path.write_bytes(
+                    b"".join(
+                        row["value"]["extxyz"].encode()
+                        for segment in segments
+                        for row in segment["pages"]
+                    )
+                )
+            else:
+                page = _mlp_geometry_page(process, workdir, coords)
+                path.write_bytes(page["value"]["extxyz"].encode())
         else:
             write(
                 path,
@@ -485,7 +503,7 @@ def _md_receipt(
                 discard_ps=0,
                 stride=1,
                 block_frames=2,
-                extract=list(range(6)),
+                extract=list(range(len(times))),
                 surface=surface,
                 carbon=[1],
                 nitrogen=[2],
@@ -521,7 +539,9 @@ def _md_receipt(
     )
 
 
-def _mlp_geometry_page(process, workdir, coords):
+def _mlp_geometry_page(
+    process, workdir, coords, *, offset=0, page_limit=None, trajectory_id="controlled-md"
+):
     from chem_compute_ml.mlp_fitting_data import digest, json_bytes
 
     tool = {"server": "ml-train", "tool": "mlp_read_receipt"}
@@ -546,43 +566,74 @@ def _mlp_geometry_page(process, workdir, coords):
             potential_energy_ev=-i * 0.01,
             fixed_indices=[],
         )
-        for i, frame in enumerate(coords)
+        for i, frame in enumerate(coords, offset)
     ]
     result = dict(
         status="ok",
-        trajectory_id="controlled-md",
+        trajectory_id=trajectory_id,
         parent_id="controlled-Pt",
         model_sha256="a" * 64,
+        run_sha256=digest({"trajectory": trajectory_id}),
+        segment_start_step=frames[0]["step"] - 2,
+        end_step=frames[-1]["step"],
+        sample_stride=2,
+        momenta_restored=True,
         frames=frames,
     )
     raw = json_bytes(
         dict(
             version="chem.compute.ml.mlp-workflow.v1",
             operation="dynamics",
-            request_sha256="b" * 64,
+            request_sha256=digest({"trajectory": trajectory_id, "segment_start_frame": offset}),
             result=result,
             result_sha256=digest(result),
         )
     )
-    file = workdir / "mlp-dynamics-fixture.json"
+    file = workdir / f"mlp-dynamics-fixture-{trajectory_id}-{offset}.json"
     file.write_bytes(raw)
     from hashlib import sha256
 
     ref = dict(path=str(file), sha256=sha256(raw).hexdigest())
-    response = call_mcp_tool(
-        process,
-        "chem_compute_call_tool",
-        dict(
-            tool,
-            arguments=dict(
-                project_root=str(workdir),
-                request=dict(operation="inspect", section=case["section"], receipt=ref, limit=6),
+
+    def read(section, offset=0, limit=1):
+        response = call_mcp_tool(
+            process,
+            "chem_compute_call_tool",
+            dict(
+                tool,
+                arguments=dict(
+                    project_root=str(workdir),
+                    request=dict(
+                        operation="inspect",
+                        section=section,
+                        receipt=ref,
+                        offset=offset,
+                        limit=limit,
+                    ),
+                ),
             ),
-        ),
-        76,
-    )
-    assert not response["error"], response
-    return response["result"]
+            76,
+        )
+        assert not response["error"], response
+        return response["result"]
+
+    pages = []
+    start = 0
+    while start is not None:
+        pages.append(read(case["section"], start, page_limit or len(coords)))
+        start = pages[-1]["value"]["next_offset"]
+    return dict(pages=pages, summary=read("summary")) if page_limit is not None else pages[0]
+
+
+def kinetics_case(case):
+    import json
+
+    from _mcp_test_helpers import ROOT, portable_test_binding
+
+    binding = portable_test_binding()
+    root = binding[1] / "skills" if binding else ROOT / ".codex/skills"
+    text = (root / "chem-reaction-kinetics/references/cases.md").read_text()
+    return json.loads(text.split(f"case={case}\n", 1)[1].split("\n```", 1)[0])["task"]
 
 
 def _spatial_task(predictor, frame):
@@ -1695,7 +1746,83 @@ def test_energy_parents_withhold_conflicting_evidence(multi, tmp_path, monkeypat
     ]
 
 
-@pytest.mark.parametrize("mode", ["xtc", "aimd", "mlp", "double_irregular"])
+def test_mlp_replica_lineage_from_source_mcp(tmp_path, monkeypatch):
+    from test_md_profile_handoff import coupled
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    call = "chem_compute_campaign_plan_followups"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=call, detail="full"),
+            2,
+        )["tools"][0]["inputSchema"]
+        md = _md_receipt(process, tmp_path, aimd=True, mlp=True)
+        other = tmp_path / "other.extxyz"
+        xyz = np.array([row["xyz_nm"] for row in md["result"]["snapshots"]])
+        xyz[:, 1, 2] = 0.4
+        page = _mlp_geometry_page(process, tmp_path, xyz, trajectory_id="second-md")
+        other.write_bytes(page["value"]["extxyz"].encode())
+        producer = dict(server="md-analysis", tool="md_analysis_interface")
+        result = call_mcp_tool(
+            process,
+            "chem_compute_call_tool",
+            dict(
+                producer,
+                arguments=dict(
+                    paths=md["paths"],
+                    topology=md["topology"],
+                    seed=1,
+                    replicas=[dict(seed=2, paths=[str(other)])],
+                    discard_ps=0,
+                    stride=1,
+                    block_frames=2,
+                    extract=list(range(6)),
+                    surface=md["surface"],
+                    carbon=md["carbon"],
+                    nitrogen=md["nitrogen"],
+                    edges_nm=md["result"]["edges_nm"],
+                    joint_blocks=True,
+                    aimd=md["result"]["declared_time_grid"],
+                ),
+            ),
+            80,
+        )
+        assert result["status"] == "ok", result["error"]
+        pages = [
+            dict(seed=2, trajectory=page),
+            dict(seed=1, trajectory=md["mlp_trajectory"]),
+        ]
+        md.update(
+            result=result["result"],
+            replica_paths=[md["paths"], [str(other)]],
+            mlp_trajectory={"replicas": pages},
+        )
+        case = coupled(md)
+        first = call_mcp_tool(process, call, dict(task=task("ensemble", case)), 81)
+        assert first["status"] == "ok", first["caveats"]
+        prediction = first["required_followups"][0]
+        lineage = prediction["md_source"]["mlp_trajectory"]["replicas"]
+        assert [(row["seed"], row["trajectory_id"]) for row in lineage] == [
+            (1, "controlled-md"),
+            (2, "second-md"),
+        ]
+        assert prediction["joint_exposure_observation"]["occupied_fraction"] == pytest.approx(1 / 3)
+        pages[0]["seed"] = 1
+        blocked = call_mcp_tool(process, call, dict(task=task("ensemble", case)), 82)
+        assert blocked["caveats"] == ["MLP_trajectory_sources_must_match_replica_seeds"]
+        pages[0]["seed"] = 2
+        assert call_mcp_tool(process, call, dict(task=task("ensemble", case)), 83) == first
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("mode", ["xtc", "aimd", "mlp", "mlp_segments", "double_irregular"])
 def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     process = start_mcp_server("compute")
@@ -1717,11 +1844,12 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         md = _md_receipt(
             process,
             tmp_path,
-            mode in {"aimd", "mlp"},
+            mode in {"aimd", "mlp", "mlp_segments"},
             irregular=double,
             double=double,
             two_surface_sites=mode == "xtc",
-            mlp=mode == "mlp",
+            mlp=mode in {"mlp", "mlp_segments"},
+            mlp_segments=mode == "mlp_segments",
         )
         parent = task("frame", request(md), "md_interface")
         view = call_mcp_tool(process, call, dict(task=parent), 5)
@@ -1778,31 +1906,67 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         assert compared["window_s"] == [2.0, 20.0]
         assert set(compared["kmc_flux_per_site_s"]) == {"Cout", "Nout"}
         assert compared["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
-        if mode == "mlp":
+        if mode in {"mlp", "mlp_segments"}:
             identity = compared["mlp_trajectory"]
-            assert identity["source_receipt"] == md["mlp_trajectory"]["receipt"]
             assert identity["trajectory_id"] == "controlled-md"
             assert (
-                identity["sampled_frames"] == 6
+                identity["sampled_frames"] == (132 if mode == "mlp_segments" else 6)
                 and identity["evidence_kind"] == "unlabeled_geometry"
             )
+            if mode == "mlp_segments":
+                assert [segment["offset"] for segment in identity["segments"]] == [0, 129]
+                assert [segment["page_count"] for segment in identity["segments"]] == [2, 1]
+                left, right = (segment["dynamics_run"] for segment in identity["segments"])
+                assert left["run_sha256"] == right["run_sha256"]
+                assert left["end_step"] == right["start_step"] == 266
+            else:
+                assert identity["source_receipt"] == md["mlp_trajectory"]["receipt"]
             changed = deepcopy(options)
             parent_page = changed["items"][2]["handoff"]["md_analysis"]["mlp_trajectory"]
-            parent_page["value"]["extxyz"] += "\n"
+            if mode == "mlp_segments":
+                parent_page["segments"][0]["pages"].reverse()
+            else:
+                parent_page["value"]["extxyz"] += "\n"
             blocked = call_mcp_tool(process, call, dict(task=changed), 77)
             assert blocked["details"]["mean"]["caveats"] == [
                 "dependency_failed_or_missing:['frame']"
             ]
-            assert next(row["reason"] for row in blocked["rows"] if row["task_id"] == "frame") == (
-                "MLP_trajectory_page_digest_mismatch"
+            expected_reason = (
+                "MLP_requires_complete_trajectory_page_and_receipt_identity"
+                if mode == "mlp_segments"
+                else "MLP_trajectory_page_digest_mismatch"
             )
-            parent_page["value"]["extxyz"] = md["mlp_trajectory"]["value"]["extxyz"]
-            parent_page["value"]["next_offset"] = 6
-            truncated = call_mcp_tool(process, call, dict(task=changed), 79)
-            assert next(
-                row["reason"] for row in truncated["rows"] if row["task_id"] == "frame"
-            ) == ("MLP_requires_complete_trajectory_page_and_receipt_identity")
-            parent_page["value"]["next_offset"] = None
+            assert (
+                next(row["reason"] for row in blocked["rows"] if row["task_id"] == "frame")
+                == expected_reason
+            )
+            if mode == "mlp_segments":
+                parent_page["segments"][0]["pages"].reverse()
+                first, second = parent_page["segments"]
+                summary = second["summary"]
+                second["summary"] = first["summary"]
+                mismatched = call_mcp_tool(process, call, dict(task=changed), 80)
+                assert (
+                    next(row["reason"] for row in mismatched["rows"] if row["task_id"] == "frame")
+                    == "MLP_segment_requires_matching_summary_receipt"
+                )
+                second["summary"] = summary
+                run = summary["value"]["run_sha256"]
+                summary["value"]["run_sha256"] = "0" * 64
+                mismatched = call_mcp_tool(process, call, dict(task=changed), 81)
+                assert (
+                    next(row["reason"] for row in mismatched["rows"] if row["task_id"] == "frame")
+                    == "MLP_segment_run_or_checkpoint_boundary_mismatch"
+                )
+                summary["value"]["run_sha256"] = run
+            else:
+                parent_page["value"]["extxyz"] = md["mlp_trajectory"]["value"]["extxyz"]
+                parent_page["value"]["next_offset"] = 6
+                truncated = call_mcp_tool(process, call, dict(task=changed), 79)
+                assert next(
+                    row["reason"] for row in truncated["rows"] if row["task_id"] == "frame"
+                ) == ("MLP_trajectory_segment_next_offset_mismatch")
+                parent_page["value"]["next_offset"] = None
             assert (
                 call_mcp_tool(process, call, dict(task=changed), 78)["details"] == result["details"]
             )
@@ -1832,7 +1996,10 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
             )
         else:
             assert joint_error["status"] == "paired_delete_one_block"
-            assert joint_error["occupied_fraction_sem"] == pytest.approx(1 / 6)
+            block_occupations = np.tile([0.5, 0.5, 1.0], 22 if mode == "mlp_segments" else 1)
+            assert joint_error["occupied_fraction_sem"] == pytest.approx(
+                np.std(block_occupations, ddof=1) / np.sqrt(len(block_occupations))
+            )
             assert joint_error["covariance_mol_L2"] == pytest.approx(0.0, abs=1e-12)
             assert window_error["start_s"] == 2.0 and window_error["end_s"] == 20.0
             assert window_error["production_sem"]["Cout"] > 0.0
@@ -1868,6 +2035,7 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
         assert by_rule["C_hop"]["forward_s_inv"] == pytest.approx(mapped_rate["forward_s_inv"])
         if mode == "xtc":
             _check_calibrated_spatial_chain(process, call, options, solved)
+            _check_film_spatial_chain(process, call, options, solved)
         start = next(row for row in solved["history"] if row["time_s"] == 2.0)
         rates = [
             (solved["yield_per_site"][name] - start["yield_per_site"][name]) / 18
@@ -1977,6 +2145,105 @@ def test_source_joint_MD_to_mean_field_and_spatial(tmp_path, monkeypatch, mode):
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def _check_film_spatial_chain(process, call, options, fixed):
+    film = deepcopy(options)
+    spatial, mean = film["items"][:2]
+    bound = mean["handoff"]
+    bound["film_boundary"] = {
+        "C": dict(
+            initial_activity=0.0,
+            exchange_s_inv=0.005,
+            amount_per_site_per_activity=0.1,
+            evidence="controlled finite inventory",
+        )
+    }
+    initial = call_mcp_tool(process, call, dict(task=film), 101)
+    assert initial["details"]["spatial"]["caveats"] == [
+        "dynamic_interactions_or_film_require_explicit_downstream_rate_model"
+    ]
+    finite = initial["details"]["mean"]["required_followups"][0]
+    layer = finite["film_boundary"]["C"]
+    assert finite["yield_per_site"]["Cout"] < fixed["yield_per_site"]["Cout"]
+    assert abs(layer["inventory_balance_error_per_site"]) < 1e-10
+    settings = kinetics_case("film-activity-replay")["spatial_from_task"]
+    replay = settings["film_replay"]
+    surface = {name: row["g_ev"] for name, row in finite["species"].items() if row["sites"]}
+    saddles = {
+        row["ts"]: row["forward_barrier_ev"]
+        + sum(n * finite["species"][name]["g_ev"] for name, n in row["reactants"].items())
+        for row in finite["rates"]
+    }
+    step = finite["rates"][0]
+    replay["potential_response"] = dict(
+        model="linear_grand_free_energy_interpolation",
+        potential_v=0.0,
+        reference_potential_v=0.0,
+        potential_scale="fixture",
+        temperature_k=step["temperature_k"],
+        reference_state=step["reference_state"],
+        method_profile=step["method_profile"],
+        points=[
+            dict(potential_v=v, surface_ev=surface, transition_ev=saddles, evidence="control")
+            for v in (0.0, 0.1)
+        ],
+    )
+    spatial["spatial_from_task"].update(settings)
+    spatial["handoff"]["options"].update(
+        diagnostics=dict(
+            competition=dict(
+                channels={
+                    "carbon": dict(rule_id="tsC", direction="forward"),
+                    "nitrogen": dict(rule_id="tsN", direction="forward"),
+                }
+            )
+        )
+    )
+    replay["stage_end_times_s"][0] = 3.0
+    blocked = call_mcp_tool(process, call, dict(task=film), 102)
+    assert blocked["details"]["spatial"]["caveats"] == [
+        "spatial_film_replay_requires_recorded_stage_boundaries"
+    ]
+    replay["stage_end_times_s"][0] = 2.0
+    replay["max_sampled_activity_error"] = 1e-12
+    blocked = call_mcp_tool(process, call, dict(task=film), 103)
+    assert blocked["details"]["spatial"]["caveats"] == [
+        "spatial_film_replay_sampled_activity_error_exceeded"
+    ]
+    replay["max_sampled_activity_error"] = 0.1
+    passed = call_mcp_tool(process, call, dict(task=film), 104)
+    assert passed["status"] == "ok", passed["details"]["spatial"]["caveats"]
+    result = passed["details"]["spatial"]["required_followups"][0]
+    comparison = result["mean_field_comparison"]
+    assert comparison["film_replay"]["coupled_to_spatial_events"] is False
+    assert comparison["film_replay"]["stage_start_activity"] == [
+        {"C": 0.0},
+        finite["history"][0]["film_activities"],
+    ]
+    first, later = result["potential_protocol"]["stages"]
+    for stage, activity in ((first, 0), (later, finite["history"][0]["film_activities"]["C"])):
+        adsorption = next(row for row in stage["rates"] if row["rule_id"] == "tsC")
+        source = next(row for row in finite["rates"] if row["ts"] == "tsC")
+        assert adsorption["forward_s_inv"] == pytest.approx(source["forward_s_inv"] * activity)
+        assert adsorption["reverse_s_inv"] == pytest.approx(source["reverse_s_inv"])
+    assert set(row["id"] for row in comparison["kmc_competition"]["channels"]) == {
+        "carbon",
+        "nitrogen",
+    }
+    flux = {name: row["mean"] for name, row in comparison["kmc_flux_per_site_s"].items()}
+    total_flux = sum(flux.values())
+    assert total_flux > 0 and min(flux.values()) >= 0
+    selection = comparison["kmc_window_selectivity"]
+    assert selection["denominator_per_site_s"] == pytest.approx(total_flux)
+    assert selection["values"] == pytest.approx(
+        {name: value / total_flux for name, value in flux.items()}
+    )
+    assert comparison["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
+    assert (
+        comparison["mean_field_window_selectivity"]["values"]["Cout"]
+        < (fixed["selectivity"]["Cout"])
+    )
 
 
 def _check_elapsed_ensemble_and_aimd(process, call, options, md, vasp, workdir):

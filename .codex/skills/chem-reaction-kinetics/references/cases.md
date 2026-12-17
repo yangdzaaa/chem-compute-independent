@@ -1,5 +1,33 @@
 # 快照 73 既有 AI 审阅笔记，待人工确认
 
+## 多段 MLP 轨迹到局域暴露和空间速率
+
+`mlp_read_receipt` 的 `trajectory_extxyz` 页在每个回执内按 `next_offset` 读完，单页最多 128 帧。将机器学习势轨迹段按时间顺序排列。每段保留原始页，并从同一回执读取 `section="summary"`。按页顺序直接连接 extxyz 字节，作为 `md_analysis_interface` 的单个嵌入拓扑文件。桥接核对组合文件的 SHA-256、每页帧数、段内回执及请求身份，以及跨段运行指纹、续跑步界、动量恢复、模型、轨迹、母体系、原子、时间和步号。该核对覆盖生产者回执中的续跑记录。逐次核实载入的检查点哈希仍需查看原始执行记录。配置应保留所分析帧的完整坐标和来源哈希。缺页、换模型、重叠或跳过的时间窗须先在生产者侧核对。来源标记为 `unlabeled_geometry`，几何可用于选帧。反应能垒和速率需要独立的热化学或有来源的动力学参数。
+
+将片段应用于完整的 MD 界面交接项。用读取的页和摘要分别替换每段中的占位对象。段边界保持一个保存步长，续跑段沿用同一运行指纹。
+
+```json mcp=chem_compute_campaign_plan_followups case=mlp-contiguous-segments
+{"task":{"handoff":{"md_analysis":{"mlp_trajectory":{"segments":[{"pages":[{}],"summary":{}},{"pages":[{}],"summary":{}}]}}}}}
+```
+
+多副本使用 `mlp_trajectory.replicas`，每行提供 `seed` 与对应的 `trajectory`。各行按 seed 绑定到 MD 返回的轨迹路径。每条轨迹保留独立 ID，同批副本应共享母体系和模型。每个副本按自己的已观测时长计算局部量，组间权重沿用动力学采样设计。轨迹 ID 不提供独立性证据。
+
+### 有限传质与空间竞争
+
+`film_boundary` 将维持的外层边界活度与可耗竭层活度分开。用时间分层暴露驱动有限层时，应有依据将 MD 采样区解释为外层边界，并按声明的 `solution-1M` 和活度模型换算。跨时段连续传递表面覆盖度和层库存。为中性储库独立给定初始层活度、交换常数 `exchange_s_inv`（s⁻¹）和容量 `amount_per_site_per_activity`（每参考位点、每单位活度的粒子数）。输出按窗口给出流入、反应交换和库存残差，保留成组的端点层活度协方差。缺少独立性时保留原诊断。
+
+通过 `spatial_from_task.film_replay`，空间 kMC 可重放同体系 MKM 在记录时刻的层活度。该模型将有来源的无量纲活度左持至下一阶段，由既有空间事件模型和反应计量计算正逆事件率。它是外部驱动的空间重放，空间事件不反向更新层库存。提供同一工作电位的已核对自由能网格，目标必须是网格参照点。每个阶段末端必须是 MKM 记录点，最后一个阶段覆盖整个预测。把下列片段加到空间子项，并为占位网格填入该体系的完整观测条件。同一体相、无有限层的对照沿用常规固定活度空间桥接。
+
+```json mcp=chem_compute_campaign_plan_followups case=film-activity-replay
+{"task":{"spatial_from_task":{"film_replay":{
+  "evidence":"controlled matched film trajectory",
+  "stage_end_times_s":[2.0,20.0],"max_sampled_activity_error":0.1,
+  "potential_response":{}
+}}}}
+```
+
+读取 `film_replay.max_sampled_activity_error`、kMC 阶段速率、竞争首达与产物选择性。误差只检查已记录点。在采样点误差超限时缩短阶段并增加上游采样，按原源项重新提交。分母未分辨时保留选择性点值的限制。不同时间、物种、参照态或动态层身份的输入需要更正。采样误差与动力学种子误差之间缺少联合证据时分别报告。分段常数率的时间推进沿用积分强度方法。[Anderson 2007](https://doi.org/10.1063/1.2799998)
+
 ## review:R05 · 覆盖度对表观动力学的影响
 
 表面中间体的形成与消耗共同决定覆盖度。取覆盖度接近 0 或 1 的常数极限会简化 Tafel 推导，适用性取决于电位范围。作者更正补充了以 1 M 为标准浓度的约定。

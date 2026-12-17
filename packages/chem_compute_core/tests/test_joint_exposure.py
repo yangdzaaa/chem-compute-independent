@@ -48,6 +48,37 @@ def test_cluster(multi):
     assert row["joint_fraction"] == pytest.approx(0.75)
 
 
+def test_exposure_film_carries_inventory_and_covariance_across_windows(multi):
+    data = example(multi)
+    data["local_activity"]["exposure"]["paired_covariance"] = True
+    fixed = plan(data, "microkinetics")["required_followups"][0]
+    data["film_boundary"] = {
+        "CO": dict(
+            initial_activity=0.0,
+            exchange_s_inv=1e11,
+            amount_per_site_per_activity=0.4,
+            evidence="synthetic well-mixed layer",
+        )
+    }
+    result = plan(data, "microkinetics")
+    assert result["status"] == "ok", result["caveats"]
+    early, late = result["required_followups"][0]["strata"]
+    left, right = (row["film_boundary"]["CO"] for row in (early, late))
+    assert left["end_activity"] > 0
+    assert right["initial_activity"] == pytest.approx(left["end_activity"])
+    for layer in (left, right):
+        assert 0.4 * (layer["end_activity"] - layer["initial_activity"]) == pytest.approx(
+            layer["integrated_bulk_influx_per_site"]
+            + layer["integrated_reaction_exchange_per_site"],
+            abs=1e-10,
+        )
+        assert abs(layer["inventory_balance_error_per_site"]) < 1e-10
+    assert late["yield_per_site"]["COout"] < fixed["strata"][1]["yield_per_site"]["COout"]
+    paired = late["paired_window_uncertainty"]
+    index = paired["fields"].index("film_end_activity:CO")
+    assert paired["covariance"][index][index] > 0
+
+
 @pytest.mark.parametrize("field", ["clock", "range", "missing", "sites", "groups", "standard"])
 def test_block(multi, field):
     data = example(multi)

@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 from collections import Counter
 from io import StringIO
@@ -742,55 +743,149 @@ def checked_runs(data, **checks):
             input_identity_checked=True, input_sha256=expected, input_resolved_paths=resolved
         )
     if "mlp_trajectory" in data:
-        if (
-            len(runs) != 1
-            or runs[0].result.source_format != "extxyz"
-            or not source["input_identity_checked"]
+        if not source["input_identity_checked"] or any(
+            run.result.source_format != "extxyz" for run in runs
         ):
-            raise ValueError("MLP_trajectory_requires_one_verified_extxyz_source")
-        source["mlp_trajectory"] = _bind_mlp_trajectory(mlp_page, runs[0], expected)
+            raise ValueError("MLP_trajectory_requires_verified_extxyz_sources")
+        if isinstance(mlp_page, dict) and "replicas" in mlp_page:
+            per_seed = _mlp_replica_sources(mlp_page, {run.result.seed for run in runs})
+            lineages = [
+                dict(
+                    seed=run.result.seed,
+                    **_bind_mlp_trajectory(per_seed[run.result.seed], run, expected),
+                )
+                for run in runs
+            ]
+            if any(
+                len({row[key] for row in lineages}) != 1 for key in ("parent_id", "model_sha256")
+            ):
+                raise ValueError("MLP_replicas_require_one_parent_and_model")
+            if len({row["trajectory_id"] for row in lineages}) != len(runs):
+                raise ValueError("MLP_replicas_require_distinct_trajectory_ids")
+            source["mlp_trajectory"] = {"replicas": lineages}
+        elif len(runs) == 1:
+            source["mlp_trajectory"] = _bind_mlp_trajectory(mlp_page, runs[0], expected)
+        else:
+            raise ValueError("MLP_trajectory_requires_explicit_replica_sources")
     return runs, source
 
 
+def _mlp_replica_sources(source, seeds):
+    rows = source["replicas"]
+    if (
+        source.keys() != {"replicas"}
+        or not isinstance(rows, list)
+        or any(
+            not isinstance(row, dict)
+            or row.keys() != {"seed", "trajectory"}
+            or type(row["seed"]) is not int
+            for row in rows
+        )
+    ):
+        raise ValueError("MLP_trajectory_requires_explicit_replica_sources")
+    by_seed = {row["seed"]: row["trajectory"] for row in rows}
+    if by_seed.keys() != seeds or len(by_seed) != len(rows):
+        raise ValueError("MLP_trajectory_sources_must_match_replica_seeds")
+    return by_seed
+
+
+def _mlp_pages(segment):
+    pages = segment.get("pages", [segment]) if isinstance(segment, dict) else None
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("MLP_requires_complete_trajectory_page_and_receipt_identity")
+    identity = None
+    end = 0
+    for page in pages:
+        if not isinstance(page, dict) or (
+            page.get("status") != "ok"
+            or page.get("section") != "trajectory_extxyz"
+            or page.get("operation") != "dynamics"
+            or page.get("integrity_scope") != "receipt"
+        ):
+            raise ValueError("MLP_requires_dynamics_trajectory_receipt")
+        ref, value = page.get("receipt"), page.get("value")
+        request_sha = page.get("request_sha256")
+        if (
+            not isinstance(ref, dict)
+            or not isinstance(ref.get("path"), str)
+            or not ref["path"]
+            or any(
+                not isinstance(sha, str) or re.fullmatch("[a-f0-9]{64}", sha) is None
+                for sha in (ref.get("sha256"), request_sha)
+            )
+            or not isinstance(value, dict)
+            or type(value.get("offset")) is not int
+            or value["offset"] != end
+            or type(value.get("total")) is not int
+            or value["total"] <= end
+            or "next_offset" not in value
+            or not isinstance(value.get("extxyz"), str)
+        ):
+            raise ValueError("MLP_requires_complete_trajectory_page_and_receipt_identity")
+        current = (ref["path"], ref["sha256"], request_sha, value["total"])
+        if identity is not None and current != identity:
+            raise ValueError("MLP_trajectory_pages_require_one_source_receipt")
+        identity = current
+        next_offset = value["next_offset"]
+        end = value["total"] if next_offset is None else next_offset
+        if (
+            type(end) is not int
+            or not 1 <= end - value["offset"] <= 128
+            or (next_offset is not None and end >= value["total"])
+        ):
+            raise ValueError("MLP_trajectory_segment_next_offset_mismatch")
+        yield identity, value["extxyz"], end - value["offset"]
+    if end != identity[-1]:
+        raise ValueError("MLP_requires_complete_trajectory_page_and_receipt_identity")
+
+
+def _mlp_segment_run(summary, receipt, grid, offset, frame_identity, previous):
+    """Match producer restart metadata to the pages and to the preceding segment."""
+    if (
+        not isinstance(summary, dict)
+        or summary.get("status") != "ok"
+        or summary.get("section") != "summary"
+        or summary.get("operation") != "dynamics"
+        or summary.get("integrity_scope") != "receipt"
+        or summary.get("receipt") != receipt["source_receipt"]
+        or summary.get("request_sha256") != receipt["request_sha256"]
+        or not isinstance(value := summary.get("value"), dict)
+    ):
+        raise ValueError("MLP_segment_requires_matching_summary_receipt")
+    run = value.get("run_sha256")
+    start, end = value.get("segment_start_step"), value.get("end_step")
+    stride = grid["step_interval"]
+    first = grid["first_step"] + offset * stride
+    if (
+        not isinstance(run, str)
+        or re.fullmatch("[a-f0-9]{64}", run) is None
+        or value.get("status") not in ("ok", "stopped")
+        or any(value.get(key) != expected for key, expected in frame_identity.items())
+        or type(start) is not int
+        or type(end) is not int
+        or not 0 <= start < end
+        or type(value.get("sample_stride")) is not int
+        or value["sample_stride"] != stride
+        or value.get("frames_count") != receipt["frame_count"]
+        or (0 if start == 0 else (start // stride + 1) * stride) != first
+        or (end // stride) * stride != first + (receipt["frame_count"] - 1) * stride
+        or (start > 0 and value.get("momenta_restored") is not True)
+        or (
+            previous is not None
+            and (previous["run_sha256"] != run or previous["end_step"] != start)
+        )
+    ):
+        raise ValueError("MLP_segment_run_or_checkpoint_boundary_mismatch")
+    return dict(run_sha256=run, start_step=start, end_step=end, status=value["status"])
+
+
 def _bind_mlp_trajectory(page, run, expected):
-    """Bind a complete producer geometry page to a verified trajectory input."""
+    """Check exact assembled bytes and validate each retained frame once."""
     from ase.io import iread
 
-    def digest(value):
-        return (
-            isinstance(value, str)
-            and len(value) == 64
-            and all(c in "0123456789abcdef" for c in value)
-        )
-
-    if not isinstance(page, dict) or (
-        page.get("status") != "ok"
-        or page.get("section") != "trajectory_extxyz"
-        or page.get("operation") != "dynamics"
-        or page.get("integrity_scope") != "receipt"
-    ):
-        raise ValueError("MLP_requires_dynamics_trajectory_receipt")
-    ref, value = page.get("receipt"), page.get("value")
-    if (
-        not isinstance(ref, dict)
-        or not isinstance(ref.get("path"), str)
-        or not ref["path"]
-        or not digest(ref.get("sha256"))
-        or not digest(page.get("request_sha256"))
-        or not isinstance(value, dict)
-        or type(value.get("offset")) is not int
-        or value["offset"] != 0
-        or "next_offset" not in value
-        or value["next_offset"] is not None
-        or type(value.get("total")) is not int
-        or not 2 <= value["total"] <= 128
-        or not isinstance(value.get("extxyz"), str)
-    ):
-        raise ValueError("MLP_requires_complete_trajectory_page_and_receipt_identity")
-    raw = value["extxyz"]
-    trajectory_sha = hashlib.sha256(raw.encode()).hexdigest()
-    if expected[run.topology] != trajectory_sha:
-        raise ValueError("MLP_trajectory_page_digest_mismatch")
+    segments = page.get("segments", [page]) if isinstance(page, dict) else None
+    if not isinstance(segments, list) or not segments:
+        raise ValueError("MLP_requires_ordered_trajectory_segments")
     grid = run.result.declared_time_grid
     if not grid:
         raise ValueError("MLP_trajectory_requires_time_and_step_grid")
@@ -800,53 +895,98 @@ def _bind_mlp_trajectory(page, run, expected):
     frames = {row.source_frame: row for row in snapshots}
     if len(frames) != run.result.frames or min(frames) < 0:
         raise ValueError("MLP_trajectory_requires_complete_profile_coordinates")
-    provenance = None
+    validated = [list(_mlp_pages(segment)) for segment in segments]
+    byte_hash = hashlib.sha256()
+    for pages in validated:
+        for _, raw, _ in pages:
+            byte_hash.update(raw.encode())
+    trajectory_sha = byte_hash.hexdigest()
+    if expected[run.topology] != trajectory_sha:
+        raise ValueError("MLP_trajectory_page_digest_mismatch")
+
     count = 0
-    for count, atoms in enumerate(iread(StringIO(raw), format="extxyz"), 1):
-        info = atoms.info
-        names = ("trajectory_id", "parent_id", "model_sha256")
-        identity = {name: info.get(name) for name in names}
-        step, time = info.get("md_step"), info.get("time_fs")
-        if (
-            not all(isinstance(identity[name], str) and identity[name] for name in names)
-            or not digest(identity["model_sha256"])
-            or (provenance is not None and identity != provenance)
-            or info.get("label_status") != "unlabeled"
-            or not isinstance(step, (int, np.integer))
-            or isinstance(step, (bool, np.bool_))
-            or step != grid["first_step"] + (count - 1) * grid["step_interval"]
-            or not isinstance(time, (int, float, np.integer, np.floating))
-            or isinstance(time, (bool, np.bool_))
-            or not math.isclose(
-                time,
-                1000 * grid.get("first_time_ps", 0.0) + (count - 1) * grid["frame_interval_fs"],
-                abs_tol=1e-7,
-                rel_tol=0,
+    provenance = None
+    lineage = []
+    seen = set()
+    previous_segment = None
+    for segment, pages in zip(segments, validated, strict=True):
+        (path, receipt_sha, request_sha, total), _, _ = pages[0]
+        if receipt_sha in seen:
+            raise ValueError("MLP_trajectory_repeated_segment_receipt")
+        seen.add(receipt_sha)
+        lineage.append(
+            dict(
+                offset=count,
+                frame_count=total,
+                source_receipt=dict(path=path, sha256=receipt_sha),
+                request_sha256=request_sha,
+                page_count=len(pages),
             )
-        ):
-            raise ValueError("MLP_trajectory_identity_or_native_grid_mismatch")
-        if frame := frames.get(count - 1):
-            cell = atoms.cell.array
-            if (
-                atoms.get_chemical_symbols() != run.symbols
-                or not atoms.pbc.all()
-                or not np.allclose(cell, np.asarray(frame.cell()) * 10, atol=1e-6, rtol=0)
-            ):
-                raise ValueError("MLP_trajectory_profile_geometry_mismatch")
-            shift = (np.asarray(frame.xyz_nm) * 10 - atoms.positions) @ np.linalg.inv(cell)
-            if not np.allclose(shift, np.rint(shift), atol=1e-6, rtol=0):
-                raise ValueError("MLP_trajectory_profile_geometry_mismatch")
-        provenance = identity
-    if count != value["total"] or max(frames) >= count:
+        )
+        for _, raw, size in pages:
+            page_start = count
+            for atoms in iread(StringIO(raw), format="extxyz"):
+                provenance = _verify_mlp_frame(
+                    atoms, grid, count, frames.get(count), run, provenance
+                )
+                count += 1
+            if count - page_start != size:
+                raise ValueError("MLP_trajectory_page_count_mismatch")
+        if len(segments) > 1:
+            record = lineage[-1]
+            previous_segment = _mlp_segment_run(
+                segment.get("summary"), record, grid, record["offset"], provenance, previous_segment
+            )
+            record["dynamics_run"] = previous_segment
+    if count < 2 or max(frames) >= count:
         raise ValueError("MLP_trajectory_page_count_mismatch")
     return dict(
         provenance,
-        source_receipt={key: ref[key] for key in ("path", "sha256")},
-        request_sha256=page["request_sha256"],
+        **(
+            {key: lineage[0][key] for key in ("source_receipt", "request_sha256")}
+            if len(lineage) == 1
+            else {}
+        ),
+        **({"segments": lineage} if "segments" in page else {}),
         trajectory_sha256=trajectory_sha,
         sampled_frames=count,
+        native_grid=dict(grid),
         evidence_kind="unlabeled_geometry",
     )
+
+
+def _verify_mlp_frame(atoms, grid, index, frame, run, previous):
+    info = atoms.info
+    identity = {name: info.get(name) for name in ("trajectory_id", "parent_id", "model_sha256")}
+    step, time = info.get("md_step"), info.get("time_fs")
+    if (
+        not all(isinstance(value, str) and value for value in identity.values())
+        or re.fullmatch("[a-f0-9]{64}", identity["model_sha256"]) is None
+        or (previous is not None and identity != previous)
+        or info.get("label_status") != "unlabeled"
+        or not isinstance(step, (int, np.integer))
+        or isinstance(step, (bool, np.bool_))
+        or step != grid["first_step"] + index * grid["step_interval"]
+        or not isinstance(time, (int, float, np.integer, np.floating))
+        or isinstance(time, (bool, np.bool_))
+        or not math.isclose(
+            time,
+            1000 * grid.get("first_time_ps", 0.0) + index * grid["frame_interval_fs"],
+            abs_tol=1e-7,
+            rel_tol=0,
+        )
+    ):
+        raise ValueError("MLP_trajectory_identity_or_native_grid_mismatch")
+    cell = atoms.cell.array
+    if atoms.get_chemical_symbols() != run.symbols or not atoms.pbc.all():
+        raise ValueError("MLP_trajectory_profile_geometry_mismatch")
+    if frame is not None:
+        if not np.allclose(cell, np.asarray(frame.cell()) * 10, atol=1e-6, rtol=0):
+            raise ValueError("MLP_trajectory_profile_geometry_mismatch")
+        shift = (np.asarray(frame.xyz_nm) * 10 - atoms.positions) @ np.linalg.inv(cell)
+        if not np.allclose(shift, np.rint(shift), atol=1e-6, rtol=0):
+            raise ValueError("MLP_trajectory_profile_geometry_mismatch")
+    return identity
 
 
 def md_replica(data, seed):
@@ -903,6 +1043,13 @@ def md_replica(data, seed):
         k: v for k, v in data.items() if k not in {"replica_paths", "independent_replicas_ref"}
     }
     projection.update(result={"status": "ok", **selected, "snapshots": snapshots}, paths=paths)
+    if "mlp_trajectory" in projection:
+        source = projection["mlp_trajectory"]
+        if partial or not isinstance(source, dict) or "replicas" not in source:
+            raise ValueError("MLP_trajectory_requires_explicit_replica_sources")
+        projection["mlp_trajectory"] = _mlp_replica_sources(source, {row["seed"] for row in rows})[
+            seed
+        ]
     if selected.get("source_format") in {"extxyz", "vasp-xdatcar"}:
         if len(paths) != 1:
             raise ValueError("AIMD_requires_one_embedded_topology_per_replica")
