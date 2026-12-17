@@ -183,20 +183,21 @@ def bind_template(skill, tool, case, arguments):
             bound["dos_batch"].setdefault("selections", [{"site": "cell", "orbital": "total"}])
             bound["dos_batch"].setdefault("window_ev", [-0.5, 0.5])
             bound["dos_batch"].setdefault("near_fermi_ev", 0.25)
-    if tool == "ml_train_evaluate_predictions" and case in {
-        "candidate-explanation", "boosted-matrix", "boosted-replay",
-        "pareto-acquisition", "bayesian-acquisition", "supported-intervals",
-    }:
+    if tool == "ml_train_evaluate_predictions" and isinstance(bound.get("request"), dict):
         request = bound["request"]
         matrices = (request["candidate_explanation"].setdefault("feature_matrices", [])
                     if case == "candidate-explanation" else [])
-        if not matrices:
-            matrices.append({
-                "samples": ["left", "right"],
+        if request.get("feature_matrix") == {} or (case == "candidate-explanation" and not matrices):
+            contexts = request.get("interval_contexts", {})
+            # Keep the documented context IDs when supplying only the missing matrix.
+            samples = [*contexts] if isinstance(contexts, dict) and contexts else ["left", "right"]
+            n = len(samples)
+            matrix = {
+                "samples": samples,
                 "columns": [{"name": "states"}],
-                "values": [[1.0], [2.0]],
-                "provenance": [{}, {}],
-                "missing_reasons": [[None], [None]],
+                "values": [[float(index)] for index in range(1, n + 1)],
+                "provenance": [{} for _ in samples],
+                "missing_reasons": [[None] for _ in samples],
                 "reference": "E-E_F per sample",
                 "normalization": "cell or sum of selected atoms",
                 "width": "weighted standard deviation",
@@ -205,13 +206,15 @@ def bind_template(skill, tool, case, arguments):
                 "imputed": False,
                 "method_compatibility_verified": False,
                 "selections": [],
-            })
-        if case != "candidate-explanation" and request["feature_matrix"] == {}:
-            request["feature_matrix"] = matrices[0]
+            }
+            if case == "candidate-explanation":
+                matrices.append(matrix)
+            else:
+                request["feature_matrix"] = matrix
         if case in {"pareto-acquisition", "bayesian-acquisition"} and request["acquisition"]["rows"] == []:
             request["acquisition"]["rows"] = [
                 dict(sample_id=k, parent_id=k, material_id=k, rotation_group=k, cost=1)
-                for k in matrices[0]["samples"]
+                for k in request["feature_matrix"]["samples"]
             ]
     if (
         tool == "ml_train_evaluate_predictions"
@@ -245,9 +248,9 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
     for skill, tool, case in source_keys:
         source_args = helpers.skill_example(skill, tool, case=case, skills_root=source_root)
         assert source_args == helpers.skill_example(skill, tool, case=case, skills_root=installed_root)
-        args = bind_template(skill, tool, case, source_args)
-        bound_count += args != source_args
         try:
+            args = bind_template(skill, tool, case, source_args)
+            bound_count += args != source_args
             if "server" in args and "tool" in args:
                 validate(args, snapshot["public"]["chem_compute_call_tool"]["inputSchema"])
                 definition = snapshot["rows"][args["server"]][tool]
@@ -259,6 +262,10 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
                     validate(common, definition["inputSchema"])
             else:
                 validate(args, by_tool[tool]["inputSchema"])
+            if tool == "ml_train_evaluate_predictions" and case == "supported-intervals":
+                request = args["request"]
+                unknown = request["interval_contexts"].keys() - set(request["feature_matrix"]["samples"])
+                assert not unknown, f"interval contexts reference unknown samples: {sorted(unknown)}"
         except Exception as exc:
             failures.append(
                 f"{skill}/{tool}/{case}: {getattr(exc, 'json_path', '')} "
@@ -719,6 +726,23 @@ async def smoke(base: Path):
     migrated_verify = codex_install.verify_install(standalone)
     assert migrated_verify["binding_layout"] == "registered_manager"
     assert migrated_verify["status"] == "verified"
+    registered_symlink = base / "registered manager symlink"
+    registered_symlink.mkdir()
+    try:
+        (registered_symlink / "launch.py").symlink_to(migration_manager / "launch_active.py")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        symlink_verify = {"status": "skipped", "reason": "windows_symlink_privilege_unavailable"}
+    else:
+        symlink_verify = codex_install.verify_install(registered_symlink)
+        assert symlink_verify["status"] == "verified", symlink_verify
+        assert symlink_verify["binding_layout"] == "registered_manager_symlink"
+        symlink_params = params.model_copy(update={"args": ["-I", str(registered_symlink / "launch.py")]})
+        async with stdio_client(symlink_params) as streams, ClientSession(*streams) as session:
+            assert (await session.initialize()).serverInfo.version == old_version
+            observed = await call(session, DISCOVER, lazy_query)
+            assert "portable upgrade fixture" in observed["tools"][0]["description"]
     request = base / "tasks-request.json"
     request.write_text(json.dumps({"project_root": str(project)}), encoding="utf-8")
     cli = subprocess.run(
@@ -767,6 +791,7 @@ async def smoke(base: Path):
         "timings": timings,
         "files_verification": files_receipt,
         "migrated_verify": migrated_verify,
+        "registered_symlink_verify": symlink_verify,
         "load_origin": installed_origin,
         "registered_load_origin": {"current": new_origin, "rollback": rolled_origin},
         "tasks_result": outcome,

@@ -1,13 +1,48 @@
 """Replay selected existing scientific fixtures through the installed launch command."""
 
+import asyncio
 import importlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE_ENTRY = ROOT / "tools/mcp/chem_mcp_server.py"
+
+
+def test_source_skill_templates_match_live_catalog(tmp_path):
+    import _mcp_test_helpers as helpers
+    from mcp.client.stdio import stdio_client
+    from tools.portable_install_smoke import SOURCE_ENTRY as source_bootstrap
+    from tools.portable_install_smoke import bind_template, catalog, skill_bindings
+
+    from mcp import ClientSession, StdioServerParameters
+
+    skills = ROOT / ".codex" / "skills"
+    tool = "ml_train_evaluate_predictions"
+    case = "supported-intervals"
+    skill = "chem-ml-real-compute-runbook"
+    example = helpers.skill_example(skill, tool, case=case, skills_root=skills)
+    request = bind_template(skill, tool, case, example)["request"]
+    assert request["feature_matrix"]["samples"] == list(request["interval_contexts"])
+    assert example["request"]["feature_matrix"] == {}
+
+    async def verify():
+        args = StdioServerParameters(
+            command=sys.executable, args=["-I", "-c", source_bootstrap, str(ROOT)],
+            cwd=str(tmp_path), env={
+                "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+                "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+            },
+        )
+        async with stdio_client(args) as streams, ClientSession(*streams) as session:
+            snapshot, _ = await catalog(session)
+            assert skill_bindings(snapshot, skills, skills, helpers)["templates_bound"] > 0
+
+    asyncio.run(verify())
 
 
 def test_skill_batch_checks_each_item_with_shared_arguments(tmp_path):
