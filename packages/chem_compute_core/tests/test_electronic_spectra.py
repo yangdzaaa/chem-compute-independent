@@ -669,21 +669,24 @@ def test_boltzwann_skill_example_stdio(tmp_path):
 
     bind(sample, """| Relaxation Time (fs) : 10 |
 | Minimum Value of Chemical Potential (eV) : 1 |
-| Maximum Value of Chemical Potential (eV) : 1 |
+| Maximum Value of Chemical Potential (eV) : 1.3 |
 | Step size for Chemical Potential (eV) : .2 |
 | Minimum Value of Temperature (K) : 300 |
 | Maximum Value of Temperature (K) : 350 |
 | Step size for Temperature (K) : 50 |
+Number of electrons per state: 2
+Transport properties calculated.
 """)
     tables = sample["transport_tables"]
     sigma = "# Mu(eV) Temp(K) ElCond_xx ElCond_xy ElCond_yy ElCond_xz ElCond_yz ElCond_zz\n"
     seebeck = "# Mu(eV) Temp(K) Seebeck_xx Seebeck_xy Seebeck_xz Seebeck_yx Seebeck_yy Seebeck_yz Seebeck_zx Seebeck_zy Seebeck_zz\n"
     heat = "# Mu(eV) Temp(K) Kappa_xx Kappa_xy Kappa_yy Kappa_xz Kappa_yz Kappa_zz\n"
-    rows = "1 300 1 2 3 4 5 6\n1 350 7 8 9 10 11 12\n"
+    rows = "1 300 1 2 3 4 5 6\n1 350 7 8 9 10 11 12\n1.2 300 13 14 15 16 17 18\n1.2 350 19 20 21 22 23 24\n"
     bind(tables["conductivity"], sigma + rows)
-    bind(tables["seebeck"], seebeck + "1 300 1 2 3 4 5 6 7 8 9\n1 350 9 8 7 6 5 4 3 2 1\n")
+    bind(tables["seebeck"], seebeck + "1 300 1 2 3 4 5 6 7 8 9\n1 350 9 8 7 6 5 4 3 2 1\n1.2 300 2 3 4 5 6 7 8 9 10\n1.2 350 10 9 8 7 6 5 4 3 2\n")
     bind(tables["heat_current_coefficient"], heat + rows)
     env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    args["analysis_batch"]["persistent_cache"] = True
     proc = start_mcp_server("compute", env_overrides=env)
     try:
         initialize_mcp(proc)
@@ -701,8 +704,20 @@ def test_boltzwann_skill_example_stdio(tmp_path):
         good = run(4)["records"][0]
         assert good["transport"]["conductivity"]["values"][1] == [7, 8, 9, 10, 11, 12]
         assert good["relaxation_time_fs"] == 10
+        assert good["completion_reported"]
+        assert good["electrons_per_state_as_reported"] == 2
+        assert good["same_seed_names"] and not good["same_run_verified"]
         assert good["carrier_concentration"] is None
         assert good["coordinates"][1] == {"chemical_potential_ev": 1, "temperature_k": 350}
+        assert good["coordinates"][2:] == [
+            {"chemical_potential_ev": 1.2, "temperature_k": 300},
+            {"chemical_potential_ev": 1.2, "temperature_k": 350},
+        ]
+        bind(tables["seebeck"], seebeck + "1.01 300 1 2 3 4 5 6 7 8 9\n1 350 9 8 7 6 5 4 3 2 1\n1.2 300 2 3 4 5 6 7 8 9 10\n1.2 350 10 9 8 7 6 5 4 3 2\n")
+        shifted = run(4)
+        assert shifted["status"] == "partial"
+        assert shifted["records"][0]["issues"]["seebeck"] == "boltzwann_grid_incomplete_or_inconsistent"
+        bind(tables["seebeck"], seebeck + "1 300 1 2 3 4 5 6 7 8 9\n1 350 9 8 7 6 5 4 3 2 1\n1.2 300 2 3 4 5 6 7 8 9 10\n1.2 350 10 9 8 7 6 5 4 3 2\n")
         bind(tables["conductivity"], sigma + rows.splitlines()[0])
         partial = run(5)
         assert partial["status"] == "partial"
@@ -710,9 +725,97 @@ def test_boltzwann_skill_example_stdio(tmp_path):
         assert partial["records"][0]["transport"]["seebeck"] == good["transport"]["seebeck"]
         bind(tables["conductivity"], sigma + rows)
         assert run(6)["records"][0] == good
+        args["analysis_batch"]["detail"] = False
+        assert "values" not in run(7)["records"][0]["transport"]["conductivity"]
+        args["analysis_batch"]["detail"] = True
+        original_log = (tmp_path / sample["path"]).read_text()
+        bind(sample, original_log.replace("Transport properties calculated.", ""))
+        incomplete = run(8)
+        assert incomplete["status"] == "partial"
+        assert incomplete["records"][0]["issues"]["completion"] == "boltzwann_calculation_completion_unverified"
+        bind(sample, original_log.replace("350 |", "390 |"))
+        assert run(9)["records"][0]["table_rows"] == 4
+        bind(sample, original_log)
+        assert run(10)["records"][0] == good
+        (tmp_path / "renamed.wpout").write_text(original_log)
+        sample["path"] = "renamed.wpout"
+        assert not run(11)["records"][0]["same_seed_names"]
+        sample["path"] = "Si.wpout"
+        assert run(12)["records"][0] == good
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_boltzwann_selective_cache_and_concurrent_recovery(tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import sha256
+
+    from chem_compute_vasp.electronic_bands import batch
+
+    from chem_compute_vasp import electronic_transport
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    cache = load_mcp_module("servers.electronic_cache").ElectronicCache()
+
+    def bind(name, text):
+        path = tmp_path / name
+        path.write_text(text)
+        return {"id": name, "path": name, "source_sha256": sha256(path.read_bytes()).hexdigest()}
+
+    sample = bind("Si.wpout", """| Relaxation Time (fs) : 10 |
+| Minimum Value of Chemical Potential (eV) : 1 |
+| Maximum Value of Chemical Potential (eV) : 1 |
+| Step size for Chemical Potential (eV) : .2 |
+| Minimum Value of Temperature (K) : 300 |
+| Maximum Value of Temperature (K) : 300 |
+| Step size for Temperature (K) : 50 |
+Number of electrons per state: 2
+Transport properties calculated.
+""")
+    sample["kind"] = "boltzwann"
+    sample["transport_tables"] = {}
+    for quantity, (prefix, axes, _) in electronic_transport._TABLES.items():
+        text = "# Mu(eV) Temp(K) " + " ".join(f"{prefix}_{axis}" for axis in axes) + "\n"
+        text += "1 300 " + " ".join(str(i) for i in range(len(axes))) + "\n"
+        sample["transport_tables"][quantity] = bind("Si" + electronic_transport._SUFFIX[quantity], text)
+    counts = []
+    original = electronic_transport.output_table
+
+    def tracked(path, quantity):
+        counts.append(quantity)
+        return original(path, quantity)
+
+    monkeypatch.setattr(electronic_transport, "output_table", tracked)
+    options = {"samples": [sample], "detail": True}
+
+    def run(_=None):
+        return batch(tmp_path, options, cache=cache)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one, two = list(pool.map(run, range(2)))
+    assert one["records"] == two["records"]
+    assert sorted(counts) == sorted(electronic_transport._TABLES)
+    counts.clear()
+    assert run()["records"] == one["records"] and counts == []
+    sigma = sample["transport_tables"]["conductivity"]
+    text = (tmp_path / sigma["path"]).read_text()
+    sigma.update(bind(sigma["path"], text.replace("1 300 0 1", "1 300 9 1")))
+    changed = run()
+    assert counts == ["conductivity"]
+    assert changed["records"][0]["transport"]["conductivity"]["values"][0][0] == 9
+    assert changed["records"][0]["transport"]["seebeck"] == one["records"][0]["transport"]["seebeck"]
+    counts.clear()
+    table_key = ["boltzwann_table.v1", "seebeck", sample["transport_tables"]["seebeck"]["source_sha256"], ".dat"]
+    (cache.directory / (cache.key_digest(table_key) + ".json")).write_text("{interrupted")
+    # A renamed log invalidates the outer record while preserving table identities.
+    sample.update(bind("other.wpout", (tmp_path / "Si.wpout").read_text()))
+    recovered = run()
+    assert counts == ["seebeck"]
+    assert not recovered["records"][0]["same_seed_names"]
+    assert recovered["records"][0]["transport"] == changed["records"][0]["transport"]
+    assert all(json.loads(path.read_text()) for path in cache.directory.glob("*.json"))
 
 
 def test_many_body_input_skill_example_stdio(tmp_path):

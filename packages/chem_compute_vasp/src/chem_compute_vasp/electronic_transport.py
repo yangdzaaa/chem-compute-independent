@@ -1,5 +1,6 @@
 """Read Wannier90 BoltzWann transport tables on their native (mu, T) grid."""
 
+import json
 import math
 import re
 from itertools import product
@@ -13,6 +14,11 @@ _TABLES = {
     "conductivity": ("ElCond", _SYMMETRIC, "S/m"),
     "seebeck": ("Seebeck", _FULL, "V/K"),
     "heat_current_coefficient": ("Kappa", _SYMMETRIC, "W/(m K)"),
+}
+_SUFFIX = {
+    "conductivity": "_elcond.dat",
+    "seebeck": "_seebeck.dat",
+    "heat_current_coefficient": "_kappa.dat",
 }
 
 
@@ -61,14 +67,28 @@ def run_controls(path):
                     if values.setdefault(name, value) != value:
                         raise ValueError("conflicting_boltzwann_setting:" + name)
             if match := re.fullmatch(r"Relaxation time \(fs\):\s*(\S+)", line, re.I):
-                values["tau_fs_precise"] = numbers([match[1]])[0]
+                value = numbers([match[1]])[0]
+                if values.setdefault("tau_fs_precise", value) != value:
+                    raise ValueError("conflicting_boltzwann_setting:tau_fs_precise")
+            if line == "Transport properties calculated.":
+                values["completed"] = True
+            if match := re.fullmatch(r"Number of electrons per state:\s*(\d+)", line):
+                value = int(match[1])
+                if value not in (1, 2) or values.setdefault("electrons_per_state", value) != value:
+                    raise ValueError("conflicting_boltzwann_spin_occupation")
     return values
 
 
-def transport(path, item):
+def transport(path, item, *, cache=None):
     if not path.name.removesuffix(".gz").endswith(".wpout"):
         raise ValueError("boltzwann_wpout_required")
-    controls = run_controls(path)
+    if cache is None:
+        controls = run_controls(path)
+    else:
+        controls = json.loads(cache.get(
+            ["boltzwann_log.v2", item["source_sha256"].lower(), path.suffix],
+            lambda: json.dumps(run_controls(path), allow_nan=False),
+        ))
     tau = controls.get("tau_fs_precise", controls.get("tau_fs"))
     if tau is None or tau <= 0:
         raise ValueError("boltzwann_relaxation_time_missing")
@@ -82,18 +102,30 @@ def transport(path, item):
             raise ValueError("boltzwann_grid_controls_missing:" + prefix) from exc
         if step <= 0 or lo > hi or (hi - lo) / step >= 100000:
             raise ValueError("invalid_boltzwann_grid_controls:" + prefix)
-        return lo, step, int((hi - lo) / step + 0.5) + 1
+        return lo, step, math.floor((hi - lo) / step) + 1
 
     mu, dmu, nmu = grid("mu")
     temperature, dt, nt = grid("temperature")
     if temperature <= 0 or nmu * nt > 100000:
         raise ValueError("invalid_boltzwann_grid_controls")
     tables = {}
-    issues = {}
+    issues = {} if controls.get("completed") else {"completion": "boltzwann_calculation_completion_unverified"}
     common = None
     for quantity, reference in item["transport_tables"].items():
         try:
-            records, axes, unit = output_table(Path(reference["path"]), quantity)
+            table_path = Path(reference["path"])
+            if cache is None:
+                records, axes, unit = output_table(table_path, quantity)
+            else:
+                def read(table_path=table_path, quantity=quantity):
+                    records, axes, unit = output_table(table_path, quantity)
+                    return json.dumps([[[*key, values] for key, values in records.items()], axes, unit], allow_nan=False)
+
+                rows, axes, unit = json.loads(cache.get(
+                    ["boltzwann_table.v1", quantity, reference["source_sha256"].lower(), table_path.suffix],
+                    read,
+                ))
+                records = {(x, t): values for x, t, values in rows}
         except (OSError, ValueError) as exc:
             issues[quantity] = str(exc)
             continue
@@ -113,11 +145,20 @@ def transport(path, item):
             "values": [records[key] for key in sorted(records)],
         }
     ordered = sorted(common or ())
+    seed = path.name.removesuffix(".gz").removesuffix(".wpout")
+    companion_names_match = all(
+        Path(entry["path"]).name.removesuffix(".gz") == seed + _SUFFIX[quantity]
+        for quantity, entry in item["transport_tables"].items()
+    )
     return {
         "response_status": "partial" if issues or set(tables) != set(_TABLES) else "observed",
         "backend": "Wannier90 BoltzWann",
         "relaxation_time_model": "constant",
         "relaxation_time_fs": tau,
+        "same_seed_names": bool(item["transport_tables"]) and companion_names_match,
+        "same_run_verified": False,
+        "electrons_per_state_as_reported": controls.get("electrons_per_state"),
+        "completion_reported": controls.get("completed", False),
         "chemical_potential_reference": "native Wannier Hamiltonian energy zero",
         "carrier_concentration": None,
         "carrier_concentration_reason": "chemical_potential_grid_does_not_establish_carrier_concentration",

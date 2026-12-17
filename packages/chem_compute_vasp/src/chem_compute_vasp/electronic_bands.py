@@ -767,11 +767,17 @@ def batch(root, options, *, cache=None):
                 sort_keys=True,
             )
 
-            def compute(path=path, item=item, recipe=recipe, stamps=stamps):
-                if cache is not None and item.get("kind") == "optics":
+            def compute(path=path, item=item, recipe=recipe, stamps=stamps, kind=kind):
+                if cache is not None and kind == "optics":
                     from chem_compute_vasp.electronic_spectra import optics
 
                     data = optics(path, item, cache=cache)
+                    unchanged(stamps)
+                    return json.dumps(data, allow_nan=False, separators=(",", ":"))
+                if cache is not None and kind == "boltzwann":
+                    from chem_compute_vasp.electronic_transport import transport
+
+                    data = transport(path, item, cache=cache)
                     unchanged(stamps)
                     return json.dumps(data, allow_nan=False, separators=(",", ":"))
                 return parsed(path, item["source_sha256"], recipe, stamps)
@@ -781,8 +787,13 @@ def batch(root, options, *, cache=None):
                 version = "analysis_static_response.v2"
             elif item.get("kind") in {"gw", "bse"}:
                 version = "analysis_many_body.v2"
+            elif kind == "boltzwann":
+                version = "analysis_boltzwann.v2"
+            cache_key = [version, item["source_sha256"], recipe]
+            if kind == "boltzwann":
+                cache_key.append(path.name)
             raw = (
-                cache.get([version, item["source_sha256"], recipe], compute)
+                cache.get(cache_key, compute)
                 if cache
                 else compute()
             )
