@@ -567,6 +567,26 @@ class _ProjectTaskActions:
                 return recovered
         if not record:
             return self.missing_task(arguments, action="reconcile")
+        if arguments.get("backend") == "local":
+            from chem_compute_ops.project_local_run import observe_local_run
+
+            if arguments.get("execute") is not True:
+                return {"status": "planned", "action": "reconcile", "side_effects_executed": False}
+            result = observe_local_run(arguments)
+            if result is None:
+                return self.blocked("local_run_receipt_missing" if record.get("submission_uncertain")
+                                    or record.get("local_run_id") else "indexed_local_run_required")
+            result.pop("local_output_receipt", None)
+            result["side_effects_executed"] = False
+            try:
+                reference = save_task_event(
+                    arguments, action="reconcile", result=result, expected_event_id=record["event_id"],
+                )
+            except (OSError, ValueError) as exc:
+                return {**result, "status": "uncertain", "persistence_status": "failed",
+                        "recording_error": str(exc), "submission_uncertain": True,
+                        "retry_permitted": False, "next_action": "reconcile"}
+            return {**result, **task_record_receipt(reference), "persistence_status": "saved"}
         workdir = str(arguments.get("remote_workdir") or "")
         if not workdir.startswith("/") or ".." in Path(workdir).parts:
             return self.blocked("remote_workdir_invalid")
@@ -1383,6 +1403,10 @@ class _ProjectTaskActions:
         source, record = hydrate_task(arguments)
         if not record:
             return self.blocked("task_record_missing")
+        if source.get("backend") == "local" and (
+            record.get("local_run_id") or record.get("submission_uncertain")
+        ) and record.get("local_terminal_confirmed") is not True:
+            return {**self.blocked("local_run_terminal_confirmation_required"), "next_action": "reconcile"}
         if "incar_overrides" in arguments and (
             arguments.get("recovery_mode") != "final_geometry" or source.get("engine") != "vasp"
         ):

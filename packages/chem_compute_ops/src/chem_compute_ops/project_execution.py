@@ -338,7 +338,9 @@ class ProjectExecutionRuntime:
         if failure:
             return failure
         if arguments.get("backend", "remote") == "local":
-            return _blocked("local_engine_execution_not_configured")
+            from chem_compute_ops.project_local_run import submit_local_run
+
+            return submit_local_run(arguments, record, protected_outputs)
         workdir = str(arguments.get("remote_workdir") or "")
         scoped_paths(arguments, workdir)
         if arguments.get("execute") is not True or arguments.get("dry_run") is True:
@@ -455,6 +457,20 @@ class ProjectExecutionRuntime:
         return identities
 
     def observe(self, arguments: JsonDict, log_names: list[str]) -> JsonDict:
+        if arguments.get("backend") == "local":
+            from chem_compute_ops.project_local_run import observe_local_run
+
+            if arguments.get("execute") is not True:
+                return {"status": "planned", "local_terminal_confirmed": False}
+            result = observe_local_run(arguments)
+            if result is None:
+                record = latest_task(arguments) or {}
+                if record.get("local_run_id") or record.get("submission_uncertain"):
+                    return {"status": "uncertain", "blockers": ["local_run_receipt_missing"],
+                            "submission_uncertain": True, "retry_permitted": False, "next_action": "reconcile"}
+                return _blocked("indexed_local_run_required")
+            result.pop("local_output_receipt", None)
+            return result
         jobs = arguments.get("job_ids") or ([arguments["job_id"]] if arguments.get("job_id") else [])
         if not jobs:
             return _blocked("indexed_scheduler_job_required")
@@ -558,6 +574,40 @@ class ProjectExecutionRuntime:
         if arguments.get("execute") is not True:
             return {"status": "planned", "artifact_names": names, "collect_executed": False}
         if arguments.get("backend") == "local":
+            from chem_compute_ops.project_local_run import observe_local_run
+
+            local = observe_local_run(arguments)
+            if local is not None:
+                if local["status"] != "completed":
+                    return _blocked("completed_local_run_required", local_process_status=local["status"],
+                                    next_action=local["next_action"])
+                pins = local["local_output_receipt"]
+                identities = {}
+                blocked = []
+                for name in names:
+                    path = workdir / name
+                    if name not in pins:
+                        continue
+                    try:
+                        assert_no_reparse_path(project, path)
+                        actual = file_identity(path)
+                    except (OSError, ValueError):
+                        actual = None
+                    if actual != pins[name]:
+                        blocked.append("local_run_output_identity_changed:" + name)
+                    else:
+                        identities[name] = actual
+                if blocked or not identities:
+                    return _blocked(*(blocked[:1] or ["collected_outputs_missing"]),
+                                    **({"output_failures": blocked} if blocked else {}))
+                return {"status": "collected", "output_identity": identities, "output_origin": "local_import",
+                        "output_collected": True, "integrity_passed": True, "files_written": False,
+                        "collect_executed": True, "local_run_id": local["local_run_id"],
+                        "artifacts": [{"name": name, "local_path": str(workdir / name), **item}
+                                      for name, item in identities.items()]}
+            record = latest_task(arguments) or {}
+            if record.get("local_run_id") or record.get("submission_uncertain"):
+                return _blocked("local_run_receipt_missing", next_action="reconcile")
             present = [name for name in names if (workdir / name).is_file()]
             if not present:
                 return _blocked("collected_outputs_missing")

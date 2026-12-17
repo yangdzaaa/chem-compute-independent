@@ -119,6 +119,41 @@ execution; do not create a second research executor. Old unbound tasks/plans rem
 After an interrupted submit, cancel or queue adjustment, call the project reconciler
 with the same project and task. A Slurm submit receipt identifies the allocated job.
 Queue acceptance, current settings, and terminal accounting are separate observations.
+
+On a POSIX host configured with an absolute `CHEM_COMPUTE_LOCAL_ORCA_EXECUTABLE`,
+prepare a native ORCA `.inp` inside the project with `backend="local"`.
+Supply one node, the input's process count, a memory budget, a finite walltime
+and a partition label for the shared preparation check. For local execution the
+partition label has no scheduling effect and the memory budget checks the input's
+`%maxcore`. ORCA runs directly in the sealed run directory. The status has a
+`local_run_id` and no Slurm allocation. If the reply is lost, the worker state
+is unclear or persistence fails, reconcile the same task before taking further
+action. The reconciler only reads local execution evidence and records it in the
+task authority. A missing worker and exit receipt leaves the attempt uncertain.
+
+```json mcp=chem_compute_project_submit case=local_orca_checked_input
+{
+  "task_id": "water-local",
+  "engine": "orca",
+  "backend": "local",
+  "execute": true
+}
+```
+
+```json mcp=chem_compute_project_reconcile case=local_orca_lost_reply
+{
+  "task_id": "water-local",
+  "execute": true
+}
+```
+
+Poll `chem_compute_project_status` while the process runs. After a successful
+exit, collect the verified output with `chem_compute_project_collect`, then use
+`chem_compute_project_analyze` to check ORCA's own termination and method
+evidence. The exit code reports process outcome. An energy in Hartree or other
+scientific result requires a complete native output and the engine's analysis.
+After a confirmed failed or timed-out run, `chem_compute_project_recover` with
+a new task ID can prepare another run from the verified original inputs.
 When the receipt survived but the task write failed, preserve its job ID and check
 accounting against the owner and scheduler work directory. A recorded submission
 time also distinguishes reused job IDs. Slurm can reset that time when requeuing.

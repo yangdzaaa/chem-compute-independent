@@ -140,7 +140,8 @@ def _base_task_record(action: Any, arguments: dict[str, Any], result: dict[str, 
     for key in ("operation_results", "supplements", "last_observation", "last_observation_attempt", "last_queried_at_ns"):
         if key in previous:
             record[key] = deepcopy(previous[key])
-    for key in ("source_input_identity", "check_id", "scheduler_identity", "scheduler_resources"):
+    for key in ("source_input_identity", "check_id", "scheduler_identity", "scheduler_resources",
+                "local_run_id", "local_process_status", "local_terminal_confirmed"):
         if key in result:
             record[key] = deepcopy(result[key])
         elif key in previous:
@@ -435,6 +436,7 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
         fields = {"status", "scheduler", "scheduler_states", "scheduler_resources", "job_ids",
                   "scheduler_terminal_confirmed", "scheduler_identity_verified", "submission_uncertain",
                   "observed_at", "logs", "progress", "blockers", "warnings", "failure_diagnosis",
+                  "local_run_id", "local_process_status", "local_terminal_confirmed", "exit_code",
                   "scientific_qualification_passed", "parser_contract", "analysis_id"}
         observation = {key: deepcopy(value) for key, value in result.items() if key in fields}
         failed = result.get("status") in {"unknown", "blocked", "error"}

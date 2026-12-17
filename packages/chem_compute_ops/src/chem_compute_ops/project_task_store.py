@@ -309,6 +309,11 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
         return "collected"
     if _has_collected_gaussian_analysis(record):
         return "collected"
+    if record.get("local_run_id") and action in {"submit", "status", "reconcile"}:
+        local = record.get("local_process_status")
+        if local in {"running", "completed", "failed", "timeout"}:
+            return local
+        return "submitted"
     if action == "record_ssh_fallback":
         fallback = result.get("ssh_fallback_execution") or record.get("ssh_fallback_execution") or {}
         scheduler_state = str(fallback.get("scheduler_state") or "").split(" ", 1)[0]
@@ -370,6 +375,10 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
     if "project_root" not in arguments:
         return None
     arguments["execute"] = True
+    if record.get("local_run_id"):
+        tool = {"monitor": "status", "collect": "collect", "analyze": "analyze"}.get(action)
+        if tool:
+            return {"tool": "chem_compute_project_" + tool, "arguments": arguments}
     if action == "monitor" and record.get("job_ids") and (
         engine in {"vasp", "gaussian"}
         or (engine == "md" and context.get("remote_workdir"))
@@ -680,6 +689,8 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
         "source_version_status": "changed" if check_stale else "no_change_signaled" if observations else "not_rechecked",
         "input_identity": _safe_input_identity(record),
         "job_ids": record.get("job_ids") or [],
+        **({key: record[key] for key in ("local_run_id", "local_process_status", "local_terminal_confirmed")
+            if key in record}),
         **(
             {"failure_domain": diagnosis["failure_domain"]}
             if isinstance(diagnosis, dict) and diagnosis.get("failure_domain")

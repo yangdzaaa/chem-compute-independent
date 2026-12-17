@@ -213,6 +213,21 @@ def _blocked_projection(action: Any, call_arguments: Any, result: dict[str, Any]
 
 
 def _reuse_submission(action: Any, arguments: dict[str, Any], hydrated: Any, record: Any, *, execute: Any, mode: Any) -> Any:
+    if execute and record and record.get("local_run_id") and action in {"prepare", "submit"}:
+        card = tasks.task_recovery_card(record)
+        same = action == "submit" and tasks._same_submission_request(arguments, record)
+        uncertain = record.get("submission_uncertain") is True
+        return _finish(action, hydrated, _blocked_projection(action, hydrated, {
+            "status": "uncertain" if uncertain else record["local_process_status"] if same else "blocked",
+            "blockers": ["task_submission_requires_reconciliation"] if uncertain else (
+                [] if same else ["local_run_already_bound"]
+            ),
+            "local_run_id": record["local_run_id"],
+            "submission_reused": same and not uncertain,
+            "retry_permitted": False,
+            "next_action": "reconcile" if uncertain else card["next_action"] if same else "new_task",
+            "task_card": card,
+        }, execution_mode=mode))
     if action == "submit" and execute and record and record.get("mlip_batch"):
         batch = record["mlip_batch"]
         supplied = tasks._mlip_request_fields(arguments)
@@ -437,6 +452,7 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             action == "submit" and not saved.get("submission_uncertain")
             and (
                 rejected_before_dispatch or saved.get("mlip_batch")
+                or saved.get("local_run_id")
                 or tasks._completed_local_mlip(result, tasks._submission_request_arguments(hydrated))
             )
         ):
@@ -466,10 +482,18 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
         )
         if failed or outcome["submission_uncertain"]:
             result.update(next_action="reconcile", retry_permitted=False)
+    if result.get("local_run_id") and action in {"submit", "status", "collect"}:
+        if result.get("recording_error"):
+            result.update(status="uncertain", persistence_status="failed",
+                          submission_uncertain=True, next_action="reconcile", retry_permitted=False)
+        else:
+            result["persistence_status"] = "saved"
     return result
 
 
 def _register_monitor_result(action: Any, hydrated: Any, result: dict[str, Any], background_monitor_options: Any) -> Any:
+    if result.get("local_run_id"):
+        return result
     if action == "submit" and (result.get("task_record_ref") or result.get("task_record_path")) and not result.get(
         "recording_error"
     ):
