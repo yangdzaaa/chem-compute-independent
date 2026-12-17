@@ -1394,8 +1394,6 @@ def save_task_event(
     directory, _project = task_directory(arguments)
     directory.mkdir(parents=True, exist_ok=True)
     with project_file_lock(directory / "events"):
-        if action == "adopt" and latest_task(arguments):
-            raise ValueError("task_record_already_exists")
         if result.get("_retained_vasp_collection_pin") is not None:
             from chem_compute_ops.retained_collection import (
                 assert_retained_vasp_collection_unchanged,
@@ -1404,29 +1402,16 @@ def save_task_event(
             assert_retained_vasp_collection_unchanged(
                 arguments, result["_retained_vasp_collection_pin"]
             )
-        if expected_event_id is not None:
-            latest = latest_task(arguments) or {}
-            if latest.get("event_id") != expected_event_id:
-                raise ValueError("task_context_changed_during_operation")
-        if expected_record is not None:
-            latest = latest_task(arguments) or {}
-            if _calculation_id(latest) != _calculation_id(expected_record) or (
-                action in {"prepare", "submit_intent", "assess"}
-                and latest.get("event_id") != expected_record.get("event_id")
-            ) or (
-                action in {"cancel", "adjust_queue", "reconcile"} and any(
-                    latest.get(field) != expected_record.get(field)
-                    for field in ("scheduler_identity", "historical_job")
-                )
-            ):
-                raise ValueError("task_context_changed_during_operation")
-        return _save_task_event_locked(arguments, action=action, result=result)
+        return _save_task_event_locked(
+            arguments, action=action, result=result,
+            expected_record=expected_record, expected_event_id=expected_event_id,
+        )
 
 
-def _save_task_event_locked(arguments: JsonDict, *, action: str, result: JsonDict) -> str:
+def _save_task_event_locked(arguments: JsonDict, **event: Any) -> str:
     from chem_compute_ops.project_task_events import _save_task_event_locked as save
 
-    return save(arguments, action=action, result=result)
+    return save(arguments, **event)
 
 
 def hydrate_task(

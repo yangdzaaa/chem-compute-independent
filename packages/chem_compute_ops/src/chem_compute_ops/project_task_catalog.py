@@ -84,13 +84,13 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_reconcile",
-            "Inspect own queue and submit lock for an uncertain task; never resubmit.",
+            "Inspect the recorded site's queue and accounting for an uncertain task, verify requeue lineage and save the current allocation identity. Never resubmits.",
             object_schema(common, required=["task_id"]),
             handlers["reconcile"],
         ),
         ToolSpec(
             "chem_compute_project_cancel",
-            "Cancel an indexed own job or an exact task/job list with per-item results; only_pending skips running jobs. Current project lease, owner and exact workdir checks apply to every item.",
+            "Cancel an indexed own job or an exact task/job list with per-item results. only_pending skips running jobs. Only nonzero started heterogeneous components may be cancelled individually. A federated job requires confirmed sibling scope. Current lease, owner and allocation checks apply to every item.",
             {
                 **object_schema({
                     **common,
@@ -106,7 +106,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_adjust_queue",
-            "Set priority, nice, or partition on an indexed pending Slurm job owned by the project user.",
+            "Set priority, nice, or partition on an indexed pending Slurm job or concrete heterogeneous component. Verify the owner, workdir, and current allocation before writes.",
             object_schema(
                 {
                     **common,
@@ -120,7 +120,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_recover",
-            "Recover inputs into a new task. VASP final_geometry accepts incar_overrides for relaxation and returns changes, hashes and checks. Never submits or overwrites.",
+            "Recover inputs into a new task. VASP final_geometry accepts explicit relaxation overrides and an optional VASPKIT 402 selective dynamics policy for native collected tasks. Never submits or overwrites.",
             object_schema(
                 {
                     **common,
@@ -143,6 +143,27 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         },
                         "additionalProperties": False,
                         "minProperties": 1,
+                    },
+                    "selective_dynamics_policy": {
+                        "type": "object",
+                        "description": "Use local VASPKIT 402 during native VASP final_geometry recovery. Requires explicit relaxation overrides and a hash-bound collected CONTCAR. Preserve existing fixed directions and assign each atom to exactly one group using zero-based indices in the collected geometry.",
+                        "properties": {
+                            "layer_tolerance_angstrom": {"type": "number", "exclusiveMinimum": 0},
+                            "groups": {
+                                "type": "array", "minItems": 1,
+                                "items": object_schema({
+                                    "name": {"type": "string"},
+                                    "role": {"enum": ["support", "catalyst_particle", "active_site", "adsorbate", "other"]},
+                                    "indices": {"type": "array", "minItems": 1, "uniqueItems": True,
+                                                "items": {"type": "integer", "minimum": 0}},
+                                    "constraint": {"enum": ["fixed", "mobile", "bottom_layers", "z_range"]},
+                                    "layer_count": {"type": "integer", "minimum": 1},
+                                    "z_min": {"type": "number"},
+                                    "z_max": {"type": "number"},
+                                }, required=["name", "role", "indices", "constraint"]),
+                            },
+                        },
+                        "required": ["groups"], "additionalProperties": False,
                     },
                     "parameter_reasons": {
                         "type": "object",

@@ -183,9 +183,12 @@ def bind_template(skill, tool, case, arguments):
             bound["dos_batch"].setdefault("selections", [{"site": "cell", "orbital": "total"}])
             bound["dos_batch"].setdefault("window_ev", [-0.5, 0.5])
             bound["dos_batch"].setdefault("near_fermi_ev", 0.25)
-    if tool == "ml_train_evaluate_predictions" and case == "candidate-explanation":
-        bound["request"]["candidate_explanation"].setdefault("feature_matrices", [])
-        matrices = bound["request"]["candidate_explanation"]["feature_matrices"]
+    if tool == "ml_train_evaluate_predictions" and case in {
+        "candidate-explanation", "boosted-matrix", "pareto-acquisition"
+    }:
+        request = bound["request"]
+        matrices = (request["candidate_explanation"].setdefault("feature_matrices", [])
+                    if case == "candidate-explanation" else [])
         if not matrices:
             matrices.append({
                 "samples": ["left", "right"],
@@ -202,6 +205,13 @@ def bind_template(skill, tool, case, arguments):
                 "method_compatibility_verified": False,
                 "selections": [],
             })
+        if case != "candidate-explanation" and request["feature_matrix"] == {}:
+            request["feature_matrix"] = matrices[0]
+        if case == "pareto-acquisition" and request["acquisition"]["rows"] == []:
+            request["acquisition"]["rows"] = [
+                dict(sample_id=k, parent_id=k, material_id=k, rotation_group=k, cost=1)
+                for k in matrices[0]["samples"]
+            ]
     if tool == "ml_train_evaluate_predictions" and case == "candidate-ranking":
         candidates = bound["request"]["candidate_explanation"]["candidates"]
         if not candidates:
@@ -564,9 +574,14 @@ async def smoke(base: Path):
         async with stdio_client(registered) as current_streams, ClientSession(*current_streams) as current:
             assert (await current.initialize()).serverInfo.version == init.serverInfo.version
             assert init.serverInfo.version != old_version
+        new_origin = parity.probe_new_process(standalone)
+        assert new_origin == installed_origin == parity.probe_new_process(migration_manager)
         await asyncio.to_thread(manager.rollback, migration_manager)
         async with stdio_client(registered) as rolled_streams, ClientSession(*rolled_streams) as rolled:
             assert (await rolled.initialize()).serverInfo.version == old_version
+        rolled_origin = parity.probe_new_process(standalone)
+        assert rolled_origin["status"] == "ok" and rolled_origin["server_version"] == old_version
+        assert rolled_origin == parity.probe_new_process(migration_manager)
     migrated_verify = codex_install.verify_install(standalone)
     assert migrated_verify["binding_layout"] == "registered_manager"
     assert migrated_verify["status"] == "verified"
@@ -615,6 +630,7 @@ async def smoke(base: Path):
         "files_verification": files_receipt,
         "migrated_verify": migrated_verify,
         "load_origin": installed_origin,
+        "registered_load_origin": {"current": new_origin, "rollback": rolled_origin},
         "tasks_result": outcome,
         "installed_cli": cli_result,
         "diagnosis": manager.diagnose(moved, Path(sys.executable)),

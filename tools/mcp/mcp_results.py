@@ -475,10 +475,9 @@ def mcp_success_call_result(
         text_payload["full_text"] = (
             'Repeat with text_mode="full" and omit conditional versions to fetch all selected rows.'
         )
-        if text_payload.get("empty_reason") or text_payload.get("status") != "ok":
-            for key in ("correction_call", "retry_call", "next_call"):
-                if key in structured_content:
-                    text_payload[key] = structured_content[key]
+        for key in ("correction_call", "retry_call", "next_call"):
+            if key in structured_content:
+                text_payload[key] = structured_content[key]
     elif (
         summarize_local_read_text
         and structured_content.get("contract_version") == "chem.mcp.invocation.v1"
@@ -501,6 +500,8 @@ def mcp_success_call_result(
         }
         result = structured_content.get("result") or {}
         if isinstance(result.get("items"), list):
+            if "execution_cache_available" in result:
+                text_payload["execution_cache_available"] = result["execution_cache_available"]
             items = result["items"]
             text_payload["item_count"] = len(items)
             text_payload["reused_count"] = sum(row.get("result_reused", False) for row in items)

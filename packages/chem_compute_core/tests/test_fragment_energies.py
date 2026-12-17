@@ -112,3 +112,67 @@ def test_summaries_are_cross_checks_not_an_extra_correction():
     del args["fragments"][0]["ghost"]
     with pytest.raises(ValueError):
         fragment_energies(args)
+
+
+def test_orca_fragment_reference_skill_matches_identity_through_source_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+
+    project = tmp_path / "project"
+    project.mkdir()
+    path = project / "dimer.out"
+    original = """|  1> ! HF def2-SVP
+Total Charge Charge .... 0
+Multiplicity Mult .... 1
+CARTESIAN COORDINATES (ANGSTROEM)
+------------------
+ H 0 0 0
+ H 0 0 0.74
+
+FINAL SINGLE POINT ENERGY -1.1
+****ORCA TERMINATED NORMALLY****
+"""
+    path.write_text(original)
+    tool = "visualization_molecular_analysis"
+    request = skill_example("chem-orca", tool, case="fragment_reference")
+    request["arguments"]["project_root"] = str(project)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        assert "visualization" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "visualization", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        validate(request["arguments"], schema)
+
+        def compute(number):
+            return call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]
+
+        result = compute(4)["result"]
+        assert result["interaction_raw"]["hartree"] == pytest.approx(-0.1)
+        assert result["single_point"]["state"] == [0, 1]
+        assert not result["scientifically_qualified"]
+        for number, (bad, blocker) in enumerate((
+            (original.replace("0.74", "0.94"), "orca_complex_geometry_mismatch"),
+            (original.replace("HF def2", "MP2 def2"), "method_or_basis_not_confirmed"),
+            (original.replace("def2-SVP", "def2-SVP QMMM"), "orca_unambiguous_uncorrected_single_point_required"),
+            (original.replace("Mult .... 1", "Mult .... 3"), "orca_complex_state_or_atom_order_mismatch"),
+        ), 5):
+            path.write_text(bad)
+            assert compute(number)["blockers"] == [blocker]
+        path.write_text(original)
+        assert compute(9)["result"] == result
+
+        args = request["arguments"]["parameters"]
+        for component in [args["complex"], *(f["frozen"] for f in args["fragments"])]:
+            component.update(environment="water", solvation_model="SMD")
+        path.write_text(original.replace("Total Charge", '|  2> %cpcm\n|  3> smd true\n|  4> SMDsolvent "water"\n|  5> end\nTotal Charge'))
+        assert compute(10)["result"]["single_point"]["route"].endswith("SMD(water)")
+        args["fragments"][0]["frozen"]["solvation_model"] = "CPCM"
+        assert compute(11)["blockers"] == ["inconsistent_fragment_solvation_model"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

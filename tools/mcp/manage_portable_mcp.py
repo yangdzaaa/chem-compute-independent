@@ -510,7 +510,7 @@ def _replace_text(path: Path, text: str, *, prefix: str) -> None:
         Path(name).unlink(missing_ok=True)
 
 
-def _activate(root: Path, release: Path, python: Path, *, expected_release_id: str | None = None) -> dict:
+def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict | None = None) -> dict:
     path = state_path(root)
     if release.resolve() == root.resolve() or root.resolve().is_relative_to(release.resolve()):
         raise ValueError("active_release_contains_manager")
@@ -529,12 +529,17 @@ def _activate(root: Path, release: Path, python: Path, *, expected_release_id: s
         )
     previous = _read_state(path, missing_ok=True)
     current = {"release": verification["release"], "python": str(python.absolute())}
-    if release_id := verification.get("probe_output", {}).get("release_id"):
-        current["release_id"] = release_id
-    if expected_release_id and current.get("release_id") != expected_release_id:
+    probe = verification.get("probe_output", {})
+    for key in ("release_id", "manifest_sha256"):
+        if value := probe.get(key):
+            current[key] = value
+    if expected_binding and any(
+        expected_binding.get(key) not in (None, current.get(key))
+        for key in ("release_id", "manifest_sha256")
+    ):
         raise _manager_failure(
             "rollback_release_identity_mismatch",
-            "核对原发行标识。恢复已知的上一发行后重试。",
+            "核对原发行标识和清单。恢复已知的上一发行后重试。",
         )
     current_before = previous.get("current") or {}
     if not isinstance(current_before, dict):
@@ -542,7 +547,10 @@ def _activate(root: Path, release: Path, python: Path, *, expected_release_id: s
             "active_state_invalid_shape", "保留当前状态文件并复核已知发行目录。"
         )
     same_target = all(current_before.get(field) == current[field] for field in ("release", "python"))
-    if same_target and current_before.get("release_id") not in (None, current.get("release_id")):
+    if same_target and any(
+        current_before.get(key) not in (None, current.get(key))
+        for key in ("release_id", "manifest_sha256")
+    ):
         raise _manager_failure(
             "active_release_identity_mismatch",
             "当前发行目录的内容已更换。使用独立发行目录重新启用。",
@@ -577,23 +585,33 @@ except (OSError, ValueError, TypeError, KeyError):
     else:
         print("manager_active_binding_invalid: diagnose the intended release and activate it", file=sys.stderr)
     raise SystemExit(2) from None
-if release_id := state.get("release_id"):
+"""
+    prior_identity = """if release_id := state.get("release_id"):
     os.environ["CHEM_COMPUTE_EXPECTED_RELEASE_ID"] = release_id
 else:
     os.environ.pop("CHEM_COMPUTE_EXPECTED_RELEASE_ID", None)
-args = [str(python), "-I", str(launch), *sys.argv[1:]]
 """
-    posix_source = source + 'os.execv(str(python), args)\n'
-    windows_source = source + (
-        'import subprocess\nraise SystemExit(subprocess.run(args, check=False).returncode)\n'
-    )
+    identity = """for field, key in (("release_id", "CHEM_COMPUTE_EXPECTED_RELEASE_ID"),
+                   ("manifest_sha256", "CHEM_COMPUTE_EXPECTED_MANIFEST_SHA256")):
+    value = state.get(field)
+    if isinstance(value, str) and value:
+        os.environ[key] = value
+    else:
+        os.environ.pop(key, None)
+"""
+    argv = 'args = [str(python), "-I", str(launch), *sys.argv[1:]]\n'
+    posix_tail = 'os.execv(str(python), args)\n'
+    windows_tail = 'import subprocess\nraise SystemExit(subprocess.run(args, check=False).returncode)\n'
+    prior = (source + prior_identity + argv + posix_tail, source + prior_identity + argv + windows_tail)
+    source += identity + argv
+    posix_source, windows_source = source + posix_tail, source + windows_tail
     source = windows_source if os.name == "nt" else posix_source
     if not launcher.exists():
         _replace_text(launcher, source, prefix=".launcher-")
     else:
         installed_source = launcher.read_text(encoding="utf-8")
         if installed_source != source:
-            if installed_source not in {legacy_source, legacy_windows, posix_source, windows_source}:
+            if installed_source not in {legacy_source, legacy_windows, posix_source, windows_source, *prior}:
                 raise _manager_failure(
                     "active_launcher_modified",
                     "恢复 manager launch_active.py, 或使用新的隔离 manager root.",
@@ -603,9 +621,13 @@ args = [str(python), "-I", str(launch), *sys.argv[1:]]
     release_root = Path(verification["release"])
     if "source_commit" in verification:
         with _transition_lock(release_root.with_name(f".{release_root.name}.install-lock")):
-            expected = verification.get("probe_output", {}).get("release_id")
-            manifest = _load_manifest(release_root / "install-manifest.json", release_root.name)
-            if expected and manifest.get("release_id") != expected:
+            manifest_path = release_root / "install-manifest.json"
+            manifest = _load_manifest(manifest_path, release_root.name)
+            digest = current.get("manifest_sha256")
+            if (
+                current.get("release_id", manifest.get("release_id")) != manifest.get("release_id")
+                or (digest and digest != hashlib.sha256(manifest_path.read_bytes()).hexdigest())
+            ):
                 raise _manager_failure(
                     "active_release_changed_during_verification",
                     "发行目录在验证期间变化。核对路径后重新执行 activate。",
@@ -647,7 +669,7 @@ def rollback(root: Path) -> dict:
         )
     return _activate(
         root, Path(previous["release"]), Path(previous["python"]),
-        expected_release_id=previous.get("release_id"),
+        expected_binding=previous,
     )
 
 

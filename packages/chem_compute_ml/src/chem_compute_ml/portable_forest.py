@@ -6,7 +6,13 @@ from typing import Literal
 
 from pydantic import Field
 
-from chem_compute_ml.grouped_regression import Candidate, Column, _dataset_version, _Record
+from chem_compute_ml.grouped_regression import (
+    Candidate,
+    Column,
+    _dataset_version,
+    _Record,
+    label_provenance,
+)
 from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, electronic_features
 from chem_compute_ml.regression_acquisition import Acquisition, propose
 from chem_compute_ml.regression_screen import Screen, evaluate_screen
@@ -79,6 +85,7 @@ def export(model, result, batch, spec):
             if spec and r.source_sha256
         },
         label_context=result["label_context"],
+        **({"label_provenance": lineage} if (lineage := label_provenance(batch)) else {}),
         training_median=median(r.label for r in batch.rows if r.split in (None, "train")),
         identity_bound=bool(
             spec
@@ -319,6 +326,8 @@ def predict(raw):
         calibration=calibration,
         independent_validation=False,
     )
+    if "label_provenance" in artifact:
+        result["training_label_provenance"] = artifact["label_provenance"]
     if provenance:
         result["input_links"] = [
             dict(

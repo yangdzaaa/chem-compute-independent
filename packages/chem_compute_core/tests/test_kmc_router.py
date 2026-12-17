@@ -34,6 +34,13 @@ def test_spatial_kmc_stdio_resume():
 
         schema = call({"task_family": "microkinetics", "schema": "lattice_kmc"}, 1)
         assert "event_budget" in schema["schema"]["options"]["required"]
+        assert {row["id"] for row in schema["schema"]["backend_capabilities"]["backends"]} == {
+            "internal",
+            "kmos",
+            "kmcos",
+            "zacros",
+            "kmclib",
+        }
         task = _task()
         partial = call(task, 2)
         assert partial["status"] == "partial"
@@ -60,8 +67,15 @@ def test_spatial_kmc_stdio_resume():
             assert (
                 continued["events_total"] == previous["event_count"] + continued["events_this_call"]
             )
+        probe_task = _task()
+        probe_task["handoff"]["options"].update(
+            event_budget=10, backend_probe=True, detail="compact", row_limit=1
+        )
+        probed = call(probe_task, 6)["required_followups"][0]
+        assert probed["input_receipt"]["requested_backend"] == "internal"
+        assert probed["backend_capabilities"]["contract_version"].endswith(".v1")
         task["handoff"]["document"]["seeds"] = [4, 5]
-        assert call(task, 5)["status"] == "BLOCK"
+        assert call(task, 7)["status"] == "BLOCK"
     finally:
         process.kill()
         process.wait()

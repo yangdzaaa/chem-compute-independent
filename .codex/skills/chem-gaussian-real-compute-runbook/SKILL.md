@@ -198,6 +198,12 @@ Report the requested operation and useful result, applicable technical checks, a
 
 ## 本地分子轮询与恢复
 
+用 `gaussian_audit_route` 检查显式 MP2、CCSD(T) 或 CASSCF route，`electronic_model_request` 回显已经识别的关键词与活性空间。活性空间和根的科学选择需另核对。相关能以日志独立总能行的 Hartree 为准，`correlated_total_labels` 保留打印标签。归档字符串和正常终止后追加的相关能不能补齐当段总能。缺证时回查原计算段。[Gaussian CASSCF 关键词](https://gaussian.com/casscf/)
+
+```json mcp=gaussian_audit_route case=casscf_active_space
+{"route":"#p CASSCF(2,2)/STO-3G SP"}
+```
+
 先查 `chem_compute_list_tools(server="visualization", tool="visualization_molecular_analysis", detail="full")`。在 `chem_compute_call_tool` 使用同一 server 和 tool，将项目绝对路径填入下列 arguments。
 
 ```json
@@ -309,6 +315,8 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 ```json mcp=gaussian_prepare_conformers case=xtb_only_preview
 {"structure":"/path/to/project/methanol.xyz","project_root":"/path/to/project","workdir":"/path/to/project/xtb-prepared","charge":0,"multiplicity":1,"search":false,"dry_run":true,"timeout_seconds":30,"export_molden":true}
 ```
+
+实际构象筛选回包中的 `ensemble_source` 和 `clusters` 记录原生 XYZ 的摘要、代表帧序号和匹配到该代表的帧数。达到 `top_k` 后仍检查余下帧的组成和顺序，未分配的帧计入 `unassigned_after_limit`。`conformer_inputs` 会保留候选文件所声明的 `declared_native_frame`。集合热化学的 `degeneracy` 仍需独立提供。帧数反映这次搜索的采样与筛选，Boltzmann 权重使用精修自由能和物理简并度。[CREST 构象熵工作流](https://crest-lab.github.io/crest-docs/page/overview/workflows.html#conformational-entropy-calculations)
 
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
 

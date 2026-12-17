@@ -1,5 +1,6 @@
 import importlib
 
+import pytest
 from chem_compute_ops.project_analysis import ProjectAnalysisService
 from chem_compute_ops.project_file_store import ProjectFileStore
 
@@ -21,9 +22,76 @@ LOG = """SCF Done: E(RHF) = -1.0
 """
 OUT = """Program Version 6.1.0
  | 1> ! DLPNO-CCSD(T) def2-TZVP
+ --- The Coupled-Cluster iterations have converged ---
+ E(CCSD(T)) ... -1.076
 FINAL SINGLE POINT ENERGY -1.076
 ****ORCA TERMINATED NORMALLY****
 """
+
+
+def test_orca_correlated_totals_require_same_segment_method_and_numeric_evidence(application):
+    from chem_compute_orca.scientific_reader import VERSION, read_scientific
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"orca": (VERSION, read_scientific)},
+    )
+    path = root / "correlated.out"
+    spec = dict(engine="orca", level="DLPNO-CCSD(T)", path=path.name)
+    args = dict(operation="output_summaries", parameters={"sources": [spec]})
+
+    def read():
+        return service.execute(args)["result"]["rows"][0]
+
+    path.write_text(OUT.replace(" E(CCSD(T)) ... -1.076\n", " E(CCSD) ... -1.076\n"))
+    assert read()["reason"] == "orca_correlated_energy_evidence_missing"
+    path.write_text(OUT.replace("E(CCSD(T)) ... -1.076", "E(CCSD(T)) ... -1.075"))
+    assert read()["reason"] == "orca_correlated_energy_mismatch"
+    path.write_text(OUT)
+    fixed = read()
+    assert fixed["energy_hartree"] == -1.076
+    assert fixed["printed_electronic"]["energy_evidence"]["label"] == "E(CCSD(T))"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_orca_correlated_method_checks_agree_between_full_and_stream(streaming):
+    from chem_compute_orca.scientific_reader import read_scientific
+
+    level = "DLPNO-CCSD(T)"
+    commented = OUT.replace("! DLPNO-CCSD(T) def2-TZVP", "! HF def2-TZVP # DLPNO-CCSD(T)")
+    mixed = OUT.replace(" --- The", " | 2> %casscf nel 2 norb 2 end\n --- The")
+    valid = OUT.replace("! DLPNO-CCSD(T) def2-TZVP", "! DLPNO-CCSD(T) def2-TZVP # CASSCF")
+    def summarize(text):
+        raw = text.encode()
+        options = {"review_blocks": raw.splitlines(keepends=True)} if streaming else {}
+        return read_scientific("correlated.out", raw, summary_level=level, **options)
+
+    for invalid in (commented, mixed):
+        with pytest.raises(ValueError, match="orca_method_not_confirmed"):
+            summarize(invalid)
+    assert summarize(valid)["energy_hartree"] == -1.076
+
+
+def test_gaussian_correlated_totals_ignore_archive_comments_and_reject_late_results(application):
+    from chem_compute_gaussian.scientific_reader import VERSION, read_scientific
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"gaussian": (VERSION, read_scientific)},
+    )
+    path = root / "correlated.log"
+    spec = dict(engine="gaussian", level="MP2", path=path.name)
+    args = dict(operation="output_summaries", parameters={"sources": [spec]})
+    initial = "SCF Done: E(RHF) = -1\n Archive EUMP2= -80.0\n Normal termination of Gaussian\n"
+    path.write_text(initial)
+    assert service.execute(args)["result"]["rows"][0]["reason"] == "requested_gaussian_total_unavailable"
+    with path.open("a") as out:
+        out.write(" E2 = -0.02 EUMP2 = -1.02\n")
+    assert service.execute(args)["result"]["rows"][0]["reason"] == "ambiguous_restart_after_termination"
+    path.write_text(initial.replace(" Archive EUMP2= -80.0", " E2 = -0.02 EUMP2 = -1.02"))
+    assert service.execute(args)["result"]["rows"][0]["energy_hartree"] == -1.02
 
 
 def test_batch_cache_failure_and_replacement(application):

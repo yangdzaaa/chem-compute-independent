@@ -171,8 +171,6 @@ def _encode_weights(model):
 
 
 def _load(artifact, expected_sha256):
-    import numpy as np
-
     payload = PotentialArtifact.model_validate(artifact)
     if digest(payload.model_dump(mode="json")) != expected_sha256:
         raise MlpError("model_digest_mismatch")
@@ -183,8 +181,15 @@ def _load(artifact, expected_sha256):
     if not 3 <= low <= high:
         raise MlpError("invalid_model_volume_range")
     model = _new_model(torch, chgnet, 0)
+    _restore_weights(model, torch, payload.weights_f32le_base64)
+    return model, payload
+
+
+def _restore_weights(model, torch, encoded):
+    import numpy as np
+
     try:
-        raw = base64.b64decode(payload.weights_f32le_base64, validate=True)
+        raw = base64.b64decode(encoded, validate=True)
     except binascii.Error as exc:
         raise MlpError("invalid_weight_encoding") from exc
     state = sorted(model.state_dict().items())
@@ -200,7 +205,6 @@ def _load(artifact, expected_sha256):
         restored[key] = torch.from_numpy(values[offset:end].reshape(tensor.shape))
         offset = end
     model.load_state_dict(restored, strict=True)
-    return model, payload
 
 
 def _check_structure(atoms, min_distance_angstrom, payload=None):
@@ -346,13 +350,65 @@ def _failure(exc, stage):
     }
 
 
-def _train(request, model, prepared, torch):
+def _epoch_snapshot(model, optimizer, rng, torch, losses):
+    return {
+        "losses": losses.copy(),
+        "weights": _encode_weights(model),
+        "shuffle": rng.bit_generator.state,
+        "torch_cpu_rng": torch.random.get_rng_state().tolist(),
+        "adam": [
+            {key: value.tolist() for key, value in optimizer.state[parameter].items()}
+            if parameter in optimizer.state else None
+            for parameter in model.parameters()
+        ],
+    }
+
+
+def _restore_epoch(model, optimizer, rng, torch, snapshot, expected_steps):
+    _restore_weights(model, torch, snapshot["weights"])
+    states = snapshot["adam"]
+    if not isinstance(states, list):
+        raise MlpError("mlp_epoch_invalid_optimizer_state")
+    for parameter, state in zip(model.parameters(), states, strict=True):
+        if state is None:
+            continue
+        if not isinstance(state, dict) or state.keys() != {"step", "exp_avg", "exp_avg_sq"}:
+            raise MlpError("mlp_epoch_invalid_optimizer_state")
+        if type(state["step"]) not in {int, float} or state["step"] != expected_steps:
+            raise MlpError("mlp_epoch_invalid_optimizer_step")
+        restored = {"step": torch.tensor(float(expected_steps), dtype=torch.float32)}
+        for name in ("exp_avg", "exp_avg_sq"):
+            moments = torch.tensor(state[name], dtype=parameter.dtype, device=parameter.device)
+            if moments.shape != parameter.shape or not torch.isfinite(moments).all():
+                raise MlpError("mlp_epoch_invalid_optimizer_state")
+            if name == "exp_avg_sq" and (moments < 0).any():
+                raise MlpError("mlp_epoch_invalid_optimizer_state")
+            restored[name] = moments
+        optimizer.state[parameter] = restored
+    cpu_rng = snapshot["torch_cpu_rng"]
+    if (
+        not isinstance(cpu_rng, list) or len(cpu_rng) != torch.random.get_rng_state().numel()
+        or any(type(word) is not int or not 0 <= word <= 255 for word in cpu_rng)
+    ):
+        raise MlpError("mlp_epoch_invalid_rng_state")
+    torch.random.set_rng_state(torch.tensor(cpu_rng, dtype=torch.uint8))
+    rng.bit_generator.state = snapshot["shuffle"]
+
+
+def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None):
     import numpy as np
 
     optimizer = torch.optim.Adam(model.parameters(), lr=request.learning_rate)
     rng = np.random.default_rng(request.seed)
     steps = []
-    for _ in range(request.epochs):
+    if snapshot is not None:
+        steps = list(snapshot["losses"])
+        if not steps or len(steps) > request.epochs or any(
+            type(loss) not in {int, float} or not math.isfinite(loss) or loss < 0 for loss in steps
+        ):
+            raise MlpError("mlp_epoch_invalid_loss_history")
+        _restore_epoch(model, optimizer, rng, torch, snapshot, len(steps) * len(prepared))
+    for epoch in range(len(steps) + 1, request.epochs + 1):
         loss_sum = 0.0
         for index in rng.permutation(len(prepared)):
             graph, target_e, forces, stress, sample_weight = prepared[index]
@@ -373,6 +429,8 @@ def _train(request, model, prepared, torch):
             optimizer.step()
             loss_sum += float(loss.detach())
         steps.append(loss_sum / len(prepared))
+        if on_epoch is not None and (epoch % on_epoch[0] == 0 or epoch == request.epochs):
+            on_epoch[1](epoch, _epoch_snapshot(model, optimizer, rng, torch, steps))
     return steps
 
 
@@ -385,6 +443,8 @@ def fit_mlp(
     dataset_holdout=None,
     trained=None,
     on_trained=None,
+    snapshot=None,
+    on_epoch=None,
 ):
     """Fit the versioned small CPU CHGNet or fine-tune an artifact of this architecture."""
     started = perf_counter()
@@ -490,7 +550,12 @@ def fit_mlp(
             )
         stage = "train"
         training_started = perf_counter()
-        losses = _train(spec, model.train(), prepared, torch)
+        if on_epoch is None:
+            losses = _train(spec, model.train(), prepared, torch)
+        else:
+            with _MODEL_INITIALIZATION_LOCK, torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(spec.seed)
+                losses = _train(spec, model.train(), prepared, torch, snapshot=snapshot, on_epoch=on_epoch)
         training_ended = perf_counter()
         stage = "training_checkpoint"
         pad = spec.volume_padding_fraction
@@ -543,7 +608,18 @@ def fit_mlp(
             ],
             "evidence_kinds": sorted(evidence_kinds),
             "scientific_qualification": "not_assessed",
-            "training_recovery": TRAINING_RECOVERY,
+            "training_recovery": {
+                **TRAINING_RECOVERY,
+                **({
+                    "recovery_boundary": "completed_epoch",
+                    "interruption_before_boundary": "repeat_work_since_latest_epoch_checkpoint",
+                    "optimizer_state_persisted": True,
+                    "numpy_rng_state_persisted": True,
+                    "torch_rng_state_persisted": True,
+                    "learning_rate_schedule": "constant",
+                    "resumed_epochs": len(snapshot["losses"]) if snapshot is not None else 0,
+                } if on_epoch is not None else {}),
+            },
             "training_seconds": perf_counter() - started,
             "phase_seconds": {
                 "validate_input": prepared_started - started,
@@ -887,15 +963,23 @@ def score_mlp_frames(artifact, expected_sha256, geometries):
     import torch
 
     loaded = perf_counter()
-    records = []
+    records, predictions = [], {}
+    evaluated = reused = 0
     for index, geometry in enumerate(geometries):
         try:
-            atoms = MlpGeometry.model_validate(geometry).to_ase()
-            row = {
-                "status": "ok",
-                "geometry_sha256": geometry_key(atoms),
-                **_prediction(atoms, calculator),
-            }
+            spec = MlpGeometry.model_validate(geometry)
+            if spec in predictions:
+                row = predictions[spec]
+                reused += 1
+            else:
+                atoms = spec.to_ase()
+                evaluated += 1
+                row = {
+                    "status": "ok",
+                    "geometry_sha256": geometry_key(atoms),
+                    **_prediction(atoms, calculator),
+                }
+                predictions[spec] = row
         except (ValueError, RuntimeError, OverflowError) as exc:
             row = _failure(exc, "predict")
         records.append({"index": index, **row})
@@ -906,6 +990,9 @@ def score_mlp_frames(artifact, expected_sha256, geometries):
         "model_sha256": expected_sha256,
         "records": records,
         "loads": 1,
+        "evaluated_frames": evaluated,
+        "reused_frames": reused,
+        "device": "cpu",
         "torch_threads": torch.get_num_threads(),
         "load_seconds": loaded - started,
         "score_seconds": elapsed,

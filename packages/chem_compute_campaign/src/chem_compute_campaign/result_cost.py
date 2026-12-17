@@ -93,7 +93,7 @@ OPEN_STATES = (
 
 
 def _rate(n, d):
-    return n / d if d else None
+    return n / d if n is not None and d else None
 
 
 def _number(value):
@@ -728,12 +728,35 @@ def summarize(rows, closed, attempts, gaps, costs):
         else None
         for group in attempts.values()
     ]
+    c_valid_denominator = len(attempts)
+    c_valid = {
+        "value": len(results),
+        "lower": len(results),
+        "upper": maximum_results,
+        "denominator": c_valid_denominator,
+        "rate_bounds": [
+            _rate(len(results), c_valid_denominator),
+            _rate(maximum_results, c_valid_denominator),
+        ],
+        "resolved": complete,
+    }
+    p_first = {
+        "yes": outcomes["yes"],
+        "denominator": outcomes["n"],
+        "pending": outcomes["pending"],
+        "known_rate": outcomes["known_rate"],
+        "bounds": outcomes["bounds"],
+        "final_rate": outcomes["final_rate"],
+        "resolved": closed and outcomes["pending"] == 0,
+    }
     return {
         "attempts": len(rows),
         "systems": len(attempts),
         "states": dict(Counter(r.get("state") or "unknown" for r in rows)),
         "first_scheduler_acceptance": received,
         "first_scientific_acceptance": outcomes,
+        "C_valid": c_valid,
+        "P_first": p_first,
         "pending_outcomes": len(pending),
         "unique_valid": len(results),
         "unique_valid_bounds": [len(results), maximum_results],
@@ -1247,6 +1270,12 @@ def evaluate_efficiency(tasks, options):
         selected["focused_attempts"] = focused
     return {
         "version": "observed-cost.v2",
+        "report_boundary": {
+            "scope": "supplied task attempts and explicit receipts",
+            "summary_rows": len(rows),
+            "detail_rows": len(options.get("focus_system_ids", [])),
+            "scientific_claim_release": False,
+        },
         "recoveries": recoveries(rows),
         **({"history": history(options["history"])} if "history" in options else {}),
         **(

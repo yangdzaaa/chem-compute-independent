@@ -37,14 +37,16 @@ def magnetic(text, s, gaussian):
         if len(matches) != 1 or not finite(freq) or freq <= 0 or num(matches[0]) <= 0:
             raise ValueError("single_printed_g_iso_and_positive_microwave_ghz_required")
         g = num(matches[0])
-        if "directions" in s:
-            pattern = rf"(?im)^[ \t]*(?:g\(tot\)|g principal values\s*[:=])\s+({N})\s+({N})\s+({N})"
-            tensors = re.findall(pattern, text)
-            if len(tensors) != 1:
-                raise ValueError("unique_principal_g_values_required")
+        pattern = rf"(?im)^[ \t]*(?:g\(tot\)|g principal values\s*[:=])\s+({N})\s+({N})\s+({N})"
+        tensors = re.findall(pattern, text)
+        principal = None
+        if len(tensors) > 1 or ("directions" in s and len(tensors) != 1):
+            raise ValueError("unique_principal_g_values_required")
+        if tensors:
             principal = list(map(num, tensors[0]))
             if min(principal) <= 0 or abs(sum(principal) / 3 - g) > 0.0005:
                 raise ValueError("principal_g_trace_mismatch")
+        if "directions" in s:
             lines = []
             for d in s["directions"]:
                 if (
@@ -69,6 +71,7 @@ def magnetic(text, s, gaussian):
         return [
             dict(
                 g_iso=g,
+                **({"g_principal": principal} if principal is not None else {}),
                 microwave_ghz=freq,
                 x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * g),
                 model="isotropic resonance without hyperfine",
@@ -81,7 +84,11 @@ def magnetic(text, s, gaussian):
     ):
         raise ValueError("incompatible_nmr_reference")
     if gaussian:
-        records = re.findall(rf"(?m)^\s*(\d+)\s+([A-Z][a-z]?)\s+Isotropic\s*=\s*({N})", text)
+        records = re.findall(
+            rf"(?m)^[ \t]*(\d+)[ \t]+([A-Z][a-z]?)[ \t]+Isotropic[ \t]*=[ \t]*({N})"
+            rf"(?:[ \t]+Anisotropy[ \t]*=[ \t]*({N}))?",
+            text,
+        )
     else:
         summary = re.split(r"(?im)^[ \t]*CHEMICAL SHIELDING SUMMARY[ \t]*\(ppm\)[ \t\r]*$", text)
         if len(summary) != 2:
@@ -95,7 +102,7 @@ def magnetic(text, s, gaussian):
             raise ValueError("unverified_orca_shielding_columns")
         block = re.split(r"\r?\n[ \t]*\r?\n", summary[1][header.end():], maxsplit=1)[0]
         records = re.findall(
-            rf"(?m)^[ \t]*(\d+)[ \t]+([A-Z][a-z]?)[ \t]+({N})[ \t]+{N}[ \t]*\r?$",
+            rf"(?m)^[ \t]*(\d+)[ \t]+([A-Z][a-z]?)[ \t]+({N})[ \t]+({N})[ \t]*\r?$",
             block,
         )
         if len(records) != len(re.findall(r"(?m)^[ \t]*\d+\b", block)):
@@ -107,8 +114,9 @@ def magnetic(text, s, gaussian):
             shielding_ppm=num(v),
             reference_ppm=s["reference_ppm"],
             x=s["reference_ppm"] - num(v),
+            **({"shielding_anisotropy_ppm": num(a)} if a else {}),
         )
-        for i, el, v in records
+        for i, el, v, a in records
         if el == s["element"]
     ]
     if not lines or len({r["atom_index"] for r in lines}) != len(lines):
@@ -622,6 +630,7 @@ def batch(p, source, readers, *, cached_projection=None):
     snapshots = {}
     samples = {}
     projections = {}
+    native_reports = {}
     rows = []
     tracks = {}
     reused = 0
@@ -634,17 +643,19 @@ def batch(p, source, readers, *, cached_projection=None):
         try:
             engine, path, kind = s["engine"], s["path"], s["kind"]
             key = engine, path, s.get("segment_index")
+            if path not in snapshots:
+                snapshots[path] = source(path)
+            raw, digest = snapshots[path]
+            row.update(path=path, sha256=digest, engine=engine, kind=kind)
+            if s.get("expected_sha256", digest) != digest:
+                raise ValueError("spectral_source_revision_mismatch")
             if key not in cache:
                 version, reader = readers[engine]
-                if path not in snapshots:
-                    snapshots[path] = source(path)
-                raw, digest = snapshots[path]
                 cache[key] = (
                     *reader(path, raw, segment_index=key[2], spectral=True),
-                    digest,
                     version,
                 )
-            text, segment, printed, digest, version = cache[key]
+            text, segment, printed, version = cache[key]
             gaussian = engine == "gaussian"
             route = " ".join(
                 re.findall(
@@ -652,13 +663,9 @@ def batch(p, source, readers, *, cached_projection=None):
                 )
             )
             row.update(
-                path=path,
-                sha256=digest,
-                engine=engine,
                 reader=version,
                 segment=segment["segment_index"],
                 route=route,
-                kind=kind,
             )
             for field in ("method", "basis"):
                 if not s[field].strip() or not re.search(
@@ -746,7 +753,9 @@ def batch(p, source, readers, *, cached_projection=None):
                     raw_native, native_hash = snapshots[native_path]
                     if assignment.get("result_sha256", native_hash) != native_hash:
                         raise ValueError("native_assignment_result_revision_mismatch")
-                    native = json.loads(raw_native)
+                    if native_hash not in native_reports:
+                        native_reports[native_hash] = json.loads(raw_native)
+                    native = native_reports[native_hash]
                     if (
                         native["schema_version"] != "molecular.native.v1"
                         or native["source_sha256"] != digest_wave
@@ -775,7 +784,20 @@ def batch(p, source, readers, *, cached_projection=None):
                             )
                         ):
                             raise ValueError("native_assignment_atom_mismatch")
-                        link.update(atoms[0])
+                        link.update({k: v for k, v in atoms[0].items() if k not in link})
+                    elif native["family"] == "wavefunction":
+                        quantities = native["result"]
+                        if kind != "nmr" or quantities.get("kind") != "charges" or quantities.get("unit") != "e":
+                            raise ValueError("native_charge_assignment_requires_nmr_site")
+                        site = assignment["source_index"]
+                        atoms = [atom for atom in quantities["atoms"] if atom["sourceIndex"] == site]
+                        if (
+                            len(atoms) != 1 or line["atom_index"] + 1 != site
+                            or atoms[0]["element"] != line["element"] or not finite(atoms[0]["value"])
+                        ):
+                            raise ValueError("native_assignment_atom_mismatch")
+                        link.update(source_index=site, element=atoms[0]["element"],
+                                    charge_e=atoms[0]["value"], method=quantities["method"])
                     elif native["family"] == "surface":
                         link["extremum"] = next(
                             (

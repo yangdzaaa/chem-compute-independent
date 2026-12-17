@@ -138,6 +138,8 @@ def test_local_no3rr_campaign_replay_stdio(tmp_path, monkeypatch):
         assert sum(group["receipts"] for group in report["groups"]) == 1079
         assert all(group["dft_core_hours"]["sum"] is None for group in report["groups"])
         assert report["details"]["571040"]["manifest"]["site"]
+        assert report["report_boundary"]["details_returned"] == 1
+        assert report["report_boundary"]["scientific_claim_release"] is False
         print(
             f"NO3RR archived replay: {len(report['groups'])} strata, {report['receipts']} attempts"
         )
@@ -442,6 +444,7 @@ def test_saved_history_pages_delta_and_recovery(tmp_path, monkeypatch):
     assert evidence["groups"] == []
     assert evidence["details"]["12"] == base["details"]["12"]
     assert evidence["snapshot_io"]["written_bytes"] == 0
+    assert evidence["report_boundary"]["scientific_claim_release"] is False
     filtered = run(dict(snapshot_ref=ref, group_filter={"metal": "Cu"}))["efficiency"]["history"]
     assert filtered["matching_group_count"] == 1 and filtered["group_count"] == 2
     assert filtered["groups"][0]["metal"] == "Cu" and filtered["receipts"] == 2

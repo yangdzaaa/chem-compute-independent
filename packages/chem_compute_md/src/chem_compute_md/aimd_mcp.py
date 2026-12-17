@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 
 from .aimd_models import (
     EXPORT_SCHEMA,
+    BiasOptions,
     DisplacementOptions,
     SamplingOptions,
     Segment,
@@ -86,6 +87,14 @@ class Frame(Request):
 class Analyze(Request):
     operation: Literal["analyze"]
     options: SamplingOptions = Field(default_factory=SamplingOptions)
+    detail: WireDetail = "summary"
+
+
+class BiasEvidence(Request):
+    operation: Literal["bias_evidence"]
+    observation_path: PathText
+    observation_sha256: Digest
+    options: BiasOptions
     detail: WireDetail = "summary"
 
 
@@ -286,6 +295,7 @@ REQUEST = TypeAdapter(
         | Inspect
         | Frame
         | Analyze
+        | BiasEvidence
         | Vibrations
         | Displacement
         | ExportWindow
@@ -910,6 +920,16 @@ def _execute(operation, paths, store):
     if isinstance(operation, Analyze):
         return analyze_aimd_trajectory(
             store, operation.options.model_dump(), check_source=paths.file
+        )
+    if isinstance(operation, BiasEvidence):
+        from .aimd_bias_evidence import aimd_bias_evidence
+
+        return aimd_bias_evidence(
+            store,
+            paths.file(operation.observation_path),
+            operation.observation_sha256,
+            operation.options,
+            check_source=paths.file,
         )
     if isinstance(operation, Displacement):
         from .aimd_displacement import analyze_aimd_displacement

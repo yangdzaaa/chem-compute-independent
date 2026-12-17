@@ -20,11 +20,18 @@ def pair_geometry(structure, atoms, pbc):
     return float(distance), shift.tolist()
 
 
+def _event_source(row):
+    return {key: row[key] for key in ("step", "time_fs", "segment", "native_step", "source_frame")}
+
+
 def collect_pair_events(rows, event, symbols, pbc, converged_only):
     if max(event.atoms) >= len(symbols):
         raise ValueError("event atom index is outside the trajectory")
     inside = None
     previous_step = previous_time = None
+    last_row = None
+    entry = None
+    pending_count = 0
     events = []
     block = 0
     for row in rows:
@@ -37,6 +44,9 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
         if row["gap_before"] or unavailable:
             inside = None
             previous_step = previous_time = None
+            last_row = None
+            entry = None
+            pending_count = 0
             block += 1
         if unavailable:
             continue
@@ -46,32 +56,53 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
             if distance <= event.enter_angstrom
             else False
             if distance >= event.leave_angstrom
-            else inside
+            else None
         )
-        if inside is not None and state != inside:
+        if inside is None:
+            inside = state
+        elif state is None or state == inside:
+            entry = None
+            pending_count = 0
+        else:
+            source = _event_source(row)
+            if entry is None:
+                entry = source
+                before_step, before_time = previous_step, previous_time
+            pending_count += 1
+            previous_step, previous_time = row["step"], time
+            if (
+                pending_count < event.persistence_frames
+                or time - entry["time_fs"] < event.persistence_fs
+            ):
+                continue
+            inside = state
             direction = "enter" if state else "leave"
             if event.direction in {direction, "both"}:
                 events.append(
                     dict(
                         step=row["step"],
                         time_fs=time,
-                        previous_step=previous_step,
-                        previous_time_fs=previous_time,
+                        previous_step=before_step,
+                        previous_time_fs=before_time,
                         direction=direction,
                         block=block,
                         atom_indices=list(event.atoms),
                         atom_symbols=[symbols[i] for i in event.atoms],
-                        confirmation_source={
-                            key: row[key]
-                            for key in ("step", "time_fs", "segment", "native_step", "source_frame")
-                        },
+                        before_source=_event_source(last_row),
+                        entry_source=entry,
+                        confirmation_source=source,
+                        persistence_frames=pending_count,
+                        persistence_fs=time - entry["time_fs"],
                         distance_angstrom=distance,
                         second_atom_image_shift=image,
                     )
                 )
                 if len(events) > 4096:
                     raise ValueError("pair event window exceeds 4096 crossings; narrow the window")
-        inside, previous_step, previous_time = state, row["step"], time
+            entry = None
+            pending_count = 0
+        previous_step, previous_time = row["step"], time
+        last_row = row
     return events
 
 

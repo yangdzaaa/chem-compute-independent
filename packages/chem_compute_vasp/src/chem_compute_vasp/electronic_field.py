@@ -155,7 +155,7 @@ def remaining_components(stream, shape):
 
 
 def grid_sections(stream, shape, axis, index, requested, *, field):
-    """Read one component profile and retain at most one native plane."""
+    """Reduce only the requested components in one validated voxel pass."""
     import numpy as np
 
     depth = shape[axis]
@@ -170,11 +170,11 @@ def grid_sections(stream, shape, axis, index, requested, *, field):
         {"total": 0, "diff": 1, "diff_x": 1, "diff_y": 2, "diff_z": 3}
         if field == "charge" else {"total": 0, "spin_up": 0, "spin_down": 1}
     )
-    selected = component_map.get(requested)
-    if selected is None:
+    if not requested or len(set(requested)) != len(requested) or set(requested) - component_map.keys():
         raise ValueError("component_unavailable")
-    profiles = np.zeros(depth)
-    plane = np.empty(plane_size) if index is not None else None
+    selected = {component_map[name] for name in requested}
+    profiles = {component: np.zeros(depth) for component in selected}
+    slices = {component: np.empty(plane_size) for component in selected} if index is not None else {}
     strides = (1, shape[0], shape[0] * shape[1])
     count = 0
     for component in chain((0,), component_headers(stream, shape)):
@@ -182,30 +182,37 @@ def grid_sections(stream, shape, axis, index, requested, *, field):
         for block_index, values in enumerate(grid_blocks(stream, shape)):
             if field == "elf" and (values.min() < -1e-6 or values.max() > 1 + 1e-6):
                 raise ValueError("elf_outside_unit_interval")
-            if component != selected:
+            if component not in selected:
                 continue
             offset = block_index * BLOCK_POINTS
             points = np.arange(offset, offset + len(values))
             planes = points // strides[axis] % depth
-            profiles += np.bincount(planes, weights=values, minlength=depth)
-            if plane is not None:
+            profiles[component] += np.bincount(planes, weights=values, minlength=depth)
+            if index is not None:
                 keep = planes == index
                 first, second = other_axes
                 grid = points[keep]
                 flat = grid // strides[first] % shape[first] + shape[first] * (
                     grid // strides[second] % shape[second]
                 )
-                plane[flat] = values[keep]
+                slices[component][flat] = values[keep]
     if count not in (1, 2, 4):
         raise ValueError("field_component_grid_shape_or_count_mismatch")
     if field != "charge" and count > 2:
         raise ValueError("unsupported_vector_field")
-    if (
-        (requested in {"spin_up", "spin_down", "diff"} and count != 2)
-        or (requested.startswith("diff_") and count != 4)
-    ):
-        raise ValueError("component_unavailable")
-    return profiles / plane_size, plane.reshape(plane_shape, order="F") if plane is not None else None, count
+    results = {}
+    for name in requested:
+        component = component_map[name]
+        if (
+            (name in {"spin_up", "spin_down", "diff"} and count != 2)
+            or (name.startswith("diff_") and count != 4)
+        ):
+            continue
+        results[name] = {
+            "profile": (profiles[component] / plane_size).tolist(),
+            "plane": slices[component].reshape(plane_shape, order="F").tolist() if index is not None else None,
+        }
+    return results, count
 
 
 def site_stencil(fractional, shape):

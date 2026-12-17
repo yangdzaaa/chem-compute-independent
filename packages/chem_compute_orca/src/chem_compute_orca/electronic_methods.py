@@ -1,0 +1,164 @@
+"""Explicit ORCA method requests and segment-local electronic energy evidence."""
+
+import math
+import re
+
+from .inputs import NUMBER
+
+CORRELATED_METHODS = {
+    "MP2": ("MP2 TOTAL ENERGY",),
+    "RI-MP2": ("MP2 TOTAL ENERGY",),
+    "CCSD": ("E(TOT)", "E(CCSD)"),
+    "DLPNO-CCSD": ("E(TOT)", "E(CCSD)"),
+    "CCSD(T)": ("E(CCSD(T))",),
+    "DLPNO-CCSD(T)": ("E(CCSD(T))",),
+    "DLPNO-CCSD(T1)": ("E(CCSD(T1))", "E(CCSD(T))"),
+}
+_MULTIREFERENCE = {"CASSCF", "CASCI", "NEVPT2", "SC-NEVPT2", "FIC-NEVPT2",
+                   "DLPNO-NEVPT2", "QD-NEVPT2", "CASPT2", "MRCI", "MRACPF", "MRAQCC"}
+_CAS_BLOCK = re.compile(r"(?ism)^[ \t]*%casscf\b(.*?)(?=\bend\b|^[ \t]*%|\Z)")
+_ECHO = re.compile(r"(?m)^[ \t]*\|[ \t]*\d+>[ \t]?([^\r\n]*)")
+_CAS_CONVERGED = r"THE CAS-SCF (?:ENERGY|GRADIENT)[ \t]+HAS CONVERGED"
+_CAS_STATE_BLOCK = re.compile(
+    r"(?im)^[ \t]*CAS-SCF STATES FOR BLOCK[ \t]+(\d+)[ \t]+MULT=[ \t]*(\d+)[ \t]+NROOTS=[ \t]*(\d+)"
+)
+_CAS_ROOT = re.compile(rf"(?im)^[ \t]*ROOT[ \t]+(\d+):[ \t]+E=[ \t]*({NUMBER})[ \t]+Eh\b")
+_NEVPT2_HEADER = re.compile(r"(?im)^[ \t]*NEVPT2 TOTAL ENERGIES[ \t\r]*$")
+_NEVPT2_ROOT = re.compile(
+    rf"(?im)^[ \t]*(\d+):[ \t]+(\d+)[ \t]+(\d+)[ \t]+({NUMBER})[ \t]+EDIAG\[\d+\]",
+)
+_NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY\b")
+_FAILURE = re.compile(
+    r"(?i)SCF NOT CONVERGED|TERMINATED ABNORMALLY|FINISHED BY ERROR|ERROR TERMINATION",
+)
+_ENERGY_LABELS = {label for labels in CORRELATED_METHODS.values() for label in labels}
+CORRELATION_MARKER = "|".join(re.escape(label) for label in sorted(_ENERGY_LABELS))
+STREAM_MARKER = (
+    CORRELATION_MARKER + r"|CAS-SCF STATES FOR BLOCK|THE CAS-SCF|^[ \t]*ROOT[ \t]+\d+:"
+    r"|THE COUPLED-CLUSTER ITERATIONS HAVE|ITERATIVE TRIPLES|TERMINATED ABNORMALLY|FINISHED BY ERROR"
+    r"|NEVPT2 TOTAL ENERGIES|NEVPT2 TRANSITION ENERGIES|EDIAG\["
+    r"|^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%casscf\b"
+)
+
+
+def input_methods(keywords, text):
+    words = set(keywords.upper().split())
+    methods = sorted(words & CORRELATED_METHODS.keys())
+    multireference = words & _MULTIREFERENCE
+    active = {}
+    blocks = _CAS_BLOCK.findall(re.sub(r"#[^\r\n]*", "", text))
+    if blocks:
+        multireference.add("CASSCF")
+    if len(blocks) == 1:
+        for label, field in (("nel", "electrons"), ("norb", "orbitals"), ("mult", "multiplicities"),
+                             ("nroots", "roots_per_multiplicity")):
+            values = re.findall(rf"(?i)\b{label}[ \t]+(\d+(?:[ \t]*,[ \t]*\d+)*)", blocks[0])
+            if len(values) == 1:
+                numbers = [int(value) for value in values[0].split(",")]
+                if field in {"electrons", "orbitals"}:
+                    if len(numbers) == 1:
+                        active[field] = numbers[0]
+                else:
+                    active[field] = numbers
+        perturbation = re.findall(r"(?i)\bptmethod[ \t]+([\w-]+)", blocks[0])
+        if len(perturbation) == 1:
+            active["perturbation"] = perturbation[0].upper().replace("_", "-")
+    return {"correlated_methods": methods, "multireference_methods": sorted(multireference),
+            "active_space": active, "casscf_block_count": len(blocks)}
+
+
+def echoed_methods(segment, route):
+    if "|" not in segment and "%casscf" not in segment.lower():
+        return input_methods(route, "")
+    echo = "\n".join(_ECHO.findall(segment))
+    # Text previews can contain the original, unnumbered input.
+    return input_methods(route, echo or segment)
+
+
+def _value(raw):
+    return float(re.sub("[Dd]", "E", raw))
+
+
+def corroborate_total(segment, level, energy):
+    """Tie a requested post-HF energy to its printed total before job termination."""
+    ending = _NORMAL_END.search(segment)
+    stop = ending.start() if ending else len(segment)
+    if _FAILURE.search(segment):
+        raise ValueError("orca_electronic_termination_invalid")
+    labels = CORRELATED_METHODS[level]
+    if level not in {"MP2", "RI-MP2"}:
+        if not re.search(r"(?i)The Coupled-Cluster iterations have converged", segment[:stop]):
+            raise ValueError("orca_coupled_cluster_convergence_unverified")
+        if level.endswith("(T1)") and not re.search(r"(?im)^[ \t]*[^\r\n]*iterative triples[^\r\n]*", segment[:stop]):
+            labels = ("E(CCSD(T1))",)
+    pattern = re.compile(
+        rf"(?im)^[ \t]*({'|'.join(map(re.escape, labels))})[ \t]*(?:\.+|:)[ \t]*({NUMBER})"
+        r"(?:[ \t]+Eh)?[ \t\r]*$",
+    )
+    matches = list(pattern.finditer(segment, 0, stop))
+    if not matches:
+        raise ValueError("orca_correlated_energy_evidence_missing")
+    reference = _value(matches[-1][2])
+    if not math.isfinite(reference) or any(
+        not math.isclose(_value(match[2]), energy, rel_tol=0, abs_tol=5e-8) for match in matches
+    ):
+        raise ValueError("orca_correlated_energy_mismatch")
+    return {"method": level, "label": matches[-1][1], "printed_total_hartree": reference,
+            "final_total_hartree": energy}
+
+
+def casscf_states(segment):
+    """Read printed converged CI roots, separate from iterative E(CAS)."""
+    ending = _NORMAL_END.search(segment)
+    limit = ending.start() if ending else len(segment)
+    convergence = list(re.compile(_CAS_CONVERGED, re.I).finditer(segment, 0, limit))
+    if not convergence:
+        return []
+    blocks = list(_CAS_STATE_BLOCK.finditer(segment, convergence[-1].end(), limit))
+    rows = []
+    seen = set()
+    for i, block in enumerate(blocks):
+        ordinal, multiplicity, expected = map(int, block.groups())
+        stop = blocks[i + 1].start() if i + 1 < len(blocks) else limit
+        roots = [(int(match[1]), _value(match[2])) for match in _CAS_ROOT.finditer(segment, block.end(), stop)]
+        if (
+            ordinal in seen or not roots or list(range(expected)) != [root for root, _ in roots]
+            or any(not math.isfinite(energy) for _, energy in roots)
+        ):
+            return []
+        seen.add(ordinal)
+        rows.extend(dict(block=ordinal, multiplicity=multiplicity, root=root, energy_hartree=energy)
+                    for root, energy in roots)
+    return rows
+
+
+def multireference_evidence(segment, route):
+    if "%casscf" not in segment.lower() and not (set(route.upper().split()) & _MULTIREFERENCE):
+        return None
+    method = echoed_methods(segment, route)
+    if not method["multireference_methods"]:
+        return None
+    ending = _NORMAL_END.search(segment)
+    if ending is None or _FAILURE.search(segment):
+        return {"status": "unverified_termination", "request": method}
+    scoped = segment[:ending.start()]
+    roots = casscf_states(scoped)
+    headings = list(_NEVPT2_HEADER.finditer(scoped))
+    perturbative = []
+    if len(headings) == 1:
+        stop = re.search(r"(?im)^[ \t]*NEVPT2 TRANSITION ENERGIES\b", scoped[headings[0].end():])
+        if stop is not None:
+            block = scoped[headings[0].end():headings[0].end() + stop.start()]
+            rows = [dict(state=int(i), root=int(j), multiplicity=int(m), energy_hartree=_value(v))
+                    for i, j, m, v in _NEVPT2_ROOT.findall(block)]
+            if (
+                all(math.isfinite(row["energy_hartree"]) for row in rows)
+                and [row["state"] for row in rows] == list(range(len(rows)))
+                and len({(r["root"], r["multiplicity"]) for r in rows}) == len(rows)
+                and {(r["root"], r["multiplicity"]) for r in rows}
+                == {(r["root"], r["multiplicity"]) for r in roots}
+            ):
+                perturbative = rows
+    return {"status": "observed" if roots or perturbative else "roots_unavailable",
+            "request": method, "casscf_roots": roots, "nevpt2_roots": perturbative,
+            "scientifically_qualified": False}

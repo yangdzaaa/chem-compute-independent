@@ -786,6 +786,76 @@ def test_registered_launch_migrates_while_old_process_keeps_lazy_modules(tmp_pat
             process.communicate(timeout=10)
 
 
+def test_migration_resumes_after_redirect_publication_fails(tmp_path, monkeypatch):
+    from tools.mcp import install_portable_mcp as installer
+
+    root = installer.install(tmp_path / "注册入口")
+    launch = root / "launch.py"
+    before = launch.read_bytes()
+    manager = tmp_path / "manager path"
+    releases = tmp_path / "releases path"
+    replace = os.replace
+
+    def fail_publish(source, destination):
+        if Path(destination) == launch:
+            raise OSError("registration publication interrupted")
+        replace(source, destination)
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "replace", fail_publish)
+        with pytest.raises(ValueError, match="registration publication interrupted"):
+            installer.migrate_to_manager(root, manager, releases)
+    assert launch.read_bytes() == before
+    checkpoint = releases / ".migration-ready.json"
+    checkpoint_bytes = checkpoint.read_bytes()
+    invalid = {**json.loads(checkpoint_bytes), "state": []}
+    checkpoint.write_text(json.dumps(invalid), encoding="utf-8")
+    with pytest.raises(ValueError, match="portable_migration_checkpoint_invalid"):
+        installer.migrate_to_manager(root, manager, releases)
+    checkpoint.write_bytes(checkpoint_bytes)
+    pointer = manager / "active-release.json"
+    pointer_bytes = pointer.read_bytes()
+    state = json.loads(pointer_bytes)
+    state["current"], state["previous"] = state["previous"], state["current"]
+    pointer.write_text(json.dumps(state), encoding="utf-8")
+    with pytest.raises(ValueError, match="portable_migration_binding_changed_before_publication"):
+        installer.migrate_to_manager(root, manager, releases)
+    assert launch.read_bytes() == before
+    pointer.write_bytes(pointer_bytes)
+    result = installer.migrate_to_manager(root, manager, releases)
+    assert result["resumed"] and installer.registered_manager_launcher(launch) == manager / "launch_active.py"
+    assert (manager / "active-release.json").read_bytes() == pointer_bytes
+
+
+def test_installed_lazy_module_validates_current_source_bytes(tmp_path, monkeypatch):
+    from _mcp_test_helpers import call_mcp_tool
+
+    installer = importlib.import_module("install_portable_mcp")
+    root = installer.install(tmp_path / "release")
+    monkeypatch.setenv("CHEM_COMPUTE_TEST_PORTABLE_ROOT", str(root))
+    project = tmp_path / "project"
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(project)})
+    try:
+        initialize_mcp(process)
+        source = root / "tools/mcp/servers/services.py"
+        original = source.read_bytes()
+        changed = original.replace(b"Read project choices", b"Read unknown choices")
+        assert len(changed) == len(original) and changed != original
+        stamp = source.stat()
+        source.write_bytes(changed)
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        query = {"server": "services", "tool": "services_status", "detail": "full", "refresh": True}
+        rejected = call_mcp_tool(process, "chem_compute_list_tools", query, 3)
+        assert rejected["status"] != "ok" and not rejected["tools"]
+        source.write_bytes(original)
+        recovered = call_mcp_tool(process, "chem_compute_list_tools", query, 4)
+        assert recovered["status"] == "ok"
+        assert "Read project choices" in recovered["tools"][0]["description"]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def test_missing_mlip_configuration_cannot_start_transport(monkeypatch: Any) -> None:
     from servers import mlip
 
@@ -829,13 +899,7 @@ def test_installed_launcher_is_relocatable(tmp_path: Path) -> None:
     env = clean_environment()
     env.pop("PYTHONPATH", None)
     inspection = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            "import runpy,sys,json; launch=runpy.run_path; runpy.run_path=lambda *a,**k:None; launch(sys.argv[1]); import chem_mcp_shared,chem_compute_core; print(json.dumps([chem_mcp_shared.__file__,chem_compute_core.__file__]))",
-            str(moved / "launch.py"),
-        ],
+        [sys.executable, "-I", str(moved / "launch.py"), "--runtime-probe"],
         cwd=project,
         env=env,
         capture_output=True,
@@ -843,7 +907,20 @@ def test_installed_launcher_is_relocatable(tmp_path: Path) -> None:
         timeout=20,
         check=True,
     )
-    assert all(Path(path).is_relative_to(moved) for path in json.loads(inspection.stdout))
+    origin = json.loads(inspection.stdout)
+    assert origin["router_module"] == "tools/mcp/chem_mcp_server.py"
+    assert origin["core_module"] == "packages/chem_compute_core/src/chem_compute_core/__init__.py"
+    from tools.mcp.runtime_parity import probe_new_process
+
+    assert probe_new_process(moved) == {"status": "ok", **origin}
+    manifest = moved / "install-manifest.json"
+    saved_manifest = manifest.with_suffix(".saved")
+    manifest.rename(saved_manifest)
+    try:
+        unavailable = probe_new_process(moved)
+        assert unavailable["status"] == "error" and "manifest_missing" in unavailable["stderr"]
+    finally:
+        saved_manifest.rename(manifest)
     process = subprocess.Popen(
         [sys.executable, "-I", str(moved / "launch.py")],
         cwd=project,

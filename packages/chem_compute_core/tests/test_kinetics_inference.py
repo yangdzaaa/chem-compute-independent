@@ -10,6 +10,7 @@ from tracemalloc import stop as stop_tracing
 
 import numpy as np
 import pytest
+from chem_compute_campaign.kinetic_conditions import Conditions, PotentialResponse
 from chem_compute_campaign.kinetics_inference import (
     bind_inference_document,
     evaluate_kinetics,
@@ -27,6 +28,43 @@ from chem_compute_campaign import kinetics_inference_forward as forward
 
 TRUTH = {"exit_ts": -0.013, "surface_g": 0.017}
 SOURCE = {"kind": "synthetic", "ref": "analytic reversible competition"}
+
+
+def test_condition_and_potential_grid_reject_nonfinite_or_reversed_bounds():
+    base = dict(
+        model="linear_free_energy",
+        temperature_k=300.0,
+        reference_ref="ref",
+        electron="e",
+        proton="H",
+        convention=dict(potential_scale="SHE", potential_reference_scale="SHE"),
+        ph=7.0,
+        ph_reference=0.0,
+        potential_v=0.2,
+        potential_reference_v=0.0,
+        transfer_coefficients={"ts": 0.5},
+    )
+    with pytest.raises(ValueError, match="ordered_bounds"):
+        Conditions.model_validate({**base, "potential_range_v": [0.4, 0.1]})
+    with pytest.raises(ValueError, match=r"finite_number|finite_condition"):
+        Conditions.model_validate({**base, "ph": float("nan")})
+    points = [
+        dict(potential_v=0.3, surface_ev={"A": 0.0}, transition_ev={"ts": 0.8}, evidence="grid-1"),
+        dict(potential_v=0.1, surface_ev={"A": 0.0}, transition_ev={"ts": 0.8}, evidence="grid-2"),
+    ]
+    with pytest.raises(ValueError, match="strictly_increasing"):
+        PotentialResponse.model_validate(
+            dict(
+                model="linear_grand_free_energy_interpolation",
+                potential_v=0.2,
+                reference_potential_v=0.1,
+                potential_scale="SHE",
+                temperature_k=300.0,
+                method_profile="synthetic",
+                reference_state="1 bar",
+                points=points,
+            )
+        )
 
 
 def network(feed, temperature=300.0, *, b=0.04, c=0.13, occupied=0.19):

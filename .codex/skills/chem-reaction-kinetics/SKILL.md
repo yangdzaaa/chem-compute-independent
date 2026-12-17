@@ -9,6 +9,10 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly with `{"task":{"task_family":"microkinetics","schema":"lattice_kmc"}}` for the current model and option definitions. The example below uses synthetic reversible adsorption on four independent sites. Its gate applies only to this fixture. Use the actual upstream gate and sourced rates for research.
 
+The returned schema includes `backend_capabilities`. It probes local `kmos`, `kmcos`, Zacros and KMCLib installation and version evidence without executing an external engine. `status="available"` is installation evidence, while `adapter="probe_only"` and `qualification="probe_only"` mean the Chem Compute in-tree solver remains the executable route. `backend_probe=true` adds the same capability snapshot to the run and emits `input_receipt` with the document, options, network, source and evidence-kind digests. Preserve this receipt when handing MKM, DFT or MLP rates into a spatial run.
+
+For a normal in-tree run with capability evidence, add `backend_probe: true` to the existing `options` object. The receipt is returned for every run, including compact and partial responses.
+
 ```json mcp=chem_compute_campaign_plan_followups case=spatial_adsorption
 {
   "task": {
@@ -448,6 +452,10 @@ Report time evolution, forward/reverse/net rates, coverage, steady-state residua
 Spatial kMC needs lattice/site identities and adjacency, state-dependent event eligibility, diffusion/adsorption/desorption/reaction events, rate units and physical time mapping. Generic well-mixed SSA is not a surface lattice model. Record RNG seed, replicas, equilibration, observation length, finite-size effects and uncertainties. Preserve failed/absorbing states. MD/DFT/MLP-derived barriers need source and method identity; a formal multiscale link does not validate the rates.
 
 The spatial MCP route accepts explicit site graphs or generated periodic repeats, one- to three-site event rules, signed reservoir changes and sourced rates per matching assignment. Verify [surface atoms, periodic images and coordination](references/slab-periodic-neighbors.md) when constructing a graph from a slab. Bind the site mapping and rate evidence to the actual source structure. Check the declared composition, rate conventions and reservoir activities before interpreting the model.
+
+For kinetic inference, condition ranges for potential and pH must have finite ordered endpoints containing the selected value. Temperature, pH, reference pH, potential and reference potential are finite scalar values. Potential-response grids require strictly increasing finite potentials, an in-grid target, and an explicit reference point. These checks reject unit or range mistakes before forward integration. The inference model records eV energy shifts, K temperature, V potential and declared observable units. A concentration is converted to a dimensionless activity only through the declared standard state and activity model.
+
+SciPy least_squares is the native inverse solver. Its result is a bounded local fit with sampled forward integration and checkpointed budgets. CatMAP, Cantera and SUNDIALS can serve as separately versioned forward or cross-check implementations when their state ordering, rate convention, standard state, activity convention and tolerance are recorded. Their outputs do not replace the native source digest or prove equivalence until an independent condition-by-condition comparison passes. sensitivity, profiles, cross_validate, bootstrap and holdout_intervals remain applicable to the declared SciPy model.
 
 For a mapped MKM network, inspect `rates[].provenance.reservoir_activity_exponents` and the recorded standard-state and reservoir activities. The solver applies the activity powers once, with separate forward and reverse stoichiometries. Use `factor_per_assignment` for the spatial mapping factor. With an MD-conditioned or fitted network, carry the recorded activities through the bridge and verify effective rates against the normalized upstream condition.
 

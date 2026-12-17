@@ -66,7 +66,10 @@ def advance(state, raw):
                 del history[:-5]
                 p["energy_count"] = p.get("energy_count", 0) + 1
         elif "MP2" in line or "CCSD" in line:
-            electronic.consume(line)
+            electronic.terminated = p["termination"] == "normal"
+            electronic.consume_correlated(line)
+            if electronic.post_termination_energy:
+                p.update(termination="error", reason="ambiguous_restart_after_termination")
         if "Frequencies --" in line:
             values = frequency_values(line)
             p["frequency_count"] = p.get("frequency_count", 0) + len(values)

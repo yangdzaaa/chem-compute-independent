@@ -322,15 +322,17 @@ def service_action(action: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 arguments["connection"],
                 profile=arguments.get("profile", "default"),
             )
-        from chem_compute_ops.service_files import file_action
-        from chem_compute_ops.service_migration import migration_action
-        from chem_compute_ops.service_search import search_action
-
         if action.startswith("file-"):
+            from chem_compute_ops.service_files import file_action
+
             return file_action(runtime, action[5:], arguments)
         if action.startswith("search-"):
+            from chem_compute_ops.service_search import search_action
+
             return search_action(runtime, action[7:], arguments)
         if action.startswith("migration-"):
+            from chem_compute_ops.service_migration import migration_action
+
             return migration_action(runtime, action[10:], arguments)
         raise ValueError("unknown_service_action")
     except ValidationError as exc:

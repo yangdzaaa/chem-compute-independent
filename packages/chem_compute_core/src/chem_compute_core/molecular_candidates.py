@@ -2,6 +2,7 @@
 
 import io
 import math
+import re
 
 import numpy as np
 
@@ -112,6 +113,13 @@ def candidates(raw, parameters):
             charge=q,
             multiplicity=m,
         )
+        native_sha = atoms.info.get("native_ensemble_sha256")
+        native_index = atoms.info.get("native_frame_index")
+        if (
+            isinstance(native_sha, str) and re.fullmatch("sha256:[a-f0-9]{64}", native_sha)
+            and isinstance(native_index, (int, np.integer)) and not isinstance(native_index, bool) and native_index >= 0
+        ):
+            row["declared_native_frame"] = {"ensemble_sha256": native_sha[7:], "frame_index": int(native_index)}
         for previous, other in kept:
             distance = _rmsd(z, coords, other)
             if distance < threshold:

@@ -27,7 +27,6 @@ from chem_compute_core import (
     VectorIndexRecord,
     build_qdrant_vector_index_profile,
 )
-from chem_compute_ops.qdrant_vector_index import QdrantVectorIndexAdapter
 from chem_compute_ops.service_backends import ServiceRuntime, digest, file_digest
 from chem_compute_ops.service_files import project_path
 
@@ -144,6 +143,10 @@ def source_snapshot(
 
 
 def install_snapshot(runtime: ServiceRuntime, snapshot: SearchSnapshot, settings: ProjectServices) -> dict[str, Any]:
+    use_qdrant = settings.retrieval in {"qdrant", "compare"}
+    if use_qdrant:
+        from chem_compute_ops.qdrant_vector_index import QdrantVectorIndexAdapter
+
     payload = snapshot.model_dump(mode="json")
     index_id = "index." + digest(payload)
     record = runtime.read("service_index", index_id)
@@ -152,7 +155,7 @@ def install_snapshot(runtime: ServiceRuntime, snapshot: SearchSnapshot, settings
     )
     # The local projection is retained for comparison, reconstruction and rollback.
     runtime.save("service_index", index_id, state)
-    if settings.retrieval in {"qdrant", "compare"}:
+    if use_qdrant:
         if snapshot.embedding is None or any(not row.embedding for row in snapshot.records):
             raise ValueError("qdrant_requires_complete_embeddings")
         connection = runtime.connection("qdrant", settings.qdrant_profile)

@@ -7,17 +7,26 @@ import re
 from pathlib import Path
 from typing import Any
 
+from chem_compute_orca.electronic_methods import (
+    CORRELATED_METHODS,
+    STREAM_MARKER,
+    casscf_states,
+    corroborate_total,
+    echoed_methods,
+    multireference_evidence,
+)
 from chem_compute_orca.hess_reader import parse_hess
 from chem_compute_orca.results import (
     NUMBER,
     _cclib,
     current_segment,
+    electronic_route,
     printed_electronic,
     printed_vibrations,
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v20"
+VERSION = "orca.scientific-reader.v21"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
 _POST_END_RESULT = re.compile(
@@ -64,14 +73,14 @@ def _candidate_title(segment):
     return tags.pop() if len(tags) == 1 else None
 
 
-_ROUTE = re.compile(r"^[ \t]*(?:\|\s*\d+>\s*)?!([^\n]*)")
+_ROUTE = re.compile(r"^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?!([^#\r\n]*)")
 _CONVERGED = "THE OPTIMIZATION HAS CONVERGED"
 _STATIONARY = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
 _OPTIMIZATION_DONE = "OPTIMIZATION RUN DONE"
 _REVIEW_MARKER = re.compile(
     r"FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|"
     r"RELAXED SURFACE SCAN|ORCA TERMINATED NORMALLY|Expectation value of <S\*\*2>|Mayer bond orders|"
-    r"THERMOCHEMISTRY\s+AT\b|" + "|".join((_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
+    r"THERMOCHEMISTRY\s+AT\b|" + STREAM_MARKER + "|" + "|".join((_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
     re.I,
 )
 
@@ -79,10 +88,18 @@ _REVIEW_MARKER = re.compile(
 def _accepted_energy(segment, level, route):
     from .results import single_point_reference
 
-    if level not in ("MP2", "RI-MP2", "CCSD(T)", "DLPNO-CCSD(T)", "DLPNO-CCSD(T1)", "FINAL"):
+    if level not in {*CORRELATED_METHODS, "CASSCF", "FINAL"}:
         raise ValueError("unsupported_orca_total")
-    if level != "FINAL" and level not in route.upper().split():
+    methods = echoed_methods(segment, route) if level != "FINAL" else {}
+    if level in CORRELATED_METHODS and (
+        methods["correlated_methods"] != [level] or methods["multireference_methods"]
+    ):
         raise ValueError("orca_method_not_confirmed")
+    if level == "CASSCF" and (
+        methods["multireference_methods"] != ["CASSCF"] or methods["correlated_methods"]
+        or methods["casscf_block_count"] > 1 or "perturbation" in methods["active_space"]
+    ):
+        raise ValueError("orca_single_root_casscf_request_required")
     if re.search(r"(?im)^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\b", segment):
         raise ValueError("orca_relaxed_scan_requires_point_qualification")
     markers = (_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)
@@ -96,12 +113,39 @@ def _accepted_energy(segment, level, route):
         segment = segment.split(_STATIONARY, 1)[1]
         if "FINAL SINGLE POINT ENERGY" not in segment.split(_OPTIMIZATION_DONE, 1)[0]:
             raise ValueError("orca_stationary_energy_missing")
-    return single_point_reference(segment)["complex_energy_hartree"]
+    energy = single_point_reference(segment)["complex_energy_hartree"]
+    if level in CORRELATED_METHODS:
+        return energy, corroborate_total(segment, level, energy)
+    if level == "CASSCF":
+        roots = casscf_states(segment)
+        space = methods["active_space"]
+        if (
+            len(roots) != 1 or "electrons" not in space or "orbitals" not in space
+            or not 0 < space["electrons"] <= 2 * space["orbitals"]
+            or space.get("roots_per_multiplicity", [1]) != [1]
+            or space.get("multiplicities", [roots[0]["multiplicity"]]) != [roots[0]["multiplicity"]]
+        ):
+            raise ValueError("orca_single_root_casscf_evidence_required")
+        root = roots[0]
+        electrons, orbitals = space["electrons"], space["orbitals"]
+        unpaired = root["multiplicity"] - 1
+        if not 0 <= unpaired <= min(electrons, 2 * orbitals - electrons) or (electrons - unpaired) % 2:
+            raise ValueError("orca_casscf_active_space_spin_incompatible")
+        if not math.isclose(root["energy_hartree"], energy, rel_tol=0, abs_tol=5e-8):
+            raise ValueError("orca_casscf_root_energy_mismatch")
+        return energy, {"method": level, "label": "CAS-SCF STATES FOR BLOCK", "root": root,
+                        "active_space": space, "final_total_hartree": energy}
+    return energy, None
 
 
-def _summary(segment, route, energy, tag, source, include_evidence, *, original_segment=None, observations=None):
+def _summary(segment, route, selected, tag, source, include_evidence, *, original_segment=None, observations=None):
+    energy, energy_evidence = selected
     result = dict(echoed_candidate_id=tag, energy_hartree=energy, segment=source["segment_index"],
                   route=route, printed_electronic=printed_electronic(segment))
+    if energy_evidence is not None:
+        result["printed_electronic"]["energy_evidence"] = energy_evidence
+    if energy_evidence and energy_evidence["method"] == "CASSCF":
+        result["printed_electronic"]["multireference"] = multireference_evidence(segment, route)
     if include_evidence:
         from chem_compute_core.molecular_spectra import printed_summary
 
@@ -150,6 +194,8 @@ class _SummaryStream:
                 self.review_lines.append(line)
                 if stripped and "B(" not in stripped:
                     self.mayer = False
+            elif self.level == "CASSCF" and line.lstrip().startswith("|"):
+                self.review_lines.append(line)
 
     def result(self):
         segment = "".join(self.review_lines)
@@ -192,24 +238,32 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         original_segment = segment
         route = " ".join(match[1] for match in re.finditer(_ROUTE.pattern, segment, re.M))
         segment = without_credits(segment)
-        energy = _accepted_energy(segment, summary_level, route)
+        selected = _accepted_energy(segment, summary_level, route)
         if irc_role == "single_point":
             from .irc import endpoint_record
 
             return {
                 **endpoint_record(segment, irc_role),
                 "segment": source,
-                "energy_hartree": energy,
-                "energy_selection": {"level": summary_level, "segment_index": source["segment_index"]},
+                "energy_hartree": selected[0],
+                "energy_selection": {"level": summary_level, "segment_index": source["segment_index"],
+                                     "printed": selected[1]},
                 "echoed_candidate_id": _candidate_title(segment),
                 "s2": printed_electronic(segment).get("s2"),
             }
-        return _summary(segment, route, energy, _candidate_title(segment), source, summary_evidence,
+        return _summary(segment, route, selected, _candidate_title(segment), source, summary_evidence,
                         original_segment=original_segment)
     if fragment_energy:
+        from .irc import endpoint_record
         from .results import single_point_reference
 
-        return {**single_point_reference(segment), "segment_index":source["segment_index"]}
+        reference = single_point_reference(segment)
+        record = endpoint_record(segment, "single_point")
+        if len(record["frames"]) != 1:
+            raise ValueError("orca_fragment_complex_requires_one_geometry")
+        atomnos, coordinates = record["frames"][0]
+        return {**reference, "segment_index": source["segment_index"], "route": record["route"],
+                "state": record["state"], "atomnos": atomnos, "coordinates_angstrom": coordinates}
     if irc_role:
         from .irc import endpoint_record
 
@@ -223,6 +277,9 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if re.search(r"\bQM/?MM\b",without_credits(segment),re.I):
         data["energy_scope"] = "qmmm"
     data["printed_electronic"] = printed_electronic(segment)
+    route = electronic_route(segment)
+    if evidence := multireference_evidence(segment, route):
+        data["printed_electronic"]["multireference"] = evidence
     # Printed IR mode identities override no other scientific quantity.
     vibrations = printed_vibrations(segment)
     if vibrations.get("vibfreqs"):

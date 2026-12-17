@@ -7,6 +7,7 @@ from itertools import product
 import numpy as np
 import pytest
 from chem_compute_campaign.lattice_kmc import _prepare, lattice_kmc_schema, run_lattice_kmc
+from chem_compute_campaign.lattice_kmc_backends import input_receipt, probe_backends
 from chem_compute_campaign.lattice_kmc_model import Model, compile_model, digest
 from chem_compute_campaign.lattice_kmc_products import _fractions, paired_ratio_evidence
 from chem_compute_campaign.lattice_kmc_sampling import ReviewTolerance, compare_windows
@@ -60,6 +61,41 @@ def run(document, *, budget=500_000, detail="summary", checkpoint=None, **option
         document,
         options={"event_budget": budget, "detail": detail, **options},
         checkpoint=checkpoint,
+    )
+
+
+def test_backend_probe_and_input_receipt_are_local_and_serializable():
+    capabilities = probe_backends(environ={"PATH": ""})
+    assert capabilities["contract_version"].endswith(".v1")
+    assert {row["id"] for row in capabilities["backends"]} == {
+        "internal",
+        "kmos",
+        "kmcos",
+        "zacros",
+        "kmclib",
+    }
+    assert capabilities["native_execution_supported"] == []
+    document = model()
+    options = {"event_budget": 4, "detail": "summary", "backend_probe": True}
+    receipt = input_receipt(document, options, backend_capabilities=capabilities)
+    assert receipt["model_input_sha256"] == digest(document)
+    assert receipt["options_sha256"] == digest(options)
+    assert receipt["rate_sources"][0]["source"] == "synthetic analytic test"
+    assert receipt["receipt_sha256"] == digest(
+        {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+    )
+    json.dumps(receipt, allow_nan=False)
+
+
+def test_backend_probe_is_exposed_in_schema_and_run_receipt():
+    schema = lattice_kmc_schema()
+    assert schema["options"]["properties"]["backend_probe"]["default"] is False
+    assert schema["backend_capabilities"]["backends"]
+    result = run(model(3, end=0.2), budget=10, backend_probe=True)
+    assert result["input_receipt"]["requested_backend"] == "internal"
+    assert result["backend_capabilities"]["contract_version"].endswith(".v1")
+    assert result["input_receipt"]["backend_capabilities_sha256"] == digest(
+        result["backend_capabilities"]
     )
 
 

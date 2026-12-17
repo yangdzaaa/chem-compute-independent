@@ -77,6 +77,12 @@ With `ionic_steps=[]`, review `dfpt_dielectric` for the dimensionless ion-clampe
 
 Use a weighted phonopy `mesh.yaml` and explicit `mesh_temperatures_k` to calculate fixed-volume vibrational quantities per primitive cell. Recover the complete mesh if q-point multiplicities, mode coverage or units fail validation. If you supply `pressure_gpa`, the output includes both `F+pV` and vibrational `U+pV` at that volume. Each result omits the static electronic energy.
 
+For phono3py transport output, pass a collected HDF5 file through `phono3py`. The reader accepts the `kappa` dataset as six Voigt components or one symmetric 3×3 tensor per temperature and reports tensors in the caller-declared `W/m/K` unit. Bind `expected_mesh` and `expected_temperature_k` when the preparation receipt contains them. A present `gamma` dataset is reported as scattering-rate evidence without interpreting its units. The result remains a transport-output review and does not establish convergence with respect to mesh, cutoff, interaction strength, isotope model or boundary scattering.
+
+```json mcp=vasp_parse_phonon case=phono3py_transport
+{"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/collected-phono3py","phono3py":{"kappa_file":"kappa-m111.hdf5","thermal_conductivity_unit":"W/m/K","expected_mesh":[11,11,11],"expected_temperature_k":[300,600]}}}
+```
+
 Use `configuration_statistics` for distinct configurations of the same cell with reviewed free energies referenced at the same temperature and standard state. Supply each degeneracy once. Results include each state's population, the ensemble free energy and entropy from mixing those configurations. Correct the references or duplicate state IDs and repeat the analysis if the state set is invalid.
 
 ```json mcp=vasp_parse_phonon case=configuration_statistics
@@ -198,6 +204,7 @@ Use `method_readback` to compare explicit reviewed tags to INCAR at preflight an
 In a static defect pair, check the executed settings for both defect and pristine energies before interpreting formation energy. Hubbard arrays, spin axes and other supported method echoes must agree where both logs report them. A charged defect still needs a documented correction and the corresponding band-edge reference.
 
 For a charge-state envelope, bind the pristine EIGENVAL and OUTCAR to the collected reference with `charge_scan.band_edge_evidence`. Use the occupancy convention for the actual calculation and compare the fundamental gap and VBM in eV. Replace the digests in the example with those from the reviewed reference. A mismatch identifies the charge-state directory whose reference files need recovery. With `dielectric_reference`, the tool compares the tensor declared for the external correction to the reviewed DFPT tensor in the requested response convention. A tensor mismatch requires checking the correction input and the collected DFPT run. The formation energies carry the externally supplied correction terms. Their numerical validity still requires the correction calculation and its reference evidence.
+For a finite-size correction, add `finite_size_evidence` with the correction model, source reference, positive-definite dielectric tensor and the three supercell lengths. The source reference must occur in every charge state's correction evidence refs. This binds applicability metadata to the series. It does not recalculate the correction or promote the correction to a verified physical value.
 
 ```json mcp=vasp_task_family_check case=defect_band_edges
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/defect-series","task_family":"defect","series_directories":["neutral","plus"],"formation":{"pristine_directory":"bulk","chemical_potentials_ev":{"H":-2},"chemical_potential_set_ref":"reservoir","reference_state_refs":["H2"],"charge_state":0,"fermi_level_ev":0.5,"valence_band_max_ev":0.1},"charge_scan":{"band_gap_ev":2,"band_edge_ref":"bulk:band-edges","chemical_bounds_ev":{"H":[-3,-1]},"states":{"neutral":{"charge_state":0},"plus":{"charge_state":1,"correction_terms_ev":[0.2],"correction_evidence_refs":["reviewed-correction"]}},"band_edge_evidence":{"eigenval_sha256":"0000000000000000000000000000000000000000000000000000000000000000","pristine_outcar_sha256":"0000000000000000000000000000000000000000000000000000000000000000","occupancy_cutoff":1,"tolerance_ev":0.001},"dielectric_reference":{"path":"vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000","response":"electronic_plus_ionic","tensor_used":[[5,0,0],[0,7,0],[0,0,9]],"absolute_tolerance":0.00001}}}}
@@ -544,7 +551,7 @@ For the native noncollinear layout, `projected_magnetization` contains the signe
 
 Use the current digests for `observation.source` and `compare_xml.source`. The comparison checks dimensions, k-points and weights, spin layout and Fermi reference, then reports agreement of energies, occupations and projection components at the selected states. `saxis_xml` is the XML's recorded spinor axis. A match establishes numerical agreement for the selected states. Use task receipts to bind the files, and compare spin projections from different calculations only with a verified common frame. A missing XML projection leaves the corresponding native values available. Restore the matching XML after a reference or checksum failure. [VASP SAXIS](https://vasp.at/wiki/SAXIS)
 
-With `include_cartesian_magnetization`, all three signed XML components and its explicit `SAXIS` yield one Cartesian vector per selected k-point and band. Missing components or axis leave the conversion unavailable. The native PROCAR projections retain their reported frame.
+With `include_cartesian_magnetization`, all three signed XML components and its explicit `SAXIS` yield one Cartesian vector per selected k-point and band. The verified numerical match of all selected channels also gives `native_cartesian_magnetization` in the same basis with a vector residual. The original signed PROCAR data retain their native spinor frame. Missing XML axes, missing spin components or a comparison mismatch leave the corresponding conversion unavailable. For a fixed-density band run, bind the matching converged static parent with `compare_xml.scf` and use its Fermi level. Tight numerical agreement with the line-mode XML alone leaves that reference unverified. Correct a stale digest or a mismatch in the SCF cell, atom order, method or Fermi energy before using the aligned spectrum.
 
 The band read uses the main XML Fermi value and skips DOS tables. `KPOINTS_OPT` results have a separate grid and reference. If the main block gives conflicting Fermi values, recover the original XML before retrying. For fixed-density bands, retain the corresponding static SCF reference in the band analysis input.
 
@@ -596,14 +603,41 @@ Supply the hash-bound XML source fields and use the dielectric comment and Carte
   "parse_only": true,
   "analysis_batch": {"detail": true, "samples": [
     {"kind": "bse", "id": "bse", "path": "bse.xml", "source_sha256": "<bse-source-sha256>"},
-    {"kind": "gw", "id": "gw", "path": "gw.out", "source_sha256": "<gw-source-sha256>"}
+    {"kind": "gw", "id": "gw", "path": "gw.out", "source_sha256": "<gw-source-sha256>", "gw_iteration": 1}
   ]}
 }
 ```
 
-Bind the BSE output XML and GW OUTCAR to their own source paths and digests. The BSE result returns reported transition energies and oscillator strengths. The GW detail reports the printed k-point blocks, KS and quasiparticle energies and available occupation and renormalization columns. Algorithm and iteration evidence come from the output. If tables are repeated or span iterations, provide the complete output for a single iteration. A lowest reported transition and a sampled quasiparticle correction leave the optical gap and exciton binding energy undetermined. [VASP GW output](https://vasp.at/wiki/Practical_guide_to_GW_calculations)
+Bind the BSE output XML and GW OUTCAR to their own paths and digests. The BSE record reports excitation energies, oscillator strengths as stored, nonpositive transition count and printed band-window controls. Its energy axis is excitation energy. GW detail retains the printed k-point blocks, quasiparticle energies, occupation and renormalization columns where reported. Use `gw_iteration` to select an explicitly numbered table, updating it when the requested cycle changes. Check `correction_reference` before using the difference between the two energy columns: the first may be the previous QP iterate. Even the KS-named column can contain prior QP energies in self-consistent GW. Tables repeated within a selected iteration or inconsistent across its k-point blocks require a clean output. A sampled transition and a sampled quasiparticle correction leave the optical gap and exciton binding energy undetermined. [VASP GW output](https://vasp.at/wiki/Practical_guide_to_GW_calculations)
+
+For GW inputs, check the VASP version and whether NBANDS was explicitly set. VASP 6.3 and later offer a single-step route when the supported GW algorithm is used and NBANDS is omitted. In two-step calculations, check the basis, k-grid, spin and the matching WAVECAR and, where required, WAVEDER. Use the actual OUTCAR and the documented version-specific iteration tag to determine what ran. Conventional BSE also needs screening from the preceding GW calculation and explicit checks on the occupied/empty bands and electron-hole energy cutoff. Model BSE uses its own screening parameters. Parsed controls identify what was printed. Scientific checks still require convergence and verifiable parent artifacts. [VASP BSE inputs](https://vasp.at/wiki/BSE_calculations)
+
+```json mcp=sumo_band_dos_render case=many_body_input_review
+{
+  "workdir": "/path/to/vasp-input",
+  "parse_only": true,
+  "analysis_batch": {"samples": [{
+    "kind": "many_body_input", "id": "optical-setup", "path": "INCAR", "source_sha256": "<source-sha256>",
+    "input_context": {"vasp_version": "6.4.3", "system": "slab"}
+  }]}
+}
+```
+
+Provide the explicit target VASP version and system type, and inspect the GW or BSE controls reported from INCAR. Add hash-bound evidence in `input_context.artifacts` for the relevant WAVECAR, WAVEDER and screened-kernel files. A single kernel file demonstrates availability only for that file. Check screening coverage for the full q mesh, especially for surfaces and molecules that require the full kernel. A digest match establishes the bytes alone. Check parent identity, basis, k-grid and spin before using the inputs. Restore missing inputs or correct the digest, and handle submitted runs through the project workflow.
 
 When the XML contains several dielectric responses, select the exact comment, such as `density-density` or `current-current`. The parser honors reported tensor column names and accepts equivalent off-diagonal names of a symmetric tensor. Recover the original column definitions after a tensor-column error.
+
+```json mcp=sumo_band_dos_render case=static_electric_response
+{
+  "workdir": "/path/to/response",
+  "parse_only": true,
+  "analysis_batch": {"detail": true, "persistent_cache": true, "samples": [{
+    "kind": "dfpt", "id": "static-response", "path": "vasprun.xml.gz", "source_sha256": "<source-sha256>"
+  }]}
+}
+```
+
+Use an XML from a static electric-response calculation. Effective `LEPSILON` identifies DFPT, and effective `LCALCEPS` identifies finite electric fields. Each dimensionless dielectric matrix retains its native XML key. Keep the ion-clamped, ionic, independent-particle and explicitly local-field-excluded responses separate. Born tensors are in units of elementary charge and follow the XML atom sequence and Cartesian component order. The acoustic sum residual is the uncorrected tensor sum over atoms. Check its magnitude against convergence before using the tensors. Only the final calculation frame supplies static tensors. Restore the complete final response XML and its digest after truncation, invalid tensors or an atom-count mismatch. For a missing ionic term, check `IBRION` and whether the intended run included ionic response. [VASP LEPSILON](https://vasp.at/wiki/LEPSILON) · [VASP LCALCEPS](https://vasp.at/wiki/LCALCEPS)
 
 Use `observation_page` to inspect a bounded page of feature observations. Optional `samples` and `features` narrow the page in batch and matrix order. Use the returned `next_offset` and `manifest_sha256` as `offset` and `expected_manifest_sha256` for continuation. If the manifest changes, restart at the first page after checking the paths and missing columns in `dataset_summary.recovery`. For a failed pair, `dataset_summary.pairs.recovery` locates its clean and adsorbed XML inputs. With `paired_groups=true`, the summary also lists eligible columns within each group. Missing values stay empty and carry their reason. Omit `observation_page` and set `detail=true` to retrieve the strict feature matrix for training.
 
@@ -690,6 +724,22 @@ Supply `workdir` and the grid's `observation.source`. Slices use native samples 
 
 Native SOC CHGCAR can include real and imaginary PAW augmentation and a numeric trailer between mesh blocks. The grid reader validates that layout and reports the selected signed mesh, excluding the augmentation records and trailer from the voxel integral.
 
+```json mcp=critic2_run_and_parse case=grid_components
+{
+  "workdir": "/path/to/slab",
+  "parse_only": true,
+  "observation": {
+    "source": {"id": "density", "path": "CHGCAR.gz", "source_sha256": "<source-sha256>"},
+    "axis": "b",
+    "slice_index_0based": 1,
+    "persistent_cache": true,
+    "components": ["total", "diff"]
+  }
+}
+```
+
+Request components together to compute the same plane and profile in a single grid pass. `component_results` carries a density in e/Å³ and integral in electrons for `total`, or a signed density in μB/Å³ and integral in μB for native magnetization. The older scalar `integral_e` alias for signed magnetization carries the same value as `integral_mu_b`. For SOC, select the reported `diff_x`, `diff_y` and `diff_z` meshes and establish the spin frame separately. An absent component has an explicit reason while the available profiles are retained. A damaged gzip invalidates the pass. Recover the complete file with its current digest. Repeat the same selection in any order to reuse the verified reductions.
+
 With `chgdiff` and `charge_dipole`, provide an explicit surface orientation, charge neutrality tolerance in electrons, and maximum planar charge density at the slab cut in e/Å³. Read the signed first moment along the oriented slab normal in e·Å. Its sign uses physical charge, the negative of the VASP electron population difference. A missing grid, charged difference or cut through appreciable charge leaves the dipole unavailable. Check the selected branch before comparing different slab orientations.
 
 ```json mcp=sumo_band_dos_render case=charge_dipole
@@ -734,7 +784,7 @@ For collinear spin-polarized runs, request `spin_chgdiff` to subtract the native
 
 For an unlabelled candidate, export a separate pair using the training method and descriptor definitions. Read its nonmissing deltas in `training_handoff.recipe.request_order`. Use that vector with the existing `feature_explanation_v1` candidate input and pin the trained artifact digest. Keep the candidate XML and companion digests with the paired CSV.
 
-For a qualified training handoff, use `source_readback` with the sample ID and feature source digest from the fitted row. It identifies the clean, adsorbed and isolated XML references, companion directories and digests, and the energy terms in eV used to reconstruct the label. These terms stay outside the regression feature vector.
+For a qualified training handoff, use `source_readback` with the sample ID and feature source digest from the fitted row. It identifies the clean, adsorbed and isolated XML references, companion directories and digests, and the energy terms in eV used to reconstruct the label. The feature digest binds the ordered columns, exact definitions, sample energy zeros, source values and pair method. The `recipe_sha256` identifies the shared feature definitions used by the training interface. `holdout_group` records the field and value for each sample. Reusing the same clean or adsorbed XML bytes in different holdout groups blocks training. A common isolated adsorbate reference is allowed. Resolve a slab-source conflict by correcting the groups or recovering the correct slab sources. Label energy terms stay outside the feature vector.
 
 Use `bond_labels` in the sample and its clean pair to compare sets of periodic bonds. The reported mean and population standard deviation require each member to pass that column's checks. Match endpoints, periodic images and orbital bases through the atom map. Observation exports carry the actual spin, the union of member atoms and the list of translations in bond-label order. A sign or integral conflict in one spin marks the corresponding statistic unavailable. Restore the matching LOBSTER output and retry.
 
@@ -750,7 +800,7 @@ Use `bond_labels` in the sample and its clean pair to compare sets of periodic b
 }
 ```
 
-Add each sample's bond label and companion directory. The window uses the LOBSTER Fermi reference in eV. Compare the raw integral with the tabulated cumulative integral, using the native raw curve between tabulated energies. A failed ICOHP or ICOOP comparison leaves its column empty and keeps independently valid energy-window and other spin results. Persistent caching reuses verified curves across window changes for the same companions and labels. Inspect `endpoint_basis` and the reported spilling before interpreting the projections. Paired training requires reported basis evidence for the endpoint elements. [LOBSTER projection method](https://doi.org/10.1002/jcc.24300)
+Add each sample's bond label and companion directory. The window uses the LOBSTER Fermi reference in eV. Compare the raw integral with the tabulated cumulative integral, using the native raw curve between tabulated energies. A failed ICOHP or ICOOP comparison leaves its column empty and keeps independently valid energy-window and other spin results. Persistent caching reuses verified curves across window changes and reevaluates quality from a changed log without reopening the curve or integrated list. Inspect `endpoint_basis` and the reported spilling before interpreting the projections. Paired training requires reported basis evidence for the endpoint elements. [LOBSTER projection method](https://doi.org/10.1002/jcc.24300)
 
 Projection quality records distinguish total from charge spilling. Supply one total spilling value per spin in the matching `lobsterout`. The optional maximum applies to total spilling. When a Bader valence list is absent, invalid, or conflicts with the atom-type valences recorded in `vasprun.xml`, the net-charge column records the reason and the independently checked basin population remains available. Supply the actual atom-ordered valences for the matching PAW datasets to recover a net charge. Without the XML atom-type metadata, the supplied valences remain unverified.
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from itertools import pairwise
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -21,13 +21,19 @@ class Segment(BaseModel):
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    format: Literal["vasprun_xml", "vasp_xdatcar", "cp2k_xyz"]
+    format: Literal["vasprun_xml", "vasp_xdatcar", "cp2k_xyz", "qe_pw_output"]
     path: Path
+    input_path: Path | None = Field(
+        default=None,
+        description="Optional original CP2K input or explicit-cell PWscf input.",
+    )
     source_kind: Literal["native_output", "replay", "synthetic", "unknown"] = "unknown"
     task_ref: str | None = Field(default=None, min_length=1, max_length=256)
     method_ref: str | None = Field(default=None, min_length=1, max_length=256)
     first_native_step: int | None = Field(
-        default=None, ge=0, description="First native step. XML ordinal starts at 1 by default."
+        default=None,
+        ge=0,
+        description="First native step. VASP XML defaults to 1; PWscf ordinal defaults to 0.",
     )
     step_offset: int = Field(
         default=0, description="Add to native step to recover the global step."
@@ -105,6 +111,19 @@ class Segment(BaseModel):
 
     @model_validator(mode="after")
     def check_format(self) -> Segment:
+        if self.input_path is not None and self.format not in {"cp2k_xyz", "qe_pw_output"}:
+            raise ValueError("input_path is supported for CP2K and PWscf sources")
+        if self.format == "qe_pw_output" and (
+            self.allow_partial_tail
+            or self.log_path
+            or self.force_path
+            or self.thermo_path
+            or self.velocity_contcar_path
+            or self.fill_missing_steps
+        ):
+            raise ValueError(
+                "PWscf requires a closed stdout segment with embedded force, energy and SCF evidence"
+            )
         if (self.velocity_path is None) != (self.velocity_unit is None):
             raise ValueError("velocity_path and velocity_unit must be declared together")
         snapshot_fields = (
@@ -139,7 +158,7 @@ class Segment(BaseModel):
             if (self.cell_path is None) == (self.fixed_cell_angstrom is None):
                 raise ValueError("CP2K requires exactly one .cell file or declared fixed cell")
         elif self.cell_path is not None or self.fixed_cell_angstrom is not None:
-            raise ValueError("VASP geometry and cell must come from the trajectory itself")
+            raise ValueError("VASP and PWscf geometry and cell must come from their native output")
         if self.format != "cp2k_xyz" and (self.force_path is None) != (
             self.vasp_force_unit is None
         ):
@@ -156,11 +175,22 @@ class Segment(BaseModel):
             raise ValueError("sparse companions must name unique supplied streams")
         return self
 
+    @property
+    def engine(self) -> str:
+        return (
+            "cp2k"
+            if self.format == "cp2k_xyz"
+            else "qe"
+            if self.format == "qe_pw_output"
+            else "vasp"
+        )
+
     def paths(self) -> dict[str, Path]:
         return {
             name: path
             for name in (
                 "path",
+                "input_path",
                 "thermo_path",
                 "force_path",
                 "velocity_path",
@@ -224,6 +254,41 @@ class SamplingWindow(BaseModel):
         if first > last:
             raise ValueError("analysis window first_step exceeds last_step")
         return first, last
+
+
+class BiasMethod(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class BlueMoon(BiasMethod):
+    kind: Literal["blue_moon"]
+    target: float
+    target_tolerance: float = Field(gt=0)
+    multiplier_to_gradient_sign: Literal[1, -1]
+
+
+class Umbrella(BiasMethod):
+    kind: Literal["umbrella"]
+    center: float
+    k_kj_mol_per_cv2: float = Field(gt=0)
+    bias_tolerance_kj_mol: float = Field(gt=0)
+    period: float | None = Field(default=None, gt=0)
+
+
+class Metadynamics(BiasMethod):
+    kind: Literal["well_tempered_metadynamics"]
+    bias_factor: float = Field(gt=1)
+
+
+class BiasOptions(SamplingWindow):
+    cv_unit: Literal["angstrom", "nm", "rad", "deg", "dimensionless"]
+    temperature_k: float = Field(gt=0)
+    energy_unit: Literal["kJ/mol", "eV", "hartree"]
+    method_ref: str = Field(min_length=1, max_length=256)
+    converged_only: bool = True
+    distance_atoms: tuple[int, int] | None = None
+    distance_tolerance: float = Field(default=1e-4, gt=0)
+    method: Annotated[BlueMoon | Umbrella | Metadynamics, Field(discriminator="kind")]
 
 
 class DynamicsContext(BaseModel):
@@ -437,6 +502,8 @@ class PairEvent(BaseModel):
     before_fs: float = Field(ge=0)
     after_fs: float = Field(ge=0)
     direction: Literal["enter", "leave", "both"] = "both"
+    persistence_frames: int = Field(default=1, ge=1, le=128)
+    persistence_fs: float = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def check_pair(self) -> PairEvent:

@@ -374,13 +374,13 @@ def test_file_change_after_locked_pin_check_blocks_record_commit(retained_case, 
     calls_before = len(case.calls)
     entered = []
 
-    def change_after_pin_check(arguments, *, action, result):
+    def change_after_pin_check(arguments, *, action, result, **expected):
         assert action == "analyze"
         assert result.get("_retained_vasp_collection_pin")
         assert result.get("output_identity") and result.get("parser_contract")
         entered.append(action)
         case.file.write_bytes(b"output replaced after locked source pin check")
-        return original(arguments, action=action, result=result)
+        return original(arguments, action=action, result=result, **expected)
 
     monkeypatch.setattr(case.tasks, "_save_task_event_locked", change_after_pin_check)
     result = _analyze(case)

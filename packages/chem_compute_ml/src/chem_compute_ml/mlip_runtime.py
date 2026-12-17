@@ -92,7 +92,11 @@ def tools() -> list[ToolSpec]:
     specifications = [
         ToolSpec(
             name="mlip_runtime_profile",
-            description="Report the configured MLIP runtime profile, model registry, and optional live probe.",
+            description=(
+                "Report the configured MLIP runtime profile, model registry, and optional live probe. "
+                "Set availability_only=true for a read-only local receipt covering MACE, DeepMD, NEP, "
+                "SevenNet, NequIP and Allegro package and weight availability without model loading."
+            ),
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -111,6 +115,15 @@ def tools() -> list[ToolSpec]:
                     "project_operation": {"type": "string"},
                     "lease_id": {"type": "string"},
                     "project_root": {"type": "string"},
+                    "availability_only": {"type": "boolean"},
+                    "families": {
+                        "type": "array", "minItems": 1, "uniqueItems": True,
+                        "items": {
+                            "type": "string",
+                            "enum": ["mace", "deepmd", "nep", "sevennet", "nequip", "allegro"],
+                        },
+                    },
+                    "verify_weights": {"type": "boolean"},
                 }
             ),
             handler=mlip_runtime_profile,
@@ -465,6 +478,12 @@ def tools() -> list[ToolSpec]:
 
 
 def mlip_runtime_profile(arguments: JsonDict) -> JsonDict:
+    if arguments.get("availability_only"):
+        from chem_compute_ml.mlip_availability import local_mlip_availability
+
+        if arguments.get("execution_site") != "local" or arguments.get("load_models"):
+            return {"status": "blocked", "code": "mlip_availability_requires_local_metadata_mode"}
+        return local_mlip_availability(arguments)
     if arguments.get("execution_site") == "local":
         from chem_compute_ml.local_runtime import local_profile
 

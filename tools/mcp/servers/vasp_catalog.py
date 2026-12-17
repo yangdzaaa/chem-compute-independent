@@ -464,6 +464,21 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                                 },
                                 "required": ["path", "source_sha256", "response", "tensor_used", "absolute_tolerance"],
                             },
+                            "finite_size_evidence": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Bind a finite-size correction model to every charge state. The dielectric tensor and supercell lengths are evidence metadata.",
+                                "properties": {
+                                    "correction_model": {"type": "string", "minLength": 1},
+                                    "source_ref": {"type": "string", "minLength": 1},
+                                    "dielectric_tensor": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                         "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                                   "items": {"type": "number"}}},
+                                    "cell_lengths_angstrom": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                              "items": {"type": "number", "exclusiveMinimum": 0}},
+                                },
+                                "required": ["correction_model", "source_ref", "dielectric_tensor",
+                                             "cell_lengths_angstrom"],
+                            },
                             "phase_constraints": {
                                 "type": "array", "minItems": 1, "maxItems": 128,
                                 "description": "Each competing phase requires sum(coefficients * chemical potentials) <= upper_ev.",
@@ -1287,6 +1302,19 @@ def output_tools(_handlers) -> list[ToolSpec]:
                                     },
                                 },
                             },
+                        },
+                    },
+                    "phono3py": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Read a phono3py HDF5 thermal-conductivity result. The caller must declare the W/m/K unit and may bind the temperature and mesh grids.",
+                        "required": ["kappa_file", "thermal_conductivity_unit"],
+                        "properties": {
+                            "kappa_file": {"type": "string", "minLength": 1},
+                            "thermal_conductivity_unit": {"const": "W/m/K"},
+                            "expected_mesh": {"type": "array", "minItems": 3, "maxItems": 3,
+                                              "items": {"type": "integer", "minimum": 1}},
+                            "expected_temperature_k": {"type": "array", "minItems": 1, "maxItems": 128,
+                                                       "items": {"type": "number", "exclusiveMinimum": 0}},
                         },
                     },
                     "frequency_outcar": {

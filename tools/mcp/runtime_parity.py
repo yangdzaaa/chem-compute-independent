@@ -105,9 +105,6 @@ def probe_new_process(installed_root: Path, python_executable: str | None = None
         if (installed_root / "tools" / "mcp").is_dir()
         else installed_root
     )
-    if runtime.name != "mcp" or runtime.parent.name != "tools":
-        return {"status": "error", "error_code": "runtime_layout_invalid"}
-    project = runtime.parents[1]
     environment = {
         name: value for name, value in os.environ.items()
         if name != "PYTHONPATH" and not name.startswith("CHEM_")
@@ -119,12 +116,23 @@ def probe_new_process(installed_root: Path, python_executable: str | None = None
         "sys.dont_write_bytecode = True; "
         "runpy.run_path(str(runtime / 'runtime_probe.py'), run_name='__main__')"
     )
-    launcher = project / "launch.py"
     try:
-        launch_probe = [str(launcher), "--runtime-probe"] if (
-            launcher.is_file() and (project / "install-manifest.json").is_file()
-            and "--runtime-probe" in launcher.read_text(encoding="utf-8")
-        ) else ["-c", bootstrap, str(runtime), str(project)]
+        manager = installed_root / "launch_active.py"
+        if manager.is_file():
+            launch_probe = [str(manager), "--runtime-probe"]
+        elif runtime.name == "mcp" and runtime.parent.name == "tools":
+            project = runtime.parents[1]
+            launcher = project / "launch.py"
+            launch_probe = ["-c", bootstrap, str(runtime), str(project)]
+            if launcher.is_file():
+                source = launcher.read_text(encoding="utf-8")
+                if (
+                    source.startswith("# chem.compute.portable-manager-entry.v1\n")
+                    or "--runtime-probe" in source
+                ):
+                    launch_probe = [str(launcher), "--runtime-probe"]
+        else:
+            return {"status": "error", "error_code": "runtime_layout_invalid"}
         completed = subprocess.run(
             [python_executable or sys.executable, "-I", *launch_probe],
             cwd=installed_root,

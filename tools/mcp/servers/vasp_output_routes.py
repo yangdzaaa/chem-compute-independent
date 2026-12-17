@@ -748,11 +748,82 @@ def _configuration_statistics(spec: JsonDict) -> JsonDict:
     }
 
 
+def _phono3py_thermal_conductivity(workdir: Path, spec: JsonDict) -> JsonDict:
+    import hashlib
+
+    import h5py
+    import numpy as np
+
+    requested = Path(spec["kappa_file"])
+    path = (workdir / requested).resolve()
+    if requested.is_absolute() or not path.is_relative_to(workdir) or path.is_symlink() or not path.is_file():
+        raise ValueError("phono3py_kappa_file_required_under_workdir")
+    unit = spec["thermal_conductivity_unit"]
+    if unit != "W/m/K":
+        raise ValueError("phono3py_thermal_conductivity_unit_must_be_W_per_m_K")
+    try:
+        with h5py.File(path, "r") as handle:
+            if "temperature" not in handle or "kappa" not in handle:
+                raise ValueError("phono3py_temperature_or_kappa_dataset_missing")
+            temperatures = np.asarray(handle["temperature"], dtype=float).reshape(-1)
+            kappa = np.asarray(handle["kappa"], dtype=float)
+            mesh = np.asarray(handle["mesh"], dtype=int).reshape(-1) if "mesh" in handle else None
+            gamma = np.asarray(handle["gamma"], dtype=float) if "gamma" in handle else None
+            if mesh is not None and (mesh.shape != (3,) or np.any(mesh < 1)):
+                raise ValueError("phono3py_mesh_invalid")
+            if spec.get("expected_mesh") is not None and (
+                mesh is None or list(mesh) != spec["expected_mesh"]
+            ):
+                raise ValueError("phono3py_mesh_mismatch")
+            if temperatures.ndim != 1 or not len(temperatures) or not np.isfinite(temperatures).all():
+                raise ValueError("phono3py_temperature_grid_invalid")
+            if np.any(np.diff(temperatures) <= 0):
+                raise ValueError("phono3py_temperature_grid_not_increasing")
+            if kappa.ndim == 2 and kappa.shape[0] == len(temperatures) and kappa.shape[1] == 6:
+                tensors = np.zeros((len(temperatures), 3, 3), dtype=float)
+                tensors[:, 0, 0], tensors[:, 1, 1], tensors[:, 2, 2] = kappa[:, 0], kappa[:, 1], kappa[:, 2]
+                tensors[:, 1, 2] = tensors[:, 2, 1] = kappa[:, 3]
+                tensors[:, 0, 2] = tensors[:, 2, 0] = kappa[:, 4]
+                tensors[:, 0, 1] = tensors[:, 1, 0] = kappa[:, 5]
+            elif kappa.ndim == 3 and kappa.shape == (len(temperatures), 3, 3):
+                tensors = kappa
+            else:
+                raise ValueError("phono3py_kappa_shape_invalid")
+            if not np.isfinite(tensors).all() or any(
+                not np.allclose(tensor, tensor.T, atol=1e-10, rtol=0) for tensor in tensors
+            ):
+                raise ValueError("phono3py_kappa_tensor_invalid")
+            if np.any(np.linalg.eigvalsh(tensors) < -1e-10):
+                raise ValueError("phono3py_kappa_tensor_not_positive_semidefinite")
+            if gamma is not None and (not np.isfinite(gamma).all() or np.any(gamma < 0)):
+                raise ValueError("phono3py_gamma_invalid")
+    except OSError as exc:
+        raise ValueError("phono3py_hdf5_unreadable") from exc
+    expected_temperatures = spec.get("expected_temperature_k")
+    if expected_temperatures is not None and list(map(float, expected_temperatures)) != list(temperatures):
+        raise ValueError("phono3py_temperature_grid_mismatch")
+    return {
+        "status": "review", "source": str(path), "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "temperature_k": temperatures.tolist(), "thermal_conductivity_unit": unit,
+        "kappa_tensors_w_m_k": tensors.tolist(),
+        "mesh": None if mesh is None else mesh.tolist(),
+        "scattering_rate_dataset_present": gamma is not None,
+        "scattering_rate_scope": "dataset_present_without_unit_interpretation" if gamma is not None else "unavailable",
+        "scientific_qualification_status": "not_evaluated",
+    }
+
+
 def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import find_frequency_outcar, observe_frequency_outcar
 
     workdir = Path(arguments["workdir"]).resolve()
     result = parse_phonon_result(workdir)
+    if spec := arguments.get("phono3py"):
+        try:
+            result["phono3py"] = _phono3py_thermal_conductivity(workdir, spec)
+        except (ImportError, OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            result["phono3py"] = {"status": "unavailable", "reason": str(exc)}
+            result["status"] = "partial"
     if spec := arguments.get("configuration_statistics"):
         try:
             result["configuration_statistics"] = _configuration_statistics(spec)

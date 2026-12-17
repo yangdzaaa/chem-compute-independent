@@ -499,13 +499,18 @@ def doscar_observation(root, options, *, cache=None):
 def procar_xml_comparison(root, options, native, *, cache=None):
     import numpy as np
 
-    from chem_compute_vasp.electronic_bands import read_band_run
+    from chem_compute_vasp.electronic_bands import read_band_run, scf_reference
 
     reference = options["compare_xml"]["source"]
     include_cartesian = options["compare_xml"].get("include_cartesian_magnetization", False)
     if include_cartesian and not options.get("noncollinear"):
         raise ValueError("cartesian_magnetization_requires_noncollinear")
     path, stamp = verified_file(root, reference, incremental=cache is not None)
+    parent = options["compare_xml"].get("scf")
+    stamps = [(path, stamp)]
+    if parent:
+        parent_path, parent_stamp = verified_file(root, parent, incremental=cache is not None)
+        stamps.append((parent_path, parent_stamp))
     if not path.name.lower().removesuffix(".gz").endswith(".xml"):
         raise ValueError("vasprun_xml_required")
     selection = {
@@ -557,17 +562,21 @@ def procar_xml_comparison(root, options, native, *, cache=None):
             if axis.shape != (3,) or not np.isfinite(axis).all() or not np.any(axis):
                 raise ValueError("procar_xml_invalid_saxis")
             saxis = axis.tolist()
-        unchanged([(path, stamp)])
+        fermi = scf_reference(run, dict(parent, path=str(parent_path))) if parent else run.efermi
+        unchanged(stamps)
         return json.dumps({
             "channels": channels, "kpoints": np.asarray(run.actual_kpoints)[k].tolist(),
             "k_weights": np.asarray(run.actual_kpoints_weights)[k].tolist(),
-            "fermi_ev": run.efermi, "projection_error": run.projection_error,
+            "fermi_ev": fermi, "xml_fermi_ev": run.efermi, "projection_error": run.projection_error,
             "saxis": saxis, "fixed_density": params.get("ICHARG", 0) >= 10,
         }, allow_nan=False)
 
-    key = ["procar_xml.v1", reference["source_sha256"].lower(), selection, native["dimensions"], options.get("noncollinear", False)]
+    key = [
+        "procar_xml.v2", reference["source_sha256"].lower(), selection, native["dimensions"],
+        options.get("noncollinear", False), parent["source_sha256"].lower() if parent else None,
+    ]
     xml = json.loads(cache.get(key, read) if cache else read())
-    unchanged([(path, stamp)])
+    unchanged(stamps)
     if xml["fermi_ev"] is None or abs(xml["fermi_ev"] - options["fermi_ev"]) > 1e-3:
         raise ValueError("procar_xml_fermi_mismatch")
     delta = np.asarray(native["kpoints_fractional"]) - np.asarray(xml["kpoints"])
@@ -594,6 +603,12 @@ def procar_xml_comparison(root, options, native, *, cache=None):
             }
     result = {
         "source": reference, "channels": comparisons, "fermi_ev": xml["fermi_ev"],
+        "xml_fermi_ev": xml["xml_fermi_ev"],
+        "fermi_reference_status": (
+            "matched_static_scf" if parent else "fixed_density_fermi_unverified" if xml["fixed_density"]
+            else "matched_reported_xml"
+        ),
+        **({"scf_source": parent} if parent else {}),
         "saxis_xml": xml["saxis"], "fixed_density": xml["fixed_density"],
         "same_run_verified": False,
     }
@@ -613,12 +628,28 @@ def procar_xml_comparison(root, options, native, *, cache=None):
             alpha = math.atan2(sy, sx) if xy else 0
             beta = math.atan2(xy, sz)
             rotation = Rotation.from_euler("ZY", [alpha, beta])
-            vectors = np.stack([channel[name] for name in axes], axis=-1)
-            converted = rotation.apply(vectors.reshape(-1, 3)).reshape(vectors.shape)
+            def rotate(components):
+                vectors = np.stack([components[name] for name in axes], axis=-1)
+                return rotation.apply(vectors.reshape(-1, 3)).reshape(vectors.shape)
+
+            converted = rotate(channel)
             result["cartesian_magnetization"] = {
                 "status": "converted", "source": "vasprun.xml",
                 "axis_order": ["kpoint", "band", "cartesian_component"], "values": converted.tolist(),
             }
+            if all(value["status"] == "matched" for value in comparisons["noncollinear"].values()):
+                native_components = native["channels"]["noncollinear"]["projected_magnetization"]
+                mapped = rotate(native_components)
+                result["native_cartesian_magnetization"] = {
+                    "status": "mapped_against_xml_selection",
+                    "values": mapped.tolist(),
+                    "axis_order": ["kpoint", "band", "cartesian_component"],
+                    "max_vector_difference": float(np.linalg.norm(mapped - converted, axis=-1).max()),
+                }
+            else:
+                result["native_cartesian_magnetization"] = {
+                    "status": "unavailable", "reason": "native_xml_selection_mismatch",
+                }
     return result
 
 
@@ -650,7 +681,9 @@ def projected_bands(path, options, *, stamp, cache=None, root=None):
     if "compare_xml" in options:
         comparison = procar_xml_comparison(root, options, data, cache=cache)
         data["xml_comparison"] = comparison
-        if comparison.get("cartesian_magnetization", {}).get("status") == "unavailable" or any(
+        if comparison["fermi_reference_status"] == "fixed_density_fermi_unverified" or (
+            comparison.get("cartesian_magnetization", {}).get("status") == "unavailable"
+        ) or any(
             value["status"] != "matched" for channel in comparison["channels"].values() for value in channel.values()
         ):
             data["status"] = "partial"
@@ -670,6 +703,8 @@ def field_observation(path, options, *, stamp=None, cache=None):
     from chem_compute_vasp.electronic_field import grid_sections, open_grid, read_grid_header
 
     if path.name == "DDEC6_even_tempered_net_atomic_charges.xyz":
+        if "components" in options:
+            raise ValueError("components_require_volumetric_grid")
         lines = path.read_text().splitlines()
         n = int(lines[0])
         atoms = []
@@ -695,32 +730,33 @@ def field_observation(path, options, *, stamp=None, cache=None):
     if not charge and name not in {"LOCPOT", "ELFCAR"}:
         raise ValueError("unsupported_field")
     component = options.get("component", "total")
+    multi = "components" in options
+    if multi and ({"component", "vacuum_fraction", "fermi_ev"} & options.keys()):
+        raise ValueError("choose_single_field_or_components")
+    requested = sorted(options["components"]) if multi else [component]
     axis_name = options.get("axis", "c")
     axis = "abc".index(axis_name)
     slice_index = options.get("slice_index_0based")
     def reduce():
         with open_grid(path) as stream:
             structure, shape = read_grid_header(stream)
-            profile, plane, count = grid_sections(
-                stream, shape, axis, slice_index, component,
+            sections, count = grid_sections(
+                stream, shape, axis, slice_index, requested,
                 field="charge" if charge else "elf" if name == "ELFCAR" else "potential",
             )
         if stamp is not None:
             unchanged([(path, stamp)])
         return {
-            "shape": list(shape), "profile": profile.tolist(),
-            "plane": plane.tolist() if plane is not None else None, "count": count,
+            "shape": list(shape), "sections": sections, "count": count,
             "lattice": structure.lattice.matrix.tolist(), "volume": structure.volume,
         }
 
     if cache is None:
         reduced = reduce()
     else:
-        key = ["field_sections.v1", name, options["source"]["source_sha256"].lower(), axis, slice_index, component]
+        key = ["field_sections.v2", name, options["source"]["source_sha256"].lower(), axis, slice_index, requested]
         reduced = json.loads(cache.get(key, lambda: json.dumps(reduce(), allow_nan=False)))
     shape = reduced["shape"]
-    profile = np.asarray(reduced["profile"])
-    plane = reduced["plane"]
     count = reduced["count"]
     frac = np.arange(shape[axis]) / shape[axis]
     lattice = np.asarray(reduced["lattice"])
@@ -731,7 +767,6 @@ def field_observation(path, options, *, stamp=None, cache=None):
         normal = -normal
     result = {
         "shape": list(shape),
-        "component": component,
         "axis": axis_name,
         "fractional_axis": frac.tolist(),
         "normal_cartesian": normal.tolist(),
@@ -742,20 +777,61 @@ def field_observation(path, options, *, stamp=None, cache=None):
     }
     if axis_name == "c":
         result["fractional_c"] = result["fractional_axis"]
-    if charge:
-        result.update(integral_e=float(profile.mean()), unit="e/angstrom^3")
+    def selected_section(section, component_name):
+        profile = np.asarray(section["profile"])
+        plane = section["plane"]
+        details = {"unit": "dimensionless"}
+        if charge:
+            if component_name == "total":
+                details.update(integral_e=float(profile.mean()), unit="e/angstrom^3")
+            else:
+                details.update(integral_mu_b=float(profile.mean()), unit="mu_B/angstrom^3")
+            profile = profile / reduced["volume"]
+            if plane is not None:
+                plane = (np.asarray(plane) / reduced["volume"]).tolist()
+        if name == "LOCPOT":
+            details["unit"] = "eV"
+        details["planar_average"] = profile.tolist()
+        if plane is not None:
+            details["slice"] = {
+                "index_0based": slice_index, "fractional_axis": float(frac[slice_index]),
+                "axes": ["abc"[i] for i in axes], "values": plane,
+            }
+        return details
+
+    sections = reduced["sections"]
+    if multi:
+        result["component_results"] = {
+            name: selected_section(sections[name], name) if name in sections else {"reason": "component_unavailable"}
+            for name in options["components"]
+        }
+        if not sections:
+            raise ValueError("component_unavailable")
+        if len(sections) != len(requested):
+            result["status"] = "partial"
+        if cache is not None:
+            result["disk_hits"] = cache.hits
         if name == "CHGDIFF":
             result["derivation_verified"] = False
-        profile = profile / reduced["volume"]
-        if plane is not None:
-            plane = (np.asarray(plane) / reduced["volume"]).tolist()
+        result.pop("unit")
+        return result
+    if component not in sections:
+        raise ValueError("component_unavailable")
+    result["component"] = component
+    result.update(selected_section(sections[component], component))
+    if charge:
+        if name == "CHGDIFF":
+            result["derivation_verified"] = False
+        if component != "total":
+            # Keep the existing scalar alias. The signed magnetization integral is in mu_B.
+            result["integral_e"] = result["integral_mu_b"]
     if name == "LOCPOT":
         result.update(unit="eV")
         if "vacuum_fraction" in options or "fermi_ev" in options:
             if "vacuum_fraction" not in options or "fermi_ev" not in options or axis_name != "c":
                 raise ValueError("work_function_requires_c_axis_window_and_fermi")
             lo, hi = options["vacuum_fraction"]
-            points = profile[(frac >= lo) & (frac < hi)]
+            points = np.asarray(result["planar_average"])[(frac >= lo) & (frac < hi)]
             if not 0 <= lo < hi <= 1 or len(points) < 2 or count != 1:
                 raise ValueError("scalar_vacuum_window_requires_two_planes")
             vacuum = float(points.mean())
@@ -765,12 +841,6 @@ def field_observation(path, options, *, stamp=None, cache=None):
                 work_function_ev=vacuum - options["fermi_ev"],
                 plateau_verified=False,
             )
-    result["planar_average"] = profile.tolist()
-    if plane is not None:
-        result["slice"] = {
-            "index_0based": slice_index, "fractional_axis": float(frac[slice_index]),
-            "axes": ["abc"[i] for i in axes], "values": plane,
-        }
     if cache is not None:
         result["disk_hits"] = cache.hits
     return result

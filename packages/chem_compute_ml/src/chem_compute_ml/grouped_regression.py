@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chem_compute_ml.split_calibration import components, intervals
 
+ModelFamily = Literal["random_forest", "xgboost", "lightgbm", "catboost", "sisso", "pysr"]
+
 
 class _Record(BaseModel):
     model_config = ConfigDict(
@@ -32,6 +34,14 @@ class Candidate(_Record):
     values: list[float]
 
 
+class LabelEvidence(_Record):
+    kind: Literal["dft", "electronic_structure", "mlp", "mkm"]
+    method: str
+    unit: str
+    artifact_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    observation_id: str
+
+
 class Sample(Candidate):
     reference: str | None = None
     settings_hash: str | None = None
@@ -46,6 +56,7 @@ class Sample(Candidate):
     element: str | None = None
     species: str | None = None
     reference_available_at: str | None = None
+    label_evidence: LabelEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class GroupedRegression(_Record):
@@ -64,6 +75,9 @@ class GroupedRegression(_Record):
     verify_reload: bool = False
     export_model: bool = False
     prospective_holdout: bool = False
+    model_family: ModelFamily = Field(
+        default="random_forest", exclude_if=lambda value: value == "random_forest"
+    )
 
 
 def timestamp(value):
@@ -220,6 +234,31 @@ def _check_groups(rows, field):
             )
 
 
+def label_provenance(batch):
+    """Bind declared label rows separately from their descriptor sources."""
+    from chem_compute_ml.matrix_regression import digest
+
+    entries = [row.label_evidence for row in batch.rows]
+    supplied = [row for row in entries if row is not None]
+    if not supplied:
+        return None
+    if len(supplied) != len(entries) or any(
+        not row.reference or not row.settings_hash for row in batch.rows
+    ):
+        raise ValueError("incomplete_label_provenance")
+    cohort = {(row.kind, row.method, row.unit) for row in supplied}
+    if len(cohort) != 1 or supplied[0].unit != batch.target.unit:
+        raise ValueError("mixed_label_provenance_or_target_unit")
+    if len({(row.artifact_sha256, row.observation_id) for row in supplied}) != len(supplied):
+        raise ValueError("duplicate_label_observation")
+    first = supplied[0]
+    by_id = {row.sample_id: row.label_evidence.model_dump(mode="json") for row in batch.rows}
+    return dict(
+        kind=first.kind, method=first.method, unit=first.unit, observations=len(by_id),
+        binding_sha256=digest(by_id), source_verified=False,
+    )
+
+
 def _cv_splits(batch, rows, groups):
     from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
 
@@ -249,6 +288,55 @@ def _cv_splits(batch, rows, groups):
                 f"insufficient independent groups for {batch.leave_out_by}={category}: {len(ids)}; require 2"
             )
     return LeaveOneGroupOut().split(rows, groups=categories)
+
+
+def _build_regressor(batch):
+    """Create a sklearn-compatible regressor without silently substituting a backend."""
+    family = batch.model_family
+    if family == "random_forest":
+        from sklearn.ensemble import RandomForestRegressor
+
+        return RandomForestRegressor(n_estimators=batch.trees, random_state=batch.seed, n_jobs=1)
+    # PySR can provision a Julia runtime during import. Both symbolic workflows
+    # need an explicit operator, unit and runtime contract before fitting.
+    if family in ("sisso", "pysr"):
+        raise ValueError(f"symbolic_regression_requires_external_workflow:{family}")
+    try:
+        if family == "xgboost":
+            from xgboost import XGBRegressor
+
+            return XGBRegressor(
+                n_estimators=batch.trees,
+                random_state=batch.seed,
+                n_jobs=1,
+                objective="reg:squarederror",
+                device="cpu",
+                enable_categorical=False,
+            )
+        if family == "lightgbm":
+            from lightgbm import LGBMRegressor
+
+            return LGBMRegressor(
+                n_estimators=batch.trees,
+                random_state=batch.seed,
+                n_jobs=1,
+                verbosity=-1,
+                device_type="cpu",
+            )
+        if family == "catboost":
+            from catboost import CatBoostRegressor
+
+            return CatBoostRegressor(
+                iterations=batch.trees,
+                random_seed=batch.seed,
+                thread_count=1,
+                task_type="CPU",
+                verbose=False,
+                allow_writing_files=False,
+            )
+    except (ImportError, OSError) as exc:
+        raise ValueError(f"model_family_unavailable:{family}") from exc
+    raise ValueError(f"model_family_unavailable:{family}")
 
 
 def _permutation(model, x, y, groups, names, repeats, seed):
@@ -286,9 +374,9 @@ def _permutation(model, x, y, groups, names, repeats, seed):
 def grouped_regression(raw, *, matrix_spec=None):
     import numpy as np
     import sklearn
-    from sklearn.ensemble import RandomForestRegressor
 
     batch = GroupedRegression.model_validate(raw)
+    forest = batch.model_family == "random_forest"
     names = [c.name for c in batch.features]
     keys = {name.casefold() for name in names}
     if len(keys) != len(names) or keys.intersection(
@@ -310,6 +398,7 @@ def grouped_regression(raw, *, matrix_spec=None):
             raise ValueError(f"duplicate_sample_or_wrong_feature_count: {row.sample_id}")
         seen.add(row.sample_id)
     _check_groups(rows, batch.leave_out_by)
+    lineage = label_provenance(batch)
     dataset_version = _dataset_version(batch)
     ids = components(rows)
     independent = batch.coverage is not None
@@ -326,7 +415,9 @@ def grouped_regression(raw, *, matrix_spec=None):
     y = np.array([r.label for r in rows])
     if np.unique(y).size > 1 and np.any(np.all(x == y[:, None], axis=0)):
         raise ValueError("label_copy_in_training_features")
-    model = RandomForestRegressor(n_estimators=batch.trees, random_state=batch.seed, n_jobs=1)
+    model = _build_regressor(batch)
+    if not forest and (batch.verify_reload or batch.export_model):
+        raise ValueError(f"model_family_portable_export_unavailable:{batch.model_family}")
 
     def fit(train):
         from sklearn.feature_selection import r_regression
@@ -345,12 +436,17 @@ def grouped_regression(raw, *, matrix_spec=None):
     def predict(train, samples):
         low, high = x[train].min(axis=0), x[train].max(axis=0)
         values = np.array([r.values for r in samples])
-        votes = np.array([tree.predict(values[:, selected]) for tree in model.estimators_])
+        if forest:
+            votes = np.array([tree.predict(values[:, selected]) for tree in model.estimators_])
+        else:
+            votes = np.asarray([model.predict(values[:, selected])])
+        if votes.ndim != 2 or votes.shape[1] != len(samples) or not np.isfinite(votes).all():
+            raise ValueError("invalid_model_prediction")
         return [
             dict(
                 sample_id=r.sample_id,
                 prediction=float(mean),
-                tree_std=float(std),
+                tree_std=float(std) if len(votes) > 1 else None,
                 outside_features=[names[j] for j in np.flatnonzero((v < low) | (v > high))],
             )
             for r, v, mean, std in zip(
@@ -417,6 +513,10 @@ def grouped_regression(raw, *, matrix_spec=None):
     request = batch.model_dump(mode="json")
     if independent or batch.candidates or batch.verify_reload or batch.export_model:
         selected = fit(np.arange(len(rows)))
+    parameters = model.get_params()
+    if batch.model_family == "xgboost":
+        # The native adapter defaults to NaN as the sentinel. Inputs are finite.
+        parameters["missing"] = "NaN"
     result = dict(
         request=request,
         dataset_version=dataset_version,
@@ -424,8 +524,8 @@ def grouped_regression(raw, *, matrix_spec=None):
         python=platform.python_version(),
         numpy=np.__version__,
         sklearn=sklearn.__version__,
-        estimator="RandomForestRegressor",
-        parameters=model.get_params(),
+        estimator=type(model).__name__,
+        parameters=parameters,
         split="GroupKFold on connected material_id or parent_id",
         folds=folds,
         generalization_verified=False,
@@ -444,6 +544,8 @@ def grouped_regression(raw, *, matrix_spec=None):
     if independent or batch.candidates or batch.verify_reload or batch.export_model:
         result["selected_features"] = [names[j] for j in selected]
         result["training_bounds"] = [x.min(axis=0).tolist(), x.max(axis=0).tolist()]
+    if lineage is not None:
+        result["label_provenance"] = lineage
     if batch.permutation_repeats:
         result["importance_method"] = (
             "Held-out equal-size group swaps, equal group MAE, selected folds only. Fold SD is descriptive."
@@ -500,6 +602,15 @@ def grouped_regression(raw, *, matrix_spec=None):
             test_metrics=_metrics([r for r in predictions if r["split"] == "test"]),
             split="Explicit train/calibration/test with material, parent and rotation isolation",
             interpretation="OOF metrics on training only. Final forest fits train only. Group maximum absolute residual intervals. Tree spread is uncalibrated.",
+        )
+    if not forest:
+        from importlib.metadata import version
+
+        result.update(
+            model_family=batch.model_family,
+            model_family_version=version(batch.model_family),
+            uncertainty_basis="group_residual_calibration_only" if independent else "unavailable",
+            interpretation="Boosted point predictions. Empirical intervals require separate calibration groups.",
         )
     if batch.leave_out_by:
         result.update(

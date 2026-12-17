@@ -469,7 +469,7 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
     prior = connection.execute("SELECT spec FROM segments WHERE idx=?", (last_segment,)).fetchone()
     prior_spec = json.loads(prior["spec"]) if prior else None
     if prior_spec and (
-        prior_spec["format"].startswith("vasp") != segment.format.startswith("vasp")
+        Segment.model_validate(prior_spec).engine != segment.engine
         or prior_spec["method_ref"] != segment.method_ref
         or prior_spec.get("trajectory_id") != segment.trajectory_id
     ):
@@ -673,6 +673,10 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
             )
             if segment.format == "cp2k_xyz"
             else dict(
+                position="PWscf printed units", force="Ry/bohr", energy="Ry", stress="Ry/bohr^3"
+            )
+            if segment.format == "qe_pw_output"
+            else dict(
                 position="fractional",
                 force="eV/angstrom" if segment.format == "vasprun_xml" else None,
                 force_xyz=segment.vasp_force_unit,
@@ -710,6 +714,9 @@ def _record_conflicted_prefix(segment, audit, receipts, meter, *, verified_prefi
         else None
     )
     for role, path in segment.paths().items():
+        stream = cursor["streams"].get(role.removesuffix("_path"))
+        if stream is None:
+            continue
         # XML trailers and the unfinished native log record can be replaced when they complete.
         if (
             str(path) != pending_path
@@ -717,7 +724,7 @@ def _record_conflicted_prefix(segment, audit, receipts, meter, *, verified_prefi
             and (role != "path" or segment.format != "vasprun_xml")
         ):
             continue
-        offset = cursor["streams"][role.removesuffix("_path")].get("offset")
+        offset = stream.get("offset")
         if offset is None or not 0 < offset <= receipts[role]["bytes"]:
             continue
         if offset == receipts[role]["bytes"]:

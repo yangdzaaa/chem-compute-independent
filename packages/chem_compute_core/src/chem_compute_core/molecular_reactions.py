@@ -16,6 +16,7 @@ from .molecular_irc import (
     _rmsd,
     assess_paths,
     check_initial_direction,
+    check_isotopes,
     check_model,
     check_spin,
     mode_recovery,
@@ -111,6 +112,7 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
             total["atomnos"] != numbers
             or [total["charge"], total["multiplicity"]] != record["state"]
             or any(total[k] != p[k] for k in ("method", "basis", "environment"))
+            or total.get("solvation_model") != p.get("solvation_model")
             or not np.allclose(xyz, total["xyz_angstrom"], atol=1e-5, rtol=0)
         ):
             raise ValueError("fragment_reference_mismatch")
@@ -186,19 +188,6 @@ def _ensemble(rows, rt, temperature):
         "missing_weight_upper": population,
         "free_energy_bias_upper_kj_mol": bias,
     }
-
-
-def _check_isotopes(expected, record, mapping):
-    observed = record.get("isotope_masses_amu")
-    if observed is None or len(observed) != len(mapping):
-        raise ValueError("printed_isotope_masses_required")
-    masses = [observed[i] for i in mapping]
-    if any(
-        not finite(value) or abs(value - mass) > 0.01
-        for value, mass in zip(masses, expected, strict=True)
-    ):
-        raise ValueError("mapped_isotope_masses_mismatch")
-    return masses
 
 
 def _reaction(row, reaction, species, ensembles, conformers):
@@ -515,12 +504,12 @@ def reaction_batch(engine, version, p, source, reader):
                         range(n)
                     ):
                         raise ValueError("stationary_atom_map_not_bijective")
-                    row["isotope_masses_amu"] = _check_isotopes(expected_masses, record, mapping)
+                    row["isotope_masses_amu"] = check_isotopes(expected_masses, record, mapping)
                     if "optimization" in conf:
                         reference = conf["optimization"]
                         optimized = read(reference, "optimization")
                         optimization_map = record["optimization"]["atom_map"]
-                        _check_isotopes(
+                        check_isotopes(
                             expected_masses, optimized, [optimization_map[i] for i in mapping]
                         )
                 if "optimization" in record:
@@ -701,7 +690,7 @@ def reaction_batch(engine, version, p, source, reader):
                     z = [source_numbers[i] for i in mapping]
                     xyz = np.asarray([source_xyz[i] for i in mapping], dtype=float)
                     if expected_masses is not None:
-                        _check_isotopes(expected_masses, point, mapping)
+                        check_isotopes(expected_masses, point, mapping)
                     if (
                         z != spec["atomnos"]
                         or point["state"] != record["state"]
@@ -742,23 +731,25 @@ def reaction_batch(engine, version, p, source, reader):
                         row["h_hartree"] += delta
                 if spec["role"] == "ts":
                     path_parameters = {"spin_tolerance": p.get("spin_tolerance"), **conf["irc"]}
+                    if expected_masses is not None:
+                        if path_parameters.get("isotope_masses_amu", expected_masses) != expected_masses:
+                            raise ValueError("ts_irc_isotope_inventory_mismatch")
+                        path_parameters["isotope_masses_amu"] = expected_masses
                     overlap_limit = p.get("irc_min_abs_mode_overlap")
                     if overlap_limit is not None:
                         path_parameters["check_initial_direction"] = True
                     path = assess_paths(path_parameters, read)
                     row["irc"] = path
+                    if path["blockers"] and path["blockers"][0] in (
+                        "printed_isotope_masses_required", "mapped_isotope_masses_mismatch",
+                    ):
+                        raise ValueError(path["blockers"][0])
                     if (
                         path["status"] != "matched"
                         or path["atomnos"] != spec["atomnos"]
                         or [path["charge"], path["multiplicity"]] != record["state"]
                     ):
                         raise ValueError("ts_irc_not_matched")
-                    if expected_masses is not None:
-                        for role in ("forward", "reverse", "reactant", "product"):
-                            direction_record = path["records"][role]
-                            _check_isotopes(
-                                expected_masses, direction_record, direction_record["atom_map"]
-                            )
                     for direction in ("forward", "reverse"):
                         if (
                             _rmsd(

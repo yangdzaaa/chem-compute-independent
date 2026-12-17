@@ -27,6 +27,7 @@ from chem_compute_ops.project_task_store import (
     CONTEXT_FIELDS,
     _calculation_id,
     _safe_input_identity,
+    _scheduler_terminal_stage,
     _task_authority_available,
     _task_authority_key,
     _task_authority_store,
@@ -52,8 +53,11 @@ from chem_compute_ops.task_record_storage import (
 
 SLURM_ACCOUNTING_IDENTITY = (
     "Cluster", "Restarts", "SLUID", "OriginalSLUID", "HetJobID", "HetJobOffset",
+    "ArrayJobID", "ArrayTaskID",
 )
 SLURM_ALLOCATION_ID = re.compile(r"[0-9]{1,20}(?:[_+][0-9]{1,20})?")
+SLURM_SUBMIT_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
+SLURM_FEDERATION_FIRST_JOB_ID = 1 << 26
 
 
 def scheduler_accounting_format(fields: str) -> str:
@@ -77,7 +81,8 @@ def scheduler_accounting_format(fields: str) -> str:
 def scheduler_accounting_metadata(columns: str, row: list[str]) -> dict[str, str]:
     names = {"Cluster": "cluster", "Restarts": "restarts",
              "SLUID": "sluid", "OriginalSLUID": "original_sluid",
-             "HetJobID": "het_job_id", "HetJobOffset": "het_job_offset"}
+             "HetJobID": "het_job_id", "HetJobOffset": "het_job_offset",
+             "ArrayJobID": "array_job_id", "ArrayTaskID": "array_task_id"}
     names_list = [column.split("%", 1)[0] for column in columns.split(",")]
     return {
         names[column]: value for column, value in zip(names_list[6:], row[5:], strict=False)
@@ -115,7 +120,8 @@ def _record_outcome(arguments: dict[str, Any], action: str, record: Any,
 
 
 def _reserve_action(
-    arguments: dict[str, Any], job_id: str, action: str, run_id: str, *, settings: dict | None = None
+    arguments: dict[str, Any], job_id: str, action: str, run_id: str, *, settings: dict | None = None,
+    allocation: dict[str, str] | None = None,
 ) -> Path | None:
     directory, _ = task_directory(arguments)
     directory.mkdir(parents=True, exist_ok=True)
@@ -125,6 +131,8 @@ def _reserve_action(
               "scheduler_request_sent": False, "scheduler_accepted": None}
     if settings:
         intent["settings"] = settings
+    if allocation:
+        intent["allocation"] = allocation
     try:
         with project_file_lock(action_lock):
             for other in ("cancel", "adjust_queue"):
@@ -141,7 +149,7 @@ def _retain_action_receipt(reservation: Path, result: dict[str, Any]) -> None:
     """Keep only the exact scheduler outcome for repair, never raw logs or authorization."""
     from chem_compute_ops.project_layout import replace_text
 
-    receipt = {k: result[k] for k in ("job_id", "run_id", "status", "settings",
+    receipt = {k: result[k] for k in ("job_id", "run_id", "status", "settings", "allocation",
                                       "scheduler_request_sent", "scheduler_accepted") if k in result}
     try:
         with project_file_lock(reservation.parent / f"scheduler-action-{receipt['job_id']}"):
@@ -239,17 +247,64 @@ class _ProjectTaskActions:
         ]
 
     @staticmethod
+    def action_allocation(record: dict[str, Any], job: str) -> dict[str, str]:
+        identity = record.get("scheduler_identity") or record.get("historical_job") or {}
+        if str(identity.get("job_id")) != job:
+            return {}
+        return {
+            key: str(identity[key]) for key in ("cluster", "sluid", "submit_time", "restarts")
+            if identity.get(key) is not None
+        }
+
+    def scheduler_action_identity_guard(self, record: dict[str, Any], job: str) -> list[str]:
+        identity = self.action_allocation(record, job)
+        failure = '|| { echo SCHEDULER_ALLOCATION_UNCONFIRMED >&2; exit 65; }'
+        checks = []
+        cluster = identity.get("cluster")
+        if cluster:
+            checks.extend([
+                """cluster=$(scontrol show config | awk '$1 == "ClusterName" && $2 == "=" {print $3}') """
+                + failure,
+                f'test "$cluster" = {quote_linux(cluster)} {failure}',
+            ])
+        if sluid := identity.get("sluid"):
+            checks.extend([
+                'sluid=$(squeue --local --noheader --array --jobs="$job" --Format=SLUID:64 | '
+                """awk 'NF {print $1}') """ + failure,
+                f'test "$sluid" = {quote_linux(sluid)} {failure}',
+            ])
+        return checks
+
+    @staticmethod
+    def cancellation_scope_guard(job: str) -> list[str]:
+        leader = int(re.split(r"[_+]", job, maxsplit=1)[0])
+        if leader < SLURM_FEDERATION_FIRST_JOB_ID:
+            return []
+        # A federated pending cancel can reach every active sibling. A local
+        # queue match only verifies the sibling at the selected controller.
+        return [
+            'if ! origin=$(squeue --local --noheader --array --jobs="$job" --Format=Origin:128 | '
+            """awk 'NF {print $1}'); then""",
+            '  echo SCHEDULER_ALLOCATION_UNCONFIRMED >&2; exit 65; fi',
+            'case "$origin" in',
+            '  NA|N/A) ;;',
+            '  "") echo SCHEDULER_ALLOCATION_UNCONFIRMED >&2; exit 65;;',
+            '  *) echo FEDERATED_CANCEL_SCOPE_UNVERIFIED >&2; exit 65;;',
+            'esac',
+        ]
+
+    @staticmethod
     def submit_time(record: dict[str, Any], job: str) -> str | None:
         identity = record.get("scheduler_identity") or record.get("historical_job") or {}
         value = identity.get("submit_time")
-        if str(identity.get("job_id")) == job and isinstance(value, str) and re.fullmatch(
-            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", value
-        ):
+        if str(identity.get("job_id")) == job and isinstance(value, str) and SLURM_SUBMIT_TIME.fullmatch(value):
             return value
         return None
 
     @staticmethod
-    def scheduler_identity_matches(record: dict[str, Any], job: str, metadata: dict[str, str]) -> bool:
+    def scheduler_identity_matches(
+        record: dict[str, Any], job: str, metadata: dict[str, str], *, require_accounting_identity: bool = False,
+    ) -> bool:
         identity = record.get("scheduler_identity") or record.get("historical_job") or {}
         identity_job = identity.get("job_id")
         if identity_job is not None and str(identity_job) != job:
@@ -260,8 +315,12 @@ class _ProjectTaskActions:
         ):
             expected = identity.get(name)
             observed = metadata.get(name)
-            if expected is not None and observed not in {None, "", str(expected)}:
-                return False
+            if expected is not None and expected != "":
+                if require_accounting_identity and name in {"cluster", "sluid", "original_sluid"}:
+                    if observed != str(expected):
+                        return False
+                elif observed and observed != str(expected):
+                    return False
         return True
 
     @staticmethod
@@ -272,7 +331,7 @@ class _ProjectTaskActions:
             for key in ("cluster", "original_sluid")
         ):
             return False
-        if not metadata.get("sluid") or metadata["sluid"] == identity.get("sluid"):
+        if not identity.get("sluid") or not metadata.get("sluid") or metadata["sluid"] == identity["sluid"]:
             return False
         old_restarts, new_restarts = str(identity.get("restarts", "")), metadata.get("restarts", "")
         return (old_restarts.isascii() and old_restarts.isdecimal()
@@ -679,17 +738,25 @@ class _ProjectTaskActions:
             return {**self.blocked("scheduler_reconciliation_workdir_mismatch"), "execution": execution}
         expected_owner = historical_job.get("owner") or (record.get("scheduler_identity") or {}).get("owner") or owner
         accounting = {}
+        accounting_times = {}
         requeue_candidates = {}
         accounting_identity_conflicts = set()
+        accounting_current_conflicts = set()
         conflicting_jobs = []
+        account_value_count = len(account_columns.split(",")) - 1 if account_columns else None
         for job, rows in accounting_rows.items():
             matched = {}
             descendants = {}
             expected_time = self.submit_time(record, job)
             for row in rows:
+                if account_value_count is not None and len(row) != account_value_count:
+                    continue
                 metadata = scheduler_accounting_metadata(account_columns, row)
                 if "_" in job:
-                    metadata["array_job_id"], metadata["array_task_id"] = job.split("_", 1)
+                    array_job, index = job.split("_", 1)
+                    if (metadata.setdefault("array_job_id", array_job) != array_job
+                            or metadata.setdefault("array_task_id", index) != index):
+                        continue
                 if "+" in job:
                     het_job, offset = job.split("+", 1)
                     if (metadata.setdefault("het_job_id", het_job) != het_job
@@ -697,15 +764,15 @@ class _ProjectTaskActions:
                         continue
                 if not expected_owner or row[2:4] != [expected_owner, scheduler_workdir]:
                     continue
-                if (expected_time and row[4:5] != [expected_time]
-                        and len(row) >= 5 and row[4] > expected_time
+                if (expected_time and len(row) >= 5 and row[4] >= expected_time
+                        and SLURM_SUBMIT_TIME.fullmatch(row[4])
                         and self.verified_requeue(record, job, metadata)
                         and self.scheduler_identity_matches(
                             record, job, {k: v for k, v in metadata.items() if k != "sluid"},
                         )):
                     descendants[tuple(row)] = metadata
                 elif ((not expected_time or row[4:5] == [expected_time])
-                      and self.scheduler_identity_matches(record, job, metadata)):
+                      and self.scheduler_identity_matches(record, job, metadata, require_accounting_identity=True)):
                     matched[tuple(row)] = metadata
             if descendants:
                 newest = max(int(value["restarts"]) for value in descendants.values())
@@ -718,11 +785,15 @@ class _ProjectTaskActions:
                 row, metadata = next(iter(matched.items()))
                 if descendants:
                     requeue_candidates[job] = row[4]
+                if len(row) >= 5 and SLURM_SUBMIT_TIME.fullmatch(row[4]):
+                    accounting_times[job] = row[4]
                 accounting[job] = {"state": row[0], "exit_code": row[1], **(
                     metadata if account_columns else {}
                 )}
             else:
                 accounting_identity_conflicts.add(job)
+                if expected_time and any(row[4:5] == [expected_time] for row in rows):
+                    accounting_current_conflicts.add(job)
         if conflicting_jobs:
             return {
                 **self.blocked("scheduler_reconciliation_ambiguous_accounting"),
@@ -747,7 +818,7 @@ class _ProjectTaskActions:
             if expected_time and expected_time != submit_time:
                 replaced_active_jobs.add(job)
                 continue
-            if not self.scheduler_identity_matches(record, job, metadata):
+            if job in accounting_current_conflicts or not self.scheduler_identity_matches(record, job, metadata):
                 replaced_active_jobs.add(job)
                 continue
             if not indexed_jobs and array_index is not None and not job.endswith(f"_{array_index}"):
@@ -761,12 +832,21 @@ class _ProjectTaskActions:
             accounting.pop(job, None)
         queue_unavailable = "QUEUE_UNAVAILABLE" in str(execution.get("stdout") or "").splitlines()
         accounting_unavailable = "ACCOUNTING_UNAVAILABLE" in str(execution.get("stdout") or "").splitlines()
+        active_jobs = set(matches)
+        terminal_jobs = {
+            job for job, row in accounting.items() if not queue_unavailable
+            and job not in active_jobs and _scheduler_terminal_stage(row.get("state"))
+        }
         if not indexed_jobs and len(set(matches)) > 1:
             return {**self.blocked("scheduler_reconciliation_ambiguous_jobs"),
                     "matching_active_job_ids": matches, "submission_uncertain": True}
         if not indexed_jobs and not record.get("submission_uncertain"):
             return {**self.blocked("no_pending_submission_to_reconcile"),
                     "matching_active_job_ids": matches}
+        if not indexed_jobs and matches:
+            return {**self.blocked("scheduler_reconciliation_exact_job_evidence_required"),
+                    "matching_active_job_ids": matches, "submission_uncertain": True,
+                    "next_action": "reconcile", "identity_evidence_required": ["scheduler_receipt_or_submit_lock"]}
         if indexed_jobs and not record.get("job_ids") and not (matches or accounting):
             return {**self.blocked("scheduler_reconciliation_identity_unconfirmed"), "job_id": indexed_jobs[0],
                     "submission_uncertain": True, "next_action": "reconcile"}
@@ -778,7 +858,8 @@ class _ProjectTaskActions:
             "accounting": accounting,
             "allocation_conflict_job_ids": sorted(replaced_active_jobs | accounting_identity_conflicts),
             "verified_requeue_submit_times": {
-                job: stamp for job, stamp in requeue_candidates.items() if job not in replaced_active_jobs
+                job: stamp for job, stamp in requeue_candidates.items()
+                if not queue_unavailable and job not in replaced_active_jobs
             },
             **({"next_action": "reconcile", "identity_evidence_required": [
                 "submit_time", "cluster", "original_sluid",
@@ -786,31 +867,36 @@ class _ProjectTaskActions:
             "queue_unavailable": queue_unavailable,
             "accounting_unavailable": accounting_unavailable,
             "released_unsent_actions": released,
-            "scheduler_terminal_confirmed": bool(indexed_jobs) and not matches
-            and not queue_unavailable
-            and all(
-                accounting.get(job, {}).get("state", "").split(" ", 1)[0]
-                in {
-                    "COMPLETED",
-                    "FAILED",
-                    "CANCELLED",
-                    "TIMEOUT",
-                    "NODE_FAIL",
-                    "OUT_OF_MEMORY",
-                    "PREEMPTED",
-                    "BOOT_FAIL",
-                    "DEADLINE",
-                }
-                for job in indexed_jobs
-            ),
+            "scheduler_terminal_confirmed": bool(indexed_jobs) and terminal_jobs.issuperset(indexed_jobs),
             "retry_permitted": False,
             "submission_uncertain": not bool(matches or accounting or (
                 record.get("job_ids") and not record.get("submission_uncertain")
             )),
         }
         if matches or accounting:
+            identity = record.get("scheduler_identity") or historical_job
+            identity_job = str(identity.get("job_id"))
+            if identity_job in accounting and not queue_unavailable:
+                verified_times = result["verified_requeue_submit_times"]
+                stamp = accounting_times.get(identity_job)
+                metadata = {k: v for k, v in accounting[identity_job].items() if k not in {"state", "exit_code"}}
+                if identity_job in verified_times:
+                    result["scheduler_identity"] = {
+                        **{k: v for k, v in identity.items() if k not in {"allocation_epoch", "identity_observed_at"}},
+                        **metadata,
+                        "submit_time": verified_times[identity_job],
+                        "requeue_verified": True,
+                    }
+                elif stamp and stamp == self.submit_time(record, identity_job):
+                    enriched = {**identity, **{k: v for k, v in metadata.items() if not identity.get(k)}}
+                    if enriched != identity:
+                        result["scheduler_identity"] = enriched
             repaired = {}
-            observed_jobs = set(matches) | set(accounting)
+            observed_jobs = active_jobs | accounting.keys()
+            current_record = (
+                {**record, "scheduler_identity": result["scheduler_identity"]}
+                if "scheduler_identity" in result else record
+            )
             for (job, action), (marker, before) in reservations.items():
                 if job not in observed_jobs or before.get("status") == "pre_dispatch":
                     continue
@@ -821,7 +907,13 @@ class _ProjectTaskActions:
                     settings = receipt.get("settings")
                     if not isinstance(settings, dict) or not settings:
                         continue
-                    observed = observed_settings.get(job, {}) if job in matches else {}
+                    observed = (
+                        observed_settings.get(job, {})
+                        if job in matches and job not in requeue_candidates and (
+                            not receipt.get("allocation")
+                            or receipt["allocation"] == self.action_allocation(current_record, job)
+                        ) else {}
+                    )
                     receipt["observed_settings"] = observed
                     receipt["settings_confirmed"] = (
                         all(str(value) == observed[key] for key, value in settings.items())
@@ -833,20 +925,20 @@ class _ProjectTaskActions:
             _record_outcome(arguments, "reconcile", record, result)
             if result["persistence_status"] == "saved":
                 for key, receipt in repaired.items():
-                    if key.startswith("adjust_queue:") and (
+                    action, job = key.split(":", 1)
+                    if (
                         receipt.get("scheduler_request_sent") is False
+                        or job in terminal_jobs
                         or (
-                            receipt.get("scheduler_request_sent") is True
+                            action == "adjust_queue" and receipt.get("scheduler_request_sent") is True
                             and receipt.get("settings_confirmed") is True
                         )
-                        or result["scheduler_terminal_confirmed"]
                     ):
                         try:
-                            job = receipt["job_id"]
-                            _release_action(directory / f"adjust_queue-{job}.reservation", job,
-                                            "adjust_queue", receipt["run_id"])
+                            _release_action(directory / f"{action}-{job}.reservation", job,
+                                            action, receipt["run_id"])
                         except OSError:
-                            result.setdefault("warnings", []).append("adjustment_reservation_release_failed")
+                            result.setdefault("warnings", []).append("scheduler_action_reservation_release_failed")
         return result
 
     def cancel(self, arguments: dict[str, Any]) -> Any:
@@ -862,7 +954,7 @@ class _ProjectTaskActions:
                     or not isinstance(task["task_id"], str)
                     or not task["task_id"]
                     or not isinstance(task["job_id"], str)
-                    or not re.fullmatch(r"\d+(?:_\d+)?", task["job_id"])
+                    or not SLURM_ALLOCATION_ID.fullmatch(task["job_id"])
                 ):
                     return self.blocked("exact_task_and_job_identity_required")
                 identities.append((task["task_id"], task["job_id"]))
@@ -890,8 +982,12 @@ class _ProjectTaskActions:
             return self.missing_task(arguments, action="cancel")
         jobs = record.get("job_ids") or []
         requested = str(arguments.get("job_id") or (jobs[0] if len(jobs) == 1 else ""))
-        if requested not in jobs or not re.fullmatch(r"\d+(?:_\d+)?", requested):
+        if requested not in jobs or not SLURM_ALLOCATION_ID.fullmatch(requested):
             return self.blocked("indexed_job_id_required")
+        heterogeneous = "+" in requested
+        if heterogeneous and (int(requested.split("+", 1)[1]) == 0 or arguments.get("only_pending") is True):
+            return {**self.blocked("heterogeneous_component_cancel_requires_nonzero_started_component"),
+                    "job_id": requested, "scheduler_request_sent": False}
         workdir = str(arguments.get("remote_workdir") or "")
         remote_root = str((record.get("context") or {}).get("remote_root") or "")
         if arguments.get("remote_root") != remote_root:
@@ -907,6 +1003,7 @@ class _ProjectTaskActions:
         command = "\n".join(
             [
                 "set -euo pipefail",
+                "export LC_ALL=C",
                 "unset SLURM_CLUSTERS",
                 *self.historical_owner_guard(record),
                 f"root=$(readlink -f -- {quote_linux(remote_root)})",
@@ -915,11 +1012,21 @@ class _ProjectTaskActions:
                 f"scheduler_path=$(readlink -f -- {quote_linux(scheduler_workdir)})",
                 'case "$scheduler_path" in "$root"/*) ;; *) exit 64;; esac',
                 f"job={quote_linux(requested)}",
-                f'actual=$(squeue --noheader --array --jobs="$job" --format="{queue_format}")',
+                f'actual=$(squeue --local --noheader --array --jobs="$job" --format="{queue_format}")',
                 f'test "$actual" = {exact_match} || {{ echo JOB_OWNER_OR_WORKDIR_MISMATCH >&2; exit 65; }}',
+                *self.scheduler_action_identity_guard(record, requested),
+                *self.cancellation_scope_guard(requested),
                 *(
                     [
-                        'state=$(squeue --noheader --array --jobs="$job" --format="%T")',
+                        'if ! state=$(squeue --local --noheader --jobs="$job" --format="%T") '
+                        '|| [[ "$state" != RUNNING && "$state" != SUSPENDED ]]; then',
+                        '  echo HETEROGENEOUS_COMPONENT_NOT_STARTED >&2; exit 65; fi',
+                    ]
+                    if heterogeneous else []
+                ),
+                *(
+                    [
+                        'state=$(squeue --local --noheader --array --jobs="$job" --format="%T")',
                         'if test "$state" != PENDING; then printf "SKIPPED_NOT_PENDING\\n"; exit 0; fi',
                         'scancel --state=PENDING --user="$(id -un)" -- "$job"',
                     ]
@@ -998,7 +1105,8 @@ class _ProjectTaskActions:
                     "command": "cancel_own_job",
                     "job_id": requested,
                 }
-            reservation = _reserve_action(arguments, requested, "cancel", run_id)
+            allocation = self.action_allocation(record, requested)
+            reservation = _reserve_action(arguments, requested, "cancel", run_id, allocation=allocation)
             if reservation is None:
                 return self._pending_action(requested)
             try:
@@ -1042,6 +1150,13 @@ class _ProjectTaskActions:
                 stderr = str(execution.get("stderr") or "")
                 if "HISTORICAL_JOB_OWNER_MISMATCH" in stderr:
                     result["blockers"] = ["historical_job_owner_mismatch"]
+                elif "SCHEDULER_ALLOCATION_UNCONFIRMED" in stderr:
+                    result["blockers"] = ["scheduler_allocation_unconfirmed"]
+                    result["next_action"] = "reconcile"
+                elif "HETEROGENEOUS_COMPONENT_NOT_STARTED" in stderr:
+                    result["blockers"] = ["heterogeneous_component_cancel_requires_nonzero_started_component"]
+                elif "FEDERATED_CANCEL_SCOPE_UNVERIFIED" in stderr:
+                    result["blockers"] = ["federated_cancel_scope_unverified"]
                 elif "JOB_OWNER_OR_WORKDIR_MISMATCH" in stderr:
                     result["blockers"] = ["job_identity_mismatch"]
             skipped = result["status"] == "skipped" or bool(result.get("blockers"))
@@ -1051,6 +1166,8 @@ class _ProjectTaskActions:
                           True if result["status"] == "cancel_requested" else None)
             if result["scheduler_accepted"] is None:
                 result.update(status="cancel_unconfirmed", side_effects_executed=None)
+            if allocation:
+                result["allocation"] = allocation
             _retain_action_receipt(reservation, result)
             if project_lease:
                 result["execution_record"] = record_scheduler_outcome(record_project_execution,
@@ -1086,7 +1203,7 @@ class _ProjectTaskActions:
             return self.blocked("indexed_remote_task_scope_required")
         jobs = record.get("job_ids") or []
         job_id = str(arguments.get("job_id") or (jobs[0] if len(jobs) == 1 else ""))
-        if job_id not in jobs or not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job_id):
+        if job_id not in jobs or not SLURM_ALLOCATION_ID.fullmatch(job_id):
             return self.blocked("indexed_job_id_required")
 
         priority = arguments.get("priority")
@@ -1134,6 +1251,7 @@ class _ProjectTaskActions:
         command = "\n".join(
             [
                 "set -euo pipefail",
+                "export LC_ALL=C",
                 "unset SLURM_CLUSTERS",
                 *self.historical_owner_guard(record),
                 f"root=$(readlink -f -- {quote_linux(remote_root)})",
@@ -1142,9 +1260,10 @@ class _ProjectTaskActions:
                 f"scheduler_path=$(readlink -f -- {quote_linux(scheduler_workdir)})",
                 'case "$scheduler_path" in "$root"/*) ;; *) exit 64;; esac',
                 f"job={quote_linux(job_id)}",
-                f'actual=$(squeue --noheader --array --jobs="$job" --format="{queue_format}")',
+                f'actual=$(squeue --local --noheader --array --jobs="$job" --format="{queue_format}")',
                 f'test "$actual" = {exact_match} || '
                 '{ echo JOB_NOT_PENDING_OR_IDENTITY_MISMATCH >&2; exit 65; }',
+                *self.scheduler_action_identity_guard(record, job_id),
                 update,
             ]
         )
@@ -1167,9 +1286,10 @@ class _ProjectTaskActions:
         if (directory / f"adjust_queue-{job_id}.reservation").exists():
             return self._pending_action(job_id)
         run_id = operation["run_id"]
+        allocation = self.action_allocation(record, job_id)
         with project_authorization_scope(arguments.get("project_root")):
             reservation = _reserve_action(
-                arguments, job_id, "adjust_queue", run_id, settings=settings,
+                arguments, job_id, "adjust_queue", run_id, settings=settings, allocation=allocation,
             )
             if reservation is None:
                 return self._pending_action(job_id)
@@ -1188,6 +1308,10 @@ class _ProjectTaskActions:
                     started = self.blocked("task_context_changed_during_operation")
                 elif (
                     previous.get("job_id") == job_id and previous.get("settings") == settings
+                    and (
+                        not (record.get("scheduler_identity") or {}).get("requeue_verified")
+                        or previous.get("allocation") == allocation
+                    )
                     and (previous.get("settings_confirmed") is True or (
                         previous.get("scheduler_accepted") is True
                         and (previous.get("execution_record") or {}).get("status") == "ok"
@@ -1221,18 +1345,22 @@ class _ProjectTaskActions:
             updated = execution.get("status") == "completed"
             identity_rejected = "JOB_NOT_PENDING_OR_IDENTITY_MISMATCH" in str(execution.get("stderr") or "")
             owner_rejected = "HISTORICAL_JOB_OWNER_MISMATCH" in str(execution.get("stderr") or "")
-            unsent = not updated and (identity_rejected or owner_rejected)
+            allocation_rejected = "SCHEDULER_ALLOCATION_UNCONFIRMED" in str(execution.get("stderr") or "")
+            unsent = not updated and (identity_rejected or owner_rejected or allocation_rejected)
             result = {
                 **result,
                 "status": "queue_update_accepted" if updated else "blocked" if unsent else "queue_update_unconfirmed",
                 "execution": execution,
                 "run_id": run_id,
+                **({"allocation": allocation} if allocation else {}),
                 "side_effects_executed": True if updated else False if unsent else None,
                 "scheduler_request_sent": True if updated else False if unsent else None,
                 "scheduler_accepted": True if updated else False if unsent else None,
                 "scheduler_terminal_confirmed": False,
             }
-            if unsent:
+            if unsent and allocation_rejected:
+                result.update(blockers=["scheduler_allocation_unconfirmed"], next_action="reconcile")
+            elif unsent:
                 result["blockers"] = ["historical_job_owner_mismatch" if owner_rejected else "job_not_pending_or_identity_mismatch"]
             _retain_action_receipt(reservation, result)
             execution_record = record_scheduler_outcome(record_project_execution,
@@ -1259,6 +1387,11 @@ class _ProjectTaskActions:
             arguments.get("recovery_mode") != "final_geometry" or source.get("engine") != "vasp"
         ):
             return self.blocked("incar_overrides_require_vasp_final_geometry")
+        if "selective_dynamics_policy" in arguments and (
+            arguments.get("recovery_mode") != "final_geometry" or source.get("engine") != "vasp"
+            or "incar_overrides" not in arguments
+        ):
+            return self.blocked("vaspkit_recovery_requires_vasp_final_geometry_and_relaxation_overrides")
         from chem_compute_ops.project_layout import recovery_paths
 
         paths = recovery_paths(source, arguments)

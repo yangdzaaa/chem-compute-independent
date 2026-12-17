@@ -327,6 +327,37 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `estimator=mbar` 使用各样本实际 CV 构建谐和偏置的约化能量，再将无偏权重归入指定 PMF 网格。要求同一温度、相同 CV 单位、共同的无偏 Hamiltonian 及连通采样支持。周期 CV 使用最短周期距离。检查 `weight_ess` 和时间序列诊断，权重 ESS 只衡量权重集中程度。该入口使用提供的样本，样本去相关与块长依据仍需独立提供。单次求解约化能量矩阵上限为 200 万项。`overlap_only` 可定位直方图缺口。MBAR 另报告 `state_overlap`，包括采样态重叠矩阵的谱隙及相邻窗双向重叠的几何均值，周期体系最后一项对应跨缝相邻窗。若谱隙在数值精度内为零，即使样本落入同一箱也拒绝报告 PMF。核对报错中重叠最弱的窗及其偏置强度，补充过渡区采样后重试。`contrast_bootstrap` 适用于 WHAM。以下两状态例的样本离箱中心 15°，MBAR 使用实际样本位置。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/latest/mbar.html)
 
+`md_analysis_free_energy` 用独立 alchemical 工作值估计 `fep_forward`、`fep_reverse` 或 `bar`，用 `ti` 对显式 lambda 平均导数做梯形积分。能量单位为 kJ/mol，温度给出 beta。BAR 同时返回 FEP 交叉值。`blocks` 只产生描述性 t 区间，区间独立和双向重叠仍须检查。`method=mbar` 需传完整 reduced potentials，最后一行是无偏目标态，`sample_counts` 对应前 K 行的列数。所有结果 `scientific_qualification_passed=false`，不能据此替代平衡、去相关或力场一致性审查。
+
+```json mcp=md_analysis_free_energy case=bar_bidirectional
+{
+  "method": "bar",
+  "temperature_k": 300,
+  "forward_delta_u_kj_mol": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+  "reverse_delta_u_kj_mol": [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+  "blocks": 4
+}
+```
+
+`md_analysis_transport_properties` 接收单位明确的时间序列。Green-Kubo 的黏度输入应为 bar 应力分量，电导输入应为 e·nm/ps 电流分量，使用 `volume_nm3` 和 `temperature_k`。Einstein-Helfand 使用对应通量的累计积分并在显式 `fit_start_ps`、`fit_end_ps` 上给出斜率。`max_lag` 和 `blocks` 控制相关函数与块诊断。输出是描述性积分或斜率，须检查平台、块长、系综、体积和单位后再使用。
+
+正向功按 A→B、反向功按 B→A 输入，输出统一为 A→B。反向 FEP 可单独传反向样本。BAR 按两方向样本数比修正。TI 的窗口均值不能当作独立时间块，请去掉 `blocks`。PyMBAR 的各行必须使用同一温度，以 RT 将约化自由能和误差换算为 kJ/mol。按实际运行环境查 PyMBAR 及外部拓扑工具，保留样本计数和输入来源。
+
+Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 xy/xz/yz，或按 xx/yy/zz/xy/xz/yz 排列的应力，黏度只取剪切项。电导率输入一个或三个方向的总电流 Σqᵢvᵢ，先还原任何已除体积的电流密度。每块至少 16 帧且能覆盖相同的积分区间，否则延长采样或缩短 `max_lag`。以下构造数据只核对单位。
+
+```json mcp=md_analysis_transport_properties case=green_kubo_viscosity
+{
+  "method": "green_kubo",
+  "property": "viscosity",
+  "temperature_k": 300,
+  "volume_nm3": 8,
+  "observable_unit": "bar",
+  "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  "observable": [[-1], [-1], [-1], [-1], [-1], [-1], [-1], [-1], [1], [1], [1], [1], [1], [1], [1], [1]],
+  "max_lag": 1
+}
+```
+
 ```json mcp=md_analysis_bias case=periodic_mbar
 {
   "edges": [-180, -90, 0, 90, 180],
@@ -486,6 +517,48 @@ OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个�
 ## Recover trajectories and hand off labels
 
 Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
+
+Use `format="qe_pw_output"` for a closed PWscf stdout from a single run within the 16 MiB and 4096-configuration replay limits. Split concatenated restarts. The ASE reader converts Ry and Ry/bohr, and changes the native stress to tensile-positive eV/Å³. The step key is a printed-configuration ordinal mapped by `first_native_step`, `step_interval` and `step_offset`. Supply `timestep_fs` or `time_path` only if you can establish the save grid. Dynamics footer temperature and kinetic energy stay unavailable because their positions in stdout do not identify the matching electronic geometry. For `vc-md`, each evaluated position card needs its own cell. A label requires an aligned explicit-cell `calculation='scf'` input and a converged single-point output. Choose `potential_ev` with fixed occupations or `electronic_free_energy_ev` when stdout reports the smearing contribution. Use a QE-specific energy reference. Without either basis, the printed value remains in `qe_total_energy_ev` for inspection. [Quantum ESPRESSO INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
+
+```json mcp=md_analysis_aimd case=pwscf-replay
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "ingest", "store_path": "qe.db",
+    "segments": [{
+      "format": "qe_pw_output", "path": "md.pwo", "input_path": "md.pwi",
+      "expected_last_step": 1, "timestep_fs": 1, "trajectory_id": "qe-test",
+      "method_ref": "qe-pbe", "source_kind": "synthetic"
+    }]
+  }
+}
+```
+
+In CP2K segments `input_path` records the literal input's run type, ensemble and explicit timestep. Compare the timestep to the ingest declaration and the run type to available native log or energy evidence. Input files that use preprocessing report unresolved metadata. Supply a resolved input copy for crosschecks. CP2K input metadata alone does not establish convergence or validate same-element atom permutations.
+
+For constrained or biased dynamics, `bias_evidence` joins a project-local, SHA-256-pinned CSV to observed AIMD steps and times. Each method uses `step,time_fs,cv` followed by its declared columns. Use comparable, uniform production observations with no gaps or rejected SCF. The optional distance CV crosscheck uses the listed zero-based atom pair and minimum-image geometry. Supply engine version, signed multiplier convention and the metric derivation in the method evidence referenced by `method_ref`.
+
+- Blue Moon uses `lambda,metric_weight,metric_correction`. Provide the positive inverse-square-root metric weight and the already derived additive correction in energy per declared CV unit. The response gives the weighted mean of signed multiplier plus correction at one fixed target and the weight ESS. It does not integrate a PMF or estimate decorrelation. [Sprik and Ciccotti, 1998](https://doi.org/10.1063/1.477419)
+- Umbrella uses `bias`. It checks the declared harmonic bias including periodic CV wrapping when applicable. Collect `wham_window` across windows with matching temperature, CV units, period and Hamiltonian, then call `md_analysis_bias` to check overlap and calculate PMF.
+- Well-tempered metadynamics uses `bias,offset_ct`. Supply independently recorded, time-aligned V and c(t). Pass the returned `metadynamics` object to `md_analysis_bias`. Check weight concentration and independent sampling there. [PLUMED REWEIGHT_METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_e_w_e_i_g_h_t__m_e_t_a_d.html)
+
+```json mcp=md_analysis_aimd case=blue-moon-evidence
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "bias_evidence", "store_path": "constraint.db",
+    "observation_path": "constraint.csv",
+    "observation_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "options": {
+      "cv_unit": "angstrom", "temperature_k": 300, "energy_unit": "kJ/mol",
+      "method_ref": "constraint-gradient-convention", "distance_atoms": [0, 1],
+      "method": {"kind": "blue_moon", "target": 1, "target_tolerance": 0.001, "multiplier_to_gradient_sign": -1}
+    }
+  }
+}
+```
+
+On a mismatch check the hash, physical time origin, CV and SCF evidence. Correct the source mapping and pin the new evidence before retrying. These checks audit normalized terms. The original constraint or bias artifacts still establish how those terms were produced.
 
 With `pause_on_companion_conflict=true`, an open segment also stops before duplicate companion steps or conflicting energy, stress, force, atom-order or cell-volume evidence. Check the companion path and native step in `pending_tail`. Correct the uncommitted record before resupplying the segment. The parser starts at the complete-frame watermark when the committed prefixes can be verified. A change without a verifiable prefix replays the affected segment and checks all prior complete frames. A change to already committed evidence requires the corresponding sealed suffix replacement or a separately rebuilt store. Use the same save cadence for CP2K cell and position files. [CP2K 2025.1 CELL](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/CELL.html)
 
@@ -796,7 +869,23 @@ Use caller-supplied `force_disagreement` to rank retry steps by eV/Å scores com
 }
 ```
 
-Use `pair_event` with two zero-based atom indices, entry and exit distance thresholds, and a time window in fs. Crossings and context stay inside contiguous observed blocks. Review the bracket steps and the integer lattice image added to the second atom. This is a geometric event filter for rare-frame selection. Kinetic or mechanistic interpretation requires separate evidence.
+Use `pair_event` with two zero-based atom indices, entry and exit distance thresholds, and a time window in fs. Crossings and context stay inside contiguous observed blocks. To reject short excursions, set `persistence_frames` and optionally `persistence_fs`. Check the first threshold crossing, its periodic image and the confirming observation. Use the resulting contact changes as geometric candidates. Electronic bond assignments and kinetic interpretation require separate evidence.
+
+```json mcp=md_analysis_aimd case=persistent-contact-change
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "events.db", "event_page": {"limit": 2},
+    "options": {
+      "pair_event": {
+        "atoms": [0, 1], "enter_angstrom": 0.7, "leave_angstrom": 1.1,
+        "persistence_frames": 2, "persistence_fs": 1,
+        "before_fs": 2, "after_fs": 1
+      }
+    }
+  }
+}
+```
 
 ```json mcp=md_analysis_aimd case=pair-neighborhood
 {

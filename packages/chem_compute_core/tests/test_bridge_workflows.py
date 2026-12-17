@@ -2544,3 +2544,24 @@ def test_spatial_joint_covariance_requires_paired_replica_fluxes():
     assert report([1.0, 2.0, 3.0], missing_replica=True) == {
         "status": "requires_paired_replica_fluxes"
     }
+
+
+def test_spatial_selectivity_covariance_uses_product_row_jacobian():
+    import numpy as np
+    from chem_compute_campaign.bridge_spatial import _selectivity_covariance
+
+    selection = {
+        "values": {"P": 0.25, "Q": 0.75},
+        "denominator_per_site_s": 4.0,
+    }
+    covariance = [[4.0, 0.0], [0.0, 4.0]]
+    report = _selectivity_covariance(
+        selection,
+        [{"status": "bounded"}] * 2,
+        covariance,
+        covariance,
+    )
+    expected = [[0.15625, -0.15625], [-0.15625, 0.15625]]
+    assert report["status"] == "first_order_at_mean_product_flux"
+    np.testing.assert_allclose(report["conditional_simulation_covariance"], expected)
+    np.testing.assert_allclose(report["parameter_covariance"], expected)

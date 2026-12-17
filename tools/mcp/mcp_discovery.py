@@ -362,10 +362,12 @@ class _CatalogIndex:
     descriptions: dict[str, str]
     available: tuple[str, ...]
     description_versions: dict[str, str]
+    definition_versions: dict[str, str]
     from_disk: bool
 
     @classmethod
-    def read(cls, descriptions: dict[str, str], *, from_disk: bool):
+    def read(cls, rows: dict, *, from_disk: bool):
+        descriptions = {name: row[0] for name, row in rows.items()}
         return cls(
             descriptions,
             tuple(descriptions),
@@ -373,6 +375,7 @@ class _CatalogIndex:
                 name: hashlib.sha256(description.encode()).hexdigest()
                 for name, description in descriptions.items()
             },
+            {name: row[1] for name, row in rows.items()},
             from_disk,
         )
 
@@ -387,7 +390,7 @@ def _catalog_index(
     directory: Path | None,
     generation: int,
 ) -> _CatalogIndex:
-    # This record holds descriptions for keyword search. Handlers and schemas are loaded on demand.
+    # The index pins definition changes without expanding or storing complete schemas.
     slot = _schema_slot(directory, server, "", mode, "catalog-index", scope) if directory else None
     saved = _read_schemas(*slot) if slot and not generation else None
     if saved is not None:
@@ -396,11 +399,27 @@ def _catalog_index(
             if (
                 isinstance(rows, dict)
                 and tuple(rows) == saved.available
-                and all(isinstance(description, str) for description in rows.values())
+                and all(
+                    isinstance(row, list)
+                    and len(row) == 2
+                    and isinstance(row[0], str)
+                    and isinstance(row[1], str)
+                    and _VERSION.fullmatch(row[1])
+                    for row in rows.values()
+                )
             ):
                 return _CatalogIndex.read(rows, from_disk=True)
     tools = _mcp_discovery_catalog(server, catalog, loader)
-    rows = {name: tools[name].description for name in sorted(tools)}
+    rows = {}
+    for name, tool in sorted(tools.items()):
+        definition = [
+            tool.description,
+            tool.input_schema,
+            tool.output_schema,
+            tool.annotations,
+            tool.examples,
+        ]
+        rows[name] = [tool.description, _digest(definition)]
     if slot:
         encoded = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
         _save_schemas(*slot, _NamedTool(server, tuple(rows), encoded, _digest(rows)))
@@ -692,7 +711,8 @@ def _named_selection(
             execution_mode=mode.value,
             **({"tool": suggestions[0], "detail": "full"} if suggestions else {"detail": "index"}),
         )
-        if len(selected) + len(missing) > 1 and selected:
+        return_partial = bool(selected) and arguments.get("allow_partial") is True
+        if selected and not return_partial:
             remaining = {}
             for selected_server, name in selected:
                 remaining.setdefault(selected_server, []).append(name)
@@ -736,8 +756,30 @@ def _named_selection(
             correction_call = {
                 "correction_call": dict(tool="chem_compute_list_tools", arguments=retry)
             }
+        partial_rows = (
+            _project_tools(
+                ((route, item) for (route, _), item in selected.items()),
+                known,
+                invalidated,
+                include_route=grouped,
+                unchanged=False,
+                refresh=refresh,
+            )
+            if return_partial
+            else ({"invalidated_tools": invalidated} if invalidated else {})
+        )
         return dict(
             result,
+            status="partial" if return_partial else "error",
+            **(
+                (
+                    {"server": "multiple", "requested_server": None}
+                    if grouped
+                    else {"call_with": _call_with(result["server"]), "stage": stage}
+                )
+                if return_partial
+                else {}
+            ),
             available_tool_count=sum(map(len, available_by_server.values())),
             error=canonical_mcp_error(
                 code="unknown_tool",
@@ -745,7 +787,7 @@ def _named_selection(
                 details={**first, "missing_tools": missing},
             ),
             next_call=follow_up,
-            **({"invalidated_tools": invalidated} if invalidated else {}),
+            **partial_rows,
             **({"unavailable_servers": unavailable} if unavailable else {}),
             **correction_call,
         )
@@ -976,7 +1018,15 @@ def _catalog_search(
                 detail,
                 unavailable,
                 [
-                    [server, name, catalogs[server].description_versions[name]]
+                    [
+                        server,
+                        name,
+                        (
+                            catalogs[server].description_versions
+                            if detail == "index"
+                            else catalogs[server].definition_versions
+                        )[name],
+                    ]
                     for server, name in matches
                 ],
             ]
