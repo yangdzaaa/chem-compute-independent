@@ -9,7 +9,7 @@ from itertools import product
 from typing import Annotated, Literal
 
 from ase.formula import Formula
-from pydantic import Field, model_serializer
+from pydantic import Field, model_serializer, model_validator
 
 from .kinetic_conditions import PotentialResponse, potential_response
 from .kinetic_handoff import Input, Name
@@ -184,6 +184,19 @@ class Chemistry(Input):
     reservoirs: dict[Name, Composition]
 
 
+class InventorySpec(Input):
+    initial_amount: float = Field(ge=0)
+    capacity: Positive | None = None
+    refill_rate_per_s: float = Field(ge=0, default=0.0)
+    source: Name
+
+    @model_validator(mode="after")
+    def validate_capacity(self):
+        if self.capacity is not None and self.initial_amount > self.capacity:
+            raise ValueError("lattice_inventory_initial_exceeds_capacity")
+        return self
+
+
 class Model(Input):
     contract_version: Literal[INPUT_VERSION] = INPUT_VERSION
     lattice: Annotated[ExplicitLattice | PeriodicLattice, Field(discriminator="mode")]
@@ -192,6 +205,7 @@ class Model(Input):
     network: NetworkBinding | None = None
     thermodynamics: Thermodynamics | None = None
     chemistry: Chemistry | None = None
+    inventory: dict[Name, InventorySpec] = Field(default_factory=dict)
     tof_site_types: list[Name] | None = None
     seeds: list[Seed] = Field(min_length=1, max_length=128)
     equilibration_s: Seconds
