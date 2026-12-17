@@ -33,9 +33,19 @@ class RelaxationSettings(MlpInput):
     geometry: MlpGeometry
     electronic_state: MlpElectronicState | None = None
     fixed_indices: tuple[AtomIndex, ...] = Field(default=(), max_length=127)
+    cell_mode: Literal["fixed", "variable"] = "fixed"
     steps: Annotated[int, Field(strict=True, ge=0, le=50)]
     fmax_ev_per_angstrom: Annotated[FiniteFloat, Field(gt=0, le=1)]
     max_step_angstrom: Annotated[FiniteFloat, Field(gt=0, le=0.2)]
+    stress_fmax_ev_per_angstrom3: Annotated[FiniteFloat, Field(gt=0, le=5)] | None = None
+
+    @model_validator(mode="after")
+    def _cell_mode_requires_stress_threshold(self):
+        if self.cell_mode == "variable" and self.stress_fmax_ev_per_angstrom3 is None:
+            raise MlpError("variable_cell_requires_stress_threshold")
+        if self.cell_mode == "fixed" and self.stress_fmax_ev_per_angstrom3 is not None:
+            raise MlpError("fixed_cell_disallows_stress_threshold")
+        return self
 
 
 def relax_mlp_geometry(settings, artifact, model_sha256):
@@ -57,40 +67,94 @@ def relax_mlp_geometry(settings, artifact, model_sha256):
         payload = PotentialArtifact.model_validate(artifact)
         if spec.electronic_state != payload.electronic_state:
             raise MlpError("relaxation_electronic_state_mismatch")
+        if spec.cell_mode == "variable":
+            if not payload.stress_trained:
+                raise MlpError("variable_cell_model_not_stress_trained")
+            if not all(spec.geometry.pbc):
+                raise MlpError("variable_cell_requires_fully_periodic_geometry")
+            if spec.fixed_indices:
+                raise MlpError("variable_cell_disallows_fixed_atoms")
+            volume_per_atom = atoms.get_volume() / n
+            low, high = payload.volume_per_atom_angstrom3
+            if not low <= volume_per_atom <= high:
+                raise MlpError("volume_outside_training_domain", volume_per_atom)
         atoms.calc = load_mlp_calculator(payload, model_sha256)
         if spec.fixed_indices:
             atoms.set_constraint(FixAtoms(indices=spec.fixed_indices))
 
+        if spec.cell_mode == "variable":
+            from ase.filters import FrechetCellFilter
+
+            target = FrechetCellFilter(atoms)
+        else:
+            target = atoms
+
         def snapshot(step):
             active = atoms.get_forces()
-            return {
+            result = {
                 "step": step,
+                "cell_mode": spec.cell_mode,
+                "stress_fmax_ev_per_angstrom3": spec.stress_fmax_ev_per_angstrom3,
                 "geometry": MlpGeometry.from_ase(atoms).model_dump(mode="json"),
                 "geometry_sha256": geometry_key(atoms),
                 "energy_ev": float(atoms.get_potential_energy()),
                 "raw_forces_ev_per_angstrom": atoms.get_forces(apply_constraint=False).tolist(),
                 "active_fmax_ev_per_angstrom": float(np.linalg.norm(active, axis=1).max()),
             }
+            if spec.cell_mode == "variable":
+                stress = atoms.get_stress(voigt=True, apply_constraint=False, include_ideal_gas=False)
+                if not np.isfinite(stress).all():
+                    raise MlpError("nonfinite_relaxation_stress")
+                result["stress_tensile_ev_per_angstrom3"] = stress.tolist()
+                result["stress_max_abs_ev_per_angstrom3"] = float(np.abs(stress).max())
+            return result
 
         first = final = snapshot(0)
+        converged = first["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
+        if spec.cell_mode == "variable":
+            converged = converged and (
+                first["stress_max_abs_ev_per_angstrom3"] < spec.stress_fmax_ev_per_angstrom3
+            )
     except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
         return _failure(exc, "relaxation_setup")
     stop = None
+    converged = False
     try:
-        with FIRE(atoms, logfile=None, maxstep=spec.max_step_angstrom) as optimizer:
-            for _ in optimizer.irun(fmax=spec.fmax_ev_per_angstrom, steps=spec.steps):
-                if optimizer.nsteps:
-                    final = snapshot(optimizer.nsteps)
+        with FIRE(target, logfile=None, maxstep=spec.max_step_angstrom) as optimizer:
+            if spec.cell_mode == "fixed":
+                for _ in optimizer.irun(fmax=spec.fmax_ev_per_angstrom, steps=spec.steps):
+                    if optimizer.nsteps:
+                        final = snapshot(optimizer.nsteps)
+                        converged = final["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
+            else:
+                for step in range(1, spec.steps + 1):
+                    optimizer.step()
+                    volume_per_atom = atoms.get_volume() / len(atoms)
+                    low, high = payload.volume_per_atom_angstrom3
+                    if not low <= volume_per_atom <= high:
+                        raise MlpError("variable_cell_volume_outside_training_domain", volume_per_atom)
+                    distances = atoms.get_all_distances(mic=True)
+                    np.fill_diagonal(distances, np.inf)
+                    minimum_distance = float(distances.min())
+                    if minimum_distance < payload.min_distance_angstrom:
+                        raise MlpError("variable_cell_distance_outside_training_domain", minimum_distance)
+                    final = snapshot(step)
+                    converged = (
+                        final["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
+                        and final["stress_max_abs_ev_per_angstrom3"] < spec.stress_fmax_ev_per_angstrom3
+                    )
+                    if converged:
+                        break
     except (ValueError, RuntimeError, OverflowError, FloatingPointError) as exc:
         stop = _failure(exc, "relaxation_step")
-    converged = stop is None and final["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
     return {
         "status": "stopped" if stop else "ok" if converged else "partial",
         "stop": stop,
         "converged": converged,
         "completed_steps": final["step"],
         "optimizer": "ase.FIRE",
-        "cell_mode": "fixed",
+        "cell_mode": spec.cell_mode,
+        "stress_fmax_ev_per_angstrom3": spec.stress_fmax_ev_per_angstrom3,
         "fixed_indices": list(spec.fixed_indices),
         "electronic_state": spec.electronic_state.model_dump(mode="json") if spec.electronic_state else None,
         "model_sha256": model_sha256,

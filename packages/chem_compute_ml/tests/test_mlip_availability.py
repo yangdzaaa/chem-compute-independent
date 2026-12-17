@@ -47,6 +47,8 @@ def test_availability_receipt_reports_supported_and_unregistered_families(availa
     assert receipt["families"]["nep"]["weights"][0]["hash_status"] == "match"
     assert receipt["families"]["nep"]["package"]["missing"]["status"] == "runtime_missing"
     assert receipt["families"]["deepmd"]["worker_support"] == "package_only_unregistered_worker"
+    assert receipt["families"]["nequip"]["worker_support"] == "local_worker_score_relax_deployed_only"
+    assert receipt["families"]["allegro"]["worker_support"] == "local_worker_score_relax_deployed_only"
     assert receipt["publication_ready"] is False
     canonical = dict(receipt)
     digest = canonical.pop("receipt_sha256")

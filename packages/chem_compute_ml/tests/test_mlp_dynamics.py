@@ -256,6 +256,22 @@ def test_production_segments_restart_and_seed(silicon_model, ensemble):
         assert different["max_nve_abs_drift_ev_per_mobile_atom"] is None
 
 
+def test_variable_cell_relaxation_requires_stress_trained_artifact(silicon_model):
+    from chem_compute_ml.mlp_dynamics import relax_mlp_geometry
+
+    artifact, model_sha = silicon_model
+    result = relax_mlp_geometry({
+        "geometry": GEOMETRY,
+        "electronic_state": None,
+        "cell_mode": "variable",
+        "steps": 1,
+        "fmax_ev_per_angstrom": 0.1,
+        "max_step_angstrom": 0.01,
+        "stress_fmax_ev_per_angstrom3": 0.01,
+    }, artifact, model_sha)
+    assert result["code"] == "variable_cell_model_not_stress_trained"
+
+
 def test_checkpoint_and_request_tamper(silicon_model):
     request = settings()
     first = run_mlp_dynamics(request, *silicon_model, segment_steps=3)
