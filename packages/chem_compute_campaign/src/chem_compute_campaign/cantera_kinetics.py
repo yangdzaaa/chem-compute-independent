@@ -119,8 +119,14 @@ def cantera_capabilities(*, module_found):
         },
         condition_limits={
             "electrochemical_potential": "unsupported",
+            "pH": "unsupported_without_internal_open_kinetics",
             "standard_state": "fixed_ideal_gas_partial_and_standard_pressures_for_mapping",
             "dynamic_inventory": "unsupported_use_internal_open_kinetics",
+            "potential_protocol": "unsupported_use_internal_open_kinetics",
+            "coverage_interactions": "mechanism_defined_only",
+            "non_equilibrium": "fixed_gas_reservoirs",
+            "selectivity": "molar_net_interface_gas_production",
+            "rate_control": "paired_mapped_barrier_sensitivity_only",
         },
         recovery={
             "retry_discovery": {

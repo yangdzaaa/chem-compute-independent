@@ -131,8 +131,14 @@ def kinetics_backend_probe():
         native_model_executed=False,
         condition_limits={
             "electrochemical_potential": "unsupported",
+            "pH": "unsupported",
             "standard_state": "preserve_supplied_pressure_and_reference_descriptor",
             "dynamic_inventory": "unsupported",
+            "potential_protocol": "unsupported",
+            "coverage_interactions": "external_model_must_report_in_result",
+            "non_equilibrium": "caller_supplied_signed_net_gas_flux",
+            "selectivity": "derive_from_signed_net_gas_fluxes_only",
+            "rate_control": "unavailable_in_data_replay",
         },
         recovery={
             "sequence": ["catmap_export", "run_reviewed_external_model", "catmap_readback"],

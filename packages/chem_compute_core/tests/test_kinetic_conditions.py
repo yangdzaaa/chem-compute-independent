@@ -213,6 +213,47 @@ def test_stdio_reservoir_step_transports_layer_and_surface_state():
         assert prediction["film_boundary"]["CO"]["activity"] == pytest.approx(state[2] / 2, abs=5e-10)
 
 
+def test_potential_protocol_reports_cumulative_competing_product_selectivity(tmp_path):
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="reservoir-step")
+    data = competition.__wrapped__()
+    data.pop("time_s")
+    data.update(args["task"]["handoff"])
+    data["potential_protocol"]["selectivity_products"] = ["B", "C"]
+    for name, barrier in (("B", 0.70), ("C", 0.82)):
+        data["species"][name] = dict(data["species"]["CO"], pressure_bar=0.0)
+        data["steps"].append(
+            dict(
+                data["steps"][0],
+                reactants={"CO*": 1},
+                products={name: 1, "*": 1},
+                ts=f"release-{name}",
+                forward_barrier_ev=barrier,
+            )
+        )
+    args["task"]["handoff"] = data
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        result = call_mcp_tool(process, CAMPAIGN, args, 2)
+        assert result["status"] == "ok", result
+        result = result["required_followups"][0]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+    selectivity = result["selectivity"]
+    assert selectivity["status"] == "resolved"
+    assert sum(selectivity["values"].values()) == pytest.approx(1.0)
+    assert selectivity["values"]["B"] > selectivity["values"]["C"]
+    assert result["selectivity_basis"] == "cumulative_net_reservoir_production_over_protocol"
+
+
 def test_stdio_potential_and_film_inventory_against_independent_radau(tmp_path):
     args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-step")
     net = redox()

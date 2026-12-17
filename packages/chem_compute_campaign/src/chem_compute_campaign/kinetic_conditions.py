@@ -13,7 +13,7 @@ from pydantic import Field, model_validator
 from scipy.constants import Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
-from .open_kinetics import Amount, OpenNetworkContext
+from .open_kinetics import Amount, OpenNetworkContext, net_product_selectivity
 
 
 class Conditions(Input):
@@ -284,6 +284,7 @@ class PotentialStage(Input):
 class PotentialProtocol(Input):
     stages: list[PotentialStage] = Field(min_length=2, max_length=64)
     evidence: Name
+    selectivity_products: list[Name] = Field(default_factory=list, max_length=32)
 
 
 class ProtocolNetwork(OpenNetworkContext):
@@ -294,6 +295,11 @@ class ProtocolNetwork(OpenNetworkContext):
     @model_validator(mode="after")
     def check_convention(self):
         stages = self.potential_protocol.stages
+        products = self.potential_protocol.selectivity_products
+        if len(set(products)) != len(products) or set(products) - set(self.species):
+            raise ValueError("potential_protocol_products_must_be_declared_once")
+        if any(self.species[name].sites for name in products):
+            raise ValueError("potential_protocol_products_require_reservoir_species")
         if self.che is not None and self.potential_response is not None:
             raise ValueError("potential_protocol_requires_one_electrochemical_convention")
         if self.che is None and any(stage.ph is not None for stage in stages):
@@ -381,6 +387,18 @@ def potential_protocol(data, solve):
             for name in receipts[0]["prediction"]["yield_per_site"]
         },
     )
+    products = protocol.selectivity_products
+    if products:
+        production = {name: result["yield_per_site"][name] / elapsed for name in products}
+        resolution = {
+            name: max(
+                segment["prediction"]["flux_resolution_per_site_s"][name]
+                for segment in receipts
+            )
+            for name in products
+        }
+        result["selectivity"] = net_product_selectivity(production, products, resolution)
+        result["selectivity_basis"] = "cumulative_net_reservoir_production_over_protocol"
     if film:
         result["film_inventory"] = {}
         for name, first in receipts[0]["prediction"]["film_boundary"].items():

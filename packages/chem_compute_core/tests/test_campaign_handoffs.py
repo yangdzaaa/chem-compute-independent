@@ -315,6 +315,8 @@ def test_source_mcp_kinetics_backend_probe_and_replay(kinetics):
         assert external["import_status"] == "not_tested"
         assert external["runtime_status"] == "external_replay_only"
         assert external["condition_limits"]["electrochemical_potential"] == "unsupported"
+        assert external["condition_limits"]["non_equilibrium"] == "caller_supplied_signed_net_gas_flux"
+        assert external["condition_limits"]["rate_control"] == "unavailable_in_data_replay"
         assert external["recovery"]["sequence"][-1] == "catmap_readback"
         assert ready["runtime_status"] in {"available", "unavailable"}
         assert not ready["native_model_executed"]
@@ -575,6 +577,8 @@ def test_stdio_cantera_surface_native_transient_and_rejects_unlisted_mechanism(t
         assert runtime["runtime_status"] == "available"
         assert "ptcombust.yaml" in runtime["native_operations"]["cantera_surface"]["mechanisms"]
         assert runtime["native_operations"]["cantera_mapped"]["status"] == "available"
+        assert runtime["condition_limits"]["potential_protocol"] == "unsupported_use_internal_open_kinetics"
+        assert runtime["condition_limits"]["non_equilibrium"] == "fixed_gas_reservoirs"
         result = call_mcp_tool(process, tool, arguments, 3)
         assert result["status"] == "ok"
         prediction = result["required_followups"][0]
