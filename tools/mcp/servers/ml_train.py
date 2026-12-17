@@ -130,6 +130,8 @@ def tools() -> list[ToolSpec]:
                 "Pin reuse_scoring to a prior plan to reuse raw forces and energy per model digest "
                 "and ordered geometry. Set publish_scoring_pages for a separate verified detail index. "
                 "Retry an interrupted fit in the same directory to recover its completed training stage. "
+                "Read training_recovery to see that optimizer and RNG states require a full optimization restart "
+                "when interruption precedes the completed training stage. "
                 "Set training_checkpoint_sha256 to verify an independently retained training digest. "
                 "Use previous_evaluation to compare the same labels with the preceding generation. "
                 "Use regression_tolerance and generation_trajectories for trajectory diagnostics. "

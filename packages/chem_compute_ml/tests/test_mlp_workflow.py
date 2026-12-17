@@ -552,6 +552,15 @@ async def _wire_flow(project, evidence, import_req):
         assert recovered_fit["training_checkpoint_io"]["write_seconds"] is None
         assert recovered_fit["training_checkpoint_io"]["bytes"] > 0
         assert recovered_fit["phase_seconds"]["reload"] >= 0
+        assert recovered_fit["training_recovery"] == {
+            "optimizer_state_persisted": False,
+            "model_weights_persisted": True,
+            "numpy_rng_state_persisted": False,
+            "torch_rng_state_persisted": False,
+            "data_permutation_replayable": True,
+            "recovery_boundary": "completed_training_stage",
+            "interruption_before_boundary": "restart_full_optimization",
+        }
 
         validation_input = _import(
             project,

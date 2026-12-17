@@ -136,15 +136,16 @@ def _prepare_dataset_shards(revision, previous, changed_ids):
     """Write affected immutable shards before the caller publishes the new revision."""
     refs = dict(previous["shards"]) if previous else {}
     touched = {dataset_bucket(frame_id) for frame_id in changed_ids}
-    buckets = defaultdict(lambda: {"entries": {}, "retired": {}})
-    for field in ("entries", "retired"):
-        for frame_id, row in revision[field].items():
-            bucket = dataset_bucket(frame_id)
-            if bucket in touched:
-                buckets[bucket][field][frame_id] = row
     pending = {}
     for bucket in sorted(touched):
-        shard = buckets[bucket]
+        shard = {
+            field: {
+                frame_id: row
+                for frame_id, row in revision[field].items()
+                if dataset_bucket(frame_id) == bucket
+            }
+            for field in ("entries", "retired")
+        }
         if not (shard["entries"] or shard["retired"]):
             refs.pop(bucket, None)
             continue
@@ -167,6 +168,33 @@ def _prepare_dataset_shards(revision, previous, changed_ids):
         }
     if sum(ref["bytes"] for ref in refs.values()) > MAX_DATASET_BYTES:
         raise MlpError("mlp_dataset_capacity_exceeded")
+    return refs, pending
+
+
+def _build_identity_refs(entries):
+    buckets = defaultdict(dict)
+    for entry in entries.values():
+        for identity, split in _identities(entry, True):
+            hashed = digest(identity)
+            values = buckets[hashed[:2]]
+            prior = values.get(hashed)
+            if prior is not None and (prior[0] != split or split == "unique"):
+                kind = identity[0]
+                code = {
+                    "geometry": "cross_split_duplicate_geometry",
+                    "periodic": "mlp_dataset_duplicate_periodic_geometry",
+                    "source": "duplicate_source_frame",
+                }.get(kind, f"cross_split_{kind.removeprefix('group_')}_leakage")
+                raise MlpError(code, identity[1])
+            values[hashed] = [split, 1 if prior is None else prior[1] + 1]
+    refs, pending = {}, {}
+    for bucket, values in sorted(buckets.items()):
+        raw = json_bytes({"identity_bucket": bucket, "keys": values})
+        if len(raw) > MAX_SHARD_BYTES:
+            raise MlpError("mlp_dataset_identity_index_capacity_exceeded", bucket)
+        ref = {"sha256": digest_bytes(raw), "bytes": len(raw)}
+        refs[bucket] = ref
+        pending[_shard_name(ref["sha256"])] = raw
     return refs, pending
 
 
@@ -436,13 +464,18 @@ def revise_published_dataset(rows, previous, expected, removals, directory, deco
         lineage.add(previous["lineage_sha256"])
     if len(lineage) > 1:
         raise MlpError("incompatible_method_or_energy_reference")
+    if previous is None:
+        identity_refs, pending_index = _build_identity_refs(entries)
+        index_bytes = 0
+    else:
+        indexed_ids = entries.keys() | retired.keys() if upgrading else changed_ids
+        changes, owners = _identity_changes(
+            None if upgrading else selected, entries, retired, indexed_ids
+        )
+        identity_refs, pending_index, index_bytes = _prepare_identities(
+            directory, decode, previous, changes, owners
+        )
     indexed_ids = entries.keys() | retired.keys() if upgrading else changed_ids
-    changes, owners = _identity_changes(
-        None if upgrading else selected, entries, retired, indexed_ids
-    )
-    identity_refs, pending_index, index_bytes = _prepare_identities(
-        directory, decode, previous, changes, owners
-    )
     refs, pending_labels = _prepare_dataset_shards(
         {"entries": entries, "retired": retired}, previous, indexed_ids
     )
