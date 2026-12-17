@@ -191,6 +191,21 @@ def analysis_schema():
         transport_tables=object_schema({
             "conductivity": source_schema(), "seebeck": source_schema(), "heat_current_coefficient": source_schema(),
         }),
+        transport_analysis=object_schema({
+            "direction": {
+                "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"},
+                "description": "Cartesian projection direction. Must lie in the periodic plane for 2D data.",
+            },
+            "chemical_potential_window_ev": {
+                "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"},
+            },
+            "temperature_window_k": {
+                "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "exclusiveMinimum": 0},
+            },
+            "offset": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+            "encoding": {"type": "string", "enum": ["json", "csv"]},
+        }),
         input_context=object_schema(
             {
                 "vasp_version": {"type": "string", "pattern": r"^\d+\.\d+(?:\.\d+[a-z]?)?$"},

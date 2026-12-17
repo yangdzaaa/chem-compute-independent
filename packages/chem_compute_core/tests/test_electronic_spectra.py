@@ -666,6 +666,8 @@ def test_piezoelectric_skill_example_stdio(tmp_path):
 
 def test_boltzwann_skill_example_stdio(tmp_path):
     import hashlib
+    from csv import DictReader
+    from io import StringIO
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
@@ -708,7 +710,9 @@ Transport properties calculated.
         schema = call_mcp_tool(proc, "chem_compute_list_tools", {
             "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
         }, 3)["tools"][0]["inputSchema"]
-        assert "transport_tables" in schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]
+        fields = schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]
+        assert "transport_tables" in fields
+        assert fields["transport_analysis"]["properties"]["encoding"]["enum"] == ["json", "csv"]
 
         def run(index):
             return call_mcp_tool(proc, "chem_compute_call_tool", {
@@ -717,6 +721,7 @@ Transport properties calculated.
 
         good = run(4)["records"][0]
         assert good["transport"]["conductivity"]["values"][1] == [7, 8, 9, 10, 11, 12]
+        assert good["conductivity_dissipation"]["row_counts"]["indefinite"] >= 1
         assert good["relaxation_time_fs"] == 10
         assert good["completion_reported"]
         assert good["interpolated_k_grid_as_reported"] == [20, 30, 40]
@@ -789,9 +794,124 @@ Transport properties calculated.
         assert not run(11)["records"][0]["same_seed_names"]
         sample["path"] = "Si.wpout"
         assert run(12)["records"][0] == good
+        analysis = {"direction": [2, -1, 0], "temperature_window_k": [300, 300], "limit": 1}
+        sample["transport_analysis"] = analysis
+        args["analysis_batch"]["detail"] = False
+        negative = run(13)
+        assert negative["status"] == "partial"
+        assert negative["disk_hits"] == 1
+        negative_row = negative["records"][0]["transport_analysis"]["rows"][0]
+        assert negative_row["conductivity_s_m"] == pytest.approx(-0.2)
+        assert negative_row["conductivity_dissipation"] == "indefinite"
+        assert negative_row["open_circuit_kappa_w_m_k"] is None
+        analysis["direction"] = [0, 0, 1]
+        assert run(14)["errors"][0]["reason"] == "transport_direction_must_lie_in_periodic_plane"
+
+        coordinates = ("1 300", "1 350", "1.2 300", "1.2 350")
+        for table, header, values in (
+            ("conductivity", sigma, "2 0 4 0 0 0"),
+            ("seebeck", seebeck, ".001 .002 0 .001 .003 0 0 0 0"),
+            ("heat_current_coefficient", heat, ".5 .02 .6 0 0 0"),
+        ):
+            bind(tables[table], header + "".join(f"{coordinate} {values}\n" for coordinate in coordinates))
+
+        analysis["direction"] = [2, -1, 0]
+        positive = run(15)
+        assert positive["status"] == "ok"
+        record = positive["records"][0]
+        assert "values" not in record["transport"]["seebeck"]
+        assert record["open_circuit_thermal_conductivity_computed"]
+        page = record["transport_analysis"]
+        assert page["next_offset"] == 1
+        assert page["total_zt"] is None
+        assert page["rows"][0]["conductivity_s_m"] == pytest.approx(2.4)
+        assert page["rows"][0]["power_factor_w_m_k2"] == pytest.approx(0.8e-6)
+        assert page["rows"][0]["open_circuit_kappa_w_m_k"] == pytest.approx(0.50376)
+        analysis.update(offset=1, encoding="csv")
+        exported = run(16)
+        assert exported["disk_hits"] == 1
+        exported_page = exported["records"][0]["transport_analysis"]
+        assert exported_page["next_offset"] is None
+        (export_row,) = DictReader(StringIO(exported_page["csv"]))
+        assert float(export_row["chemical_potential_ev"]) == 1.2
+        assert float(export_row["open_circuit_kappa_w_m_k"]) == pytest.approx(0.50376)
+        analysis.pop("direction")
+        analysis.update(offset=0, encoding="json")
+        row = run(17)["records"][0]["transport_analysis"]["rows"][0]
+        assert row["open_circuit_kappa_tensor_w_m_k"][0] == pytest.approx([0.4982, 0.0152])
+        assert row["open_circuit_kappa_tensor_w_m_k"][1] == pytest.approx([0.0152, 0.5868])
+        positive_conductivity = (tmp_path / tables["conductivity"]["path"]).read_text()
+        full_sigma = sigma.replace(
+            "ElCond_xx ElCond_xy ElCond_yy ElCond_xz ElCond_yz ElCond_zz",
+            "ElCond_xx ElCond_xy ElCond_xz ElCond_yx ElCond_yy ElCond_yz ElCond_zx ElCond_zy ElCond_zz",
+        )
+        bind(tables["conductivity"], full_sigma + "".join(
+            f"{coordinate} 2 1 0 -1 4 0 0 0 0\n" for coordinate in coordinates
+        ))
+        args["analysis_batch"]["detail"] = True
+        hall = run(18)["records"][0]
+        assert hall["conductivity_dissipation"]["antisymmetric_rows"] == 4
+        assert hall["conductivity_dissipation"]["row_counts"] == {"positive_definite": 4}
+        assert hall["transport"]["conductivity"]["values"][0][1:4] == [1, 0, -1]
+        assert hall["transport_analysis"]["rows"][0]["reduction_issue"] == "reciprocal_transport_coupling_unverified"
+        bind(tables["conductivity"], positive_conductivity)
+        args["analysis_batch"]["detail"] = False
+        assert run(19)["records"][0]["transport_analysis"]["rows"][0] == row
+
+        original_heat = (tmp_path / tables["heat_current_coefficient"]["path"]).read_text()
+        saved_heat = tables.pop("heat_current_coefficient")
+        missing = run(20)["records"][0]["transport_analysis"]["rows"][0]
+        assert missing["reduction_issue"] == "heat_current_coefficient_unavailable"
+        assert missing["power_factor_tensor_w_m_k2"] == row["power_factor_tensor_w_m_k2"]
+        assert missing["open_circuit_kappa_tensor_w_m_k"] is None
+        tables["heat_current_coefficient"] = saved_heat
+        bind(saved_heat, heat + "".join(f"{coordinate} 0 0 0 0 0 0\n" for coordinate in coordinates))
+        indefinite = run(21)["records"][0]["transport_analysis"]["rows"][0]
+        assert indefinite["reduction_issue"] == "indefinite_open_circuit_thermal_dissipation"
+        assert indefinite["open_circuit_kappa_tensor_w_m_k"] is None
+        bind(saved_heat, original_heat)
+        assert run(22)["records"][0]["transport_analysis"]["rows"][0] == row
+        (tmp_path / saved_heat["path"]).write_text(original_heat.replace(".5 .02", ".9 .02"))
+        corrupted = run(23)["records"][0]
+        assert corrupted["response_status"] == "partial"
+        assert corrupted["issues"]["heat_current_coefficient"] == "source_hash_mismatch"
+        assert corrupted["transport_tables"]["heat_current_coefficient"] == saved_heat
+        assert corrupted["transport_analysis"]["rows"][0] == missing
+        bind(saved_heat, original_heat)
+        assert run(24)["records"][0]["transport_analysis"]["rows"][0] == row
+        args["analysis_batch"]["persistent_cache"] = False
+        assert run(25)["records"][0]["transport_analysis"]["rows"][0] == row
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_boltzwann_rotated_tensors_and_degenerate_dissipation():
+    import numpy as np
+    from chem_compute_vasp.electronic_transport_tensors import dissipation, reciprocal_reduction
+
+    sigma = np.diag([2., 4., 3.])
+    coupling = np.array([[.002, .004, 0], [.004, .012, .001], [0, .001, .006]])
+    seebeck = np.linalg.solve(sigma, coupling)
+    heat = np.diag([.5, .6, .7])
+    rotation = np.array([[.6, 0, -.8], [0, 1, 0], [.8, 0, .6]])
+    power, kappa, issue = reciprocal_reduction(sigma, seebeck, heat, 300.)
+    rotated_power, rotated_kappa, rotated_issue = reciprocal_reduction(
+        *(rotation @ tensor @ rotation.T for tensor in (sigma, seebeck, heat)), 300.,
+    )
+    assert issue is None and rotated_issue is None
+    np.testing.assert_allclose(rotated_power, rotation @ power @ rotation.T, atol=1e-18)
+    np.testing.assert_allclose(rotated_kappa, rotation @ kappa @ rotation.T, atol=1e-15)
+    direction = np.array([2., -1., 3.]) / np.sqrt(14)
+    rotated = rotation @ direction
+    assert rotated @ rotated_kappa @ rotated == pytest.approx(direction @ kappa @ direction)
+    for smallest, expected in (
+        (-.1, "indefinite"), (-1e-10, "negative_within_roundoff"),
+        (0, "singular_or_unresolved"), (1e-4, "positive_definite"),
+    ):
+        tensor = rotation @ np.diag([1, 1, smallest]) @ rotation.T
+        np.testing.assert_allclose(dissipation(tensor)[1], smallest / abs(tensor).max(), atol=1e-15)
+        assert dissipation(tensor)[0].item() == expected
 
 
 def test_boltzwann_selective_cache_and_concurrent_recovery(tmp_path, monkeypatch):
@@ -864,7 +984,7 @@ Transport properties calculated.
     assert changed["records"][0]["transport"]["conductivity"]["values"][0][0] == 9
     assert changed["records"][0]["transport"]["seebeck"] == one["records"][0]["transport"]["seebeck"]
     counts.clear()
-    table_key = ["boltzwann_table.v1", "seebeck", sample["transport_tables"]["seebeck"]["source_sha256"], ".dat"]
+    table_key = ["boltzwann_table.v2", "seebeck", sample["transport_tables"]["seebeck"]["source_sha256"], ".dat"]
     (cache.directory / (cache.key_digest(table_key) + ".json")).write_text("{interrupted")
     # A renamed log invalidates the outer record while preserving table identities.
     sample.update(bind("other.wpout", (tmp_path / "Si.wpout").read_text()))
@@ -908,7 +1028,13 @@ Transport properties calculated.
     }.items():
         reference = sample["transport_tables"][quantity]
         header = "# Mu(eV) Temp(K) " + " ".join(f"{prefix}_{axis}" for axis in axes) + "\n"
-        zeros = " ".join("0" for _ in axes)
+        zeros = (
+            "2 0 3 0 0 4"
+            if quantity == "conductivity"
+            else "0.001 0 0 0 0.001 0 0 0 0.001"
+            if quantity == "seebeck"
+            else "1 0 1 0 0 1"
+        )
         rows = [f"{mu} 300 {zeros}" for mu in range(1002)]
         write(reference, header + "\n".join(rows) + "\n")
 

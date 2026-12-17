@@ -697,6 +697,12 @@ Read the printed piezoelectric stress tensors in C/m². The field rows are Carte
       "conductivity": {"id": "sigma", "path": "Si_elcond.dat", "source_sha256": "<conductivity-sha256>"},
       "seebeck": {"id": "seebeck", "path": "Si_seebeck.dat", "source_sha256": "<seebeck-sha256>"},
       "heat_current_coefficient": {"id": "k", "path": "Si_kappa.dat", "source_sha256": "<heat-current-sha256>"}
+    },
+    "transport_analysis": {
+      "direction": [2, -1, 0],
+      "temperature_window_k": [300, 400],
+      "limit": 100,
+      "encoding": "csv"
     }
   }]}
 }
