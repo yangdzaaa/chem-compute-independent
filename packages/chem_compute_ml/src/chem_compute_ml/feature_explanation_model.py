@@ -23,12 +23,18 @@ from chem_compute_ml.feature_explanation_candidates import (
 from chem_compute_ml.grouped_regression import (
     Candidate,
     GroupedRegression,
+    TuningStudy,
     _build_regressor,
     _check_groups,
     _cv_splits,
     _dataset_version,
     _Record,
+    _tuning_digest,
+    _tuning_space,
+    fit_numeric_regressor,
+    fit_request,
     label_provenance,
+    select_training_columns,
 )
 from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest
 from chem_compute_ml.portable_boosting import FORMATS, booster_version, score_booster
@@ -190,7 +196,7 @@ def _restore_reference_order(batch, reference):
     if set(ranked) != {row.sample_id for row in original.rows}:
         raise ValueError("reference_sample_membership_mismatch")
     ordered = batch.model_copy(update={"rows": [ranked[row.sample_id] for row in original.rows]})
-    if ordered != original:
+    if fit_request(ordered) != fit_request(original):
         raise ValueError("reference_request_drift")
     return ordered
 
@@ -270,94 +276,79 @@ def check_held_labels(values, targets, groups, indices):
 
 def tuning_replay(batch, groups, scope, reference, pin, plans):
     """Bind the selected parameters to the matching grouped-regression partition."""
+    import numpy as np
+
     if batch.tuning is None:
         return {}
     if reference is None or pin is None:
         raise ValueError("tuned_explanation_requires_pinned_regression_receipt")
     options = batch.tuning
-    if options.completed_trials:
-        raise ValueError("tuned_explanation_requires_fold_bound_trials: rerun without imported trials")
     outer_count = len(plans) if scope == "out_of_fold" else len(
         evaluations(batch, groups, "out_of_fold")
     )
     has_final = bool(batch.coverage is not None or batch.candidates or batch.verify_reload
                      or batch.export_model)
     reports = reference.get("tuning")
-    if not isinstance(reports, list) or len(reports) != outer_count + has_final:
-        raise ValueError("reference_tuning_partition_count_mismatch")
-    if scope != "out_of_fold" and not has_final:
+    checkpoint = reference.get("tuning_checkpoint")
+    names = [f"fold:{i}" for i in range(outer_count)]
+    if has_final:
+        names.append("final")
+    elif scope != "out_of_fold":
         raise ValueError("tuned_final_fit_missing: rerun grouped regression with export_model")
-    defaults = {
-        "random_forest": {"max_depth", "min_samples_leaf"},
-        "xgboost": {"max_depth", "learning_rate"},
-        "lightgbm": {"num_leaves", "learning_rate"},
-        "catboost": {"depth", "learning_rate"},
-    }
-    allowed_extras = {
-        "random_forest": {"max_features", "max_samples"},
-        "xgboost": {"subsample", "colsample_bytree", "min_child_weight"},
-        "lightgbm": {"max_depth", "min_child_samples", "feature_fraction"},
-        "catboost": {"l2_leaf_reg", "random_strength", "bagging_temperature"},
-    }
-    family = batch.model_family
-    keys = set(options.search_space) or defaults[family]
-    if not keys <= defaults[family] | allowed_extras[family]:
-        raise ValueError("reference_tuning_unknown_parameter")
-
-    def valid_params(params):
-        return isinstance(params, dict) and params.keys() == keys and all(
-            type(value) in (int, float, str)
-            and (type(value) is not float or isfinite(value))
-            and (key not in options.search_space or value in options.search_space[key])
-            for key, value in params.items()
-        )
-
+    if (
+        not isinstance(reports, list) or len(reports) != len(names)
+        or not isinstance(checkpoint, dict) or set(checkpoint) != set(names)
+    ):
+        raise ValueError("reference_tuning_partition_count_mismatch")
+    if _tuning_digest(checkpoint) != reference.get("tuning_checkpoint_sha256"):
+        raise ValueError("reference_tuning_checkpoint_digest_mismatch")
+    space = _tuning_space(batch.model_family, options)
     selected = {}
     for plan in plans:
-        report = reports[plan.name if scope == "out_of_fold" else -1]
-        if not isinstance(report, dict):
-            raise ValueError(f"invalid_reference_tuning_report: {plan.name}")
-        trials = report.get("completed_trials")
+        index = plan.name if scope == "out_of_fold" else -1
+        name = names[index]
+        report = reports[index]
+        study = TuningStudy.model_validate(checkpoint[name])
         if (
-            report.get("inner_folds") != options.inner_folds
+            not isinstance(report, dict)
+            or report.get("scope") != name
+            or report.get("study_sha256") != study.study_sha256
+            or report.get("inner_folds") != options.inner_folds
             or report.get("seed") != options.seed
             or report.get("outer_labels_used") is not False
-            or not isinstance(trials, list)
-            or not 0 < len(trials) <= options.n_trials
-            or report.get("trial_count") != len(trials)
+            or report.get("objective") != "mean inner-fold group-macro MAE"
+            or report.get("trial_count") != len(study.trials)
+            or len(study.trials) != options.n_trials
         ):
             raise ValueError(f"invalid_reference_tuning_report: {plan.name}")
         complete = []
-        for number, trial in enumerate(trials):
+        for number, trial in enumerate(study.trials):
             if (
-                not isinstance(trial, dict)
-                or trial.get("number") != number
-                or trial.get("state") not in ("COMPLETE", "PRUNED", "FAIL")
-                or not valid_params(trial.get("params"))
+                trial.params.keys() != space.keys()
+                or any(v not in space[k] for k, v in trial.params.items())
+                or any(v < 0 for v in trial.fold_mae)
+                or len(trial.fold_mae) > options.inner_folds
             ):
                 raise ValueError(f"invalid_reference_tuning_trial: {plan.name}")
-            if trial["state"] == "COMPLETE":
-                score = trial.get("value")
-                if type(score) not in (int, float) or not 0 <= score < float("inf"):
+            if trial.state == "COMPLETE":
+                if len(trial.fold_mae) != options.inner_folds:
                     raise ValueError(f"invalid_reference_tuning_trial: {plan.name}")
-                complete.append(trial)
-        best = min(complete, key=lambda trial: trial["value"], default=None)
-        if (
-            best is None
-            or report.get("best_params") != best["params"]
-            or report.get("best_value") != best["value"]
-        ):
+                complete.append((float(np.mean(trial.fold_mae)), number, trial.params))
+        if not complete:
+            raise ValueError(f"invalid_reference_tuning_report: {plan.name}")
+        score, number, params = min(complete)
+        if report.get("best_params") != params or report.get("best_value") != score:
             raise ValueError(f"reference_tuning_best_trial_mismatch: {plan.name}")
         if scope != "out_of_fold":
             fitted = reference.get("parameters")
             if not isinstance(fitted, dict) or any(
-                fitted.get(key) != value for key, value in best["params"].items()
+                fitted.get(key) != value for key, value in params.items()
             ):
                 raise ValueError("reference_final_model_parameter_drift")
         selected[plan.name] = dict(
-            parameters=best["params"],
-            best_mean_inner_fold_row_mae=best["value"],
-            trial_number=best["number"],
+            parameters=params,
+            best_mean_inner_fold_group_macro_mae=score,
+            trial_number=number,
             report_sha256=digest(report),
         )
     return selected
@@ -365,24 +356,15 @@ def tuning_replay(batch, groups, scope, reference, pin, plans):
 
 def fit_tree_regressor(batch, values, targets, columns, *, negative_control=False, params=None):
     import numpy as np
-    from sklearn.feature_selection import r_regression
 
     if np.unique(targets).size < 2:
         raise ValueError("insufficient_training_label_variation")
     if not negative_control and np.any(np.all(values == targets[:, None], axis=0)):
         raise ValueError("label_copy_in_training_features")
-    # Match grouped_regression's ordered identity preprocessing and training Pearson selector.
-    # Its fold fit is internal. Receipt replay checks both the selection and predictions.
-    selected = list(columns)
-    if batch.select_k is not None:
-        current = values[:, selected]
-        centered = current - current.mean(axis=0)
-        centered[:, np.ptp(current, axis=0) == 0] = 0
-        scores = np.abs(r_regression(centered, targets - targets.mean(), center=False))
-        ranked = np.argsort(-scores, kind="stable")[: batch.select_k]
-        selected = [selected[i] for i in ranked]
+    columns = list(columns)
+    selected = [columns[i] for i in select_training_columns(values[:, columns], targets, batch.select_k)]
     model = _build_regressor(batch, params)
-    model.fit(values[:, selected], targets)
+    fit_numeric_regressor(model, batch.model_family, values[:, selected], targets)
     return model, selected
 
 
@@ -454,7 +436,7 @@ def check_portable(
 ):
     """Replay the existing data-only format, cross-checking tree nodes and held predictions."""
     names = [column.name for column in batch.features]
-    request = batch.model_dump(mode="json")
+    request = fit_request(batch)
     snapshot = dict(
         request=request,
         request_sha256=digest(request),

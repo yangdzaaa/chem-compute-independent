@@ -898,10 +898,10 @@ def test_booster_skill_cross_process(tmp_path, monkeypatch, family):
         assert fit_result["status"] == "ok", fit_result.get("message", fit_result)
         fit = fit_result["receipt"]
         assert fit["tuning"][-1]["scope"] == "final"
-        unsupported = invoke(source, dict(
+        unpinned = invoke(source, dict(
             operation="feature_explanation_v1", scope="out_of_fold", regression=request,
         ), next(sequence))
-        assert "feature_explanation_refit_does_not_replay_nested_tuning" in unsupported["message"]
+        assert "tuned_explanation_requires_pinned_regression_receipt" in unpinned["message"]
     finally:
         source.terminate()
         source.wait(timeout=10)

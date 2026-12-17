@@ -94,7 +94,13 @@ def test_tuned_electronic_model_explanation_skill_through_stdio(tmp_path, monkey
             assert row["element_support"]["status"] == "unseen_in_fit"
         for fold, report in zip(oof["fold_reports"], fit["tuning"], strict=False):
             assert fold["tuning_replay"]["parameters"] == report["best_params"]
-            assert fold["tuning_replay"]["best_mean_inner_fold_row_mae"] == report["best_value"]
+            assert fold["tuning_replay"]["best_mean_inner_fold_group_macro_mae"] == report["best_value"]
+        damaged = deepcopy(fit)
+        damaged["tuning_checkpoint"]["fold:0"]["trials"][0]["fold_mae"][0] += 1
+        assert "reference_tuning_checkpoint_digest_mismatch" in invoke(bound(options, damaged))["message"]
+        swapped = deepcopy(fit)
+        swapped["tuning"][0], swapped["tuning"][1] = swapped["tuning"][1], swapped["tuning"][0]
+        assert "invalid_reference_tuning_report" in invoke(bound(options, swapped))["message"]
         parents = receipt(dict(regression, leave_out_by="parent_id", folds=None))
         compared_request = dict(
             pinned, comparison_tuning_receipts={
