@@ -14,6 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools" / "mcp"))
+from _mcp_test_helpers import initialize_mcp, start_mcp_server  # noqa: E402
 
 
 def test_runtime_does_not_require_developer_directory_markers(monkeypatch: Any) -> None:
@@ -218,6 +219,70 @@ def test_launcher_rejects_unlisted_modules_and_package_roots(tmp_path):
     required = root / "skills/chem-real-compute-orchestration/references/methods.md"
     required.unlink()
     error("installed_file_integrity_failed", required.relative_to(root).as_posix())
+
+
+def test_generated_bytecode_with_matching_source_does_not_break_installed_launch(tmp_path, monkeypatch):
+    import importlib.util
+    import marshal
+
+    from _mcp_test_helpers import call_mcp_tool
+
+    installer = importlib.import_module("install_portable_mcp")
+    root = installer.install(tmp_path / "bytecode")
+    source = root / "tools/mcp/chem_mcp_server.py"
+    services = root / "tools/mcp/servers/services.py"
+    more = [p for p in sorted(services.parent.glob("*.py")) if p != services][:11]
+    subprocess.run(
+        [
+            sys.executable, "-I", "-c",
+            "import py_compile,sys; [py_compile.compile(p, doraise=True) for p in sys.argv[1:]]",
+            *map(str, [source, services, *more]),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    generated = list(source.parent.rglob("*.pyc"))
+    assert len(generated) == 13
+    verified = subprocess.run(
+        [sys.executable, "-I", str(root / "launch.py"), "--verify-install"],
+        capture_output=True, text=True, check=True,
+    )
+    result = json.loads(verified.stdout)
+    assert result["installed_integrity_verified"] is True and result["ignored_generated_caches"] == 13
+
+    cache_file = Path(importlib.util.cache_from_source(str(services)))
+    edited = services.read_bytes().replace(b"Read project choices;", b"Only in generated cache;")
+    assert edited != services.read_bytes()
+    code = compile(edited, str(services), "exec")
+    cache_file.write_bytes(cache_file.read_bytes()[:16] + marshal.dumps(code))
+    monkeypatch.setenv("CHEM_COMPUTE_TEST_PORTABLE_ROOT", str(root))
+    project = tmp_path / "project"
+    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(project)})
+    try:
+        initialize_mcp(process)
+        details = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "services", "tool": "services_status", "detail": "full",
+        })
+        assert "Read project choices" in details["tools"][0]["description"]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+    orphan = source.parent / "__pycache__" / "not-deployed.cpython-312.pyc"
+    orphan.write_bytes(generated[0].read_bytes())
+    rejected = subprocess.run(
+        [sys.executable, "-I", str(root / "launch.py"), "--verify-install"],
+        capture_output=True, text=True, check=False,
+    )
+    assert json.loads(rejected.stdout)["affected_file"] == orphan.relative_to(root).as_posix()
+    orphan.unlink()
+    source.write_bytes(b"# tampered\n" + source.read_bytes())
+    failed = subprocess.run(
+        [sys.executable, "-I", str(root / "launch.py"), "--verify-install"],
+        capture_output=True, text=True, check=False,
+    )
+    assert failed.returncode == 2
+    assert json.loads(failed.stdout)["affected_file"] == "tools/mcp/chem_mcp_server.py"
 
 
 def test_install_integrity_is_separate_from_dependency_and_readonly_checks(tmp_path):
@@ -556,6 +621,169 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             assert "receipt" not in (availability.structuredContent.get("result") or {})
 
     asyncio.run(exercise())
+
+
+def test_portable_helper_resolves_manager_entry_and_creates_new_project(tmp_path, monkeypatch):
+    from tools.mcp import manage_portable_mcp
+
+    installer = importlib.import_module("install_portable_mcp")
+    first = installer.install(tmp_path / "release one")
+    second = installer.install(tmp_path / "release two")
+    manager = tmp_path / "manager path"
+    manage_portable_mcp.activate(manager, first, Path(sys.executable))
+    manage_portable_mcp.activate(manager, second, Path(sys.executable))
+    monkeypatch.setenv("CHEM_COMPUTE_TEST_PORTABLE_ROOT", str(manager))
+    project = tmp_path / "another-project"
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        },
+    )
+
+    try:
+        response = initialize_mcp(process)
+        assert response["result"]["serverInfo"]["version"]
+        assert project.is_dir()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_manager_releases_os_lock_after_process_death(tmp_path):
+    from tools.mcp import manage_portable_mcp
+
+    installer = importlib.import_module("install_portable_mcp")
+    first = installer.install(tmp_path / "release")
+    manager = tmp_path / "管理 manager"
+    manage_portable_mcp.activate(manager, first, Path(sys.executable))
+    second = installer.install(tmp_path / "second")
+    driver = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from manage_portable_mcp import serialized_activation
+@serialized_activation
+def transition(root):
+    print("locked", flush=True)
+    sys.stdin.readline()
+transition(Path(sys.argv[2]))
+"""
+    lock = manager / ".activation.lock"
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", driver, str(ROOT / "tools/mcp"), str(manager)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as owner:
+        timer = Timer(15, owner.kill)
+        timer.start()
+        try:
+            assert owner.stdout.readline().strip() == "locked"
+            with pytest.raises(ValueError, match="activation_in_progress"):
+                manage_portable_mcp.activate(manager, second, Path(sys.executable))
+            with pytest.raises(ValueError, match="activation_in_progress"):
+                manage_portable_mcp.rollback(manager)
+        finally:
+            timer.cancel()
+            owner.kill()
+            owner.communicate(timeout=10)
+    assert lock.is_file()
+    assert (manager / ".activation-lock" / "portable-manager-v2").is_file()
+    result = manage_portable_mcp.activate(manager, second, Path(sys.executable))
+    assert result["status"] == "ok"
+    legacy = manager / ".activation-lock"
+    assert not legacy.exists()
+    legacy.mkdir()
+    (legacy / "unrelated").write_text("keep")
+    with pytest.raises(ValueError, match="activation_legacy_lock_present"):
+        manage_portable_mcp.rollback(manager)
+    assert (legacy / "unrelated").exists()
+
+
+def test_registered_launch_migrates_while_old_process_keeps_lazy_modules(tmp_path, monkeypatch):
+    from _mcp_test_helpers import call_mcp_tool, portable_test_binding
+    from tools import codex_install
+    from tools.mcp import manage_portable_mcp
+
+    installer = importlib.import_module("install_portable_mcp")
+    root = installer.install(tmp_path / "原注册 路径")
+    registered = root / "launch.py"
+    config = root / "mcp-config.json"
+    config_bytes = config.read_bytes()
+    relative = "tools/mcp/servers/services.py"
+    services = root / relative
+    old_domain = services.read_bytes().replace(b"Read project choices;", b"Read legacy choices;")
+    services.write_bytes(old_domain)
+    manifest = root / "install-manifest.json"
+    receipt = json.loads(manifest.read_bytes())
+    receipt["files"][relative] = {
+        "sha256": hashlib.sha256(old_domain).hexdigest(), "bytes": len(old_domain),
+    }
+    manifest.write_text(json.dumps(receipt), encoding="utf-8")
+    project = tmp_path / "project"
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(project)}
+    monkeypatch.setenv("CHEM_COMPUTE_TEST_PORTABLE_ROOT", str(registered))
+
+    def connect():
+        process = start_mcp_server("compute", env_overrides=env)
+        info = initialize_mcp(process)["result"]["serverInfo"]
+        return process, info["version"]
+
+    def domain(process):
+        response = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "services", "tool": "services_status", "detail": "full",
+        })
+        return response["tools"][0]["description"]
+
+    old, old_version = connect()
+    processes = [old]
+    try:
+        # A separate interpreter writes the same kind of cache the old runtime left behind.
+        subprocess.run(
+            [sys.executable, "-I", "-c", "import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True)", str(services)],
+            check=True, capture_output=True,
+        )
+        generated = tuple(services.parent.rglob("*.pyc"))
+        assert generated
+        manager, releases = tmp_path / "独立 manager", tmp_path / "独立 releases"
+        receipt = codex_install.migrate_install(root, manager, releases)
+        assert receipt["status"] == "migrated", receipt
+        assert codex_install.migrate_install(root, manager, releases)["status"] == "already_migrated"
+        assert config.read_bytes() == config_bytes and generated[0].is_file()
+        assert services.read_bytes() == old_domain
+        assert "Read legacy choices" in domain(old)
+        assert portable_test_binding() == (registered, releases / "current")
+
+        new, new_version = connect()
+        processes.append(new)
+        assert new_version != old_version and "Read project choices" in domain(new)
+        for item in (root, manager, releases / "current", releases / "previous"):
+            verified = codex_install.verify_install(item)
+            assert verified["status"] == "verified", verified
+            assert codex_install.install_project(item, overwrite=True)["status"] == "failed"
+
+        manage_portable_mcp.rollback(manager)
+        restored, restored_version = connect()
+        processes.append(restored)
+        assert restored_version == old_version and "Read legacy choices" in domain(restored)
+        assert "Read project choices" in domain(new)
+        assert not list((releases / "previous").rglob("*.pyc"))
+
+        pointer = manager / "active-release.json"
+        rollback_bytes = pointer.read_bytes()
+        state = json.loads(rollback_bytes)
+        state["current"]["release_id"] = "f" * 32
+        pointer.write_text(json.dumps(state), encoding="utf-8")
+        mismatch = codex_install.verify_install(root)
+        assert mismatch["error_code"] == "manager_launcher_release_mismatch"
+        pointer.write_text("{", encoding="utf-8")
+        assert codex_install.verify_install(manager)["error_code"] == "manager_active_binding_invalid"
+        pointer.write_bytes(rollback_bytes)
+        assert codex_install.verify_install(root)["status"] == "verified"
+    finally:
+        for process in processes:
+            process.terminate()
+            process.communicate(timeout=10)
 
 
 def test_missing_mlip_configuration_cannot_start_transport(monkeypatch: Any) -> None:

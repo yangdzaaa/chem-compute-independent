@@ -407,6 +407,14 @@ async def smoke(base: Path):
     assert verification["runtime_handshake_verified"] is False
     assert verification["runtime_handshake_status"] == "not_checked"
     expected_runtime = verification["launcher"]["runtime_sha256"]
+    started = perf_counter()
+    files_check = subprocess.run(
+        [sys.executable, "-I", str(second / "launch.py"), "--verify-files"],
+        capture_output=True, text=True, timeout=120, check=True,
+    )
+    timings["integrity_check_seconds"] = perf_counter() - started
+    files_receipt = json.loads(files_check.stdout)
+    assert files_receipt["installed_integrity_verified"] and files_receipt["verified_bytes"] > 0
 
     env = {
         key: value
@@ -493,13 +501,12 @@ async def smoke(base: Path):
         assert cached["not_modified"] and not cached["tools"]
         if hasattr(os, "geteuid") and hasattr(os, "O_NOFOLLOW"):
             assert cached.get("schema_cache_hits") == 2
-        # A plain overwrite must leave both already-started readers on their original bytes.
         async with stdio_client(params) as reader_streams, ClientSession(*reader_streams) as reader:
             await reader.initialize()
             failed_overwrite = await asyncio.to_thread(
                 codex_install.install_project, moved, overwrite=True
             )
-            assert failed_overwrite["error_code"] == "install_runtime_in_use", failed_overwrite
+            assert failed_overwrite["error_code"] == "install_managed_release_requires_manager", failed_overwrite
             assert await reader.send_ping()
         make_test_revision(second)
         started = perf_counter()
@@ -530,13 +537,39 @@ async def smoke(base: Path):
     async with stdio_client(active) as streams, ClientSession(*streams) as session:
         restored = await session.initialize()
         assert restored.serverInfo.version == init.serverInfo.version
-    original_config = moved / "mcp-config.json"
+    standalone = installer.install(base / "standalone")
+    original_config = standalone / "mcp-config.json"
     original_config.write_text('{"custom_fixture": true}', encoding="utf-8")
     start = perf_counter()
-    overwritten = await asyncio.to_thread(codex_install.install_project, moved, overwrite=True)
+    overwritten = await asyncio.to_thread(codex_install.install_project, standalone, overwrite=True)
     timings["overwrite_seconds"] = perf_counter() - start
     assert overwritten["status"] == "installed", overwritten
     assert original_config.read_text(encoding="utf-8") == '{"custom_fixture": true}'
+    make_test_revision(standalone)
+    registered = params.model_copy(update={"args": ["-I", str(standalone / "launch.py")]})
+    migration_manager = base / "manager 迁移"
+    migration_releases = base / "releases 迁移"
+    async with stdio_client(registered) as streams, ClientSession(*streams) as old_plain:
+        old_version = (await old_plain.initialize()).serverInfo.version
+        started = perf_counter()
+        migrated = await asyncio.to_thread(
+            codex_install.migrate_install, standalone, migration_manager, migration_releases,
+        )
+        timings["migration_seconds"] = perf_counter() - started
+        assert migrated["status"] == "migrated", migrated
+        assert original_config.read_text(encoding="utf-8") == '{"custom_fixture": true}'
+        assert "portable upgrade fixture" in (
+            await call(old_plain, DISCOVER, lazy_query)
+        )["tools"][0]["description"]
+        async with stdio_client(registered) as current_streams, ClientSession(*current_streams) as current:
+            assert (await current.initialize()).serverInfo.version == init.serverInfo.version
+            assert init.serverInfo.version != old_version
+        await asyncio.to_thread(manager.rollback, migration_manager)
+        async with stdio_client(registered) as rolled_streams, ClientSession(*rolled_streams) as rolled:
+            assert (await rolled.initialize()).serverInfo.version == old_version
+    migrated_verify = codex_install.verify_install(standalone)
+    assert migrated_verify["binding_layout"] == "registered_manager"
+    assert migrated_verify["status"] == "verified"
     request = base / "tasks-request.json"
     request.write_text(json.dumps({"project_root": str(project)}), encoding="utf-8")
     cli = subprocess.run(
@@ -579,6 +612,8 @@ async def smoke(base: Path):
         "installed_catalog": installed_metrics,
         "skill_examples_checked": examples,
         "timings": timings,
+        "files_verification": files_receipt,
+        "migrated_verify": migrated_verify,
         "load_origin": installed_origin,
         "tasks_result": outcome,
         "installed_cli": cli_result,

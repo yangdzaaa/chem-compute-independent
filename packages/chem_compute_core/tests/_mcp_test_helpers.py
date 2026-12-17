@@ -15,14 +15,44 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def portable_test_binding() -> tuple[Path, Path] | None:
+    location = os.environ.get("CHEM_COMPUTE_TEST_PORTABLE_ROOT")
+    if not location:
+        return None
+    requested = Path(location).expanduser().absolute()
+    if requested.is_dir():
+        entrypoint = requested / "launch.py"
+        if not entrypoint.is_file():
+            entrypoint = requested / "launch_active.py"
+    else:
+        entrypoint = requested
+    entrypoint = entrypoint.resolve(strict=True)
+    manager_entry = entrypoint
+    with entrypoint.open(encoding="utf-8") as handle:
+        if handle.readline().rstrip() == "# chem.compute.portable-manager-entry.v1":
+            manager_entry = Path(json.loads(handle.readline().removeprefix("# "))).resolve(strict=True)
+    release = entrypoint.parent
+    if manager_entry.name == "launch_active.py":
+        state = json.loads(manager_entry.with_name("active-release.json").read_bytes())
+        release = Path(state["current"]["release"]).resolve(strict=True)
+    elif entrypoint.name != "launch.py":
+        raise AssertionError(f"unknown portable test entrypoint: {entrypoint}")
+    assert not entrypoint.is_relative_to(ROOT) and not release.is_relative_to(ROOT)
+    assert (release / "install-manifest.json").is_file()
+    return entrypoint, release
+
+
 def skill_example(
     skill: str,
     example: str,
     *,
     case: str | None = None,
-    skills_root: Path = ROOT / ".codex" / "skills",
+    skills_root: Path | None = None,
 ) -> dict[str, Any]:
     """Read only the named JSON arguments. The test chooses the allowed MCP operation."""
+    if skills_root is None:
+        binding = portable_test_binding()
+        skills_root = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
     path = skills_root / skill / "SKILL.md"
     marker = f"```json mcp={example}"
     if case is not None:
@@ -285,14 +315,21 @@ def start_mcp_server(
     env_overrides: dict[str, str] | None = None,
     fixture_evidence_root: Path | None = None,
 ) -> subprocess.Popen[bytes]:
-    portable_root = os.environ.get("CHEM_COMPUTE_TEST_PORTABLE_ROOT")
-    portable = Path(portable_root).resolve(strict=True) if portable_root and server == "compute" else None
+    portable = portable_test_binding() if server == "compute" else None
     env = os.environ.copy()
     if portable is not None:
+        temporary = Path(tempfile.gettempdir()).resolve()
+        scoped = {
+            key: env[key]
+            for key in ("CHEM_COMPUTE_PROJECT_ROOT", "CHEM_COMPUTE_EVIDENCE_ROOT", "CHEM_COMPUTE_AUTHORITY_DB")
+            if env.get(key) and Path(env[key]).is_absolute()
+            and Path(env[key]).resolve().is_relative_to(temporary)
+        }
         env = {
             key: value for key, value in env.items()
             if not key.startswith(("CHEM_", "PYTHON"))
         }
+        env.update(scoped)
     else:
         env.setdefault("CHEM_COMPUTE_REPO_ROOT", str(ROOT))
         package_paths = sorted((ROOT / "packages").glob("*/src"))
@@ -303,6 +340,9 @@ def start_mcp_server(
         )
     env.setdefault("OPENBLAS_NUM_THREADS", "1")
     env.update(env_overrides or {})
+    if portable is not None:
+        env.pop("PYTHONPATH", None)
+        env.pop("CHEM_COMPUTE_REPO_ROOT", None)
     if "CHEM_COMPUTE_PROJECT_ROOT" not in env:
         env["CHEM_COMPUTE_PROJECT_ROOT"] = tempfile.mkdtemp(prefix="chem-mcp-project-")
     authority_context: dict[str, object] | None = None
@@ -333,11 +373,9 @@ def start_mcp_server(
     command = [sys.executable, str(ROOT / "tools" / "mcp" / "chem_mcp_server.py")]
     working_directory = ROOT
     if portable is not None:
-        launcher = portable / "launch.py"
-        assert launcher.is_file() and (portable / "install-manifest.json").is_file()
-        assert not portable.is_relative_to(ROOT)
-        command = [sys.executable, "-I", str(launcher)]
-        working_directory = Path(env["CHEM_COMPUTE_PROJECT_ROOT"])
+        command = [sys.executable, "-I", str(portable[0])]
+        working_directory = Path(env["CHEM_COMPUTE_PROJECT_ROOT"]).expanduser().absolute()
+        working_directory.mkdir(parents=True, exist_ok=True)
     if server != "compute":
         # Isolated domain protocol tests inject handlers through the internal
         # SDK seam. Production startup always serves the unified router.

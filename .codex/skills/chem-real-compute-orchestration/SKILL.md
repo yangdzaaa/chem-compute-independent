@@ -827,6 +827,8 @@ For an installation check, use the target interpreter with `-I launch.py --verif
 
 On `install_runtime_in_use`, leave the current session on its installed bytes and retry after it exits. Use the manager and a new release directory when an active session needs to continue across the upgrade. On `install_recovery_required`, verify the listed sibling backups and pass the exact selected backup to `tools/codex_install.py recover --install-root ... --backup ...` while the original path is vacant. On `manifest_launcher_release_mismatch`, verify the bound path and inspect the source and release IDs before reinstalling from the intended source.
 
+For a bound plain `launch.py`, use `tools/codex_install.py migrate --install-root ... --manager-root ... --releases-root ...` to preserve the registration while moving new launches to an independent release. Keep the original program directory while any earlier session may still load its modules. Verify the registered path, inspect `binding_layout` and `launcher.release_root`, then initialize a fresh stdio session and compare versions. Verify manager rollback against the retained independent release.
+
 For known tools on multiple servers, request their complete schemas in one discovery call. The example checks a direct project tool and a routed VASP tool together.
 
 ```json mcp=chem_compute_list_tools case=grouped-schema-reuse

@@ -1,6 +1,7 @@
 """Discovery should return just the requested schemas without loading unrelated engines."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from errno import ENOSPC, EROFS
@@ -19,7 +20,7 @@ from _mcp_test_helpers import (
 )
 
 
-def test_inline_msd_reuses_execution_and_keeps_current_receipts(tmp_path):
+def test_inline_msd_reuses_execution_and_keeps_current_receipts(tmp_path, monkeypatch):
     request = skill_example(
         "chem-real-compute-orchestration",
         "md_analysis_diffusion_from_msd",
@@ -33,10 +34,11 @@ def test_inline_msd_reuses_execution_and_keeps_current_receipts(tmp_path):
     )
     with ExitStack() as stack:
         clients = []
+        original_version = None
         for _ in range(2):
             proc = stack.enter_context(start_mcp_server("compute", env_overrides=env))
             stack.callback(proc.terminate)
-            initialize_mcp(proc)
+            original_version = initialize_mcp(proc)["result"]["serverInfo"]["version"]
             assert (
                 request["server"]
                 in call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
@@ -132,13 +134,37 @@ def test_inline_msd_reuses_execution_and_keeps_current_receipts(tmp_path):
         )
         assert second["execution_reused"] and second["result_reused"]
 
-        for isolated in (
-            dict(env, CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path / "another-project")),
+        another_project = tmp_path / "another-project"
+        another_project.mkdir()
+        isolated_cases = [
+            dict(env, CHEM_COMPUTE_PROJECT_ROOT=str(another_project)),
             dict(env, CHEM_COMPUTE_SOURCE_COMMIT="another-version"),
-        ):
-            proc = stack.enter_context(start_mcp_server("compute", env_overrides=isolated))
+        ]
+        portable_root = os.environ.get("CHEM_COMPUTE_TEST_PORTABLE_ROOT")
+        portable_override = None
+        if portable_root:
+            from tools.mcp import install_portable_mcp as installer
+            portable_override = installer.install(tmp_path / "another-version-release")
+            changed = portable_override / "tools/mcp/servers/services.py"
+            updated = changed.read_bytes() + b"\n# second installed runtime\n"
+            changed.write_bytes(updated)
+            manifest_path = portable_override / "install-manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            manifest["files"]["tools/mcp/servers/services.py"] = {
+                "sha256": sha256(updated).hexdigest(), "bytes": len(updated),
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        for isolated in isolated_cases:
+            if isolated.get("CHEM_COMPUTE_SOURCE_COMMIT") and portable_override:
+                with monkeypatch.context() as context:
+                    context.setenv("CHEM_COMPUTE_TEST_PORTABLE_ROOT", str(portable_override))
+                    proc = stack.enter_context(start_mcp_server("compute", env_overrides=isolated))
+            else:
+                proc = stack.enter_context(start_mcp_server("compute", env_overrides=isolated))
             stack.callback(proc.terminate)
-            initialize_mcp(proc)
+            version = initialize_mcp(proc)["result"]["serverInfo"]["version"]
+            if isolated.get("CHEM_COMPUTE_SOURCE_COMMIT"):
+                assert version != original_version
             assert (
                 request["server"]
                 in call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)["servers"]

@@ -184,6 +184,38 @@ uv pip install --python /absolute/path/dev-env/bin/python phonopy==2.48.0 \
 
 ## 诊断、升级与回滚
 
+### 保留 Codex 已注册的普通入口
+
+已有 `python -I /…/旧安装/launch.py` 时，可以保留这条注册命令并切换到 manager。
+准备两个尚不存在的仓外目录，分别存放 manager 和两个独立发行。执行前确认选中的是安装副本。
+
+```text
+python tools/codex_install.py migrate --install-root "/absolute/path/to/旧安装" \
+  --manager-root "/absolute/path/to/manager" \
+  --releases-root "/absolute/path/to/releases" --json
+python tools/codex_install.py verify --install-root "/absolute/path/to/旧安装" --json
+```
+
+安装器从旧清单复制并核验回滚发行，再验证新发行。最后原子替换旧路径的 `launch.py` 为转接入口。
+已在运行的进程继续从原目录加载旧模块，因而原目录及其程序文件须保留。
+迁移期间刚启动的客户端若收到完整性或发行不一致错误，等迁移完成后重连。
+转接前中断时原入口仍在。可保留回执指出的候选目录，再选两处新的空闲目录重试。
+转接后使用 manager 的 `activate` 和 `rollback`。普通 `--overwrite` 会拒绝 manager、转接路径及已启用过的发行目录。
+
+`verify` 的 `binding_layout` 标明检查的是直接发行、manager 还是已注册的转接入口。
+新发行的 `launcher.release_root` 给出实际核验的目录，`release_id` 和 `runtime_sha256` 可用于跟踪当前版本。
+外部解释器生成的标准 `__pycache__` 若有已登记源码，安装器保留缓存但启动时只编译已核验的源码。
+孤立字节码、链接、额外模块和同长度修改仍会被拒绝。
+新版 manager 的 `.activation.lock` 可留存，切换进程退出即释放锁。如果见到旧版 `.activation-lock` 目录，
+先确认旧版切换已结束，再将旧锁目录移到保留位置。
+
+CPython 的 `-I` 会忽略 `PYTHON*` 环境变量。启动器在进程内禁止写入字节码，并对所部署
+的模块从源码构造代码对象。标准非隔离子进程还会继承禁止写入的环境选项。
+[CPython 3.12 命令行](https://docs.python.org/3.12/using/cmdline.html#cmdoption-I) ·
+[CPython 3.12 importlib](https://docs.python.org/3.12/library/importlib.html#importlib.util.source_from_cache)
+
+### 从独立发行目录启动
+
 安装副本带有 `manage.py`。管理目录、每个不可变发行目录和 Python 环境都在开发仓库之外。首次启用或升级先建立新的发行目录和对应环境，再执行：
 
 ```text
