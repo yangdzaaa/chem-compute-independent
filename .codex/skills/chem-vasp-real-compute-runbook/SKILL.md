@@ -656,7 +656,7 @@ For restructured slabs, set `pair.mapping_analysis` with an ambiguity tolerance 
   "dataset": {
     "detail": true,
     "files": {
-      "1": {"pair": {"adsorbed_origin_shift_fractional": [-0.25, 0, 0]}}
+      "1": {"directory": "sample-1", "pair": {"directory": "clean-1", "facet": "111", "site": "top", "clean_to_adsorbed": [1], "max_shift_angstrom": 0.5, "charge_tolerance_e": 0.01, "adsorbed_origin_shift_fractional": [-0.25, 0, 0]}}
     }
   }
 }
@@ -759,7 +759,7 @@ With a DDEC charge-balance tolerance, complete XML atom-type valences and `NELEC
 The curve header and integrated list must agree on the ordered species and atom indices. Legacy list entries with a bond multiplicity above one aggregate several bonds and leave their periodic images unknown. Use an image-resolved output to compare individual bonds, and never substitute a divided legacy average for a measured image.
 
 ```json mcp=lobster_run_and_parse case=compressed_bond
-{"parse_only": true, "cohp_label": "1"}
+{"workdir": "/path/to/lobster-run", "parse_only": true, "cohp_label": "1"}
 ```
 
 Set `workdir` to the local directory with the LOBSTER log, curve and integrated list. Read-only parsing and the dataset accept gzip companions when the respective plain files are absent. Each source digest identifies the stored bytes. Check `quality_issues` for conflicting spin counts or a log that says the selected population was skipped. Verify that the files came from the same run before applying the observed ICOHP to a dataset. A corrupt or truncated file, declared grid size mismatch or conflicting population type leaves the affected observation unavailable. A nonfinite integrated-list value leaves that spin's ICOHP or ICOOP empty and preserves valid curve-derived values. Restore the complete companion and retry with its current digest.
