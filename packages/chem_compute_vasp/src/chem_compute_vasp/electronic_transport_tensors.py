@@ -1,10 +1,17 @@
 """Dissipation checks and open-circuit reductions on the native transport grid."""
 
 import csv
+import math
 from collections import Counter
 from io import StringIO
 
 import numpy as np
+
+from chem_compute_vasp.electronic_transport_references import (
+    CarrierReference,
+    bracket,
+    lattice_series,
+)
 
 # G18.10 native tables contain ten significant digits. Allow for rounding
 # in both operands and in the derived difference, relative to tensor scale.
@@ -86,10 +93,11 @@ def reciprocal_reduction(conductivity, seebeck, heat, temperature):
         return power, kappa, None
 
 
-def transport_page(tables, coordinates, inactive, options):
+def transport_page(tables, coordinates, inactive, options, *, artifact=None, artifact_issue=None):
     active = tuple(axis for axis in "xyz" if axis != inactive)
     vector = options.get("direction")
     direction = None
+    full_direction = None
     if vector is not None:
         vector = np.asarray(vector, dtype=float)
         scale = np.max(np.abs(vector)) if vector.shape == (3,) else 0
@@ -99,6 +107,7 @@ def transport_page(tables, coordinates, inactive, options):
         direction /= np.linalg.norm(direction)
         if inactive and abs(direction["xyz".index(inactive)]) > 1e-12:
             raise ValueError("transport_direction_must_lie_in_periodic_plane")
+        full_direction = direction.copy()
         direction = direction[["xyz".index(axis) for axis in active]]
         direction /= np.linalg.norm(direction)
     offset = options.get("offset", 0)
@@ -108,38 +117,13 @@ def transport_page(tables, coordinates, inactive, options):
         raise ValueError("transport_csv_requires_direction")
     mu_window = options.get("chemical_potential_window_ev")
     temperature_window = options.get("temperature_window_k")
-    lattice = options.get("lattice_thermal_conductivity")
-    carrier = options.get("carrier_reference")
-    lattice_by_temperature = {}
-    carrier_by_mu_temperature = {}
-    if lattice is not None:
-        if lattice.get("unit") != "W/m/K":
-            raise ValueError("lattice_thermal_conductivity_unit_must_be_W_per_M_K")
-        temperatures = lattice.get("temperatures_k", [])
-        values = lattice.get("values_w_m_k", [])
-        if (
-            not lattice.get("source")
-            or not lattice.get("source_sha256")
-            or len(temperatures) != len(values)
-            or not temperatures
-            or any(not np.isfinite(float(value)) or float(value) < 0 for value in values)
-        ):
-            raise ValueError("lattice_thermal_conductivity_reference_invalid")
-        lattice_by_temperature = dict(zip(map(float, temperatures), map(float, values), strict=True))
-    if carrier is not None:
-        if carrier.get("unit") != "cm^-3" or not carrier.get("source") or not carrier.get("source_sha256"):
-            raise ValueError("carrier_reference_invalid")
-        for entry in carrier.get("values", []):
-            key = (float(entry["chemical_potential_ev"]), float(entry["temperature_k"]))
-            concentration = float(entry["concentration_cm3"])
-            if concentration < 0 or not np.isfinite(concentration):
-                raise ValueError("carrier_concentration_invalid")
-            if key in carrier_by_mu_temperature:
-                raise ValueError("carrier_reference_duplicate_coordinate")
-            carrier_by_mu_temperature[key] = {
-                "type": entry["carrier_type"],
-                "concentration_cm3": concentration,
-            }
+    temperatures, lattice_values, lattice_issue = lattice_series(
+        options, artifact, full_direction, inactive,
+    )
+    lattice_issue = artifact_issue or lattice_issue
+    lattice_interpolate = options.get("lattice_temperature_interpolation") == "linear"
+    carrier = CarrierReference(options.get("carrier_reference"))
+    sort_by = options.get("sort_by", "native")
     for window in (mu_window, temperature_window):
         if window is not None and (not np.isfinite(window).all() or window[0] > window[1]):
             raise ValueError("transport_window_bounds_invalid")
@@ -151,20 +135,29 @@ def transport_page(tables, coordinates, inactive, options):
             continue
         if temperature_window is not None and not temperature_window[0] <= temperature <= temperature_window[1]:
             continue
-        if offset <= matched_rows < offset + limit:
+        if sort_by != "native" or offset <= matched_rows < offset + limit:
             indices.append(index)
         matched_rows += 1
+    if sort_by != "native":
+        def sort_key(index):
+            mu = coordinates[index]["chemical_potential_ev"]
+            temperature = coordinates[index]["temperature_k"]
+            if sort_by == "temperature":
+                return temperature, mu
+            _, concentration, _ = carrier.at(mu, temperature)
+            return concentration is None, concentration or 0, temperature, mu
+
+        indices = sorted(indices, key=sort_key)[offset:offset + limit]
     tensors = {name: matrices(table, active, indices) for name, table in tables.items()} if indices else {}
     rows = []
     for position, index in enumerate(indices):
         row = dict(coordinates[index])
         temperature = row["temperature_k"]
-        carrier_value = carrier_by_mu_temperature.get(
-            (float(row["chemical_potential_ev"]), float(temperature))
-        )
-        row["carrier_type"] = carrier_value["type"] if carrier_value else None
-        row["carrier_concentration_cm3"] = carrier_value["concentration_cm3"] if carrier_value else None
-        row["carrier_reference_match"] = carrier_value is not None
+        carrier_type, concentration, carrier_match = carrier.at(row["chemical_potential_ev"], temperature)
+        row["carrier_type"] = carrier_type
+        row["carrier_concentration_cm3"] = concentration
+        row["carrier_reference_match"] = carrier_type is not None
+        row["carrier_match_method"] = carrier_match
         quantities = {name: values[position] for name, values in tensors.items()}
         sigma = quantities.get("conductivity")
         seebeck = quantities.get("seebeck")
@@ -183,8 +176,16 @@ def transport_page(tables, coordinates, inactive, options):
         else:
             power, kappa, issue = reciprocal_reduction(sigma, seebeck, heat, temperature)
         row["reduction_issue"] = issue
-        lattice_value = lattice_by_temperature.get(float(temperature))
+        match = bracket(temperatures, temperature, interpolate=lattice_interpolate)
+        lattice_value = None
+        row["lattice_temperature_match"] = None
+        if match is not None:
+            left, right, fraction = match
+            lattice_value = float((1 - fraction) * lattice_values[left] + fraction * lattice_values[right])
+            row["lattice_temperature_match"] = "exact" if left == right else "interpolated"
         row["lattice_thermal_conductivity_w_m_k"] = lattice_value
+        row["total_zt"] = None
+        row["total_zt_reason"] = lattice_issue or "lattice_temperature_unmatched"
         if direction is None:
             row["power_factor_tensor_w_m_k2"] = power.tolist() if power is not None else None
             row["open_circuit_kappa_tensor_w_m_k"] = kappa.tolist() if kappa is not None else None
@@ -202,16 +203,19 @@ def transport_page(tables, coordinates, inactive, options):
                     )
                     value = None
                 row[name] = value if value is not None and np.isfinite(value) else None
-            if kappa is not None and lattice_value is not None and power is not None:
-                total = float(direction @ kappa @ direction) + lattice_value
-                row["total_zt"] = (
-                    temperature * float(direction @ power @ direction) / total
-                    if total > 0 else None
-                )
-            else:
-                row["total_zt"] = None
+            electronic_kappa, power_factor = row["open_circuit_kappa_w_m_k"], row["power_factor_w_m_k2"]
+            if lattice_value is not None:
+                row["total_zt_reason"] = issue or "open_circuit_electronic_transport_unavailable"
+                if issue is None and electronic_kappa is not None and power_factor is not None:
+                    total = electronic_kappa + lattice_value
+                    row["total_zt_reason"] = "invalid_total_thermal_conductivity"
+                    if math.isfinite(total) and total > 0 and electronic_kappa >= 0 and power_factor >= 0:
+                        zt = temperature * power_factor / total
+                        if math.isfinite(zt):
+                            row["total_zt"] = zt
+                            row["total_zt_reason"] = None
         if direction is None:
-            row["total_zt"] = None
+            row["total_zt_reason"] = "direction_required_for_total_zt"
         rows.append(row)
     result = {
         "active_cartesian_axes": list(active),
@@ -220,10 +224,12 @@ def transport_page(tables, coordinates, inactive, options):
         "next_offset": offset + len(rows) if rows and offset + len(rows) < matched_rows else None,
         "encoding": encoding,
         "total_zt": None,
-        "total_zt_reason": (
-            "directional_electronic_and_lattice_thermal_conductivity_required"
-            if direction is not None and lattice_by_temperature
-            else "lattice_thermal_conductivity_unavailable_or_direction_missing"
+        "total_zt_reason": lattice_issue or "see_directional_rows",
+        "rows_with_total_zt": sum(row["total_zt"] is not None for row in rows),
+        "lattice_source_evidence": (
+            {key: value for key, value in artifact.items() if key not in {"temperatures_k", "tensors_w_m_k"}}
+            | {"material_pairing": "caller_declared", "material_id": options["lattice_phono3py"]["material_id"]}
+            if artifact else None
         ),
         "rows_with_open_circuit_kappa": sum(
             row.get("open_circuit_kappa_w_m_k", row.get("open_circuit_kappa_tensor_w_m_k")) is not None
@@ -238,10 +244,11 @@ def transport_page(tables, coordinates, inactive, options):
         output = StringIO()
         columns = (
             "chemical_potential_ev", "temperature_k", "conductivity_dissipation", "reduction_issue",
-            "conductivity_s_m", "seebeck_v_k", "heat_current_coefficient_w_m_k",
+            "conductivity_s_m", "raw_directional_conductivity_s_m", "seebeck_v_k", "heat_current_coefficient_w_m_k",
             "power_factor_w_m_k2", "open_circuit_kappa_w_m_k",
             "lattice_thermal_conductivity_w_m_k", "total_zt", "carrier_type",
-            "carrier_concentration_cm3", "carrier_reference_match",
+            "carrier_concentration_cm3", "carrier_reference_match", "carrier_match_method",
+            "total_zt_reason", "lattice_temperature_match",
         )
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\n")
         writer.writeheader()

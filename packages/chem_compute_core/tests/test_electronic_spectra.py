@@ -529,6 +529,93 @@ def test_optical_window_skill_example_stdio(tmp_path):
         server.wait()
 
 
+def test_optical_constants_bulk_sheet_and_mcp_boundaries(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="optical_window")
+    args["workdir"] = str(tmp_path)
+    sample = args["analysis_batch"]["samples"][0]
+    xml = (
+        '<modeling><i name="ALGO">Normal</i><structure name="finalpos"><crystal>'
+        '<varray name="basis"><v>3 0 0</v><v>0 4 0</v><v>0 0 10</v></varray></crystal>'
+        '<varray name="positions"><v>0 0 0</v></varray></structure>'
+        '<dielectricfunction comment="density"><real><array><set>'
+        '<r>0 4 4 4 0 0 0</r><r>1 4 4 4 0 0 0</r>'
+        '</set></array></real><imag><array><set>'
+        '<r>0 0 0 0 0 0 0</r><r>1 0 0 0 0 0 0</r>'
+        '</set></array></imag></dielectricfunction></modeling>'
+    )
+    path = tmp_path / "optics.xml"
+    path.write_text(xml)
+    sample.update(
+        id="analytic-optics", path=path.name, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        photon_window_ev=[0.2, 0.8], optical_constants={
+            "model": "bulk", "surface_normal": [0, 0, 1],
+        },
+    )
+    server = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        response = call_mcp_tool(server, "chem_compute_call_tool", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+        }, 3)
+        assert response["handler_executed"] and response["result"]["records"], response["result"]
+        record = response["result"]["records"][0]
+        constants = record["optical_constants"]
+        assert constants["values"]["refractive_index"] == pytest.approx([2, 2])
+        assert constants["values"]["reflectance"] == pytest.approx([1 / 9, 1 / 9])
+        assert constants["values"]["absorption_cm_inverse"] == pytest.approx([0, 0])
+        assert constants["integral"] == {"quantity": "absorption_cm_inverse", "value": 0.0}
+        sample["optical_constants"] = {"model": "sheet", "surface_normal": [0, 0, 1], "vacuum_axis_1based": 3}
+        sheet = call_mcp_tool(server, "chem_compute_call_tool", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+        }, 4)["result"]["records"][0]["optical_constants"]
+        assert sheet["cell_height_angstrom"] == pytest.approx(10)
+        assert sheet["values"]["sheet_conductivity_real_s"] == pytest.approx([0, 0])
+        assert sheet["values"]["sheet_conductivity_imag_s"][1] < 0
+        sample["optical_constants"]["surface_normal"] = [1, 0, 0]
+        blocked = call_mcp_tool(server, "chem_compute_call_tool", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+        }, 5)["result"]
+        assert blocked["errors"][0]["reason"] == "optical_polarization_not_transverse_to_surface_normal"
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_native_lattice_tensor_uses_full_cartesian_direction():
+    from chem_compute_vasp.electronic_transport_tensors import transport_page
+
+    axes = ["xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"]
+    tables = {
+        "conductivity": {"axes": axes, "values": [[2, 0, 0, 0, 3, 0, 0, 0, 4]]},
+        "seebeck": {"axes": axes, "values": [[0.001, 0, 0, 0, 0.001, 0, 0, 0, 0.001]]},
+        "heat_current_coefficient": {"axes": axes, "values": [[1, 0, 0, 0, 1, 0, 0, 0, 1]]},
+    }
+    artifact = {
+        "source_sha256": "a" * 64,
+        "temperatures_k": [300],
+        "tensors_w_m_k": [[[2, 0, 0], [0, 3, 0], [0, 0, 4]]],
+        "mesh": [2, 2, 2], "dataset": "kappa", "solver_evidence": "review",
+    }
+    page = transport_page(
+        tables, [{"chemical_potential_ev": 0.0, "temperature_k": 300}], None,
+        {"direction": [2, -1, 0], "lattice_phono3py": {
+            "material_id": "analytic", "source": {"id": "kappa", "path": "kappa.hdf5", "source_sha256": "a" * 64},
+            "unit": "W/m/K", "electronic_source_sha256": "b" * 64,
+        }},
+        artifact=artifact,
+    )
+    row = page["rows"][0]
+    assert row["lattice_thermal_conductivity_w_m_k"] == pytest.approx(2.2)
+    assert row["total_zt"] is not None
+
+
 def test_static_response_skill_example_stdio(tmp_path):
     import gzip
     import hashlib

@@ -145,6 +145,16 @@ def dos_schema():
     return schema
 
 
+def optical_constants_schema():
+    return object_schema({
+        "model": {"enum": ["bulk", "sheet"]},
+        "surface_normal": {
+            "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"},
+        },
+        "vacuum_axis_1based": {"type": "integer", "minimum": 1, "maximum": 3},
+    }, ["model", "surface_normal"])
+
+
 def analysis_schema():
     sample = source_schema()
     optical_reference = source_schema()
@@ -184,6 +194,7 @@ def analysis_schema():
             **optical_reference,
             "description": "Optics only. Hash-bound independent-particle XML for comparison with a BSE spectrum on the same ordered geometry.",
         },
+        optical_constants=optical_constants_schema(),
         gw_iteration={
             "type": "integer", "minimum": 1,
             "description": "GW only. Select the numbered QP iteration as printed by VASP.",
@@ -205,6 +216,20 @@ def analysis_schema():
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
             "encoding": {"type": "string", "enum": ["json", "csv"]},
+            "sort_by": {"enum": ["native", "temperature", "carrier_concentration"]},
+            "lattice_temperature_interpolation": {"enum": ["exact", "linear"]},
+            "lattice_phono3py": object_schema({
+                "source": source_schema(),
+                "unit": {"const": "W/m/K"},
+                "solver": {"enum": ["lbte", "rta"]},
+                "material_id": {"type": "string", "minLength": 1},
+                "electronic_source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                "phonon_to_electronic_rotation": {
+                    "type": "array", "minItems": 3, "maxItems": 3, "items": {
+                        "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"},
+                    },
+                },
+            }, ["source", "unit", "material_id", "electronic_source_sha256"]),
             "lattice_thermal_conductivity": {
                 "type": "object",
                 "properties": {
@@ -221,6 +246,9 @@ def analysis_schema():
                 "type": "object",
                 "properties": {
                     "unit": {"const": "cm^-3"},
+                    "energy_reference": {"enum": ["wannier_native", "relative_to_fermi"]},
+                    "offset_to_wannier_ev": {"type": "number"},
+                    "interpolation": {"enum": ["exact", "linear_mu"]},
                     "source": {"type": "string", "minLength": 1},
                     "source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
                     "values": {"type": "array", "items": {
@@ -608,7 +636,8 @@ def dataset_schema():
                                 "type": "array", "minItems": 1, "uniqueItems": True,
                                 "items": {"enum": ["dos", "occupation", "projection", "epsilon_real",
                                                    "epsilon_imag", "absorption", "cohp", "icohp",
-                                                   "coop", "icoop"]},
+                                                   "coop", "icoop", "refractive_index", "extinction_coefficient",
+                                                   "reflectance", "sheet_conductivity_real", "sheet_conductivity_imag"]},
                             },
                         },
                         ["reference"],
@@ -620,6 +649,7 @@ def dataset_schema():
                         "items": {"type": "number"},
                     },
                     "response": identity,
+                    "optical_constants": optical_constants_schema(),
                     "offset": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 20000},
                 }

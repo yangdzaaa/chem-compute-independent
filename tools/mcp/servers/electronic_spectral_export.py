@@ -9,7 +9,8 @@ from collections import defaultdict
 QUANTITIES_BY_REFERENCE = {
     "E-E_F": {"dos", "occupation", "projection"},
     "E-E_F (LOBSTER)": {"cohp", "icohp", "coop", "icoop"},
-    "photon": {"epsilon_real", "epsilon_imag", "absorption"},
+    "photon": {"epsilon_real", "epsilon_imag", "absorption", "refractive_index", "extinction_coefficient",
+               "reflectance", "sheet_conductivity_real", "sheet_conductivity_imag"},
 }
 
 
@@ -110,17 +111,31 @@ def observations(record, source, dos, quality):
     if optics:
         if optics["negative_loss_points"]:
             quality["absorption"] = "negative_loss"
+        columns = {
+            "epsilon_real": (optics["epsilon_real"], "dimensionless"),
+            "epsilon_imag": (optics["epsilon_imag"], "dimensionless"),
+        }
+        constants = optics.get("optical_constants")
+        values = constants["values"] if constants else optics
+        if constants and constants["unavailable_rows"]:
+            quality["optical_constants"] = "some_optical_modes_unavailable"
+        for field, quantity, unit in (
+            ("absorption_cm_inverse", "absorption", "cm^-1"),
+            ("refractive_index", "refractive_index", "dimensionless"),
+            ("extinction_coefficient", "extinction_coefficient", "dimensionless"),
+            ("reflectance", "reflectance", "dimensionless"),
+            ("sheet_conductivity_real_s", "sheet_conductivity_real", "S"),
+            ("sheet_conductivity_imag_s", "sheet_conductivity_imag", "S"),
+        ):
+            if field in values:
+                columns[quantity] = values[field], unit
         for i, energy in enumerate(optics["photon_ev"]):
-            for field, quantity, unit in (
-                ("epsilon_real", "epsilon_real", "dimensionless"),
-                ("epsilon_imag", "epsilon_imag", "dimensionless"),
-                ("absorption_cm_inverse", "absorption", "cm^-1"),
-            ):
+            for quantity, (column, unit) in columns.items():
                 yield (
                     quantity,
                     energy,
                     "photon",
-                    optics[field][i],
+                    column[i],
                     unit,
                     None,
                     None,
@@ -224,6 +239,7 @@ def spectra(config, base, sources):
             sha256=hashlib.sha256(content.encode()).hexdigest(),
             polarization=opt.get("polarization"),
             response=opt.get("response"),
+            **({"optical_constants": opt["optical_constants"]} if "optical_constants" in opt else {}),
             **({"selection": selection} if selection else {}),
             projection_convention="Raw scalar weights on requested ion and orbital. Completeness and orthogonality are not established.",
             bond_convention="Raw COHP negative bonding, COOP positive bonding. Integral columns use native lower boundary.",
