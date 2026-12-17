@@ -31,6 +31,39 @@ def tools() -> list[ToolSpec]:
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
     limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
+    cv_pair = {**edges, "maxItems": 2}
+    paired_samples = {"type": "array", "items": cv_pair, "minItems": 1, "maxItems": 100000}
+    surface_trace = {
+        "path": {"type": "string"},
+        "continuations": {"type": "array", "items": {"type": "string"}, "maxItems": 31},
+        "time_unit": {"enum": ["fs", "ps", "ns"]},
+    }
+    temperature = {"type": "number", "exclusiveMinimum": 0}
+    surface = object_schema({
+        "axes": {"type": "array", "minItems": 2, "maxItems": 2, "items": object_schema({
+            "name": {"type": "string", "minLength": 1, "description": "CV name or exact COLVAR column."},
+            "unit": {"type": "string", "minLength": 1},
+            "edges": {**edges, "maxItems": 257},
+            "period": {"type": "number", "exclusiveMinimum": 0},
+        }, required=["name", "unit", "edges"])},
+        "windows": {"type": "array", "minItems": 2, "maxItems": 32, "items": object_schema({
+            "center": cv_pair,
+            "k": {**cv_pair, "items": {"type": "number", "exclusiveMinimum": 0}},
+            "temperature_k": temperature,
+            "samples": paired_samples,
+            "colvar": object_schema(surface_trace, required=["path", "time_unit"]),
+        }, required=["center", "k"]) | {"oneOf": [{"required": ["samples"]}, {"required": ["colvar"]}]}},
+        "reweight": object_schema({
+            "samples": paired_samples,
+            "rbias_kj_mol": samples,
+            "temperature_k": temperature,
+            "colvar": object_schema(surface_trace | {
+                "bias": {"type": "string", "description": "PLUMED rbias column containing V-c(t)."},
+                "energy_unit": {"enum": ["kJ/mol", "kcal/mol"]},
+            }, required=["path", "time_unit", "bias", "energy_unit"]),
+        }) | {"oneOf": [{"required": ["samples", "rbias_kj_mol"]}, {"required": ["colvar"]}]},
+        "reference_cell": {**indices, "minItems": 2, "maxItems": 2},
+    }, required=["axes"]) | {"oneOf": [{"required": ["windows"]}, {"required": ["reweight"]}]}
     thermo=object_schema({"time_ps":edges,"temperature_k":edges,"pressure_bar":edges,"potential_kj_mol":edges,"potential_limits":limits,"temperature_limits":limits,"pressure_limits":limits,
         "weighting":{"enum":["saved_frames","elapsed_time"],"description":"Default saved_frames. Elapsed time integrates left-held observations and compares equal-duration halves."},
         "elapsed_blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Optional elapsed-time block count for thermodynamic SEM; assumes block independence."},
@@ -39,9 +72,10 @@ def tools() -> list[ToolSpec]:
         _aimd_tool(),
         ToolSpec(
             name="md_analysis_bias",
-            description="1D PMF from equilibrated samples. Supply harmonic umbrella windows (k in kJ/mol/CV²) for WHAM or MBAR, or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
+            description="1D PMF or two-CV free-energy surface from equilibrated samples. Use harmonic umbrella windows (k in kJ/mol/CV²) or Metadynamics with rbias=V-c(t) in kJ/mol. Use consistent CV units.",
             input_schema=object_schema({
-                **refs,"edges":edges,"temperature_k":{"type":"number","exclusiveMinimum":0},
+                **refs,"edges":edges,"temperature_k":temperature,
+                "surface": surface | {"description": "Two-axis histogram with separable harmonic MBAR windows or corrected bias per observed CV pair. Optional blocks use a common reference_cell."},
                 "period":{"type":"number","exclusiveMinimum":0,"description":"Wrap samples into one full period. Use shortest harmonic distances and check overlap across seam."},
                 "cv_unit":{"type":"string","minLength":1},
                 "topology":{"type":"string"},"distance_pair":{**indices,"minItems":2,"maxItems":2},
@@ -66,6 +100,10 @@ def tools() -> list[ToolSpec]:
                     "type": "object",
                     "description": "Opt-in reuse of closed COLVAR segments, sampling diagnostics and compatible WHAM histograms. Pass {} initially.",
                 },
+                "colvar_state_encoding": {
+                    "enum": ["json", "gzip_base64"],
+                    "description": "Optional compact transport of COLVAR segment state. Return the complete packed object on a subsequent request. Default json.",
+                },
                 "blocks":{"type":"integer","minimum":2,"maximum":32,"description":"Equal contiguous blocks per series. For repeated WHAM grids, apply within each replica. SEM assumes independent blocks."},
                 "reference_bin":{"type":"integer","minimum":0,"description":"Required with blocks. Estimate SEM of each PMF difference to this zero-based bin."},
                 "contrast_path_bins": {**indices, "minItems": 2, "description": "Ordered contiguous zero-based bins for endpoint difference and path maximum above the first bin. May cross the seam on a periodic grid."},
@@ -78,7 +116,7 @@ def tools() -> list[ToolSpec]:
                 ) | {"description": "One harmonic grid and a contrast path. Resample complete contiguous blocks independently in each window; requires 4-32 blocks."},
                 "windows":{"type":"array","items":object_schema({"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"},"samples":samples},required=["center","k","samples"])},
                 "metadynamics":object_schema({"samples":samples,"rbias_kj_mol":samples},required=["samples","rbias_kj_mol"]),
-            },required=["edges","temperature_k"]),
+            },required=["temperature_k"]) | {"oneOf": [{"required": ["edges"]}, {"required": ["surface"]}]},
             handler=md_analysis_bias,
         ),
         ToolSpec(
@@ -99,6 +137,7 @@ def tools() -> list[ToolSpec]:
                                 "seed": {"type": "integer", "minimum": 1},
                                 "thermo": thermo,
                                 "expected_last_step": {"type": "integer", "description": "Override the requested final integrator step for this replica."},
+                                "extract": {**indices, "minItems": 0, "description": "Override requested frames for this seed. Use [] to skip its extraction."},
                                 "time_grid": object_schema(
                                     {
                                         "sampling_tick_ps": {"type": "number", "exclusiveMinimum": 0},
@@ -132,6 +171,15 @@ def tools() -> list[ToolSpec]:
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
+                    "surface_motion": {"type": "boolean", "description": "Track the selected reference plane's periodic fractional height and candidate nonaffine normal displacement; requires stride=1."},
+                    "step_clock": object_schema({
+                        "dt_ps": {"type": "number", "exclusiveMinimum": 0},
+                        "origin_ps": {"type": "number"},
+                        "max_step_gap": {"type": "integer", "minimum": 1},
+                        "first_step": {"type": "integer", "description": "Optional expected first stored frame before discard. Reject loss of an initial segment."},
+                    }, required=["dt_ps", "origin_ps", "max_step_gap"]) | {
+                        "description": "Validate each XTC/TRR frame against time=origin_ps+dt_ps*step and bound gaps. May accompany the irregular time grid for variable save cadence.",
+                    },
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
                     "block_frames": {"type": "integer", "minimum": 1},
                     "joint_blocks": {"type": "boolean", "description": "Full with stride 1 returns C/N block moments and source identities. Density with a declared tick grid returns resumable elapsed joint moments."},
@@ -141,7 +189,8 @@ def tools() -> list[ToolSpec]:
                         "description": "Density only. With joint_blocks and a tick grid, retain continuous jointly occupied spells across segments.",
                     },
                     "charge_profile": object_schema(
-                        {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1}},
+                        {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1},
+                         "electrode_atoms": indices | {"description": "The electrode atom indices for slab charge compensation. Use the same topology order as charges_e."}},
                         required=["charges_e", "source_ref"],
                     ),
                     "charge_segment_page": object_schema(
@@ -322,6 +371,18 @@ def tools() -> list[ToolSpec]:
                     "msd_unit": {"type": "string", "enum": ["nm^2", "angstrom^2", "m^2"]},
                     "fit_start": {"type": "number", "minimum": 0},
                     "fit_end": {"type": "number", "exclusiveMinimum": 0},
+                    "finite_size": object_schema({
+                        "geometry": {"const": "homogeneous_bulk_cubic_pbc"},
+                        "cell_nm": {"type": "array", "minItems": 3, "maxItems": 3,
+                                    "items": {**edges, "minItems": 3, "maxItems": 3}},
+                        "temperature_k": temperature,
+                        "shear_viscosity_mpa_s": {"type": "number", "exclusiveMinimum": 0},
+                        "viscosity_source_ref": {"type": "string", "minLength": 1},
+                        "cell_source_ref": {"type": "string", "minLength": 1},
+                    }, required=["geometry", "cell_nm", "temperature_k", "shear_viscosity_mpa_s",
+                                 "viscosity_source_ref", "cell_source_ref"]) | {
+                        "description": "Report the separate Yeh-Hummer term for a declared fixed cubic bulk cell with periodic boundaries, independently sourced shear viscosity in mPa s and a 3D MSD fit.",
+                    },
                     "topology_ref": {"type": "string"},
                     "force_field_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
@@ -432,9 +493,28 @@ def md_analysis_bias(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["blockers"]:
         return md_analysis_blocked_payload(readiness)
-    from chem_compute_md.bias import profile
+    options = {k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    encoding = options.pop("colvar_state_encoding", "json")
+    state = options.get("colvar_segment_state")
+    if encoding != "json" or (state and "encoding" in state):
+        from chem_compute_md.trajectory_state import ENCODING, pack_state, unpack_state
 
-    result = profile(**{k: v for k, v in arguments.items() if not k.endswith("_ref")})
+        if state is None or encoding not in ("json", ENCODING):
+            raise ValueError("compact COLVAR transport requires colvar_segment_state")
+        if "encoding" in state:
+            options["colvar_segment_state"] = unpack_state(state)
+    if "surface" in options:
+        from chem_compute_md.bias_surface import surface_profile
+
+        if options.keys() - {"surface", "temperature_k", "time_range_ps", "blocks", "colvar_segment_state"}:
+            raise ValueError("surface cannot be combined with one-dimensional bias options")
+        result = surface_profile(**options)
+    else:
+        from chem_compute_md.bias import profile
+
+        result = profile(**options)
+    if encoding != "json" and "colvar_segment_state" in result:
+        result["colvar_segment_state"] = pack_state(result["colvar_segment_state"])
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 
@@ -458,6 +538,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     result = analyze_segments(**options)
     if encoding != "json" and "resume_state" in result:
         result["resume_state"] = pack_state(result["resume_state"])
+    replica_extract = {row["seed"]: row["extract"] for row in options.get("replicas", []) if "extract" in row}
     for run in result.get("replicas",[result]):
         if "time_ps" not in run or response=="full" or (
             response=="auto" and (run["frames"]<=1024 or run.get("snapshots"))
@@ -491,7 +572,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
                 ):
                     layer.pop(field, None)
         run.get("joint_blocks", {}).get("elapsed", {}).pop("blocks", None)
-        if not options.get("extract"):
+        if not replica_extract.get(run.get("seed"), options.get("extract")):
             run.pop("snapshots",None)
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
@@ -648,7 +729,7 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["status"] != "PASS":
         return md_analysis_blocked_payload(readiness)
-    from chem_compute_md.msd_fit import MsdFitParameters, fit_msd
+    from chem_compute_md.msd_fit import MsdFitParameters, cubic_size_sensitivity, fit_msd
 
     fields = MsdFitParameters.model_fields
     parameters = MsdFitParameters.model_validate(
@@ -659,6 +740,10 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     diagnostic = fit_msd(arguments["time"], arguments["msd"], parameters)
     if diagnostic["status"] != "estimated":
         raise ValueError(diagnostic["reason"])
+    if "finite_size" in arguments:
+        diagnostic["finite_size_sensitivity"] = cubic_size_sensitivity(
+            arguments["finite_size"], parameters, diagnostic,
+        )
     return md_boundary_payload(
         {
             "status": "ok",

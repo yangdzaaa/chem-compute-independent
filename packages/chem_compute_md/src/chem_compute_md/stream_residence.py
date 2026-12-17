@@ -415,3 +415,94 @@ def report_solvent(state, options, result, horizon=None):
                 cutoff_nm=spec["condition"]["cutoff_nm"],
             )
         )
+
+
+def summarize_replica_horizon(runs, horizon):
+    """Use a replica as the uncertainty unit on a shared observation horizon."""
+    from scipy.stats import t
+
+    def measure(rows):
+        observations = [
+            row["residence_at_horizon"] if row is not None else {"restricted_mean_ps": None}
+            for row in rows
+        ]
+        seeds = [run["seed"] for run in runs]
+        missing = [
+            seed
+            for seed, row in zip(seeds, observations, strict=True)
+            if row["restricted_mean_ps"] is None
+        ]
+        details = dict(
+            contributing_replicas=len(seeds) - len(missing), insufficient_follow_up_seeds=missing
+        )
+        if missing:
+            return details | dict(
+                status="insufficient_common_follow_up",
+                mean_ps=None,
+                ci95_ps=None,
+                survival_mean=None,
+                survival_ci95=None,
+            )
+        stats = np.asarray(
+            [[row["restricted_mean_ps"], row["survival_at_horizon"]] for row in observations]
+        )
+        means = stats.mean(axis=0)
+        intervals = [None, None]
+        status = "no_observed_exits"
+        if any(row["exits_observed"] for row in observations):
+            err = stats.std(axis=0, ddof=1) * (t.ppf(0.975, len(rows) - 1) / np.sqrt(len(rows)))
+            intervals = np.clip(
+                np.column_stack((means - err, means + err)), 0, [[horizon], [1]]
+            ).tolist()
+            status = "descriptive"
+        return details | dict(
+            status=status,
+            mean_ps=float(means[0]),
+            ci95_ps=intervals[0],
+            survival_mean=float(means[1]),
+            survival_ci95=intervals[1],
+        )
+
+    output = dict(
+        horizon_ps=horizon,
+        method="Equal weight per declared independent seed. Descriptive Student t intervals across seeds at the common horizon; independent within-seed censoring assumption.",
+    )
+    if "joint_residence" in runs[0].get("joint_elapsed", {}):
+        output["joint"] = [
+            dict(layer_index=i, **measure(rows))
+            for i, rows in enumerate(
+                zip(*(run["joint_elapsed"]["joint_residence"] for run in runs), strict=True)
+            )
+        ]
+    if "hydrogen_residence" in runs[0]:
+        output["hydrogen"] = [
+            dict(triple=rows[0]["triple"], **measure(rows))
+            for rows in zip(*(run["hydrogen_residence"] for run in runs), strict=True)
+        ]
+    if "shell_residence" in runs[0]:
+        output["shell"] = [
+            dict(atom_indices=rows[0]["atom_indices"], **measure(rows))
+            for rows in zip(*(run["shell_residence"]["residence"] for run in runs), strict=True)
+        ]
+    if "conditioned_species" in runs[0]:
+        output["species"] = []
+        for replicas in zip(*(run["conditioned_species"] for run in runs), strict=True):
+            layers = []
+            for rows in zip(*(spec["layers"] for spec in replicas), strict=True):
+                maps = [
+                    {(row["coordination"], row["hydrogen_bonded"]): row for row in per_seed}
+                    for per_seed in rows
+                ]
+                keys = sorted(set().union(*maps))
+                layers.append(
+                    [
+                        dict(
+                            coordination=key[0],
+                            hydrogen_bonded=key[1],
+                            **measure([entry.get(key) for entry in maps]),
+                        )
+                        for key in keys
+                    ]
+                )
+            output["species"].append(dict(name=replicas[0]["name"], layers=layers))
+    return output

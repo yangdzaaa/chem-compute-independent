@@ -2,6 +2,7 @@ import asyncio
 import csv
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -99,6 +100,8 @@ def test_openmm_engine_stdio(tmp_path):
                 assert row["new_segments"] == row["reused_segments"] == 1
                 assert row["temperature"]["degrees_of_freedom"] == 6
                 assert row["interface_inputs"]["expected_last_step"] == 24
+                assert row["interface_inputs"]["step_clock"]["first_step"] == 10
+                assert row["checkpoint_chain"]["status"] == "verified_parents"
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
             whole = await engine(
                 dict(arguments, execute=True, max_segments=2, output_dir=str(tmp_path / "whole"))
@@ -142,6 +145,24 @@ def test_openmm_engine_stdio(tmp_path):
                 ),
             )
             observed = analysis.structuredContent["result"]
+            truncated = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_interface",
+                    arguments=result["replicas"][0]["interface_inputs"]
+                    | dict(
+                        paths=segments[0][1:],
+                        carbon=[1],
+                        nitrogen=[2],
+                        surface=[0],
+                        edges_nm=[-0.9, 0, 0.9],
+                        block_frames=2,
+                    ),
+                ),
+            )
+            assert truncated.structuredContent["status"] == "error"
+            assert "first integrator step" in str(truncated.structuredContent["error"])
             evidence = observed["replicas"][0]["joint_blocks"]
             assert evidence["seed"] == 11
             assert evidence["blocks"][1]["first_step"] == 18
@@ -364,14 +385,37 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 + "[ system ]\nfixture\n"
                 + plan["molecules"]
             )
-            checked = await call(
-                "md-engine",
-                "md_system_preflight",
-                refs | dict(parameters=dict(packmol=recipe, openmm_check=True, cutoff_nm=0.85)),
+            placement_request = refs | dict(
+                coordinate_ref=str(gro),
+                topology_ref=str(top),
+                parameters=dict(
+                    packmol=recipe, openmm_check=True, cutoff_nm=0.85, verify_packmol_positions=True
+                ),
             )
+            checked = await call("md-engine", "md_system_preflight", placement_request)
             assert checked["status"] == "PASS", checked
             assert checked["openmm"]["net_charge_e"] == pytest.approx(0)
             assert checked["openmm"]["constraints"] == 36
+            counts = checked["openmm"]["packing_placement"]["regions"]
+            chlorine_blocks = [row for row in counts if row["name"] == "CL"]
+            assert [row["z_nm"] for row in chlorine_blocks] == [[0.2, 1.4], [2.6, 3.8]]
+            assert [row["molecules"] for row in chlorine_blocks] == [1, 2]
+            misplaced = tmp_path / "misplaced.gro"
+            shifted = packed[:]
+            shifted.xyz[0, chlorine_blocks[0]["start_index"], 2] = 3.0
+            shifted.save(str(misplaced))
+            rejected = await call(
+                "md-engine",
+                "md_system_preflight",
+                placement_request | dict(coordinate_ref=str(misplaced)),
+            )
+            assert (
+                rejected["status"] == "BLOCK"
+                and "CL has atoms outside assigned slab" in rejected["solution_diagnostic"]
+            )
+            assert (await call("md-engine", "md_system_preflight", placement_request))[
+                "status"
+            ] == "PASS"
             protocol = dict(
                 temperature_k=300.0,
                 pressure_bar=1.0,
@@ -418,6 +462,26 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             assert "identity changed" in incomplete["replicas"][0]["error"]
             assert incomplete["replicas"][1]["new_segments"] == 0
             current_checkpoint.write_bytes(saved_checkpoint)
+            seed_parent = current_checkpoint.parent.parent
+            warmup_dir = seed_parent / "equilibrated"
+            preserved = seed_parent / "test-preserved-equilibrated"
+            warmup_dir.rename(preserved)
+            missing_warmup = await call("md-engine", "md_engine_openmm_run", run)
+            assert missing_warmup["status"] == "partial"
+            assert "missing equilibration checkpoint" in missing_warmup["replicas"][0]["error"]
+            assert not warmup_dir.exists()
+            assert missing_warmup["replicas"][1]["new_segments"] == 0
+            preserved.rename(warmup_dir)
+            receipt = current_checkpoint.with_name("record.json")
+            saved_receipt = receipt.read_text()
+            record = json.loads(saved_receipt)
+            record["parent_checkpoint_sha256"] = "0" * 64
+            receipt.write_text(json.dumps(record))
+            mismatched_parent = await call("md-engine", "md_engine_openmm_run", run)
+            assert mismatched_parent["status"] == "partial"
+            assert "checkpoint parent mismatch" in mismatched_parent["replicas"][0]["error"]
+            assert mismatched_parent["replicas"][1]["new_segments"] == 0
+            receipt.write_text(saved_receipt)
             original_topology = top.read_text()
             top.write_text(original_topology.replace("1 2 1 0.1\n", "1 2 1 0.101\n"))
             changed_constraint = await call("md-engine", "md_engine_openmm_run", run)
@@ -430,6 +494,13 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             recovered = await call("md-engine", "md_engine_openmm_run", run)
             assert recovered["status"] == "ok"
             assert [row["new_segments"] for row in recovered["replicas"]] == [0, 0]
+            for row in recovered["replicas"]:
+                assert row["checkpoint_chain"]["status"] == "verified_parents"
+                links = [segment["parent_checkpoint_sha256"] for segment in row["segments"]]
+                assert links[0] == row["checkpoint_chain"]["equilibrated_sha256"]
+                assert links[1:] == [
+                    segment["files"]["state.chk"] for segment in row["segments"][:-1]
+                ]
             thermo = []
             for replica in recovered["replicas"]:
                 trace = []
@@ -476,7 +547,9 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 edges_nm=[-1.5, 0, 1.5],
                 block_frames=4,
                 joint_blocks=True,
-                charge_profile=dict(charges_e=charges, source_ref="OpenMM resolved cell.top"),
+                charge_profile=dict(
+                    charges_e=charges, source_ref="OpenMM resolved cell.top", electrode_atoms=[0]
+                ),
                 extract=[7],
             )
             markers = dict(carbon=[sites["MRC"]], nitrogen=[sites["MRN"]])
@@ -502,6 +575,10 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 )
                 assert assessment["temperature_k"]["mean"] == pytest.approx(expected, rel=1e-6)
                 assert not assessment["sufficient_samples"]
+                assert (
+                    replica["charge_profile"]["elapsed"]["compensation"]["status"]
+                    == "zero_mean_electrode_charge"
+                )
             bridge = "chem_compute_campaign_plan_followups"
             bridge_schema = await session.call_tool(
                 "chem_compute_list_tools", dict(server="chem-compute", tool=bridge, detail="full")
@@ -520,7 +597,9 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                     surface=[0],
                     particle_ids=list(range(1, len(charges) + 1)),
                     symbols=[atom.element.symbol for atom in packed.topology.atoms],
-                    charge_mapping=args["charge_profile"],
+                    charge_mapping=dict(
+                        charges_e=charges, source_ref=args["charge_profile"]["source_ref"]
+                    ),
                 )
             )
             handoff["local_activity"].update(weighting="elapsed_time", bin_nm=[-1.5, 0])

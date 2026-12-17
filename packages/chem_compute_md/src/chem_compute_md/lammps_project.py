@@ -49,6 +49,7 @@ _PLAIN_COMMANDS = frozenset(
 )
 _PAIR_STYLES = {"lj/cut", "lj/cut/coul/cut", "lj/cut/coul/long", "coul/long", "coul/cut", "zero"}
 _FIX_STYLES = {"nve", "nvt", "npt", "nph", "shake", "rigid", "setforce", "langevin"}
+_INTEGRATORS = {"nve", "nvt", "npt", "nph", "rigid"}
 _ASE_DATA_STYLES = {"atomic", "charge", "full", "angle", "bond", "molecular"}
 
 
@@ -73,8 +74,9 @@ def inspect_deck(deck, input_names, first_step=0):
         raise ValueError("LAMMPS project decks use literal single-line commands")
     source = None
     restart_source = False
-    outputs = set()
+    state_outputs = {}
     trajectory = None
+    dump_id = None
     stride = None
     timestep = None
     units = None
@@ -88,6 +90,8 @@ def inspect_deck(deck, input_names, first_step=0):
     minimized = False
     dump_start = None
     dump_closed = False
+    fixes = {}
+    stages = []
     for line in deck.splitlines():
         fields = line.split("#", 1)[0].split()
         if not fields:
@@ -102,19 +106,28 @@ def inspect_deck(deck, input_names, first_step=0):
             restart_source = key == "read_restart"
             styles_at_input = declared_styles.copy()
         elif key in {"write_restart", "write_data"} and len(args) == 1:
-            outputs.add(_filename(args[0]))
+            if source is None or minimized:
+                raise ValueError(
+                    "state output requires initialized atoms and an explicit timestep after minimization"
+                )
+            state_outputs[_filename(args[0])] = dict(step=first_step + steps, command=key)
         elif key == "dump" and len(args) >= 10 and args[1:3] == ["all", "custom"]:
             if source is None or trajectory is not None:
                 raise ValueError("provide one LAMMPS trajectory")
             stride = int(args[3])
+            dump_id = args[0]
             trajectory = _filename(args[4])
             dump_start = first_step + steps
             columns = set(args[5:])
-            if stride <= 0 or not {"id", "type", "x", "y", "z"} <= columns:
+            if (
+                stride <= 0
+                or len(columns) != len(args[5:])
+                or not {"id", "type", "x", "y", "z"} <= columns
+            ):
                 raise ValueError("dump must include id type x y z and a positive interval")
-            outputs.add(trajectory)
         elif key == "dump_modify" and len(args) == 3 and args[1:] == ["sort", "id"]:
-            continue
+            if args[0] != dump_id or dump_closed:
+                raise ValueError("dump_modify must name the active trajectory dump")
         elif key == "pair_style" and args and args[0] in _PAIR_STYLES:
             pair_style = args[0]
             declared_styles.add(key)
@@ -126,8 +139,19 @@ def inspect_deck(deck, input_names, first_step=0):
             for value in args[2:]:
                 _number(value)
         elif key == "fix" and len(args) >= 3 and args[2] in _FIX_STYLES:
-            continue
-        elif key == "reset_timestep" and args == [str(first_step)] and not steps and not trajectory:
+            fix_id, group, style = args[:3]
+            if source is None:
+                raise ValueError("define LAMMPS fixes after reading the simulation box")
+            if fix_id in fixes and fixes[fix_id] != (group, style):
+                raise ValueError("unfix before changing a LAMMPS fix's group or style")
+            fixes[fix_id] = (group, style)
+        elif (
+            key == "reset_timestep"
+            and args == [str(first_step)]
+            and source
+            and not steps
+            and not trajectory
+        ):
             minimized = False
         elif key in _PLAIN_COMMANDS:
             if key in ("atom_style", "units", "boundary") and source is not None:
@@ -166,9 +190,38 @@ def inspect_deck(deck, input_names, first_step=0):
                     raise ValueError("reset_timestep before defining the dump after minimization")
                 if dump_closed:
                     raise ValueError("production dump must cover all steps after its declaration")
+                if timestep is None:
+                    raise ValueError("declare the integration timestep before the first run")
+                integrators = [
+                    dict(id=i, group=group, style=style)
+                    for i, (group, style) in fixes.items()
+                    if style in _INTEGRATORS
+                ]
+                if not integrators:
+                    raise ValueError(
+                        "LAMMPS dynamics requires an active time integration fix for each run"
+                    )
+                groups = [row["group"] for row in integrators]
+                if len(set(groups)) != len(groups) or ("all" in groups and len(groups) > 1):
+                    raise ValueError("LAMMPS integration groups overlap")
+                start = first_step + steps
                 steps += int(args[0])
+                stages.append(
+                    dict(
+                        start_step=start,
+                        end_step=first_step + steps,
+                        integrators=integrators,
+                        group_coverage="all" if groups == ["all"] else "unverified",
+                    )
+                )
             if key == "undump":
+                if dump_id is None or args != [dump_id] or dump_closed:
+                    raise ValueError("undump must name the active trajectory dump")
                 dump_closed = True
+            if key == "unfix":
+                if len(args) != 1 or args[0] not in fixes:
+                    raise ValueError("unfix must name an active LAMMPS fix")
+                del fixes[args[0]]
             if key == "minimize":
                 if steps or trajectory:
                     raise ValueError("minimize before production and trajectory output")
@@ -190,10 +243,13 @@ def inspect_deck(deck, input_names, first_step=0):
     last_step = first_step + steps
     if dump_start is None or last_step <= dump_start or dump_start % stride or last_step % stride:
         raise ValueError("first and last step must align with trajectory cadence")
+    if trajectory in state_outputs:
+        raise ValueError("LAMMPS trajectory and state output paths overlap")
+    outputs = {*state_outputs, trajectory}
     if set(input_names) & (outputs | {"log.lammps", "stdout", "stderr"}):
         raise ValueError("LAMMPS input and output paths overlap")
-    if not any(name != trajectory for name in outputs):
-        raise ValueError("write a continuation checkpoint or final data artifact")
+    if not any(result["step"] == last_step for result in state_outputs.values()):
+        raise ValueError("write a continuation checkpoint or data artifact at the final step")
     fingerprint = hashlib.sha256(deck.encode()).hexdigest()
     return {
         "deck_sha256": fingerprint,
@@ -207,6 +263,8 @@ def inspect_deck(deck, input_names, first_step=0):
         "last_step": last_step,
         "initial_step": first_step,
         "trajectory": trajectory,
+        "dynamics_stages": stages,
+        "state_outputs": state_outputs,
         "outputs": ["log.lammps", *sorted(outputs), "stdout", "stderr"],
         "native": {
             "engine": f"lammps_{units}",

@@ -193,6 +193,7 @@ def analyze_frames(
     sampling_tick_ps=None,
     max_interval_ps=None,
     charge_profile=None,
+    surface_motion=False,
 ):
     t, box, x = [np.asarray(a, float) for a in (times_ps, boxes_nm, xyz_nm)]
     n = len(t)
@@ -212,6 +213,8 @@ def analyze_frames(
         raise ValueError("invalid trajectory shapes, values or cell")
     if stride < 1 or n < 2:
         raise ValueError("require positive stride and multiple frames")
+    if surface_motion and stride != 1:
+        raise ValueError("surface_motion requires stride=1")
     tick = sampling_tick_ps
     if tick is not None or max_interval_ps is not None:
         if (
@@ -385,6 +388,13 @@ def analyze_frames(
         result["joint_blocks"] = exposure_blocks(
             t, z, edges, area, carbon, nitrogen, block_frames, elapsed=bool(tick)
         )
+    if surface_motion:
+        from chem_compute_md.surface_motion import observe_motion, report_motion
+
+        motion = {}
+        anchor = surface[0]
+        observe_motion(motion, x[:, anchor], z[:, anchor], normal, period[:, 0], t)
+        result["surface_motion"] = report_motion(motion)
     contact = None
     if joint_contact_nm is not None:
         if not joint_blocks or not tick:
@@ -689,6 +699,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     workers = options.pop("replica_workers", 1)
     if workers < 1 or workers > 4 or (workers > 1 and options.get("detail") != "density"):
         raise ValueError("replica_workers must be 1-4; parallel reads require density detail")
+    if "step_clock" in options and ("native" in options or "aimd" in options):
+        raise ValueError("step_clock is only supported for classical XTC/TRR")
     analyzed_sources = ()
     if "aimd" not in options:
         analyzed_sources = (topology,)
@@ -723,6 +735,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         def analyze_group(g):
             try:
+                overrides = {key: g[key] for key in ("expected_last_step", "extract") if key in g}
+                if g.get("thermo"):
+                    overrides["thermo"] = g["thermo"]
                 return analyze_segments(
                     g["paths"],
                     topology,
@@ -730,16 +745,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     stride,
                     seed=g["seed"],
                     resume_state=states.get(str(g["seed"])),
-                    **(
-                        options
-                        | g.get("time_grid", {})
-                        | (
-                            {"expected_last_step": g["expected_last_step"]}
-                            if "expected_last_step" in g
-                            else {}
-                        )
-                        | ({"thermo": g["thermo"]} if g.get("thermo") else {})
-                    ),
+                    **(options | g.get("time_grid", {}) | overrides),
                 )
             except (OSError, ValueError, EOFError, RuntimeError) as error:
                 if not isolate:
@@ -907,6 +913,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.hbond_dynamics import combine
 
             extra["hydrogen_dynamics"] = combine(runs)
+        if "residence_horizon_ps" in options:
+            from chem_compute_md.stream_residence import summarize_replica_horizon
+
+            extra["residence_at_horizon"] = summarize_replica_horizon(
+                runs, options["residence_horizon_ps"]
+            )
         verify_sources()
         return dict(
             **extra,
@@ -973,6 +985,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("resume_state requires density detail")
     sources = observe_block_sources(topology, paths) if options.get("joint_blocks") else None
     history = []
+    step_clock = options.pop("step_clock", None)
     reader = blocks(
         paths,
         top.n_atoms,
@@ -981,6 +994,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         options.pop("expected_last_step", None),
         history,
         max_interval_ps=options.get("max_interval_ps"),
+        step_clock=step_clock,
     )
     parts = []
     start = total = 0
@@ -1000,6 +1014,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     removed = sum(row[1] for row in history)
     precision = options.pop("precision", None)
     result = analyze_frames(times_ps=times, boxes_nm=cells, xyz_nm=xyz, stride=stride, **options)
+    if step_clock is not None:
+        result["validated_step_clock"] = step_clock
     if precision:
         result["precision"] = {}
         for label in ("C", "N"):

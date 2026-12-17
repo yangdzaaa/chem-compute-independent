@@ -177,3 +177,53 @@ def xvg_msd_fit(
     if any(len(row) != 2 for row in rows):
         return {**base, "reason": "expected_single_static_atom_group"}
     return {**base, **fit_msd([r[0] for r in rows], [r[1] for r in rows], parameters)}
+
+
+def cubic_size_sensitivity(spec, parameters, fit):
+    """Report the hydrodynamic term separately from an unqualified MSD fit."""
+    import numpy as np
+    from scipy.constants import Boltzmann
+
+    cell = np.asarray(spec["cell_nm"], dtype=float)
+    temp = spec["temperature_k"]
+    viscosity = spec["shear_viscosity_mpa_s"]
+    if (
+        parameters.dimensions != 3
+        or spec["geometry"] != "homogeneous_bulk_cubic_pbc"
+        or cell.shape != (3, 3)
+        or not np.isfinite(cell).all()
+        or not np.isfinite([temp, viscosity]).all()
+        or min(temp, viscosity) <= 0
+        or not spec["viscosity_source_ref"].strip()
+        or not spec["cell_source_ref"].strip()
+    ):
+        raise ValueError(
+            "finite_size needs 3D cubic bulk PBC, positive T and viscosity, and source references"
+        )
+    scale = np.linalg.norm(cell[0])
+    if scale <= 0 or not math.isfinite(scale):
+        raise ValueError("finite_size needs a positive cubic box length")
+    normalized = cell / scale
+    if np.linalg.det(normalized) <= 0 or not np.allclose(
+        normalized @ normalized.T, np.eye(3), rtol=0, atol=1e-5
+    ):
+        raise ValueError("finite_size needs a cubic cell with three equal orthogonal vectors")
+    # mPa s * nm -> Pa s * m, and m²/s -> cm²/s.
+    correction = 2.837297 * Boltzmann * temp * 1e16 / (6 * math.pi * viscosity * scale)
+    candidate = fit["candidate_diffusion_cm2_s"]
+    relative = correction / candidate if candidate > 0 else None
+    if not math.isfinite(correction) or (relative is not None and not math.isfinite(relative)):
+        raise ValueError("nonfinite hydrodynamic finite-size term")
+    return dict(
+        status="sensitivity_only",
+        additive_term_cm2_s=correction,
+        term_over_candidate=relative,
+        box_length_nm=float(scale),
+        temperature_k=temp,
+        shear_viscosity_mpa_s=viscosity,
+        viscosity_source_ref=spec["viscosity_source_ref"],
+        cell_source_ref=spec["cell_source_ref"],
+        source_doi="10.1021/jp0477147",
+        scope="Yeh-Hummer additive hydrodynamic term for a declared fixed cubic bulk cell. "
+        "Valid diffusion, viscosity and periodic boundary conditions require independent evidence.",
+    )

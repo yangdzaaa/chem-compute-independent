@@ -133,9 +133,13 @@ def blocks(
     prior=None,
     max_interval_ps=None,
     read_stats=None,
+    step_clock=None,
 ):
     import mdtraj as md
 
+    from chem_compute_md.online import check_step_clock, validate_step_clock
+
+    validate_step_clock(step_clock)
     if not 1 <= chunk_frames <= 65536 or (step_interval is not None and step_interval < 1):
         raise ValueError("invalid chunk size or step interval")
     chunk = min(chunk_frames, max(1, 500000 // atoms))
@@ -157,13 +161,17 @@ def blocks(
             f.seek(0)
             overlap = 0
             if previous is not None and first <= previous:
-                overlap = _overlap(md, history, f, first, atoms, chunk, step_interval, read)
+                overlap = _overlap(
+                    md, history, f, first, atoms, chunk, step_interval or step_clock, read
+                )
                 if read_stats is not None:
                     read_stats["overlap_reread_frames"] += overlap
             if overlap >= count:
                 raise ValueError("segment contributes no new frames")
             for i in range(overlap, count, chunk):
                 xyz, t, s, box = read(f, min(chunk, count - i), atoms)
+                if step_clock is not None:
+                    check_step_clock(t, s, last_step, step_clock)
                 if i == overlap:
                     first = t[0]
                 times = t if previous is None else np.r_[previous, t]
@@ -205,6 +213,7 @@ def _rolling(
     read_stats=None,
     prefix_digest=None,
     join_tail=None,
+    step_clock=None,
 ):
     import mdtraj as md
 
@@ -240,14 +249,21 @@ def _rolling(
                     # even when the XDR index cannot enumerate that file.
                     if trail and start >= trail[0][0] and trail[-1][0] == previous:
                         skip, overlap_end = _overlap_from_tail(
-                            path, start, trail, atoms, interval, read_stats
+                            path, start, trail, atoms, interval or step_clock, read_stats
                         )
                         if read_stats is not None:
                             read_stats["overlap_fingerprint_frames"] += skip
                     else:
                         with md.open(path, "r") as stream:
                             skip = _overlap(
-                                md, history, stream, start, atoms, chunk, interval, read
+                                md,
+                                history,
+                                stream,
+                                start,
+                                atoms,
+                                chunk,
+                                interval or step_clock,
+                                read,
                             )
                         if read_stats is not None:
                             read_stats["overlap_reread_frames"] += skip
@@ -269,6 +285,7 @@ def _rolling(
             frame_offset=offset + count,
             prefix_digest=prefix_digest,
             start_at=overlap_end,
+            step_clock=step_clock,
         ):
             times = batch[1]
             if first is None:
@@ -507,7 +524,9 @@ def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None):
             yield batch
 
 
-def _indexed_frames(history, frames, topology, atoms, selected, discard_count, stride, cursor):
+def _indexed_frames(
+    history, frames, topology, atoms, selected, discard_count, stride, cursor, seed
+):
     """Use the validated frame map to reopen only the requested segments."""
     from itertools import groupby
     from operator import itemgetter
@@ -517,6 +536,7 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
     ends = np.cumsum([row[2] for row in history])
     reads = {}
     result = [None] * len(frames)
+    atom_indices = list(range(atoms))
     counters = {"indexed_frames_decoded": 0, "indexed_anchor_seeks": 0}
     for position, frame in enumerate(frames):
         joined = discard_count + frame * stride
@@ -544,6 +564,7 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
             ):
                 raise ValueError("invalid coordinate or cell in indexed frame")
             record = dict(
+                seed=seed,
                 source_segment=segment,
                 source_frame=local,
                 source_path=path,
@@ -552,6 +573,9 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
                 step=int(step),
                 xyz_nm=xyz.tolist(),
                 cell_nm=box.tolist(),
+                atom_indices=atom_indices,
+                nm_to_angstrom=10,
+                coordinate_mode="as_saved",
             )
             for position, frame, joined, _ in grouped[local]:
                 result[position] = record | dict(frame=frame, joined_frame=joined)
@@ -560,7 +584,12 @@ def _indexed_frames(history, frames, topology, atoms, selected, discard_count, s
 
 def _elapsed_query(windows, summary, history, atoms, options, project, charges, vectors):
     """Subtract cumulative integrals, replaying only from the nearest saved boundaries."""
-    from chem_compute_md.charge_profile import charge_moments, describe_charge, integrate_charge
+    from chem_compute_md.charge_profile import (
+        charge_moments,
+        describe_charge,
+        electrode_mask,
+        integrate_charge,
+    )
     from chem_compute_md.online import elapsed_rdf_report, integrate_rdf, pair_counts
 
     full = summary["elapsed"]
@@ -570,6 +599,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                 f"elapsed window [{left}, {right}] must be within the observed time span"
             )
     edges = np.asarray(options["edges_nm"])
+    electrode = electrode_mask(options["charge_profile"], atoms) if charges is not None else None
     widths = np.diff(edges) * 0.602214076
     joint = options.get("joint_blocks", False)
     rdf = options.get("elapsed_rdf", False)
@@ -660,7 +690,7 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
                                     bins, area, widths, len(carbon), step_times, joint_state
                                 )
                             if charges is not None:
-                                charge_values = charge_moments(z, e, area, charges)
+                                charge_values = charge_moments(z, e, area, charges, electrode)
                                 integrate_charge(charge_state, charge_values, step_times)
                             if rdf:
                                 samples = pair_counts(
@@ -803,7 +833,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
     horizon = options.pop("residence_horizon_ps", None)
-    from chem_compute_md.online import advance_digest, observe, report
+    from chem_compute_md.online import advance_digest, observe, report, validate_step_clock
     from chem_compute_md.time_statistics import tick_indices
 
     vectors = options.pop("_vectors")
@@ -811,6 +841,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     unwrap = options.pop("_unwrap")
     target = options.pop("expected_last_step", None)
     interval = options.get("step_interval")
+    step_clock = options.get("step_clock")
+    validate_step_clock(step_clock)
     if not 1 <= chunk <= 65536 or (interval is not None and interval < 1):
         raise ValueError("invalid chunk size or step interval")
     if set(options) - {
@@ -820,6 +852,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         "edges_nm",
         "block_frames",
         "step_interval",
+        "step_clock",
+        "surface_motion",
         "growing",
         "orientation",
         "rdf_edges_nm",
@@ -840,6 +874,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     }:
         raise ValueError("density detail accepts selections and sampling only")
     tick = options.get("sampling_tick_ps")
+    track_surface = options.get("surface_motion", False)
+    if track_surface:
+        from chem_compute_md.surface_motion import observe_motion, report_motion
+
+        if stride != 1:
+            raise ValueError("surface_motion requires stride=1")
     elapsed_rdf = options.get("elapsed_rdf", False)
     if elapsed_rdf and (not tick or "rdf_edges_nm" not in options):
         raise ValueError("elapsed_rdf requires an explicit time grid and rdf_edges_nm")
@@ -958,10 +998,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             charge_moments,
             charge_vector,
             describe_charge,
+            electrode_mask,
             integrate_charge,
         )
 
         charges = charge_vector(charge_spec, atoms)
+        electrode = electrode_mask(charge_spec, atoms)
     if joint and tick is None:
         raise ValueError("streamed joint exposure requires sampling_tick_ps and max_interval_ps")
     if (tick is not None or max_interval is not None) and (
@@ -1071,6 +1113,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             )
         done = max((int(i) for i in checkpoints if int(i) <= matching), default=0)
         state = json.loads(checkpoints[str(done)]) if done else {}
+        if done:
+            state["segments"] = old_segments[:done]
         reason = "changed_segments" if done == matching else "checkpoint_unavailable"
         if prefix_changed and done == matching:
             reason = "growing_prefix_changed"
@@ -1101,6 +1145,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
     contact_state = dict(state.get("contact", {}))
+    motion = dict(state.get("surface_motion", {}))
     joint_spell_state = deepcopy(state.get("joint_residence", {}))
     if event_selection and kind == "joint":
         joint_spell_state["record_index"] = index
@@ -1136,7 +1181,6 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             cursor=cursor,
             total=total,
             observables=stats,
-            segments=[row[1:] for row in history],
             raw=raw,
             selected=selected,
             first_time=first,
@@ -1156,6 +1200,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             summary["joint"] = joint_state
         if contact_cutoff is not None:
             summary["contact"] = contact_state
+        if track_surface:
+            summary["surface_motion"] = motion
         if joint_residence:
             summary["joint_residence"] = joint_spell_state
         if solvent:
@@ -1209,10 +1255,20 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             read_stats,
             prefix_digest,
             join_tail,
+            step_clock,
         )
         if growing
         else blocks(
-            paths[done:], atoms, chunk, interval, target, history, state, max_interval, read_stats
+            paths[done:],
+            atoms,
+            chunk,
+            interval,
+            target,
+            history,
+            state,
+            max_interval,
+            read_stats,
+            step_clock,
         )
     )
     reused_selected = selected
@@ -1256,9 +1312,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         ):
             raise ValueError("invalid trajectory or cell")
         if charge_spec is not None or solvent:
-            z, e, area, normal, *_ = project(coords, cell, surface, edges)
+            z, e, area, normal, period, _ = project(coords, cell, surface, edges)
+            anchor = surface[0]
             if charge_spec is not None:
-                values = charge_moments(z, e, area, charges)
+                values = charge_moments(z, e, area, charges, electrode)
                 integrate_charge(charge_state, values, t[take])
             if solvent:
                 observe_solvent(
@@ -1268,8 +1325,11 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 observe_shell(solvent_state, options, coords, cell, t[take], vectors)
             mobile = z[:, c + n]
         else:
-            z, e, area, *_ = project(coords, cell, list(range(len(surface))), edges)
+            z, e, area, normal, period, _ = project(coords, cell, list(range(len(surface))), edges)
+            anchor = 0
             mobile = z[:, len(surface) :]
+        if track_surface:
+            observe_motion(motion, coords[:, anchor], z[:, anchor], normal, period[:, 0], t[take])
         if options.get("orientation") or "rdf_edges_nm" in options:
             observe(
                 stats,
@@ -1359,6 +1419,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             total - raw,
             stride,
             cursor if cursor.get("pending_bytes") or cursor.get("frame_anchors") else None,
+            seed,
         )
         if extract is not None
         else (None, {})
@@ -1368,7 +1429,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     count = selected // width
     if not count:
         raise ValueError("at least one complete density block required")
-    summary = dict(**snapshot(), config=config, files=files, checkpoints=checkpoints)
+    summary = dict(
+        **snapshot(),
+        config=config,
+        files=files,
+        checkpoints=checkpoints,
+        segments=[row[1:] for row in history],
+    )
     queried = (
         _elapsed_query(
             requested_windows,
@@ -1397,6 +1464,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         edges_nm=edges,
         seed=seed,
         duplicates_removed=sum(r[1] for r in history),
+        **({"validated_step_clock": step_clock} if step_clock is not None else {}),
         resume_state=summary,
         recovery=dict(
             reason=reason,
@@ -1407,6 +1475,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             processed_segments=list(range(done - int(grows_in_place), len(files))),
             segment_reads=segment_reads,
             invalidated_previous_time_ps=[old_segments[matching][2], old_segments[-1][3]]
+            if changed
+            else None,
+            previous_dependency_time_ps=[
+                old_segments[matching - 1][3] if matching else old_segments[0][2],
+                old_segments[-1][3],
+            ]
             if changed
             else None,
             replayed_time_ps=[history[segment_reads[0]["index"]][3], history[-1][-1]]
@@ -1498,6 +1572,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
                 nominal_spacing_frames=cursor.get("anchor_spacing_frames"),
                 unindexed_tail_frames=local_last - anchors[-1][0],
             )
+    if track_surface:
+        result["surface_motion"] = report_motion(motion)
     if solvent:
         report_solvent(solvent_state, options, result, horizon)
     if charge_spec is not None:

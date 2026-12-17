@@ -1,4 +1,4 @@
-"""Transport trajectory resume state without changing the saved scientific settings."""
+"""Bounded transport for caller-held MD analysis state."""
 
 import base64
 import gzip
@@ -15,7 +15,7 @@ MAX_ENCODED_BYTES = 4 * ((MAX_RAW_BYTES + 2) // 3) + 32_768
 def pack_state(state):
     source = json.dumps(state, separators=(",", ":"), allow_nan=False).encode()
     if len(source) > MAX_RAW_BYTES:
-        raise ValueError("packed trajectory state exceeds 32 MiB uncompressed")
+        raise ValueError("packed MD state exceeds 32 MiB uncompressed")
     return dict(
         encoding=ENCODING,
         bytes_uncompressed=len(source),
@@ -34,18 +34,18 @@ def unpack_state(envelope):
         or type(count) is not int
         or not 1 <= count <= MAX_RAW_BYTES
     ):
-        raise ValueError("invalid or oversized packed trajectory state")
+        raise ValueError("invalid or oversized packed MD state")
     try:
         packed = base64.b64decode(payload, validate=True)
         with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream:
             data = stream.read(count + 1)
         if len(data) != count or hashlib.sha256(data).hexdigest() != envelope.get("sha256"):
-            raise ValueError("packed trajectory state content mismatch")
+            raise ValueError("packed MD state content mismatch")
         state = json.loads(data)
     except (ValueError, EOFError, OSError, zlib.error, RecursionError) as exc:
         raise ValueError(
-            "damaged packed trajectory state; restore the receipt or omit resume_state"
+            "damaged packed MD state; restore the receipt or omit it and rebuild from the input"
         ) from exc
     if not isinstance(state, dict):
-        raise ValueError("packed trajectory state must contain an object")
+        raise ValueError("packed MD state must contain an object")
     return state

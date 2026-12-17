@@ -1,6 +1,7 @@
 """Invoke the source router, including overlap removal and replica handoff."""
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -10,6 +11,208 @@ from pathlib import Path
 import numpy as np
 import pytest
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+
+def test_two_cv_surface_stdio(tmp_path):
+    pytest.importorskip("pymbar")
+    from mcp.client.stdio import stdio_client
+    from scipy.optimize import brentq
+
+    from mcp import ClientSession, StdioServerParameters
+
+    request = skill_example(
+        "chem-md-real-compute-runbook", "md_analysis_bias", case="two_cv_surface"
+    )
+    left, right = request["surface"]["windows"]
+    for window in (left, right):
+        window["colvar"]["path"] = str(tmp_path / window["colvar"]["path"])
+
+    def write(spec, occupations, dt):
+        rows = [
+            coord
+            for coord, count in zip(["-120 0.5", "120 1.5"], occupations, strict=True)
+            for _ in range(count)
+        ]
+        Path(spec["colvar"]["path"]).write_text(
+            "#! FIELDS time phi z\n" + "".join(f"{i * dt} {row}\n" for i, row in enumerate(rows))
+        )
+
+    write(left, [12, 1], 0.5)
+    write(right, [3, 4], 1)
+
+    async def invoke():
+        root = Path(__file__).resolve().parents[3]
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[str(root / "tools/mcp/chem_mcp_server.py")],
+            cwd=str(tmp_path),
+            env={
+                "PYTHONPATH": os.pathsep.join(str(p) for p in (root / "packages").glob("*/src")),
+                "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            },
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", tool="md_analysis_bias", detail="full"),
+            )
+            assert "surface" in schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+
+            async def call(args, status="ok"):
+                response = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_bias", arguments=args),
+                )
+                result = response.structuredContent
+                assert result["status"] == status, result
+                return result["result"] if status == "ok" else str(result["error"])
+
+            first = await call(request)
+            np.testing.assert_allclose(first["probability_mass"], [[0.75, 0], [0, 0.25]])
+            assert first["pmf_kj_mol"][0][1] is None
+            assert first["pmf_kj_mol"][1][1] == pytest.approx(300 * 0.00831446261815324 * np.log(3))
+            assert not first["scientific_qualification_passed"]
+            assert first["sources"][0]["cv"] == ["phi", "z"]
+            replay = request | dict(colvar_segment_state=first["colvar_segment_state"])
+            warm = await call(replay)
+            assert [row["reused_segments"] for row in warm["sources"]] == [1, 1]
+            packed = await call(replay | dict(colvar_state_encoding="gzip_base64"))
+            receipt = packed["colvar_segment_state"]
+            assert receipt["encoding"] == "gzip_base64"
+            decoded = await call(replay | dict(colvar_segment_state=receipt))
+            assert decoded["probability_mass"] == warm["probability_mass"]
+            assert [row["reused_segments"] for row in decoded["sources"]] == [1, 1]
+            damaged = receipt | dict(sha256="0" * 64)
+            assert "damaged packed" in await call(
+                replay | dict(colvar_segment_state=damaged), "error"
+            )
+            assert (await call(replay | dict(colvar_segment_state={})))[
+                "probability_mass"
+            ] == decoded["probability_mass"]
+            write(right, [2, 5], 1)
+            partial = await call(replay)
+            assert [row["reused_segments"] for row in partial["sources"]] == [1, 0]
+            write(right, [0, 7], 1)
+            write(left, [13, 0], 0.5)
+            assert "disconnected" in await call(replay, "error")
+            write(left, [12, 1], 0.5)
+            write(right, [2, 5], 1)
+            recovered = await call(replay)
+            assert recovered["probability_mass"] == partial["probability_mass"]
+            assert recovered["probability_mass"] == (await call(request))["probability_mass"]
+            # Independent likelihood score for two observable states. The applied
+            # restraint reduces probability of the opposite state by a factor 4.
+            p = brentq(
+                lambda p: 13 * p / (p + (1 - p) / 4) + 7 * (p / 4) / (p / 4 + 1 - p) - 14,
+                1e-8,
+                1 - 1e-8,
+            )
+            assert recovered["probability_mass"][0][0] == pytest.approx(p)
+            right["temperature_k"] = 310
+            assert "temperature mismatch" in await call(request, "error")
+            right.pop("temperature_k")
+
+            series, rest = tmp_path / "cv.colvar", tmp_path / "rest.colvar"
+            header = "#! FIELDS time phi z metad.rbias\n"
+            # Both blocks contain identical data with different weight and cell area.
+            series.write_text(header + "0 180 0.2 0\n1 120 1.5 0.4\n2 -180 0.2 0\n")
+            rest.write_text(header + "2 180 0.2 0\n3 120 1.5 0.4\n")
+            reweight_surface = dict(
+                axes=[request["surface"]["axes"][0], dict(name="z", unit="nm", edges=[0, 0.5, 2])],
+                reference_cell=[0, 0],
+                reweight=dict(
+                    colvar=dict(
+                        path=str(series),
+                        continuations=[str(rest)],
+                        time_unit="ps",
+                        bias="metad.rbias",
+                        energy_unit="kcal/mol",
+                    )
+                ),
+            )
+            options = dict(
+                temperature_k=300, surface=reweight_surface, time_range_ps=[0, 3], blocks=2
+            )
+            weights = await call(options)
+            ratio = np.exp(0.4 * 4.184 / (300 * 0.00831446261815324))
+            assert weights["probability_mass"][1][1] == pytest.approx(ratio / (1 + ratio))
+            assert weights["weight_ess"] == pytest.approx(2 * (1 + ratio) ** 2 / (1 + ratio**2))
+            delta = -300 * 0.00831446261815324 * np.log(ratio / 3)
+            assert weights["block_uncertainty"]["relative_ci95_kj_mol"][1][1] == pytest.approx(
+                [delta] * 2
+            )
+            assert weights["block_uncertainty"]["relative_ci95_kj_mol"][0][1] is None
+            assert weights["sources"][0]["duplicates_removed"] == 1
+            rest.write_text(header + "2 180 0.3 0\n3 120 1.5 0.4\n")
+            assert "conflicting" in await call(options, "error")
+            rest.write_text(header + "2 180 0.2 0\n3 120 1.5 0.4\n")
+            assert (await call(options))["probability_mass"] == weights["probability_mass"]
+
+            plan_tool = "md_engine_plumed_plan"
+            plan_schema = await session.call_tool(
+                "chem_compute_list_tools", dict(server="md-engine", tool=plan_tool, detail="full")
+            )
+            assert (
+                "PlumedSurfaceProtocol"
+                in plan_schema.structuredContent["tools"][0]["inputSchema"]["$defs"]
+            )
+            skill_plan = skill_example(
+                "chem-md-real-compute-runbook", plan_tool, case="two_cv_metadynamics"
+            )
+            protocol = skill_plan["protocol"]
+
+            async def plan(params):
+                response = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-engine", tool=plan_tool, arguments=dict(protocol=params)),
+                )
+                return response.structuredContent["result"]
+
+            first = await plan(protocol)
+            assert first["status"] == "planned" and not first["execution_performed"]
+            text = first["plumed_dat"]
+            assert "phi: TORSION ATOMS=1,2,3,4" in text
+            assert "dist: DISTANCE ATOMS=1,5" in text
+            assert "GRID_BIN=32,24 FILE=HILLS CALC_RCT" in text
+            assert "RESTART" not in text
+            hills = (
+                "#! FIELDS time phi dist sigma_phi sigma_dist height biasf\n"
+                "0.04 -1 0.1 0.2 0.05 1.2 8\n0.08 1 0.7 0.2 0.05 1.0 8\n"
+                "0.12 -2 0.2 0.2 0.05 0.8 8\n"
+            )
+
+            def history(value):
+                return dict(
+                    protocol_sha256=first["protocol_sha256"],
+                    hills_text=value,
+                    hills_sha256=hashlib.sha256(value.encode()).hexdigest(),
+                    checkpoint_step=70,
+                    bias_start_step=0,
+                    dt_ps=0.002,
+                )
+
+            bad = await plan(protocol | dict(restart=history(hills.replace("0.08", "0.1"))))
+            assert bad["status"] == "BLOCK" and "cadence" in bad["diagnostic"]
+            later = await plan(protocol | dict(restart=history(hills) | dict(checkpoint_step=50)))
+            assert later["status"] == "BLOCK" and "final deposition" in later["diagnostic"]
+            changed = await plan(protocol | dict(temperature_k=310, restart=history(hills)))
+            assert changed["status"] == "BLOCK" and "same protocol" in changed["diagnostic"]
+            resumed = await plan(protocol | dict(restart=history(hills)))
+            assert resumed["status"] == "planned" and resumed["plumed_dat"].startswith("RESTART\n")
+            assert resumed["bias_restart"]["checked_hills"] == 3
+            assert resumed["bias_restart"]["last_deposition_step"] == 60
+            follow = resumed["analysis_inputs"]
+            trace = tmp_path / "plan.colvar"
+            trace.write_text("#! FIELDS time phi dist metad.rbias\n0 -1 0.2 0\n1 1 0.7 0\n")
+            follow["surface"]["reweight"]["colvar"]["path"] = str(trace)
+            assert (await call(follow | dict(time_range_ps=[0, 1])))["probability_mass"] == [
+                [0.5, 0],
+                [0, 0.5],
+            ]
+
+    asyncio.run(invoke())
 
 
 def test_router(tmp_path):
@@ -112,6 +315,218 @@ def test_router(tmp_path):
             assert documented["transport"]["block_frame_counts"] == [2, 2, 2]
             assert documented["transport"]["C"][0]["fit_support"]["same_lag_support"]
             assert documented["transport"]["C"][0]["diffusion_status"] == "unassessed"
+            heights = np.array([2, 2.2, 2.3, 2.5, 2.7, 2.8])
+            phases = np.array([0.8, 0.9, 0.03, 0.13, 0.23, 0.33])
+            physical_times = np.array([0, 1, 3, 4, 6, 8])
+            normals = np.tile([0, -1, 0], (len(heights), 1))
+            moving_cells = cells.copy()
+            moving_cells[:, 2, 1] = -heights
+            xyz_moving = (heights[:, None] * phases[:, None] * normals)[:, None, :]
+            xyz_moving = xyz_moving + np.array([[0, 0, 0], [0.07, -0.10, 0], [0.13, -0.29, 0]])
+            parts = [str(tmp_path / name) for name in ("moving_head.xtc", "moving_tail.trr")]
+            for path, part in zip(parts, (slice(0, 4), slice(3, None)), strict=True):
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        xyz_moving[part],
+                        time=physical_times[part].astype(np.float32),
+                        step=physical_times[part].astype(np.int32),
+                        box=moving_cells[part],
+                    )
+            motion_args = {
+                key: example[key]
+                for key in (
+                    "topology",
+                    "surface",
+                    "carbon",
+                    "nitrogen",
+                    "edges_nm",
+                    "discard_ps",
+                    "stride",
+                    "block_frames",
+                )
+            }
+            motion_args.update(
+                paths=parts, sampling_tick_ps=1, max_interval_ps=2, surface_motion=True
+            )
+            moving = await stream(motion_args)
+            tail = await stream(motion_args | dict(detail="density", paths=parts[:1], growing=True))
+            joined = await stream(
+                motion_args
+                | dict(detail="density", resume_state=tail["resume_state"], growing=True)
+            )
+            actual = moving["surface_motion"]
+            expected = np.r_[
+                0, np.cumsum(np.diff(np.array([0.8, 0.9, 1.03, 1.13, 1.23, 1.33])) * heights[1:])
+            ]
+            assert actual["candidate_nonaffine_displacement_nm"] == pytest.approx(expected[-1])
+            assert actual["time_mean_displacement_nm"] == pytest.approx(
+                np.average(expected[:-1], weights=np.diff(physical_times))
+            )
+            assert joined["surface_motion"]["time_rms_displacement_nm"] == pytest.approx(
+                actual["time_rms_displacement_nm"]
+            )
+            assert joined["surface_motion"]["near_half_period_intervals"] == 0
+            assert joined["duplicates_removed"] == 1
+            assert moving["C"]["time_mean_mol_L"] == pytest.approx(joined["C"]["time_mean_mol_L"])
+            await stream(motion_args | dict(stride=2), expected="error")
+            short = str(tmp_path / "short.trr")
+            with md.open(short, "w") as sink:
+                sink.write(
+                    xyz[:4] + 0.02, time=t[:4], step=(t[:4] * 100).astype(np.int32), box=cells[:4]
+                )
+            different = density | dict(
+                replicas=[dict(seed=34, paths=[short], extract=[1, 0])], extract=[2]
+            )
+            read = await stream(different)
+            assert [r["frames"] for r in read["replicas"]] == [3, 2]
+            assert [
+                [(row["seed"], row["step"]) for row in r["indexed_snapshots"]]
+                for r in read["replicas"]
+            ] == [[(23, 500)], [(34, 300), (34, 100)]]
+            sample = read["replicas"][1]["indexed_snapshots"][0]
+            assert sample["atom_indices"] == [0, 1, 2] and sample["nm_to_angstrom"] == 10
+            compact = await stream(
+                ({k: v for k, v in different.items() if k not in {"detail", "extract"}})
+                | dict(response_detail="compact")
+            )
+            assert "snapshots" not in compact["replicas"][0]
+            assert [row["seed"] for row in compact["replicas"][1]["snapshots"]] == [34, 34]
+            swapped = read["resume_state"]
+            await stream(
+                different | dict(resume_state={"23": swapped["34"], "34": swapped["23"]}),
+                expected="error",
+            )
+            retained = await stream(different | dict(resume_state=swapped))
+            assert [r["recovery"]["decoded_frames"] for r in retained["replicas"]] == [0, 0]
+            diffusion_tool = "md_analysis_diffusion_from_msd"
+            diffusion_schema = await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", tool=diffusion_tool, detail="full"),
+            )
+            assert (
+                "finite_size"
+                in diffusion_schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+            )
+            fit_example = skill_example(
+                "chem-md-real-compute-runbook", diffusion_tool, case="cubic_finite_size"
+            )
+
+            async def fit_size(fit_args, status="ok"):
+                reply = (
+                    await session.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=diffusion_tool, arguments=fit_args),
+                    )
+                ).structuredContent
+                assert reply["status"] == status, reply
+                return (
+                    reply["result"]["msd_fit_diagnostics"]
+                    if status == "ok"
+                    else str(reply["error"])
+                )
+
+            sensitivity = await fit_size(fit_example)
+            expected_term = 2.837297 * 1.380649e-23 * 300 / (6 * np.pi * 0.001 * 12e-9) * 1e4
+            diagnostic = sensitivity["finite_size_sensitivity"]
+            assert sensitivity["candidate_diffusion_cm2_s"] == pytest.approx(1e-5)
+            assert diagnostic["additive_term_cm2_s"] == pytest.approx(expected_term)
+            assert diagnostic["term_over_candidate"] == pytest.approx(expected_term / 1e-5)
+            assert sensitivity["qualification"] == "not_evaluated"
+            rectangular = fit_example["finite_size"] | dict(
+                cell_nm=[[12, 0, 0], [0, 12, 0], [0, 0, 16]]
+            )
+            assert "cubic" in await fit_size(fit_example | dict(finite_size=rectangular), "error")
+            assert "fit_window_outside_data" in await fit_size(
+                fit_example | dict(fit_end=50), "error"
+            )
+            assert "3D cubic bulk" in await fit_size(fit_example | dict(dimensions=2), "error")
+            assert (await fit_size(fit_example))["finite_size_sensitivity"] == diagnostic
+            dwell_paths = []
+            for i, times in enumerate(([0, 1, 2, 3, 4, 7.5], [0, 0.5, 1.5, 2, 5, 8])):
+                path = str(tmp_path / f"dwell-{i}.trr")
+                coordinates = np.zeros((6, 3, 3))
+                coordinates[:, 1, 2] = 0.1
+                coordinates[:, 2, 2] = [0.8, 0.2, 0.2, 0.8, 0.2, 0.2]
+                varying_area_cells = np.tile(np.eye(3) * 2, (6, 1, 1))
+                varying_area_cells[1::2, 0, 0] *= 2
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        coordinates,
+                        time=np.array(times),
+                        step=(np.array(times) * 4).astype(np.int32),
+                        box=varying_area_cells,
+                    )
+                dwell_paths.append(path)
+            dwell = motion_args | dict(
+                paths=dwell_paths[:1],
+                seed=16,
+                replicas=[dict(paths=dwell_paths[1:], seed=21)],
+                detail="density",
+                surface_motion=False,
+                stream_joint_residence=True,
+                joint_blocks=True,
+                sampling_tick_ps=0.25,
+                max_interval_ps=3.5,
+            )
+            receipt = (await stream(dwell))["resume_state"]
+            cached = dwell | dict(resume_state=receipt)
+            shared = await stream(cached | dict(residence_horizon_ps=2.5))
+            summary = shared["residence_at_horizon"]["joint"][0]
+            assert [r["recovery"]["decoded_frames"] for r in shared["replicas"]] == [0, 0]
+            assert summary["mean_ps"] == 2.125 and summary["survival_mean"] == 0.5
+            assert summary["ci95_ps"] == pytest.approx([0.536724407946, 2.5])
+            early = (await stream(cached | dict(residence_horizon_ps=1)))["residence_at_horizon"][
+                "joint"
+            ][0]
+            assert early["mean_ps"] == 1 and early["ci95_ps"] is None
+            unsupported = (await stream(cached | dict(residence_horizon_ps=3.25)))[
+                "residence_at_horizon"
+            ]["joint"][0]
+            assert unsupported["insufficient_follow_up_seeds"] == [21]
+            assert unsupported["ci95_ps"] is None and unsupported["mean_ps"] is None
+            charge_spec = dict(
+                charges_e=[2, -1, -1], source_ref="analytic slab", electrode_atoms=[0]
+            )
+            compensated = dwell | dict(charge_profile=charge_spec)
+            single = {key: value for key, value in compensated.items() if key != "replicas"}
+            full = await stream(
+                {key: value for key, value in single.items() if key != "stream_joint_residence"}
+                | dict(detail="full")
+            )
+            separately = await stream(single)
+            expected_electrode = np.average([0.5, 0.25, 0.5, 0.25, 0.5], weights=[1, 1, 1, 1, 3.5])
+            expected_other = np.average(
+                [-0.25, -0.25, -0.5, -0.125, -0.5], weights=[1, 1, 1, 1, 3.5]
+            )
+            charge = full["charge_profile"]["elapsed"]["compensation"]
+            assert charge["electrode_e_nm2"] == pytest.approx(expected_electrode)
+            assert charge["other_e_nm2"] == pytest.approx(expected_other)
+            assert charge["compensation_fraction"] == pytest.approx(
+                -expected_other / expected_electrode
+            )
+            assert separately["charge_profile"]["elapsed"]["compensation"][
+                "compensation_fraction"
+            ] == pytest.approx(charge["compensation_fraction"])
+            assert all(
+                row["charge_compensation"]["status"] == "descriptive"
+                for row in full["joint_blocks"]["elapsed"]["blocks"]
+            )
+            restricted = await stream(
+                single | dict(resume_state=separately["resume_state"], elapsed_window_ps=[1, 3])
+            )
+            subset = restricted["elapsed_window"]["charge_profile"]["compensation"]
+            assert subset["compensation_fraction"] == pytest.approx(1.0)
+            partial = await stream(
+                single | dict(charge_profile=charge_spec | dict(electrode_atoms=[0, 2]))
+            )
+            assert (
+                partial["charge_profile"]["elapsed"]["compensation"]["status"]
+                == "electrode_crosses_integration_boundary"
+            )
+            await stream(
+                single | dict(charge_profile=charge_spec | dict(electrode_atoms=[0, 0])),
+                expected="error",
+            )
             sparse_path = str(tmp_path / "sparse-transport.trr")
             sparse_time = np.array([0, 2, 4, 7, 8, 9, 11, 12], dtype=np.float32)
             sparse_xyz = np.zeros((len(sparse_time), 3, 3), np.float32)
@@ -148,6 +563,51 @@ def test_router(tmp_path):
             assert fit["fit_support"]["paired_difference_status"] == "different_lag_support"
             assert fit["candidate_diffusion_cm2_s"] == pytest.approx(4e-6, rel=2e-6)
             assert fit["survivor_minus_cohort_cm2_s"] is None
+            identical_endpoints = []
+            for i, dt in enumerate((0.5, 0.25)):
+                path = str(tmp_path / f"lags-{i}.trr")
+                times = np.arange(12) * dt
+                coordinates = np.zeros((12, 3, 3))
+                coordinates[:, 1, 0] = 0.03 * times
+                coordinates[:, 1:, 1] = -0.15
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        coordinates,
+                        time=times,
+                        step=np.arange(12, dtype=np.int32),
+                        box=np.repeat(cells[:1], 12, axis=0),
+                    )
+                identical_endpoints.append(path)
+            fit_args = dict(
+                paths=identical_endpoints[:1],
+                topology=str(top),
+                seed=7,
+                replicas=[
+                    dict(
+                        paths=identical_endpoints[1:],
+                        seed=13,
+                        time_grid=dict(sampling_tick_ps=0.25, max_interval_ps=0.5),
+                    )
+                ],
+                surface=[0],
+                carbon=[1],
+                nitrogen=[2],
+                discard_ps=0,
+                stride=1,
+                edges_nm=[0, 0.5],
+                block_frames=2,
+                sampling_tick_ps=0.5,
+                max_interval_ps=0.5,
+                transport_fit_ps=[0.0, 2.0],
+            )
+            compared = await stream(fit_args)
+            assert [r["transport"]["fit_ps"] for r in compared["replicas"]] == [[0, 2], [0, 2]]
+            assert all(
+                r["transport"]["C"][0]["candidate_diffusion_cm2_s"] > 0
+                for r in compared["replicas"]
+            )
+            combined = compared["transport"]["C"][0]["candidate_diffusion_cm2_s"]
+            assert combined["status"] == "different_lag_support" and combined["mean"] is None
             assert (
                 documented["joint_blocks"]["elapsed"]["joint_residence"][0]["residence_survival"][
                     "entry_events"
