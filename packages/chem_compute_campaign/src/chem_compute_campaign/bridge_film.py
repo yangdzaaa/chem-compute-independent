@@ -80,6 +80,11 @@ def bind_film_replay(prediction, request, context, mapping):
                 amount_per_site=None,
                 balance_error_per_site=None,
             ),
+            approximation=dict(
+                status="conditional_on_prescribed_activity",
+                spatial_feedback_error_bound=None,
+                applies_to="rates_and_events_given_the_recorded_activity_protocol",
+            ),
             source=cfg.evidence,
             stage_end_times_s=ends,
             stage_start_activity=held,

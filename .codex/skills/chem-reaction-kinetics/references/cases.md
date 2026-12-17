@@ -62,6 +62,20 @@
 
 当前 `lattice_kmc` 返回计数和预设阶段速率，缺少每次事件前后的有限库存与倾向率。最小后续接口是在空间求解输入声明储库初值、容量和交换律，每次事件更新库存后重算受影响倾向率。回执需提供事件顺序、时间、正逆事件及储库计量、前后库存和事件前速率。检查点同时保存库存、时钟、随机状态和事件序号。这样可将真实回执交给上述对账，继续核验带传质或多储库的扩展模型。
 
+### 有限储库对照计算
+
+先将通过的有限膜 MKM 保存在 `bridge_batch` 快照中。用下例的 `snapshot_page.inspect.finite_film` 对同一回执运行有反馈的小规模随机对照。适用于固定 `solution-1M` 条件、至多 64 个等价独立位点、一个中性有限储库和一个单位化学计量可逆吸附步骤。可接零活度的两个不同产物出口，共用一个吸附前体。体系包含其他通道、几何相互作用或动态速率时应保留原模型。输入字段可通过 `snapshot_page={"finite_film_schema":true}` 查询。
+
+```json mcp=chem_compute_campaign_plan_followups case=finite-film-reference
+{"task":{"task_family":"bridge_batch","project_id":"fixture","source_ref":"finite-film","batch_ref":"finite-film","changes_only":true,"since_token":"replace-with-MKM-snapshot","snapshot_page":{"inspect":{"task_id":"mean","finite_film":{"reservoir":"CO","adsorption_step":"tsC","product_steps":["left","right"],"site_count":2,"seeds":[4,8,15,16,23,42],"trace_seeds":[4],"max_omitted_exchange_probability":0.001,"site_equivalence_ref":"controlled equivalent sites"}}}}}
+```
+
+MKM 的初始活度乘以每位点容量和模拟位点数得到粒子数，必须为整数。事件前用当时粒子数除以晶胞容量计算活度，吸附耗尽时速率为零，脱附归还一个粒子。可选产物出口把吸附物转为产物并释放位点。每个种子返回库存对账；指定的 `trace_seeds` 附原有 `inventory_audit` 可重读的事件证据。方法沿用直接法。 [Gillespie 1977](https://doi.org/10.1021/j100540a008)
+
+对照省略体相交换。对首次遗漏交换的概率采用上界 `1-exp(-k_ex*(capacity*bulk_activity+initial_free+initial_bound)*time)`。用户给定可接受概率，超限返回阻断。若上游保留同一储库的配对活度，逐组复算该界并以最严格的已观察结果约束使用；该范围是删组对照，未提供总体置信区间。需要该证据时设 `require_paired_bulk_activity=true`。该概率界约束耦合路径相同的概率，有量纲通量偏差仍需要另外的界或开放耦合求解。
+
+无产物出口时，额外返回可逆出生–死亡过程的矩阵指数解。随机产物统计返回成对样本的通量协方差和可分辨的选择性。两个出口给定按 `product_steps` 排序的 `product_barrier_covariance`（eV²、明确来源）时，同一前体竞争份额另报一阶热化学协方差；它未传播到总通量，也未与种子误差合并。此域入口用于校验真实空间求解器和热化学输入，小格点的一致性不代表实际界面已取得科学资格。旧快照以原始输入建立一次新基线。
+
 ## review:R05 · 覆盖度对表观动力学的影响
 
 表面中间体的形成与消耗共同决定覆盖度。取覆盖度接近 0 或 1 的常数极限会简化 Tafel 推导，适用性取决于电位范围。作者更正补充了以 1 M 为标准浓度的约定。
