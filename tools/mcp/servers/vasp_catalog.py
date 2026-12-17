@@ -1247,6 +1247,42 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
     ]
 
 
+def _native_phonon_schema() -> JsonDict:
+    positive = {"type": "number", "exclusiveMinimum": 0}
+    digest = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+    return object_schema({
+        "operation": {"enum": ["plan", "solve"]},
+        "unitcell_poscar": {"type": "string", "minLength": 1},
+        "plan_sha256": digest,
+        "reuse_observations": {"type": "boolean", "description": "Reuse unchanged verified local force frames across calls."},
+        "supercell_matrix": {
+            "type": "array", "minItems": 3, "maxItems": 3,
+            "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                      "items": {"type": "integer", "minimum": -128, "maximum": 128}},
+        },
+        "displacement_angstrom": {**positive, "maximum": 0.2},
+        "masses_amu": {"type": "array", "minItems": 1, "maxItems": 128, "items": positive},
+        "born_file": {"type": "string", "minLength": 1},
+        "born_sha256": digest,
+        "mesh": {"type": "array", "minItems": 3, "maxItems": 3,
+                 "items": {"type": "integer", "minimum": 1, "maximum": 64}},
+        "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                           "items": {"type": "number", "minimum": 0}},
+        "dos_sigma_thz": positive,
+        "imaginary_tolerance_thz": positive,
+        "enforce_acoustic_sum_rule": {"type": "boolean"},
+        "rta": object_schema({
+            "cutoff_frequency_thz": positive,
+            "sigma_thz": positive,
+            "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
+                               "items": positive},
+            "boundary_mfp_micrometre": positive,
+            "cartesian_direction": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+        }, required=["cutoff_frequency_thz", "sigma_thz", "temperatures_k"]),
+    }, required=["operation", "unitcell_poscar", "supercell_matrix", "displacement_angstrom", "mesh",
+                 "temperatures_k", "dos_sigma_thz", "imaginary_tolerance_thz", "enforce_acoustic_sum_rule"])
+
+
 def output_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
@@ -1351,10 +1387,11 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_parse_phonon",
-            description="Read phonon or VASP frequency artifacts and optionally compute fixed-geometry harmonic corrections.",
+            description="Read phonon artifacts, compute harmonic corrections, or solve an ordered local VASP displacement force series with Phonopy/phono3py.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "native_force_series": _native_phonon_schema(),
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
                     "expected_mode_count": {"type": "integer", "minimum": 1},
                     "transition_state": {"type": "boolean"},

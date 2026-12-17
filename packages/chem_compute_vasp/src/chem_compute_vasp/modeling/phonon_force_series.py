@@ -200,7 +200,7 @@ def _compare_thermal_values(primary, result, spec, comparison, matrix, base_matr
         row.update(status="needs_attention", blockers=["phonon_convergence_pair_tolerance_exceeded"])
 
 
-def _force_series_cache():
+def _force_series_cache(*extra_sources):
     from chem_compute_vasp import force_metrics, text_output
     from chem_compute_vasp.modeling import specialized
 
@@ -213,7 +213,7 @@ def _force_series_cache():
         if parent.is_symlink():
             return None
         digest = hashlib.sha256()
-        for module in (__file__, specialized.__file__, force_metrics.__file__, text_output.__file__):
+        for module in (__file__, specialized.__file__, force_metrics.__file__, text_output.__file__, *extra_sources):
             digest.update(Path(module).read_bytes())
         return parent, [digest.hexdigest(), version("pymatgen"), version("phonopy"), np.__version__]
     except OSError:
