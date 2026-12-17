@@ -177,6 +177,8 @@ def static_response(path, item):
         raise ValueError("static_response_tensors_missing_or_unreadable")
     result = {
         "response_status": "partial" if issues else "observed",
+        "convergence_status": {"electronic": "not_assessed", "ionic": "not_assessed"},
+        "scientific_qualification": "not_established",
         "vasp_version": target.version,
         "calculation_1based": target.frames,
         "method_evidence": {"family": method, "effective_flags": flags},
@@ -262,6 +264,8 @@ def piezoelectric(path, item):
             issues.setdefault(name, "incomplete_piezoelectric_tensor")
     return {
         "response_status": "partial" if issues else "observed",
+        "convergence_status": {"electronic": "not_assessed", "ionic": "not_assessed"},
+        "scientific_qualification": "not_established",
         "vasp_version": version,
         "piezoelectric": {k: v for k, v in tensors.items() if k not in issues},
         "unit": "C/m^2", "field_axes": ["x", "y", "z"], "stress_axes": list(order),

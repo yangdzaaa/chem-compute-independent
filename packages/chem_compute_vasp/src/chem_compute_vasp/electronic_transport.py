@@ -15,6 +15,7 @@ _TABLES = {
     "seebeck": ("Seebeck", _FULL, "V/K"),
     "heat_current_coefficient": ("Kappa", _SYMMETRIC, "W/(m K)"),
 }
+_COORDINATE_TOLERANCE = 5e-4
 _SUFFIX = {
     "conductivity": "_elcond.dat",
     "seebeck": "_seebeck.dat",
@@ -59,6 +60,16 @@ def run_controls(path):
     with spectral_lines(path) as rows:
         for fields in rows:
             line = " ".join(fields)
+            if match := re.fullmatch(
+                r"k-grid used for band interpolation in BoltzWann:\s*(\d+)x(\d+)x(\d+)", line, re.I,
+            ):
+                grid = [int(value) for value in match.groups()]
+                if any(value < 1 for value in grid) or values.setdefault("interpolated_k_grid", grid) != grid:
+                    raise ValueError("conflicting_boltzwann_interpolated_k_grid")
+            if match := re.search(r"the non-periodic direction is ([xyz])\b", line, re.I):
+                axis = match[1].lower()
+                if values.setdefault("two_dimensional_nonperiodic_axis", axis) != axis:
+                    raise ValueError("conflicting_boltzwann_two_dimensional_axis")
             if match := re.fullmatch(r"\|\s*(.*?)\s*:\s*(\S+)\s*\|", line):
                 label, token = match.groups()
                 if label in names:
@@ -86,7 +97,7 @@ def transport(path, item, *, cache=None):
         controls = run_controls(path)
     else:
         controls = json.loads(cache.get(
-            ["boltzwann_log.v2", item["source_sha256"].lower(), path.suffix],
+            ["boltzwann_log.v3", item["source_sha256"].lower(), path.suffix],
             lambda: json.dumps(run_controls(path), allow_nan=False),
         ))
     tau = controls.get("tau_fs_precise", controls.get("tau_fs"))
@@ -130,8 +141,8 @@ def transport(path, item, *, cache=None):
             issues[quantity] = str(exc)
             continue
         if len(records) != nmu * nt or any(
-            not math.isclose(x, mu + i * dmu, rel_tol=0, abs_tol=5e-4 * (i + 1))
-            or not math.isclose(t, temperature + j * dt, rel_tol=0, abs_tol=5e-4 * (j + 1))
+            not math.isclose(x, mu + i * dmu, rel_tol=0, abs_tol=_COORDINATE_TOLERANCE)
+            or not math.isclose(t, temperature + j * dt, rel_tol=0, abs_tol=_COORDINATE_TOLERANCE)
             for ((x, t), (i, j)) in zip(sorted(records), product(range(nmu), range(nt)), strict=True)
         ):
             issues[quantity] = "boltzwann_grid_incomplete_or_inconsistent"
@@ -152,6 +163,8 @@ def transport(path, item, *, cache=None):
     )
     return {
         "response_status": "partial" if issues or set(tables) != set(_TABLES) else "observed",
+        "convergence_status": "not_assessed",
+        "scientific_qualification": "not_established",
         "backend": "Wannier90 BoltzWann",
         "relaxation_time_model": "constant",
         "relaxation_time_fs": tau,
@@ -159,6 +172,13 @@ def transport(path, item, *, cache=None):
         "same_run_verified": False,
         "electrons_per_state_as_reported": controls.get("electrons_per_state"),
         "completion_reported": controls.get("completed", False),
+        "interpolated_k_grid_as_reported": controls.get("interpolated_k_grid"),
+        "two_dimensional_nonperiodic_axis_as_reported": controls.get("two_dimensional_nonperiodic_axis"),
+        "periodicity_mode": (
+            "two_dimensional_axis_printed"
+            if controls.get("two_dimensional_nonperiodic_axis")
+            else "three_dimensional_default_assumed"
+        ),
         "chemical_potential_reference": "native Wannier Hamiltonian energy zero",
         "carrier_concentration": None,
         "carrier_concentration_reason": "chemical_potential_grid_does_not_establish_carrier_concentration",

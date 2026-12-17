@@ -782,13 +782,13 @@ def batch(root, options, *, cache=None):
                     return json.dumps(data, allow_nan=False, separators=(",", ":"))
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
-            version = "analysis_optics.v5" if kind == "optics" else "analysis.v7"
+            version = "analysis_optics.v6" if kind == "optics" else "analysis.v7"
             if item.get("kind") == "dfpt":
-                version = "analysis_static_response.v2"
+                version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:
-                version = "analysis_many_body.v3"
+                version = "analysis_many_body.v4"
             elif kind == "boltzwann":
-                version = "analysis_boltzwann.v2"
+                version = "analysis_boltzwann.v4"
             cache_key = [version, item["source_sha256"], recipe]
             if kind == "boltzwann":
                 cache_key.append(path.name)
