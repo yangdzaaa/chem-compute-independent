@@ -487,7 +487,13 @@ OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个�
 
 Discover the full `md_analysis_aimd` schema on `md-analysis`. In `ingest`, give each restart segment its own paths, a consistent mother `trajectory_id`, and its step and time offsets. Use `time_path` for explicit variable-step timing. With `report_stale_segments=true`, `inspect` identifies changed artifacts. To recover an open tail, send the suffix from `start_segment` and use `replace_open_tail_paths=true` when replacement paths are needed. A closed repair segment with `fill_missing_steps=true` requires matching overlap on both sides. On `gap_repair_anchor_missing`, obtain both anchors. Check the discontinuities, pending tail and recovered frames before sampling.
 
+With `pause_on_companion_conflict=true`, an open segment also stops before duplicate companion steps or conflicting energy, stress, force, atom-order or cell-volume evidence. Check the companion path and native step in `pending_tail`. Correct the uncommitted record before resupplying the segment. The parser starts at the complete-frame watermark when the committed prefixes can be verified. A change without a verifiable prefix replays the affected segment and checks all prior complete frames. A change to already committed evidence requires the corresponding sealed suffix replacement or a separately rebuilt store. Use the same save cadence for CP2K cell and position files. [CP2K 2025.1 CELL](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/CELL.html)
+
+For a verified append to a sparse indexed velocity stream, `late_velocity_frames_updated` counts retroactive fills at existing steps whose stored physical times and atom order agree. These fills reuse committed position records. A changed time, existing velocity or changed frame ownership requires full verification of the affected segment before replacement.
+
 Use `export_window` to hand a contiguous uniform window to `md_analysis_interface`. The returned `interface_inputs` carries the verified frame interval, step increment and time origin. Supply the downstream atom selections and, if needed, independently mapped charges in the same atom order. The export rejects gaps and nonuniform cadence because the shared AIMD reader reconstructs time from a constant interval. Choose a uniform continuous window or use the native time-aware AIMD analysis for mixed cadence. The manifest pins the source files, native step references and exported EXTXYZ.
+
+For a campaign handoff, copy `input_sha256` to the downstream `md_analysis` description alongside the interface output, unchanged `paths` and `topology`, and the export manifest SHA-256 as `sampling_ref`. For a multi-replica handoff supply the union of the verified exports' path-to-hash maps. `sampling_weighting=uniform_saved_frame_grid` describes the producer window. Kinetics still requires its own marker-to-species mapping, activity assumptions and evidence for independent blocks or replicas.
 
 ```json mcp=md_analysis_aimd case=interface-window
 {
@@ -609,7 +615,11 @@ With `analyze`, use the equilibrated window and the ensemble actually run. The f
     "operation": "analyze", "store_path": "run.db",
     "options": {
       "ensemble": "NPT", "first_step": 0, "last_step": 2,
-      "kinetic_degrees_of_freedom": 3,
+      "dynamics_context": {
+        "evidence_ref": "fixture-input-md", "integrator": "velocity Verlet",
+        "thermostat": "CSVR", "barostat": "isotropic",
+        "constraint_dof_beyond_frozen": 0, "removed_com_dof": 0
+      },
       "target_pressure_gpa": 0.1, "pressure_tolerance_gpa": 0.005
     }
   }
@@ -617,6 +627,42 @@ With `analyze`, use the equilibrated window and the ensemble actually run. The f
 ```
 
 Velocity-derived temperature uses Cartesian lab-frame velocities and the declared DOF. Provide isotope mass overrides and account for constrained atoms and removed center-of-mass motion in the source velocities and DOF. For NVE, select reported kinetic energy or velocities as a consistent basis. For NVT or NPT, set `extended_energy_applicable` only when the reported extended conserved term matches the integrator and coupling terms. Known failed or ambiguous SCF frames break the statistics. Use `scf_policy="converged_only"` when convergence must be documented. Pressure targets require thermodynamic pressure evidence, and density uses total mass over the periodic cell volume. Effective sample size is conditional on the observed uniform cadence and selected window.
+
+Record the actual integrator, thermostat, barostat and input or log reference in `dynamics_context`. It is caller-supplied evidence. When both DOF reductions are given, kinetic DOF equals three times the unfrozen atom count minus the additional constraints and removed COM degrees. The atom velocities must already reflect those removals. Reported thermodynamic means describe the saved frames. Target comparisons require a complete uniform window. Check `energy_basis_counts` before interpreting a drift. When VASP XML electronic free energy without its PSTRESS volume term is joined to OSZICAR-only F, the analysis leaves the mixed mean and drift verdict unresolved. Inspect individual source windows for comparable quantities.
+
+Check `source_calculation_mode_counts` and `drift_applicability`. A window with known non-MD or mixed modes leaves the ensemble verdict unset. A changing cell leaves the fixed-cell NVE energy-drift verdict unset. For coupled or extended dynamics, confirm the actual conserved quantity against the input and engine documentation. [VASP MDALGO](https://vasp.at/wiki/MDALGO)
+
+```json mcp=md_analysis_aimd case=mixed-vasp-energy-health
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "analyze", "store_path": "mixed.db",
+    "options": {"ensemble": "NVE", "max_abs_drift_ev_per_atom_ps": 0.01}
+  }
+}
+```
+
+For a geometric surface concentration, specify two periodic `surface_cell_axes`. Each frame divides the selected near-surface count by the area spanned by those lattice vectors in Å². The observable is an areal number density for the declared selections and cutoff. For a slab with two interfaces, explicitly select the side or sides to interpret.
+
+```json mcp=md_analysis_aimd case=interfacial-areal-density
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "analyze", "store_path": "variable.db",
+    "options": {
+      "ensemble": "NPT", "target_pressure_gpa": 0.1, "pressure_tolerance_gpa": 0.005,
+      "observable": "interface_oxygen_per_angstrom2",
+      "correlation_lag_edges_fs": [1, 2, 3, 4], "max_correlation_interval_fs": 3,
+      "interface": {
+        "surface_atoms": [0], "oxygen_atoms": [1], "coordination_cutoff_angstrom": 4.5,
+        "surface_cell_axes": [0, 1]
+      }
+    }
+  }
+}
+```
+
+For irregular saves, inspect `sampling.physical_lag_correlation`. It reports a paired Pearson coefficient against observed time differences in each half-open lag bin. Pairs end at missing observables, rejected SCF frames, source gaps or the declared maximum interval. Each pair gets equal weight, so denser saves can contribute more. A bin with insufficient pairs or constant values has no coefficient. These bins do not imply an effective sample size or a recommended stride.
 
 Use `frozen_atoms` with zero-based indices when computing kinetic energy from the remaining atoms. The supplied DOF must fit the active atoms. Velocity-based NVE drift is fitted within contiguous blocks of the same velocity origin. Enable `pressure_tensor_statistics` for the six compression-positive components of minus the Cauchy stress, in GPa. Compare the observation count and `source_counts` with the analyzed frame count to identify missing tensor evidence and mixed sources.
 
@@ -768,6 +814,29 @@ Use `pair_event` with two zero-based atom indices, entry and exit distance thres
 }
 ```
 
+Pin `prior_event_selections` to earlier published selection manifests when another replica or restart window might replay the same source observations. Matching coordinate-artifact hashes, file frame ordinals and event geometry roles identify replay even when the path or global step changed. An excluded event window contributes no background frames. Geometrically similar events in distinct source artifacts remain eligible. Set `stratify_event_phase=true` for separate before, observation and after strata, subject to the joint spacing and frame budget. Establish independence separately before combining replica-level statistics. Use the returned duplicate count and selection omissions to audit the budget.
+
+```json mcp=md_analysis_aimd case=replayed-event-exclusion
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "select", "store_path": "interface-copy.db",
+    "options": {
+      "minimum_spacing_fs": 1, "per_stratum": 8, "include_event_background": true,
+      "stratify_event_phase": true,
+      "pair_event": {
+        "atoms": [0, 1], "enter_angstrom": 0.5, "leave_angstrom": 1,
+        "before_fs": 1, "after_fs": 1
+      }
+    },
+    "prior_event_selections": [{
+      "manifest_path": "baseline-events/manifest.json",
+      "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }]
+  }
+}
+```
+
 Use `interface_event` to filter coadsorption, a donor–H–acceptor hydrogen bond or persistent proton reassignment. Coadsorption measures both listed adsorbates against the same site. The hydrogen-bond filter uses the donor–acceptor distance and D–H–A angle in one periodic image arrangement. Transfer detection uses the declared interface oxygen and hydrogen sets. Supply a minimum time between events and inspect the before, entry, confirmation and selected source references.
 
 Use `interface_event_witnesses` when a primary event requires earlier confirmations of other kinds. Each witness shares the requested number of primary atoms, lies inside `lookback_fs`, and comes from the same contiguous observation block. The event carries each matched witness and its periodic images. Set `include_event_background=true` to place frames outside confirmed event windows in separate strata and share the same physical spacing and frame budget. The selected strata represent the sampling design. Their counts cannot estimate equilibrium populations. A causal interpretation requires separate evidence.
@@ -776,14 +845,15 @@ Use `interface_event_witnesses` when a primary event requires earlier confirmati
 
 `multicenter_binding` takes the mobile atom and at least two centers, or explicit donor–site `coordination_pairs` for several donor atoms. It confirms a return within the entry distance of every listed contact after an observation outside the exit threshold of at least one contact. To restrict it to rebinding after full dissociation, supply `dissociation` as an earlier witness. These are geometric criteria. Electronic evidence and connectivity analysis are needed for chemical bond assignments.
 
-For a read-only representative selection, set `frame_page` and pass the returned `evidence_sha256` as `expected_evidence_sha256` on the next page. Keep the options, seed and any feedback manifest pins fixed. The service reruns the selection and expands only the requested page. If source verification or the evidence pin fails, refresh the cache as needed and start at offset zero.
+Set `frame_page` and explicitly materialize the selection once in the AIMD store. After that, omit `execute` and `cache_selection`. Pass the returned `evidence_sha256` as `expected_evidence_sha256` for any ordinal offset, in any order or from a new MCP connection. Keep the options, seed and feedback manifest pins fixed. A `selection_cache=hit` verifies the sources and expands only the requested geometry page, with `candidate_rows_scanned=0`. Without a retained selection the read computes the same ordinals and reports `uncached`. The four most recently materialized selections are retained, with a 32 MiB payload budget each. To repair damaged selection rows, repeat the affected page with `cache_selection=true` and `execute=true`. A source change or new feedback receipt requires a fresh evidence pin. These pages represent the declared sampling design.
 
 ```json mcp=md_analysis_aimd case=representative-frame-page
 {
-  "project_root": "/absolute/project",
+  "project_root": "/absolute/project", "execute": true,
   "request": {
     "operation": "select", "store_path": "long.db",
     "options": {"first_step": 0, "last_step": 9999, "minimum_spacing_fs": 1, "per_stratum": 5},
+    "cache_selection": true,
     "frame_page": {"offset": 0, "limit": 2}
   }
 }
@@ -844,6 +914,22 @@ Use `displacement` for endpoint motion by element or declared molecule. Specify 
       "atoms": [1, 2], "molecules": {"water-fragment": [1, 2]},
       "mass_overrides_amu": {"1": 16, "2": 1},
       "surface_atoms": [0], "surface_cutoff_angstrom": 1.2
+    }
+  }
+}
+```
+
+For time-lag MSD, set `msd_lag_edges_fs` and inspect the observed lag and pair count in each half-open bin. The calculation gives equal weight to each eligible saved pair. Dense portions of an irregular trajectory can contribute more pairs. A moving reference defined by `drift_reference_atoms` subtracts their mass-weighted unwrapped translation from each active increment. The affine-corrected option uses fractional increments in the interval's midpoint lattice. Report the reference and affine convention with the result. This convention measures motion relative to the lattice, and diffusion estimates under a fluctuating cell depend on the unwrapping convention. Narrow the step window, maximum lag or atom selection if the history or pair budget is exceeded. [Bullerjahn et al., 2023](https://doi.org/10.1021/acs.jctc.3c00308)
+
+```json mcp=md_analysis_aimd case=variable-cell-lag-msd
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "displacement", "store_path": "variable.db",
+    "options": {
+      "coordinate_frame": "remove_cell_affine", "max_interval_fs": 3,
+      "max_displacement_angstrom": 2, "atoms": [1], "drift_reference_atoms": [0],
+      "msd_lag_edges_fs": [1, 2, 3, 4]
     }
   }
 }
@@ -948,6 +1034,26 @@ For a carry-forward operation, replace the previous manifest digest and list the
       "previous_manifest_path": "training-2/manifest.json",
       "previous_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "reuse_frame_ids": ["0000000000000000000000000000000000000000000000000000000000000000"]
+    }
+  }
+}
+```
+
+For a local correction batch, set `retry_only=true` and list the affected prior proposals in `feedback.retry_steps`. Accepted positions still act as temporal and environment anchors. With explicit spacing and without event or interface tracking, the SQLite candidate query seeks only the requested steps. Event and interface filters still read their window to establish the required history. Compare `candidate_rows_scanned` and verify the `retry_evidence`; a changed training receipt starts a new selection.
+
+```json mcp=md_analysis_aimd case=retry-only-selection
+{
+  "project_root": "/absolute/project", "execute": true,
+  "request": {
+    "operation": "select", "store_path": "run.db", "cache_selection": true,
+    "options": {"minimum_spacing_fs": 1, "max_frames": 1, "retry_only": true},
+    "frame_page": {"limit": 1},
+    "feedback": {
+      "selection_manifest_path": "selected-2/manifest.json",
+      "selection_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "training_manifest_path": "withdrawn/manifest.json",
+      "training_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "split": "train", "retry_steps": [0]
     }
   }
 }

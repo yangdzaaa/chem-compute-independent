@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 EXPORT_SCHEMA = "chem.compute.md.aimd-relabel.v1"
+
+
+def _check_lag_edges(edges):
+    if edges and (len(edges) < 2 or edges[0] < 0 or any(a >= b for a, b in pairwise(edges))):
+        raise ValueError("lag edges require at least two increasing nonnegative times")
 
 
 class Segment(BaseModel):
@@ -83,7 +89,7 @@ class Segment(BaseModel):
     )
     pause_on_companion_conflict: bool = Field(
         default=False,
-        description="Pause an open segment before a mandatory missing row or time conflict.",
+        description="Pause an open segment at a missing, nonmonotone or conflicting companion record.",
     )
     sparse_companions: list[Literal["velocity", "pressure", "stress", "force", "thermo", "log"]] = (
         Field(
@@ -200,6 +206,10 @@ class InterfaceOptions(BaseModel):
     transfer_confirmation_frames: int = Field(default=2, ge=1)
     transfer_max_unknown_frames: int = Field(default=2, ge=0)
     event_limit: int = Field(default=1000, ge=0, le=10000)
+    surface_cell_axes: tuple[Literal[0, 1, 2], Literal[0, 1, 2]] | None = Field(
+        default=None,
+        description="Two periodic cell axes defining the interfacial area.",
+    )
 
 
 class SamplingWindow(BaseModel):
@@ -216,6 +226,17 @@ class SamplingWindow(BaseModel):
         return first, last
 
 
+class DynamicsContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_ref: str = Field(min_length=1, max_length=256)
+    integrator: str = Field(min_length=1, max_length=128)
+    thermostat: str | None = Field(default=None, min_length=1, max_length=128)
+    barostat: str | None = Field(default=None, min_length=1, max_length=128)
+    constraint_dof_beyond_frozen: int | None = Field(default=None, ge=0)
+    removed_com_dof: int | None = Field(default=None, ge=0, le=3)
+
+
 class SamplingOptions(SamplingWindow):
     ensemble: Literal["NVE", "NVT", "NPT", "unknown"] = "unknown"
     target_temperature_k: float | None = Field(default=None, gt=0)
@@ -224,6 +245,10 @@ class SamplingOptions(SamplingWindow):
     extended_energy_applicable: bool = False
     scf_policy: Literal["exclude_failed", "converged_only"] = "exclude_failed"
     kinetic_degrees_of_freedom: int | None = Field(default=None, ge=1)
+    dynamics_context: DynamicsContext | None = Field(
+        default=None,
+        description="Caller-verified ensemble method and degrees-of-freedom evidence.",
+    )
     nve_kinetic_source: Literal["reported", "velocities"] = "reported"
     mass_overrides_amu: dict[int, float] = Field(default_factory=dict)
     frozen_atoms: list[int] = Field(default_factory=list, max_length=2048)
@@ -246,6 +271,8 @@ class SamplingOptions(SamplingWindow):
         "interface_oxygen_count",
         "surface_coordination_sum",
         "interfacial_water_count",
+        "interface_oxygen_per_angstrom2",
+        "interfacial_water_per_angstrom2",
         "volume_angstrom3",
         "mass_density_g_cm3",
         "velocity_temperature_k",
@@ -253,10 +280,38 @@ class SamplingOptions(SamplingWindow):
         "reported_thermodynamic_pressure_gpa",
     ] = "potential_ev"
     maximum_lag_frames: int = Field(default=128, ge=4, le=4096)
+    correlation_lag_edges_fs: list[float] = Field(
+        default_factory=list,
+        max_length=33,
+        description="Physical lag bin edges for the selected observable at irregular save times.",
+    )
+    max_correlation_interval_fs: float | None = Field(
+        default=None,
+        gt=0,
+        description="Split physical lag pairing above this save interval.",
+    )
     interface: InterfaceOptions | None = None
 
     @model_validator(mode="after")
     def check_ensemble_targets(self) -> SamplingOptions:
+        _check_lag_edges(self.correlation_lag_edges_fs)
+        if self.max_correlation_interval_fs is not None and not self.correlation_lag_edges_fs:
+            raise ValueError("a maximum correlation interval requires physical lag edges")
+        if self.dynamics_context is not None:
+            thermostat = (self.dynamics_context.thermostat or "").strip().casefold()
+            barostat = (self.dynamics_context.barostat or "").strip().casefold()
+            if (
+                (self.ensemble == "NVE" and thermostat not in {"", "none"})
+                or (self.ensemble in {"NVE", "NVT"} and barostat not in {"", "none"})
+                or (self.ensemble in {"NVT", "NPT"} and thermostat == "none")
+                or (self.ensemble == "NPT" and barostat == "none")
+            ):
+                raise ValueError("declared thermostat or barostat conflicts with the ensemble")
+        if self.observable in {
+            "interface_oxygen_per_angstrom2",
+            "interfacial_water_per_angstrom2",
+        } and (self.interface is None or self.interface.surface_cell_axes is None):
+            raise ValueError("interfacial areal observables require surface_cell_axes")
         for target, tolerance in (
             (self.target_pressure_gpa, self.pressure_tolerance_gpa),
             (self.target_density_g_cm3, self.density_tolerance_g_cm3),
@@ -339,6 +394,16 @@ class DisplacementOptions(SamplingWindow):
     atoms: list[int] | None = Field(default=None, min_length=1, max_length=2048)
     molecules: dict[str, list[int]] = Field(default_factory=dict, max_length=32)
     mass_overrides_amu: dict[int, float] = Field(default_factory=dict)
+    drift_reference_atoms: list[int] = Field(
+        default_factory=list,
+        max_length=2048,
+        description="Disjoint atoms whose mass-weighted displacement defines the moving reference.",
+    )
+    msd_lag_edges_fs: list[float] = Field(
+        default_factory=list,
+        max_length=33,
+        description="Physical lag bin edges in fs for in-block elemental MSD from stored frame pairs.",
+    )
     surface_atoms: list[int] = Field(default_factory=list, max_length=2048)
     surface_cutoff_angstrom: float | None = Field(default=None, gt=0)
     converged_only: bool = False
@@ -351,6 +416,7 @@ class DisplacementOptions(SamplingWindow):
             raise ValueError("surface_atoms and surface_cutoff_angstrom must be declared together")
         if self.surface_atoms and not self.molecules:
             raise ValueError("surface identity requires explicit molecules and anchor atoms")
+        _check_lag_edges(self.msd_lag_edges_fs)
         return self
 
 
@@ -474,10 +540,18 @@ class SelectionOptions(SamplingWindow):
         description="Minimum RMS distance between selected per-species mean nearest-neighbor descriptors.",
     )
     converged_only: bool = False
+    retry_only: bool = Field(
+        default=False,
+        description="Select only explicit rejected or withdrawn feedback steps.",
+    )
     pair_event: PairEvent | None = None
     interface_event: InterfaceEvent | None = None
     interface_event_witnesses: InterfaceEventWitnesses | None = None
     include_event_background: bool = False
+    stratify_event_phase: bool = Field(
+        default=False,
+        description="Give before, observation and after their own sampling strata.",
+    )
     static_geometry_format: Literal["vasp", "cp2k"] | None = Field(
         default=None,
         description="Additionally publish engine-ready static geometry with the selected frames.",
@@ -510,11 +584,11 @@ class SelectionOptions(SamplingWindow):
                     "proton transfer requires interface oxygen and hydrogen selections"
                 )
         if (
-            self.include_event_background
+            (self.include_event_background or self.stratify_event_phase)
             and self.pair_event is None
             and self.interface_event is None
         ):
-            raise ValueError("event background requires an event filter")
+            raise ValueError("event phase or background requires an event filter")
         if (
             self.event_clip_max_frames is not None
             and self.pair_event is None

@@ -854,24 +854,68 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             assert withdrawn["retracted_frame_ids"] == [failed["frame_id"]]
             assert withdrawn["label_stores_read"] == 0
             assert (project / "carried-labels" / "manifest.json").is_file()
-            next_batch = _ok(
+            prior_feedback = dict(
+                selection_manifest_path="selected-2/manifest.json",
+                selection_manifest_sha256=second["manifest_sha256"],
+                training_manifest_path="carried-labels/manifest.json",
+                training_manifest_sha256=carried["manifest_sha256"],
+                split="train",
+            )
+            paging = dict(
+                store_path="run.db",
+                options=dict(minimum_spacing_fs=1, max_frames=1),
+                frame_page={"limit": 1},
+            )
+            cached_before = _ok(
                 await _call(
                     client,
                     project,
                     "select",
-                    store_path="run.db",
-                    options=dict(minimum_spacing_fs=1, max_frames=1),
-                    feedback=dict(
-                        selection_manifest_path="selected-2/manifest.json",
-                        selection_manifest_sha256=second["manifest_sha256"],
-                        training_manifest_path="withdrawn/manifest.json",
-                        training_manifest_sha256=withdrawn["manifest_sha256"],
-                        split="train",
-                        retry_steps=[failed["step"]],
-                    ),
+                    execute=True,
+                    cache_selection=True,
+                    feedback=prior_feedback,
+                    **paging,
                 )
             )
+            revised_feedback = prior_feedback | dict(
+                training_manifest_path="withdrawn/manifest.json",
+                training_manifest_sha256=withdrawn["manifest_sha256"],
+                retry_steps=[failed["step"]],
+            )
+            rejected_pin = await _call(
+                client,
+                project,
+                "select",
+                feedback=revised_feedback,
+                expected_evidence_sha256=cached_before["evidence_sha256"],
+                **paging,
+            )
+            assert "evidence changed" in rejected_pin["result"]["message"]
+            retry = skill_example(
+                "chem-md-real-compute-runbook", TOOL, case="retry-only-selection"
+            ) | {"project_root": str(project)}
+            retry["request"]["feedback"].update(revised_feedback)
+            response = await client.call_tool(
+                "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=retry)
+            )
+            next_batch = _ok(response.structuredContent)
             assert next_batch["feedback"]["retry_evidence"][0]["status"] == "retracted"
+            assert next_batch["candidate_rows_scanned"] == 1
+            assert [frame["step"] for frame in next_batch["frames"]] == [failed["step"]]
+            paging["options"] = retry["request"]["options"]
+            reopened = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    feedback=revised_feedback,
+                    expected_evidence_sha256=next_batch["evidence_sha256"],
+                    **paging,
+                )
+            )
+            assert (
+                reopened["selection_cache"] == "hit" and reopened["frames"] == next_batch["frames"]
+            )
             for folder, receipt, row in (
                 ("training-2", second_training, successful),
                 ("training-3", third_training, failed),
@@ -1342,6 +1386,25 @@ def test_aimd_dense_selection_pages_keep_ordinals_and_compact_wire(tmp_path):
     example = skill_example("chem-md-real-compute-runbook", TOOL, case="representative-frame-page")
     example["project_root"] = str(project)
     options = dict(example["request"]["options"], edges=list(range(-150, -50)), per_stratum=20)
+    segment = _segment(xyz, last=9_999)
+
+    async def page(client, offset, limit, pin=None, *, materialize=False, settings=options):
+        request = example["request"] | dict(
+            options=settings,
+            frame_page={"offset": offset, "limit": limit},
+            expected_evidence_sha256=pin,
+            cache_selection=materialize,
+        )
+        reply = await client.call_tool(
+            "chem_compute_call_tool",
+            dict(
+                server="md-analysis",
+                tool=TOOL,
+                arguments=example | {"request": request, "execute": materialize},
+            ),
+        )
+        assert len(reply.model_dump_json().encode()) < 50_000
+        return reply.structuredContent
 
     async def run():
         async with _router(project) as client:
@@ -1350,12 +1413,8 @@ def test_aimd_dense_selection_pages_keep_ordinals_and_compact_wire(tmp_path):
             schema = await client.call_tool(
                 "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
             )
-            assert (
-                "frame_page"
-                in schema.structuredContent["tools"][0]["inputSchema"]["$defs"]["Select"][
-                    "properties"
-                ]
-            )
+            select = schema.structuredContent["tools"][0]["inputSchema"]["$defs"]["Select"]
+            assert select["properties"]["cache_selection"]["default"] is False
             _ok(
                 await _call(
                     client,
@@ -1363,34 +1422,56 @@ def test_aimd_dense_selection_pages_keep_ordinals_and_compact_wire(tmp_path):
                     "ingest",
                     store_path="long.db",
                     execute=True,
-                    segments=[_segment(xyz, last=9_999)],
+                    segments=[segment],
                 )
             )
-
-            async def page(offset, limit, pin=None):
-                request = example["request"] | dict(
-                    options=options,
-                    frame_page={"offset": offset, "limit": limit},
-                    expected_evidence_sha256=pin,
-                )
-                reply = await client.call_tool(
-                    "chem_compute_call_tool",
-                    dict(
-                        server="md-analysis",
-                        tool=TOOL,
-                        arguments=example | {"request": request},
-                    ),
-                )
-                assert len(reply.model_dump_json().encode()) < 50_000
-                return _ok(reply.structuredContent)
-
-            first = await page(0, 3)
+            uncached = _ok(await page(client, 0, 3))
+            assert uncached["selection_cache"] == "uncached" and not uncached["files_written"]
+            first = _ok(await page(client, 0, 3, materialize=True))
+            assert first["selection_cache"] == "materialized" and first["files_written"]
+            assert first["candidate_rows_scanned"] == 10_000
+            assert first["frames"] == uncached["frames"]
             assert first["selected_frame_count"] == 1_980
             pin = first["evidence_sha256"]
-            last = await page(1_978, 3, pin)
+
+        async with _router(project) as client:
+            last = _ok(await page(client, 1_978, 3, pin))
+            assert last["selection_cache"] == "hit" and not last["files_written"]
+            assert last["candidate_rows_scanned"] == 0
             assert len(last["frames"]) == 2 and last["frame_page"]["next_offset"] is None
             assert last["frames"][0]["step"] > first["frames"][-1]["step"]
-            assert (await page(1_979, 1, pin))["frames"] == last["frames"][-1:]
+            assert _ok(await page(client, 0, 3, pin))["frames"] == first["frames"]
+            assert _ok(await page(client, 10**30, 1, pin))["frames"] == []
+            changed = await page(client, 0, 1, pin, settings=options | {"minimum_spacing_fs": 2})
+            assert "evidence changed" in changed["result"]["message"]
+            with sqlite3.connect(project / "long.db") as connection:
+                connection.execute(
+                    "UPDATE aimd_selection_cache SET payload='{}' WHERE evidence=? AND ordinal=?",
+                    (pin, 1979),
+                )
+            damaged = await page(client, 1979, 1, pin)
+            assert "selection_cache_damaged" in damaged["result"]["message"]
+            repaired = _ok(await page(client, 1979, 1, pin, materialize=True))
+            assert repaired["selection_cache"] == "materialized"
+            assert repaired["frames"] == last["frames"][-1:]
+            with xyz.open("a") as handle:
+                handle.write("1\ni=10000, time=10000, E=-2\nH 3 0 0\n")
+            stale = await page(client, 0, 1, pin)
+            assert stale["result"]["blockers"] == ["committed_source_changed"]
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="long.db",
+                    execute=True,
+                    segments=[segment | {"expected_last_step": 10_000}],
+                    replace_changed_suffix=True,
+                )
+            )
+            assert "evidence changed" in (await page(client, 0, 1, pin))["result"]["message"]
+            fresh = _ok(await page(client, 0, 1, materialize=True))
+            assert fresh["evidence_sha256"] != pin
 
     asyncio.run(run())
 
@@ -1441,6 +1522,20 @@ def test_aimd_skill_velocity_health_and_index_recovery(tmp_path):
             assert health["schema_version"] == "chem.compute.md.aimd-sampling.v2"
             assert health["ensemble_health"]["pressure_mean_within_limit"] is True
             assert health["ensemble_health"]["drift_energy"] is None
+            assert health["ensemble_health"]["kinetic_degrees_of_freedom"] == 3
+            assert health["ensemble_health"]["dynamics_context"]["thermostat"] == "CSVR"
+            assert (
+                health["ensemble_health"]["dynamics_context"]["evidence_ref"] == "fixture-input-md"
+            )
+            contradictory = await _call(
+                client,
+                project,
+                "analyze",
+                store_path="run.db",
+                options=cases["npt-health"]["request"]["options"]
+                | {"kinetic_degrees_of_freedom": 2},
+            )
+            assert "constraint and COM" in contradictory["result"]["message"]
             from ase import units
             from ase.data import atomic_masses
 
@@ -1492,6 +1587,122 @@ def test_aimd_skill_velocity_health_and_index_recovery(tmp_path):
             assert selected["pair_event_count"] == 2
             assert [item["step"] for item in selected["frames"]] == [0, 1, 2, 3]
             assert selected["frames"][1]["pair_event"]["second_atom_image_shift"] == [-1, 0, 0]
+
+    asyncio.run(run())
+
+
+def test_replayed_event_observations_are_excluded_without_background_contamination(tmp_path):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    original, replica = project / "original.xyz", project / "renamed-replica.xyz"
+    text = "".join(
+        f"2\ni={step}, time={step}, E=-2\nO 0 0 0\nH {distance} 0 0\n"
+        for step, distance in enumerate((2.4, 5.8, 5.7, 2.4, 2.4, 2.4, 2.4))
+    )
+    original.write_text(text)
+    replica.write_text(text)
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="replayed-event-exclusion")
+    example["project_root"] = str(project)
+    options = example["request"]["options"]
+    prior = example["request"]["prior_event_selections"][0]
+
+    async def run():
+        async with _router(project) as client:
+            assert (
+                "md-analysis"
+                in (
+                    await client.call_tool("chem_compute_list_servers", {"compact": True})
+                ).structuredContent["servers"]
+            )
+            definitions = (
+                await client.call_tool(
+                    "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+                )
+            ).structuredContent["tools"][0]["inputSchema"]["$defs"]
+            assert "prior_event_selections" in definitions["Select"]["properties"]
+            reference = _segment(original, last=6, trajectory_id="original")
+            alias = _segment(replica, last=6, trajectory_id="renamed", step_offset=20)
+            for store, segment in (("original.db", reference), ("interface-copy.db", alias)):
+                _ok(
+                    await _call(
+                        client,
+                        project,
+                        "ingest",
+                        execute=True,
+                        store_path=store,
+                        segments=[segment],
+                    )
+                )
+            published = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    execute=True,
+                    store_path="original.db",
+                    destination="baseline-events",
+                    options=options,
+                )
+            )
+            assert published["pair_event_count"] == 2
+            assert (
+                len(
+                    {
+                        frame["pair_event"]["event_observation_sha256"]
+                        for frame in published["frames"]
+                        if "pair_event" in frame
+                    }
+                )
+                == 2
+            )
+
+            async def submit():
+                reply = await client.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=TOOL, arguments=example),
+                )
+                return reply.structuredContent
+
+            bad = await submit()
+            assert "prior_event_manifest_hash_or_size_mismatch" in bad["result"]["message"]
+            prior["manifest_sha256"] = published["manifest_sha256"]
+            replay = _ok(await submit())
+            assert replay["duplicate_event_observations"] == 2
+            assert replay["omitted"]["prior_event_observation"] == 5
+            assert [row["step"] for row in replay["frames"]] == [25, 26]
+            assert all(row["event_cohort"] == "background" for row in replay["frames"])
+            replica.write_text(text.replace("E=-2", "E=-3", 1))
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path="interface-copy.db",
+                    segments=[alias],
+                    replace_changed_suffix=True,
+                )
+            )
+            distinct = _ok(await submit())
+            assert distinct["duplicate_event_observations"] == 0
+            assert [row["step"] for row in distinct["frames"]] == list(range(20, 27))
+            assert {row["event_cohort"] for row in distinct["frames"]} == {
+                "before",
+                "observation",
+                "after",
+                "background",
+            }
+            for row in distinct["frames"]:
+                if event := row.get("pair_event"):
+                    assert (
+                        row["event_cohort"]
+                        == {
+                            -1: "before",
+                            0: "observation",
+                            1: "after",
+                        }[event["relative_time_fs"]]
+                    )
 
     asyncio.run(run())
 
@@ -1782,7 +1993,8 @@ def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
             spec["allow_partial_tail"] = False
             sealed = _ok(await submit())
             assert not sealed["open_segment"] and sealed["frame_count"] == 4
-            assert sealed["normalized_source_frames_read"] == 4
+            assert sealed["normalized_source_frames_read"] == 0
+            assert sealed["late_velocity_frames_updated"] == 1
             assert sealed["source_bytes_hashed"] == velocity.stat().st_size
             frame = _ok(await _call(client, project, "frame", store_path="async.db", step=2))
             assert frame["velocities_angstrom_per_fs"] == [[0.2, 0, 0]]
@@ -1791,6 +2003,90 @@ def test_aimd_async_watermark_and_sparse_output_cadence(tmp_path, engine):
             assert evidence["velocity"] == dict(
                 last_parsed_native_step=2, matched_rows=2, sparse=True
             )
+            full = _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="async-reference.db",
+                    execute=True,
+                    segments=[spec],
+                )
+            )
+            assert full["normalized_source_frames_read"] == 4
+            reference = _ok(
+                await _call(client, project, "frame", store_path="async-reference.db", step=2)
+            )
+            assert reference | {"store_path": frame["store_path"]} == frame
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["cp2k", "vasp"])
+def test_aimd_sparse_velocity_backfill_is_atomic_and_matches_replay(tmp_path, engine):
+    project = tmp_path.resolve()
+    velocity = project / "vel.xyz"
+    origin = "1\ni=0, time=0\nH 200 0 0\n"
+    velocity.write_text(origin)
+    common = dict(
+        velocity_path=velocity.name,
+        velocity_unit="m/s",
+        sparse_companions=["velocity"],
+        allow_partial_tail=True,
+        pause_on_companion_conflict=True,
+        timestep_fs=1,
+        expected_last_step=3,
+    )
+    if engine == "cp2k":
+        _cp2k(project / "pos.xyz", range(4))
+        spec = common | dict(format="cp2k_xyz", path="pos.xyz", fixed_cell_angstrom=CELL)
+    else:
+        _xdatcar(project / "XDATCAR", [(step, 6) for step in range(4)])
+        spec = common | dict(format="vasp_xdatcar", path="XDATCAR")
+
+    async def ingest(client, segment, store="backfill.db"):
+        return await _call(
+            client,
+            project,
+            "ingest",
+            store_path=store,
+            execute=True,
+            segments=[segment],
+        )
+
+    async def run():
+        async with _router(project) as client, _router(project) as peer:
+            assert _ok(await ingest(client, spec))["frame_count"] == 4
+            valid = origin + "1\ni=1, time=1\nH 300 0 0\n1\ni=2, time=2\nH 400 0 0\n"
+            velocity.write_text(valid.replace("i=2, time=2", "i=2, time=2.5"))
+            blocked = await ingest(client, spec)
+            assert blocked["result"]["error"]["code"] == "tail_prefix_changed"
+            assert blocked["result"]["late_velocity_frames_updated"] == 0
+            with sqlite3.connect(project / "backfill.db") as database:
+                row = database.execute("SELECT structure FROM frames WHERE step=1").fetchone()
+                assert "velocities_angstrom_per_fs" not in json.loads(row[0])
+            velocity.write_text(valid)
+            replies = [
+                _ok(reply)
+                for reply in await asyncio.gather(ingest(client, spec), ingest(peer, spec))
+            ]
+            assert sorted(item["late_velocity_frames_updated"] for item in replies) == [0, 2]
+            assert all(item["normalized_source_frames_read"] == 0 for item in replies)
+            sealed = spec | {"allow_partial_tail": False}
+            _ok(await ingest(client, sealed, store="reference.db"))
+            for step in range(4):
+                current = _ok(
+                    await _call(client, project, "frame", store_path="backfill.db", step=step)
+                )
+                # The source spec contains the segment's explicit open/sealed choice.
+                other = _ok(
+                    await _call(peer, project, "frame", store_path="reference.db", step=step)
+                )
+                assert current.get("velocities_angstrom_per_fs") == other.get(
+                    "velocities_angstrom_per_fs"
+                )
+                assert other["positions_angstrom"] == current["positions_angstrom"]
+            assert _ok(await ingest(client, sealed))["normalized_source_frames_read"] == 0
 
     asyncio.run(run())
 
@@ -1921,11 +2217,48 @@ def test_aimd_native_sidecar_watermark_resumes_once_across_processes(tmp_path, e
                 pending["pending_native_step"],
                 pending["waiting_on"],
             ) == (0, 1, str(energy))
+            energy.write_text(energy_header + energy_rows[0] * 2 + "".join(energy_rows[1:]))
+            duplicate = await submit(right)
+            assert duplicate["status"] == "partial"
+            assert duplicate["result"]["pending_tail"]["code"] == "companion_step_reset"
+            assert duplicate["result"]["frame_count"] == 1
+            if engine == "cp2k":
+                energy.write_text(
+                    energy_header
+                    + energy_rows[0]
+                    + energy_rows[1].replace(" -2 ", " -3 ")
+                    + "".join(energy_rows[2:])
+                )
+                conflict = await submit(left)
+                assert conflict["status"] == "partial"
+                assert conflict["result"]["pending_tail"]["code"] == "companion_energy_conflict"
+                assert conflict["result"]["complete_frame_watermark"] == pending
             energy.write_text(energy_header + "".join(energy_rows))
             partial = await submit(left)
             assert partial["status"] == "partial"
             assert partial["result"]["normalized_source_frames_read"] == 1
             assert partial["result"]["complete_frame_watermark"]["waiting_on"] == str(force)
+            if engine == "cp2k":
+                cell = project / spec["cell_path"]
+                original_cell = cell.read_text()
+                cell.write_text(original_cell.replace(" 640\n", " 641\n"))
+                invalid_volume = await submit(right)
+                assert invalid_volume["status"] == "partial"
+                assert (
+                    invalid_volume["result"]["pending_tail"]["code"]
+                    == "companion_cell_volume_conflict"
+                )
+                assert invalid_volume["result"]["frame_count"] == 2
+                assert invalid_volume["result"]["normalized_source_frames_read"] <= 2
+                cell.write_text(original_cell)
+                resumed = await submit(right)
+                assert resumed["result"]["pending_tail"]["code"] == "incomplete_companion_tail"
+                assert resumed["result"]["normalized_source_frames_read"] == 0
+            force.write_text("".join(force_rows[:2]) + force_rows[2].replace("H ", "He "))
+            wrong_atom = await submit(right)
+            assert wrong_atom["status"] == "partial"
+            assert wrong_atom["result"]["pending_tail"]["code"] == "companion_atom_order_conflict"
+            assert wrong_atom["result"]["pending_tail"]["native_step"] == 2
             force.write_text(
                 "".join(force_rows[:2]) + force_rows[2].replace("H 2", "H 2.5") + force_rows[3]
             )
@@ -2250,6 +2583,341 @@ def test_aimd_displacement_skill_tracks_molecular_motion_and_anchor_identity(tmp
     asyncio.run(run())
 
 
+def test_variable_cell_lag_msd_excludes_failed_frame_and_subtracts_drift(tmp_path):
+    from itertools import combinations
+
+    import numpy as np
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    times = [0, 1.25, 3, 4, 6, 8.5]
+    lengths = [10, 14, 8, 12, 16, 10]
+    xyz, cells, log = [], ["# Step Time[fs] Ax [angstrom] Ay Az Bx By Bz Cx Cy Cz Volume\n"], []
+    pt, oxygen = 0.96, 0.97
+    for step, (time, length) in enumerate(zip(times, lengths, strict=True)):
+        if step:
+            midpoint = (length + lengths[step - 1]) / 2
+            elapsed = time - times[step - 1]
+            pt += 0.15 * elapsed / midpoint
+            oxygen += 0.60 * elapsed / midpoint
+        xyz.append(
+            f"2\ni={step}, time={time}, E=-2\nPt {pt % 1 * length} 0 0\n"
+            f"O {oxygen % 1 * length} 0 0\n"
+        )
+        cells.append(f"{step} {time} {length} 0 0 0 10 0 0 0 10 {100 * length}\n")
+        status = "NOT converged" if step == 3 else "converged"
+        log.append(
+            f" *** SCF run {status} ***\n ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -2\n"
+            f" MD| Step number {step}\n MD| Time [fs] {time}\n MD| Potential energy [hartree] -2\n"
+        )
+    (project / "var.xyz").write_text("".join(xyz))
+    (project / "run.cell").write_text("".join(cells))
+    (project / "run.log").write_text("".join(log))
+    (project / "pressure.csv").write_text(
+        "step,time_fs,pressure\n"
+        + "".join(f"{step},{time},1000\n" for step, time in enumerate(times))
+    )
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="variable-cell-lag-msd")
+    example["project_root"] = str(project)
+
+    async def run():
+        async with _router(project) as client:
+            servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
+            definitions = (
+                await client.call_tool(
+                    "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+                )
+            ).structuredContent["tools"][0]["inputSchema"]["$defs"]
+            assert "msd_lag_edges_fs" in definitions["DisplacementOptions"]["properties"]
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path="variable.db",
+                    segments=[
+                        dict(
+                            format="cp2k_xyz",
+                            path="var.xyz",
+                            cell_path="run.cell",
+                            log_path="run.log",
+                            expected_last_step=5,
+                            pressure_path="pressure.csv",
+                            pressure_unit="bar",
+                            pressure_kind="thermodynamic",
+                        )
+                    ],
+                )
+            )
+            response = await client.call_tool(
+                "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=example)
+            )
+            result = _ok(response.structuredContent)
+            assert result["exclusions"] == {"scf_policy": 1}
+            assert result["drift_reference"]["atom_indices"] == [0]
+            assert result["blocks"][0]["reference_displacement_angstrom"] == pytest.approx(
+                [0.45, 0, 0]
+            )
+            lags = [
+                right - left
+                for block in (times[:3], times[4:])
+                for left, right in combinations(block, 2)
+            ]
+            for row in result["lag_msd"]["bins"]:
+                lower, upper = row["lag_interval_fs"]
+                expected = [lag for lag in lags if lower <= lag < upper]
+                assert row["pairs"] == len(expected)
+                assert row["mean_observed_lag_fs"] == pytest.approx(sum(expected) / len(expected))
+                assert row["element_msd_angstrom2"]["O"] == pytest.approx(
+                    sum((0.45 * lag) ** 2 for lag in expected) / len(expected)
+                )
+            direct = _ok(
+                await _call(
+                    client,
+                    project,
+                    "displacement",
+                    store_path="variable.db",
+                    options=example["request"]["options"] | {"coordinate_frame": "cartesian"},
+                )
+            )
+            assert direct["status"] == "insufficient_contiguous_intervals"
+            assert direct["exclusions"]["variable_cell_requires_affine_correction"] == 3
+            areal = skill_example(
+                "chem-md-real-compute-runbook", TOOL, case="interfacial-areal-density"
+            ) | {"project_root": str(project)}
+            density = _ok(
+                (
+                    await client.call_tool(
+                        "chem_compute_call_tool",
+                        dict(server="md-analysis", tool=TOOL, arguments=areal),
+                    )
+                ).structuredContent
+            )
+            stats = density["observables"]["interface_oxygen_per_angstrom2"]
+            assert stats["observations"] == 5
+            assert stats["mean"] == pytest.approx(
+                sum(1 / (10 * length) for step, length in enumerate(lengths) if step != 3) / 5
+            )
+            assert density["ensemble_health"]["pressure_mean_within_limit"] is None
+            assert density["observables"]["reported_thermodynamic_pressure_gpa"][
+                "mean"
+            ] == pytest.approx(0.1)
+            samples = [1 / (10 * length) for length in lengths]
+            pairs = [
+                (times[right] - times[left], samples[left], samples[right])
+                for block in (range(3), range(4, 6))
+                for left, right in combinations(block, 2)
+            ]
+            observed = density["sampling"]["physical_lag_correlation"]
+            for row in observed["bins"]:
+                lower, upper = row["lag_interval_fs"]
+                expected = [(a, b) for lag, a, b in pairs if lower <= lag < upper]
+                assert row["pairs"] == len(expected)
+                if len(expected) > 1:
+                    assert row["pearson"] == pytest.approx(
+                        np.corrcoef(np.asarray(expected).T)[0, 1]
+                    )
+                else:
+                    assert row["pearson"] is None
+            assert density["sampling"]["effective_samples"] is None
+            limited = _ok(
+                await _call(
+                    client,
+                    project,
+                    "analyze",
+                    store_path="variable.db",
+                    options=areal["request"]["options"] | {"max_correlation_interval_fs": 1.5},
+                )
+            )
+            assert [
+                row["pairs"] for row in limited["sampling"]["physical_lag_correlation"]["bins"]
+            ] == [1, 0, 0]
+            nve = _ok(
+                await _call(
+                    client,
+                    project,
+                    "analyze",
+                    store_path="variable.db",
+                    options={"ensemble": "NVE", "max_abs_drift_ev_per_atom_ps": 1},
+                )
+            )
+            assert nve["ensemble_health"]["drift_applicability"] == (
+                "fixed_cell_nve_energy_drift_requires_constant_cell"
+            )
+            assert nve["ensemble_health"]["drift_within_limit"] is None
+
+    asyncio.run(run())
+
+
+def test_public_vasp_replay_matches_ase_through_mcp(tmp_path):
+    import ase
+    import numpy as np
+
+    project = tmp_path.resolve()
+    source = Path(ase.__file__).parent / "test/testdata/vasp/vasprun_pstress.xml"
+    if not source.is_file():
+        pytest.skip("ASE installation excludes native VASP test data")
+    local = project / "vasprun.xml"
+    local.write_bytes(source.read_bytes())
+    cells = read(source, index=":")
+
+    async def run():
+        async with _router(project) as client:
+            servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
+            schema = await client.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", tool=TOOL, detail="full"),
+            )
+            assert "Segment" in schema.structuredContent["tools"][0]["inputSchema"]["$defs"]
+            ingestion = _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    store_path="replay.db",
+                    execute=True,
+                    segments=[dict(format="vasprun_xml", path=local.name, source_kind="replay")],
+                )
+            )
+            assert ingestion["frame_count"] == len(cells)
+            for step, atoms in enumerate(cells, 1):
+                frame = _ok(
+                    await _call(client, project, "frame", store_path="replay.db", step=step)
+                )
+                assert frame["source"]["source_kind"] == "replay"
+                assert frame["scientific_qualification"] == "not_evaluated"
+                assert frame["symbols"] == atoms.get_chemical_symbols()
+                np.testing.assert_allclose(frame["cell_angstrom"], atoms.cell.array, atol=2e-9)
+                np.testing.assert_allclose(frame["positions_angstrom"], atoms.positions, atol=2e-9)
+                np.testing.assert_allclose(
+                    frame["forces_ev_per_angstrom"], atoms.get_forces(), atol=2e-9
+                )
+                assert frame["thermo"]["electronic_free_energy_ev"] == pytest.approx(
+                    atoms.get_potential_energy(force_consistent=True), rel=0, abs=2e-6
+                )
+
+    asyncio.run(run())
+
+
+def test_nve_split_xml_and_oszicar_energy_definitions(tmp_path):
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    project = tmp_path.resolve()
+    fixture = _vasp(project)
+    xml = project / fixture["path"]
+    template = xml.read_text().replace('name="IBRION">-1', 'name="IBRION">0')
+    header, tail = template.split("<calculation>", 1)
+    body = tail.split("</calculation>", 1)[0].replace(
+        "</energy>", '<i name="kinetic">0.25</i></energy>', 1
+    )
+    xml.write_text(header + ("<calculation>" + body + "</calculation>") * 3 + "</modeling>")
+    _xdatcar(project / "XDATCAR", [(step, 6) for step in range(1, 4)])
+    (project / "OSZICAR").write_text(
+        "".join(f"{step} T= 300 E= -19.75 F= -20 E0= -20.1 EK= 0.25\n" for step in range(1, 4))
+    )
+    segments = [
+        dict(format="vasprun_xml", path=xml.name, expected_last_step=3, timestep_fs=1),
+        dict(
+            format="vasp_xdatcar",
+            path="XDATCAR",
+            thermo_path="OSZICAR",
+            expected_last_step=3,
+            step_offset=3,
+            time_offset_fs=3,
+            timestep_fs=1,
+        ),
+    ]
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="mixed-vasp-energy-health")
+    example["project_root"] = str(project)
+
+    async def run():
+        async with _router(project) as client:
+            servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
+            assert "md-analysis" in servers.structuredContent["servers"]
+            definitions = (
+                await client.call_tool(
+                    "chem_compute_list_tools", dict(server="md-analysis", tool=TOOL, detail="full")
+                )
+            ).structuredContent["tools"][0]["inputSchema"]["$defs"]
+            assert "DynamicsContext" in definitions
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path="mixed.db",
+                    segments=segments,
+                )
+            )
+            response = await client.call_tool(
+                "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=example)
+            )
+            result = _ok(response.structuredContent)
+            assert result["energy_basis_counts"]["potential"] == {
+                "vasp_oszicar_f": 3,
+                "vasp_xml_electronic_free_energy_without_pstress_volume_term": 3,
+            }
+            assert result["observables"]["nve_total_ev"]["mean"] is None
+            assert result["sampling"]["reason"] == "mixed_energy_definitions"
+            assert result["ensemble_health"]["fitted_drift_blocks"] == 2
+            assert result["ensemble_health"]["drift_within_limit"] is None
+            denied = await _call(
+                client,
+                project,
+                "select",
+                store_path="mixed.db",
+                options={"minimum_spacing_fs": 1},
+            )
+            assert "selection mixes energy definitions" in denied["result"]["message"]
+            for first, last, energy in ((1, 3, -1.75), (4, 6, -19.75)):
+                window = _ok(
+                    await _call(
+                        client,
+                        project,
+                        "analyze",
+                        store_path="mixed.db",
+                        options=example["request"]["options"]
+                        | {"first_step": first, "last_step": last},
+                    )
+                )
+                assert window["observables"]["nve_total_ev"]["mean"] == energy
+                assert window["ensemble_health"]["drift_within_limit"] is True
+            static = project / "static.xml"
+            static.write_text(xml.read_text().replace('name="IBRION">0', 'name="IBRION">-1'))
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path="not-md.db",
+                    segments=[segments[0] | {"path": static.name}],
+                )
+            )
+            different = _ok(
+                await _call(
+                    client,
+                    project,
+                    "analyze",
+                    store_path="not-md.db",
+                    options=example["request"]["options"],
+                )
+            )["ensemble_health"]
+            assert different["source_calculation_mode_counts"] == {"single_point": 3}
+            assert (
+                different["drift_applicability"]
+                == "source_contains_non_md_or_mixed_calculation_modes"
+            )
+            assert different["worst_block_drift_ev_per_atom_ps"] == 0.0
+            assert different["drift_within_limit"] is None
+
+    asyncio.run(run())
+
+
 def test_aimd_nve_tensor_and_frequency_window_match_analytic_signals(tmp_path):
     import numpy as np
     from ase import units
@@ -2491,6 +3159,27 @@ def test_aimd_compound_event_and_background_keep_periodic_source_identity(tmp_pa
             assert [row.info["aimd_step"] for row in frames] == [3, 4, 5]
             assert all(row.get_chemical_symbols() == ["O", "H", "O", "Pt"] for row in frames)
             assert [row["source"]["segment"] for row in clip["frames"]] == [0, 1, 1]
+            phased = _ok(
+                await _call(
+                    client,
+                    project,
+                    "select",
+                    store_path="compound.db",
+                    options=request["options"]
+                    | dict(
+                        minimum_spacing_fs=1,
+                        per_stratum=4,
+                        stratify_event_phase=True,
+                        interface_event=request["options"]["interface_event"] | {"before_fs": 2},
+                    ),
+                )
+            )
+            assert [(row["step"], row["event_cohort"]) for row in phased["frames"]] == [
+                (2, "before"),
+                (3, "observation"),
+                (4, "observation"),
+                (5, "after"),
+            ]
             hydrogen_bond = request["options"]["interface_event"]
             coadsorption = settings["conditions"][0]
             transfer = dict(
@@ -2651,6 +3340,7 @@ def test_aimd_window_mcp_to_interface_with_charge_and_broken_grid(tmp_path):
                 paths=args["paths"],
                 topology=args["topology"],
                 sampling_ref=report["manifest_sha256"],
+                input_sha256=report["input_sha256"],
                 symbols=["Pt", "C", "N"],
                 particle_ids=[0, 1, 2],
                 surface=[0],
@@ -2676,6 +3366,103 @@ def test_aimd_window_mcp_to_interface_with_charge_and_broken_grid(tmp_path):
             entry = payload["required_followups"][0]
             assert entry["particle_ids"] == [0, 1, 2]
             assert entry["md_source"]["sampling_ref"] == report["manifest_sha256"]
+            assert entry["md_source"]["input_identity_checked"]
+            assert report["sampling_weighting"] == "uniform_saved_frame_grid"
+
+            equilibrium_args = {k: v for k, v in args.items() if k != "charge_profile"}
+            equilibrium_args["edges_nm"] = [0, 0.25]
+            equal_weight = _ok(await profile(equilibrium_args))
+            context = dict(
+                temperature_k=300.0,
+                unit="eV",
+                reference_state="solution-1M",
+                method_profile="fixture",
+            )
+            species = {
+                "*": dict(context, formula="", sites={"M": 1}, charge=0, g_ev=0, evidence="fixture")
+            }
+            steps = []
+            for name, formula in (("CO", "CO"), ("NH3", "NH3")):
+                base = dict(context, formula=formula, charge=0, g_ev=0, evidence="fixture")
+                species[name] = dict(base, sites={})
+                species[name + "*"] = dict(base, sites={"M": 1})
+                species[name + "out"] = dict(base, sites={}, activity=0.0)
+                for label, reactants, products in (
+                    (name, {name: 1, "*": 1}, {name + "*": 1}),
+                    (name + "out", {name + "*": 1}, {name + "out": 1, "*": 1}),
+                ):
+                    steps.append(
+                        dict(
+                            context,
+                            reactants=reactants,
+                            products=products,
+                            ts=label,
+                            forward_barrier_ev=0.76,
+                            imaginary_modes=1,
+                            connectivity_evidence=f"fixture-{label}",
+                        )
+                    )
+            handoff = dict(
+                model="open",
+                time_s=20.0,
+                pools={"M": 1.0},
+                initial={"*": 1.0, "CO*": 0.0, "NH3*": 0.0},
+                residual_tolerance_s_inv=1e-8,
+                species=species,
+                steps=steps,
+                md_analysis=profile_input | {"result": equal_weight},
+                local_activity=dict(
+                    model="constant_activity_coefficient",
+                    standard_mol_L=1.0,
+                    max_mol_L=100.0,
+                    applicability="synthetic bridge test",
+                    reference_state="solution-1M",
+                    bin_nm=[0.0, 0.25],
+                    markers={"C": "CO", "N": "NH3"},
+                    activity_coefficients={
+                        marker: dict(gamma=1.0, evidence="fixture", range_mol_L=[0, 100])
+                        for marker in ("C", "N")
+                    },
+                    identity_ref="fixture-topology",
+                    products=["COout", "NH3out"],
+                ),
+            )
+
+            async def kinetics(data):
+                reply = await client.call_tool(
+                    "chem_compute_campaign_plan_followups",
+                    dict(
+                        task=dict(
+                            task_id="aimd-window-kinetics",
+                            task_family="microkinetics",
+                            gate_status="PASS",
+                            handoff=data,
+                        )
+                    ),
+                )
+                return reply.structuredContent
+
+            rates = await kinetics(handoff)
+            assert rates["status"] == "ok", json.dumps(rates)
+            predicted = rates["required_followups"][0]
+            assert predicted["selectivity"]["COout"] == pytest.approx(0.5)
+            area_nm2 = 0.6 * 0.5
+            concentration = 1 / (area_nm2 * 0.25 * 0.602214076)
+            assert predicted["reservoir_activities"] == pytest.approx(
+                {"CO": concentration, "NH3": concentration, "COout": 0.0, "NH3out": 0.0}
+            )
+            bad_weights = dict(equal_weight, C=equal_weight["C"] | {"mol_L": [concentration / 2]})
+            bad_topology = profile_input | {"result": equal_weight, "symbols": ["Pt", "N", "C"]}
+            for tampered in (profile_input | {"result": bad_weights}, bad_topology):
+                denied = await kinetics(handoff | {"md_analysis": tampered})
+                assert denied["status"] == "BLOCK", denied
+            geometry_file = Path(args["topology"])
+            saved = geometry_file.read_bytes()
+            geometry_file.write_bytes(saved + b"\n")
+            assert (await kinetics(handoff))["status"] == "BLOCK"
+            geometry_file.write_bytes(saved)
+            assert (await kinetics(handoff))["status"] == "ok"
+
             replica = project / "replica-pos.xyz"
             replica.write_text(original.replace("C 0 0 1", "C 0 0 2.5"))
             _ok(
@@ -2982,10 +3769,8 @@ def test_xml_and_outcar_resume_across_replaced_partial_records(tmp_path):
     xml, log = project / "vasprun.xml", project / "OUTCAR"
     xml.write_text(header + record * 2 + "<calculation><str")
 
-    def ionic(step):
-        return (
-            f"Iteration {step}(1)\naborting loop because EDIFF is reached\nfree energy TOTEN = -2\n"
-        )
+    def ionic(step, energy=-2):
+        return f"Iteration {step}(1)\naborting loop because EDIFF is reached\nfree energy TOTEN = {energy}\n"
 
     # Step two is complete in the log and its following iteration begins.
     log.write_text(ionic(1) + ionic(2) + "Iteration 3(1)\nfree energy TOT")
@@ -3024,6 +3809,15 @@ def test_xml_and_outcar_resume_across_replaced_partial_records(tmp_path):
             assert second["status"] == "partial" and second["result"]["frame_count"] == 2
             assert second["result"]["pending_tail"]["path"] == str(log)
             assert second["result"]["source_bytes_hashed"] == xml.stat().st_size
+            log.write_text(ionic(1) + ionic(2) + ionic(3, -12) + ionic(4))
+            conflict = await submit(left)
+            assert conflict["status"] == "partial" and conflict["result"]["frame_count"] == 2
+            assert conflict["result"]["pending_tail"] | {"message": None} == {
+                "path": str(log),
+                "native_step": 3,
+                "code": "companion_energy_conflict",
+                "message": None,
+            }
             log.write_text("".join(ionic(i) for i in range(1, 5)))
             spec["allow_partial_tail"] = False
             responses = [_ok(reply) for reply in await asyncio.gather(submit(left), submit(right))]

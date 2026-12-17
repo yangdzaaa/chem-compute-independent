@@ -336,8 +336,8 @@ def test_mid_ingest_source_mutation_does_not_commit_frames_or_identity(tmp_path,
     _positions(source, [(0, 0, -2, [("H", [1, 0, 0])])])
     original = aimd_trajectory.read_frames
 
-    def mutate_after_parse(segment, audit, *, resume=None):
-        yield from original(segment, audit, resume=resume)
+    def mutate_after_parse(segment, audit, **kwargs):
+        yield from original(segment, audit, **kwargs)
         with source.open("a") as handle:
             handle.write("\n")
 
