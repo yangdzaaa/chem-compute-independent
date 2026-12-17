@@ -790,7 +790,7 @@ def batch(root, options, *, cache=None):
                     return json.dumps(data, allow_nan=False, separators=(",", ":"))
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
-            version = "analysis_optics.v7" if kind == "optics" else "analysis.v7"
+            version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:

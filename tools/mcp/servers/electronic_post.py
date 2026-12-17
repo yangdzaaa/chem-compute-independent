@@ -649,6 +649,12 @@ def dataset_schema():
                         "items": {"type": "number"},
                     },
                     "response": identity,
+                    "photon_window_ev": {
+                        "type": "array", "minItems": 2, "maxItems": 2,
+                        "items": {"type": "number", "minimum": 0},
+                    },
+                    "max_photon_step_ev": {"type": "number", "exclusiveMinimum": 0},
+                    "optical_regime": {"enum": ["metal", "insulator", "unknown"]},
                     "optical_constants": optical_constants_schema(),
                     "offset": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 20000},

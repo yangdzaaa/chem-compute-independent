@@ -59,18 +59,29 @@ def lattice_series(options, artifact, direction, inactive):
         if direction is None:
             return (), (), "direction_required_for_total_zt"
         phonon_direction = rotation.T @ direction
-        tensors = np.asarray(artifact["tensors_w_m_k"])
-        return artifact["temperatures_k"], phonon_direction @ tensors @ phonon_direction, None
+        try:
+            temperatures = np.asarray(artifact["temperatures_k"], dtype=float)
+            tensors = np.asarray(artifact["tensors_w_m_k"], dtype=float)
+        except (KeyError, TypeError, ValueError):
+            return (), (), "phono3py_lattice_tensor_invalid"
+        if (temperatures.ndim != 1 or tensors.shape != (len(temperatures), 3, 3)
+                or not np.isfinite(temperatures).all() or not np.isfinite(tensors).all()
+                or np.any(np.diff(temperatures) <= 0)):
+            return (), (), "phono3py_lattice_tensor_invalid"
+        return temperatures, phonon_direction @ tensors @ phonon_direction, None
     if legacy:
-        temperatures = legacy["temperatures_k"]
-        values = legacy["values_w_m_k"]
-        if (len(temperatures) != len(values) or not temperatures
-                or not np.isfinite(temperatures).all() or not np.isfinite(values).all()
-                or min(temperatures) < 0 or min(values) < 0
-                or len(set(temperatures)) != len(temperatures)):
+        try:
+            temperatures = np.asarray(legacy["temperatures_k"], dtype=float)
+            values = np.asarray(legacy["values_w_m_k"], dtype=float)
+        except (KeyError, TypeError, ValueError):
             return (), (), "lattice_thermal_conductivity_reference_invalid"
-        axis, conductivity = zip(*sorted(zip(temperatures, values, strict=True)), strict=True)
-        return axis, conductivity, None
+        if (temperatures.ndim != 1 or values.ndim != 1 or len(temperatures) != len(values)
+                or not len(temperatures) or not np.isfinite(temperatures).all()
+                or not np.isfinite(values).all() or np.any(temperatures < 0)
+                or np.any(values < 0) or np.any(np.diff(np.sort(temperatures)) == 0)):
+            return (), (), "lattice_thermal_conductivity_reference_invalid"
+        order = np.argsort(temperatures)
+        return temperatures[order], values[order], None
     return (), (), "lattice_thermal_conductivity_unavailable"
 
 
@@ -89,6 +100,9 @@ class CarrierReference:
         self.interpolate = False
         if reference is None:
             return
+        if (reference.get("unit") != "cm^-3" or not reference.get("source")
+                or not reference.get("source_sha256")):
+            raise ValueError("carrier_reference_invalid")
         self.interpolate = reference.get("interpolation") == "linear_mu"
         if self.interpolate and reference.get("energy_reference") is None:
             raise ValueError("carrier_interpolation_requires_energy_reference")

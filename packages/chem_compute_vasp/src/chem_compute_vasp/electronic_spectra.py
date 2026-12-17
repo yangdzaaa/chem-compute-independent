@@ -232,11 +232,12 @@ def paired_optics(path, item, cache, weights, geometry, family, label, lo, hi, e
         raise ValueError("bse_and_independent_particle_spectra_required")
     if label != other_label:
         raise ValueError("optical_pair_response_convention_mismatch")
-    if any(
-        settings[flag].casefold() != other_settings[flag].casefold()
-        for flag in _SPIN_CONTROLS & settings.keys() & other_settings.keys()
-    ):
-        raise ValueError("optical_pair_spin_setting_mismatch")
+    for flag in _SPIN_CONTROLS & (settings.keys() | other_settings.keys()):
+        left, right = settings.get(flag), other_settings.get(flag)
+        if (left is None) != (right is None):
+            raise ValueError("optical_pair_spin_setting_unverified")
+        if left is not None and left.casefold() != right.casefold():
+            raise ValueError("optical_pair_spin_setting_mismatch")
     species = geometry.get("species")
     if not species or species != other_geometry.get("species") or not all(species):
         raise ValueError("optical_pair_ordered_species_unverified")

@@ -515,6 +515,10 @@ def test_optical_window_skill_example_stdio(tmp_path):
         assert paired["difference_integral_ev"] == pytest.approx(0, abs=1e-14)
         assert paired["effective_parameter_differences"]["CSHIFT"] == [None, "0.2"]
         assert paired["effective_parameter_differences"]["response functions/OMEGAMAX"] == [None, "-30"]
+        spin_bse = bse.replace("</modeling>", '<parameters><i name="ISPIN">2</i></parameters></modeling>')
+        write(gzip.compress(spin_bse.encode(), mtime=0))
+        assert run(171)["errors"][0]["reason"] == "optical_pair_spin_setting_unverified"
+        write(gzip.compress(bse.encode(), mtime=0))
         bind_reference(ip.replace("<v>1 0 0</v>", "<v>.25 0 0</v>"))
         assert run(18)["errors"][0]["reason"] == "optical_pair_positions_mismatch"
         bind_reference(ip)
@@ -614,6 +618,20 @@ def test_native_lattice_tensor_uses_full_cartesian_direction():
     row = page["rows"][0]
     assert row["lattice_thermal_conductivity_w_m_k"] == pytest.approx(2.2)
     assert row["total_zt"] is not None
+
+
+def test_transport_reference_failures_are_explicit():
+    from chem_compute_vasp.electronic_transport_references import (
+        CarrierReference,
+        lattice_series,
+    )
+
+    with pytest.raises(ValueError, match="carrier_reference_invalid"):
+        CarrierReference({"values": []})
+    assert lattice_series(
+        {"lattice_thermal_conductivity": {"temperatures_k": [300], "unit": "W/m/K"}},
+        None, None, None,
+    ) == ((), (), "lattice_thermal_conductivity_reference_invalid")
 
 
 def test_static_response_skill_example_stdio(tmp_path):
