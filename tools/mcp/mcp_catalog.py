@@ -1408,8 +1408,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 "model=lattice_kmc, document, options.event_budget and optional checkpoint."
                 " For MKM fitting use schema=fit_kinetics or pass handoff with model=fit_kinetics,"
                 " document, max_forward_solves and optional checkpoint."
-                " For model=open, discover schema=potential_protocol or schema=condition_sweep"
-                " for staged electrochemistry or paged independent conditions."
+                " For model=open, discover schema=potential_protocol for potential or bulk activity"
+                " steps, or schema=condition_sweep for paged conditions including reservoir cases."
+                " Use schema=backend_probe for local CatMAP and Cantera discovery"
+                " or schema=external_kinetics_replay for their closed-network coverage inputs."
             ),
             input_schema=object_schema({"task": {"type": "object"}}, required=["task"]),
             handler=_handlers['chem_compute_campaign_plan_followups'],

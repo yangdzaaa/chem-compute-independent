@@ -279,6 +279,14 @@ def missing_core_artifact_roles(engine: str, artifacts: JsonDict) -> list[str]:
 
 def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
     task = dict(arguments.get("task") or {})
+    if task == {"task_family": "microkinetics", "schema": "backend_probe"}:
+        from chem_compute_campaign.kinetic_handoff import kinetics_backend_probe
+
+        return {"status": "ok", **kinetics_backend_probe(), "can_promote_to_success": False}
+    if task == {"task_family": "microkinetics", "schema": "external_kinetics_replay"}:
+        from chem_compute_campaign.kinetic_handoff import Network
+
+        return {"status": "ok", "schema": Network.model_json_schema(), "can_promote_to_success": False}
     if task == {"task_family": "microkinetics", "schema": "lattice_kmc"}:
         from chem_compute_campaign.lattice_kmc import lattice_kmc_schema
 

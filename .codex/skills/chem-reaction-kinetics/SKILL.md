@@ -257,7 +257,25 @@ Supply a complete reversible open network for this finite-layer fragment. The ex
 }
 ```
 
-For piecewise constant potential, discover `schema=potential_protocol` with `task_family=microkinetics`. Supply a CHE or tabulated-energy convention and a complete open network. Put durations and optional sample times in each stage in seconds. The protocol carries surface amounts and layer activities through the jump. Each segment's time and yield start at zero, and the top-level yield sums reaction exchange over the protocol. CHE treats potential and optional pH changes as instantaneous input steps. Capacitive current, migration and transient double-layer physics require separate models. On failure inspect the segment index, correct the conditions and rerun.
+For piecewise constant potential, pH or bulk activity, discover `schema=potential_protocol` with `task_family=microkinetics`. Supply a complete open network and a CHE or tabulated-energy convention when varying potential. Only CHE supports a pH override. Each stage starts from the baseline potential, pH and bulk activities and applies the overrides stated in that stage. Supply dimensionless `reservoir.activities` with evidence for their standard state and any concentration conversion. For a finite film the bulk activity may jump, while the protocol carries the layer activity and surface amounts through the jump. Each segment's times are in seconds from that segment's start. The top-level yield sums reaction exchange over the protocol. Capacitive current, migration and transient double-layer physics require separate models. On failure inspect the segment index, correct the conditions and rerun.
+
+```json mcp=chem_compute_campaign_plan_followups case=reservoir-step
+{
+  "task": {
+    "task_id": "synthetic-feed-step", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "potential_protocol": {
+        "evidence": "synthetic two-step feed",
+        "stages": [
+          {"duration_s": 0.2, "reservoir": {"activities": {"CO": 0.5}, "evidence": "relative to fixture standard"}},
+          {"duration_s": 0.3, "sample_times_s": [0.0, 0.3], "reservoir": {"activities": {"CO": 3.0}, "evidence": "relative to fixture standard"}}
+        ]
+      }
+    }
+  }
+}
+```
 
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-step
 {
@@ -277,7 +295,25 @@ For piecewise constant potential, discover `schema=potential_protocol` with `tas
 }
 ```
 
-Discover `schema=condition_sweep` for independent conditions over temperature, potential and pH. Supply complete, referenced species and barrier free energies for each requested temperature. A tabulated potential response remains isothermal. The grid order is temperature, potential, then pH. Every condition starts from the original initial state. A page attempts at most `limit` conditions and reports evaluated and failed counts, with failed rows identified by index and reason. Film summaries retain the final layer activities. Keep the source inputs and reuse `next_cursor` after each page, or request a specific `offset` with `limit=1` and `detail="full"` for evidence. A changed grid invalidates the cursor. Store completed pages externally and resume with the last cursor after interruption. The sweep is a forward prediction, with separate fit and experimental validation requirements.
+Discover `schema=condition_sweep` for independent conditions over temperature, potential, pH and reservoir activity. Supply complete, referenced species and barrier free energies for each requested temperature. A tabulated potential response remains isothermal. The grid varies reservoir cases fastest, then pH, potential and temperature. Each named `reservoir_cases` row replaces the specified dimensionless activities for that condition and keeps the others at baseline. Set electron and proton conditions through CHE. Every condition starts from the original initial state. A page attempts at most `limit` conditions and reports evaluated and failed counts, with failed rows identified by index and reason. Film summaries retain the final layer activities. Keep the source inputs and reuse `next_cursor` after each page, or request a specific `offset` with `limit=1` and `detail="full"` for evidence. A changed grid invalidates the cursor. Store completed pages externally and resume with the last cursor after interruption. The sweep is a forward prediction, with separate fit and experimental validation requirements.
+
+```json mcp=chem_compute_campaign_plan_followups case=reservoir-grid
+{
+  "task": {
+    "task_id": "synthetic-feed-sweep", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "condition_sweep": {
+        "reservoir_cases": [
+          {"id": "lean", "activities": {"CO": 0.5}, "evidence": "relative to fixture standard"},
+          {"id": "rich", "activities": {"CO": 3.0}, "evidence": "relative to fixture standard"}
+        ]
+      },
+      "page": {"limit": 1}
+    }
+  }
+}
+```
 
 ```json mcp=chem_compute_campaign_plan_followups case=electrochemical-grid
 {
@@ -402,7 +438,7 @@ Discover the fit document by calling `chem_compute_campaign_plan_followups` dire
 }
 ```
 
-On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.checkpoint` and a sufficient forward-solve budget for the next call. Keep the document and runtime identity matched. A completed checkpoint can be reopened with a different `output.detail`. On `BLOCK`, inspect `caveats` for invalid or missing input. A changed model, observation or incompatible checkpoint calls for a fresh fit and validation. Each fit condition can use the finite-layer and quadratic interaction models. The fit optimizes the declared species and saddle energy shifts. Layer and interaction coefficients are condition inputs with their own evidence.
+On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.checkpoint` and a sufficient forward-solve budget for the next call. Keep the document and runtime identity matched. Completed integrations and deterministic rejections in the active work unit survive the pause. A completed checkpoint can be reopened with a different `output.detail`. On `BLOCK`, inspect `caveats` for invalid or missing input. A changed model, observation or incompatible checkpoint calls for a fresh fit and validation. Each fit condition can use the finite-layer and quadratic interaction models. The fit optimizes the declared species and saddle energy shifts. Layer and interaction coefficients are condition inputs with their own evidence.
 
 To retain a bounded collection of integrations, set `output.forward_cache_entries` and request a checkpoint. For a revised fit, `output.reuse_forward_cache_only=true` reuses matching solver inputs and starts a new optimizer run. The cache requires a matching runtime and checksum. Clear the cache-only flag when resuming the revised fit's checkpoint. Compare `forward_solves` and `reused_forward_solves` to audit reuse.
 
@@ -414,7 +450,7 @@ Use an observation's optional `conversion` to report a positive multiplicative u
 
 Use `settings.experiment_design` to compare candidate temperature, potential, pH or instantaneous observation times on a training template. Supply the allowed ranges in K, template voltage scale, pH and seconds. Candidate sigmas use the template's measurement units and error model. Correlation uses the same observation order. Check candidate failures and the per-candidate solve limit. Rank gain and the change in log determinant describe local information at the selected fit. Temperature changes retain the template's standard-state free energies, so assess that assumption before choosing an experiment. Each candidate is scored as an independent addition to training.
 
-With `cross_validate`, inspect parameter shifts and the difference between full-fit and omitted-group prediction scores. The bias screen compares signed standardized residuals by observable across independent observation groups. A warning identifies a pattern that merits checking calibration or model discrepancy. The error report exposes residuals in reported units, error space and whitened order. With `bootstrap_starts` above one, inspect basin disagreement and failed replicate counts before comparing empirical percentiles with profile regions at matching levels. Sparse tails limit interval interpretation.
+With `cross_validate`, inspect parameter shifts and the difference between full-fit and omitted-group prediction scores. The bias screen compares signed standardized residuals by observable across independent observation groups. A warning identifies a pattern that merits checking calibration or model discrepancy. The error report exposes residuals in reported units, error space and whitened order. With `bootstrap_starts` above one, inspect basin disagreement and failed replicate counts before comparing empirical percentiles with profile regions at matching levels. In `uncertainty`, `confidence_status="unknown"` flags sparse tails, rank or bound limitations and other unresolved evidence listed alongside any empirical percentiles.
 
 For a budgeted portfolio, set candidate costs and `experiment_design.portfolio`. The search prioritizes augmented rank, then local information. If candidates share measurement errors, supply a joint correlation matrix in candidate and observation order with diagonal blocks matching each candidate's correlation. Inspect `search_truncated` before claiming an exhaustive result.
 
@@ -643,7 +679,33 @@ The spatial MCP route accepts explicit site graphs or generated periodic repeats
 
 For kinetic inference, condition ranges for potential and pH must have finite ordered endpoints containing the selected value. Temperature, pH, reference pH, potential and reference potential are finite scalar values. Potential-response grids require strictly increasing finite potentials, an in-grid target, and an explicit reference point. These checks reject unit or range mistakes before forward integration. The inference model records eV energy shifts, K temperature, V potential and declared observable units. A concentration is converted to a dimensionless activity only through the declared standard state and activity model.
 
-SciPy least_squares is the native inverse solver. Its result is a bounded local fit with sampled forward integration and checkpointed budgets. CatMAP, Cantera and SUNDIALS can serve as separately versioned forward or cross-check implementations when their state ordering, rate convention, standard state, activity convention and tolerance are recorded. Their outputs do not replace the native source digest or prove equivalence until an independent condition-by-condition comparison passes. sensitivity, profiles, cross_validate, bootstrap and holdout_intervals remain applicable to the declared SciPy model.
+SciPy least_squares is the native inverse solver. Its result is a bounded local fit with sampled forward integration and checkpointed budgets. Instantaneous coverage observations can share a dense BDF trajectory with a later observation. Flux, window endpoints and steady-window checks retain endpoint integrations. CatMAP, Cantera and SUNDIALS can serve as separately versioned forward or cross-check implementations with recorded state ordering, rate convention, standard state, activity convention and tolerance. Compare results condition by condition before using an external result as an equivalent solution. [SciPy solve_ivp](https://docs.scipy.org/doc/scipy/reference/generated/scipy.integrate.solve_ivp.html)
+
+Check CatMAP and Cantera visibility in the MCP interpreter using the following call. A discovered module still requires a working import and a relevant native example. When the module is absent, run the forward model in its own environment and bring back a versioned coverage observation with its source SHA-256. [Cantera kinetics API](https://www.cantera.org/3.1/python/kinetics.html)
+
+```json mcp=chem_compute_campaign_plan_followups case=kinetics-backend-probe
+{"task": {"task_family": "microkinetics", "schema": "backend_probe"}}
+```
+
+Discover `schema=external_kinetics_replay` and apply this fragment to the matching closed single-pool network and its free-energy receipt. Coverage fractions are dimensionless. List species in the order of the external values. CatMAP requires a unique descriptor match. Cantera requires the same initial coverages and elapsed seconds as the network. Inspect the residual in s⁻¹ for both and the maximum absolute transient coverage difference for Cantera. The source version and digest are supplied by the caller. Correct the context or run the matching case again on rejection.
+
+```json mcp=chem_compute_campaign_plan_followups case=external-kinetics-replay
+{
+  "task": {
+    "task_id": "synthetic-external-coverage", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {"observations": [
+      {"engine": "cantera", "source": "synthetic replay fixture", "source_version": "example",
+       "species_names": ["B", "A"], "temperature_k": 300.0, "reference_state": "gas-1bar",
+       "method_profile": "test", "site": "top", "time_s": 1.0,
+       "initial": {"A": 1.0, "B": 0.0}, "coverages": [0.2, 0.8]},
+      {"engine": "catmap", "source": "synthetic replay fixture", "source_version": "example",
+       "species_names": ["B", "A"], "temperature_k": 300.0, "reference_state": "gas-1bar",
+       "method_profile": "test", "site": "top", "descriptor": [1.0, 2.0],
+       "coverage_map": [[[1.0, 2.0], [0.3, 0.7]]]}
+    ]}
+  }
+}
+```
 
 For a mapped MKM network, inspect `rates[].provenance.reservoir_activity_exponents` and the recorded standard-state and reservoir activities. The solver applies the activity powers once, with separate forward and reverse stoichiometries. Use `factor_per_assignment` for the spatial mapping factor. With an MD-conditioned or fitted network, carry the recorded activities through the bridge and verify effective rates against the normalized upstream condition.
 

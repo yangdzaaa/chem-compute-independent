@@ -10,6 +10,8 @@ from tracemalloc import stop as stop_tracing
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 from scipy.constants import Boltzmann, Planck, elementary_charge
+from scipy.integrate import solve_ivp
+from scipy.linalg import expm
 from test_campaign_handoffs import plan
 from test_open_kinetics import competition
 
@@ -159,6 +161,89 @@ def test_stdio_potential_step_continuity_and_recovery():
         process.wait(timeout=10)
 
 
+def test_stdio_reservoir_step_transports_layer_and_surface_state():
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="reservoir-step")
+    data = competition.__wrapped__()
+    data.pop("time_s")
+    data.update(args["task"]["handoff"])
+    args["task"]["handoff"] = data
+    data["film_boundary"] = {
+        "CO": dict(initial_activity=0.2, exchange_s_inv=0.7,
+                   amount_per_site_per_activity=2.0, evidence="finite layer fixture")
+    }
+    process = start_mcp_server("compute")
+    try:
+        schema = _discover_mkm(process, "potential_protocol")
+        assert "reservoir" in schema["$defs"]["PotentialStage"]["properties"]
+        out = call_mcp_tool(process, CAMPAIGN, args, 5)["required_followups"][0]
+        first, last = out["segments"]
+        a, b = first["prediction"], last["prediction"]
+        assert a["reservoir_activities"] == {"CO": 0.5, "N2": 1.0}
+        assert b["reservoir_activities"] == {"CO": 3.0, "N2": 1.0}
+        assert b["history"][0]["film_activities"]["CO"] == a["film_boundary"]["CO"]["activity"]
+        assert b["history"][0]["coverage"] == a["coverage"]
+        assert last["reservoir"]["evidence"] == "relative to fixture standard"
+        assert out["yield_per_site"]["CO"] == pytest.approx(-b["coverage"]["CO*"], abs=1e-10)
+        control = data["potential_protocol"]["stages"][1]["reservoir"]["activities"]
+        control["CO*"] = control.pop("CO")
+        rejected = call_mcp_tool(process, CAMPAIGN, args, 6)
+        assert rejected["status"] == "BLOCK"
+        assert "activity_override_requires_non_CHE_reservoir:CO*" in repr(rejected["caveats"])
+        control["CO"] = control.pop("CO*")
+        assert call_mcp_tool(process, CAMPAIGN, args, 7)["required_followups"][0] == out
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+    rate = Boltzmann * 300 / Planck * math.exp(-0.76 * elementary_charge / (Boltzmann * 300))
+    state = [0.0, 0.0, 0.4]
+    for duration, bulk, segment in zip((0.2, 0.3), (0.5, 3.0), out["segments"], strict=True):
+        def rhs(_time, values, bulk=bulk):
+            co, nitrogen, layer = values
+            vacant = 1 - co - nitrogen
+            co_rate = rate * (vacant * layer / 2 - co)
+            return co_rate, rate * (vacant - nitrogen), 0.7 * (2 * bulk - layer) - co_rate
+
+        reference = solve_ivp(rhs, (0, duration), state, method="Radau", rtol=1e-12, atol=1e-14)
+        assert reference.success
+        state = reference.y[:, -1]
+        prediction = segment["prediction"]
+        assert prediction["coverage"]["CO*"] == pytest.approx(state[0], abs=5e-10)
+        assert prediction["coverage"]["N2*"] == pytest.approx(state[1], abs=5e-10)
+        assert prediction["film_boundary"]["CO"]["activity"] == pytest.approx(state[2] / 2, abs=5e-10)
+
+
+def test_stdio_reservoir_sweep_pages_keep_named_activity_controls():
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="reservoir-grid")
+    data = competition.__wrapped__()
+    data.update(args["task"]["handoff"])
+    args["task"]["handoff"] = data
+    process = start_mcp_server("compute")
+    try:
+        schema = _discover_mkm(process, "condition_sweep")
+        assert "reservoir_cases" in schema["$defs"]["SweepGrid"]["properties"]
+        first = call_mcp_tool(process, CAMPAIGN, args, 5)["required_followups"][0]
+        assert first["total_conditions"] == 2
+        row = first["conditions"][0]
+        assert row["reservoir"]["id"] == "lean"
+        assert row["prediction"]["coverage"]["CO*"] == pytest.approx(0.5 / 2.5)
+        data["page"] = dict(cursor=first["next_cursor"], limit=1, detail="full")
+        last = call_mcp_tool(process, CAMPAIGN, args, 6)["required_followups"][0]
+        row = last["conditions"][0]
+        assert row["reservoir"]["id"] == "rich" and row["index"] == 1
+        assert row["prediction"]["reservoir_activities"] == {"CO": 3.0, "N2": 1.0}
+        assert row["prediction"]["coverage"]["CO*"] == pytest.approx(3 / 5)
+        controls = data["condition_sweep"]["reservoir_cases"][1]["activities"]
+        controls["CO"] = 2.0
+        failed = call_mcp_tool(process, CAMPAIGN, args, 7)
+        assert "cursor_does_not_match_input_grid" in repr(failed["caveats"])
+        controls["CO"] = 3.0
+        assert call_mcp_tool(process, CAMPAIGN, args, 8)["required_followups"][0] == last
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_stdio_electrochemical_sweep_temperature_failure_and_restart():
     args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-grid")
     data = redox()
@@ -232,6 +317,59 @@ def test_stdio_electrochemical_sweep_temperature_failure_and_restart():
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def test_four_axis_sweep_matches_coupled_competition_and_guards_che_activity():
+    data = redox(voltage=0)
+    base = competition.__wrapped__()
+    context = {key: data["species"]["*"][key] for key in ("reference_state", "method_profile")}
+    for name in ("CO", "CO*"):
+        data["species"][name] = dict(base["species"][name], **context)
+    data["steps"].append(dict(base["steps"][0], **context, ts="neutral-adsorption"))
+    data["initial"]["CO*"] = 0.0
+    data["time_s"] = 0.02
+    grid = dict(
+        temperatures=[
+            dict(
+                temperature_k=t,
+                species_g_ev=dict.fromkeys(data["species"], 0.0),
+                forward_barriers_ev={"tsC": 0.65, "neutral-adsorption": 0.76},
+                evidence=f"synthetic energies at {t} K",
+            )
+            for t in (290.0, 320.0)
+        ],
+        potentials_v=[-0.06, 0.06],
+        ph_values=[0.0, 2.0],
+        reservoir_cases=[
+            dict(id="lean", activities={"CO": 0.4}, evidence="synthetic"),
+            dict(id="rich", activities={"CO": 3.2}, evidence="synthetic"),
+        ],
+    )
+    data.update(condition_sweep=grid, page=dict(offset=6, limit=4))
+    result = check(data)
+    rows = result["conditions"]
+    assert result["total_conditions"] == 16 and result["failed_conditions"] == 0
+    assert [row["index"] for row in rows] == [6, 7, 8, 9]
+    assert [row["temperature_k"] for row in rows] == [290.0, 290.0, 320.0, 320.0]
+    for row in rows:
+        t = row["temperature_k"]
+        kt = Boltzmann * t / elementary_charge
+        delta = row["potential_v"] + kt * math.log(10) * row["ph"]
+        prefactor = Boltzmann * t / Planck
+        hf = prefactor * math.exp(-(0.65 + 0.5 * delta) / kt)
+        hr = prefactor * math.exp(-(0.65 - 0.5 * delta) / kt)
+        co_rate = prefactor * math.exp(-0.76 / kt)
+        cf = co_rate * row["reservoir"]["activities"]["CO"]
+        # The augmented last coordinate supplies the constant feed terms.
+        matrix = [[-(hf + hr), -hf, hf], [-cf, -(cf + co_rate), cf], [0, 0, 0]]
+        h, co, _ = expm([[0.02 * term for term in line] for line in matrix])[:, 2]
+        assert row["prediction"]["coverage"] == pytest.approx(
+            {"H*": h, "CO*": co, "*": 1 - h - co}, abs=3e-10
+        )
+    grid["reservoir_cases"][0]["activities"]["H+"] = 0.1
+    assert "activity_override_requires_non_CHE_reservoir:H+" in repr(
+        plan(data, "microkinetics")["caveats"]
+    )
 
 
 def test_sweep_materializes_only_requested_slice_with_over_ten_thousand_conditions():

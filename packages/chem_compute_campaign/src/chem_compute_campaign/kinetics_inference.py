@@ -96,6 +96,7 @@ class _Budget:
         self.cancelled = cancelled
         self.used = 0
         self.cache = {}
+        self.failed = {}
         self.reused = 0
         self.memo = {}
         self.cache_limit = cache_limit
@@ -128,8 +129,17 @@ class _Budget:
             self.reused += 1
             self.cache[key] = self.memo[key]
             return self.cache[key]
+        if key in self.failed:
+            self.reused += 1
+            raise ValueError(self.failed[key])
         self.forward()
-        result = integrate()
+        try:
+            result = integrate()
+        except (ValueError, ArithmeticError) as exc:
+            # A deterministic rejection at an unchanged integration input must
+            # not consume the entire budget on every replay of an active unit.
+            self.failed[key] = str(exc)
+            raise
         self.cache[key] = result
         self.memoize(key, result)
         return result
@@ -806,7 +816,7 @@ def _bootstrap_replicate(prepared, training_groups, specification, best, trainin
     )
 
 
-def _intervals(settings, replicates, diagnostics, parameters):
+def _intervals(settings, replicates, diagnostics, parameters, local):
     samples = [
         r["estimate"]["values_ev"] for r in replicates if r["estimate"]["status"] == "converged"
     ]
@@ -825,6 +835,14 @@ def _intervals(settings, replicates, diagnostics, parameters):
             edges = np.quantile(samples, [tail, 1 - tail], axis=0).T.tolist()
             intervals = dict(zip((p.id for p in parameters), edges, strict=True))
             status = "estimated"
+    confidence_limits = []
+    if requested:
+        if status != "estimated":
+            confidence_limits.append(status)
+        if local["status"] != "available":
+            confidence_limits.append(local["status"])
+        if count * tail < 5:
+            confidence_limits.append("sparse_bootstrap_tails")
     return dict(
         status=status,
         method=settings.bootstrap_method,
@@ -842,6 +860,10 @@ def _intervals(settings, replicates, diagnostics, parameters):
             )
         ),
         failure_fraction=(len(replicates) - count) / len(replicates) if replicates else None,
+        confidence_status=(
+            "not_requested" if not requested else "unknown" if confidence_limits else "conditional"
+        ),
+        confidence_limitations=confidence_limits,
         converged_boundary_count=sum(
             any(r["estimate"]["optimizer"]["active_bounds"])
             for r in replicates
@@ -1074,6 +1096,12 @@ class _FitUnits:
                     not isinstance(active["id"], str)
                     or active["id"] in record_ids
                     or not isinstance(active["solves"], dict)
+                    or not isinstance(active["failed_solves"], dict)
+                    or active["failed_solves"].keys() & active["solves"].keys()
+                    or any(
+                        len(key) != 64 or not isinstance(reason, str)
+                        for key, reason in active["failed_solves"].items()
+                    )
                     or type(active["forward_solves"]) is not int
                     or active["forward_solves"] < 0
                     or any(
@@ -1158,10 +1186,11 @@ class _FitUnits:
             self.reused_units += 1
         else:
             if self.active is None:
-                self.active = dict(id=unit_id, forward_solves=0, solves={})
+                self.active = dict(id=unit_id, forward_solves=0, solves={}, failed_solves={})
             if self.active["id"] != unit_id:
                 raise ValueError("checkpoint_active_unit_mismatch")
             self.budget.cache = self.active["solves"]
+            self.budget.failed = self.active["failed_solves"]
             start = self.budget.used
             try:
                 result = operation(*args, **kwargs)
@@ -1176,6 +1205,7 @@ class _FitUnits:
             self.records.append(record)
             self.active = None
             self.budget.cache = {}
+            self.budget.failed = {}
             if self.callback is not None:
                 self.callback(self.checkpoint())
         self.position += 1
@@ -1964,7 +1994,7 @@ def fit_kinetics(
     except (ValueError, TypeError, ArithmeticError) as exc:
         return dict(_base(problem_hash, "fit"), status="invalid_input", error=_error(exc))
 
-    uncertainty = _intervals(settings, replicates, diagnostics, parameters)
+    uncertainty = _intervals(settings, replicates, diagnostics, parameters, local)
     if settings.bootstrap_replicates and lower_profile_objective:
         uncertainty["status"] = "profile_found_lower_objective"
     bootstrap_intervals = uncertainty["interval_ev"] or {}
