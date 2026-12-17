@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 
 import numpy as np
 from scipy.constants import Boltzmann, elementary_charge
 
 
-def _series(values, name):
+def _series(values, name, minimum=16):
     data = np.asarray(values, dtype=float)
     if data.ndim == 1:
         data = data[:, None]
     if (
         data.ndim != 2
-        or data.shape[0] < 16
+        or data.shape[0] < minimum
         or data.shape[1] not in (1, 3, 6)
         or not np.isfinite(data).all()
     ):
-        raise ValueError(f"{name} requires at least 16 finite scalar, vector or tensor samples")
+        raise ValueError(
+            f"{name} requires at least {minimum} finite scalar, vector or tensor samples"
+        )
     return data
 
 
@@ -49,7 +53,7 @@ def _integral(time, acf):
     return np.vstack((np.zeros((1, acf.shape[1])), cumulative_trapezoid(acf, time, axis=0)))
 
 
-def _time_grid(spec, values, method, *, require_uniform=True):
+def _time_grid(spec, values, method, *, require_uniform=True, expected_step=None):
     time = np.asarray(spec["time_ps"], dtype=float)
     if (
         time.ndim != 1
@@ -59,11 +63,13 @@ def _time_grid(spec, values, method, *, require_uniform=True):
     ):
         raise ValueError("time_ps must be strictly increasing and match the signal rows")
     steps = np.diff(time)
-    if require_uniform and not np.allclose(steps, steps[0], atol=0):
+    if expected_step is None and len(steps):
+        expected_step = steps[0]
+    if require_uniform and len(steps) and not np.allclose(steps, expected_step, atol=0):
         raise ValueError(f"{method} lag averaging requires uniform time spacing")
     if "max_sample_gap_ps" in spec:
         limit = spec["max_sample_gap_ps"]
-        if not math.isfinite(limit) or limit <= 0 or steps.max() > limit * (1 + 1e-10):
+        if not math.isfinite(limit) or limit <= 0 or np.any(steps > limit * (1 + 1e-10)):
             raise ValueError("The time grid exceeds max_sample_gap_ps or its limit is invalid")
     if spec.get("variable_volume", False):
         raise ValueError(f"{method} requires a fixed-volume segment")
@@ -167,19 +173,134 @@ def _decomposition(total, parts):
     )
 
 
+def _gk_digest(state):
+    encoded = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _gk_stream_correlation(spec, values, time, max_lag):
+    prior = dict(spec["gk_stream_state"])
+    signature = dict(
+        version=1,
+        property=spec["property"],
+        observable_unit=spec["observable_unit"],
+        volume_nm3=spec["volume_nm3"],
+        temperature_k=spec["temperature_k"],
+        max_lag=max_lag,
+        components=values.shape[1],
+        max_sample_gap_ps=spec.get("max_sample_gap_ps"),
+        sampling_ref=spec.get("sampling_ref"),
+    )
+    if prior:
+        checksum = prior.pop("sha256", None)
+        if checksum != _gk_digest(prior):
+            raise ValueError("Invalid Green-Kubo stream state digest; restore the state or rebuild")
+        if prior["signature"] != signature:
+            raise ValueError("Green-Kubo stream settings changed; start a new stream")
+        dt = prior["dt_ps"]
+        _time_grid(spec, values, "Green-Kubo", expected_step=dt)
+        last_time = prior["last_time_ps"]
+        expected_time = last_time + dt
+        slack = min(dt / 4, max(1e-8 * dt, 8 * np.spacing(abs(time[0]))))
+        repeat = abs(time[0] - last_time) <= slack
+        reference = np.asarray(prior["reference"], dtype=float)
+        head = np.asarray(prior["head"], dtype=float)
+        tail = np.asarray(prior["tail"], dtype=float)
+        sums = np.asarray(prior["sum"], dtype=float)
+        products = np.asarray(prior["products"], dtype=float)
+        total = prior["samples"]
+        if (
+            tail.shape != (max_lag, values.shape[1])
+            or head.shape != tail.shape
+            or products.shape != (max_lag + 1, values.shape[1])
+            or sums.shape != reference.shape
+            or reference.shape != values.shape[1:]
+            or total < max_lag + 2
+        ):
+            raise ValueError("Invalid Green-Kubo stream state dimensions")
+        if repeat:
+            if not np.array_equal(values[0], np.asarray(prior["last_values"], dtype=float)):
+                raise ValueError("Green-Kubo stream duplicate boundary sample has changed")
+            values = values[1:]
+        elif abs(time[0] - expected_time) > slack:
+            raise ValueError(
+                "Green-Kubo stream requires an adjacent sample or one identical boundary row"
+            )
+        centered = values - reference
+        if len(values):
+            combined = np.concatenate((tail, centered))
+            products += _lag_products(combined, max_lag)
+            products[:-1] -= _lag_products(tail, max_lag - 1)
+            tail = combined[-max_lag:]
+            sums += centered.sum(axis=0)
+    else:
+        repeat = False
+        total = 0
+        dt = time[1] - time[0]
+        reference = values[0]
+        centered = values - reference
+        head = centered[:max_lag]
+        tail = centered[-max_lag:]
+        sums = centered.sum(axis=0)
+        products = _lag_products(centered, max_lag)
+    total += len(values)
+    counts = total - np.arange(max_lag + 1)
+    ends = np.vstack((np.zeros_like(sums), np.cumsum(head + tail[::-1], axis=0)))
+    mean = sums / total
+    correlation = (products - mean * (2 * sums - ends) + counts[:, None] * mean**2) / counts[
+        :, None
+    ]
+    if not np.isfinite(correlation).all():
+        raise ValueError("Green-Kubo streaming moments overflowed")
+    if not len(values):
+        return correlation, dt, prior | {"sha256": checksum}, 0, int(repeat)
+    state = dict(
+        signature=signature,
+        dt_ps=float(dt),
+        last_time_ps=float(time[-1]),
+        samples=int(total),
+        last_values=values[-1].tolist(),
+        reference=reference.tolist(),
+        head=head.tolist(),
+        tail=tail.tolist(),
+        sum=sums.tolist(),
+        products=products.tolist(),
+    )
+    return correlation, dt, state | {"sha256": _gk_digest(state)}, len(values), int(repeat)
+
+
 def green_kubo(spec):
     if "lags_ps" in spec:
         raise ValueError("lags_ps applies to Einstein-Helfand")
-    values = _series(spec["observable"], "observable")
+    streaming = "gk_stream_state" in spec
+    prior = spec.get("gk_stream_state")
+    if streaming and (
+        spec.get("blocks") is not None or spec.get("current_contributors") is not None
+    ):
+        raise ValueError(
+            "Green-Kubo stream currently supports the total signal without block estimates"
+        )
+    values = _series(spec["observable"], "observable", 1 if prior else 16)
     time = _time_grid(spec, values, "Green-Kubo")
     kind = spec["property"]
     labels = _components(kind, values, spec["observable_unit"])
     factor = _si_factor(spec)
     contributors = _current_contributions(spec, values)
     max_lag = spec.get("max_lag", len(values) // 2)
-    if type(max_lag) is not int or not 1 <= max_lag < len(values) - 1:
+    if streaming and (
+        "max_lag" not in spec or type(max_lag) is not int or not 1 <= max_lag <= 1024
+    ):
+        raise ValueError("Green-Kubo stream requires an explicit max_lag in 1-1024")
+    if type(max_lag) is not int or max_lag < 1 or (not prior and max_lag >= len(values) - 1):
         raise ValueError("max_lag must be a positive integer below the series length")
-    lag_time = time[: max_lag + 1]
+    if streaming:
+        acf, dt, state, new_samples, repeated = _gk_stream_correlation(
+            spec, values, np.asarray(spec["time_ps"], dtype=float), max_lag
+        )
+        lag_time = np.arange(max_lag + 1) * dt
+    else:
+        acf = _acf(values, max_lag)
+        lag_time = time[: max_lag + 1]
     plateau_window = spec.get("plateau_window_ps")
     tolerance = spec.get("plateau_tolerance")
     if tolerance is not None and (
@@ -194,7 +315,6 @@ def green_kubo(spec):
     series_blocks = _blocks(values, spec["blocks"]) if spec.get("blocks") is not None else []
     if series_blocks and (len(series_blocks[0]) < 16 or max_lag >= len(series_blocks[0]) - 1):
         raise ValueError("Use at least 16 samples per block and a shorter max_lag or longer blocks")
-    acf = _acf(values, max_lag)
     integral = _integral(lag_time, acf)
     # Preserve all tensor correlations for readback, but convert only the shear components.
     running = integral[:, -len(labels) :] * factor
@@ -212,6 +332,13 @@ def green_kubo(spec):
         limitations="The integral at max_lag is descriptive. A plateau, equilibrium, volume convention, tensor symmetrization and independent block agreement must be checked before a transport claim.",
     )
     _curve_sections(spec, result, lag_ps=lag_time, correlation=acf, cumulative_integral=integral)
+    if streaming:
+        result.update(
+            gk_stream_state=state,
+            stream_samples=dict(
+                total=state["samples"], appended=new_samples, boundary_duplicates=repeated
+            ),
+        )
     if plateau is not None:
         window = running[plateau]
         result["plateau"] = dict(
@@ -294,8 +421,8 @@ def _irregular_helfand_msd(time, lag_times, values):
 
 
 def einstein_helfand(spec):
-    if {"plateau_window_ps", "plateau_tolerance"}.intersection(spec):
-        raise ValueError("Plateau options apply to Green-Kubo")
+    if {"plateau_window_ps", "plateau_tolerance", "gk_stream_state"}.intersection(spec):
+        raise ValueError("Plateau and Green-Kubo stream options apply to Green-Kubo")
     values = _series(spec["flux"], "flux")
     explicit_lags = "lags_ps" in spec
     if explicit_lags and "max_lag" in spec:
@@ -398,6 +525,8 @@ def analyze_transport(method, spec):
     replicas = spec.get("replicas")
     if replicas is None:
         return evaluate(spec)
+    if "gk_stream_state" in spec:
+        raise ValueError("Green-Kubo streams require one independent call per replica")
     signal = "observable" if method == "green_kubo" else "flux"
     other_signal = "flux" if method == "green_kubo" else "observable"
     if {"time_ps", signal, other_signal, "current_contributors"}.intersection(spec):

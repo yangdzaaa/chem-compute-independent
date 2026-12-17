@@ -493,6 +493,10 @@ def tools() -> list[ToolSpec]:
                 "temperature_k": {"type":"number","exclusiveMinimum":0},
                 "volume_nm3": {"type":"number","exclusiveMinimum":0},
                 "max_lag": {"type":"integer","minimum":1},
+                "gk_stream_state": {
+                    "type": "object",
+                    "description": "Green-Kubo single-trajectory stream. Pass {} initially, then the returned state with only adjacent new rows or one identical boundary row.",
+                },
                 "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
                 "lags_ps": {**samples, "minItems": 3, "maxItems": 512},
                 "curve_page": object_schema({
@@ -978,6 +982,8 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     from chem_compute_md.transport_properties import analyze_transport
     options = {key: value for key, value in arguments.items() if not key.endswith("_ref")}
+    if "gk_stream_state" in options:
+        options["sampling_ref"] = arguments.get("sampling_ref")
     method = options.pop("method")
     result = analyze_transport(method, options)
     return md_boundary_payload({"status":"ok", "readiness":readiness, **result})

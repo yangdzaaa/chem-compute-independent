@@ -431,6 +431,23 @@ Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 
 }
 ```
 
+Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的 `max_lag`，保留返回的状态，下次只传相邻新样本，可带一个值完全相同的边界重复行。用 `stream_samples` 查累计及新增行数。状态保留跨段配对所需的边界信号与有限滞后矩，同一观测量、单位、温度和体积应保持一致。各独立种子单独续算。流式状态当前用于总信号端点或平台的估计。块误差和离子分解使用整段输入。发现时间缺口、旧段重写或状态损坏时，先恢复对应源和原状态，必要时整读重建。
+
+```json mcp=md_analysis_transport_properties case=gk_stream
+{
+  "method": "green_kubo",
+  "property": "viscosity",
+  "temperature_k": 300,
+  "volume_nm3": 8,
+  "observable_unit": "bar",
+  "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  "observable": [[-1], [-1], [-1], [-1], [-1], [-1], [-1], [-1], [1], [1], [1], [1], [1], [1], [1], [1]],
+  "max_lag": 1,
+  "curve_page": {"limit": 1},
+  "gk_stream_state": {}
+}
+```
+
 Einstein–Helfand 对通量做梯形积分，对所有可用时间原点计算平方增量均值。以 `fit_start_ps`、`fit_end_ps` 设定线性拟合区间，检查 `origin_counts`、`helfand_msd` 和 `mean_flux` 是否支持该区间。`fit_slope` 的单位为通量平方乘以 ps，给定体积时也输出 mPa·s 或 S/m。输入保留漂移，重叠原点存在相关性。`blocks` 在不相交序列块上复用拟合窗并给出描述性 t 区间，块长须覆盖同一拟合窗。电导可传 `current_contributors`，要求逐帧相加得到总电流。每条序列对应单离子时，自项与交叉项按离子分解。若按物种提供电流，物种自相关同时包含种内离子交叉项。以下常量电流示例验证二次增长和单位换算，科学资格为未评估。
 
 ```json mcp=md_analysis_transport_properties case=helfand_origins

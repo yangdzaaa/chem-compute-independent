@@ -504,6 +504,42 @@ def test_alchemlyb_references_for_time_block_ti_bar_and_mbar():
     assert bar["delta_kj_mol"] == pytest.approx(bar_ref.delta_f_.iloc[0, 1] * rt)
 
 
+def test_green_kubo_stream_matches_full_centered_result():
+    from chem_compute_md.transport_properties import green_kubo
+
+    time = np.arange(240) * 0.125 + 20
+    data = np.random.default_rng(907).normal(size=(len(time), 3)) + 1000
+    spec = dict(
+        property="viscosity",
+        observable_unit="bar",
+        temperature_k=300,
+        volume_nm3=8,
+        max_lag=16,
+        plateau_window_ps=[1, 2],
+    )
+    full = green_kubo(dict(spec, time_ps=time, observable=data))
+    state = {}
+    for selection in (slice(0, 40), slice(39, 67), slice(67, 68), slice(68, None)):
+        incremental = green_kubo(
+            dict(spec, time_ps=time[selection], observable=data[selection], gk_stream_state=state)
+        )
+        state = incremental["gk_stream_state"]
+    assert incremental["stream_samples"] == {
+        "total": 240,
+        "appended": 172,
+        "boundary_duplicates": 0,
+    }
+    for key in ("correlation", "cumulative_integral", "estimate"):
+        np.testing.assert_allclose(full[key], incremental[key], rtol=1e-11, atol=1e-12)
+    repeat = green_kubo(dict(spec, time_ps=time[-1:], observable=data[-1:], gk_stream_state=state))
+    assert repeat["stream_samples"] == {"total": 240, "appended": 0, "boundary_duplicates": 1}
+    assert repeat["gk_stream_state"] == state
+    with pytest.raises(ValueError, match="settings changed"):
+        green_kubo(
+            dict(spec, time_ps=time[-1:], observable=data[-1:], volume_nm3=9, gk_stream_state=state)
+        )
+
+
 def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
     from mcp.client.stdio import stdio_client
     from packages.chem_compute_core.tests._mcp_test_helpers import (
@@ -587,6 +623,35 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
             assert transport["estimate"] == pytest.approx([1.8026948839921577e-5])
             assert transport["qualification"] == "not_evaluated"
             tool = "md_analysis_transport_properties"
+            prefix = skill_example(skill, tool, case="gk_stream")
+            cold = await call(tool, prefix)
+            saved = cold["gk_stream_state"]
+            suffix = dict(prefix, time_ps=[15, 16, 17], observable=[[1], [1], [-1]])
+            for case, message in (
+                ({"gk_stream_state": dict(saved, samples=99)}, "state digest"),
+                ({"gk_stream_state": saved, "time_ps": [18, 19, 20]}, "adjacent sample"),
+                ({"gk_stream_state": saved, "observable": [[0], [1], [-1]]}, "boundary sample"),
+            ):
+                failed = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=tool, arguments=suffix | case),
+                )
+                assert failed.structuredContent["status"] == "error"
+                assert message in str(failed.structuredContent["error"])
+            continued = await call(tool, suffix | {"gk_stream_state": saved})
+            all_samples = dict(
+                prefix,
+                time_ps=[*prefix["time_ps"], 16, 17],
+                observable=[*prefix["observable"], [1], [-1]],
+            )
+            all_samples.pop("gk_stream_state")
+            direct = await call(tool, all_samples)
+            assert continued["stream_samples"] == {
+                "total": 18,
+                "appended": 2,
+                "boundary_duplicates": 1,
+            }
+            assert continued["estimate"] == pytest.approx(direct["estimate"])
             arguments = skill_example(skill, tool, case="helfand_origins")
             rejected = await session.call_tool(
                 "chem_compute_call_tool",
