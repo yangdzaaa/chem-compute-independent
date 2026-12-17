@@ -15,6 +15,7 @@ _MARKERS = {
     "gromacs_segmentation_fault": r"\bsegmentation fault\b|\bsigsegv\b",
     "gromacs_constraint_warning": r"\bLINCS\s+WARNING\b|\bSHAKE\s+(?:error|warning)\b|\bSETTLE\s+(?:error|warning)\b",
     "gromacs_fatal_error": r"^\s*Fatal error\s*:",
+    "gromacs_grompp_warnings_rejected": r"^\s*Too many warnings\s*\(\d+\)\s*\.",
     "gromacs_domain_decomposition": r"there is no domain decomposition",
     "gromacs_disk_full": r"no space left on device",
 }

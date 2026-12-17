@@ -105,6 +105,46 @@ def _trajectory(mdp, timing):
     return suffix, interval, contract
 
 
+def _production_dhdl(mdp):
+    if mdp.get("free-energy") != "yes" or mdp.get("separate-dhdl-file", "yes") != "yes":
+        return None
+    keys = (
+        "fep-lambdas", "mass-lambdas", "coul-lambdas", "vdw-lambdas",
+        "bonded-lambdas", "restraint-lambdas", "temperature-lambdas",
+    )
+    schedule = {key: list(map(float, mdp[key].split())) for key in keys if mdp.get(key)}
+    if not schedule:
+        return None
+    if (
+        float(mdp.get("init-lambda", -1)) >= 0
+        or float(mdp.get("delta-lambda", 0)) != 0
+        or mdp.get("simulated-tempering", "no") != "no"
+        or mdp.get("awh", "no") != "no"
+    ):
+        return None
+    if "temperature-lambdas" in schedule or "mass-lambdas" in schedule:
+        # Retain normal execution for ensembles requiring extra reduced-energy terms.
+        return None
+    # Only promise an XVG when the production deck gives its cadence explicitly.
+    if "nstdhdl" not in mdp or int(mdp["nstdhdl"]) <= 0:
+        return None
+    stride = int(mdp["nstdhdl"])
+    counts = {len(values) for values in schedule.values()}
+    state = int(mdp.get("init-lambda-state", -1))
+    if len(counts) != 1 or not 0 <= state < len(next(iter(schedule.values()))):
+        raise ValueError("production: lambda schedules must share a length and contain init-lambda-state")
+    if any(not all(math.isfinite(x) and 0 <= x <= 1 for x in values) for values in schedule.values()):
+        raise ValueError("production: lambda schedule values must be finite within [0, 1]")
+    neighbors = int(mdp.get("calc-lambda-neighbors", 1))
+    if neighbors < -1:
+        raise ValueError("production: calc-lambda-neighbors must be -1 or nonnegative")
+    return dict(
+        state_index=state, lambda_schedule=schedule, sample_stride_steps=stride,
+        calc_lambda_neighbors=neighbors,
+        derivatives_requested=mdp.get("dhdl-derivatives", "yes") == "yes",
+    )
+
+
 def _checks(base, checks):
     for term, bounds in checks.items():
         if (
@@ -195,6 +235,7 @@ def stage_plan(options, coordinate, topology):
                     f"{later}: init-step and tinit must continue {earlier} step and time"
                 )
     suffix, interval, contract = _trajectory(settings["production"], timing["production"])
+    dhdl = _production_dhdl(settings["production"])
     plumed = options.get("plumed")
     plumed_file = None
     plumed_outputs = []
@@ -222,11 +263,15 @@ def stage_plan(options, coordinate, topology):
     for seed in seeds:
         restart = resume.get(str(seed)) if isinstance(resume, dict) else resume
         prefix = f"r{seed}_"
+        production_base = prefix + "production"
+        dhdl_path = f"{production_base}.dhdl.xvg" if dhdl else None
         lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"test -s {topology}"]
         previous = coordinate
         for i, name in enumerate(STAGES):
             base = prefix + name
             run = f"gmx mdrun -s {base}.tpr -deffnm {base}"
+            if name == "production" and dhdl_path:
+                run += f" -dhdl {dhdl_path}"
             production_plumed = plumed_file if name == "production" else None
             if production_plumed:
                 run += f" -plumed {production_plumed}"
@@ -301,17 +346,22 @@ def stage_plan(options, coordinate, topology):
                 lines.extend(_checks(base, checks.get(name, {})))
             lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
             previous = base
-        production_base = prefix + "production"
         if restart == "complete":
             lines.append(f"grep -qx 'production:checks_passed' {prefix}stages.log")
             lines.append(f"sha256sum -c {production_base}.trajectory.sha256")
         else:
             lines.append(f"test -s {production_base}.{suffix}")
             lines.extend(f"test -s {output} && test ! -L {output}" for output in plumed_outputs)
-            artifacts = " ".join([f"{production_base}.{suffix}", *plumed_outputs])
-            lines.append(f"sha256sum {artifacts} > {production_base}.trajectory.sha256")
+            artifacts = [f"{production_base}.{suffix}", *plumed_outputs]
+            if dhdl_path:
+                lines.append(f"test -s {dhdl_path} && test ! -L {dhdl_path}")
+                artifacts.append(dhdl_path)
+            lines.append(f"sha256sum {' '.join(artifacts)} > {production_base}.trajectory.sha256")
         replicas.append(
-            dict(seed=seed, bash="\n".join(lines) + "\n", production_prefix=production_base)
+            dict(
+                seed=seed, bash="\n".join(lines) + "\n", production_prefix=production_base,
+                **({"dhdl_path": dhdl_path} if dhdl_path else {}),
+            )
         )
     production = settings["production"]
     groups = [dict(paths=[r["production_prefix"] + "." + suffix], seed=r["seed"]) for r in replicas]
@@ -331,6 +381,7 @@ def stage_plan(options, coordinate, topology):
         resume=resume,
         equilibration_checks=checks,
         **({"plumed": plumed} if plumed else {}),
+        **({"alchemical_output": dhdl} if dhdl else {}),
         execution_performed=False,
         scientific_qualification_passed=False,
         review_required=[

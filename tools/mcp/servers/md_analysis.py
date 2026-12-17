@@ -419,7 +419,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_free_energy",
-            description="Estimate A to B free energy in kJ/mol. TI supports time blocks within each lambda window. MBAR accepts dimensionless sampled and target potentials at one temperature.",
+            description="Estimate A to B free energy in kJ/mol from arrays or fixed-state GROMACS dhdl XVG. Native lambda vectors bind XVG states for TI, BAR and MBAR.",
             input_schema=object_schema({
                 "temperature_k": {"type":"number","exclusiveMinimum":0},
                 "method": {"enum":["fep_forward","fep_reverse","bar","ti","mbar"]},
@@ -445,8 +445,31 @@ def tools() -> list[ToolSpec]:
                         "time_column": {"type": "integer", "minimum": 0},
                         "dudlambda_column": {"type": "integer", "minimum": 0},
                         "time_unit": {"enum": ["ps", "fs"]},
-                    }, required=["path", "lambda"]),
+                        "state_index": {"type": "integer", "minimum": 0},
+                        "replica_id": {"type": "string", "minLength": 1, "maxLength": 96},
+                        "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "expected_last_time_ps": {"type": "number"},
+                        "time_range_ps": {**samples, "minItems": 2, "maxItems": 2},
+                        "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
+                    }, required=["path"]) | {"oneOf": [
+                        {"required": ["lambda"]},
+                        {"required": ["state_index"]},
+                    ]},
                 },
+                "gromacs_lambda_states": {
+                    "type": "array", "minItems": 2, "maxItems": 128,
+                    "items": {
+                        "type": "array", "minItems": 1, "maxItems": 8,
+                        "items": {"type": "number", "minimum": 0, "maximum": 1},
+                    },
+                    "description": "Native state-index order, with each vector in XVG subtitle component order.",
+                },
+                "gromacs_unsampled_target_indices": {
+                    "type": "array", "uniqueItems": True, "maxItems": 126,
+                    "items": {"type": "integer", "minimum": 0},
+                    "description": "MBAR-only states evaluated in every supplied window but never sampled.",
+                },
+                "gromacs_decorrelate": {"type": "boolean"},
                 "blocks": {"type":"integer","minimum":2,"maximum":64},
                 "decorrelate_work": {"type": "boolean"},
                 "reduced_potentials": {"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1}},
@@ -462,6 +485,10 @@ def tools() -> list[ToolSpec]:
                 "include_sample_indices": {"type": "boolean"},
                 **refs,
             }, required=["temperature_k"]) | {"oneOf": [
+                {
+                    "properties": {"method": {"enum": ["ti", "bar", "mbar"]}},
+                    "required": ["method", "gromacs_dhdl_windows", "gromacs_lambda_states"],
+                },
                 {"properties":{"method":{"const":"bar"}}, "required":["forward_delta_u_kj_mol","reverse_delta_u_kj_mol"]},
                 *[{"properties":{"method":{"const":method}}, "required":["method", *keys]}
                   for method, keys in (
@@ -474,7 +501,10 @@ def tools() -> list[ToolSpec]:
                     "oneOf": [
                         {"required": ["lambda", "dudlambda_kj_mol"]},
                         {"required": ["ti_windows"]},
-                        {"required": ["gromacs_dhdl_windows"]},
+                        {
+                            "required": ["gromacs_dhdl_windows"],
+                            "not": {"required": ["gromacs_lambda_states"]},
+                        },
                     ],
                 },
             ]},
@@ -985,10 +1015,20 @@ def md_analysis_free_energy(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["status"] != "PASS":
         return md_analysis_blocked_payload(readiness)
-    from chem_compute_md.free_energy import FreeEnergyIdentifiabilityError, estimate, mbar_delta
+    from chem_compute_md.free_energy import (
+        FreeEnergyIdentifiabilityError,
+        estimate,
+        estimate_gromacs_dhdl,
+        mbar_delta,
+    )
     options = {key: value for key, value in arguments.items() if not key.endswith("_ref")}
     try:
-        result = mbar_delta(options) if options.get("method") == "mbar" else estimate(options)
+        if "gromacs_lambda_states" in options:
+            result = estimate_gromacs_dhdl(options)
+        elif options.get("method") == "mbar":
+            result = mbar_delta(options)
+        else:
+            result = estimate(options)
     except FreeEnergyIdentifiabilityError as exc:
         return md_boundary_payload(
             {

@@ -35,6 +35,41 @@ def test_independent_resume():
     assert plan(resume={"999": "npt"})["status"] == "BLOCK"
 
 
+def test_fixed_state_dhdl_is_bound_to_each_seed_and_restart():
+    from chem_compute_md.stage_chain import stage_plan
+
+    mdp = "integrator=md\nnsteps=100\ndt=.002\ntcoupl=v-rescale\n"
+    pressure = mdp + "pcoupl=C-rescale\ncontinuation=yes\ngen-vel=no\n"
+    production = (
+        pressure + "nstxout-compressed=10\nfree-energy=yes\ninit-lambda-state=1\n"
+        "fep-lambdas=0 0.5 1\ncoul-lambdas=0 0.2 1\ncalc-lambda-neighbors=-1\nnstdhdl=10\n"
+    )
+    options = dict(
+        mdp={
+            "em": "integrator=steep\nemtol=100\nnsteps=500",
+            "nvt": mdp + "gen-vel=yes\npcoupl=no",
+            "npt": pressure,
+            "production": production,
+        },
+        seeds=[7, 11],
+        resume={"7": "production"},
+    )
+    result = stage_plan(options, "input.gro", "system.top")
+    assert result["alchemical_output"]["state_index"] == 1
+    assert result["alchemical_output"]["calc_lambda_neighbors"] == -1
+    first, second = result["replicas"]
+    assert first["dhdl_path"] == "r7_production.dhdl.xvg"
+    assert second["dhdl_path"] == "r11_production.dhdl.xvg"
+    assert "-dhdl r7_production.dhdl.xvg -cpi r7_production.cpt -append" in first["bash"]
+    assert "sha256sum r7_production.xtc r7_production.dhdl.xvg" in first["bash"]
+    assert "-dhdl r11_production.dhdl.xvg" in second["bash"]
+    with pytest.raises(ValueError, match="contain init-lambda-state"):
+        stage_plan(
+            options | {"mdp": options["mdp"] | {"production": production.replace("state=1", "state=3")}},
+            "input.gro", "system.top",
+        )
+
+
 def test_pipeline(tmp_path):
     checks = {"npt": {"Density": [990, 1010, 5, 4]}}
     result = plan(equilibration=checks)["pipeline"]

@@ -563,10 +563,11 @@ def test_openmm_lambda_sampling_feeds_ti_bar_and_mbar_over_mcp(tmp_path):
     topology.addAtom("X", app.element.carbon, residue)
     system = openmm.System()
     system.addParticle(39.0 * unit.dalton)
-    force = openmm.CustomExternalForce("0.5*k*(x-lambda)^2")
+    force = openmm.CustomCompoundBondForce(1, "0.5*k*(x1-lambda)^2+2*lambda+0.5*lambda^2")
     force.addGlobalParameter("k", force_constant)
     force.addGlobalParameter("lambda", 0.0)
-    force.addParticle(0, [])
+    force.addEnergyParameterDerivative("lambda")
+    force.addBond([0], [])
     system.addForce(force)
     integrator = openmm.LangevinMiddleIntegrator(
         temperature * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds
@@ -590,12 +591,12 @@ def test_openmm_lambda_sampling_feeds_ti_bar_and_mbar_over_mcp(tmp_path):
         times = []
         for frame in range(120):
             simulation.step(2)
-            x = float(
-                simulation.context.getState(getPositions=True).getPositions(asNumpy=True)[0, 0]
-                / unit.nanometer
-            )
+            state = simulation.context.getState(positions=True, parameterDerivatives=True)
+            x = float(state.getPositions(asNumpy=True)[0, 0] / unit.nanometer)
             positions.append(x)
-            derivatives.append(-force_constant * (x - state_lambda))
+            derivative = state.getEnergyParameterDerivatives()["lambda"]
+            assert derivative == pytest.approx(-force_constant * (x - state_lambda) + 2 + state_lambda)
+            derivatives.append(derivative)
             times.append(frame * 0.004)
         energies = []
         for target_lambda in lambdas:
@@ -615,8 +616,9 @@ def test_openmm_lambda_sampling_feeds_ti_bar_and_mbar_over_mcp(tmp_path):
         time_by_window.append(times)
     reduced = np.concatenate(reduced_by_window, axis=1)
     counts = [values.shape[1] for values in reduced_by_window]
-    forward = reduced[1, : counts[0]] - reduced[0, : counts[0]]
-    reverse = reduced[0, -counts[1] :] - reduced[1, -counts[1] :]
+    rt = 0.00831446261815324 * temperature
+    forward = (reduced_by_window[0][1] - reduced_by_window[0][0]) * rt
+    reverse = (reduced_by_window[1][0] - reduced_by_window[1][1]) * rt
     ti_windows = [
         {"lambda": value, "time_ps": times, "dudlambda_kj_mol": derivatives}
         for value, times, derivatives in zip(
@@ -660,9 +662,13 @@ def test_openmm_lambda_sampling_feeds_ti_bar_and_mbar_over_mcp(tmp_path):
 
     mbar, bar, ti = asyncio.run(invoke())
     assert mbar["overlap_diagnostics"]["identifiability"] in {"connected", "weak_overlap"}
-    assert np.max(np.abs(np.asarray(mbar["free_energy_differences_kj_mol"]))) < 1.0
-    assert abs(bar["delta_kj_mol"]) < 1.0
-    assert abs(ti["delta_kj_mol"]) < 1.0
+    # Translating an unbounded harmonic well leaves its partition-function factor unchanged.
+    exact = np.asarray(lambdas) * 2 + np.asarray(lambdas) ** 2 / 2
+    np.testing.assert_allclose(
+        mbar["free_energy_differences_kj_mol"], exact[None, :] - exact[:, None], atol=0.03
+    )
+    assert bar["delta_kj_mol"] == pytest.approx(exact[1] - exact[0], abs=0.03)
+    assert ti["delta_kj_mol"] == pytest.approx(exact[-1] - exact[0], abs=0.03)
 
 
 def test_gromacs_dhdl_xvg_ti_matches_explicit_window_input(tmp_path):
@@ -762,6 +768,52 @@ def test_green_kubo_stream_matches_full_centered_result():
         green_kubo(
             dict(spec, time_ps=time[-1:], observable=data[-1:], volume_nm3=9, gk_stream_state=state)
         )
+
+
+@pytest.mark.parametrize(
+    ("kind", "unit", "volume_power"),
+    [("viscosity", "bar", 1), ("conductivity", "e_nm_ps", -1)],
+)
+def test_transport_short_lags_match_direct_origins_and_volume_scaling(kind, unit, volume_power):
+    from chem_compute_md.transport_properties import einstein_helfand, green_kubo
+    from scipy.constants import Boltzmann, elementary_charge
+
+    size, dt, volume = 384, 0.125, 8
+    signal = np.random.default_rng(88).normal(size=(size, 3)) * [1, 2, 3]
+    time = np.arange(size) * dt
+    setup = dict(property=kind, time_ps=time, temperature_k=300, volume_nm3=volume, max_lag=8)
+    observed = green_kubo(dict(setup, observable=signal, observable_unit=unit))
+    centered = signal - np.mean(signal, axis=0)
+    acf = np.array([
+        np.mean([centered[i] * centered[i + lag] for i in range(size - lag)], axis=0)
+        for lag in range(9)
+    ])
+    if kind == "viscosity":
+        factor = volume * 1e-27 * (10**5)**2 * 1e-12 * 1000 / (Boltzmann * 300)
+    else:
+        current_scale = elementary_charge * 1e-9 / 1e-12
+        factor = current_scale**2 * 1e-12 / (volume * 1e-27 * Boltzmann * 300)
+    integral = (acf[0] / 2 + acf[1:-1].sum(axis=0) + acf[-1] / 2) * dt
+    np.testing.assert_allclose(observed["correlation"], acf, rtol=1e-12)
+    np.testing.assert_allclose(observed["estimate"], integral * factor, rtol=1e-12)
+
+    helfand = dict(setup, flux=signal, flux_unit=unit, fit_start_ps=0.25, fit_end_ps=1, blocks=4)
+    first = einstein_helfand(helfand)
+    second = einstein_helfand(helfand | dict(volume_nm3=2 * volume))
+    moments = np.vstack((np.zeros(3), np.cumsum((signal[:-1] + signal[1:]) * dt / 2, axis=0)))
+    expected_msd = np.array([
+        np.mean([(moments[i + lag] - moments[i]) ** 2 for i in range(size - lag)], axis=0)
+        for lag in range(9)
+    ])
+    fit_lags = np.arange(2, 9) * dt
+    slope = np.linalg.lstsq(
+        np.column_stack((fit_lags, np.ones(len(fit_lags)))), expected_msd[2:], rcond=None
+    )[0][0]
+    np.testing.assert_allclose(first["helfand_msd"], expected_msd, rtol=1e-12)
+    np.testing.assert_allclose(first["estimate"], slope * factor / 2, rtol=1e-12)
+    np.testing.assert_allclose(second["estimate"], np.asarray(first["estimate"]) * 2**volume_power)
+    assert len(first["estimate_block_uncertainty"]["ci95"]) == 3
+    assert first["fit_support"]["origin_count_at_longest_lag"] == size - 8
 
 
 def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
@@ -920,6 +972,9 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
             helfand = await call(tool, arguments)
             assert helfand["origin_counts"] == [16, 15, 14, 13, 12, 11]
             assert helfand["fit_slope"] == pytest.approx([6])
+            assert helfand["fit_support"]["log_log_exponents"] == pytest.approx([2])
+            single_origin = await call(tool, dict(arguments, fit_end_ps=15, max_lag=15))
+            assert single_origin["fit_support"]["status"] == "single_origin_at_longest_fit_lag"
             irregular = skill_example(skill, tool, case="helfand_irregular_page")
             rejected = await session.call_tool(
                 "chem_compute_call_tool",

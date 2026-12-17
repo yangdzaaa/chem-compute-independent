@@ -1,0 +1,201 @@
+"""Read fixed-state GROMACS dhdl XVG output for alchemical analysis."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_SUBTITLE = re.compile(
+    rf"^T\s*=\s*({_NUMBER})\s*\(K\).*?state\s+(\d+)\s*:\s*([^=]+?)\s*=\s*(.+)$"
+)
+_LEGEND = re.compile(r'@\s+s(\d+)\s+legend\s+"([^"]+)"')
+_FOREIGN = re.compile(r"^(?:\\xD\\f\{\}H\s+\\xl\\f\{\}|Delta H(?: lambda)?)\s+to\s+(.+)$")
+_MAX_ROWS = 250_000
+_MAX_MATRIX_CELLS = 2_000_000
+
+
+@dataclass(frozen=True)
+class DhdlWindow:
+    state: int
+    components: tuple[str, ...]
+    time_ps: np.ndarray
+    differences_kj_mol: dict[int, np.ndarray]
+    derivative_kj_mol: np.ndarray | None
+    source: dict
+
+
+def _lambda_vector(value: str) -> tuple[float, ...]:
+    value = value.strip()
+    if value.startswith("(") != value.endswith(")"):
+        raise ValueError("unbalanced lambda vector in XVG header")
+    fields = value.removeprefix("(").removesuffix(")").split(",")
+    if any(re.fullmatch(_NUMBER, field.strip()) is None for field in fields):
+        raise ValueError("invalid numeric lambda vector in XVG header")
+    vector = tuple(float(field) for field in fields)
+    if not all(0 <= entry <= 1 for entry in vector):
+        raise ValueError("XVG lambda labels must lie within [0, 1]")
+    return vector
+
+
+def _read_rows(path: Path, *, width_budget: int):
+    metadata, rows = [], []
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        if before.st_size > 256 * 1024 * 1024:
+            raise ValueError("XVG exceeds the local 256 MiB file limit")
+        width = None
+        for line_number, raw in enumerate(stream, 1):
+            digest.update(raw)
+            line = raw.decode("utf-8").strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("@") and not rows:
+                metadata.append(line)
+                if len(metadata) > 1024:
+                    raise ValueError("too many XVG header records")
+                continue
+            if not raw.endswith(b"\n"):
+                raise ValueError(f"incomplete XVG data record at line {line_number}")
+            fields = line.split()
+            if width is None:
+                width = len(fields)
+            if len(fields) != width or width < 2:
+                raise ValueError(f"inconsistent XVG row width at line {line_number}")
+            if len(rows) >= _MAX_ROWS or (len(rows) + 1) * width > width_budget:
+                raise ValueError("XVG exceeds the local analysis row or cell limit")
+            try:
+                rows.append(tuple(map(float, fields)))
+            except ValueError as exc:
+                raise ValueError(f"invalid XVG numeric row at line {line_number}") from exc
+        after = path.stat()
+        attrs = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if any(getattr(before, attr) != getattr(after, attr) for attr in attrs):
+            raise ValueError("XVG changed while it was read. Recollect a closed output and retry.")
+    data = np.asarray(rows, dtype=float)
+    if len(data) < 2 or not np.isfinite(data).all():
+        raise ValueError("XVG requires at least two finite numeric rows")
+    return metadata, data, digest.hexdigest(), (before.st_dev, before.st_ino)
+
+
+def _header(metadata, states, state, temperature, time_unit):
+    subtitles = [line.split('"', 2)[1] for line in metadata if re.match(r'@\s+subtitle\s+"', line)]
+    parsed = _SUBTITLE.fullmatch(subtitles[0]) if len(subtitles) == 1 else None
+    if parsed is None:
+        raise ValueError("expected a fixed-state GROMACS XVG subtitle with temperature and lambda")
+    observed_temperature, observed_state, names, vector = parsed.groups()
+    components = tuple(
+        part.strip() for part in names.strip().removeprefix("(").removesuffix(")").split(",")
+    )
+    if len(components) != len(states[state]) or len(set(components)) != len(components) or any(
+        re.fullmatch(r"[a-z][a-z0-9-]*-lambda", name) is None for name in components
+    ):
+        raise ValueError("unexpected lambda component names or dimension")
+    if int(observed_state) != state or _lambda_vector(vector) != states[state]:
+        raise ValueError("XVG subtitle lambda state differs from the requested state identity")
+    if float(observed_temperature) != temperature:
+        raise ValueError("XVG subtitle temperature differs from temperature_k")
+    if {"mass-lambda", "temperature-lambda"}.intersection(components):
+        raise ValueError("mass/temperature lambda schedules require explicit ensemble reduced potentials")
+    xaxis = [line for line in metadata if re.match(r"@\s+xaxis\s+label\s+", line)]
+    if len(xaxis) != 1 or re.search(rf"\({time_unit}\)", xaxis[0]) is None:
+        raise ValueError(f"expected the XVG time axis to declare {time_unit}")
+    yaxis = [line for line in metadata if re.match(r"@\s+yaxis\s+label\s+", line)]
+    if len(yaxis) != 1 or "kJ/mol" not in yaxis[0]:
+        raise ValueError("expected the XVG energy axis to declare kJ/mol")
+    labels = {}
+    for line in metadata:
+        if match := _LEGEND.fullmatch(line):
+            column = int(match[1]) + 1
+            if column in labels:
+                raise ValueError("duplicate XVG series legend")
+            labels[column] = match[2]
+    if "Thermodynamic state" in labels.values():
+        raise ValueError("expanded-ensemble state changes require a fixed-state export")
+    return components, labels
+
+
+def read_dhdl_window(window, states, temperature, *, width_budget=_MAX_MATRIX_CELLS):
+    path = Path(window["path"])
+    state = window["state_index"]
+    if type(state) is not int or not 0 <= state < len(states):
+        raise ValueError("state_index must refer to gromacs_lambda_states in native state order")
+    unit = window.get("time_unit", "ps")
+    if unit not in {"ps", "fs"} or "time_column" in window:
+        raise ValueError("native XVG time is the first column and must declare ps or fs")
+    try:
+        metadata, data, digest, file_identity = _read_rows(path, width_budget=width_budget)
+        cells_read = data.size
+        if window.get("expected_sha256", digest) != digest:
+            raise ValueError("XVG SHA-256 differs from the collected artifact identity")
+        components, labels = _header(metadata, states, state, temperature, unit)
+        if labels.keys() != set(range(1, data.shape[1])):
+            raise ValueError("XVG series legends must account for every numeric data column")
+        times = data[:, 0] * (0.001 if unit == "fs" else 1)
+        if np.any(np.diff(times) <= 0):
+            raise ValueError("XVG timestamps repeat or roll back. Recover a continuous restart export.")
+        # GROMACS 2022 writes time to four decimal places.
+        time_rounding = 0.00005 * (0.001 if unit == "fs" else 1)
+        if "expected_last_time_ps" in window and not np.isclose(
+            times[-1], window["expected_last_time_ps"], rtol=0,
+            atol=time_rounding + 4 * np.spacing(abs(times[-1])),
+        ):
+            raise ValueError("XVG last time differs from expected_last_time_ps")
+        timespan = window.get("time_range_ps", times[[0, -1]])
+        start, stop = timespan
+        if not times[0] <= start < stop <= times[-1]:
+            raise ValueError("time_range_ps must lie within the recorded XVG")
+        # Retain bracketing rows for TI interpolation and exact raw rows for BAR/MBAR.
+        left = np.searchsorted(times, start, side="right") - 1
+        right = np.searchsorted(times, stop, side="left") + 1
+        data, times = data[left:right], times[left:right]
+        origin_rows = np.flatnonzero((times >= start) & (times <= stop))
+        if len(origin_rows) < 2:
+            raise ValueError("time_range_ps needs at least two recorded XVG samples")
+        maximum_gap = window.get("max_sample_gap_ps")
+        if maximum_gap is not None and max(np.diff(times)) > maximum_gap * (1 + 1e-10):
+            raise ValueError("selected XVG range exceeds max_sample_gap_ps")
+        diffs = {}
+        for column, label in labels.items():
+            if match := _FOREIGN.fullmatch(label):
+                target = _lambda_vector(match[1])
+                if target not in states:
+                    raise ValueError("unexpected foreign-state lambda vector in XVG legend")
+                index = states.index(target)
+                if index in diffs:
+                    raise ValueError("duplicate foreign-state lambda vector in XVG legends")
+                diffs[index] = data[:, column]
+        if state in diffs and np.any(diffs[state] != 0):
+            raise ValueError("the sampled state's Delta H column must be zero")
+        diffs[state] = np.zeros(len(times))
+        derivatives = {column for column, label in labels.items() if "dh/d" in label.lower()}
+        column = window.get("dudlambda_column")
+        if column is not None and column not in derivatives:
+            raise ValueError("dudlambda_column must identify a derivative legend in native XVG")
+        if column is None and len(derivatives) == 1:
+            column = next(iter(derivatives))
+        return DhdlWindow(
+            state, components, times, diffs, None if column is None else data[:, column],
+            dict(
+                path=str(path), sha256=digest, replica_id=window.get("replica_id"),
+                state_index=state, time_range_ps=[float(start), float(stop)],
+                sample_count=len(origin_rows), first_xvg_row=int(left + origin_rows[0]),
+                last_xvg_row=int(left + origin_rows[-1]),
+                lambda_vector=list(states[state]),
+                foreign_state_indices=sorted(diffs),
+                shared_energy_columns=[
+                    label for label in labels.values()
+                    if label.startswith(("Potential Energy ", "Total Energy ", "pV "))
+                ],
+                cells_read=cells_read,
+                file_identity=file_identity,
+            ),
+        )
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ValueError(f"GROMACS dhdl {path}: {exc}") from exc

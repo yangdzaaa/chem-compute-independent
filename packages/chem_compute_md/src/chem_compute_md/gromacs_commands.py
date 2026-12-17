@@ -15,10 +15,14 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
     workdir = str(plan["remote_workdir"])
     tpr_path = str(plan["tpr_path"])
     resources = dict(plan["resources"])
+    dhdl_name = f"{plan['deffnm']}.dhdl.xvg"
+    writes_dhdl = dhdl_name in plan["artifact_names"]
     protected = [
         str(plan["deffnm"]) + suffix
         for suffix in (".log", ".edr", ".xtc", ".trr", ".gro", ".cpt", "_prev.cpt", ".tng")
     ]
+    if writes_dhdl:
+        protected.append(dhdl_name)
     output_guard = [
         f"{{ test ! -e {quote_linux(name)} && test ! -L {quote_linux(name)}; }} || {{ echo EXISTING_OUTPUT >&2; exit 66; }}"
         for name in protected
@@ -54,7 +58,10 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
         f"printf '%s  %s\\n' CHEM_TPR_SHA256_PLACEHOLDER {quote_linux(tpr_path)} | sha256sum --status -c -",
         f"module load {plan['module']}",
         f"test -s {quote_linux(tpr_path)}",
-        f"{quote_linux(str(plan['executable']))} mdrun -s {quote_linux(tpr_path)} -deffnm {quote_linux(str(plan['deffnm']))}",
+        f"{quote_linux(str(plan['executable']))} mdrun -s {quote_linux(tpr_path)} "
+        f"-deffnm {quote_linux(str(plan['deffnm']))}"
+        + (f" -dhdl {quote_linux(dhdl_name)}" if writes_dhdl else ""),
+        *([f"test -s {quote_linux(dhdl_name)}"] if writes_dhdl else []),
         "",
     ]
     if resources.get("partition"):
