@@ -292,8 +292,8 @@ def _trace_from_native(cfg, params, row, source):
     efflux = layer["exchange_s_inv"] if is_open else 0.0
     events = []
     for event in row["inventory_events"]:
-        before = _integer_inventory(event["before"][cfg.reservoir])
-        after = _integer_inventory(event["after"][cfg.reservoir])
+        before = float(event["before"][cfg.reservoir])
+        after = float(event["after"][cfg.reservoir])
         if after == before:
             continue
         rule = event["rule_id"]
@@ -327,7 +327,7 @@ def _trace_from_native(cfg, params, row, source):
         amount_per_activity=capacity,
         initial_count=initial,
         end_time_s=row["trajectory_time_s"],
-        final_count=_integer_inventory(row["inventory"][cfg.reservoir]),
+        final_count=float(row["inventory"][cfg.reservoir]),
         event_count=len(events),
         events_complete=row["inventory_event_count"] == len(row["inventory_events"]),
         consume_unit_activity_rate_s_inv=ads["forward_s_inv"],
