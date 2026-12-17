@@ -138,7 +138,16 @@ def test_path(application, engine):
         ("forward", "1.85", "1.08"),
         ("forward", "2.8", "5.8"),
         ("reactant", "100", "-100"),
-        ("product", ".... 2" if engine == "orca" else "= 2", "= 4"),
+        (
+            "product",
+            "FINAL SINGLE POINT ENERGY -112.5"
+            if engine == "orca"
+            else "SCF Done: E(UHF) = -112.5",
+            "FINAL SINGLE POINT ENERGY"
+            if engine == "orca"
+            else "SCF Done: E(UHF) =",
+        ),
+        ("product", "Multiplicity Mult .... 2" if engine == "orca" else "Multiplicity = 2", "Multiplicity Mult .... 4" if engine == "orca" else "Multiplicity = 4"),
         (
             "reverse",
             "IRC HAS CONVERGED" if engine == "orca" else "Reaction path calculation complete.",
@@ -278,3 +287,33 @@ def test_orca_native_iteration_labels_are_segmented(application):
     assert service.execute(args)["result"]["blockers"] == ["forward_incomplete_or_mixed_path"]
     (root / "native.out").write_text((forward + reverse + normal).replace("Iteration 2", "Iteration 4", 1))
     assert service.execute(args)["result"]["blockers"] == ["forward_incomplete_or_mixed_path"]
+
+
+@pytest.mark.parametrize("engine", ["orca", "gaussian"])
+def test_endpoint_requires_energy_and_all_positive_frequency_evidence(application, engine):
+    app, _, root, evidence = application
+    reader = __import__(
+        "chem_compute_" + engine + ".scientific_reader", fromlist=["read_scientific"]
+    )
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={engine: (reader.VERSION, reader.read_scientific)},
+    )
+    args = request(engine)
+    header = "! HF def2-SVP\n" if engine == "orca" else "#p HF/def2-SVP\n"
+    for role in args["parameters"]["sources"]:
+        (root / (role + ".out")).write_text(header + witness(engine, role))
+    product = root / "product.out"
+    original = product.read_text()
+    product.write_text(original.replace(
+        "FINAL SINGLE POINT ENERGY -112.5" if engine == "orca" else "SCF Done: E(UHF) = -112.5",
+        "FINAL SINGLE POINT ENERGY" if engine == "orca" else "SCF Done: E(UHF) =",
+    ))
+    result = service.execute(args)["result"]
+    assert result["blockers"] == [
+        "orca_final_energy_missing" if engine == "orca"
+        else "gaussian_unambiguous_scf_reference_required"
+    ]
+    product.write_text(original.replace("100.00" if engine == "orca" else "100", "-100.00" if engine == "orca" else "-100"))
+    result = service.execute(args)["result"]
+    assert result["blockers"] == ["product_minimum_frequency_evidence_invalid"]
