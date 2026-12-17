@@ -379,15 +379,14 @@ def integrate_bond(energy, channel, window, kind):
     integral = float(trapezoid(y, x))
     cumulative = bond_cumulative(grid, channel, [lo, hi])
     delta = float(cumulative[1] - cumulative[0])
+    listed = channel["list_value_raw"]
     return dict(
         raw=integral,
         bonding=float(trapezoid(np.maximum(signed, 0), x)),
         antibonding=float(trapezoid(np.minimum(signed, 0), x)),
         cumulative_delta=delta,
         residual=integral - delta,
-        list_residual=float(
-            bond_cumulative(grid, channel, 0) - channel["list_value_raw"]
-        ),
+        list_residual=None if listed is None else float(bond_cumulative(grid, channel, 0) - listed),
     )
 
 
@@ -397,11 +396,13 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
     import numpy as np
     from pymatgen.core import Lattice
 
-    from servers.electronic_post import parse_lobster_cohp, parse_lobster_output
+    from servers.electronic_post import lobster_filename, parse_lobster_cohp, parse_lobster_output
 
-    quality = quality or parse_lobster_output(directory / "lobsterout")
+    quality = quality or parse_lobster_output(directory / lobster_filename(directory, "lobsterout"))
     if not quality["finished"] or not quality["spilling_by_occurrence_percent"]:
         raise ValueError("lobster_quality_missing")
+    if kind in quality.get("skipped_populations", []):
+        raise ValueError("lobster_log_skipped_curve_output")
     spilling = quality["spilling_by_occurrence_percent"]
     if any(v < 0 or not math.isfinite(v) for v in spilling):
         raise ValueError("invalid_projection_spilling")
@@ -453,13 +454,15 @@ def bond(directory, source, spec, sites, kind="cohp", *, population=None, qualit
     for channel, data in result["channels"].items():
         spin = channel if result["spin_polarized"] else "unpolarized"
         listed = data["list_value_raw"]
-        list_residual = float(bond_cumulative(energies, data, 0) - listed)
-        if not math.isfinite(listed) or (
-            "integral_tolerance" in spec and abs(list_residual) > spec["integral_tolerance"]
-        ):
+        issue = data.get("list_issue")
+        if listed is not None:
+            list_residual = float(bond_cumulative(energies, data, 0) - listed)
+            if "integral_tolerance" in spec and abs(list_residual) > spec["integral_tolerance"]:
+                issue = "integral_mismatch:" + spin
+        if issue:
             if strict:
-                raise ValueError("integral_mismatch:" + spin)
-            feature_issues["i" + kind + "." + spin] = "integral_mismatch:" + spin
+                raise ValueError(issue)
+            feature_issues["i" + kind + "." + spin] = issue
         else:
             values["i" + kind + "." + spin] = listed
         values[kind + "_at_ef." + spin] = float(np.interp(0, energies, data["raw"]))
@@ -511,16 +514,23 @@ def bond_key(indices, image):
     return min(forward, reverse)
 
 
-def bond_set(directory, source, spec, sites, kind, *, parsed=None):
+def bond_set(directory, source, spec, sites, kind, *, parsed=None, population=None, quality=None):
     from statistics import fmean, pstdev
 
-    from servers.electronic_post import parse_lobster_output, read_lobster_population
+    from servers.electronic_post import (
+        lobster_filename,
+        parse_lobster_output,
+        read_lobster_population,
+    )
 
     labels = spec["bond_labels"]
     if "bond_label" in spec:
         raise ValueError("choose_single_bond_or_bond_set")
-    population = read_lobster_population(directory, kind) if parsed is None else None
-    quality = parse_lobster_output(directory / "lobsterout") if parsed is None else parsed["quality"]
+    if parsed is None:
+        population = population or read_lobster_population(directory, kind)
+        quality = quality or parse_lobster_output(directory / lobster_filename(directory, "lobsterout"))
+    else:
+        quality = parsed["quality"]
     records, rows, errors, seen = [], [], {}, set()
     for label in labels:
         try:
@@ -583,8 +593,9 @@ def bond_component(directory, component, before, context, stamps, cache):
     labels = sorted(spec["bond_labels"]) if "bond_labels" in spec else [spec["bond_label"]]
 
     def read():
-        quality = parse_lobster_output(directory / "lobsterout")
-        population = read_lobster_population(directory, component)
+        curve, listing, log = [path for path, _ in stamps]
+        quality = parse_lobster_output(log)
+        population = read_lobster_population(directory, component, filenames=(curve.name, listing.name))
         parsed = {"quality": quality, "curves": {}, "errors": {}}
         for label in labels:
             try:
@@ -594,7 +605,7 @@ def bond_component(directory, component, before, context, stamps, cache):
         unchanged(stamps)
         return json.dumps(parsed, allow_nan=False)
 
-    parsed = json.loads(cache.get(["lobster_curves.v3", str(directory), component, before, labels], read))
+    parsed = json.loads(cache.get(["lobster_curves.v5", str(directory), component, before, labels], read))
     if "bond_labels" in spec:
         values, detail = bond_set(directory, source, spec, sites, component, parsed=parsed)
     else:
@@ -1021,10 +1032,19 @@ def component_result(directory, component, digests, context, stamps):
     if component == "locpot":
         values, details["platforms"] = slab(path, src, spec, sites)
     elif component in ("cohp", "coop"):
+        from servers.electronic_post import parse_lobster_output, read_lobster_population
+
+        curve, listing, log = [file for file, _ in stamps]
+        quality = parse_lobster_output(log)
+        population = read_lobster_population(directory, component, filenames=(curve.name, listing.name))
         if "bond_labels" in spec:
-            values, details[component] = bond_set(directory, src, spec, sites, component)
+            values, details[component] = bond_set(
+                directory, src, spec, sites, component, population=population, quality=quality,
+            )
         else:
-            values, details[component] = bond(directory, src, spec, sites, component, strict=False)
+            values, details[component] = bond(
+                directory, src, spec, sites, component, population=population, quality=quality, strict=False,
+            )
     elif component in ({"elf"} | CHARGE_GRID_COMPONENTS):
         values, details[component] = site_grid(
             path, src, sites, component, spec.get("neutrality_tolerance_e"), spec
@@ -1444,6 +1464,10 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     names = grid_names(spec)
                 if component in ({"locpot", "elf"} | CHARGE_GRID_COMPONENTS):
                     names = [grid_filename(directory, name) for name in names]
+                if component in {"cohp", "coop"}:
+                    from servers.electronic_post import lobster_filename
+
+                    names = [lobster_filename(directory, name) for name in names]
                 if component in CHARGE_GRID_COMPONENTS and "density_parts" in spec:
                     record["density_files"] = names
                 record.setdefault("component_files", {})[component] = names
@@ -1580,7 +1604,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
                     )
 
                 cache_version = (
-                    "companion.v17" if component in {"cohp", "coop"} else
+                    "companion.v19" if component in {"cohp", "coop"} else
                     "companion.v16" if component == "bader" else "companion.v14"
                 )
                 if component == "locpot":

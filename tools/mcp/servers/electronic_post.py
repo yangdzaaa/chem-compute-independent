@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
 import re
 import shutil
 import tempfile
+import zlib
+from contextlib import ExitStack, contextmanager
+from itertools import islice
 from pathlib import Path
 
 from chem_mcp_shared import (
@@ -755,7 +759,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="lobster_run_and_parse",
-            description="Run or parse LOBSTER output for spilling and completion summary.",
+            description="Run LOBSTER or read plain and gzip outputs for spilling, completion and selected curves.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -1272,7 +1276,11 @@ def lobster_run_and_parse(arguments: JsonDict) -> JsonDict:
         )
         if "lobsterout" not in fresh:
             return native_missing(run_result, workdir)
-    summary = parse_lobster_output(workdir / "lobsterout")
+    log_path = workdir / (lobster_filename(workdir, "lobsterout") if fresh is None else "lobsterout")
+    try:
+        summary = parse_lobster_output(log_path)
+    except (OSError, ValueError) as exc:
+        summary = {"exists": True, "path": str(log_path), "finished": False, "reason": str(exc)}
     for kind in ("cohp", "coop"):
         label = arguments.get(kind + "_label")
         if not label:
@@ -1281,7 +1289,18 @@ def lobster_run_and_parse(arguments: JsonDict) -> JsonDict:
             kind_name = kind.upper()
             if fresh is not None and not {f"{kind_name}CAR.lobster", f"I{kind_name}LIST.lobster"} <= fresh:
                 raise ValueError("fresh_lobster_curve_or_integral_missing")
-            summary[kind] = parse_lobster_cohp(workdir, label, kind)
+            population = read_lobster_population(workdir, kind, allow_gzip=fresh is None)
+            summary[kind] = spectrum = parse_lobster_cohp(workdir, label, kind, population=population)
+            issues = []
+            spilling = summary.get("spilling_by_occurrence_percent")
+            if spilling and len(spilling) != (2 if spectrum["spin_polarized"] else 1):
+                issues.append("lobster_spilling_spin_count_mismatch")
+            if kind in summary.get("skipped_populations", []):
+                issues.append("lobster_log_skipped_curve_output")
+            if any("list_issue" in channel for channel in spectrum["channels"].values()):
+                issues.append("nonfinite_bond_list_integral")
+            if issues:
+                spectrum["quality_issues"] = issues
         except (
             ImportError,
             OSError,
@@ -1293,7 +1312,8 @@ def lobster_run_and_parse(arguments: JsonDict) -> JsonDict:
         ) as exc:
             summary[kind] = {"status": "unavailable", "reason": str(exc)}
     partial = not summary["finished"] or any(
-        summary.get(k, {}).get("status") == "unavailable" for k in ("cohp", "coop")
+        summary.get(k, {}).get("status") == "unavailable" or summary.get(k, {}).get("quality_issues")
+        for k in ("cohp", "coop")
     )
     return {
         "status": "missing_output" if not summary["exists"] else "partial" if partial else "ok",
@@ -1868,14 +1888,61 @@ def critic2_summary(text: str) -> JsonDict:
     }
 
 
+MAX_LOBSTER_BYTES = 32_000_000
+
+
+def lobster_filename(directory: Path, name: str) -> str:
+    plain = directory / name
+    packed = directory / (name + ".gz")
+    return packed.name if not (plain.exists() or plain.is_symlink()) and packed.is_file() else name
+
+
+def lobster_stamp(path: Path, reason: str):
+    from chem_compute_vasp.electronic_descriptors import file_stamp
+
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_LOBSTER_BYTES:
+        raise ValueError(reason)
+    return file_stamp(path)
+
+
+@contextmanager
+def lobster_stream(path: Path):
+    opener = gzip.open if path.suffix == ".gz" else Path.open
+    try:
+        with opener(path, "rb") as stream:
+            yield stream
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError(f"compressed_lobster_corrupt_or_truncated:{path.name}") from exc
+
+
+def materialize_lobster(path: Path, temporary: Path) -> Path:
+    output = temporary / path.stem
+    expanded = 0
+    with lobster_stream(path) as source, output.open("wb") as target:
+        while block := source.read(1024 * 1024):
+            expanded += len(block)
+            if expanded > MAX_LOBSTER_BYTES:
+                raise ValueError(f"expanded_lobster_byte_limit:{path.name}")
+            target.write(block)
+    return output
+
+
 def parse_lobster_output(path: Path) -> JsonDict:
-    if not path.exists():
+    from chem_compute_vasp.electronic_descriptors import digest_at, unchanged
+
+    if not path.exists() and not path.is_symlink():
         return {"exists": False, "path": str(path), "finished": False}
-    content = path.read_bytes()
+    stamp = lobster_stamp(path, "bounded_lobsterout_required_under_workdir")
+    with lobster_stream(path) as stream:
+        content = stream.read(MAX_LOBSTER_BYTES + 1)
+    if len(content) > MAX_LOBSTER_BYTES:
+        raise ValueError(f"expanded_lobster_byte_limit:{path.name}")
+    digest = digest_at(path, stamp) if path.suffix == ".gz" else hashlib.sha256(content).hexdigest()
+    unchanged([(path, stamp)])
     text = content.decode("utf-8", errors="replace")
     spelling = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)\s*%"
-    total = [float(v) for v in re.findall(r"\btotal spilling:\s*" + spelling, text, re.I)]
-    charge = [float(v) for v in re.findall(r"\bcharge spilling:\s*" + spelling, text, re.I)]
+    total = [float(v) for v in re.findall(r"\btotal[ \t]+spilling:\s*" + spelling, text, re.I)]
+    charge = [float(v) for v in re.findall(r"\bcharge[ \t]+spilling:\s*" + spelling, text, re.I)]
     basis = {}
     _, marker, block = text.partition("setting up local basis functions...")
     if marker:
@@ -1895,28 +1962,73 @@ def parse_lobster_output(path: Path) -> JsonDict:
         ),
         "spilling_by_occurrence_percent": total,
         "charge_spilling_by_occurrence_percent": charge,
-        "source_sha256": hashlib.sha256(content).hexdigest(),
+        "source_sha256": digest,
         "total_spilling_percent": total[0] if total else None,
         "reported_basis": basis,
+        "skipped_populations": sorted({
+            family.lower()
+            for family in re.findall(r"^\s*SKIPPING writing (COHP|COOP)CAR\.lobster\b", text, re.I | re.M)
+        }),
     }
 
 
-def read_lobster_population(workdir: Path, kind):
+def read_lobster_population(workdir: Path, kind, *, allow_gzip=True, filenames=None):
+    from chem_compute_vasp.electronic_descriptors import digest_at, unchanged
+
+    kind_name = kind.upper()
+    names = (f"{kind_name}CAR.lobster", f"I{kind_name}LIST.lobster")
+    if filenames is None:
+        filenames = [lobster_filename(workdir, name) if allow_gzip else name for name in names]
+    path, companion = (workdir / name for name in filenames)
+    stamps = [(path, lobster_stamp(path, "bounded_cohpcar_required_under_workdir"))]
+    if companion.exists() or companion.is_symlink():
+        stamps.append((companion, lobster_stamp(companion, "bounded_icohplist_required_under_workdir")))
+
+    with ExitStack() as stack:
+        files = [source for source, _ in stamps]
+        if any(source.suffix == ".gz" for source in files):
+            temporary = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="chem-lobster-")))
+            files = [
+                materialize_lobster(source, temporary) if source.suffix == ".gz" else source
+                for source in files
+            ]
+        parsed = _parse_lobster_population(files[0], files[1] if len(files) == 2 else None, kind)
+        digests = [digest_at(source, stamp) for source, stamp in stamps]
+        unchanged(stamps)
+    source, energies, listed, entries, curve_endpoints, orbital_conflicts = parsed
+    list_digest = digests[1] if len(digests) == 2 else None
+    return path, source, energies, listed, entries, list_digest, digests[0], curve_endpoints, orbital_conflicts
+
+
+def _parse_lobster_population(path: Path, companion: Path | None, kind):
     from collections import defaultdict
 
     from pymatgen.io.lobster import Cohpcar, Icohplist
 
-    path = (workdir / (kind.upper() + "CAR.lobster")).resolve()
-    if not path.is_relative_to(workdir) or not path.is_file() or path.stat().st_size > 32_000_000:
-        raise ValueError("bounded_cohpcar_required_under_workdir")
+    with path.open() as stream:
+        title = stream.readline()
+        family = re.search(r"\bp?(COHP|COOP|COBI)\s+file\s+generated\s+by\s+LOBSTER\b", title, re.I)
+        if family and family[1].lower() != kind:
+            raise ValueError("lobster_population_kind_mismatch")
+        parameters = stream.readline().split()
+        try:
+            curves, spins, points = map(int, parameters[:3])
+        except ValueError as exc:
+            raise ValueError("invalid_lobster_curve_header") from exc
+        if (
+            len(parameters) < 6
+            or not 1 <= curves <= MAX_LOBSTER_BYTES // 4
+            or spins not in (1, 2)
+            or not 1 <= points <= 10_000
+            or not stream.readline()
+        ):
+            raise ValueError("invalid_lobster_curve_header")
+        headers = list(islice(stream, curves - 1))
+        if len(headers) != curves - 1 or len(stream.readline().split()) != 1 + 2 * curves * spins:
+            raise ValueError("invalid_lobster_curve_columns")
     source = Cohpcar(filename=str(path), are_coops=kind == "coop")
     if not math.isfinite(source.efermi):
         raise ValueError("invalid_lobster_fermi")
-    with path.open() as stream:
-        next(stream)
-        count = int(next(stream).split()[0]) - 1
-        next(stream)
-        headers = [next(stream) for _ in range(count)]
     orbital_count = sum("[" in h for h in headers)
     if orbital_count != sum(len(v) for v in (source.orb_res_cohp or {}).values()):
         raise ValueError("duplicate_or_unsupported_orbital_projection")
@@ -1933,25 +2045,20 @@ def read_lobster_population(workdir: Path, kind):
         elif n and str(n) in curve_endpoints and (not match or match.groups() != curve_endpoints[str(n)]):
             orbital_conflicts.add(str(n))
     energies = source.energies.tolist()
-    if not 0 < len(energies) <= 10_000 or not all(map(math.isfinite, energies)):
+    if len(energies) != points:
+        raise ValueError("lobster_curve_point_count_mismatch")
+    if not all(map(math.isfinite, energies)):
         raise ValueError("cohp_energy_grid_invalid")
-    companion = (workdir / ("I" + kind.upper() + "LIST.lobster")).resolve()
     listed = None
     entries = defaultdict(list)
-    list_digest = None
-    if companion.is_relative_to(workdir) and companion.is_file() and companion.stat().st_size <= 32_000_000:
+    if companion is not None:
         listed = Icohplist(filename=str(companion), are_coops=kind == "coop").icohplist
-        digest = hashlib.sha256()
-        with companion.open("rb") as stream:
+        with companion.open() as stream:
             for line in stream:
-                digest.update(line)
-                fields = line.decode().split()
+                fields = line.split()
                 if len(fields) > 1 and "_" not in fields[1]:
                     entries[fields[0]].append(fields)
-        list_digest = digest.hexdigest()
-    with path.open("rb") as stream:
-        curve_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return path, source, energies, listed, entries, list_digest, curve_digest, curve_endpoints, orbital_conflicts
+    return source, energies, listed, entries, curve_endpoints, orbital_conflicts
 
 
 def parse_lobster_cohp(workdir: Path, label: str, kind="cohp", *, population=None) -> JsonDict:
@@ -2001,13 +2108,17 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp", *, population=Non
             raise ValueError("integrated_curve_invalid")
         if len(minus_cohp) != len(energies) or not all(map(math.isfinite, minus_cohp)):
             raise ValueError("cohp_curve_invalid")
-        channels["up" if int(spin) == 1 else "down"] = {
+        listed = entry["icohp"][spin] if record else None
+        channel = {
             "integrated_raw": integrated,
             "raw": values.tolist(),
-            "list_value_raw": entry["icohp"][spin] if record else None,
+            "list_value_raw": listed,
             "bonding": [max(0.0, value) for value in minus_cohp],
             "antibonding": [min(0.0, value) for value in minus_cohp],
         }
+        if listed is not None and not math.isfinite(listed):
+            channel.update(list_value_raw=None, list_issue="nonfinite_bond_list_integral")
+        channels["up" if int(spin) == 1 else "down"] = channel
     return {
         "status": "parsed",
         "source": str(path),
