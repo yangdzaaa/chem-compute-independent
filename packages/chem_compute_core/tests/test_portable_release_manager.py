@@ -157,6 +157,30 @@ def test_guarded_manager_reports_corrupt_path_and_release_id(tmp_path):
     assert not mismatch["installed_integrity_verified"] and mismatch["repair_hint"]
 
 
+def test_manager_pins_manifest_revision_on_start_and_rollback(tmp_path):
+    from tools import codex_install
+    from tools.mcp import install_portable_mcp, manage_portable_mcp
+
+    first = install_portable_mcp.install(tmp_path / "first")
+    second = install_portable_mcp.install(tmp_path / "second")
+    manager = tmp_path / "manager"
+    python = Path(sys.executable)
+    manage_portable_mcp.activate(manager, first, python)
+    manifest = first / "install-manifest.json"
+    original = manifest.read_bytes()
+    changed = json.loads(original)
+    changed["source_tree_dirty"] = not changed["source_tree_dirty"]
+    manifest.write_text(json.dumps(changed), encoding="utf-8")
+    assert codex_install.verify_install(first)["status"] == "verified"
+    verified = codex_install.verify_install(manager)
+    assert verified["error_code"] == "manager_release_manifest_mismatch"
+    manage_portable_mcp.activate(manager, second, python)
+    with pytest.raises(ValueError, match="rollback_release_identity_mismatch"):
+        manage_portable_mcp.rollback(manager)
+    manifest.write_bytes(original)
+    assert manage_portable_mcp.rollback(manager)["current"]["release"] == str(first)
+
+
 def test_manager_cli_returns_json_for_missing_release_without_traceback(tmp_path):
     missing = tmp_path / "private-name" / "absent-release"
     result = _manager_cli("diagnose", "--release", str(missing))

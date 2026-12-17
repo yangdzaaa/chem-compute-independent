@@ -199,12 +199,17 @@ python tools/codex_install.py verify --install-root "/absolute/path/to/旧安装
 安装器从旧清单复制并核验回滚发行，再验证新发行。最后原子替换旧路径的 `launch.py` 为转接入口。
 已在运行的进程继续从原目录加载旧模块，因而原目录及其程序文件须保留。
 迁移期间刚启动的客户端若收到完整性或发行不一致错误，等迁移完成后重连。
-转接前中断时原入口仍在。可保留回执指出的候选目录，再选两处新的空闲目录重试。
+转接前中断时原入口仍在。若发行目录中已有 `.migration-ready.json`，可以使用原命令重试。
+安装器会重新核验两份发行，并确认原启动器、原清单及 manager 指针仍与准备记录一致，再发布转接入口。
+若中断发生在准备记录写入前，保留回执指出的候选目录，另选两处尚不存在的仓外目录重试。
+若记录已损坏或绑定已改变，先核对当前生效路径和保留的发行，再决定要继续的绑定。
 转接后使用 manager 的 `activate` 和 `rollback`。普通 `--overwrite` 会拒绝 manager、转接路径及已启用过的发行目录。
 
 `verify` 的 `binding_layout` 标明检查的是直接发行、manager 还是已注册的转接入口。
 新发行的 `launcher.release_root` 给出实际核验的目录，`release_id` 和 `runtime_sha256` 可用于跟踪当前版本。
-外部解释器生成的标准 `__pycache__` 若有已登记源码，安装器保留缓存但启动时只编译已核验的源码。
+外部解释器生成的标准 `__pycache__` 若有已登记源码，安装器保留缓存。已登记的 Python 模块每次首次导入时，
+启动器重新核对将要编译的源码字节。若运行期间源码发生变化，导入会报告
+`installed_source_changed_since_verification` 和受影响路径。恢复已核验的发行后重新连接。
 孤立字节码、链接、额外模块和同长度修改仍会被拒绝。
 新版 manager 的 `.activation.lock` 可留存，切换进程退出即释放锁。如果见到旧版 `.activation-lock` 目录，
 先确认旧版切换已结束，再将旧锁目录移到保留位置。
@@ -224,7 +229,10 @@ python /absolute/path/release/manage.py activate --manager-root /absolute/path/m
 ```
 
 诊断核对启动器及其发行标识，并由启动器在新进程校验完整文件清单及运行依赖。
-启用时记录当前与上一发行的路径和解释器，并以独占锁保护原子指针切换。重复启用同一发行保留回滚目标。
+启用时记录当前与上一发行的路径、解释器和可用的清单 SHA-256，并以独占锁保护原子指针切换。
+重复启用同一发行保留回滚目标。若启动报 `manager_release_manifest_mismatch`，或回滚报
+`rollback_release_identity_mismatch`，用 `verify` 核对生效入口，再对照原发行的清单和回执。
+可恢复与原绑定相符的发行，或将完整的可信发行安装到独立路径并启用。
 下一次启动才使用新副本，已经运行的客户端继续从各自的发行目录加载。回滚会重新验证上一副本：
 
 `diagnose`、`activate`、`rollback` 的运行错误在 stdout 返回 JSON，字段包括稳定的

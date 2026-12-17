@@ -482,6 +482,11 @@ def verify_install(install_root: Path) -> dict[str, Any]:
         payload["repair_hint"] = (
             "核对当前入口与发行目录。升级完成后在新进程验证。若发行标识不同请从可信源重新安装。"
         )
+    if payload["error_code"] == "manager_release_manifest_mismatch":
+        payload["repair_hint"] = (
+            "当前发行清单与 manager 绑定的 SHA-256 不符。可以恢复已核验的原发行。"
+            "也可将可信发行安装到独立目录后启用。"
+        )
     if launcher is not None:
         payload["launcher"] = launcher
         if launcher.get("affected_file"):

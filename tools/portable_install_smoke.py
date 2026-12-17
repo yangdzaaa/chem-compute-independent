@@ -564,9 +564,14 @@ async def smoke(base: Path):
         async with stdio_client(registered) as current_streams, ClientSession(*current_streams) as current:
             assert (await current.initialize()).serverInfo.version == init.serverInfo.version
             assert init.serverInfo.version != old_version
+        new_origin = parity.probe_new_process(standalone)
+        assert new_origin == installed_origin == parity.probe_new_process(migration_manager)
         await asyncio.to_thread(manager.rollback, migration_manager)
         async with stdio_client(registered) as rolled_streams, ClientSession(*rolled_streams) as rolled:
             assert (await rolled.initialize()).serverInfo.version == old_version
+        rolled_origin = parity.probe_new_process(standalone)
+        assert rolled_origin["status"] == "ok" and rolled_origin["server_version"] == old_version
+        assert rolled_origin == parity.probe_new_process(migration_manager)
     migrated_verify = codex_install.verify_install(standalone)
     assert migrated_verify["binding_layout"] == "registered_manager"
     assert migrated_verify["status"] == "verified"
@@ -615,6 +620,7 @@ async def smoke(base: Path):
         "files_verification": files_receipt,
         "migrated_verify": migrated_verify,
         "load_origin": installed_origin,
+        "registered_load_origin": {"current": new_origin, "rollback": rolled_origin},
         "tasks_result": outcome,
         "installed_cli": cli_result,
         "diagnosis": manager.diagnose(moved, Path(sys.executable)),
