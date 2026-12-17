@@ -137,9 +137,12 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             assert set(description["properties"]["request"]["discriminator"]["mapping"]) == {
                 "ingest",
                 "inspect",
+                "inspect_engine_run",
                 "frame",
                 "analyze",
                 "bias_evidence",
+                "integrate_blue_moon",
+                "ipi_centroid",
                 "vibrations",
                 "displacement",
                 "export_window",

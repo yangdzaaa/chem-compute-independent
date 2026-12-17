@@ -18,6 +18,7 @@ from .aimd_models import (
     BiasOptions,
     DisplacementOptions,
     SamplingOptions,
+    SamplingWindow,
     Segment,
     SelectionOptions,
     TrajectorySourceError,
@@ -39,6 +40,45 @@ class Request(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
 
     store_path: PathText = Field(description="Project-local AIMD SQLite cache path.")
+
+
+class RingPolymerOptions(SamplingWindow):
+    first_saved_step: int = Field(ge=0, le=2**63 - 1)
+    first_time_fs: float = Field(ge=0)
+    timestep_fs: float = Field(gt=0)
+    save_stride: int = Field(default=1, ge=1)
+    pbc: tuple[bool, bool, bool] = (True, True, True)
+    max_link_distance_angstrom: float | None = Field(
+        default=None,
+        gt=0,
+        description="Use minimum-image bead links under this bound. Omit for already unwrapped beads.",
+    )
+    max_frames: int = Field(default=512, ge=1, le=4096)
+    max_export_bytes: int | None = Field(default=None, ge=1)
+
+
+class RingPolymer(BaseModel):
+    model_config = Request.model_config
+
+    operation: Literal["ipi_centroid"]
+    bead_paths: list[PathText] = Field(min_length=2, max_length=64)
+    options: RingPolymerOptions
+    destination: PathText | None = None
+
+
+class EngineRunInspection(BaseModel):
+    model_config = Request.model_config
+
+    operation: Literal["inspect_engine_run"]
+    engine: Literal["cp2k", "qe"]
+    input_path: PathText
+    output_path: PathText | None = None
+    artifacts: dict[PathText, PathText] = Field(
+        default_factory=dict,
+        max_length=32,
+        description="Map literal input file references to staged project-local copies.",
+    )
+    expected_version: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class Ingest(Request):
@@ -96,6 +136,19 @@ class BiasEvidence(Request):
     observation_sha256: Digest
     options: BiasOptions
     detail: WireDetail = "summary"
+
+
+class BlueMoonWindow(Request):
+    observation_path: PathText
+    observation_sha256: Digest
+    options: BiasOptions
+
+
+class BlueMoonIntegration(BaseModel):
+    model_config = Request.model_config
+
+    operation: Literal["integrate_blue_moon"]
+    windows: list[BlueMoonWindow] = Field(min_length=2, max_length=32)
 
 
 class EvidenceRequest(Request):
@@ -292,10 +345,13 @@ class Bind(Request):
 REQUEST = TypeAdapter(
     Annotated[
         Ingest
+        | EngineRunInspection
         | Inspect
         | Frame
         | Analyze
         | BiasEvidence
+        | BlueMoonIntegration
+        | RingPolymer
         | Vibrations
         | Displacement
         | ExportWindow
@@ -762,12 +818,15 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
         operation = REQUEST.validate_python(arguments["request"])
         writes = (
             isinstance(operation, (Ingest, ExportWindow))
-            or (isinstance(operation, (Select, Bind)) and operation.destination is not None)
+            or (isinstance(operation, (Select, Bind, RingPolymer)) and operation.destination is not None)
             or (isinstance(operation, Select) and operation.cache_selection)
         )
         if writes != (arguments.get("execute") is True):
             raise ValueError("write_operations_require_execute_true_and_reads_require_false")
-        store = paths.store(operation.store_path, create=isinstance(operation, Ingest))
+        store = (
+            None if isinstance(operation, (RingPolymer, BlueMoonIntegration, EngineRunInspection))
+            else paths.store(operation.store_path, create=isinstance(operation, Ingest))
+        )
         result = _execute(operation, paths, store)
         if isinstance(operation, EvidenceRequest) and (
             not isinstance(operation, Select) or operation.event_page is not None
@@ -807,7 +866,7 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
             operation=operation.operation,
             access="write" if writes else "read_only",
             project_root=str(paths.root),
-            store_path=str(store),
+            **({"store_path": str(store)} if store is not None else {}),
             files_written=False,
         )
         response.update(result)
@@ -837,6 +896,34 @@ def aimd_request(arguments: dict, paths: ProjectPaths) -> dict:
 
 
 def _execute(operation, paths, store):
+    if isinstance(operation, EngineRunInspection):
+        from .aimd_engine_run import inspect_engine_run
+
+        return inspect_engine_run(
+            operation.engine,
+            paths.file(operation.input_path),
+            paths.file(operation.output_path) if operation.output_path is not None else None,
+            {name: paths.file(path) for name, path in operation.artifacts.items()},
+            operation.expected_version,
+        )
+
+    if isinstance(operation, RingPolymer):
+        from .aimd_ipi import centroid_trajectory
+
+        beads = [paths.file(path) for path in operation.bead_paths]
+        if len(set(beads)) != len(beads):
+            raise ValueError("i-PI beads require distinct files")
+        return centroid_trajectory(beads, operation.options, paths.destination(operation.destination))
+
+    if isinstance(operation, BlueMoonIntegration):
+        from .aimd_bias_evidence import integrate_blue_moon
+
+        windows = [
+            (paths.store(item.store_path), paths.file(item.observation_path), item.observation_sha256, item.options)
+            for item in operation.windows
+        ]
+        return integrate_blue_moon(windows, check_source=paths.file)
+
     from .aimd_sampling import analyze_aimd_trajectory
     from .aimd_sampling_export import (
         aimd_dft_label_from_store,

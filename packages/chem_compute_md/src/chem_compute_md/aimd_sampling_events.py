@@ -28,8 +28,7 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
     if max(event.atoms) >= len(symbols):
         raise ValueError("event atom index is outside the trajectory")
     inside = None
-    previous_step = previous_time = None
-    last_row = None
+    last_side = None
     entry = None
     pending_count = 0
     events = []
@@ -43,8 +42,7 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
         )
         if row["gap_before"] or unavailable:
             inside = None
-            previous_step = previous_time = None
-            last_row = None
+            last_side = None
             entry = None
             pending_count = 0
             block += 1
@@ -58,18 +56,16 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
             if distance >= event.leave_angstrom
             else None
         )
-        if inside is None:
-            inside = state
-        elif state is None or state == inside:
+        source = _event_source(row)
+        if state is None or inside is None or state == inside:
             entry = None
             pending_count = 0
+            if state is not None:
+                inside = state
+                last_side = source
         else:
-            source = _event_source(row)
-            if entry is None:
-                entry = source
-                before_step, before_time = previous_step, previous_time
+            entry = entry or source
             pending_count += 1
-            previous_step, previous_time = row["step"], time
             if (
                 pending_count < event.persistence_frames
                 or time - entry["time_fs"] < event.persistence_fs
@@ -82,13 +78,13 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
                     dict(
                         step=row["step"],
                         time_fs=time,
-                        previous_step=before_step,
-                        previous_time_fs=before_time,
+                        previous_step=last_side["step"],
+                        previous_time_fs=last_side["time_fs"],
                         direction=direction,
                         block=block,
                         atom_indices=list(event.atoms),
                         atom_symbols=[symbols[i] for i in event.atoms],
-                        before_source=_event_source(last_row),
+                        before_source=last_side,
                         entry_source=entry,
                         confirmation_source=source,
                         persistence_frames=pending_count,
@@ -101,8 +97,7 @@ def collect_pair_events(rows, event, symbols, pbc, converged_only):
                     raise ValueError("pair event window exceeds 4096 crossings; narrow the window")
             entry = None
             pending_count = 0
-        previous_step, previous_time = row["step"], time
-        last_row = row
+            last_side = source
     return events
 
 
