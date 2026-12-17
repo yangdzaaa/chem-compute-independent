@@ -1,9 +1,4 @@
-"""Local kMC backend probes and provenance receipts.
-
-The probe reports installation and version evidence only.  The in-tree solver
-remains the executable implementation until a backend-specific adapter is
-explicitly added.
-"""
+"""Local kMC backend probes and provenance receipts."""
 
 from __future__ import annotations
 
@@ -12,6 +7,7 @@ import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 from contextlib import suppress
 from pathlib import Path
 
@@ -19,6 +15,7 @@ from .lattice_kmc_model import digest
 
 BACKEND_PROBE_VERSION = "chem.compute.lattice-kmc-backend-probe.v1"
 INPUT_RECEIPT_VERSION = "chem.compute.lattice-kmc-input-receipt.v1"
+NATIVE_BACKENDS = ("kmos", "kmcos")
 
 _BACKENDS = (
     {
@@ -97,7 +94,30 @@ def _command_version(path: str) -> tuple[str | None, str | None]:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, type(exc).__name__
     text = (result.stdout or result.stderr or "").strip().splitlines()
+    if result.returncode:
+        return None, f"version_command_exit_{result.returncode}"
     return (text[0][:200] if text else None), None
+
+
+def _interpreter(backend, command):
+    if not command:
+        return None
+    launcher = Path(command).absolute()
+    for candidate in (
+        launcher.parent / "python",
+        launcher.resolve().parent / "python",
+        launcher.parent.parent / "tools" / backend / "bin" / "python",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    if importlib.util.find_spec(backend):
+        return sys.executable
+    return None
+
+
+def native_runtime(backend):
+    command = _candidate_command(backend, dict(os.environ))
+    return command, _interpreter(backend, command)
 
 
 def probe_backends(*, environ: dict[str, str] | None = None) -> dict:
@@ -122,6 +142,8 @@ def probe_backends(*, environ: dict[str, str] | None = None) -> dict:
                 command_version, probe_error = _command_version(command_path)
                 break
         available = specification["id"] == "internal" or importable or command_path is not None
+        backend = specification["id"]
+        native = backend in NATIVE_BACKENDS
         rows.append(
             {
                 "id": specification["id"],
@@ -133,7 +155,13 @@ def probe_backends(*, environ: dict[str, str] | None = None) -> dict:
                 "command_version": command_version,
                 "probe_error": probe_error,
                 "capabilities": list(specification["capabilities"]),
-                "adapter": "in_tree" if specification["id"] == "internal" else "probe_only",
+                "adapter": (
+                    "in_tree" if backend == "internal" else
+                    "finite_cell" if native else "probe_only"
+                ),
+                "local_launcher_and_interpreter_visible": (
+                    bool(_interpreter(backend, command_path)) if native else None
+                ),
                 "qualification": "probe_only",
             }
         )
@@ -142,16 +170,17 @@ def probe_backends(*, environ: dict[str, str] | None = None) -> dict:
         "host": os.uname().sysname if hasattr(os, "uname") else None,
         "backends": rows,
         "available": [row["id"] for row in rows if row["status"] == "available"],
-        "native_execution_supported": [],
+        "native_execution_supported": list(NATIVE_BACKENDS),
         "caveats": [
-            "External backends are detected only. No external engine is executed by this probe.",
-            "The in-tree solver is the only adapter used by lattice_kmc_run.",
+            "The probe does not execute a model or verify the compiler and runtime.",
+            "Kmos and kmcos finite-cell runs require an explicit backend selection.",
         ],
     }
 
 
 def input_receipt(
-    document: dict, options: dict, *, backend_capabilities: dict | None = None
+    document: dict, options: dict, *, backend_capabilities: dict | None = None,
+    solver: str = "direct-ssa.binary-sum-tree.v1",
 ) -> dict:
     """Build a compact, serialisable identity receipt for kMC/MKM/DFT handoff."""
 
@@ -188,7 +217,7 @@ def input_receipt(
         "contract_version": INPUT_RECEIPT_VERSION,
         "model_input_sha256": model_digest,
         "document_contract_version": document.get("contract_version"),
-        "solver": "direct-ssa.binary-sum-tree.v1",
+        "solver": solver,
         "requested_backend": options.get("backend", "internal"),
         "options_sha256": digest(options),
         "network_input_sha256": digest(network["document"]) if network else None,
@@ -197,4 +226,8 @@ def input_receipt(
         "rate_sources": rate_sources,
         "backend_capabilities_sha256": capability_digest,
     }
+    if network and network.get("potential_response") is not None:
+        potential = network["potential_response"]
+        payload["potential_response_sha256"] = digest(potential)
+        payload["potential_energy_point_sources"] = [point["evidence"] for point in potential["points"]]
     return {**payload, "receipt_sha256": digest(payload)}

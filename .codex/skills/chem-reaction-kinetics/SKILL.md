@@ -9,7 +9,7 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly with `{"task":{"task_family":"microkinetics","schema":"lattice_kmc"}}` for the current model and option definitions. The example below uses synthetic reversible adsorption on four independent sites. Its gate applies only to this fixture. Use the actual upstream gate and sourced rates for research.
 
-The returned schema includes `backend_capabilities`. It probes local `kmos`, `kmcos`, Zacros and KMCLib installation and version evidence without executing an external engine. `status="available"` is installation evidence, while `adapter="probe_only"` and `qualification="probe_only"` mean the Chem Compute in-tree solver remains the executable route. `backend_probe=true` adds the same capability snapshot to the run and emits `input_receipt` with the document, options, network, source and evidence-kind digests. Preserve this receipt when handing MKM, DFT or MLP rates into a spatial run.
+The returned schema includes `backend_capabilities` with local installation and version evidence for kmos, kmcos, Zacros and KMCLib. `adapter="finite_cell"` identifies the opt-in kmos and kmcos cross-check. `adapter="probe_only"` identifies Zacros and KMCLib. `backend_probe=true` adds the same capability snapshot to a run. Every run emits `input_receipt` with the document, options, network, source and evidence-kind digests. Preserve this receipt when handing MKM, DFT or MLP rates into a spatial run.
 
 For a normal in-tree run with capability evidence, add `backend_probe: true` to the existing `options` object. The receipt is returned for every run, including compact and partial responses.
 
@@ -38,6 +38,76 @@ For a normal in-tree run with capability evidence, add `backend_probe: true` to 
 Expect `partial` after one event per replica. Withhold dependent predictions. Copy `required_followups[0].checkpoint` into `task.handoff.checkpoint`, keep the document and seeds unchanged and use `options.event_budget=1000` for the next call on this fixture. On `BLOCK`, inspect `caveats` and recover the matching document and checkpoint. Incompatible versions require a fresh run from the original inputs within the authorized budget. Never edit a digest or version to resume.
 
 After `ok`, check `windows.production.event_exposure`. The example observes adsorption in both replicas after continuation. For a tracked rule, `window_event_probability` estimates the probability of at least one forward or reverse event during the same physical window under the declared initialization. The 95% Clopper–Pearson interval uses independent replicas, including replicas with zero events. With positive exposure and zero hits, report the upper bound. When all replicas have zero exposure, the interval is withheld and the row reports `no_exposure`. The probability interval applies to the window and its preparation. Use `mean_integrated_propensity_events_per_replica` to inspect kinetic exposure and `absorbed_at_window_start_count` to identify replicas already in an absorbing state. Scientific qualification remains `not_evaluated`.
+
+Set `options.backend` to `kmos` or `kmcos` for a bounded local cross-check. Set `CHEM_COMPUTE_EVIDENCE_ROOT` to an existing absolute directory outside the checkout before starting MCP. The adapter exports the compiled sites and directional events into one finite cell and uses the engine's `local_smart` Fortran clock and sampler. Occupancy-dependent rates expand into separate guarded processes. The native clock, event counters and final occupations are read back and checked. The analytical comparison still needs an independent topology and rate check because the adapters share Chem Compute's event compiler. Limits are 16 sites, 32 states, 256 native processes, 8 replicas, and a cumulative budget of 20,000 events per replica. See the [kmos documentation](https://kmos.readthedocs.io/) and [kmcos documentation](https://kmcos.readthedocs.io/).
+
+```json mcp=chem_compute_campaign_plan_followups case=spatial_native
+{
+  "task": {
+    "task_id": "native-reversible-pair", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "lattice_kmc",
+      "document": {
+        "lattice": {"mode":"periodic","source":"synthetic alternating two-cell ring","shape":[2],"periodic":[true],
+          "basis":[{"id":"a","site_type":"top","initial":"*"},{"id":"b","site_type":"bridge","initial":"*"}],
+          "bonds":[{"basis":["a","b"],"offset":[1],"directed":true}]},
+        "site_types":{"top":["*","C"],"bridge":["*","C"]},
+        "rules":[
+          {"id":"ads_top","roles":[{"site_type":"top","before":"*","after":"C"}],
+           "rate":{"mode":"supplied","forward_s_inv":2,"reverse_s_inv":1,"unit":"s^-1","source":"analytic","evidence_kind":"synthetic","reservoir_change":{"C(g)":-1}},
+           "local_balance":{"delta_omega_ev":-0.017919240763804,"source":"analytic"}},
+          {"id":"ads_bridge","roles":[{"site_type":"bridge","before":"*","after":"C"}],
+           "rate":{"mode":"supplied","forward_s_inv":1,"reverse_s_inv":1,"unit":"s^-1","source":"analytic","evidence_kind":"synthetic","reservoir_change":{"C(g)":-1}},
+           "local_balance":{"delta_omega_ev":0,"source":"analytic"}},
+          {"id":"hop","orientation":"along","edge_kind":"nearest",
+           "roles":[{"site_type":"top","before":"C","after":"*"},{"site_type":"bridge","before":"*","after":"C"}],
+           "rate":{"mode":"supplied","forward_s_inv":0.9,"reverse_s_inv":1.8,"unit":"s^-1","source":"analytic","evidence_kind":"synthetic"},
+           "local_balance":{"delta_omega_ev":0.017919240763804,"source":"analytic"}}
+        ],
+        "thermodynamics":{"temperature_k":300,"reference_state":"synthetic","source":"analytic",
+          "pair_energies":[{"edge_kind":"nearest","endpoints":[{"site_type":"top","state":"C"},{"site_type":"bridge","state":"C"}],"energy_ev":0.025851999786436}],
+          "equilibrium_state_grand_energies_ev":{"top":{"*":0,"C":-0.017919240763804},"bridge":{"*":0,"C":0}}},
+        "chemistry":{"source":"synthetic carbon inventory","surface":{"*":{"formula":"","charge":0},"C":{"formula":"C","charge":0}},"reservoirs":{"C(g)":{"formula":"C","charge":0}}},
+        "seeds":[17,39,61,83],"equilibration_s":20,"end_time_s":200,"production_blocks":4
+      },
+      "options":{"backend":"kmos","event_budget":6000,"stop_time_s":0.2,"include_checkpoint":true}
+    }
+  }
+}
+```
+
+Expect a partial native receipt. Remove `stop_time_s` and supply the returned checkpoint using the same backend, version, document and seeds. This reconstructs the event prefix in a fresh process and verifies its digest before using the new segment. A corrupted or mismatching prefix is blocked. The earlier event count plus the next event budget must fit the cumulative limit. After a complete run compare time-weighted coverage, directed pairs and fluxes in physical seconds, using independent-replica or time-block errors. A finite-cell comparison supplies numerical cross-check evidence. Scientific qualification remains `not_evaluated`. If the executable, interpreter or build toolchain is unavailable, inspect the blocker and retry after repair, or start a fresh run with `backend="internal"`. Use the internal backend for finite-size and rate-sample studies, exposure, competing first-passage diagnostics and larger cells.
+
+For rates at a fixed potential, use `document.network.potential_response` with the unshifted reference MKM, matched surface-state and transition-state grand energies in eV, the potential scale, and evidence per grid point. The same interpolation as the open MKM yields both directional standard-state rates. Spatial mapping then applies activities and the assignment factor once. If you declare `local_balance`, supply the grand-energy change at the **run** potential and reservoir activities. Pair-energy parameters still need their own evidence at those conditions. A target outside the supplied bracket, a reference mismatch or a request for verified constant-potential evidence blocks the run.
+
+```json mcp=chem_compute_campaign_plan_followups case=spatial_fixed_potential
+{
+  "task":{"task_id":"potential-check","task_family":"microkinetics","gate_status":"PASS","handoff":{
+    "model":"lattice_kmc",
+    "document":{
+      "lattice":{"mode":"periodic","source":"synthetic independent sites","shape":[4],"periodic":[true],"basis":[{"id":"a","site_type":"A","initial":"*"}]},
+      "site_types":{"A":["*","C"]},
+      "rules":[{"id":"adsorb","roles":[{"site_type":"A","before":"*","after":"C"}],
+        "rate":{"mode":"open_network","ts":"ads","factor_per_assignment":1,"mapping_source":"one independent site"}}],
+      "network":{"source":"synthetic reference MKM","evidence_kind":"synthetic","site_type_pools":{"A":"A"},
+        "document":{"model":"open","pools":{"A":1},"initial":{"*":1,"C":0},"time_s":12,"residual_tolerance_s_inv":0.000001,
+          "species":{
+            "*":{"formula":"","charge":0,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+            "C":{"formula":"C","charge":0,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+            "C(g)":{"formula":"C","charge":0,"sites":{},"g_ev":0,"activity":0.35,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"}},
+          "steps":[{"ts":"ads","reactants":{"C(g)":1,"*":1},"products":{"C":1},"forward_barrier_ev":0.76,"imaginary_modes":1,"connectivity_evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"}]},
+        "potential_response":{"model":"linear_grand_free_energy_interpolation","potential_scale":"synthetic scale","potential_v":0.1,"reference_potential_v":0,
+          "temperature_k":300,"method_profile":"analytic","reference_state":"1bar","points":[
+            {"potential_v":0,"surface_ev":{"*":0,"C":0},"transition_ev":{"ads":0.76},"evidence":"synthetic reference"},
+            {"potential_v":0.2,"surface_ev":{"*":0,"C":-0.06},"transition_ev":{"ads":0.72},"evidence":"synthetic shifted"}]}},
+      "seeds":[1,3],"equilibration_s":2,"end_time_s":12
+    },
+    "options":{"event_budget":1000,"include_checkpoint":true}
+  }}
+}
+```
+
+Inspect `rates[].provenance.potential_response` for the bracket and evaluated network digest, and `input_receipt.potential_energy_point_sources` for the grid sources. This fixture interpolates forward and reverse barriers to 0.74 and 0.77 eV before the forward adsorption activity of 0.35 is applied. If the grid changes, start from fresh initialization and keep the earlier checkpoint with its original input.
 
 For tracked rules, `first_passage.checkpoints` reports the empirical chance of a first event by each quarter of a complete physical window. The exact intervals are pointwise and apply across independent replicas. `median_wait_s` is available when half the full ensemble hit. Use `options.detail="replicas"` to see the first wait in seconds from each window or block start, elapsed observation for right-censored replicas and absorption before a hit. A budget-truncated window has incomplete observations and withholds the ensemble probability. Resume with the v4 checkpoint to continue the same first-event history.
 

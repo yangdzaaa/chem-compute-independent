@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 from ase.formula import Formula
 from pydantic import Field
 
+from .kinetic_conditions import PotentialResponse, potential_response
 from .kinetic_handoff import Input, Name
 from .open_kinetics import OpenNetwork, _compile
 
@@ -142,6 +143,9 @@ class NetworkBinding(Input):
     source: Name
     evidence_kind: Literal["synthetic", "replay", "supplied"]
     site_type_pools: dict[Name, Name] = Field(min_length=1)
+    potential_response: PotentialResponse | None = Field(
+        default=None, description="Grand-energy grid on the unshifted open network."
+    )
 
 
 class Composition(Input):
@@ -324,6 +328,7 @@ def _fold_activity(base, factor, stoichiometry, activities, step):
 def _rates(model: Model) -> list[Rate]:
     binding = model.network
     activities, upstream = {}, {}
+    potential_context = None
     if binding is not None:
         if any(step.coverage_barrier is not None for step in binding.document.steps):
             raise ValueError("coverage_dependent_barrier_requires_explicit_spatial_interactions")
@@ -339,7 +344,22 @@ def _rates(model: Model) -> list[Rate]:
                     raise ValueError(
                         f"network_state_requires_one_slot_in_mapped_pool:{site_type}:{state}"
                     )
-        _, activities, _, _, rows = _compile(binding.document)
+        network = binding.document
+        if binding.potential_response is not None:
+            grid = binding.potential_response.model_dump(mode="json")
+            request, evidence = potential_response(
+                {**network.model_dump(mode="json"), "potential_response": grid}
+            )
+            network = OpenNetwork.model_validate(request)
+            potential_context = {
+                "input_sha256": digest(grid),
+                "evaluated_network_sha256": digest(network.model_dump(mode="json")),
+                "model": evidence["model"], "potential_v": evidence["potential_v"],
+                "potential_scale": evidence["potential_scale"],
+                "interpolation_bracket_v": evidence["interpolation_bracket_v"],
+                "constant_potential_verified": evidence["constant_potential_verified"],
+            }
+        _, activities, _, _, rows = _compile(network)
         upstream = {row["ts"]: row for row in rows}
     elif any(isinstance(rule.rate, NetworkRate) for rule in model.rules):
         raise ValueError("open_network_document_required")
@@ -390,6 +410,8 @@ def _rates(model: Model) -> list[Rate]:
                 if n in activities
             },
         }
+        if potential_context is not None:
+            provenance["potential_response"] = potential_context
         rates.append(Rate(kf, kr, change, provenance))
     if (
         upstream

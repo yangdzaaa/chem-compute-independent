@@ -74,7 +74,10 @@ def test_backend_probe_and_input_receipt_are_local_and_serializable():
         "zacros",
         "kmclib",
     }
-    assert capabilities["native_execution_supported"] == []
+    assert capabilities["native_execution_supported"] == ["kmos", "kmcos"]
+    by_backend = {row["id"]: row for row in capabilities["backends"]}
+    assert by_backend["kmos"]["adapter"] == "finite_cell"
+    assert by_backend["zacros"]["adapter"] == "probe_only"
     document = model()
     options = {"event_budget": 4, "detail": "summary", "backend_probe": True}
     receipt = input_receipt(document, options, backend_capabilities=capabilities)

@@ -34,6 +34,7 @@ from .lattice_kmc_model import (
     compile_model,
     digest,
 )
+from .lattice_kmc_native import NATIVE_CONTRACT, NativeCheckpoint, run_native_lattice
 from .lattice_kmc_observables import (
     Layout,
     Residence,
@@ -72,6 +73,10 @@ class Options(Input):
     diagnostics: Diagnostics | None = None
     rate_study: RateStudy | None = None
     backend_probe: bool = False
+    backend: Literal["internal", "kmos", "kmcos"] = Field(
+        default="internal",
+        description="Native kmos/kmcos cross-checks are limited to small finite cells.",
+    )
 
 
 class ReplicaCheckpoint(Input):
@@ -106,7 +111,9 @@ def lattice_kmc_schema() -> dict:
         "checkpoint": Checkpoint.model_json_schema(),
         "size_checkpoint": SizeCheckpoint.model_json_schema(),
         "rate_study_checkpoint": RateStudyCheckpoint.model_json_schema(),
+        "native_checkpoint": NativeCheckpoint.model_json_schema(),
         "result_contract_version": RESULT_VERSION,
+        "native_result_contract_version": NATIVE_CONTRACT,
         "backend_capabilities": probe_backends(),
     }
 
@@ -520,6 +527,8 @@ def run_lattice_kmc(document: dict, *, options: dict, checkpoint: dict | None = 
     controls = Options.model_validate(options)
     if controls.row_offset and controls.detail != "compact":
         raise ValueError("lattice_row_offset_requires_compact_detail")
+    if controls.backend != "internal":
+        return run_native_lattice(model, controls, checkpoint)
     if controls.rate_study is not None:
         return run_rate_study(model, controls, checkpoint, _run_single)
     if controls.size_study is not None:
