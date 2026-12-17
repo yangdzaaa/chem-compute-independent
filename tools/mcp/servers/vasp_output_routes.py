@@ -761,6 +761,15 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import find_frequency_outcar, observe_frequency_outcar
 
     workdir = Path(arguments["workdir"]).resolve()
+    if spec := arguments.get("native_force_series"):
+        from chem_compute_vasp.modeling.phonon_native import solve_collected_phonons
+
+        if arguments.keys() - {"workdir", "native_force_series"}:
+            raise ValueError("native_force_series_requires_separate_call")
+        try:
+            return solve_collected_phonons(workdir, spec)
+        except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError) as exc:
+            return {"status": "unavailable", "reason": str(exc), "scientific_qualification_status": "not_evaluated"}
     result = parse_phonon_result(workdir)
     if spec := arguments.get("phono3py"):
         try:
