@@ -12,8 +12,8 @@ def test_compute_router_exposes_generic_campaign_tools() -> None:
     process = start_mcp_server("compute")
     try:
         initialize_mcp(process)
-        names = {
-            tool["name"]
+        catalog = {
+            tool["name"]: tool
             for tool in mcp_request(
                 process,
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
@@ -22,6 +22,14 @@ def test_compute_router_exposes_generic_campaign_tools() -> None:
     finally:
         process.kill()
 
+    matrix = catalog["chem_compute_campaign_evidence_matrix"]["inputSchema"]["properties"]
+    assert matrix["tasks"]["items"]["properties"]["cost_only"]["type"] == "boolean"
+    overhead = matrix["paired"]["properties"]["overhead_system_ids"]
+    assert set(overhead["properties"]) == {"shared", "A", "B", "C"}
+    assert all(group["items"]["type"] == "string" for group in overhead["properties"].values())
+    help_text = catalog["chem_compute_campaign_plan_followups"]["description"]
+    assert "cantera_schema" in help_text and "catmap_schema" in help_text
+    names = catalog.keys()
     assert "chem_compute_campaign_validate_ledger" in names
     assert "chem_compute_campaign_evaluate_resource_policy" in names
     assert "chem_compute_campaign_idempotency_check" in names

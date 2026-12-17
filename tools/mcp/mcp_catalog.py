@@ -1410,8 +1410,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " document, max_forward_solves and optional checkpoint."
                 " For model=open, discover schema=potential_protocol for potential or bulk activity"
                 " steps, or schema=condition_sweep for paged conditions including reservoir cases."
-                " Use schema=backend_probe for local CatMAP and Cantera discovery"
-                " or schema=external_kinetics_replay for their closed-network coverage inputs."
+                " Use schema=backend_probe for availability. For gated microkinetics, request"
+                " handoff.cantera_schema=surface|mapped for native Cantera or"
+                " handoff.catmap_schema=export|readback for an external CatMAP run."
+                " Use schema=external_kinetics_replay for closed-network coverage replay."
             ),
             input_schema=object_schema({"task": {"type": "object"}}, required=["task"]),
             handler=_handlers['chem_compute_campaign_plan_followups'],
@@ -1451,7 +1453,18 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             name="chem_compute_campaign_evidence_matrix",
             description="Inspect task gates, observed costs, same-frame MLIP vs DFT errors and paired A/B/C outcomes.",
             input_schema=object_schema({
-                "tasks": {"type": "array", "items": {"type": "object"}},
+                "tasks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "cost_only": {
+                                "type": "boolean",
+                                "description": "Count resources but exclude this system from candidate outcomes.",
+                            },
+                        },
+                    },
+                },
                 "efficiency": {
                     "type": "object",
                     "description": (
@@ -1615,7 +1628,26 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                             },
                         },
                         "seed": {"type": "integer"},
-                        "from_tasks": {"type": "boolean"},
+                        "from_tasks": {
+                            "type": "boolean",
+                            "description": "Join attempts from tasks by pair_id and arm, including retries.",
+                        },
+                        "overhead_system_ids": {
+                            "type": "object",
+                            "description": (
+                                "With from_tasks=true, assign each overhead system_id once, to shared "
+                                "or one arm. Keep these tasks separate from paired attempts."
+                            ),
+                            "properties": {
+                                group: {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": {"type": "string", "minLength": 1},
+                                }
+                                for group in ("shared", "A", "B", "C")
+                            },
+                            "additionalProperties": False,
+                        },
                         "closed": {"type": "boolean"},
                         "limits": {"type": "object"},
                         "paired": {"type": "object"},
