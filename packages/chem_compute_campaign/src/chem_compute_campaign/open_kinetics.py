@@ -1,4 +1,4 @@
-"""Ideal mass action with fixed reservoirs and amounts per reference site."""
+"""Reversible mean-field kinetics with amounts per reference site."""
 
 import math
 from typing import Annotated, Literal
@@ -25,6 +25,12 @@ class Context(Input):
     unit: Literal["eV"]
 
 
+class Concentration(Input):
+    concentration_mol_L: Amount
+    standard_concentration_mol_L: Positive
+    evidence: Name
+
+
 class Species(Context):
     formula: str
     charge: int
@@ -34,15 +40,27 @@ class Species(Context):
     activity: Amount | None = None
     pressure_bar: Amount | None = None
     standard_pressure_bar: Positive | None = None
+    ideal_solution: Concentration | None = None
 
     def reservoir(self):
+        reservoir_values = (
+            self.activity,
+            self.pressure_bar,
+            self.standard_pressure_bar,
+            self.ideal_solution,
+        )
         if self.sites:
-            if any(
-                x is not None
-                for x in (self.activity, self.pressure_bar, self.standard_pressure_bar)
-            ):
+            if any(x is not None for x in reservoir_values):
                 raise ValueError("surface_activity_must_be_dynamic")
             return None
+        if self.ideal_solution is not None:
+            if any(x is not None for x in reservoir_values[:3]):
+                raise ValueError("ideal_solution_activity_requires_exclusive_concentration")
+            model = self.ideal_solution
+            ratio = model.concentration_mol_L / model.standard_concentration_mol_L
+            if not math.isfinite(ratio):
+                raise ValueError("ideal_solution_activity_out_of_range")
+            return ratio
         if (
             self.activity is not None
             and self.pressure_bar is None
@@ -76,26 +94,50 @@ class Reaction(Context):
     coverage_barrier: CoverageBarrier | None = None
 
 
-class OpenNetwork(Input):
+class LateralInteractions(Input):
+    model: Literal["quadratic_mean_field"]
+    interactions_ev_per_amount: dict[Name, dict[Name, float]] = Field(min_length=1)
+    evidence: Name
+
+
+class FilmBoundary(Input):
+    initial_activity: Amount
+    exchange_s_inv: Positive
+    amount_per_site_per_activity: Positive
+    evidence: Name
+
+
+class OpenNetworkContext(Input):
     model: Literal["open"]
     pools: dict[Name, Positive] = Field(min_length=1)
     species: dict[Name, Species] = Field(min_length=1, max_length=128)
     steps: list[Reaction] = Field(min_length=1, max_length=256)
     initial: dict[Name, Amount]
+    residual_tolerance_s_inv: Positive
+    lateral_interactions: LateralInteractions | None = None
+    film_boundary: dict[Name, FilmBoundary] | None = Field(default=None, min_length=1)
+
+
+class OpenNetwork(OpenNetworkContext):
     time_s: Positive
     sample_times_s: list[Amount] = Field(default_factory=list, max_length=1000)
-    residual_tolerance_s_inv: Positive
 
 
 def resolved_open_network(prediction):
     """Recover the exact state energies, barriers and fixed activities used by the solver."""
     if prediction.get("type") != "open_mass_action":
         raise ValueError("resolved_open_network_requires_single_condition_prediction")
+    if prediction.get("lateral_interactions") or prediction.get("film_boundary"):
+        raise ValueError("dynamic_interactions_or_film_require_explicit_downstream_rate_model")
     species = dict(prediction["species"])
     for name, activity in prediction["reservoir_activities"].items():
         species[name] = dict(
-            species[name], activity=activity, pressure_bar=None, standard_pressure_bar=None
+            species[name],
+            activity=activity,
+            pressure_bar=None,
+            standard_pressure_bar=None,
         )
+        species[name].pop("ideal_solution", None)
     return dict(
         model="open",
         pools=prediction["pools"],
@@ -152,7 +194,9 @@ def window_production(prediction, start):
     return production, resolution
 
 
-def _compile(net):
+def _compile(net, *, allow_dynamic=False):
+    if not allow_dynamic and (net.lateral_interactions or net.film_boundary):
+        raise ValueError("dynamic_interactions_or_film_require_explicit_downstream_rate_model")
     names = list(net.species)
     active = list(net.initial)
     context = net.steps[0].model_dump(include=set(Context.model_fields))
@@ -217,6 +261,40 @@ def _compile(net):
     if not nu[:, len(active) :].any():
         raise ValueError("no_reservoir_exchange")
     return weights, external, left, right, rates
+
+
+def _lateral_matrix(net, names):
+    matrix = np.zeros((len(names), len(names)))
+    index = {name: i for i, name in enumerate(names)}
+    for name, row in net.lateral_interactions.interactions_ev_per_amount.items():
+        if name not in index or not row or row.keys() - index.keys():
+            raise ValueError("lateral_interactions_require_dynamic_surface_species")
+        for other, value in row.items():
+            matrix[index[name], index[other]] = value
+    if not np.array_equal(matrix, matrix.T):
+        raise ValueError("lateral_interactions_require_symmetric_free_energy_matrix")
+    return matrix
+
+
+def _integrated_balance(net, names, final, initial):
+    """Audit the numerical change after the declared reactions' exact balance checks."""
+    volumes = {}
+    for name, value, start in zip(names, final, initial, strict=True):
+        species = net.species[name]
+        composition = Formula(species.formula, strict=True).count() if species.formula else {}
+        for key, count in {**composition, "charge": species.charge}.items():
+            if count:
+                volumes.setdefault(key, []).append(count * (value - start))
+    closure = {key: math.fsum(values) for key, values in volumes.items()}
+    if any(
+        abs(error) > 1e-11 + 1e-8 * math.fsum(abs(value) for value in volumes[key])
+        for key, error in closure.items()
+    ):
+        raise ValueError("integrated_element_or_charge_balance_failure")
+    return {
+        "elements_per_site": {k: v for k, v in closure.items() if k != "charge"},
+        "charge_e_per_site": closure.get("charge", 0.0),
+    }
 
 
 class ActivityCoefficient(Input):
@@ -499,7 +577,10 @@ def _profile_transient(data):
             s.temperature_k != temperature
             or s.reference_state != cfg.reference_state
             or s.sites
-            or any(v is not None for v in (s.activity, s.pressure_bar, s.standard_pressure_bar))
+            or any(
+                v is not None
+                for v in (s.activity, s.pressure_bar, s.standard_pressure_bar, s.ideal_solution)
+            )
             or Formula(s.formula, strict=True).count().get(label) != 1
         ):
             raise ValueError(f"incompatible_marker_or_standard:{key}")
@@ -888,12 +969,25 @@ def _profile_transient(data):
 
 
 def open_transient(data, *, integrate_flux=False, linearize=False):
+    if "condition_sweep" in data:
+        from .kinetic_sweep import condition_sweep
+
+        if integrate_flux or linearize:
+            raise ValueError("condition_sweep_requires_single_condition_flux_or_stability_review")
+        return condition_sweep(data, open_transient)
+    if "potential_protocol" in data:
+        from .kinetic_conditions import potential_protocol
+
+        if integrate_flux or linearize:
+            raise ValueError("potential_protocol_requires_segment_level_flux_or_stability_review")
+        return potential_protocol(data, open_transient)
     if "molecular_thermal" in data:
         from .molecular_kinetics import bind_thermal
 
         request, evidence = bind_thermal(data)
         return dict(
-            open_transient(request, integrate_flux=integrate_flux), molecular_thermal=evidence
+            open_transient(request, integrate_flux=integrate_flux, linearize=linearize),
+            molecular_thermal=evidence,
         )
     if "potential_response" in data:
         from .kinetic_conditions import potential_response
@@ -902,18 +996,22 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             raise ValueError("potential_energy_grid_cannot_reapply_CHE_or_NEB")
         request, evidence = potential_response(data)
         return dict(
-            open_transient(request, integrate_flux=integrate_flux), potential_response=evidence
+            open_transient(request, integrate_flux=integrate_flux, linearize=linearize),
+            potential_response=evidence,
         )
     if "che" in data:
         from .kinetic_conditions import condition
 
         request, evidence = condition(data)
-        return dict(open_transient(request, integrate_flux=integrate_flux), che=evidence)
+        return dict(
+            open_transient(request, integrate_flux=integrate_flux, linearize=linearize),
+            che=evidence,
+        )
     if any(isinstance(s, dict) and "neb" in s for s in data.get("steps", [])):
         from .periodic_handoff import bind_neb
 
         request, evidence = bind_neb(data)
-        result = open_transient(request, integrate_flux=integrate_flux)
+        result = open_transient(request, integrate_flux=integrate_flux, linearize=linearize)
         for rate in result.get("rates", []):
             if rate["ts"] in evidence:
                 rate["neb_evidence"] = evidence[rate["ts"]]
@@ -930,7 +1028,7 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
     times = net.sample_times_s
     if times and (times != sorted(set(times)) or times[-1] > net.time_s):
         raise ValueError("ordered_sample_times_within_horizon_required")
-    weights, external, left, right, rates = _compile(net)
+    weights, external, left, right, rates = _compile(net, allow_dynamic=True)
     x0 = np.array(list(net.initial.values()))
     capacity = np.array(list(net.pools.values()))
     if not np.allclose(weights @ x0, capacity, atol=1e-12, rtol=1e-10):
@@ -939,15 +1037,20 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
     kr = np.array([r["reverse_s_inv"] for r in rates])
     stoich = (right - left).T
     fixed = np.array(list(external.values()))
-    use_coverage_barrier = any(s.coverage_barrier is not None for s in net.steps)
-    if use_coverage_barrier:
+    dynamic_barriers = net.lateral_interactions is not None or any(
+        s.coverage_barrier is not None for s in net.steps
+    )
+    if dynamic_barriers:
         slopes = np.zeros((len(rates), len(x0)))
         offsets = np.zeros(len(rates))
-        min_barrier = np.array(
-            [min(r["forward_barrier_ev"], r["reverse_barrier_ev"]) for r in rates]
+        base_barriers = np.array(
+            [
+                [r["forward_barrier_ev"] for r in rates],
+                [r["reverse_barrier_ev"] for r in rates],
+            ]
         )
         thermal_ev = Boltzmann * net.steps[0].temperature_k / elementary_charge
-        log_kf, log_kr = np.log(kf), np.log(kr)
+        log_constants = np.log([kf, kr])
     for i, step in enumerate(net.steps):
         model = step.coverage_barrier
         if model is None:
@@ -967,46 +1070,70 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
         offsets[i] = slopes[i] @ reference
 
     size = len(x0)
+    if dynamic_barriers:
+        barrier_slopes = np.stack((slopes, slopes))
+        if net.lateral_interactions is not None:
+            matrix = _lateral_matrix(net, list(net.initial))
+            barrier_slopes -= np.stack((left[:, :size] @ matrix, right[:, :size] @ matrix))
+    film = net.film_boundary or {}
+    if film.keys() - external.keys() or any(net.species[n].charge for n in film):
+        raise ValueError("film_boundary_requires_neutral_reservoir_species")
+    external_index = {name: i for i, name in enumerate(external)}
+    film_cols = np.array([size + external_index[name] for name in film], dtype=int)
+    film_capacity = np.array([row.amount_per_site_per_activity for row in film.values()])
+    exchange_constant = np.array([row.exchange_s_inv for row in film.values()])
+    film_initial = film_capacity * np.array([row.initial_activity for row in film.values()])
+    film_bulk = film_capacity * np.array([external[name] for name in film])
+    inventory = slice(len(stoich), len(stoich) + len(film))
+    exchange = slice(inventory.stop, inventory.stop + len(film))
+    activity_cols = np.concatenate((np.arange(size), film_cols))
+    state_cols = np.r_[np.arange(size), np.arange(inventory.start, inventory.stop)]
+    scales = np.r_[np.ones(size), 1 / film_capacity]
+    if not all(np.isfinite(v).all() for v in (film_initial, film_bulk, scales)):
+        raise ValueError("film_boundary_inventory_scale_out_of_range")
     # Sparse mass-action factors for derivatives at exactly zero coverage.
     # Evaluating powers with the differentiated exponent reduced by one
     # avoids the undefined rate/coverage expression at a vacant species.
     derivative_terms = []
     for powers in (left, right):
-        rows, cols = powers[:, :size].nonzero()
-        coefficients = powers[rows, cols]
+        rows, cols = powers[:, activity_cols].nonzero()
+        coefficients = powers[rows, activity_cols[cols]]
         exponents = powers[rows].copy()
-        exponents[np.arange(len(cols)), cols] -= 1
+        exponents[np.arange(len(cols)), activity_cols[cols]] -= 1
         derivative_terms.append((rows, cols, coefficients, exponents))
 
     def barrier_shift(x):
-        shift = slopes @ np.maximum(x, 0.0) - offsets
-        if not np.isfinite(shift).all() or np.any(min_barrier + shift < 0):
+        shift = barrier_slopes @ np.maximum(x, 0.0) - offsets
+        if not np.isfinite(shift).all() or np.any(base_barriers + shift < 0):
             raise ValueError("coverage_dependent_barrier_out_of_range")
         return shift
 
-    def directional(x):
-        activities = np.concatenate((x, fixed))
-        forward, reverse = kf, kr
-        if use_coverage_barrier:
-            shift_over_kt = barrier_shift(x) / thermal_ev
-            forward, reverse = np.exp(log_kf - shift_over_kt), np.exp(log_kr - shift_over_kt)
-            if np.any(forward <= 0) or np.any(reverse <= 0):
-                raise ValueError("coverage_dependent_rate_out_of_range")
+    def rate_constants(x):
+        if not dynamic_barriers:
+            return kf, kr
+        constants = np.exp(log_constants - barrier_shift(x) / thermal_ev)
+        if np.any(constants <= 0) or not np.isfinite(constants).all():
+            raise ValueError("coverage_dependent_rate_out_of_range")
+        return constants
+
+    def activities_at(state):
+        values = np.concatenate((state[:size], fixed))
+        if film:
+            values[film_cols] = state[inventory] / film_capacity
+        return values
+
+    def directional(state):
+        activities = activities_at(state)
+        forward, reverse = rate_constants(state[:size])
         return forward * np.prod(activities**left, axis=1), reverse * np.prod(
             activities**right, axis=1
         )
 
-    def flux(x):
-        forward, reverse = directional(x)
-        return forward - reverse
-
-    def flux_gradient(x):
-        activities = np.concatenate((x, fixed))
-        directional_rates = (kf, kr)
-        if use_coverage_barrier:
-            shift = barrier_shift(x) / thermal_ev
-            directional_rates = (np.exp(log_kf - shift), np.exp(log_kr - shift))
-        gradient = np.zeros((len(rates), size))
+    def flux_gradient(state):
+        x = state[:size]
+        activities = activities_at(state)
+        directional_rates = rate_constants(x)
+        gradient = np.zeros((len(rates), len(activity_cols)))
         for sign, terms, constants in zip(
             (1, -1), derivative_terms, directional_rates, strict=True
         ):
@@ -1014,42 +1141,80 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             gradient[rows, cols] += (
                 sign * constants[rows] * coefficients * np.prod(activities**exponents, axis=1)
             )
-        if use_coverage_barrier:
-            gradient -= flux(x)[:, None] * (slopes * (x >= 0)) / thermal_ev
-        return gradient
+        if dynamic_barriers:
+            forward = directional_rates[0] * np.prod(activities**left, axis=1)
+            reverse = directional_rates[1] * np.prod(activities**right, axis=1)
+            gradient[:, :size] -= (
+                (forward[:, None] * barrier_slopes[0] - reverse[:, None] * barrier_slopes[1])
+                * (x >= 0)
+                / thermal_ev
+            )
+        return gradient * scales if film else gradient
 
     def jacobian(_time, state):
-        gradient = flux_gradient(state[:size])
+        gradient = flux_gradient(state)
         out = np.zeros((len(state), len(state)))
-        out[: stoich.shape[0], :size] = stoich @ gradient
+        change = stoich @ gradient
+        if not film:
+            out[: len(stoich), :size] = change
+            if integrate_flux:
+                out[len(stoich) :, :size] = gradient
+            return out
+        out[: len(stoich), state_cols] = change
+        out[inventory, state_cols] = change[film_cols]
+        indices = state_cols[size:]
+        out[indices, indices] -= exchange_constant
+        out[np.arange(exchange.start, exchange.stop), indices] = -exchange_constant
         if integrate_flux:
-            out[stoich.shape[0] :, :size] = gradient
+            out[exchange.stop :, state_cols] = gradient
         return out
 
     surface_stoich_abs = np.abs(stoich[:size])
 
-    def residual_evidence(change, forward, reverse):
+    def bulk_flux(state):
+        return exchange_constant * (film_bulk - state[inventory])
+
+    def residual_evidence(change, forward, reverse, supply):
         residual = float(np.abs(change[:size]).max())
         gross = surface_stoich_abs @ (forward + reverse)
         resolution = float(np.spacing(gross).max() * len(rates))
+        result = {}
+        if film:
+            film_residual = float(np.abs(change[film_cols] + supply).max())
+            film_gross = np.abs(stoich[film_cols]) @ (forward + reverse) + np.abs(supply)
+            film_resolution = float(np.spacing(film_gross).max() * (len(rates) + 1))
+            residual, resolution = max(residual, film_residual), max(resolution, film_resolution)
+            result["film_residual_per_site_s"] = film_residual
         return dict(
             residual_s_inv=residual,
             residual_resolution_s_inv=resolution,
             residual_within_tolerance=max(residual, resolution) <= net.residual_tolerance_s_inv,
+            **result,
         )
 
     with np.errstate(over="raise", invalid="raise"):
 
-        def rhs(t, y):
-            f = flux(y[: len(x0)])
-            return np.concatenate((stoich @ f, f)) if integrate_flux else stoich @ f
+        def rhs(_time, state):
+            forward, reverse = directional(state)
+            flux = forward - reverse
+            change = stoich @ flux
+            if not film:
+                return np.concatenate((change, flux)) if integrate_flux else change
+            supply = bulk_flux(state)
+            return np.concatenate(
+                (change, change[film_cols] + supply, supply, flux if integrate_flux else ())
+            )
 
         solution = solve_ivp(
             rhs,
             (0, net.time_s),
-            np.concatenate(
-                (x0, np.zeros_like(fixed), np.zeros(len(rates) if integrate_flux else 0))
-            ),
+            np.r_[
+                x0,
+                np.zeros_like(fixed),
+                film_initial,
+                np.zeros(len(film)),
+                np.zeros(len(rates) if integrate_flux else 0),
+            ],
             method="BDF",
             jac=jacobian,
             dense_output=bool(times),
@@ -1063,13 +1228,20 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             raise ValueError("nonphysical_surface_amount")
         if not np.allclose(weights @ surface, capacity[:, None], atol=1e-11, rtol=1e-8):
             raise ValueError("integrated_site_balance_failure")
-        x = np.maximum(surface[:, -1], 0.0)
-        forward, reverse = directional(x)
+        if film and (
+            solution.y[inventory].min() < -1e-11
+            or (solution.y[inventory] / film_capacity[:, None]).min() < -1e-10
+        ):
+            raise ValueError("nonphysical_film_activity")
+        endpoint = solution.y[:, -1].copy()
+        endpoint[:size] = x = np.maximum(surface[:, -1], 0.0)
+        endpoint[inventory] = np.maximum(endpoint[inventory], 0.0)
+        forward, reverse = directional(endpoint)
         net_flux = forward - reverse
         change = stoich @ net_flux
     if not np.isfinite(change).all():
         raise ValueError("nonfinite_flux")
-    residual_info = residual_evidence(change, forward, reverse)
+    residual_info = residual_evidence(change, forward, reverse, bulk_flux(endpoint))
     history = []
     for time in sorted(set([*times, net.time_s])) if times else []:
         sampled = solution.sol(time)
@@ -1079,18 +1251,34 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
         ):
             raise ValueError("invalid_interpolated_coverage")
         amounts = np.maximum(amounts, 0.0)
-        sample_forward, sample_reverse = directional(amounts)
+        sampled[:size] = amounts
+        if film and (
+            np.any(sampled[inventory] < -1e-11)
+            or np.any(sampled[inventory] / film_capacity < -1e-10)
+        ):
+            raise ValueError("nonphysical_interpolated_film_activity")
+        sampled[inventory] = np.maximum(sampled[inventory], 0.0)
+        sample_forward, sample_reverse = directional(sampled)
         derivative = stoich @ (sample_forward - sample_reverse)
         history.append(
             dict(
                 time_s=time,
                 coverage=dict(zip(net.initial, amounts.tolist(), strict=True)),
-                **residual_evidence(derivative, sample_forward, sample_reverse),
+                **residual_evidence(derivative, sample_forward, sample_reverse, bulk_flux(sampled)),
                 production_per_site_s=dict(
                     zip(external, derivative[len(x0) :].tolist(), strict=True)
                 ),
                 yield_per_site=dict(
                     zip(external, sampled[len(x0) : len(x0) + len(fixed)].tolist(), strict=True)
+                ),
+                **(
+                    {
+                        "film_activities": dict(
+                            zip(film, (sampled[inventory] / film_capacity).tolist(), strict=True)
+                        )
+                    }
+                    if film
+                    else {}
                 ),
             )
         )
@@ -1100,18 +1288,18 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
         rate.update(
             net_flux_per_site_s=value, forward_flux_per_site_s=fwd, reverse_flux_per_site_s=rev
         )
-    if use_coverage_barrier:
-        for rate, shift in zip(rates, barrier_shift(x).tolist(), strict=True):
-            if rate["coverage_barrier"] is None:
+    if dynamic_barriers:
+        instantaneous = base_barriers + barrier_shift(x)
+        for rate, (bf, br) in zip(rates, instantaneous.T.tolist(), strict=True):
+            if net.lateral_interactions is None and rate["coverage_barrier"] is None:
                 continue
-            bf = rate["forward_barrier_ev"] + shift
-            br = rate["reverse_barrier_ev"] + shift
             forward_rate, reverse_rate = eyring_pair(thermal_ev * elementary_charge, bf, br)
             rate.update(
                 instantaneous_forward_barrier_ev=bf,
                 instantaneous_reverse_barrier_ev=br,
                 instantaneous_forward_s_inv=forward_rate,
                 instantaneous_reverse_s_inv=reverse_rate,
+                instantaneous_reaction_ev=bf - br,
             )
     gross = np.abs(stoich[len(x) :]) @ (forward + reverse)
     resolution = np.maximum(net.residual_tolerance_s_inv, np.spacing(gross) * len(rates))
@@ -1143,16 +1331,25 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             zip(external, change[len(x) :].tolist(), strict=True)
         ),
         "rates": rates,
-        "species": {n: s.model_dump() for n, s in net.species.items()},
+        "species": {
+            n: s.model_dump(exclude={"ideal_solution"} if s.ideal_solution is None else None)
+            for n, s in net.species.items()
+        },
         "residual_tolerance_s_inv": net.residual_tolerance_s_inv,
         **residual_info,
     }
     if linearize:
         from scipy.linalg import orth
 
-        basis = orth(stoich[:size])
-        tangent = basis.T @ stoich[:size] @ flux_gradient(x) @ basis
-        dominant = float(np.linalg.eigvals(tangent).real.max()) if tangent.size else None
+        surface_basis = orth(stoich[:size])
+        basis = surface_basis
+        if film:
+            from scipy.linalg import block_diag
+
+            basis = block_diag(basis, np.eye(len(film)))
+        tangent = basis.T @ jacobian(0, endpoint)[np.ix_(state_cols, state_cols)] @ basis
+        eigenvalues = np.linalg.eigvals(tangent)
+        dominant = float(eigenvalues.real.max()) if tangent.size else None
         tolerance = (
             np.linalg.norm(tangent, ord=np.inf) * np.finfo(float).eps * size
             if tangent.size
@@ -1160,7 +1357,7 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
         )
         stable = "unresolved"
         active_coordinates = np.linalg.norm(basis, axis=1) > np.finfo(float).eps * size
-        interior = bool(np.all(x[active_coordinates] > 1e-13))
+        interior = bool(np.all(endpoint[state_cols][active_coordinates] > 1e-13))
         if residual_info["residual_within_tolerance"] and dominant is not None and interior:
             if dominant > tolerance:
                 stable = "locally_unstable"
@@ -1170,9 +1367,57 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             status=stable,
             dominant_real_eigenvalue_s_inv=dominant,
             interior_of_reachable_subspace=interior,
-            conservation_rank=size - basis.shape[1],
+            conservation_rank=size - surface_basis.shape[1],
             conservation_projection=dict(
-                zip(net.initial, (x0 - basis @ (basis.T @ x0)).tolist(), strict=True)
+                zip(
+                    net.initial,
+                    (x0 - surface_basis @ (surface_basis.T @ x0)).tolist(),
+                    strict=True,
+                )
+            ),
+            decay_rate_ratio=(
+                float(-eigenvalues.real.min() / -dominant)
+                if stable == "locally_attracting"
+                else None
+            ),
+            integration=dict(
+                function_evaluations=solution.nfev,
+                jacobian_evaluations=solution.njev,
+                lu_factorizations=solution.nlu,
+                accepted_steps=len(solution.t) - 1,
+                relative_tolerance=1e-10,
+                absolute_tolerance=_TRANSIENT_ATOL,
             ),
         )
+    if net.lateral_interactions is not None:
+        result["lateral_interactions"] = net.lateral_interactions.model_dump()
+    if dynamic_barriers or film:
+        result["integrated_balance_error"] = _integrated_balance(
+            net,
+            [*net.initial, *external],
+            endpoint[: len(stoich)],
+            np.concatenate((x0, np.zeros_like(fixed))),
+        )
+    if film:
+        final_inventory = endpoint[inventory]
+        incoming = endpoint[exchange]
+        reaction = endpoint[film_cols]
+        closure = final_inventory - film_initial - incoming - reaction
+        scale = np.abs(final_inventory) + np.abs(film_initial) + np.abs(incoming) + np.abs(reaction)
+        if np.any(np.abs(closure) > 1e-11 + 1e-8 * scale):
+            raise ValueError("integrated_film_inventory_balance_failure")
+        result["film_boundary"] = {
+            name: {
+                **row.model_dump(),
+                "bulk_activity": external[name],
+                "activity": float(final_inventory[i] / film_capacity[i]),
+                "inventory_per_site": float(final_inventory[i]),
+                "bulk_influx_per_site_s": float(supply),
+                "integrated_bulk_influx_per_site": float(incoming[i]),
+                "inventory_balance_error_per_site": float(closure[i]),
+            }
+            for i, (name, row, supply) in enumerate(
+                zip(film, film.values(), bulk_flux(endpoint), strict=True)
+            )
+        }
     return result

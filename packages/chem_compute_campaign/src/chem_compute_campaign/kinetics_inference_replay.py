@@ -9,6 +9,7 @@ from scipy.constants import Boltzmann, elementary_charge
 
 from . import lattice_kmc, lattice_kmc_model, lattice_kmc_products
 from .kinetics_inference_forward import PredictionError, digest, fitted_network, predict
+from .open_kinetics import Species
 
 
 def lattice_source_sha256():
@@ -28,13 +29,14 @@ def condition_coordinates(entry):
     }
     values.update(
         {
-            f"activity/{name}": row["activity"]
-            if "activity" in row
-            else row["pressure_bar"] / row["standard_pressure_bar"]
+            f"activity/{name}": Species.model_validate(row).reservoir()
             for name, row in network["species"].items()
             if not row["sites"]
         }
     )
+    for name, row in (network.get("film_boundary") or {}).items():
+        for field in ("initial_activity", "exchange_s_inv", "amount_per_site_per_activity"):
+            values[f"film/{name}/{field}"] = row[field]
     che = entry.che_evidence
     if che is not None:
         nernst = Boltzmann * che["temperature_k"] / elementary_charge * math.log(10)
@@ -53,10 +55,11 @@ def extrapolation(entry, training, *, observation_end_s=None):
     if observation_end_s is not None:
         coordinates["observation_end_s"] = observation_end_s
     reference = [condition_coordinates(row) for row in training]
-    outside, unavailable = {}, []
+    outside = {}
+    unavailable = set().union(*(row.keys() for row in reference)) - coordinates.keys()
     for key, value in coordinates.items():
         if any(key not in row for row in reference):
-            unavailable.append(key)
+            unavailable.add(key)
             continue
         if key == "observation_end_s" and observation_end_s is not None:
             axis = [
@@ -74,7 +77,7 @@ def extrapolation(entry, training, *, observation_end_s=None):
         if outside
         else ("partially_unassessed" if unavailable else "within_marginal_training_ranges"),
         outside=outside,
-        unassessed=unavailable,
+        unassessed=sorted(unavailable),
         joint_support_assessed=False,
     )
 

@@ -56,6 +56,9 @@ class ObservationTime(Input):
     start_s: Time | None = None
     coverage_drift_tolerance_per_site: Positive | None = None
     flux_drift_tolerance_per_site_s: Positive | None = None
+    film_activity_drift_tolerance: Positive | None = Field(
+        default=None, description="Maximum dimensionless activity range in a steady film window."
+    )
 
     @model_validator(mode="after")
     def validate_window(self):
@@ -68,6 +71,8 @@ class ObservationTime(Input):
             raise ValueError("coverage_drift_tolerance_required_only_for_steady_observation")
         if self.flux_drift_tolerance_per_site_s is not None and self.mode != "steady":
             raise ValueError("flux_drift_tolerance_requires_steady_observation")
+        if self.film_activity_drift_tolerance is not None and self.mode != "steady":
+            raise ValueError("film_activity_drift_tolerance_requires_steady_observation")
         return self
 
 

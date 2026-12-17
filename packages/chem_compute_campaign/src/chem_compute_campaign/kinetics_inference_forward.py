@@ -99,6 +99,10 @@ def _check_observation(row, network):
     time = row.time
     if time.end_s > network.time_s:
         raise ValueError("observation_after_network_horizon")
+    if time.mode == "steady" and bool(network.film_boundary) != (
+        time.film_activity_drift_tolerance is not None
+    ):
+        raise ValueError("film_activity_drift_tolerance_required_only_for_steady_film_observation")
     obs = row.observable
     if isinstance(obs, Coverage):
         if obs.species not in network.initial:
@@ -129,6 +133,15 @@ def _condition_group_key(network, che, potential):
         )
         for name, row in network.species.items()
     }
+    coverage_barriers = {
+        step.ts: step.coverage_barrier.model_dump(exclude={"evidence"})
+        for step in network.steps
+        if step.coverage_barrier is not None
+    }
+    film = {
+        name: row.model_dump(exclude={"evidence"})
+        for name, row in (network.film_boundary or {}).items()
+    }
     return digest(
         dict(
             pools=network.pools,
@@ -136,6 +149,13 @@ def _condition_group_key(network, che, potential):
             temperature_k=network.steps[0].temperature_k,
             species=species,
             barriers={row.ts: round(row.forward_barrier_ev, 12) for row in network.steps},
+            coverage_barriers=coverage_barriers,
+            lateral_interactions=(
+                network.lateral_interactions.model_dump(exclude={"evidence"})
+                if network.lateral_interactions is not None
+                else None
+            ),
+            film_boundary=film,
             ph=che.ph if che else None,
             grand_canonical_potential=(potential.potential_scale, potential.potential_v)
             if potential
@@ -290,6 +310,14 @@ def _predict_row(row, outputs, network):
             max(s["coverage"][n] for s in samples) - min(s["coverage"][n] for s in samples)
             for n in result["coverage"]
         )
+        film_tolerance = when.film_activity_drift_tolerance
+        film_drift = None
+        if film_tolerance is not None:
+            film_drift = max(
+                max(s["film_activities"][name] for s in samples)
+                - min(s["film_activities"][name] for s in samples)
+                for name in network["film_boundary"]
+            )
         flux_tolerance = when.flux_drift_tolerance_per_site_s
         flux_drift = None
         if flux_tolerance is not None:
@@ -304,6 +332,7 @@ def _predict_row(row, outputs, network):
             if max(residual, numerical_resolution) <= result["residual_tolerance_s_inv"]
             and drift <= when.coverage_drift_tolerance_per_site
             and (flux_tolerance is None or flux_drift <= flux_tolerance)
+            and (film_tolerance is None or film_drift <= film_tolerance)
             else "unresolved",
             max_residual_s_inv=residual,
             max_residual_resolution_s_inv=numerical_resolution,
@@ -315,6 +344,11 @@ def _predict_row(row, outputs, network):
             times_s=list(times),
             uniqueness_assessed=False,
         )
+        if film_tolerance is not None:
+            steady.update(
+                max_film_activity_drift=film_drift,
+                film_activity_drift_tolerance=film_tolerance,
+            )
     resolution = None
     if isinstance(obs, Coverage):
         value = result["coverage"][obs.species]
@@ -428,6 +462,8 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
                 )
                 if with_endpoints:
                     fields += ("residual_s_inv", "reservoir_activities", "pool_totals", "rates")
+                    if "film_boundary" in raw:
+                        fields += ("film_boundary",)
                 return {k: raw[k] for k in fields}
 
             outputs[time] = solve(key, integrate)
@@ -478,6 +514,7 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
                 reservoir_activities=out["reservoir_activities"],
                 pool_totals=out["pool_totals"],
                 rates=out["rates"],
+                **({"film_boundary": out["film_boundary"]} if "film_boundary" in out else {}),
             )
             for t, out in outputs.items()
         ]

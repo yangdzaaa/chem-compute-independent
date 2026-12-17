@@ -1836,6 +1836,108 @@ def test_forward_cache_is_invalidated_only_for_the_changed_condition(problem):
     assert revised["high"] != original["high"]
 
 
+def test_film_fit_uses_only_changed_physics_and_restarts_from_checkpoint(problem):
+    offset = 0.012
+    temp = 300.0
+    kt = Boltzmann * temp / elementary_charge
+    kf = Boltzmann * temp / Planck * math.exp(-(0.77 + offset) / kt)
+    problem["parameters"] = [
+        dict(
+            id="ads",
+            kind="transition_state_shift",
+            targets=["ads"],
+            lower_ev=-0.04,
+            upper_ev=0.04,
+            initial_ev=0.0,
+        )
+    ]
+    problem["settings"] = dict(starts=1, cross_validate=True, holdout_intervals=True)
+    for i, row in enumerate(problem["conditions"]):
+        film = dict(
+            initial_activity=0.2,
+            exchange_s_inv=0.7,
+            amount_per_site_per_activity=0.9 + 0.3 * i,
+            evidence="synthetic layer",
+        )
+        net = network(1.0, temp)
+        net["steps"] = net["steps"][:1]
+        net["film_boundary"] = {"A": film}
+        capacity = film["amount_per_site_per_activity"]
+
+        def rhs(_time, state, capacity=capacity):
+            x, liquid = state
+            flux = kf * (liquid / capacity * (0.8 - x) - x)
+            return flux, 0.7 * (capacity - liquid) - flux
+
+        times = [0.2, 0.8]
+        exact = solve_ivp(
+            rhs,
+            (0, 0.8),
+            [0.19, 0.2 * capacity],
+            method="Radau",
+            t_eval=times,
+            atol=1e-14,
+            rtol=1e-12,
+        )
+        row["network"] = net
+        row["observations"] = [
+            observed(f"coverage/{j}", COVERAGE, value / 0.8, end=time)
+            for j, (time, value) in enumerate(zip(times, exact.y[0], strict=True))
+        ]
+        row["observation_correlation"] = [[1.0, 0.6], [0.6, 1.0]]
+
+    problem["output"] = dict(include_checkpoint=True, forward_cache_entries=64)
+    paused = fit_kinetics(problem, max_forward_solves=2)
+    assert paused["status"] == "paused"
+    checkpoint = json.loads(json.dumps(paused["checkpoint"]))
+    fit = fit_kinetics(problem, checkpoint=checkpoint)
+    cold = fit_kinetics(problem)
+    assert fit["status"] == cold["status"] == "converged"
+    assert fit["parameter_values_ev"]["ads"] == pytest.approx(offset, abs=1e-8)
+    assert fit["checkpoint"] == cold["checkpoint"]
+    assert fit["reused_forward_solves"] >= 2
+    assert fit["holdout_intervals"]["status"] == "estimated"
+
+    problem["output"]["reuse_unchanged_fit_units"] = True
+    problem["conditions"][-1]["network"]["film_boundary"]["A"]["exchange_s_inv"] = 0.75
+    revised = fit_kinetics(problem, checkpoint=fit["checkpoint"])
+    assert revised["parameter_values_ev"] == fit["parameter_values_ev"]
+    assert revised["independent_validation"] != fit["independent_validation"]
+
+
+def test_steady_film_observation_requires_separate_activity_drift_tolerance(problem):
+    row = problem["conditions"][0]
+    row["network"]["film_boundary"] = {
+        "A": dict(
+            initial_activity=0.0,
+            exchange_s_inv=0.001,
+            amount_per_site_per_activity=100.0,
+            evidence="slow synthetic layer",
+        )
+    }
+    row["observations"][0]["time"] = dict(
+        mode="steady",
+        start_s=0.2,
+        end_s=1.0,
+        coverage_drift_tolerance_per_site=1e-5,
+    )
+    rejected = fit_kinetics(problem)
+    assert rejected["status"] == "invalid_input"
+    assert "film_activity_drift_tolerance_required" in repr(rejected["error"])
+    row["observations"][0]["time"]["film_activity_drift_tolerance"] = 1e-5
+    spec, _ = bind_inference_document(problem)
+    prepared = forward.prepare(spec)[row["id"]]
+    predicted = forward.predict(
+        prepared,
+        spec.parameters,
+        np.asarray(list(TRUTH.values())),
+        lambda _key, compute: compute(),
+    )
+    check = predicted["observations"][0]["steady_check"]
+    assert check["status"] == "unresolved"
+    assert check["max_film_activity_drift"] > check["film_activity_drift_tolerance"]
+
+
 def test_memo_only_refit_reuses_error_independent_solves_and_recomputes_changed_rates(problem):
     problem["settings"].update(starts=1, cross_validate=False)
     problem["output"] = dict(detail="full", include_checkpoint=True, forward_cache_entries=64)
@@ -2463,8 +2565,36 @@ def test_source_mcp_fit_forward_replay_and_independent_site_kmc_limit():
         assert coverage["mean"] == pytest.approx(expected, abs=0.035)
         assert sampled["scientific_qualification"] == "not_evaluated"
 
+        mapped = kmc["network"]["document"]
+        mapped["lateral_interactions"] = {
+            "model": "quadratic_mean_field",
+            "interactions_ev_per_amount": {"X*": {"X*": 0.02}},
+            "evidence": "synthetic mean-field energy",
+        }
+        kmc_task = task(
+            "kmc-dynamic",
+            dict(model="lattice_kmc", document=kmc, options=dict(event_budget=1, detail="summary")),
+        )
+        blocked = call_mcp_tool(process, tool, {"task": kmc_task}, 5)
+        assert blocked["status"] == "BLOCK"
+        assert "dynamic_interactions_or_film" in repr(blocked["caveats"])
+        del mapped["lateral_interactions"]
+        mapped["film_boundary"] = {
+            "A": dict(
+                initial_activity=0.1,
+                exchange_s_inv=0.4,
+                amount_per_site_per_activity=0.6,
+                evidence="synthetic layer",
+            ),
+        }
+        blocked_film = call_mcp_tool(process, tool, {"task": kmc_task}, 6)
+        assert blocked_film["status"] == "BLOCK"
+        assert "dynamic_interactions_or_film" in repr(blocked_film["caveats"])
+        del mapped["film_boundary"]
+        assert call_mcp_tool(process, tool, {"task": kmc_task}, 7)["status"] == "partial"
+
         problem["conditions"][0]["network"]["steps"][0]["unit"] = "Ha"
-        invalid = call_mcp_tool(process, tool, {"task": parent}, 5)
+        invalid = call_mcp_tool(process, tool, {"task": parent}, 8)
         assert invalid["status"] == "BLOCK"
         assert "invalid_document" in invalid["caveats"][0]
     finally:

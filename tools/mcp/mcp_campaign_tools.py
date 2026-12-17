@@ -287,6 +287,14 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
         from chem_compute_campaign.kinetics_inference import kinetics_inference_schema
 
         return {"status": "ok", "schema": kinetics_inference_schema(), "can_promote_to_success": False}
+    if task == {"task_family": "microkinetics", "schema": "potential_protocol"}:
+        from chem_compute_campaign.kinetic_conditions import ProtocolNetwork
+
+        return {"status": "ok", "schema": ProtocolNetwork.model_json_schema(), "can_promote_to_success": False}
+    if task == {"task_family": "microkinetics", "schema": "condition_sweep"}:
+        from chem_compute_campaign.kinetic_sweep import SweepNetwork
+
+        return {"status": "ok", "schema": SweepNetwork.model_json_schema(), "can_promote_to_success": False}
     family = str(task.get("task_family") or task.get("family") or "").lower()
     gate = dict(task.get("gate") or {})
     status = str(gate.get("status") or task.get("gate_status") or "PENDING").upper()
@@ -380,7 +388,11 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                 if mapped:
                     prediction["periodic_state"] = mapped
                 followups.append(prediction)
-                caveats.append("endpoint_residual_only_check_time_and_initial_state_sensitivity")
+                caveats.append(
+                    "review_each_condition_and_continue_using_next_cursor"
+                    if prediction.get("type") == "open_condition_sweep"
+                    else "endpoint_residual_only_check_time_and_initial_state_sensitivity"
+                )
             elif isinstance(task["handoff"], dict) and "molecular" in task["handoff"]:
                 from chem_compute_campaign.molecular_kinetics import molecular_transient
 
