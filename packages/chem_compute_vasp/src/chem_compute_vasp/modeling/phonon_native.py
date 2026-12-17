@@ -200,7 +200,7 @@ def _nac(root, spec, phonon, engine):
             "primitive_symbols": phonon.primitive.symbols}
 
 
-def _harmonic(phonon, spec):
+def _harmonic(phonon, spec, *, compact=False):
     fc2 = phonon.force_constants
     phonon.run_mesh(spec["mesh"], is_gamma_center=True)
     mesh = phonon.get_mesh_dict()
@@ -211,16 +211,18 @@ def _harmonic(phonon, spec):
     tolerance = spec["imaginary_tolerance_thz"]
     imaginary = int(np.count_nonzero(frequencies < -tolerance))
     result = {
-        "mesh": spec["mesh"], "weights": mesh["weights"].tolist(), "qpoints": mesh["qpoints"].tolist(),
-        "frequencies_thz": frequencies.tolist(), "imaginary_sampled_modes": imaginary,
+        "mesh": spec["mesh"], "imaginary_sampled_modes": imaginary,
         "gamma_three_lowest_abs_thz": sorted(map(abs, gamma))[:3],
         "fc2_shape": list(fc2.shape), "fc2_max_acoustic_sum_residual_ev_per_angstrom2":
             float(np.max(np.abs(fc2.sum(axis=1)))),
     }
-    phonon.run_total_dos(sigma=spec["dos_sigma_thz"], use_tetrahedron_method=False)
-    dos = phonon.get_total_dos_dict()
-    result["dos"] = {"frequency_thz": dos["frequency_points"].tolist(),
-                     "states_per_thz_per_primitive_cell": dos["total_dos"].tolist()}
+    if not compact:
+        phonon.run_total_dos(sigma=spec["dos_sigma_thz"], use_tetrahedron_method=False)
+        dos = phonon.get_total_dos_dict()
+        result.update(weights=mesh["weights"].tolist(), qpoints=mesh["qpoints"].tolist(),
+                      frequencies_thz=frequencies.tolist(),
+                      dos={"frequency_thz": dos["frequency_points"].tolist(),
+                           "states_per_thz_per_primitive_cell": dos["total_dos"].tolist()})
     if path := spec.get("q_path"):
         dispersion = _dispersion(phonon, path, tolerance)
         result["dispersion"] = dispersion
@@ -289,6 +291,56 @@ def _fit_fc2(phonon, forces, spec):
     phonon.produce_force_constants(forces, fc_calculator="traditional", show_drift=False)
     if spec["enforce_acoustic_sum_rule"]:
         phonon.symmetrize_force_constants(show_drift=False)
+
+
+def collect_qha_volume(root, spec, point, comparison_mesh):
+    """Read one preplanned FC2 series and its undisplaced static energy."""
+    phonon, _, entries, _, plan = _plan(root, spec)
+    if point["force_plan_sha256"] != plan["plan_sha256"]:
+        raise ValueError("phonon_displacement_plan_digest_mismatch")
+    if point.get("structure_sha256", plan["unitcell_sha256"]).lower() != plan["unitcell_sha256"]:
+        raise ValueError("phonon_qha_unitcell_poscar_digest_mismatch")
+    cell = phonon.unitcell
+    if len(cell) != point["unit_cell_atoms"] or not math.isclose(
+        cell.volume, point["volume_angstrom3"], rel_tol=0, abs_tol=1e-5
+    ):
+        raise ValueError("phonon_qha_volume_or_cell_count_mismatch")
+    cache = _force_series_cache(__file__) if spec.get("reuse_observations") else None
+    static = _image_entry("static", cell)
+    static_rows, static_retry, static_replay = _force_observations(root, [static], cache)
+    ready, retry, replay = _force_observations(root, entries, cache)
+    result = {
+        "unitcell_sha256": plan["unitcell_sha256"], "force_plan_sha256": plan["plan_sha256"],
+        "symbols": cell.symbols, "masses_amu": cell.masses.tolist(),
+        "retry_points": {**static_retry, **retry},
+        "reviewed_artifact_size_bytes": replay["reviewed_artifact_size_bytes"]
+        + static_replay["reviewed_artifact_size_bytes"],
+        "reused_points": static_replay["reused_points"] + replay["reused_points"],
+    }
+    if static_rows:
+        result["static_energy_ev"] = static_rows[0]["energy_ev"]
+        result["static_xml_sha256"] = static_rows[0]["xml_sha256"]
+        result["static_outcar_sha256"] = static_rows[0]["outcar_sha256"]
+    if retry or static_retry:
+        return dict(result, status="incomplete")
+    forces, result["residual_forces"] = _prepare_forces(ready, spec.get("subtract_residual_forces", False))
+    static_settings, force_settings = static_rows[0]["fixed_settings"], ready[0]["fixed_settings"]
+    tags = (static_settings.keys() | force_settings.keys()) - {"mesh", "shift", "scheme"}
+    if any(static_settings.get(tag) != force_settings.get(tag) for tag in tags):
+        raise ValueError("phonon_qha_static_force_method_mismatch")
+    result.update(static_settings=static_settings, force_settings=force_settings,
+                  force_xml_sha256=[row["xml_sha256"] for row in ready])
+    result["nac"] = _nac(root, spec, phonon, phonon)
+    _fit_fc2(phonon, forces, spec)
+    result["harmonic"] = _harmonic(phonon, spec, compact=True)
+    if comparison_mesh is not None:
+        try:
+            result["comparison_harmonic"] = _harmonic(phonon, {**spec, "mesh": comparison_mesh}, compact=True)
+        except (RuntimeError, ValueError, ArithmeticError) as exc:
+            result["comparison_harmonic"] = {
+                "mesh": comparison_mesh, "thermal_status": "unavailable", "reason": str(exc),
+            }
+    return dict(result, status="review" if result["harmonic"]["thermal_status"] == "review" else "blocked")
 
 
 def solve_collected_phonons(root: Path, spec: dict) -> dict:
@@ -503,4 +555,8 @@ def _run_transport(engine, mesh, spec):
     report.update(native_solver=f"phono3py_{solver}", gamma_shape=list(gamma.shape),
                   gamma_max_thz=float(gamma.max()), gamma_convention="native_linewidth_gamma",
                   boundary_mfp_micrometre=spec.get("boundary_mfp_micrometre"), readback_arguments=request)
+    report["lattice_phono3py"] = {
+        "source": {"id": f"phonon-{digest[:16]}", "path": filename, "source_sha256": digest}, "unit": "W/m/K",
+        **({"solver": "lbte"} if is_lbte else {}),
+    }
     return report

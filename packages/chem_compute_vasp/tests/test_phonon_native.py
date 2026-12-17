@@ -1,14 +1,127 @@
 """Run native finite-displacement solvers and artifact readback over source MCP."""
 
 import hashlib
+import json
 import shutil
 import subprocess
 from io import StringIO
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import pytest
 from ase.io.vasp import read_vasp
+
+
+def test_qha_collects_native_volume_series(tmp_path, monkeypatch, record_property):
+    repo = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(repo / "packages/chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence), "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "", "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"),
+        "OMP_NUM_THREADS": "1",
+    })
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        discovery = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tool": "vasp_parse_phonon", "detail": "full",
+        })
+        assert "force_series" in discovery["tools"][0]["inputSchema"]["properties"]["qha"]["properties"]
+        example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon", case="phonon_qha_collect")
+        example["arguments"]["workdir"] = str(tmp_path)
+        spec = example["arguments"]["qha"]
+        all_points = []
+        for point in spec["volume_points"]:
+            directory = tmp_path / point["force_directory"]
+            directory.mkdir()
+            volume = point["volume_angstrom3"]
+            lattice = volume ** (1 / 3)
+            poscar = f"QHA fixture\n1\n{lattice} 0 0\n0 {lattice} 0\n0 0 {lattice}\nNa Cl\n1 1\nDirect\n0 0 0\n.5 .5 .5\n"
+            (directory / "POSCAR").write_text(poscar)
+            envelope = {"server": "vasp", "tool": "vasp_parse_phonon", "arguments": {
+                "workdir": str(directory), "native_force_series": {
+                    **spec["force_series"], "operation": "plan", "dos_sigma_thz": .2,
+                    "temperatures_k": spec["temperatures_k"],
+                },
+            }}
+            plan = call_mcp_tool(process, "chem_compute_call_tool", envelope)["result"]
+            assert plan["status"] == "planned", plan
+            point["force_plan_sha256"] = plan["plan_sha256"]
+            _write_point(directory, {"id": "static", "poscar": poscar})
+            xml = directory / "static" / "vasprun.xml"
+            energy = -10 + .0005 * (volume - 64) ** 2
+            xml.write_text(xml.read_text().replace(">-10<", f">{energy}<"))
+            for image in plan["points"]:
+                _write_point(directory, image, forces_sign=(64 / volume) ** 2)
+            all_points.append((directory, plan["points"]))
+
+        def run():
+            response = call_mcp_tool(process, "chem_compute_call_tool", example)
+            assert response["call_status"] == "ok", response
+            return response["result"]
+
+        start = perf_counter()
+        first = run()
+        record_property("qha_cold_seconds", perf_counter() - start)
+        record_property("qha_cold_reply_bytes", len(json.dumps(first, separators=(",", ":")).encode()))
+        assert first["status"] == "review", first
+        assert len(first["volume_observations"]) == 6
+        assert len(first["eos_sensitivity"]) == 8
+        assert all(row["status"] == "review" for row in first["phonon_mesh_comparison"]["rows"])
+        scan = first["equilibrium_conditions"]
+        assert [row["status"] for row in scan] == [
+            "exact_temperature", "interpolated_temperature", "outside_temperature_grid",
+        ]
+        rows = first["temperature_k"]
+        first_interior = rows.index(200)
+        volumes = first["equilibrium_volume_angstrom3"]
+        alpha = (volumes[first_interior + 1] - volumes[first_interior - 1]) / 400 / volumes[first_interior]
+        assert first["thermal_expansion_per_k"][first_interior] == pytest.approx(alpha)
+        pressure = first["eos_sensitivity"][1]["rows"]
+        assert pressure[1]["equilibrium_volume_angstrom3"] < volumes[1]
+        start = perf_counter()
+        warm = run()
+        record_property("qha_warm_seconds", perf_counter() - start)
+        cold_bytes = sum(row["reviewed_artifact_size_bytes"] for row in first["volume_observations"])
+        record_property("qha_cold_source_size_bytes", cold_bytes)
+        assert cold_bytes > 0
+        assert not any(row["reviewed_artifact_size_bytes"] for row in warm["volume_observations"])
+        assert warm["source_sha256"] == first["source_sha256"]
+        directory, points = all_points[0]
+        missing = directory / points[0]["id"] / "vasprun.xml"
+        raw = missing.read_bytes()
+        missing.unlink()
+        incomplete = run()
+        assert incomplete["status"] == "incomplete"
+        retry, = incomplete["retry_points"]
+        assert list(retry["retry_points"]) == [points[0]["id"]]
+        missing.write_bytes(raw)
+        recovered = run()
+        assert recovered["source_sha256"] == first["source_sha256"]
+        assert recovered["equilibrium_conditions"] == first["equilibrium_conditions"]
+        assert recovered["volume_observations"][0]["reviewed_artifact_size_bytes"] < cold_bytes
+        record_property("qha_single_changed_source_size_bytes",
+                        recovered["volume_observations"][0]["reviewed_artifact_size_bytes"])
+        point = spec["volume_points"][0]
+        point["structure_sha256"] = "0" * 64
+        assert run()["retry_points"] == [{
+            "source_ref": point["source_ref"], "reason": "phonon_qha_unitcell_poscar_digest_mismatch",
+        }]
+        point.pop("structure_sha256")
+        for image in points:
+            _write_point(directory, image, forces_sign=-1)
+        unstable = run()
+        assert unstable["status"] == "blocked"
+        assert unstable["retry_points"][0]["reason"] == "blocked_by_imaginary_modes"
+        assert unstable["volume_observations"][1]["harmonic"]["thermal_status"] == "review"
+    finally:
+        process.kill()
+        process.wait()
 
 
 def test_qha_volume_temperature_stdio(tmp_path, monkeypatch):
@@ -213,6 +326,59 @@ def _direct_lbte(root, spec, harmonic_forces, transport_forces):
     return engine.thermal_conductivity.kappa[0]
 
 
+def _electronic_lattice_projection(process, evidence, lattice_reference, tensor, skill_example, call_mcp_tool):
+    route = call_mcp_tool(process, "chem_compute_list_tools", {
+        "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+    })
+    assert route["tool_count"] == 1
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="boltzwann_tables")
+    args["workdir"] = str(evidence)
+    sample = args["analysis_batch"]["samples"][0]
+
+    def bind(reference, content):
+        raw = content.encode()
+        (evidence / reference["path"]).write_bytes(raw)
+        reference["source_sha256"] = hashlib.sha256(raw).hexdigest()
+
+    bind(sample, """| Relaxation Time (fs) : 10 |
+  k-grid used for band interpolation in BoltzWann: 20x30x40
+| Minimum Value of Chemical Potential (eV) : 1 |
+| Maximum Value of Chemical Potential (eV) : 1 |
+| Step size for Chemical Potential (eV) : .2 |
+| Minimum Value of Temperature (K) : 300 |
+| Maximum Value of Temperature (K) : 300 |
+| Step size for Temperature (K) : 50 |
+Number of electrons per state: 2
+Transport properties calculated.
+""")
+    for table, columns, values in (
+        ("conductivity", "ElCond_xx ElCond_xy ElCond_yy ElCond_xz ElCond_yz ElCond_zz", "2 0 3 0 0 4"),
+        ("seebeck", "Seebeck_xx Seebeck_xy Seebeck_xz Seebeck_yx Seebeck_yy Seebeck_yz Seebeck_zx Seebeck_zy Seebeck_zz",
+         ".001 0 0 0 .001 0 0 0 .001"),
+        ("heat_current_coefficient", "Kappa_xx Kappa_xy Kappa_yy Kappa_xz Kappa_yz Kappa_zz", ".5 0 .6 0 0 .7"),
+    ):
+        bind(sample["transport_tables"][table], f"# Mu(eV) Temp(K) {columns}\n1 300 {values}\n")
+    rotation = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
+    direction = np.array([2, -1, 1])
+    sample["transport_analysis"] = {
+        "direction": direction.tolist(),
+        "lattice_phono3py": {
+            **lattice_reference, "material_id": "model-NaCl",
+            "electronic_source_sha256": sample["source_sha256"],
+            "phonon_to_electronic_rotation": rotation.tolist(),
+        },
+    }
+    result = call_mcp_tool(process, "chem_compute_call_tool", {
+        "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+    })["result"]
+    assert result["status"] == "ok", result
+    page = result["records"][0]["transport_analysis"]
+    row, = page["rows"]
+    expected = direction @ rotation @ tensor @ rotation.T @ direction / (direction @ direction)
+    assert row["lattice_thermal_conductivity_w_m_k"] == pytest.approx(expected)
+    assert row["total_zt"] is not None
+
+
 @pytest.mark.parametrize("method", ["harmonic", "rta", "lbte"])
 def test_native_force_series_stdio(tmp_path, monkeypatch, method, record_property):
     transport = method != "harmonic"
@@ -322,6 +488,29 @@ def test_native_force_series_stdio(tmp_path, monkeypatch, method, record_propert
             direct = _direct_lbte(tmp_path, spec, harmonic_forces, transport_forces)
             voigt = tensors[:, [0, 1, 2, 1, 0, 0], [0, 1, 2, 2, 2, 1]]
             np.testing.assert_allclose(voigt, direct, rtol=1e-8, atol=1e-9)
+            qha = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon",
+                                case="phonon_qha_equilibrium_transport")["arguments"]
+            qha["workdir"] = str(evidence)
+            join = qha["qha"]["equilibrium_transport"]
+            for condition in join["sources"]:
+                condition["phono3py"] = {
+                    key: lbte["readback_arguments"][key]
+                    for key in ("kappa_file", "thermal_conductivity_unit", "solver", "primitive_cell")
+                }
+            joined = run(qha)
+            assert joined["status"] == "review", joined
+            paired = joined["equilibrium_transport"]
+            assert [row["transport"]["tensor_w_m_k"] for row in paired] == tensors.tolist()
+            lattice = paired[0]["transport"]["lattice_phono3py"]
+            assert lattice == lbte["lattice_phono3py"]
+            _electronic_lattice_projection(process, evidence, lattice, tensors[0], skill_example, call_mcp_tool)
+            join["sources"][1]["temperature_k"] = 450
+            partial_join = run(qha)
+            assert partial_join["status"] == "partial"
+            assert partial_join["equilibrium_transport"][0] == paired[0]
+            assert partial_join["equilibrium_transport"][1]["transport"]["reason"] == "phono3py_requested_temperature_missing"
+            join["volume_tolerance_angstrom3"] = 0
+            assert run(qha)["equilibrium_transport"][0]["transport"]["reason"] == "transport_equilibrium_volume_mismatch"
             unit = np.asarray([1, 1, 0]) / np.sqrt(2)
             assert lbte["directional_kappa_w_m_k"] == pytest.approx(unit @ tensors @ unit)
             other = run({"workdir": str(evidence), "phono3py": comparison["readback_arguments"]})["phono3py"]

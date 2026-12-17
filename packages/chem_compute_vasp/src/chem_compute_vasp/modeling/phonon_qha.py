@@ -6,9 +6,168 @@ import hashlib
 import json
 import math
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+_THERMAL_FIELDS = ("free_energy_kj_mol", "entropy_j_mol_k", "heat_capacity_j_mol_k")
+
+
+def _collected_series(root, spec, points, temperatures):
+    from chem_compute_vasp.modeling.phonon_native import collect_qha_volume
+
+    force_spec = {**spec["force_series"], "temperatures_k": temperatures.tolist()}
+    reference_settings = None
+    ready, waiting, observations = [], [], []
+    for point in points:
+        ref = point["source_ref"]
+        try:
+            directory = Path(point["force_directory"])
+            target = root / directory
+            if directory.is_absolute() or ".." in directory.parts or target.is_symlink() or (
+                not target.resolve().is_relative_to(root)
+            ):
+                raise ValueError("phonon_qha_force_directory_must_be_under_workdir")
+            options = {**force_spec}
+            if "born_sha256" in point:
+                options["born_sha256"] = point["born_sha256"]
+            collected = collect_qha_volume(target, options, point, spec.get("comparison_mesh"))
+            observations.append({"source_ref": ref, **collected})
+            if collected["status"] != "review":
+                reason = (collected["harmonic"]["thermal_status"] if collected["status"] == "blocked"
+                          else "collection_incomplete")
+                waiting.append({"source_ref": ref, "reason": reason, "retry_points": collected["retry_points"]})
+                continue
+            settings = [collected[key] for key in ("symbols", "masses_amu", "static_settings", "force_settings")]
+            if reference_settings is None:
+                reference_settings = settings
+            if settings != reference_settings:
+                raise ValueError("phonon_qha_volume_series_method_species_or_mass_mismatch")
+            harmonic = collected["harmonic"]
+            if harmonic["temperature_k"] != temperatures.tolist():
+                raise ValueError("phonon_qha_force_temperature_axis_mismatch")
+            row = {**point, "static_energy_ev": collected["static_energy_ev"],
+                   "structure_sha256": collected["unitcell_sha256"], "imaginary_mode_count": 0,
+                   **{key: harmonic[key] for key in _THERMAL_FIELDS}}
+            ready.append(row)
+        except (OSError, ValueError, RuntimeError, ArithmeticError) as exc:
+            waiting.append({"source_ref": ref, "reason": str(exc)})
+    return ready, waiting, observations
+
+
+def _eos_sensitivity(volumes, rows_ev, temperatures, source_refs, eos, pressure, spec):
+    from phonopy.physical_units import get_physical_units
+    from phonopy.qha.eos import fit_to_eos, get_eos
+
+    units = get_physical_units()
+    comparisons = [
+        (model, pressure, None) for model in spec.get("comparison_eos", []) if model != eos
+    ] + [
+        (eos, value, None) for value in spec.get("comparison_pressures_gpa", []) if value != pressure
+    ]
+    if spec.get("leave_one_volume_out"):
+        comparisons += [(eos, pressure, index) for index in range(len(volumes))]
+    results = []
+    for model, load, omit in comparisons:
+        mask = np.arange(len(volumes)) != omit if omit is not None else slice(None)
+        selected = volumes[mask]
+        fit_model = get_eos(model)
+        rows = []
+        for temperature, energies in zip(temperatures, rows_ev, strict=True):
+            row = {"temperature_k": float(temperature)}
+            if len(selected) < 5:
+                rows.append(dict(row, status="insufficient_volumes"))
+                continue
+            observable = energies[mask] + selected * load / units.EVAngstromToGPa
+            try:
+                fit = fit_to_eos(selected, observable, fit_model)
+                if fit is None:
+                    raise ValueError("fit_failed")
+                gibbs, modulus, _, volume = fit
+                if not np.isfinite(fit).all() or not selected[0] < volume < selected[-1] or modulus <= 0:
+                    raise ValueError("unbracketed_or_unstable_minimum")
+                residual = np.max(np.abs(fit_model(selected, *fit) - observable))
+                rows.append(dict(row, status="review", equilibrium_volume_angstrom3=float(volume),
+                                 bulk_modulus_gpa=float(modulus * units.EVAngstromToGPa),
+                                 gibbs_free_energy_ev_per_cell=float(gibbs), max_fit_residual_ev=float(residual)))
+            except (ValueError, RuntimeError, TypeError, ArithmeticError) as exc:
+                rows.append(dict(row, status="unavailable", reason=str(exc)))
+        results.append({"eos": model, "pressure_gpa": load,
+                        "omitted_source_ref": None if omit is None else source_refs[omit], "rows": rows})
+    return results
+
+
+def _equilibrium_conditions(targets, temperatures, equilibrium, supported, volumes, refs, omitted):
+    rows = []
+    for value in targets:
+        row = {"temperature_k": value}
+        index = int(np.searchsorted(temperatures, value))
+        exact = index < len(temperatures) and temperatures[index] == value
+        left = index if exact else index - 1
+        if left < 0 or index == len(temperatures):
+            rows.append(dict(row, status="outside_temperature_grid"))
+            continue
+        if not supported[left] or not supported[index]:
+            rows.append(dict(row, status="unbracketed_equilibrium_fit"))
+            continue
+        if np.any((omitted > temperatures[left]) & (omitted < temperatures[index])):
+            rows.append(dict(row, status="interpolation_crosses_failed_eos_fit"))
+            continue
+        volume = float(np.interp(value, temperatures, equilibrium))
+        upper = int(np.searchsorted(volumes, volume))
+        lower = upper if volumes[upper] == volume else upper - 1
+        rows.append(dict(row, status="exact_temperature" if exact else "interpolated_temperature",
+                         equilibrium_volume_angstrom3=volume,
+                         temperature_bracket_k=[float(temperatures[left]), float(temperatures[index])],
+                         sampled_volume_bracket_angstrom3=[float(volumes[lower]), float(volumes[upper])],
+                         sampled_volume_source_refs=[refs[lower], refs[upper]],
+                         transport_scope="target_volume_requires_matching_transport_cell"))
+    return rows
+
+
+def _match_equilibrium_transport(workdir, conditions, requests, tolerance):
+    from chem_compute_vasp.phonon_transport import read_thermal_conductivity
+
+    by_temperature = {row["temperature_k"]: row for row in requests}
+    if len(by_temperature) != len(requests):
+        raise ValueError("phonon_qha_transport_temperatures_must_be_distinct")
+    sources = {}
+    for condition in conditions:
+        temperature = condition["temperature_k"]
+        if "equilibrium_volume_angstrom3" not in condition:
+            condition["transport"] = {"status": "unavailable", "reason": condition["status"]}
+            continue
+        request = by_temperature[temperature]["phono3py"]
+        key = json.dumps(request, sort_keys=True)
+        try:
+            if key not in sources:
+                sources[key] = read_thermal_conductivity(workdir, request)
+            report = sources[key]
+            actual = report["primitive_cell"]["primitive_volume_angstrom3"]
+            target = condition["equilibrium_volume_angstrom3"]
+            if abs(actual - target) > tolerance:
+                condition["transport"] = {"status": "unavailable", "reason": "transport_equilibrium_volume_mismatch",
+                                          "observed_volume_angstrom3": actual, "target_volume_angstrom3": target}
+                continue
+            temperatures = report["temperature_k"]
+            if temperature not in temperatures:
+                raise ValueError("phono3py_requested_temperature_missing")
+            index = temperatures.index(temperature)
+            digest = report["source_sha256"]
+            reference = {
+                "source": {"id": f"phonon-{digest[:16]}", "path": request["kappa_file"], "source_sha256": digest},
+                "unit": "W/m/K",
+            }
+            if "solver" in request:
+                reference["solver"] = request["solver"]
+            condition["transport"] = {
+                "status": "review", "observed_volume_angstrom3": actual, "volume_difference_angstrom3": actual - target,
+                "mesh": report["mesh"], "tensor_w_m_k": report["kappa_tensors_w_m_k"][index],
+                "solver_evidence": report["solver_evidence"], "lattice_phono3py": reference,
+            }
+        except (ImportError, OSError, ValueError, ArithmeticError) as exc:
+            condition["transport"] = {"status": "unavailable", "reason": str(exc)}
 
 
 def _finite_array(values: Any, shape: tuple[int, ...], label: str) -> np.ndarray:
@@ -93,7 +252,7 @@ def _transport_handoff(points: list[dict[str, Any]], temperatures: np.ndarray, s
     }
 
 
-def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
+def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str, Any]:
     """Run Phonopy's QHA over same-cell volume points.
 
     Static energies are eV per cell. Phonon free energies are kJ/mol of the
@@ -102,12 +261,12 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
     """
 
     from phonopy.api_qha import QHA
+    from phonopy.physical_units import get_physical_units
 
     points = spec.get("volume_points")
     if not isinstance(points, list) or len(points) < 5:
         raise ValueError("phonon_qha_requires_at_least_five_volume_points")
     volumes = np.asarray([point.get("volume_angstrom3") for point in points], dtype=float)
-    energies = np.asarray([point.get("static_energy_ev") for point in points], dtype=float)
     if any(not isinstance(point.get("source_ref"), str) or not point["source_ref"] for point in points):
         raise ValueError("phonon_qha_source_ref_required")
     structure_hashes = [point.get("structure_sha256") for point in points]
@@ -127,11 +286,12 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("phonon_qha_volumes_must_be_increasing_distinct_positive")
     temperatures = _temperatures(spec.get("temperatures_k"))
+    refs = [point["source_ref"] for point in points]
+    if len(set(refs)) != len(refs):
+        raise ValueError("phonon_qha_volume_source_refs_must_be_distinct")
     atom_counts = [point.get("unit_cell_atoms") for point in points]
     if any(type(value) is not int or value < 1 for value in atom_counts) or len(set(atom_counts)) != 1:
         raise ValueError("phonon_qha_unit_cell_atom_count_mismatch")
-    if not np.isfinite(energies).all():
-        raise ValueError("phonon_qha_static_energies_invalid")
     energy_reference = spec.get("energy_reference", "same_unit_cell_total")
     if energy_reference != "same_unit_cell_total":
         raise ValueError("phonon_qha_energy_reference_must_be_same_unit_cell_total")
@@ -141,6 +301,36 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
     reference_ref = spec.get("reference_ref")
     if reference_ref and point_references and point_references[0] != reference_ref:
         raise ValueError("phonon_qha_reference_state_mismatch")
+    collected = None
+    if "force_series" in spec:
+        if workdir is None:
+            raise ValueError("phonon_qha_force_series_requires_workdir")
+        directories = [point.get("force_directory") for point in points]
+        if None in directories or len(set(directories)) != len(directories) or any(
+            "force_plan_sha256" not in point or any(key in point for key in (*_THERMAL_FIELDS, "static_energy_ev"))
+            for point in points
+        ):
+            raise ValueError("phonon_qha_force_series_requires_distinct_directories_and_plan_digests")
+        mesh = spec.get("comparison_mesh")
+        if mesh is not None and (
+            3 * atom_counts[0] * math.prod(mesh) > 65536 or math.prod(mesh) > 4096
+            or mesh == spec["force_series"]["mesh"]
+            or not 0 < spec.get("comparison_tolerance_ev_per_cell", 0) < math.inf
+        ):
+            raise ValueError("phonon_qha_comparison_requires_distinct_bounded_mesh_and_positive_tolerance")
+        points, retry, collected = _collected_series(workdir, spec, points, temperatures)
+        if retry:
+            blocked = any(row["reason"].startswith("blocked_by_imaginary") for row in retry)
+            return {"status": "blocked" if blocked else "incomplete",
+                    "retry_points": retry, "volume_observations": collected,
+                    "scientific_qualification_status": "not_evaluated"}
+    elif "comparison_mesh" in spec or any(
+        any(key in point for key in ("force_directory", "force_plan_sha256", "born_sha256")) for point in points
+    ):
+        raise ValueError("phonon_qha_collected_options_require_force_series")
+    energies = np.asarray([point.get("static_energy_ev") for point in points], dtype=float)
+    if not np.isfinite(energies).all():
+        raise ValueError("phonon_qha_static_energies_invalid")
 
     shape = (len(temperatures), len(points))
     retry_points = [
@@ -187,8 +377,6 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
     if eos not in {"vinet", "murnaghan", "birch_murnaghan"}:
         raise ValueError("phonon_qha_eos_unsupported")
     pressure = spec.get("pressure_gpa")
-    if pressure is not None and pressure < 0:
-        raise ValueError("phonon_qha_pressure_must_be_nonnegative")
     if "t_max" in spec and (
         not isinstance(spec["t_max"], (int, float))
         or not math.isfinite(spec["t_max"])
@@ -203,10 +391,24 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
         "pressure_gpa": pressure,
         "eos": eos,
         "t_max": spec.get("t_max"),
+        "force_series": spec.get("force_series"),
+        "force_observations": None if collected is None else [
+            {key: row[key] for key in ("static_xml_sha256", "force_xml_sha256", "nac")} for row in collected
+        ],
     }
     source_sha256 = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+    if np.any(imaginary):
+        return {
+            "status": "blocked", "source_sha256": source_sha256,
+            "blockers": ["imaginary_modes_require_anharmonic_review"],
+            "point_imaginary_mode_count": imaginary.tolist(), "volume_angstrom3": volumes.tolist(),
+            "static_energy_ev_per_cell": energies.tolist(), "scientific_qualification_status": "not_evaluated",
+            "retry_points": [{"source_ref": refs[index], "reason": "imaginary_modes_require_anharmonic_review",
+                              "recovery": "recollect_force_set_or_use_anharmonic_phonon_method"}
+                             for index in np.flatnonzero(imaginary)],
+        }
     qha = QHA(
         volumes,
         energies,
@@ -218,7 +420,10 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
         eos=eos,
         t_max=spec.get("t_max"),
     )
-    qha.run()
+    try:
+        qha.run()
+    except (IndexError, TypeError) as exc:
+        raise ValueError("phonon_qha_native_eos_fit_failed") from exc
     volume_temperature = np.asarray(qha.volume_temperature, dtype=float)
     n_temperatures = len(volume_temperature)
     output_temperatures = np.asarray(qha._temperatures[:n_temperatures], dtype=float)
@@ -226,32 +431,57 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("phonon_qha_equilibrium_volume_unavailable")
     if not np.isfinite(qha.gibbs_temperature).all():
         raise ValueError("phonon_qha_gibbs_temperature_nonfinite")
-    blockers = []
-    if np.any(imaginary):
-        blockers.append("imaginary_modes_require_anharmonic_review")
-    if not (volumes[0] < volume_temperature[0] < volumes[-1]):
-        blockers.append("zero_temperature_equilibrium_volume_outside_bracket")
+    units = get_physical_units()
+    pv = volumes * (pressure or 0) / units.EVAngstromToGPa
+    supported = (volume_temperature > volumes[0]) & (volume_temperature < volumes[-1]) & (
+        np.asarray(qha.bulk_modulus_temperature) > 0
+    )
+    expected_temperatures = temperatures[:-1]
+    if "t_max" in spec:
+        expected_temperatures = expected_temperatures[expected_temperatures <= spec["t_max"]]
+    omitted = np.setdiff1d(expected_temperatures, output_temperatures)
+    blockers = [] if supported.all() else ["equilibrium_volume_unbracketed_or_unstable"]
+    if omitted.size:
+        blockers.append("native_eos_fit_temperatures_missing")
+
+    def qualified(values, mask=supported):
+        return [float(value) if usable and math.isfinite(value) else None
+                for value, usable in zip(values, mask, strict=True)]
+
+    # Phonopy keeps one additional fitted temperature for central differences.
+    support = qha._equiv_volumes
+    derivative_mask = supported.copy()
+    derivative_mask[0] = supported[0] and output_temperatures[0] == 0
+    native_indices = np.searchsorted(temperatures, qha._temperatures)
+    derivative_mask[1:] &= (supported[:-1] & (support[2:] > volumes[0]) & (support[2:] < volumes[-1])
+                            & (np.diff(native_indices)[:-1] == 1) & (np.diff(native_indices)[1:] == 1))
+    helmholtz = energies + free_energy / units.EvTokJmol
+    selected = output_temperatures <= spec.get("t_max", math.inf)
+    usable = supported & selected
+
+    def select(values, mask=supported):
+        return qualified(np.asarray(values)[selected], mask[selected])
+
     result = {
-        "status": "blocked" if blockers else "review",
+        "status": ("partial" if usable.any() else "blocked") if blockers else "review",
         "scientific_qualification_status": "not_evaluated",
         "blockers": blockers,
         "source_sha256": source_sha256,
         "eos": eos,
         "pressure_gpa": pressure,
-        "pressure_volume_ev_per_cell": (
-            (volumes * float(pressure) / 160.217733).tolist() if pressure is not None else [0.0] * len(volumes)
-        ),
+        "pressure_volume_ev_per_cell": pv.tolist(),
         "unit_cell_atoms": atom_counts[0],
         "volume_angstrom3": volumes.tolist(),
         "static_energy_ev_per_cell": energies.tolist(),
-        "temperature_k": output_temperatures.tolist(),
-        "equilibrium_volume_angstrom3": volume_temperature.tolist(),
-        "gibbs_free_energy_ev_per_cell": np.asarray(qha.gibbs_temperature, dtype=float).tolist(),
-        "bulk_modulus_gpa": np.asarray(qha.bulk_modulus_temperature, dtype=float).tolist(),
-        "thermal_expansion_per_k": np.asarray(qha.thermal_expansion, dtype=float).tolist(),
-        "heat_capacity_p_j_mol_k": np.asarray(qha.heat_capacity_P_numerical, dtype=float).tolist(),
-        "gruneisen_parameter": np.asarray(qha.gruneisen_temperature, dtype=float).tolist(),
-        "helmholtz_volume_ev_per_cell": np.asarray(qha.helmholtz_volume, dtype=float).tolist(),
+        "temperature_k": output_temperatures[selected].tolist(),
+        "equilibrium_volume_angstrom3": select(volume_temperature),
+        "gibbs_free_energy_ev_per_cell": select(qha.gibbs_temperature),
+        "bulk_modulus_gpa": select(qha.bulk_modulus_temperature),
+        "thermal_expansion_per_k": select(qha.thermal_expansion, derivative_mask),
+        "heat_capacity_p_j_mol_k": select(qha.heat_capacity_P_numerical, derivative_mask),
+        "gruneisen_parameter": select(qha.gruneisen_temperature, derivative_mask),
+        "helmholtz_volume_ev_per_cell": helmholtz[np.searchsorted(temperatures, output_temperatures[selected])].tolist(),
+        "retry_temperatures_k": np.union1d(omitted, output_temperatures[selected & ~supported]).tolist(),
         "point_imaginary_mode_count": imaginary.tolist(),
         "volume_point_sources": [
             {"source_ref": point["source_ref"], **({"structure_sha256": point["structure_sha256"]}
@@ -275,14 +505,51 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
     result["transport_handoff"] = _transport_handoff(points, temperatures, spec)
     if result["transport_handoff"].get("status") == "partial":
         result["blockers"].append("transport_mesh_not_converged")
-        result["status"] = "partial"
-    if np.any(imaginary):
-        result["retry_points"] = [
-            {
-                "source_ref": points[index]["source_ref"],
-                "reason": "imaginary_modes_require_anharmonic_review",
-                "recovery": "recollect_force_set_or_use_anharmonic_phonon_method",
-            }
-            for index in np.flatnonzero(imaginary)
-        ]
+        if result["status"] == "review":
+            result["status"] = "partial"
+    if collected is not None:
+        result["volume_observations"] = collected
+        if "comparison_mesh" in spec:
+            result["phonon_mesh_comparison"] = _mesh_comparison(collected, spec, temperatures)
+    if spec.get("equilibrium_temperatures_k"):
+        result["equilibrium_conditions"] = _equilibrium_conditions(
+            spec["equilibrium_temperatures_k"], output_temperatures[selected], volume_temperature[selected],
+            supported[selected], volumes, refs, omitted,
+        )
+    if options := spec.get("equilibrium_transport"):
+        if workdir is None:
+            raise ValueError("phonon_qha_equilibrium_transport_requires_workdir")
+        requests = options["sources"]
+        tolerance = options["volume_tolerance_angstrom3"]
+        if not 0 <= tolerance < math.inf:
+            raise ValueError("phonon_qha_transport_volume_tolerance_invalid")
+        conditions = _equilibrium_conditions(
+            [row["temperature_k"] for row in requests], output_temperatures[selected], volume_temperature[selected],
+            supported[selected], volumes, refs, omitted,
+        )
+        _match_equilibrium_transport(workdir, conditions, requests, tolerance)
+        result["equilibrium_transport"] = conditions
+        if result["status"] == "review" and any(row["transport"]["status"] != "review" for row in conditions):
+            result["status"] = "partial"
+    if options := spec.get("sensitivity"):
+        result["eos_sensitivity"] = _eos_sensitivity(volumes, helmholtz, temperatures, refs, eos, pressure or 0, options)
     return result
+
+
+def _mesh_comparison(observations, spec, temperatures):
+    from phonopy.physical_units import get_physical_units
+
+    tolerance = spec["comparison_tolerance_ev_per_cell"]
+    rows = []
+    for point in observations:
+        reference = point["harmonic"]
+        comparison = point["comparison_harmonic"]
+        row = {"source_ref": point["source_ref"], "mesh": comparison["mesh"]}
+        if comparison["thermal_status"] != "review" or comparison["temperature_k"] != temperatures.tolist():
+            rows.append(dict(row, status="unavailable", reason=comparison.get("reason", comparison["thermal_status"])))
+            continue
+        difference = np.asarray(comparison["free_energy_kj_mol"]) - reference["free_energy_kj_mol"]
+        maximum = float(np.max(np.abs(difference)) / get_physical_units().EvTokJmol)
+        rows.append(dict(row, status="review", max_helmholtz_difference_ev_per_cell=maximum,
+                         within_tolerance=maximum <= tolerance))
+    return {"reference_mesh": spec["force_series"]["mesh"], "tolerance_ev_per_cell": tolerance, "rows": rows}
