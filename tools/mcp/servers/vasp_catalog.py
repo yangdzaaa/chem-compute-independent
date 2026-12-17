@@ -1308,6 +1308,7 @@ def _phonon_qha_schema() -> JsonDict:
             "entropy_j_mol_k": {"type": "array", "minItems": 3, "maxItems": 128, "items": {"type": "number"}},
             "heat_capacity_j_mol_k": {"type": "array", "minItems": 3, "maxItems": 128, "items": {"type": "number"}},
             "imaginary_mode_count": {"type": "integer", "minimum": 0},
+            "reference_ref": {"type": "string", "minLength": 1},
         },
         required=["source_ref", "volume_angstrom3", "static_energy_ev", "unit_cell_atoms"],
     )
@@ -1321,6 +1322,38 @@ def _phonon_qha_schema() -> JsonDict:
             "pressure_gpa": {"type": "number", "minimum": 0},
             "eos": {"enum": ["vinet", "murnaghan", "birch_murnaghan"]},
             "t_max": {"type": "number", "minimum": 0},
+            "reference_ref": {"type": "string", "minLength": 1},
+            "energy_reference": {"const": "same_unit_cell_total"},
+            "transport_handoff": {
+                "type": "object", "additionalProperties": False,
+                "required": ["volume_source_ref", "volume_angstrom3", "temperature_k",
+                             "comparison_tolerance_w_m_k", "mesh_results"],
+                "properties": {
+                    "volume_source_ref": {"type": "string", "minLength": 1},
+                    "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
+                    "temperature_k": {"type": "array", "minItems": 1, "maxItems": 128,
+                                      "uniqueItems": True, "items": {"type": "number", "minimum": 0}},
+                    "comparison_tolerance_w_m_k": {"type": "number", "exclusiveMinimum": 0},
+                    "mesh_results": {
+                        "type": "array", "minItems": 2, "maxItems": 8,
+                        "items": {
+                            "type": "object", "additionalProperties": False,
+                            "required": ["source_ref", "mesh", "kappa_tensors_w_m_k"],
+                            "properties": {
+                                "source_ref": {"type": "string", "minLength": 1},
+                                "mesh": {"type": "array", "minItems": 3, "maxItems": 3,
+                                         "items": {"type": "integer", "minimum": 1}},
+                                "kappa_tensors_w_m_k": {
+                                    "type": "array", "minItems": 1, "maxItems": 128,
+                                    "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                                              "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                                                        "items": {"type": "number"}}},
+                                },
+                            },
+                        },
+                    },
+                },
+            },
         },
         required=["volume_points", "temperatures_k"],
     )

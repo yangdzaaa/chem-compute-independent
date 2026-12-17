@@ -18,17 +18,79 @@ def _finite_array(values: Any, shape: tuple[int, ...], label: str) -> np.ndarray
     return array
 
 
-def _temperatures(values: Any) -> np.ndarray:
+def _temperatures(values: Any, minimum: int = 3) -> np.ndarray:
     temperatures = np.asarray(values, dtype=float)
     if (
         temperatures.ndim != 1
-        or len(temperatures) < 3
+        or len(temperatures) < minimum
         or not np.isfinite(temperatures).all()
         or np.any(temperatures < 0)
         or any(left >= right for left, right in pairwise(temperatures.tolist()))
     ):
         raise ValueError("phonon_qha_temperatures_must_be_increasing_nonnegative")
     return temperatures
+
+
+def _transport_handoff(points: list[dict[str, Any]], temperatures: np.ndarray, spec: dict[str, Any]) -> dict[str, Any]:
+    handoff = spec.get("transport_handoff")
+    if handoff is None:
+        return {}
+    source_ref = handoff.get("volume_source_ref")
+    matching = [point for point in points if point.get("source_ref") == source_ref]
+    if len(matching) != 1:
+        raise ValueError("phonon_qha_transport_volume_source_missing")
+    volume = handoff.get("volume_angstrom3")
+    if not isinstance(volume, (int, float)) or not math.isfinite(volume):
+        raise ValueError("phonon_qha_transport_volume_invalid")
+    if not math.isclose(volume, matching[0]["volume_angstrom3"], rel_tol=0, abs_tol=1e-9):
+        raise ValueError("phonon_qha_transport_volume_source_mismatch")
+    transport_temperatures = _temperatures(handoff.get("temperature_k"), minimum=1)
+    if not set(transport_temperatures).issubset(set(temperatures)):
+        raise ValueError("phonon_qha_transport_temperature_grid_mismatch")
+    tolerance = handoff.get("comparison_tolerance_w_m_k")
+    if not isinstance(tolerance, (int, float)) or not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("phonon_qha_transport_comparison_tolerance_invalid")
+    mesh_rows = handoff.get("mesh_results")
+    if not isinstance(mesh_rows, list) or len(mesh_rows) < 2:
+        raise ValueError("phonon_qha_transport_requires_two_mesh_results")
+    rows = []
+    for row in mesh_rows:
+        mesh = row.get("mesh")
+        if (
+            not isinstance(mesh, list) or len(mesh) != 3
+            or any(type(value) is not int or value < 1 for value in mesh)
+        ):
+            raise ValueError("phonon_qha_transport_mesh_invalid")
+        tensor = np.asarray(row.get("kappa_tensors_w_m_k"), dtype=float)
+        if tensor.shape != (len(transport_temperatures), 3, 3) or not np.isfinite(tensor).all():
+            raise ValueError("phonon_qha_transport_tensor_shape_invalid")
+        if not np.allclose(tensor, tensor.swapaxes(1, 2), rtol=0, atol=1e-10):
+            raise ValueError("phonon_qha_transport_tensor_not_symmetric")
+        if np.any(np.linalg.eigvalsh(tensor) < -1e-10):
+            raise ValueError("phonon_qha_transport_tensor_not_positive_semidefinite")
+        rows.append({"source_ref": row.get("source_ref"), "mesh": mesh, "tensor": tensor})
+    reference = max(rows, key=lambda row: math.prod(row["mesh"]))
+    compared = []
+    for row in rows:
+        differences = row["tensor"] - reference["tensor"]
+        spectral = float(max(np.max(np.abs(np.linalg.eigvalsh(matrix))) for matrix in differences))
+        compared.append({
+            "source_ref": row["source_ref"],
+            "mesh": row["mesh"],
+            "max_tensor_spectral_difference_w_m_k": spectral,
+            "within_tolerance": spectral <= tolerance,
+        })
+    return {
+        "status": "review" if all(row["within_tolerance"] for row in compared) else "partial",
+        "volume_source_ref": source_ref,
+        "volume_angstrom3": float(volume),
+        "temperature_k": transport_temperatures.tolist(),
+        "comparison_tolerance_w_m_k": float(tolerance),
+        "reference_mesh": reference["mesh"],
+        "mesh_convergence_status": "review" if all(row["within_tolerance"] for row in compared) else "not_converged",
+        "rows": compared,
+        "scope": "fixed_qha_volume_transport_mesh_comparison",
+    }
 
 
 def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
@@ -70,6 +132,15 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("phonon_qha_unit_cell_atom_count_mismatch")
     if not np.isfinite(energies).all():
         raise ValueError("phonon_qha_static_energies_invalid")
+    energy_reference = spec.get("energy_reference", "same_unit_cell_total")
+    if energy_reference != "same_unit_cell_total":
+        raise ValueError("phonon_qha_energy_reference_must_be_same_unit_cell_total")
+    point_references = [point.get("reference_ref") for point in points if point.get("reference_ref")]
+    if point_references and len(set(point_references)) != 1:
+        raise ValueError("phonon_qha_reference_state_mismatch")
+    reference_ref = spec.get("reference_ref")
+    if reference_ref and point_references and point_references[0] != reference_ref:
+        raise ValueError("phonon_qha_reference_state_mismatch")
 
     shape = (len(temperatures), len(points))
     retry_points = [
@@ -160,13 +231,16 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
         blockers.append("imaginary_modes_require_anharmonic_review")
     if not (volumes[0] < volume_temperature[0] < volumes[-1]):
         blockers.append("zero_temperature_equilibrium_volume_outside_bracket")
-    return {
+    result = {
         "status": "blocked" if blockers else "review",
         "scientific_qualification_status": "not_evaluated",
         "blockers": blockers,
         "source_sha256": source_sha256,
         "eos": eos,
         "pressure_gpa": pressure,
+        "pressure_volume_ev_per_cell": (
+            (volumes * float(pressure) / 160.217733).tolist() if pressure is not None else [0.0] * len(volumes)
+        ),
         "unit_cell_atoms": atom_counts[0],
         "volume_angstrom3": volumes.tolist(),
         "static_energy_ev_per_cell": energies.tolist(),
@@ -195,3 +269,20 @@ def solve_qha(spec: dict[str, Any]) -> dict[str, Any]:
             "reference": "volume_points_same_composition_and_unit_cell",
         },
     }
+    if point_references or reference_ref:
+        result["reference_ref"] = reference_ref or point_references[0]
+    result["energy_reference"] = energy_reference
+    result["transport_handoff"] = _transport_handoff(points, temperatures, spec)
+    if result["transport_handoff"].get("status") == "partial":
+        result["blockers"].append("transport_mesh_not_converged")
+        result["status"] = "partial"
+    if np.any(imaginary):
+        result["retry_points"] = [
+            {
+                "source_ref": points[index]["source_ref"],
+                "reason": "imaginary_modes_require_anharmonic_review",
+                "recovery": "recollect_force_set_or_use_anharmonic_phonon_method",
+            }
+            for index in np.flatnonzero(imaginary)
+        ]
+    return result
