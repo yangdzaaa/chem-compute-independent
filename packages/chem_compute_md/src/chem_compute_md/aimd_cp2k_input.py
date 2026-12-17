@@ -20,6 +20,7 @@ def input_evidence(path):
     if len(raw) > 1024 * 1024:
         raise ValueError("CP2K input exceeds the metadata inspection budget")
     values, sections, dependencies = {}, [], {}
+    constraints, bias = set(), set()
     for line in raw.decode("utf-8").splitlines():
         if line.lstrip().startswith("@"):
             return dict(
@@ -40,6 +41,14 @@ def input_evidence(path):
             sections.pop()
         elif name.startswith("&"):
             sections.append(name[1:])
+            if sections[:2] == ["MOTION", "CONSTRAINT"]:
+                constraints.add("/".join(sections[2:]) or "CONSTRAINT")
+            if sections[:3] == ["MOTION", "FREE_ENERGY", "METADYN"] or (
+                sections[:2] == ["MOTION", "CONSTRAINT"] and sections[-1] == "RESTRAINT"
+            ):
+                bias.add("/".join(sections[1:]))
+        elif sections == ["MOTION", "FREE_ENERGY", "METADYN"] and name == "USE_PLUMED":
+            _set(values, name, args)
         elif sections == ["GLOBAL"] and name in {"RUN_TYPE", "PROJECT", "PROJECT_NAME"}:
             _set(values, "RUN_TYPE" if name == "RUN_TYPE" else "PROJECT", args)
         elif sections == ["MOTION", "MD"] and name in {"TIMESTEP", "ENSEMBLE"}:
@@ -70,6 +79,11 @@ def input_evidence(path):
         ensemble=_first(values, "ENSEMBLE"),
         project_name=(values.get("PROJECT") or [None])[0],
         timestep_fs=dt,
+        sampling_declarations=dict(
+            constraint_sections=sorted(constraints),
+            bias_sections=sorted(bias),
+            use_plumed=_first(values, "USE_PLUMED"),
+        ),
         declared_dependencies=dependencies,
         output_identity="checked_only_against_available_native_time_and_run_type",
     )

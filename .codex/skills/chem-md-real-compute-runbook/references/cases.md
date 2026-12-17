@@ -42,9 +42,45 @@
 
 从另一条连接用 `status` 查询运行。原入口重发同一尝试也只返回已有状态。进程退出未确认时保留原目录并查询回执。已有明确失败的回执时，用同一输入、上次 `receipt_sha256` 和下一个 `attempt` 重试原任务。状态查询发现已发布文件被替换时会撤下导入参数。
 
-要接续 CP2K NVE，先确认结果中的 `checkpoint` 存在，再给新 `prepare` 和 `run` 请求加入 `continuation={"run_id":"parent-md","attempt":1,"receipt_sha256":"<父回执 SHA-256>"}`，保持几何、版本、基组、势、时间步和方法一致，用新的 `run_id` 指定后续段。工具核对检查点和可执行文件哈希并恢复位置、速度及原生计数。检查点须和父段末帧的位置、步号和时间相符。若续段首帧和检查点不符，保留两份回执并核对原生输出。QE 本地重试从头运行，QE 原生中断续跑仍需兼容的 `.save` 与停机证据。 [CP2K EXT_RESTART](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/EXT_RESTART.html) · [QE restart_mode](https://www.quantum-espresso.org/Doc/INPUT_PW.html#restart_mode)
+接续固定胞 NVE 时先确认父回执有 `checkpoint`。给新 `prepare` 和 `run` 请求加入 `continuation={"run_id":"parent-md","attempt":1,"receipt_sha256":"<父回执 SHA-256>"}`。保持原始输入几何、精确版本、基组或赝势、时间步、方法和显式初速度一致，使用新的 `run_id`。CP2K 用 `EXT_RESTART` 恢复位置、速度和步数。PWscf 用 `restart_mode='restart'`，核对原生 XML、电荷密度、波函数与位置 Verlet 的两个坐标层。PWscf 的 `steps` 是本次新增步数。其检查点位置在下一次力评估之前，因此 `checkpoint.native_step` 比 `parsed_trajectory.last_native_step` 多一步。续段首个力评估须和该检查点的原子顺序、位置、步数与时间相符。把两份 `ingest_segment` 的文件路径解析到各自尝试目录后，按父段在前导入，保留已有 `trajectory_id`。 [CP2K EXT_RESTART](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/EXT_RESTART.html) · [QE restart_mode](https://www.quantum-espresso.org/Doc/INPUT_PW.html#restart_mode)
 
-运行回执将进程退出码、全日志检查和科学资格分别记录。用 `attempt_path` 作分析项目根，把 `inspect_request` 交给 `md_analysis_aimd`。核对输出摘要后，将 `ingest_segment` 放入 `ingest.segments`，以新项目内缓存执行导入。用 `frame` 查力、应力、单位和 SCF 证据。优化看 `inspection.log.optimization_termination`，并核对末态收敛判据。CP2K BFGS 将优化步的 SCF 和应力与其原生能量行对齐。未配对的尾帧保留未知。短 MD 只验证步骤与帧的衔接，平衡和采样充分性须单独判断。 [CP2K 2025.1 TRAJECTORY](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/TRAJECTORY.html) · [QE INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
+下面用确定的笛卡尔初速度准备 QE H₂ NVE 对照。替换 UPF 路径和摘要，先核对 `input_text`。显式速度单位为 Å/fs，顺序同原子，工具转换到 PWscf 的 Rydberg 原子单位。提供显式速度时，`temperature_k` 不用于重新生成速度。比较停机续跑和连续计算时，两支应使用同一份初速度。跨引擎各自检查同一方法内部的有限差分、应力符号和原子映射，两套赝势的总能参考点需各自保留。
+
+```json mcp=md_engine_aimd_run case=local-qe-md-prepare
+{
+  "project_root": "/absolute/project", "operation": "prepare",
+  "protocol": {
+    "task": "md", "steps": 8, "timestep_fs": 0.5, "temperature_k": 100,
+    "initial_velocities_angstrom_fs": [[0.003, 0.001, 0], [-0.003, -0.001, 0]],
+    "expected_version": "7.6", "method_ref": "qe-pbe-h2",
+    "geometry": {
+      "symbols": ["H", "H"],
+      "positions_angstrom": [[2.5, 3, 3], [3.45, 3, 3]],
+      "cell_angstrom": [[6, 0, 0], [0, 6, 0], [0, 0, 6]]
+    },
+    "method": {
+      "engine": "qe", "cutoff_ry": 35, "density_cutoff_ry": 280,
+      "kinds": {"H": {"mass_amu": 1.008, "potential": {
+        "path": "H.upf", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }}}
+    }
+  }
+}
+```
+
+对于仍在运行的本机 PWscf MD，从另一连接用 `status` 查阅已报告的步号，再使用同一输入摘要请求受控停机。该请求只写入本尝试的 `aimd.EXIT`。用 `status` 复查发布的回执，查看 `state="stopped"`、XML 的 `native_exit_status=255` 和实际 `checkpoint`。成功发出停机请求与引擎完成写盘是两个状态。二进制项丢失、摘要变化或末尾没有完整原生证据时，保留能绑定的已评估帧。可以用其几何发起新 run，从步 0 开始并建立新的母轨迹 ID。此做法重新初始化动力学，禁止用来把旧新两段当作连续时间序列。
+
+```json mcp=md_engine_aimd_run case=local-qe-md-stop
+{
+  "project_root": "/absolute/project", "operation": "stop",
+  "run_id": "parent-md", "attempt": 1, "execute": true,
+  "expected_input_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}
+```
+
+运行回执将进程退出码、全日志检查和科学资格分别记录。用 `attempt_path` 作分析项目根，把 `inspect_request` 交给 `md_analysis_aimd`。核对输出摘要后，将 `ingest_segment` 放入 `ingest.segments`，以新项目内缓存执行导入。用 `frame` 查力、应力、单位和 SCF 证据。PWscf 重启片段必须带 `qe_xml_path`，因为 stdout 的开头坐标可能仍是旧输入。XML 的 `step` 与 stdout 的能量、力和拉伸为正的规范化应力相互核查。只对已完成力评估的帧做选帧与标注。优化看 `inspection.log.optimization_termination`，并核对末态收敛判据。CP2K BFGS 将优化步的 SCF 和应力与其原生能量行对齐。短 MD 可核验连续性和字段配对，平衡和采样充分性须单独判断。 [CP2K 2025.1 TRAJECTORY](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/TRAJECTORY.html) · [QE Dynamics](https://github.com/QEF/q-e/blob/master/PW/src/dynamics_module.f90)
+
+`inspection.input.sampling_declarations` 和导入后的伴随证据会保留字面约束与偏置声明。CP2K 报告 `CONSTRAINT`、`RESTRAINT`、`METADYN` 和 `USE_PLUMED`。PWscf 报告 `CONSTRAINTS` 卡、固定笛卡尔分量所涉及的原子和离子动力学设置。波函数、电荷和轨迹的恢复验证限本机单 rank 固定胞 NVE；变胞、外部偏置、约束积分器、硬停机和不同二进制须分别验证。自由能与偏置分析仍需时间对齐的观测量和适用的再加权证据。 [QE INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
 
 已知要复算的优化步可用 `static_steps` 精确导出，即使原输出没有物理时间。选择前用 `frame` 核对步号、SCF 和原子顺序，避免把优化帧当作 MD 样本。SCF 证据不足时先改选有证据的步或重新回收源日志。
 

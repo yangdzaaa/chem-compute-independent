@@ -7,6 +7,7 @@ from io import StringIO
 from pathlib import Path
 
 import ase
+import numpy as np
 import pytest
 from ase.io import read
 from ase.units import create_units
@@ -80,6 +81,112 @@ async def _example(client, payload):
         "chem_compute_call_tool", dict(server="md-analysis", tool=TOOL, arguments=payload)
     )
     return reply.structuredContent
+
+
+def test_native_verlet_history_rejects_a_periodic_image_shift():
+    from chem_compute_md.aimd_qe_checkpoint import verlet_geometry
+
+    units = create_units("2006")
+    cell = np.eye(3) * 10 * units.Bohr
+    last = ase.Atoms("H", positions=[[0, 0, 0]], cell=cell, pbc=True)
+    next_frame = last.copy()
+    next_frame.positions[0, 0] = units.Bohr
+    native_mass = units._amu / (2 * units._me)
+
+    def history(image):
+        return f"1 1 -1 {image} 0 0 0 0 0 100 100 {native_mass} {native_mass} 0.001 0 0 0".encode()
+
+    args = dict(step=1, dt=1, last=last, output=next_frame, alat=10, masses=np.ones(1))
+    np.testing.assert_allclose(verlet_geometry(history(0.1), **args), next_frame.positions)
+    with pytest.raises(ValueError, match="geometry disagrees"):
+        verlet_geometry(history(1.1), **args)
+
+
+def test_pwscf_restart_xml_binds_evaluation_before_the_unfinished_tail(tmp_path):
+    project = tmp_path.resolve()
+    (project / "md.pwi").write_text(
+        _INPUT.replace("MODE", "md")
+        .replace(
+            "calculation = 'md'",
+            "calculation = 'md'\n  restart_mode = 'restart'\n  dt = 20.67068667",
+        )
+        .replace("O 0.0 0.0 0.0", "O 0.0 0.0 0.0  0 0 0")
+        + "\nCONSTRAINTS\n1\ndistance 1 2 3.0\n"
+    )
+    log = (
+        _HEADER
+        + _RESULTS
+        + "\n Entering Dynamics: iteration = 5\n time = 0.0050 pico-seconds\n"
+        + "\nATOMIC_POSITIONS (crystal)\nO 0 0 0\nH .42 0 0\n"
+        + "\n!    total energy = -22.1 Ry\n     Program stopped by user request\n JOB DONE.\n"
+    )
+    xml = """<qes:espresso xmlns:qes="http://www.quantum-espresso.org/ns/qes/qes-1.0">
+    <step>
+      <scf_conv><convergence_achieved>true</convergence_achieved></scf_conv>
+      <atomic_structure nat="2" alat="10">
+        <atomic_positions><atom name="O" index="1">0 0 0</atom>
+          <atom name="H" index="2">4 0 0</atom></atomic_positions>
+        <cell><a1>10 0 0</a1><a2>0 10 0</a2><a3>0 0 10</a3></cell>
+      </atomic_structure>
+      <total_energy><etot>-10.6</etot></total_energy>
+      <forces>.005 .01 0 -.005 -.01 0</forces>
+      <stress>.000005 .0000005 .000001 .0000005 .000015 .0000015 .000001 .0000015 .000010</stress>
+    </step>
+    <exit_status>255</exit_status>
+    </qes:espresso>"""
+    (project / "md.pwo").write_text(log)
+    (project / "md.xml").write_text(xml)
+    segment = dict(
+        format="qe_pw_output",
+        path="md.pwo",
+        input_path="md.pwi",
+        first_native_step=4,
+        timestep_fs=1,
+        qe_xml_path="md.xml",
+        source_kind="synthetic",
+    )
+
+    async def run():
+        async with _router(project) as client:
+            schemas = await _discover(client)
+            assert "qe_xml_path" in schemas[TOOL]["$defs"]["Segment"]["properties"]
+
+            async def ingest(store, source=segment):
+                return await _call(
+                    client, project, "ingest", execute=True, store_path=store, segments=[source]
+                )
+
+            denied = await ingest(
+                "missing.db", {key: value for key, value in segment.items() if key != "qe_xml_path"}
+            )
+            assert "requires XML" in denied["result"]["error"]["message"]
+            (project / "md.xml").write_text(xml.replace("-10.6", "-11"))
+            denied = await ingest("wrong-energy.db")
+            assert "energy disagree" in denied["result"]["error"]["message"]
+            (project / "md.xml").write_text(xml.replace('name="H" index="2"', 'name="H" index="1"'))
+            denied = await ingest("wrong-atom.db")
+            assert "atom identifiers disagree" in denied["result"]["error"]["message"]
+            (project / "md.xml").write_text(xml)
+            (project / "md.pwo").write_text(log.replace("0.0050", "0.0040"))
+            denied = await ingest("wrong-time.db")
+            assert "native time disagrees" in denied["result"]["error"]["message"]
+            (project / "md.pwo").write_text(log)
+            assert _ok(await ingest("verified.db"))["frame_count"] == 1
+            frame = _ok(await _call(client, project, "frame", store_path="verified.db", step=4))
+            assert frame["scf"] == "converged" and frame["time_fs"] == 4
+            assert frame["positions_angstrom"][1][0] == pytest.approx(4 * create_units("2006").Bohr)
+            evidence = _ok(await _call(client, project, "inspect", store_path="verified.db"))
+            pairing = evidence["segments"]["items"][0]["companions"]["pwscf"]
+            assert pairing["native_exit_status"] == 255
+            assert pairing["input_metadata"]["sampling_declarations"] == {
+                "ion_dynamics": None,
+                "ion_temperature": None,
+                "constraints_card": True,
+                "fixed_coordinate_atoms": [0],
+                "external_bias": "unverified",
+            }
+
+    asyncio.run(run())
 
 
 def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
@@ -258,7 +365,9 @@ def test_signed_bias_terms_and_metadynamics_handoff(tmp_path):
     project = tmp_path.resolve()
     (project / "run.inp").write_text(
         "&GLOBAL\nRUN_TYPE MD ! author's annotation\n&END GLOBAL\n"
-        "&MOTION\n&MD\nENSEMBLE NVT\nTIMESTEP [ps] 0.001\n&END MD\n&END MOTION\n"
+        "&MOTION\n&MD\nENSEMBLE NVT\nTIMESTEP [ps] 0.001\n&END MD\n"
+        "&CONSTRAINT\n&COLLECTIVE\nCOLVAR 1\n&END COLLECTIVE\n&END CONSTRAINT\n"
+        "&FREE_ENERGY\n&METADYN\nUSE_PLUMED T\n&END METADYN\n&END FREE_ENERGY\n&END MOTION\n"
     )
     xyz, log = project / "pos.xyz", project / "run.out"
     xyz.write_text(
@@ -316,6 +425,11 @@ def test_signed_bias_terms_and_metadynamics_handoff(tmp_path):
             checked = _ok(await _call(client, project, "inspect", store_path="constraint.db"))
             evidence = checked["segments"]["items"][0]["companions"]["cp2k_input"]
             assert evidence["ensemble"] == "NVT" and evidence["timestep_fs"] == 1
+            assert evidence["sampling_declarations"] == {
+                "constraint_sections": ["COLLECTIVE", "CONSTRAINT"],
+                "bias_sections": ["FREE_ENERGY/METADYN"],
+                "use_plumed": "T",
+            }
             rows = [(0, 0, 1, 2, 1, 1), (1, 1, 1, 3, 2, 1), (2, 2, 1, 4, 1, 1)]
             columns = "step,time_fs,cv,lambda,metric_weight,metric_correction"
             set_table(columns, [rows[0], (1, 1.5, 1, 3, 2, 1)])

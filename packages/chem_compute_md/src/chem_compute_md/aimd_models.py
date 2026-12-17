@@ -27,6 +27,10 @@ class Segment(BaseModel):
         default=None,
         description="Optional original CP2K input or explicit-cell PWscf input.",
     )
+    qe_xml_path: Path | None = Field(
+        default=None,
+        description="Closed PWscf fixed-cell MD data-file-schema.xml with evaluated ionic steps.",
+    )
     source_kind: Literal["native_output", "replay", "synthetic", "unknown"] = "unknown"
     task_ref: str | None = Field(default=None, min_length=1, max_length=256)
     method_ref: str | None = Field(default=None, min_length=1, max_length=256)
@@ -113,6 +117,13 @@ class Segment(BaseModel):
     def check_format(self) -> Segment:
         if self.input_path is not None and self.format not in {"cp2k_xyz", "qe_pw_output"}:
             raise ValueError("input_path is supported for CP2K and PWscf sources")
+        if self.qe_xml_path is not None and (
+            self.format != "qe_pw_output"
+            or self.input_path is None
+            or self.timestep_fs is None
+            or self.step_interval != 1
+        ):
+            raise ValueError("PWscf MD XML requires its input, timestep and unit step stride")
         if self.format == "qe_pw_output" and (
             self.allow_partial_tail
             or self.log_path
@@ -191,6 +202,7 @@ class Segment(BaseModel):
             for name in (
                 "path",
                 "input_path",
+                "qe_xml_path",
                 "thermo_path",
                 "force_path",
                 "velocity_path",

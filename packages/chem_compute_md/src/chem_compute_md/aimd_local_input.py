@@ -12,6 +12,8 @@ from ase.geometry import find_mic
 from ase.io.espresso import write_espresso_in
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .aimd_qe_checkpoint import RY_TIME_FS
+
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 RunId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")]
 PathText = Annotated[str, Field(min_length=1, max_length=4096)]
@@ -90,6 +92,13 @@ class Protocol(Parameters):
     steps: int | None = Field(default=None, ge=1, le=20)
     timestep_fs: float | None = Field(default=None, ge=0.1, le=1)
     temperature_k: float | None = Field(default=None, gt=0, le=1000)
+    initial_velocities_angstrom_fs: list[Vector] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=32,
+        exclude_if=lambda value: value is None,
+        description="Ordered Cartesian initial velocities for reproducible fixed-cell QE NVE.",
+    )
     timeout_seconds: int = Field(default=90, ge=1, le=180)
 
     @model_validator(mode="after")
@@ -100,6 +109,12 @@ class Protocol(Parameters):
             raise ValueError("supply timestep_fs for MD only")
         if (self.temperature_k is None) != (self.task != "md"):
             raise ValueError("supply temperature_k for MD only")
+        if self.initial_velocities_angstrom_fs is not None and (
+            self.task != "md"
+            or self.method.engine != "qe"
+            or len(self.initial_velocities_angstrom_fs) != len(self.geometry.symbols)
+        ):
+            raise ValueError("explicit initial velocities require one vector per atom for QE MD")
         return self
 
 
@@ -187,7 +202,7 @@ def _cp2k(protocol, atoms):
 {motion}"""
 
 
-def _qe(protocol, atoms):
+def _qe(protocol, atoms, *, restart):
     method = protocol.method
     if method.density_cutoff_ry < 4 * method.cutoff_ry:
         raise ValueError("QE density cutoff must be at least four times the wavefunction cutoff")
@@ -197,7 +212,7 @@ def _qe(protocol, atoms):
         prefix="aimd",
         pseudo_dir=".",
         outdir="./scratch",
-        restart_mode="from_scratch",
+        restart_mode="restart" if restart else "from_scratch",
         tprnfor=True,
         tstress=True,
         disk_io="low",
@@ -206,8 +221,12 @@ def _qe(protocol, atoms):
     if protocol.steps is not None:
         control["nstep"] = protocol.steps
     if protocol.task == "md":
-        control["dt"] = protocol.timestep_fs / (units._hbar / units.Ry / units._e * 1e15)
+        control["dt"] = protocol.timestep_fs / RY_TIME_FS
         ions = dict(ion_dynamics="verlet", ion_temperature="initial", tempw=protocol.temperature_k)
+        if protocol.initial_velocities_angstrom_fs is not None:
+            ions["ion_temperature"] = "not_controlled"
+            if not restart:
+                ions["ion_velocities"] = "from_input"
     elif protocol.task == "optimization":
         ions = dict(ion_dynamics="bfgs")
     atoms.set_masses([method.kinds[symbol].mass_amu for symbol in atoms.symbols])
@@ -229,10 +248,18 @@ def _qe(protocol, atoms):
             "ions": ions,
         },
     )
-    return stream.getvalue()
+    text = stream.getvalue()
+    if "ion_velocities" in ions:
+        velocities = np.asarray(protocol.initial_velocities_angstrom_fs) * RY_TIME_FS / units.Bohr
+        rows = [
+            f"{atom.symbol} {_xyz(velocity)}"
+            for atom, velocity in zip(atoms, velocities, strict=True)
+        ]
+        text += "\nATOMIC_VELOCITIES\n" + "\n".join(rows) + "\n"
+    return text
 
 
-def render(protocol):
+def render(protocol, *, qe_restart=False):
     atoms = protocol.geometry.atoms()
     method = protocol.method
     if set(method.kinds) != set(atoms.symbols):
@@ -244,7 +271,7 @@ def render(protocol):
     if method.engine == "cp2k":
         artifacts = {"basis.dat": method.basis, "potential.dat": method.potential}
         return _cp2k(protocol, atoms), artifacts
-    return _qe(protocol, atoms), {
+    return _qe(protocol, atoms, restart=qe_restart), {
         f"{symbol}.upf": kind.potential for symbol, kind in method.kinds.items()
     }
 

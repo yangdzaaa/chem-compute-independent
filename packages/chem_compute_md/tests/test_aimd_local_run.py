@@ -3,14 +3,17 @@
 import asyncio
 import hashlib
 import os
+import re
 import sys
+import time
 from copy import deepcopy
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
 import pytest
 from ase.io import read
-from ase.units import Hartree
+from ase.units import GPa, Hartree
 from mcp.client.stdio import stdio_client
 from packages.chem_compute_core.tests._mcp_test_helpers import (
     ROOT,
@@ -174,6 +177,7 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
             "prepare",
             "run",
             "status",
+            "stop",
         }
         outside = root / "outside"
         outside.write_text("outside")
@@ -371,12 +375,288 @@ def test_native_qe_small_molecule_through_stdio(tmp_path):
                 np.testing.assert_allclose(
                     frame["stress_ev_per_angstrom3"], atoms.get_stress(), atol=1e-10
                 )
+                pressure = float(
+                    re.search(
+                        r"total\s+stress .*?P=\s+([+-]?[\d.]+)",
+                        (attempt / "stdout.log").read_text(),
+                    )[1]
+                )
+                assert -np.mean(frame["stress_ev_per_angstrom3"][:3]) == pytest.approx(
+                    pressure * GPa / 10, abs=GPa * 0.0006
+                )
                 assert frame["thermo"]["potential_ev"] == pytest.approx(
                     atoms.get_potential_energy()
                 )
                 if task == "optimization":
                     assert result["inspection"]["log"]["optimization_termination"] == "converged"
                     await _native_static_label(client, template, result, step=1)
+
+    asyncio.run(run())
+
+
+def test_native_qe_stop_resume_and_geometry_only_recovery(tmp_path):
+    pw = os.environ.get("CHEM_COMPUTE_TEST_PW_X")
+    pseudo = os.environ.get("CHEM_COMPUTE_TEST_H_UPF")
+    if not pw or not pseudo:
+        pytest.skip("set the native pw.x and public H UPF paths for an isolated integration check")
+    project = tmp_path.resolve()
+    prepare = _example(project, "local-qe-md-prepare")
+    stop = _example(project, "local-qe-md-stop")
+    prepare["project_root"] = stop["project_root"] = str(project)
+    protocol = prepare["protocol"]
+    pseudo_bytes = Path(pseudo).read_bytes()
+    (project / "H.upf").write_bytes(pseudo_bytes)
+    potential = protocol["method"]["kinds"]["H"]["potential"]
+    potential["sha256"] = hashlib.sha256(pseudo_bytes).hexdigest()
+    protocol["method_ref"] += "-" + potential["sha256"]
+    protocol["expected_version"] = os.environ.get("CHEM_COMPUTE_TEST_QE_VERSION", "7.6")
+    protocol["steps"] = 12
+
+    async def exercise(first, second):
+        async def launch(ready, run_id):
+            plan = _ok(await _engine(first, ready))
+            return ready | dict(
+                operation="run",
+                execute=True,
+                run_id=run_id,
+                expected_input_sha256=plan["input_sha256"],
+            )
+
+        schema = (
+            await first.call_tool(
+                "chem_compute_list_tools",
+                dict(
+                    selections={"md-engine": [TOOL], "md-analysis": ["md_analysis_aimd"]},
+                    detail="full",
+                ),
+            )
+        ).structuredContent
+        assert len(schema["tools"]) == 2
+        parent_call = await launch(prepare, stop["run_id"])
+        start = time.perf_counter()
+        running = asyncio.create_task(_engine(first, parent_call))
+        observe = dict(operation="status", project_root=str(project), run_id=stop["run_id"])
+        stop_sent = False
+        try:
+            while not running.done():
+                status = (await _engine(second, observe))["result"]
+                if (status.get("last_reported_tail_step") or 0) >= 1:
+                    wrong = (await _engine(second, stop))["result"]
+                    assert "binds different input" in wrong["diagnostic"]
+                    stop["expected_input_sha256"] = parent_call["expected_input_sha256"]
+                    stop_sent = (await _engine(second, stop))["result"]["stop_requested"]
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            parent = (await running)["result"]
+        stopped_seconds = time.perf_counter() - start
+        assert stop_sent
+        assert parent["state"] == "stopped", _native_diagnostic(parent)
+        assert parent["native_exit_status"] == 255 and parent["exit_code"] in {0, 255}
+        checkpoint = parent["checkpoint"]
+        assert checkpoint is not None, parent["checkpoint_diagnostic"]
+        step = checkpoint["native_step"]
+        assert 1 <= step < protocol["steps"]
+        assert checkpoint["time_fs"] == step * 0.5
+        assert parent["parsed_trajectory"]["last_native_step"] == step - 1
+        assert checkpoint["velocity_state"] == "two_native_position_verlet_levels"
+        assert (await _engine(first, parent_call))["result"]["reused"]
+        assert not (await _engine(second, stop))["result"]["stop_requested"]
+
+        continuation = deepcopy(prepare) | {
+            "continuation": dict(run_id=stop["run_id"], receipt_sha256=parent["receipt_sha256"])
+        }
+        continuation["protocol"]["steps"] -= step
+        changed = deepcopy(continuation)
+        changed["protocol"]["timestep_fs"] = 0.4
+        assert "same physical protocol" in (await _engine(first, changed))["result"]["diagnostic"]
+
+        attempt = Path(parent["attempt_path"])
+        wfc = attempt / "scratch/aimd.wfc1"
+        staged = wfc.with_name("test-withheld.wfc1")
+        wfc.rename(staged)
+        try:
+            observed = (await _engine(second, observe))["result"]
+            assert observed["checkpoint"] is None and observed["ingest_segment"]
+            rejected = (await _engine(first, continuation))["result"]
+            assert "checkpoint file missing" in rejected["diagnostic"]
+        finally:
+            staged.rename(wfc)
+
+        resume_call = await launch(continuation, "resumed")
+        charge_name = next(name for name in checkpoint["files"] if "/charge-density." in name)
+        charge = attempt / charge_name
+        charge_contents = charge.read_bytes()
+        try:
+            charge.write_bytes(charge_contents[:-1] + bytes([charge_contents[-1] ^ 1]))
+            denied = (await _engine(first, resume_call))["result"]
+            assert f"checkpoint file changed: {charge_name}" in denied["diagnostic"]
+            assert not (attempt.parent.parent / "resumed").exists()
+        finally:
+            charge.write_bytes(charge_contents)
+
+        start = time.perf_counter()
+        replay = await asyncio.gather(_engine(first, resume_call), _engine(second, resume_call))
+        children = [response["result"] for response in replay]
+        assert sorted(item["reused"] for item in children) == [False, True]
+        child = next(item for item in children if not item["reused"])
+        child_seconds = time.perf_counter() - start
+        assert child["state"] == "finished", _native_diagnostic(child)
+        assert child["checkpoint"] is not None, child["checkpoint_diagnostic"]
+        assert child["parsed_trajectory"]["first_native_step"] == step
+        assert child["checkpoint"]["native_step"] == protocol["steps"]
+        tail = deepcopy(prepare) | {
+            "continuation": dict(run_id="resumed", receipt_sha256=child["receipt_sha256"])
+        }
+        tail["protocol"]["steps"] = 2
+        final = _ok(await _engine(first, await launch(tail, "from-clean-segment")))
+        assert final["parsed_trajectory"]["first_native_step"] == protocol["steps"]
+        assert (await _engine(second, observe))["result"]["checkpoint"] == checkpoint
+        uninterrupted = deepcopy(prepare)
+        uninterrupted["protocol"]["steps"] += 2
+        full_call = await launch(uninterrupted, "uninterrupted")
+        start = time.perf_counter()
+        full = _ok(await _engine(first, full_call))
+        full_seconds = time.perf_counter() - start
+
+        analysis_root = attempt.parent.parent
+        observed_frames = {}
+        for store, source_runs in (("stitched.db", [parent, child, final]), ("full.db", [full])):
+            details = _ok(
+                await _call(
+                    first,
+                    analysis_root,
+                    "ingest",
+                    execute=True,
+                    store_path=store,
+                    segments=[_absolute_segment(result) for result in source_runs],
+                )
+            )
+            assert details["frame_count"] == uninterrupted["protocol"]["steps"]
+            observed_frames[store] = [
+                _ok(await _call(first, analysis_root, "frame", store_path=store, step=index))
+                for index in range(details["frame_count"])
+            ]
+        stitched, full_frames = observed_frames.values()
+        for lhs, rhs in zip(stitched, full_frames, strict=True):
+            assert lhs["time_fs"] == rhs["time_fs"]
+            assert lhs["scf"] == rhs["scf"] == "converged"
+            np.testing.assert_allclose(
+                lhs["positions_angstrom"], rhs["positions_angstrom"], atol=8e-6
+            )
+            np.testing.assert_allclose(
+                lhs["forces_ev_per_angstrom"], rhs["forces_ev_per_angstrom"], atol=5e-4
+            )
+            np.testing.assert_allclose(
+                lhs["stress_ev_per_angstrom3"], rhs["stress_ev_per_angstrom3"], atol=5e-6
+            )
+            assert lhs["thermo"]["potential_ev"] == pytest.approx(
+                rhs["thermo"]["potential_ev"], abs=6e-5
+            )
+        np.testing.assert_allclose(
+            stitched[step]["positions_angstrom"], checkpoint["positions_angstrom"], atol=3e-5
+        )
+        np.testing.assert_allclose(
+            np.asarray(stitched[1]["positions_angstrom"])[:, 1]
+            - np.asarray(stitched[0]["positions_angstrom"])[:, 1],
+            np.asarray(protocol["initial_velocities_angstrom_fs"])[:, 1] * 0.5,
+            atol=2e-6,
+        )
+        distance = [
+            np.linalg.norm(np.diff(stitched[i]["positions_angstrom"], axis=0))
+            for i in (step - 1, step)
+        ]
+        enter = float((min(distance) * 2 + max(distance)) / 3)
+        leave = float((max(distance) * 2 + min(distance)) / 3)
+        direction = "enter" if distance[1] < distance[0] else "leave"
+        selected = _ok(
+            await _call(
+                first,
+                analysis_root,
+                "select",
+                store_path="stitched.db",
+                options=dict(
+                    minimum_spacing_fs=0.5,
+                    converged_only=True,
+                    pair_event=dict(
+                        atoms=[0, 1],
+                        direction=direction,
+                        enter_angstrom=enter,
+                        leave_angstrom=leave,
+                        before_fs=0.5,
+                        after_fs=0.5,
+                    ),
+                ),
+            )
+        )
+        crossing = next(
+            row["pair_event"]
+            for row in selected["frames"]
+            if row.get("pair_event") and row["pair_event"]["step"] == step
+        )
+        assert crossing["before_source"]["segment"] != crossing["entry_source"]["segment"]
+        assert crossing["before_source"]["step"] == step - 1
+
+        fresh = deepcopy(prepare)
+        fresh["protocol"]["steps"] = 2
+        fresh["protocol"]["geometry"]["positions_angstrom"] = stitched[step - 1][
+            "positions_angstrom"
+        ]
+        fresh_run = _ok(await _engine(first, await launch(fresh, "geometry-only")))
+        assert (
+            fresh_run["ingest_segment"]["trajectory_id"]
+            != parent["ingest_segment"]["trajectory_id"]
+        )
+        assert fresh_run["parsed_trajectory"]["first_native_step"] == 0
+        assert fresh_run["continuation"] is None
+        mixed = await _call(
+            first,
+            analysis_root,
+            "ingest",
+            execute=True,
+            store_path="mixed.db",
+            segments=[_absolute_segment(parent), _absolute_segment(fresh_run)],
+        )
+        assert mixed["result"]["error"]["code"] == "method_changed"
+
+        structure = stitched[step]["positions_angstrom"]
+        forces = stitched[step]["forces_ev_per_angstrom"]
+        energies = []
+        for label, displacement in (("minus", -0.001), ("plus", 0.001)):
+            sp = deepcopy(prepare)
+            for key in ("steps", "timestep_fs", "temperature_k", "initial_velocities_angstrom_fs"):
+                del sp["protocol"][key]
+            sp["protocol"]["task"] = "single_point"
+            sp["protocol"]["geometry"]["positions_angstrom"] = deepcopy(structure)
+            sp["protocol"]["geometry"]["positions_angstrom"][1][0] += displacement
+            result = _ok(await _engine(first, await launch(sp, "qe-force-" + label)))
+            atoms = read(Path(result["attempt_path"]) / "stdout.log", format="espresso-out")
+            energies.append(atoms.get_potential_energy())
+        assert forces[1][0] == pytest.approx(-(energies[1] - energies[0]) / 0.002, abs=0.02)
+        sp["protocol"]["geometry"] = deepcopy(protocol["geometry"])
+        await _native_static_label(first, sp, child, step=step)
+        print(
+            f"QE stopped at {step}: stop/resume/full {stopped_seconds:.3f}/"
+            f"{child_seconds:.3f}/{full_seconds:.3f}s; "
+            f"checkpoint bytes {sum(item['bytes'] for item in checkpoint['files'].values())}; "
+            f"parent receipt bytes {(attempt / 'receipt.json').stat().st_size}"
+        )
+
+    async def run():
+        settings = router_stdio_parameters(
+            project, PATH=str(Path(pw).parent) + os.pathsep + os.defpath
+        )
+        async with (
+            stdio_client(settings) as left,
+            ClientSession(*left) as first,
+            stdio_client(settings) as right,
+            ClientSession(*right) as second,
+        ):
+            await first.initialize()
+            await second.initialize()
+            servers = (await first.call_tool("chem_compute_list_servers", {})).structuredContent
+            assert "md-engine" in servers["servers"]
+            await exercise(first, second)
 
     asyncio.run(run())
 
@@ -448,6 +728,14 @@ def test_native_cp2k_small_molecule_through_stdio(tmp_path):
             frame = _ok(await _call(client, attempt, "frame", store_path="cp2k.db", step=0))
             assert frame["scf"] == "converged"
             assert np.isfinite(frame["stress_ev_per_angstrom3"]).all()
+            trace = float(
+                re.search(
+                    r"1/3 Trace\(stress tensor\):\s+(\S+)", (attempt / "stdout.log").read_text()
+                )[1]
+            )
+            assert -np.mean(frame["stress_ev_per_angstrom3"][:3]) == pytest.approx(
+                trace * GPa, abs=1e-8
+            )
             assert np.linalg.norm(frame["forces_ev_per_angstrom"]) > 1e-3
             forces = np.asarray(frame["forces_ev_per_angstrom"])
             np.testing.assert_allclose(forces.sum(axis=0), 0, atol=0.002)
@@ -583,10 +871,30 @@ async def _native_static_label(client, template, run, *, step):
         )
     )
     frame = _ok(await _call(client, analysis_root, "frame", store_path=source_store, step=step))
+    row = chosen["frames"][0]
+    static = row["static_geometry"]
+    exported = analysis_root / "selected" / static["filename"]
+    if engine == "qe":
+        species = "".join(
+            f"{symbol} {kind['mass_amu']} {symbol}.upf\n"
+            for symbol, kind in protocol["method"]["kinds"].items()
+        )
+        prefix = (
+            f"&SYSTEM\nibrav=0,nat={len(frame['symbols'])},ntyp={len(protocol['method']['kinds'])}\n"
+            f"/\nATOMIC_SPECIES\n{species}"
+        )
+        atoms = read(
+            StringIO(prefix + exported.read_text() + "K_POINTS gamma\n"), format="espresso-in"
+        )
+        np.testing.assert_allclose(atoms.cell, frame["cell_angstrom"], atol=1e-12)
+    else:
+        atoms = read(exported, format="xyz")
+    assert atoms.get_chemical_symbols() == frame["symbols"]
+    np.testing.assert_allclose(atoms.positions, frame["positions_angstrom"], atol=1e-8)
     geometry = dict(
-        symbols=frame["symbols"],
-        cell_angstrom=frame["cell_angstrom"],
-        positions_angstrom=frame["positions_angstrom"],
+        symbols=atoms.get_chemical_symbols(),
+        cell_angstrom=static["cell_angstrom"],
+        positions_angstrom=atoms.positions.tolist(),
     )
     protocol.update(task="single_point", geometry=geometry)
     ready = template | {"protocol": protocol}
@@ -613,7 +921,6 @@ async def _native_static_label(client, template, run, *, step):
             segments=[_absolute_segment(label)],
         )
     )
-    row = chosen["frames"][0]
     args = dict(
         store_path=source_store,
         execute=True,
