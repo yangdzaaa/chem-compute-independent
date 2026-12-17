@@ -829,6 +829,35 @@ Transport properties calculated.
         assert page["rows"][0]["conductivity_s_m"] == pytest.approx(2.4)
         assert page["rows"][0]["power_factor_w_m_k2"] == pytest.approx(0.8e-6)
         assert page["rows"][0]["open_circuit_kappa_w_m_k"] == pytest.approx(0.50376)
+        analysis.update(
+            lattice_thermal_conductivity={
+                "temperatures_k": [300, 350],
+                "values_w_m_k": [2.0, 1.5],
+                "unit": "W/m/K",
+                "source": "phono3py:kappa.hdf5",
+                "source_sha256": "a" * 64,
+            },
+            carrier_reference={
+                "unit": "cm^-3",
+                "source": "dos:Si_boltzdos.dat",
+                "source_sha256": "b" * 64,
+                "values": [
+                    {
+                        "chemical_potential_ev": 1,
+                        "temperature_k": 300,
+                        "carrier_type": "electron",
+                        "concentration_cm3": 1e19,
+                    },
+                ],
+            },
+        )
+        matched = run(15)["records"][0]["transport_analysis"]["rows"][0]
+        assert matched["carrier_type"] == "electron"
+        assert matched["carrier_concentration_cm3"] == pytest.approx(1e19)
+        assert matched["total_zt"] is not None
+        assert run(15)["records"][0]["transport_analysis"]["total_zt"] is None
+        analysis.pop("lattice_thermal_conductivity")
+        analysis.pop("carrier_reference")
         analysis.update(offset=1, encoding="csv")
         exported = run(16)
         assert exported["disk_hits"] == 1
