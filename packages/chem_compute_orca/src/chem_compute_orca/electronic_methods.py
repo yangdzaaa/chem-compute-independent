@@ -36,6 +36,13 @@ _FAILURE = re.compile(
 )
 _ENERGY_LABELS = {label for labels in CORRELATED_METHODS.values() for label in labels}
 CORRELATION_MARKER = "|".join(re.escape(label) for label in sorted(_ENERGY_LABELS))
+RESULT_LINE = re.compile(
+    r"(?im)^[ \t]*(?:FINAL SINGLE POINT ENERGY|VIBRATIONAL FREQUENCIES|IR SPECTRUM|RAMAN SPECTRUM|"
+    r"ABSORPTION SPECTRUM|CHEMICAL SHIELDING SUMMARY|ELECTRONIC G-MATRIX|g\(tot\)|Raw HFC matrix|A\(Tot\)|"
+    r"THERMOCHEMISTRY[ \t]+AT\b|Total Enthalpy[ \t]+\.|Final Gibbs free energy[ \t]+\.|"
+    r"CAS-SCF STATES FOR BLOCK|NEVPT2 TOTAL ENERGIES|(?:"
+    + CORRELATION_MARKER + r")[ \t]*(?:\.+|:))"
+)
 STREAM_MARKER = (
     CORRELATION_MARKER + r"|CAS-SCF STATES FOR BLOCK|THE CAS-SCF|^[ \t]*ROOT[ \t]+\d+:"
     r"|THE COUPLED-CLUSTER ITERATIONS HAVE|ITERATIVE TRIPLES|TERMINATED ABNORMALLY|FINISHED BY ERROR"
@@ -126,7 +133,8 @@ def casscf_states(segment):
         stop = blocks[i + 1].start() if i + 1 < len(blocks) else limit
         roots = [(int(match[1]), _value(match[2])) for match in _CAS_ROOT.finditer(segment, block.end(), stop)]
         if (
-            ordinal in seen or not roots or list(range(expected)) != [root for root, _ in roots]
+            ordinal in seen or not roots or len(roots) != expected
+            or any(root != offset for offset, (root, _) in enumerate(roots))
             or any(not math.isfinite(energy) for _, energy in roots)
         ):
             return []
@@ -159,6 +167,24 @@ def active_occupations(segment, space):
             "sum_e": math.fsum(occupations), "scope": "active_space_final_iteration"}
 
 
+def root_inventory(roots, space):
+    observed = {}
+    for root in roots:
+        block = observed.setdefault(root["block"], {"multiplicity": root["multiplicity"], "root_count": 0})
+        block["root_count"] += 1
+    multiplicities, counts = space.get("multiplicities"), space.get("roots_per_multiplicity")
+    if not observed:
+        status = "unavailable"
+    elif (
+        (multiplicities is not None and multiplicities != [row["multiplicity"] for row in observed.values()])
+        or (counts is not None and counts != [row["root_count"] for row in observed.values()])
+    ):
+        status = "inconsistent"
+    else:
+        status = "matched" if multiplicities is not None and counts is not None else "observed"
+    return {"status": status, "blocks": [{"block": index, **row} for index, row in observed.items()]}
+
+
 def multireference_evidence(segment, route):
     if "%casscf" not in segment.lower() and not (set(route.upper().split()) & _MULTIREFERENCE):
         return None
@@ -170,6 +196,7 @@ def multireference_evidence(segment, route):
         return {"status": "unverified_termination", "request": method}
     scoped = segment[:ending.start()]
     roots = casscf_states(scoped)
+    inventory = root_inventory(roots, method["active_space"])
     headings = list(_NEVPT2_HEADER.finditer(scoped))
     perturbative = []
     if len(headings) == 1:
@@ -186,7 +213,10 @@ def multireference_evidence(segment, route):
                 == {(r["root"], r["multiplicity"]) for r in roots}
             ):
                 perturbative = rows
-    return {"status": "observed" if roots or perturbative else "roots_unavailable",
+    status = "observed" if roots else "roots_unavailable"
+    if inventory["status"] == "inconsistent":
+        status = "root_inventory_mismatch"
+    return {"status": status, "root_inventory": inventory,
             "request": method, "casscf_roots": roots, "nevpt2_roots": perturbative,
             "active_occupations": active_occupations(scoped, method["active_space"]),
             "scientifically_qualified": False}

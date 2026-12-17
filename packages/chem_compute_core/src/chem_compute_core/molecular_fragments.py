@@ -201,6 +201,15 @@ def fragment_energies(parameters, summary=None):
         bsse = math.fsum(f.frozen.eh - f.ghost.eh for f in fragments)
         result["bsse_source"] = "explicit_ghost_components"
     if summary is not None:
+        if "route" in summary:
+            from .molecular_irc import check_model
+
+            model = inputs.complex.model_dump(
+                include={"method", "basis", "environment", "solvation_model"}, exclude_none=True,
+            )
+            check_model(summary["route"], model)
+            if summary["fragment_count"] != len(fragments):
+                raise ValueError("gaussian_counterpoise_fragment_count_mismatch")
         printed = summary["bsse_energy_hartree"]
         checks = [(summary["counterpoise_corrected_energy_hartree"], total + printed)]
         if summary.get("fragment_sum_hartree") is not None:

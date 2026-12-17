@@ -114,6 +114,32 @@ def test_native_analysis_reuses_content_and_backend_identity(application, monkey
     assert len(calls) == 2
 
 
+def test_native_companion_cache_binds_format_as_well_as_bytes(application, monkeypatch):
+    from chem_compute_core import multiwfn_backend
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(ProjectFileStore(root, evidence, durable_store=app.durable_store))
+    (root / "source.fchk").write_text("wavefunction")
+    for name in ("input.cube", "copy.cube", "input.xyz"):
+        (root / name).write_text("same bytes")
+    monkeypatch.setattr(multiwfn_backend, "backend_identity", lambda: {"configured": True})
+
+    def run(request, **kwargs):
+        path = Path(request["analysis_parameters"]["material"]["path"])
+        return {"status": "analyzed", "analysis_id": "analysis.mock", "result": {"format": path.suffix}}
+
+    monkeypatch.setattr(multiwfn_backend, "run", run)
+    request = dict(operation="multiwfn", source_path="source.fchk", family="wavefunction")
+
+    def call(path):
+        return service.execute(dict(request, analysis_parameters={"material": {"project_path": path}}))["result"]
+
+    assert call("input.cube")["result"]["format"] == ".cube"
+    assert call("copy.cube")["analysis_reused"]
+    changed = call("input.xyz")
+    assert not changed["analysis_reused"] and changed["result"]["format"] == ".xyz"
+
+
 def test_native_reference_content_invalidates_cache_in_fresh_service(application, monkeypatch):
     from chem_compute_core import multiwfn_backend
 

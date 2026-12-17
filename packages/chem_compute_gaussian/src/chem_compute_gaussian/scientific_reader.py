@@ -11,16 +11,14 @@ from cclib.parser import FChk, Gaussian
 from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_methods
+from chem_compute_gaussian.log_segments import RESULT_LINE
 from chem_compute_gaussian.toolkit import parse_gaussian_text
 
-VERSION = "gaussian.scientific-reader.v21"
+VERSION = "gaussian.scientific-reader.v22"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
-_POST_END_RESULT = re.compile(
-    r"(?im)^[ \t]*(?:SCF Done:|Frequencies\s+--|Excited State\s+\d+|"
-    r"\d+\s+[A-Z][a-z]?\s+Isotropic\s*=|g_iso\s*=)"
-)
+_POST_END_RESULT = re.compile(RESULT_LINE.pattern, re.M)
 
 
 def _summary_thermochemistry(parsed):
@@ -45,6 +43,8 @@ def _accepted_energy(parsed, level):
         raise ValueError("complete_gaussian_output_required")
     if parsed["printed_electronic"]["correlated_after_termination"]:
         raise ValueError("gaussian_correlated_energy_after_termination")
+    if parsed.get("results_after_termination"):
+        raise ValueError("ambiguous_restart_after_termination")
     family = parsed["family_evidence"]
     if family.get("scan_pending") or (
         family.get("scan_summary") and any(not table["complete"] for table in family["scan_segments"])
@@ -82,10 +82,27 @@ def _accepted_energy(parsed, level):
     return energies[level]
 
 
-def _summary(parsed, energy, tag, segment, source, include_evidence, observations=None):
+def _energy_selection(parsed, level):
+    electronic = parsed["printed_electronic"]
+    if level in COMPOSITE_METHODS:
+        return dict(kind="composite_0k_with_zpve", unit="hartree",
+                    label=electronic["composite_totals"][level]["label"])
+    if level in {"SCF", "CP", "ONIOM"}:
+        kind, label = {
+            "SCF": ("scf_reference", "SCF Done"),
+            "CP": ("counterpoise_corrected", "Counterpoise corrected energy"),
+            "ONIOM": ("oniom_extrapolated", "ONIOM: extrapolated energy"),
+        }[level]
+        return dict(kind=kind, unit="hartree", label=label)
+    label = electronic["correlated_total_labels"]["MP4(SDTQ)" if level == "MP4" else level]
+    return dict(kind="correlated_electronic", unit="hartree", label=label)
+
+
+def _summary(parsed, energy, level, tag, segment, source, include_evidence, observations=None):
     result = dict(
         echoed_candidate_id=tag, energy_hartree=energy, segment=source["segment_index"],
         printed_electronic=parsed["printed_electronic"],
+        energy_selection=_energy_selection(parsed, level),
         optimization_converged=parsed["optimization_completed"],
         imaginary_count=parsed["imaginary_frequency_count"],
     )
@@ -129,7 +146,7 @@ class _SummaryStream:
 
     def result(self):
         parsed = self.scanner.result()
-        return _summary(parsed, _accepted_energy(parsed, self.level),
+        return _summary(parsed, _accepted_energy(parsed, self.level), self.level,
                         next(iter(self.tags)) if len(self.tags) == 1 else None, "",
                         parsed["log_scope"], self.observations is not None, self.observations)
 
@@ -199,24 +216,37 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             if summary_level in COMPOSITE_METHODS:
                 raise ValueError("gaussian_composite_0k_already_includes_zero_point_energy")
             from .irc import endpoint_record
+            from .toolkit import parse_spin_diagnostics
 
+            route_echoes = list(re.finditer(r"(?m)^[ \t]*#", segment))
+            stage = segment[route_echoes[-1].start():] if len(route_echoes) > 1 else segment
             return {
-                **endpoint_record(segment, irc_role, family_evidence=parsed["family_evidence"]),
+                **endpoint_record(stage, irc_role, family_evidence=parsed["family_evidence"]),
+                "route": (parsed.get("route_metadata") or {}).get("route_line") or "",
                 "segment": source,
                 "energy_hartree": energy,
-                "energy_selection": {"level": summary_level, "segment_index": selected},
+                "energy_selection": {**_energy_selection(parsed, summary_level),
+                                     "level": summary_level, "segment_index": selected},
                 "echoed_candidate_id": _candidate_title(segment),
-                "s2": (parsed.get("spin_diagnostics") or {}).get("s2_after"),
+                "s2": parse_spin_diagnostics(stage).get("s2_after"),
             }
-        return _summary(parsed, energy, _candidate_title(segment), segment, source, summary_evidence)
+        return _summary(parsed, energy, summary_level, _candidate_title(segment), segment, source, summary_evidence)
     if fragment_energy:
         if parser is not Gaussian or not parsed["normal_termination"] or parsed["error_termination"]:
             raise ValueError("gaussian_normal_counterpoise_output_required")
+        if parsed.get("results_after_termination"):
+            raise ValueError("ambiguous_restart_after_termination")
         family = parsed["family_evidence"]
         keys = ("counterpoise_corrected_energy_hartree", "bsse_energy_hartree", "fragment_sum_hartree")
         if "oniom_gridpoints" in family or any(family.get(k) is None for k in keys[:2]):
             raise ValueError("gaussian_counterpoise_summary_required")
-        return {"segment_index":selected, **{k:family[k] for k in keys if k in family}}
+        summary = {"segment_index": selected, **{k: family[k] for k in keys if k in family}}
+        if route := (parsed.get("route_metadata") or {}).get("route_line"):
+            counts = re.findall(r"(?i)\bCounterpoise[ \t]*=[ \t]*(\d+)\b", route)
+            if len(counts) != 1:
+                raise ValueError("gaussian_counterpoise_route_required")
+            summary.update(route=route, fragment_count=int(counts[0]))
+        return summary
     if irc_role:
         from .irc import endpoint_record
 

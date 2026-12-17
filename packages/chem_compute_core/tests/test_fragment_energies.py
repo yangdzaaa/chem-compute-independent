@@ -173,6 +173,25 @@ FINAL SINGLE POINT ENERGY -1.1
         assert compute(10)["result"]["single_point"]["route"].endswith("SMD(water)")
         args["fragments"][0]["frozen"]["solvation_model"] = "CPCM"
         assert compute(11)["blockers"] == ["inconsistent_fragment_solvation_model"]
+        for component in [args["complex"], *(f["frozen"] for f in args["fragments"])]:
+            component.update(environment="gas", solvation_model=None)
+        request["arguments"]["engine"] = "gaussian"
+        cp = ("#p HF/def2-SVP Counterpoise=2\n-----\n"
+              " Counterpoise corrected energy = -1.08\n BSSE energy = 0.02\n"
+              " Sum of fragments = -1.0\n Normal termination of Gaussian\n")
+        path.write_text(cp)
+        bound = compute(12)["result"]
+        assert bound["interaction_cp"]["hartree"] == pytest.approx(-0.08)
+        assert bound["summary"]["fragment_count"] == 2
+        for number, (bad, reason) in enumerate((
+            (cp.replace("HF/def2-SVP", "HF/STO-3G"), "method_or_basis_not_confirmed"),
+            (cp.replace("Counterpoise=2", "Counterpoise=3"), "gaussian_counterpoise_fragment_count_mismatch"),
+            (cp + " BSSE energy = 0.02\n", "ambiguous_restart_after_termination"),
+        ), 13):
+            path.write_text(bad)
+            assert compute(number)["blockers"] == [reason]
+        path.write_text(cp)
+        assert compute(16)["result"] == bound
     finally:
         process.terminate()
         process.wait(timeout=10)

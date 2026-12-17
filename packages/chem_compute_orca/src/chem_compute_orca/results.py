@@ -38,6 +38,9 @@ _JOB_VERSION = re.compile(r"Program Version\s+\S+")
 _JOB_NUMBER = re.compile(r"\*?\s*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b")
 _JOB_INPUT_ROUTE = re.compile(r"(?:\|\s*\d+>\s*)?!")
 _JOB_END_MARKERS = ("orca terminated normally", "error termination", "terminated abnormally", "finished by error")
+_LINE_END = r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
+_LINE_CONTENT = r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
+_OUTPUT_LINE = re.compile(rf"{_LINE_CONTENT}*(?:{_LINE_END})|{_LINE_CONTENT}+\Z")
 
 
 def scan_coordinate(line):
@@ -77,25 +80,27 @@ def starts_job(line, state):
 
 def current_segment(text: str, segment_index=None) -> tuple[str, dict[str, Any]]:
     state = {}
-    boundaries = [0]
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        if starts_job(line.strip(), state) and offset:
-            boundaries.append(offset)
-        offset += len(line)
+    boundaries = [(0, 0)]
+    line_count = 0
+    for line_count, line in enumerate(_OUTPUT_LINE.finditer(text), 1):
+        if starts_job(line[0].strip(), state) and line.start():
+            boundaries.append((line.start(), line_count - 1))
     selected = len(boundaries) - 1 if segment_index is None else segment_index
     if type(selected) is not int or not 0 <= selected < len(boundaries):
         raise ValueError("orca_segment_index_out_of_range")
-    start = boundaries[selected]
-    end = boundaries[selected + 1] if selected + 1 < len(boundaries) else len(text)
+    start, first_line = boundaries[selected]
+    end, last_line = boundaries[selected + 1] if selected + 1 < len(boundaries) else (len(text), line_count)
     segment = text[start:end]
+    digest = hashlib.sha256()
+    for start_offset in range(0, len(segment), 1 << 20):
+        digest.update(segment[start_offset:start_offset + (1 << 20)].encode())
     return segment, {
         "segment_index": selected,
         "segment_count": len(boundaries),
-        "start_line": text.count("\n", 0, start) + 1,
-        "end_line": len(text[:end].splitlines()),
+        "start_line": first_line + 1,
+        "end_line": last_line,
         "selection": "last_job_only" if segment_index is None else "explicit",
-        "segment_sha256": hashlib.sha256(segment.encode()).hexdigest(),
+        "segment_sha256": digest.hexdigest(),
     }
 
 

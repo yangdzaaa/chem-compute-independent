@@ -3,6 +3,7 @@
 import math
 import re
 
+from .electronic_methods import RESULT_LINE
 from .results import (
     FINAL_ENERGY,
     IRC_POINT,
@@ -36,9 +37,9 @@ def advance(state, raw):
             state.pop("table", None)
             state.pop("scan_step", None)
         offset += len(data)
+        if p["termination"] == "normal" and RESULT_LINE.match(line):
+            p.update(termination="error", reason="ambiguous_restart_after_termination")
         if m := FINAL_ENERGY.fullmatch(line):
-            if p["termination"] == "normal":
-                p.update(termination="error", reason="ambiguous_restart_after_termination")
             value = float(m[1].replace("D", "E").replace("d", "e"))
             if math.isfinite(value):
                 trend = p.setdefault("energy_trend_hartree", [])

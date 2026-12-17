@@ -270,6 +270,12 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 大文件小幅增长且当前作业仍未结束时，只对新行更新进度。源前缀仍按字节核对。正常终止后再审查同段完整科学量，可对照 `inline_review_bytes` 与 `review_scanned_bytes`。
 
+紧凑摘要的 `energy_selection` 保留打印标签、Hartree 单位和能量类型。CP 指基组重叠校正总能，ONIOM 指分层外推能，`composite_0k_with_zpve` 已含零点能。若正常终止后追加新的频率、热化学或能量行而缺作业边界，当前段会返回 `ambiguous_restart_after_termination`。定位或回收独立作业的日志后重试。
+
+IRC 与独立极小值的能量口径必须一致。ONIOM 四份证据还需使用同一分层模型。出现 `irc_energy_scope_mismatch` 或 `irc_layer_model_mismatch` 时，按返回的路径、段号和角色核对模型，再引用对应极小值。
+
+高精度独立单点使用最后一个回显 route 和紧随其后的坐标与自旋证据。若出现 `method_or_basis_not_confirmed`，核对该次单点的最后一套方法和基组。频率及热修正仍取自独立、已映射的结构记录。
+
 Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已配置后端和产物摘要，直接复用完整结果。若外置 launcher 依赖独立的 settings 目录，本地隔离 MCP 启动时需要让同一目录通过 `Multiwfnpath` 可见，尤其是需要验证实际密度截断的 RDG。原子电荷用 `family="wavefunction"`、`native_operation="run"` 及 `parameters={"kind":"charges","method":"hirshfeld"}`。
 
 ```json mcp=visualization_molecular_analysis case=poll_page

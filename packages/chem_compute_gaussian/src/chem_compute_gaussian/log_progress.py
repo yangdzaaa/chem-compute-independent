@@ -12,7 +12,7 @@ from .family_evidence import (
     irc_progress_line,
 )
 from .geometry_convergence import GaussianGeometryScanner
-from .log_segments import GaussianLogBoundary
+from .log_segments import RESULT_LINE, GaussianLogBoundary
 from .toolkit import frequency_values
 
 
@@ -55,9 +55,9 @@ def advance(state, raw):
         scan._scan_line(lower)
         if lower.startswith(("optimization stopped","number of steps exceeded")):
             p["scan_failure"] = line.strip()[:180]
+        if p["termination"] == "normal" and RESULT_LINE.match(line):
+            p.update(termination="error", reason="ambiguous_restart_after_termination")
         if "SCF Done:" in line:
-            if p["termination"] == "normal":
-                p.update(termination="error", reason="ambiguous_restart_after_termination")
             electronic.energies.clear()
             match = re.search(rf"SCF Done:\s+\S+\s*=\s*({NUMBER})(?=\s|$)", line)
             if match and (values := finite_numbers(match[1])):
