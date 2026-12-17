@@ -700,13 +700,61 @@ For kinetic inference, condition ranges for potential and pH must have finite or
 
 SciPy least_squares is the native inverse solver. Its result is a bounded local fit with sampled forward integration and checkpointed budgets. Instantaneous coverage observations can share a dense BDF trajectory with a later observation. Flux, window endpoints and steady-window checks retain endpoint integrations. CatMAP, Cantera and SUNDIALS can serve as separately versioned forward or cross-check implementations with recorded state ordering, rate convention, standard state, activity convention and tolerance. Compare results condition by condition before using an external result as an equivalent solution. [SciPy solve_ivp](https://docs.scipy.org/doc/scipy/reference/generated/scipy.integrate.solve_ivp.html)
 
-Check CatMAP and Cantera visibility in the MCP interpreter using the following call. A discovered module still requires a working import and a relevant native example. When the module is absent, run the forward model in its own environment and bring back a versioned coverage observation with its source SHA-256. [Cantera kinetics API](https://www.cantera.org/3.1/python/kinetics.html)
+Discover the available routes with the following call. Cantera reports `runtime_status="available"` after an import and interface check. Read `native_operations` separately for the bundled and mapped routes. The check runs without integrating a model. A missing module, failed import or missing interface is reported as `unavailable`. Use `recovery.retry_discovery` after switching to a compatible MCP runtime. The matched closed-network replay remains available with a versioned coverage observation and its source SHA-256. CatMAP reports `external_replay_only` even when its module is visible. Follow `recovery.sequence` to export, run a reviewed model in its own environment, and return the coverage data. [Cantera kinetics API](https://www.cantera.org/3.1/python/kinetics.html)
 
 ```json mcp=chem_compute_campaign_plan_followups case=kinetics-backend-probe
 {"task": {"task_family": "microkinetics", "schema": "backend_probe"}}
 ```
 
+Check `condition_limits` before selecting a backend. Preserve the original potential reference, pH, reservoir standard state and film inventory for electrochemical or transport-controlled conditions. Use the internal `model="open"` input with its CHE or potential table and film boundary for those conditions. A gas pressure in Pa or bar describes a gas reservoir. Use declared activities in the internal model for liquid or non-ideal reservoirs.
+
 Discover `schema=external_kinetics_replay` and apply this fragment to the matching closed single-pool network and its free-energy receipt. Coverage fractions are dimensionless. List species in the order of the external values. CatMAP requires a unique descriptor match. Cantera requires the same initial coverages and elapsed seconds as the network. Inspect the residual in s⁻¹ for both and the maximum absolute transient coverage difference for Cantera. The source version and digest are supplied by the caller. Correct the context or run the matching case again on rejection.
+
+For a native Cantera surface calculation, discover the domain schema with a gated microkinetics handoff of `{"cantera_schema":"surface"}`, then pass `cantera_surface` as below. The built-in mechanism and phase names are allowlisted. The fixed gas state uses K, Pa and mole fractions summing to one. Interface production rates for both phases are in kmol m⁻² s⁻¹, and the coverage derivative is in s⁻¹. Read the requested transient times in `history`. With `steady_state=true`, the endpoint rates and coverage refer to the subsequent steady solve. The selectivity uses molar net gas production through the interface, for the named products only. A missing Cantera installation or unknown mechanism blocks the request. Correct the input or retry in a runtime with Cantera available. [Cantera 3.1 kinetics API](https://cantera.org/3.1/python/kinetics.html)
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-surface-native
+{
+  "task": {
+    "task_id": "cantera-native", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "cantera_surface": {
+        "mechanism": "ptcombust.yaml", "gas_phase": "gas", "surface_phase": "Pt_surf",
+        "temperature_k": 900.0, "pressure_pa": 101325.0,
+        "gas_mole_fractions": {"CH4": 0.1, "O2": 0.2, "AR": 0.7},
+        "surface_coverages": {"PT(S)": 0.5, "H(S)": 0.5},
+        "time_s": 0.0001, "sample_times_s": [0.00001, 0.0001],
+        "expected_site_density_mol_cm2": 2.7063e-9,
+        "steady_state": true, "steady_tolerance_s_inv": 1e-7,
+        "selectivity_products": ["CO2", "H2O"]
+      }
+    }
+  }
+}
+```
+
+To cross-check your own open network, use `{"cantera_schema":"mapped"}` and pass it as `cantera_mapped.network`. Supply a measured or synthetic site density in mol cm⁻² with its source, and pressure and standard pressure in bar for every ideal-gas reservoir. The mapping uses one unit-capacity pool with neutral, monodentate species and fixed conditions. It translates the supplied free energies at the stated temperature to Cantera thermochemistry, then derives reverse rates from the same equilibrium constants. Build separate complete energy inputs for other temperatures. Coverage, rates and flux comparisons are reported per reference site. The endpoint derivative tests local stationarity at the specified time. Electrochemical conventions, explicit activity-only reservoirs, lateral interactions, coverage-dependent barriers and film transport require the corresponding internal MKM model. The example expects a complete compatible open network to be supplied as `network`.
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-mapped-open
+{"task":{"task_id":"cantera-mapped-fixture","task_family":"microkinetics","gate_status":"PASS",
+  "handoff":{"cantera_mapped":{"site_density_mol_cm2":2e-9,
+    "site_density_ref":"synthetic site density","source":"synthetic reversible comparison",
+    "sensitivity":{"transition_state":"ads","shift_ev":0.0001}}}}}
+```
+
+In the mapped example, the optional `sensitivity` reports finite-time coverage and net flux derivatives per eV for a paired change to the named transition-state energy. It moves both barriers consistently. Repeat with a smaller step before interpreting the derivative in a new network. If the perturbed barrier is invalid, use a smaller step or revise the sourced model.
+
+For a data-only CatMAP handoff, discover `{"catmap_schema":"export"}` or `{"catmap_schema":"readback"}`. The export records ordered descriptors, species, conditions and reversible barriers at the declared reference descriptor in a Chem Compute JSON receipt. Use the payload and its SHA-256 together for `catmap_readback`. You can attach a `result` with the CatMAP version, source SHA-256 and coverage points indexed by the exact exported descriptor values. Read back the missing point count and retain any original solver diagnostics. A native CatMAP setup needs separately reviewed species definitions, energy scaling and a descriptor model that reproduces the supplied conditions. This JSON format has no executable setup code and cannot express potential-dependent energetics. [CatMAP model setup](https://catmap.readthedocs.io/en/latest/tutorials/creating_a_microkinetic_model.html)
+
+```json mcp=chem_compute_campaign_plan_followups case=catmap-data-export
+{"task":{"task_id":"catmap-data-only","task_family":"microkinetics","gate_status":"PASS",
+  "handoff":{"catmap_export":{"model_profile":"synthetic","temperature_k":500.0,
+    "pressure_bar":1.0,"site_density_mol_cm2":2e-9,"descriptor_names":["binding_ev"],
+    "descriptor_values":[[-0.2],[0.1]],"barrier_reference_descriptor":[-0.2],
+    "species_names":["*","A*"],"coverage_species":["A*"],
+    "steps":[{"id":"exchange","reactants":{"*":1},"products":{"A*":1},
+      "forward_barrier_ev":0.6,"reverse_barrier_ev":0.7,"evidence":"synthetic"}],
+    "source":"data contract example"}}}}
+```
 
 ```json mcp=chem_compute_campaign_plan_followups case=external-kinetics-replay
 {

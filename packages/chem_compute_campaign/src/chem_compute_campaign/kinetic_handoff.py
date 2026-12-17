@@ -92,26 +92,53 @@ class Network(Input):
 
 
 def kinetics_backend_probe():
-    """Discover optional local packages and the supported evidence route."""
+    """Report runtime checks separately from the supported execution and replay routes."""
+    from .cantera_kinetics import cantera_capabilities
+
     backends = {}
-    for name, comparison in (
-        ("catmap", "descriptor_coverage_point"),
-        ("cantera", "matched_transient_coverage"),
+    for name, distribution, comparison in (
+        ("catmap", "python-catmap", "descriptor_coverage_point"),
+        ("cantera", "cantera", "matched_transient_coverage"),
     ):
         found = find_spec(name) is not None
         try:
-            installed_version = version(name)
+            installed_version = version(distribution)
         except PackageNotFoundError:
             installed_version = None
         backends[name] = dict(
             module_discovery="found" if found else "not_found",
             distribution_version=installed_version,
             import_status="not_tested",
-            execution="external",
+            execution="native_local_optional" if name == "cantera" else "external",
             supported_evidence=comparison,
             evidence_entrypoint="chem_compute_campaign_plan_followups",
             evidence_schema="external_kinetics_replay",
         )
+    backends["cantera"].update(
+        cantera_capabilities(module_found=backends["cantera"]["module_discovery"] == "found")
+    )
+    backends["cantera"]["native_handoff_schemas"] = {
+        "cantera_surface": {"cantera_schema": "surface"},
+        "cantera_mapped": {"cantera_schema": "mapped"},
+    }
+    backends["catmap"]["data_handoff_schemas"] = {
+        "catmap_export": {"catmap_schema": "export"},
+        "catmap_readback": {"catmap_schema": "readback"},
+    }
+    backends["catmap"].update(
+        runtime_status="external_replay_only",
+        native_model_executed=False,
+        condition_limits={
+            "electrochemical_potential": "unsupported",
+            "standard_state": "preserve_supplied_pressure_and_reference_descriptor",
+            "dynamic_inventory": "unsupported",
+        },
+        recovery={
+            "sequence": ["catmap_export", "run_reviewed_external_model", "catmap_readback"],
+            "readback_requires": ["payload", "payload_sha256", "result"],
+            "potential_dependent_model": "use_internal_open_kinetics",
+        },
+    )
     return dict(
         type="kinetics_backend_probe",
         scope="current_mcp_python",
@@ -224,6 +251,40 @@ def eyring_pair(thermal, forward_barrier, reverse_barrier):
 
 
 def kinetic_transient(data):
+    operations = {
+        "cantera_surface",
+        "cantera_mapped",
+        "cantera_schema",
+        "catmap_export",
+        "catmap_readback",
+        "catmap_schema",
+    }
+    if operations.intersection(data) and len(data) != 1:
+        raise ValueError("external_kinetics_requires_one_handoff_operation")
+    if "catmap_readback" in data:
+        from .catmap_kinetics import catmap_readback
+
+        return catmap_readback(data["catmap_readback"])
+    if "catmap_export" in data:
+        from .catmap_kinetics import catmap_export
+
+        return catmap_export(data["catmap_export"])
+    if "catmap_schema" in data:
+        from .catmap_kinetics import catmap_schema
+
+        return catmap_schema(data["catmap_schema"])
+    if "cantera_schema" in data:
+        from .cantera_kinetics import cantera_schema
+
+        return cantera_schema(data["cantera_schema"])
+    if "cantera_mapped" in data:
+        from .cantera_kinetics import cantera_mapped_transient
+
+        return cantera_mapped_transient(data["cantera_mapped"])
+    if "cantera_surface" in data:
+        from .cantera_kinetics import cantera_surface_transient
+
+        return cantera_surface_transient(data["cantera_surface"])
     network = Network.model_validate(data)
     states, reference = _checked_states(network)
     energy = network.free_energy
