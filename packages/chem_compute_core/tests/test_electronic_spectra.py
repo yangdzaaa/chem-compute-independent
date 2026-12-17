@@ -469,6 +469,88 @@ def test_optical_window_skill_example_stdio(tmp_path):
         server.wait()
 
 
+def test_static_response_skill_example_stdio(tmp_path):
+    import gzip
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="static_electric_response")
+    args["workdir"] = str(tmp_path)
+    options = args["analysis_batch"]
+    sample = options["samples"][0]
+    path = tmp_path / sample["path"]
+    born = '<array name="born_charges"><dimension dim="1">ion</dimension>'
+    plus = "<set><v>2 .1 0</v><v>0 2 0</v><v>0 0 2</v></set>"
+    minus = "<set><v>-2 -.1 0</v><v>0 -2 0</v><v>0 0 -2</v></set>"
+    born += plus + minus + "</array>"
+    epsilon = '<varray name="epsilon"><v>4 0 0</v><v>0 5 0</v><v>0 0 6</v></varray>'
+    ionic = '<varray name="epsilon_ion"><v>1 0 0</v><v>0 2 0</v><v>0 0 3</v></varray>'
+    xml = (
+        '<modeling><generator><i name="version">6.3.2</i></generator>'
+        '<incar><i name="IBRION">0</i></incar>'
+        '<parameters><separator><i name="LEPSILON">T</i><i name="IBRION">8</i>'
+        '<i name="LRPA">F</i></separator></parameters>'
+        '<atominfo><atoms>2</atoms><array name="atoms"><set>'
+        '<rc><c>Na</c></rc><rc><c>Cl</c></rc></set></array></atominfo>'
+        f'<calculation>{epsilon}</calculation><calculation>{epsilon}{ionic}{born}</calculation></modeling>'
+    )
+
+    def write(contents):
+        path.write_bytes(contents)
+        sample["source_sha256"] = hashlib.sha256(contents).hexdigest()
+
+    payload = gzip.compress(xml.encode(), mtime=0)
+    write(payload)
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    server = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(server)
+        assert "electronic-post" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        assert "dfpt" in schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]["kind"]["enum"]
+
+        def run(index):
+            reply = call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)
+            assert reply["handler_executed"], reply.get("error")
+            return reply["result"]
+
+        record = run(4)["records"][0]
+        assert record["calculation_1based"] == 2
+        assert record["vasp_version"] == "6.3.2"
+        assert record["method_evidence"]["effective_flags"] == {"LEPSILON": True, "IBRION": 8, "LRPA": False}
+        assert record["dielectric"]["ion_clamped"]["tensor"][2][2] == 6
+        assert record["dielectric"]["ionic_contribution"]["tensor"][2][2] == 3
+        charges = record["born_effective_charges"]
+        assert charges["acoustic_sum_residual"] == [[0] * 3] * 3
+        assert [atom["symbol"] for atom in charges["atoms"]] == ["Na", "Cl"]
+        assert charges["atoms"][0]["tensor"][0][1] == 0.1
+        assert charges["atoms"][0]["tensor"][1][0] == 0
+        options["detail"] = False
+        compact = run(5)
+        assert compact["disk_hits"] == 1
+        assert "atoms" not in compact["records"][0]["born_effective_charges"]
+        options["detail"] = True
+        write(gzip.compress(xml.replace(minus, "").encode()))
+        partial = run(6)
+        assert partial["status"] == "partial"
+        assert partial["records"][0]["issues"]["born"] == "born_atom_count_or_order_unverified"
+        assert partial["records"][0]["dielectric"] == record["dielectric"]
+        write(gzip.compress(xml.replace(f"{epsilon}{ionic}{born}", born).encode()))
+        assert run(7)["records"][0]["dielectric"] == {}
+        write(payload[:-4])
+        assert run(8)["errors"][0]["reason"] == "compressed_xml_corrupt_or_truncated"
+        write(payload)
+        assert run(9)["records"][0] == record
+    finally:
+        server.kill()
+        server.wait()
+
+
 def test_wannier_timing_is_not_spread(tmp_path):
     module = load_mcp_module("servers.electronic_post")
     (tmp_path / "wannier90.win").write_text("num_wann = 2")

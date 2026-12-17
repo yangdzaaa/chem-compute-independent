@@ -151,8 +151,8 @@ def analysis_schema():
         scf=source_schema(),
         kind={
             "type": "string",
-            "enum": ["bands", "optics", "gw", "bse", "wannier_eig"],
-            "description": "Default bands. XML for bands, optics or BSE transitions, OUTCAR for GW and .eig for Wannier.",
+            "enum": ["bands", "optics", "gw", "bse", "dfpt", "wannier_eig"],
+            "description": "Default bands. XML for bands, optics, BSE transitions or static electric response (dfpt). OUTCAR for GW and .eig for Wannier.",
         },
         response={
             "type": "string",
@@ -791,7 +791,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="sumo_band_dos_render",
             description=(
-                "Use parse_only with analysis_batch for XML bands, spin, projections, input previews, optics, GW or Wannier .eig. "
+                "Use parse_only with analysis_batch for XML bands, spin, projections, input previews, optics, GW, BSE, static electric response or Wannier .eig. "
                 "Use electronic_prepare_followup to prepare verified local inputs. "
                 "Use parse_only with doscar to inspect native DOSCAR or DOSCAR.gz with declared projection columns. "
                 "For DOS use dos_batch with one-based atoms, window_ev relative to each Fermi level and a positive near_fermi_ev radius. "

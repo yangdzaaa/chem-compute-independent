@@ -605,6 +605,18 @@ Bind the BSE output XML and GW OUTCAR to their own source paths and digests. The
 
 When the XML contains several dielectric responses, select the exact comment, such as `density-density` or `current-current`. The parser honors reported tensor column names and accepts equivalent off-diagonal names of a symmetric tensor. Recover the original column definitions after a tensor-column error.
 
+```json mcp=sumo_band_dos_render case=static_electric_response
+{
+  "workdir": "/path/to/response",
+  "parse_only": true,
+  "analysis_batch": {"detail": true, "persistent_cache": true, "samples": [{
+    "kind": "dfpt", "id": "static-response", "path": "vasprun.xml.gz", "source_sha256": "<source-sha256>"
+  }]}
+}
+```
+
+Use an XML from a static electric-response calculation. Effective `LEPSILON` identifies DFPT, and effective `LCALCEPS` identifies finite electric fields. Each dimensionless dielectric matrix retains its native XML key. Keep the ion-clamped, ionic, independent-particle and explicitly local-field-excluded responses separate. Born tensors are in units of elementary charge and follow the XML atom sequence and Cartesian component order. The acoustic sum residual is the uncorrected tensor sum over atoms. Check its magnitude against convergence before using the tensors. Only the final calculation frame supplies static tensors. Restore the complete final response XML and its digest after truncation, invalid tensors or an atom-count mismatch. For a missing ionic term, check `IBRION` and whether the intended run included ionic response. [VASP LEPSILON](https://vasp.at/wiki/LEPSILON) · [VASP LCALCEPS](https://vasp.at/wiki/LCALCEPS)
+
 Use `observation_page` to inspect a bounded page of feature observations. Optional `samples` and `features` narrow the page in batch and matrix order. Use the returned `next_offset` and `manifest_sha256` as `offset` and `expected_manifest_sha256` for continuation. If the manifest changes, restart at the first page after checking the paths and missing columns in `dataset_summary.recovery`. For a failed pair, `dataset_summary.pairs.recovery` locates its clean and adsorbed XML inputs. With `paired_groups=true`, the summary also lists eligible columns within each group. Missing values stay empty and carry their reason. Omit `observation_page` and set `detail=true` to retrieve the strict feature matrix for training.
 
 ```json mcp=sumo_band_dos_render case=observation_page
