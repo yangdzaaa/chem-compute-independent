@@ -1,3 +1,6 @@
+import math
+from copy import deepcopy
+
 import pytest
 from _mcp_router_helpers import load_mcp_module
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -91,6 +94,119 @@ def test_kmc_blocks_incomplete_dependency_and_invalid_requests():
     assert plan({"task": dict(task, gate_status="PENDING")})["status"] == "BLOCK"
     task["handoff"]["checkpont"] = {}
     assert plan({"task": task})["status"] == "BLOCK"
+
+
+@pytest.mark.parametrize("backend", ["kmos", "kmcos"])
+def test_native_spatial_skill_through_stdio(tmp_path, backend):
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="spatial_native")
+    handoff = args["task"]["handoff"]
+    handoff["options"]["backend"] = backend
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path / "projects"),
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 1)["status"] == "ok"
+        definitions = call_mcp_tool(
+            process, "chem_compute_list_tools",
+            {"server": "compute", "tool": tool, "detail": "full"}, 2,
+        )
+        assert definitions["tools"][0]["inputSchema"]["required"] == ["task"]
+        schemas = call_mcp_tool(
+            process, tool, {"task": {"task_family": "microkinetics", "schema": "lattice_kmc"}}, 3,
+        )["schema"]
+        assert backend in schemas["options"]["properties"]["backend"]["enum"]
+        assert "payload_sha256" in schemas["native_checkpoint"]["required"]
+        row = next(
+            row for row in schemas["backend_capabilities"]["backends"] if row["id"] == backend
+        )
+        bad_args = deepcopy(args)
+        bad_args["task"]["handoff"]["document"]["track_exposure"] = ["hop"]
+        blocked = call_mcp_tool(process, tool, bad_args, 4)
+        assert blocked["status"] == "BLOCK"
+        assert "lattice_native_unsupported_analysis_use_internal" in blocked["caveats"][0]
+        if not row["local_launcher_and_interpreter_visible"]:
+            unavailable = call_mcp_tool(process, tool, args, 5)
+            assert unavailable["status"] == "BLOCK"
+            assert f"lattice_native_runtime_unavailable:{backend}" in unavailable["caveats"][0]
+            pytest.skip(f"{backend} launcher and interpreter are not installed")
+        first = call_mcp_tool(process, tool, args, 5)
+        assert first["status"] == "partial", first["caveats"]
+        report = first["required_followups"][0]
+        assert report["native_receipt"]["native_process_count"] == 20
+        assert report["input_receipt"]["requested_backend"] == backend
+        saved = report["checkpoint"]
+        assert report["windows"]["production"]["sampling_status"] == "incomplete"
+        handoff["options"].pop("stop_time_s")
+        handoff["checkpoint"] = dict(saved, payload_sha256="bad")
+        corrupt = call_mcp_tool(process, tool, args, 6)
+        assert corrupt["status"] == "BLOCK"
+        assert "lattice_native_checkpoint_integrity_mismatch" in corrupt["caveats"][0]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path / "projects"),
+        },
+    )
+    try:
+        initialize_mcp(process)
+        handoff["checkpoint"] = saved
+        resumed = call_mcp_tool(process, tool, args, 1)
+        assert resumed["status"] == "ok", resumed["caveats"]
+        result = resumed["required_followups"][0]
+        assert result["source_mode"] == "native_execution"
+        assert result["scientific_qualification"] == "not_evaluated"
+        assert result["chemical_balance"]["status"] == "checked"
+        assert result["normalization"]["tof_site_count"] == 4
+        assert all(row["status"] == "checked" for row in result["local_detailed_balance"]["rules"])
+        assert result["native_receipt"]["readback_verified"]
+        assert result["normalization"]["time_unit"] == "s"
+        assert all(
+            row["events_total"] == row["events_this_call"] + prefix["events"]
+            for row, prefix in zip(result["replicas"], saved["replicas"], strict=True)
+        )
+        handoff.pop("checkpoint")
+        whole = call_mcp_tool(process, tool, args, 2)["required_followups"][0]
+        assert result["checkpoint"] == whole["checkpoint"]
+        assert result["windows"] == whole["windows"]
+        assert result["native_receipt"]["readback_sha256"] == whole["native_receipt"]["readback_sha256"]
+        handoff["options"]["backend"] = "internal"
+        internal = call_mcp_tool(process, tool, args, 3)["required_followups"][0]
+        partition = 4 + 2 / math.e
+
+        def measurements(payload):
+            production = payload["windows"]["production"]
+            coverage = {r["site_type"]: r["mean"] for r in production["coverage"] if r["state"] == "C"}
+            [double] = [
+                r for r in production["pairs"] if r["left_state"] == r["right_state"] == "C"
+            ]
+            [hop] = [r for r in production["event_fluxes"] if r["rule_id"] == "hop"]
+            assert double["edge_orientation"] == "along"
+            assert hop["forward_events_per_s"]["blocks"]["batch_mean_standard_error"] > 0
+            return coverage, double["probability"]["mean"], hop["net_events_per_s"]["mean"]
+
+        for payload in (result, internal):
+            coverage, pair, net_hop = measurements(payload)
+            assert coverage == pytest.approx(
+                {"top": (2 + 2 / math.e) / partition, "bridge": (1 + 2 / math.e) / partition},
+                abs=0.045,
+            )
+            assert pair == pytest.approx(2 / math.e / partition, abs=0.045)
+            assert net_hop == pytest.approx(0, abs=0.15)
+        assert not list(tmp_path.glob("lattice-*"))
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
 
 
 def test_spatial_competition_skill_case_and_checkpoint_recovery():
