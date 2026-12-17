@@ -20,6 +20,7 @@ from chem_compute_ml.feature_explanation_model import (
     fit_forest,
     local_contributions,
     read_batch,
+    tree_shap_contributions,
 )
 from chem_compute_ml.feature_explanation_output import project_report
 from chem_compute_ml.feature_explanation_statistics import (
@@ -36,7 +37,7 @@ from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.portable_forest import versions
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 9
+_REVISION = 10
 _VIEW_FIELDS = {
     "compact",
     "detail_fold",
@@ -108,6 +109,7 @@ class FeatureExplanation(_Record):
     bootstrap_repeats: int = Field(default=200, ge=0, le=2000)
     interval_level: float = Field(default=0.95, gt=0, lt=1)
     local_sample_ids: list[str] = Field(default_factory=list, max_length=64)
+    local_attribution: Literal["tree_path", "tree_shap"] = "tree_path"
     candidate_explanation: CandidateExplanation | None = None
     candidate_offset: int = Field(default=0, ge=0, le=1000)
     candidate_limit: int = Field(default=32, ge=1, le=128)
@@ -443,9 +445,9 @@ def _analyse(request, runtime, input_sha):
         method_revision=_REVISION,
     )
     result["methods"]["shap"] = (
-        "distribution unavailable"
-        if runtime["shap_distribution"] is None
-        else "tree-path decomposition; SHAP distribution present"
+        "TreeSHAP with fitted tree-path frequencies for the requested local samples."
+        if request.local_attribution == "tree_shap"
+        else "Local attributions use tree-path decomposition."
     )
     return result
 
@@ -499,6 +501,8 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
         raise ValueError(
             f"duplicate_or_out_of_scope_local_sample: {sorted(local_ids - eligible_ids)}"
         )
+    if request.local_attribution == "tree_shap" and not local_ids:
+        raise ValueError("tree_shap_requires_local_sample_ids")
     if request.permutation_row_keys.keys() - {row.sample_id for row in rows}:
         raise ValueError("unknown_permutation_row_key_sample")
     if any(
@@ -624,21 +628,29 @@ def _evaluate(request, plans, inputs, *, leave_out_by, matrix):
             evaluation_ids=[row.sample_id for row in held_rows],
         )
         fold_reports.append(fold_report)
-        for index, row, point in zip(plan.held, held_rows, predicted, strict=True):
-            if row.sample_id in local_ids:
-                details = local_contributions(model, values[index], selected, point)
-                details["contributions"] = dict(zip(names, details["contributions"], strict=True))
-                local.append(
-                    dict(
-                        sample_id=row.sample_id,
-                        group=groups[index].item(),
-                        element=row.element,
-                        fold=plan.name,
-                        outside_features=[names[i] for i in np.flatnonzero(outside[index])],
-                        outside_selected_features=[names[i] for i in selected if outside[index, i]],
-                        **details,
-                    )
-                )
+        local_indices = [index for index in plan.held if rows[index].sample_id in local_ids]
+        if local_indices and request.local_attribution == "tree_shap":
+            attributions = tree_shap_contributions(
+                model, values[local_indices], selected, predictions[local_indices]
+            )
+        else:
+            attributions = [
+                local_contributions(model, values[index], selected, predictions[index])
+                for index in local_indices
+            ]
+        for index, details in zip(local_indices, attributions, strict=True):
+            details["contributions"] = dict(zip(names, details["contributions"], strict=True))
+            if request.local_attribution == "tree_shap":
+                details["method"] = "tree_shap"
+            local.append(dict(
+                sample_id=rows[index].sample_id,
+                group=groups[index].item(),
+                element=rows[index].element,
+                fold=plan.name,
+                outside_features=[names[i] for i in np.flatnonzero(outside[index])],
+                outside_selected_features=[names[i] for i in selected if outside[index, i]],
+                **details,
+            ))
         if request.replay_model:
 
             def ranking_fit(ranking, vectors, train_indices=plan.train, training_median=baseline):

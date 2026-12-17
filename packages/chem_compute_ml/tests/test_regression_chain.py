@@ -359,6 +359,167 @@ def test_temporal_feedback_and_dataset_version(call):
     assert "prospective_holdout_requires_nonoverlapping_label_times" in call(request)["message"]
 
 
+@pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
+def test_optional_model_backends_fail_closed_when_uninstalled(call, family, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, family, None)
+    result = call(dict(training(), model_family=family))
+    assert result["status"] == "BLOCK"
+    assert f"model_family_unavailable:{family}" in result["message"]
+
+
+@pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])
+def test_boosted_backends_use_same_matrix_split_and_calibration(call, family):
+    pytest.importorskip(family, exc_type=ImportError)
+    result = call(dict(training(), model_family=family, export_model=False))["receipt"]
+    assert result["model_family"] == family
+    assert result["model_family_version"]
+    assert result["calibration"]["status"] == "empirical"
+    assert [fold["held_out"] for fold in result["folds"]] == ["Fe", "Ni"]
+    assert result["test_metrics"]["count"] == 2
+    assert all(row["tree_std"] is None for row in result["predictions"])
+    assert "artifact" not in result
+    assert f"model_family_portable_export_unavailable:{family}" in call(
+        dict(training(), model_family=family)
+    )["message"]
+
+
+@pytest.mark.parametrize("family", ["sisso", "pysr"])
+def test_symbolic_regression_does_not_bootstrap_a_runtime(call, family, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "pysr", None)
+    result = call(dict(training(), model_family=family, export_model=False))
+    assert f"symbolic_regression_requires_external_workflow:{family}" in result["message"]
+
+
+def test_pareto_acquisition_preserves_group_and_budget_contract(call):
+    request = training()
+    artifact = call(request)["receipt"]
+    pool = matrix(10, 5, offset=10)
+    rows = [
+        dict(sample_id=key, parent_id=key, rotation_group=key, material_id=key,
+             cost=1, element="Fe", species="O")
+        for key in pool["samples"]
+    ]
+    query = dict(
+        operation="predict_grouped_v1", artifact=artifact["artifact"],
+        expected_sha256=artifact["artifact_sha256"], feature_matrix=pool,
+        acquisition=dict(
+            rows=rows, count=2, budget=2, cost_unit="job", diversity_weight=0.2,
+            outside="explore", selection_mode="pareto",
+            objectives={"prediction": "minimize", "tree_std": "maximize", "cost": "minimize"},
+        ),
+    )
+    rows[1]["parent_id"] = rows[0]["parent_id"]
+    rows[-1]["cost"] = 20
+    plan = call(query)["receipt"]["acquisition"]
+    assert plan["selection_mode"] == "pareto"
+    assert len(plan["pareto_front_ids"]) >= 1
+    assert plan["cost"] == 2
+    assert len({row["parent_id"] for row in plan["selected"]}) == 2
+    assert rows[-1]["sample_id"] not in plan["pareto_front_ids"]
+    for verifier in ("optuna", "botorch"):
+        pytest.importorskip(verifier, exc_type=ImportError)
+        query["acquisition"]["front_verification"] = verifier
+        checked = call(query)["receipt"]["acquisition"]
+        assert checked["selected"] == plan["selected"]
+        assert checked["front_verification"]["matching"]
+
+
+def test_pareto_fronts_match_exhaustive_dominance_with_ties():
+    from chem_compute_ml.regression_acquisition import _pareto_ranks
+
+    points = [(0, 3), (3, 0), (2, 2), (3, 3), (4, 4), (0, 3), (2, 4)]
+    assert _pareto_ranks(list("abcdefg"), points) == dict(a=0, b=0, c=0, d=1, e=2, f=0, g=1)
+
+
+def test_pareto_skill_example_through_source_stdio(tmp_path, monkeypatch):
+    from importlib.util import find_spec
+    from itertools import count
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="pareto-acquisition"
+    )
+    source = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)})
+    sequence = count(2)
+
+    def invoke(request):
+        return call_mcp_tool(source, "chem_compute_call_tool", {
+            "server": "ml-train", "tool": "ml_train_evaluate_predictions",
+            "arguments": dict(project_root=str(tmp_path), request=request),
+        }, next(sequence))
+
+    try:
+        initialize_mcp(source)
+        assert "ml-train" in call_mcp_tool(
+            source, "chem_compute_list_servers", {"compact": True}, next(sequence)
+        )["servers"]
+        schema = call_mcp_tool(source, "chem_compute_list_tools", dict(
+            server="ml-train", tool="ml_train_evaluate_predictions", detail="full"
+        ), next(sequence))
+        input_schema = schema["tools"][0]["inputSchema"]
+        assert "model_family" in str(input_schema["properties"]["request"])
+        assert "selection_mode" in input_schema["$defs"]["Acquisition"]["properties"]
+        boosted = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="boosted-matrix"
+        )["request"]
+        trained_fixture = training()
+        boosted.update(feature_matrix=trained_fixture["feature_matrix"], labels=trained_fixture["labels"])
+        optional = invoke(boosted)["result"]
+        if find_spec("xgboost") is not None:
+            assert optional["receipt"]["model_family"] == "xgboost"
+            assert optional["receipt"]["calibration"]["status"] == "empirical"
+        else:
+            assert "model_family_unavailable:xgboost" in optional["message"]
+        artifact = invoke(training())["result"]["receipt"]
+        pool = matrix(10, 3, offset=10)
+        request = example["request"]
+        request.update(
+            artifact=artifact["artifact"], expected_sha256=artifact["artifact_sha256"],
+            feature_matrix=pool,
+        )
+        request["acquisition"]["rows"] = [
+            dict(sample_id=key, parent_id=key, rotation_group=key, material_id=key,
+                 cost=1, element="Fe", species="O")
+            for key in pool["samples"]
+        ]
+        original = deepcopy(request["acquisition"]["objectives"])
+        request["acquisition"]["objectives"] = {"prediction": "minimize"}
+        assert "acquisition_pareto_requires_two_objectives" in invoke(request)["result"]["message"]
+        request["acquisition"]["objectives"] = original
+        result = invoke(request)["result"]["receipt"]["acquisition"]
+        assert result["selection_mode"] == "pareto"
+        assert len(result["selected"]) == 2
+        repeat = invoke(dict(request, compact=True))["result"]["receipt"]
+        assert repeat["acquisition"] == result
+        assert "predictions" not in repeat
+        shap_example = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="tree-shap"
+        )["request"]
+        shap_example["regression"] = training()
+        shap_example["local_sample_ids"] = []
+        assert "tree_shap_requires_local_sample_ids" in invoke(shap_example)["result"]["message"]
+        shap_example["local_sample_ids"] = ["s0"]
+        shap_example["show_cache_status"] = True
+        explanation = invoke(shap_example)["result"]
+        if find_spec("shap") is None:
+            assert "tree_shap_dependency_unavailable" in explanation["message"]
+        else:
+            (row,) = explanation["receipt"]["local"]
+            assert row["method"] == "tree_shap" and row["sample_id"] == "s0"
+            assert abs(row["additivity_residual"]) <= row["additivity_tolerance"]
+            warmed = invoke(shap_example)["result"]["receipt"]
+            assert warmed["cache_status"] == "hit" and warmed["local"] == [row]
+    finally:
+        source.terminate()
+        source.wait(timeout=10)
+
+
 def test_joint_support_within_marginal_ranges():
     from types import SimpleNamespace
 
@@ -376,6 +537,32 @@ def test_binding(call, field):
     req = training()
     req["labels"][1][field] = "other"
     assert call(req)["status"] == "BLOCK"
+
+
+@pytest.mark.parametrize("kind", ["dft", "electronic_structure", "mlp", "mkm"])
+def test_matrix_label_provenance_survives_training_and_reload(call, kind):
+    request = training()
+    for label in request["labels"]:
+        label["label_evidence"] = dict(
+            kind=kind, method="study-reference", unit="eV",
+            artifact_sha256="a" * 64, observation_id=label["sample_id"],
+        )
+    receipt = call(request)["receipt"]
+    lineage = receipt["label_provenance"]
+    assert lineage["kind"] == kind and lineage["observations"] == 9
+    assert lineage["source_verified"] is False
+    query = dict(operation="predict_grouped_v1", artifact=receipt["artifact"],
+                 expected_sha256=receipt["artifact_sha256"], feature_matrix=matrix(20, 2))
+    replay = call(query)
+    assert replay["status"] == "ok", replay
+    assert replay["receipt"]["training_label_provenance"] == lineage
+    bad = deepcopy(request)
+    bad["labels"][-1]["label_evidence"]["observation_id"] = "s0"
+    assert "duplicate_label_observation" in call(bad)["message"]
+    bad["labels"][-1]["label_evidence"]["unit"] = "kJ/mol"
+    assert "mixed_label_provenance_or_target_unit" in call(bad)["message"]
+    bad["labels"][-1].pop("label_evidence")
+    assert "incomplete_label_provenance" in call(bad)["message"]
 
 
 def screening_request(call):

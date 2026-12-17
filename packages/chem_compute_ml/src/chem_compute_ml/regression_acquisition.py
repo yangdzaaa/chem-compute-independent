@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
@@ -39,6 +39,71 @@ class Acquisition(_Record):
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
     predicted_at: str | None = None
+    selection_mode: Literal["greedy", "pareto"] = Field(
+        default="greedy", exclude_if=lambda value: value == "greedy"
+    )
+    objectives: dict[
+        Literal["prediction", "tree_std", "cost"], Literal["minimize", "maximize"]
+    ] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    front_verification: Literal["botorch", "optuna"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.selection_mode == "pareto":
+            if len(self.objectives) < 2:
+                raise ValueError("acquisition_pareto_requires_two_objectives")
+            if len(self.rows) > 10000:
+                raise ValueError("acquisition_pareto_maximum_10000_rows")
+            if self.front_verification and len(self.rows) > 512:
+                raise ValueError("acquisition_external_front_maximum_512_rows")
+            if any(row.cost > 2**53 for row in self.rows):
+                raise ValueError("acquisition_pareto_cost_exceeds_exact_float_range")
+        elif self.objectives or self.front_verification:
+            raise ValueError("acquisition_objectives_require_pareto")
+        return self
+
+
+def _pareto_ranks(keys, objectives):
+    """Layer exact dominance in lexicographic order, with linear temporary memory."""
+    import numpy as np
+
+    if not keys:
+        return {}
+    scores = np.asarray(objectives)
+    order = np.lexsort(scores.T[::-1])
+    sorted_scores = scores[order]
+    ranks = np.zeros(len(keys), dtype=int)
+    for i, point in enumerate(sorted_scores):
+        preceding = sorted_scores[:i]
+        dominates = (preceding <= point).all(axis=1) & (preceding < point).any(axis=1)
+        ranks[i] = ranks[:i][dominates].max(initial=-1) + 1
+    return {keys[j]: int(rank) for j, rank in zip(order, ranks, strict=True)}
+
+
+def _verify_front(backend, values, expected):
+    from importlib.metadata import version
+
+    try:
+        if backend == "botorch":
+            import torch
+            from botorch.utils.multi_objective.pareto import is_non_dominated
+
+            mask = is_non_dominated(-torch.tensor(values, dtype=torch.float64), deduplicate=False)
+            front = set(mask.nonzero().flatten().tolist())
+        else:
+            from optuna import create_study
+            from optuna.trial import create_trial
+
+            study = create_study(directions=["minimize"] * len(values[0]))
+            study.add_trials(create_trial(values=point) for point in values)
+            front = {trial.number for trial in study.best_trials}
+    except (ImportError, OSError) as exc:
+        raise ValueError(f"acquisition_front_verifier_unavailable:{backend}") from exc
+    if front != expected:
+        raise ValueError(f"acquisition_front_verification_mismatch:{backend}")
+    return dict(backend=backend, version=version(backend), matching=True, front_count=len(front))
 
 
 def propose(request, predictions, input_links, domain, scale, vectors, context):
@@ -105,6 +170,34 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
         if group in protected_groups:
             del eligible[key]
             unavailable["linked_to_seen_or_holdout_family"] += 1
+    pareto = plan.selection_mode == "pareto"
+    verification = None
+    if pareto:
+        # A candidate that cannot fit the initial budget cannot define a feasible front.
+        eligible = {
+            key: entry for key, entry in eligible.items()
+            if entry[1]["cost"] <= plan.budget
+        }
+        if "tree_std" in plan.objectives and any(
+            by_id[key].get("tree_std") is None for key in eligible
+        ):
+            raise ValueError("acquisition_pareto_requires_ensemble_uncertainty")
+
+        scores = [{**by_id[key], "cost": row["cost"]} for key, (_, row) in eligible.items()]
+        objective_values = [
+            [row[name] if direction == "minimize" else -row[name]
+             for name, direction in plan.objectives.items()]
+            for row in scores
+        ]
+        ranks = _pareto_ranks(list(eligible), objective_values)
+        if plan.front_verification and objective_values:
+            verification = _verify_front(
+                plan.front_verification, objective_values,
+                {i for i, key in enumerate(eligible) if ranks[key] == 0},
+            )
+    else:
+        ranks = {key: 0 for key in eligible}
+
     # Rank by tree disagreement, then favor descriptor distance from the chosen batch.
     spreads = {key: by_id[key]["tree_std"] for key in eligible}
     maximum = max(spreads.values(), default=0) or 1
@@ -127,16 +220,20 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
         ]
         if not pool:
             break
-        key = min(pool, key=lambda item: (-score(item), eligible[item][1]["cost"], item))
+        key = min(pool, key=lambda item: (ranks[item], -score(item), eligible[item][1]["cost"], item))
         group, identity = eligible[key]
-        selected.append(dict(identity, acquisition_score=score(key), domain=domains[key]["status"]))
+        selected.append(dict(
+            identity, acquisition_score=score(key), domain=domains[key]["status"],
+            **({"pareto_rank": ranks[key]} if pareto else {}),
+        ))
         selected_groups.add(group)
         remaining -= identity["cost"]
         for other in pool:
             distance = float(np.linalg.norm(lookup[key] - lookup[other]))
             novelty[other] = distance if len(selected) == 1 else min(novelty[other], distance)
     result = dict(
-        method="tree_disagreement_and_greedy_feature_diversity_v1",
+        method="pareto_tree_disagreement_and_diversity_v1"
+        if pareto else "tree_disagreement_and_greedy_feature_diversity_v1",
         parameters=plan.model_dump(exclude={"rows"}),
         artifact_sha256=request.expected_sha256,
         parent_request_sha256=artifact["request_sha256"],
@@ -148,8 +245,17 @@ def propose(request, predictions, input_links, domain, scale, vectors, context):
         cost=plan.budget - remaining,
         cost_unit=plan.cost_unit,
         uncertainty_basis="Tree prediction spread is a heuristic.",
-        selection_scope="Deterministic budget selection. Inclusion probabilities are unavailable.",
+        selection_scope=(
+            "Deterministic Pareto-front budget selection. Inclusion probabilities are unavailable."
+            if pareto
+            else "Deterministic budget selection. Inclusion probabilities are unavailable."
+        ),
     )
+    if pareto:
+        result.update(selection_mode=plan.selection_mode, objectives=plan.objectives,
+                      pareto_front_ids=sorted(key for key, rank in ranks.items() if rank == 0))
+        if plan.front_verification:
+            result["front_verification"] = verification
     return result | {"plan_sha256": digest(result)}
 
 
@@ -174,7 +280,10 @@ def bind_feedback(previous, incoming, provenance, raw):
     feedback = AcquisitionFeedback.model_validate(raw)
     plan = {k: v for k, v in feedback.plan.items() if k != "plan_sha256"}
     if (
-        plan.get("method") != "tree_disagreement_and_greedy_feature_diversity_v1"
+        plan.get("method") not in (
+            "tree_disagreement_and_greedy_feature_diversity_v1",
+            "pareto_tree_disagreement_and_diversity_v1",
+        )
         or digest(plan) != feedback.expected_plan_sha256
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256
     ):

@@ -548,13 +548,77 @@ If the trajectory records dissociation followed by recombination, check `endpoin
 ```
 
 - Within matched cohorts compare fixed top-k, the set within tolerance of the kth prediction, and the full ranking's near-degenerate groups. The best remaining score anchors each group so its full span stays within `degeneracy` in target units. Candidate `prediction_interval` uses the forest's empirical calibration when the descriptor support check passes and the declared reference and settings match the training labels. A reaction free-energy target with an unverified thermal reference leaves the candidate interval unavailable. For unknown columns use the original feature names and retry just that batch item. The group bootstrap summarizes fixed-pool membership changes across declared materials. New-material error and ranking accuracy require independent reference labels.
+
+- `grouped_regression_v1` and `matrix_regression_v1` accept `model_family="xgboost"`, `"lightgbm"` or `"catboost"` for the same held-out splits, baselines and residual calibration as the default random forest. For boosting set `export_model=false` and omit forest reload or explanation options. Boosting reports point predictions without independent-tree spread. An unavailable backend returns `model_family_unavailable:<name>`. SISSO and PySR require a separate symbolic workflow with operator, unit and runtime provenance.
+
+```json mcp=ml_train_evaluate_predictions case=boosted-matrix
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "matrix_regression_v1",
+    "feature_matrix": {},
+    "labels": [],
+    "target": {"name": "delta_E", "unit": "eV", "source": "dft"},
+    "model_family": "xgboost",
+    "seed": 7,
+    "trees": 8,
+    "leave_out_by": "element",
+    "coverage": 0.75
+  }
+}
+```
+
+- Replace the matrix and labels with source-bound observations before calling. Use at least two training elements with two independent groups each. Assign the remaining elements to calibration and test. The example's coverage and tree count are for a small smoke test.
+
+```json mcp=ml_train_evaluate_predictions case=tree-shap
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "feature_explanation_v1",
+    "scope": "out_of_fold",
+    "regression": {},
+    "local_attribution": "tree_shap",
+    "local_sample_ids": ["<held-out sample ID>"],
+    "permutation_repeats": 0,
+    "ablate": false,
+    "bootstrap_repeats": 0
+  }
+}
+```
+
+- TreeSHAP uses the fitted training trees' path frequencies. Supply held-out IDs and inspect the signed contributions, additivity residual and out-of-range columns. Correlated descriptors can share attribution and the decomposition does not establish a causal effect. When the SHAP dependency is unavailable, use the existing `tree_path` attribution explicitly or retry in an environment with SHAP.
 - When discovery advertises `local_batch`, submit explanation requests with unique IDs through `chem_compute_call_tool`. Keep successful receipts, correct the items identified by `unsuccessful_ids`, and submit those items again. Use `effect_page.next_offset` for effects and `portable_replay.candidates.page.next_offset` for candidates. Keep the complete ordered candidate input across pages, pass `candidate_offset` for the next page and use `records_sha256` to check pool identity. Pin `expected_analysis_sha256` across pages and `expected_page_sha256` when rereading or exporting a selected page. Use JSON for candidate records and pairs. Retain `export.sha256` alongside the exported content. Recover digest mismatches from the trusted original inputs and receipt. `cache_policy="discard"` evicts the matching analysis and returns a fresh page without retaining it.
 
 Check the live schema for each operation. A source checkout can support options absent from the installed router.
 
 - For electronic descriptors use `ml-train/ml_train_evaluate_predictions` with `request.operation=matrix_regression_v1`. Supply `feature_matrix`, `labels` and the corresponding component `dataset` when available. Put further batches with the same columns, units, method and reference in `additional_batches`. Match each sample ID, source hash, task and parent. Inspect `matrix.trainable_samples` and resolve missing feature reasons upstream. Preserve blocked exports and missing values.
+- For labels taken from DFT, an electronic structure calculation, an MLP, or a microkinetic model, optionally supply `label_evidence` with `kind` (`dft`, `electronic_structure`, `mlp`, or `mkm`), `method`, `unit`, `artifact_sha256` and `observation_id` on every row. Keep the descriptor's `source_sha256` separate. Use one label method, reference, settings and target unit per fit. Resolve missing or duplicate observations before retrying. The receipt and portable model pin the declared label bindings. Source artifacts require their own verification.
 - Keep parents and rotations together. For metal extrapolation use `leave_out_by=element` with element labels. For a separate calibration experiment assign disjoint groups to `train`, `calibration` and `test`. Report support and baseline by fold. With `export_model=true` store the JSON artifact and trusted digest separately. Reload with `predict_grouped_v1`, `artifact`, `expected_sha256`, and ordered `feature_matrices` with corresponding `datasets`. Replaying training rows checks serialization only.
 - For a new candidate pool, supply `acquisition.rows` with material, parent, rotation and per-candidate cost. Set the count, budget, cost unit, diversity weight and how to handle candidates outside feature support. The plan links each selected row to its descriptor and source hashes. Preserve the plan digest separately. For feedback, keep the original training inputs and append the new descriptor batches with available labels for selected candidates. Pass `feedback.plan`, `feedback.expected_plan_sha256` and `feedback.new_batches`. Use `feedback.previous` to replay a prior partial round. Treat tree spread and training feature distances as screening diagnostics and check empirical coverage on independent groups.
+
+- Set `acquisition.selection_mode="pareto"` with at least two explicit directions in `acquisition.objectives` from `prediction`, `tree_std` and `cost`. The local selector ranks non-dominated fronts in the feasible candidate pool of up to 10,000 records. It protects holdouts, applies the chosen support filter and picks one candidate per connected group within budget. It returns the initial front and each selected row's rank. With up to 512 rows, opt into `front_verification="botorch"` or `"optuna"` to recompute the initial front. If the optional verifier is unavailable, retry without verification or use the other installed verifier. Tree spread is a heuristic. The returned plan can be reused for label feedback.
+
+```json mcp=ml_train_evaluate_predictions case=pareto-acquisition
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "predict_grouped_v1",
+    "artifact": {},
+    "expected_sha256": "<artifact_sha256>",
+    "feature_matrix": {},
+    "acquisition": {
+      "rows": [],
+      "count": 2,
+      "budget": 4,
+      "cost_unit": "core-hour",
+      "diversity_weight": 0.25,
+      "outside": "explore",
+      "selection_mode": "pareto",
+      "objectives": {"prediction": "minimize", "tree_std": "maximize", "cost": "minimize"}
+    }
+  }
+}
+```
 - Use local `mlip_score_structure` with explicit `weight_refs`, `threads`, `all_frames` and `checkpoint` as applicable. Check each model's `model_loaded`, `reused_frames` and failures after resuming. For `mlip_compare_model_agreement` use `result_rows=[]` and `aligned_frames` with raw forces, DFT-to-model atom map, periodic geometry, masks, charge, magnetic state and converged reference settings. Limit unverified states to observations. Compare relative energies within the same composition and weights.
 - To plan before seeing outcomes, pass `abc_plan` with `holdout_metals` and `origins` to the same comparison tool. Include pair_id, parent_id, metal, facet, adsorbate, dft_settings_hash, acceptance_rule and environment. Use the original score record as `initial` with geometry and active_mask. Partial constraints require direct coordinates. Add `adsorption`, `height_scan` and optional `relaxed` records from `mlip_relax_short` on the identical input. Preserve the original numeric representation for hashing.
 - Review `abc.structures` in input order. A is the original, B enumerates scan points and C keeps supplied endpoints. Track failed, incompatible, unmatched and changed identities separately. Pass the intact `abc` export with its paired hash to paired screening. Empty runs mean pending evidence. Compare outcomes only after independent matched observations exist.
