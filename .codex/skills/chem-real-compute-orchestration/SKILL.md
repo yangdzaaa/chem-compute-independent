@@ -34,6 +34,9 @@ independently, so a client exit leaves only the committed prefix and the next
 call resumes at `progress.next_offset`. A connection failure at a write
 boundary returns the task as uncertain and requires reconciliation. This
 reduces connection setup without combining task revisions into one transaction.
+Each process-local pool holds at most eight sessions. Read-only and read-write
+calls with the same connection settings share the pool. Forked workers start
+with an empty connection pool.
 
 SSH, SCP, rsync and direct scheduler commands are a fallback for the affected operation only. A successful result, a discovery call alone, an invalid request, a denied authorization or an uncertain submission gives no basis for direct retry. Use an observed capability gap or an applicable tool failure, keep the same target, operation and directory or job ID, and return to MCP for the next step. A supported local Codex hook reads the actual return, so use the tool in the same turn as the fallback. When a submit result is uncertain, reconcile the scheduler job through MCP before reissuing any submission.
 
