@@ -1648,6 +1648,34 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                             },
                             "additionalProperties": False,
                         },
+                        "overhead_allocation": {
+                            "type": "object",
+                            "description": (
+                                "With from_tasks and overhead_system_ids, compare unallocated, "
+                                "equal and usage-based costs. Use positive relative weights for "
+                                "the same beneficiaries within each group. Missing weights leave "
+                                "the usage comparison incomplete."
+                            ),
+                            "properties": {
+                                group: {
+                                    "type": "object",
+                                    "properties": {
+                                        "usage": {
+                                            "type": "object",
+                                            "properties": {
+                                                arm: {"type": "number", "exclusiveMinimum": 0}
+                                                for arm in (("A", "B", "C") if group == "shared" else (group,))
+                                            },
+                                            "additionalProperties": False,
+                                        },
+                                    },
+                                    "required": ["usage"],
+                                    "additionalProperties": False,
+                                }
+                                for group in ("shared", "A", "B", "C")
+                            },
+                            "additionalProperties": False,
+                        },
                         "closed": {"type": "boolean"},
                         "limits": {"type": "object"},
                         "paired": {"type": "object"},

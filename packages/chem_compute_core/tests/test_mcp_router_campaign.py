@@ -9,6 +9,8 @@ from chem_compute_core.recovery_receipts import build_completion_output_receipt
 
 
 def test_compute_router_exposes_generic_campaign_tools() -> None:
+    from jsonschema import Draft202012Validator
+
     process = start_mcp_server("compute")
     try:
         initialize_mcp(process)
@@ -27,6 +29,18 @@ def test_compute_router_exposes_generic_campaign_tools() -> None:
     overhead = matrix["paired"]["properties"]["overhead_system_ids"]
     assert set(overhead["properties"]) == {"shared", "A", "B", "C"}
     assert all(group["items"]["type"] == "string" for group in overhead["properties"].values())
+    allocation = matrix["paired"]["properties"]["overhead_allocation"]
+    Draft202012Validator.check_schema(allocation)
+    weights = Draft202012Validator(allocation)
+    weights.validate({"shared": {"usage": {"A": 1, "B": 2, "C": 1}}, "B": {"usage": {"B": 3}}})
+    weights.validate({"shared": {"usage": {"A": 1, "B": 2}}})  # Partial evidence.
+    for invalid in (
+        {"shared": {"usage": {"A": 0}}},
+        {"shared": {"usage": {"B": True}}},
+        {"B": {"usage": {"A": 1}}},
+        {"unknown": {"usage": {"A": 1}}},
+    ):
+        assert not weights.is_valid(invalid)
     help_text = catalog["chem_compute_campaign_plan_followups"]["description"]
     assert "cantera_schema" in help_text and "catmap_schema" in help_text
     names = catalog.keys()
