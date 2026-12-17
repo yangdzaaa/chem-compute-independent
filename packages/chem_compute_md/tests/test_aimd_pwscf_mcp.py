@@ -182,6 +182,23 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
                 mlp_backfill=dict(split="train", energy_reference="qe-pbe-total-energy"),
             )
             grounded = _ok(await _call(client, project, "bind", **bind))
+            wrong_mapping = await _call(
+                client,
+                project,
+                "bind",
+                **(
+                    bind
+                    | {
+                        "destination": "rejected-training",
+                        "labels": [label | {"source_to_label_atom_index": [0, 0]}],
+                    }
+                ),
+            )
+            assert wrong_mapping["result"]["status"] == "partial"
+            assert "complete zero-based permutation" in wrong_mapping["result"]["rejected"][0][
+                "reason"
+            ]
+            assert not list((project / "rejected-training").glob("*.extxyz"))
             binding = grounded["mlp_bindings"][frame["filename"]]
             read = labeled_frames_from_extxyz(
                 (project / "training" / frame["filename"]).read_text(),
@@ -372,10 +389,10 @@ def test_event_persistence_respects_gaps_and_physical_time(tmp_path):
                 (3, 3, 0.6),
                 (5, 5, 1.4),
                 (6, 6, 1.4),
-                (7, 7, 0.6),
-                (8, 7.5, 0.5),
-                (9, 8.25, 0.6),
-                (10, 9.25, 0.6),
+                (7, 6.5, 1.05),
+                (8, 7, 0.6),
+                (9, 7.5, 0.5),
+                (10, 8.25, 0.6),
             )
         )
     )
@@ -406,11 +423,11 @@ def test_event_persistence_respects_gaps_and_physical_time(tmp_path):
             result = _ok(await _example(client, example))
             assert result["event_page"]["count"] == 1
             item = result["event_page"]["items"][0]
-            # The source gap erases the earlier incomplete transition.
+            # The gap resets classification, and the deadband gives no outside witness.
             assert item["direction"] == "enter"
             assert item["before_source"]["step"] == 6
-            assert item["entry_source"]["step"] == 7
-            assert item["confirmation_source"]["step"] == 9
+            assert item["entry_source"]["step"] == 8
+            assert item["confirmation_source"]["step"] == 10
             assert item["persistence_frames"] == 3 and item["persistence_fs"] == 1.25
             assert item["second_atom_image_shift"] == [1, 0, 0]
 

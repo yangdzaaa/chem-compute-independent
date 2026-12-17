@@ -536,9 +536,24 @@ Use `format="qe_pw_output"` for a closed PWscf stdout from a single run within t
 
 In CP2K segments `input_path` records the literal input's run type, ensemble and explicit timestep. Compare the timestep to the ingest declaration and the run type to available native log or energy evidence. Input files that use preprocessing report unresolved metadata. Supply a resolved input copy for crosschecks. CP2K input metadata alone does not establish convergence or validate same-element atom permutations.
 
+Before recovery, use `inspect_engine_run` to audit a literal CP2K input or explicit-cell QE input. Map declared file references to local copies in `artifacts`. CP2K reports literal basis, potential and `EXT_RESTART` file references. For QE, check the `ATOMIC_SPECIES` filenames and preserve the declared `prefix`, `outdir` and `restart_mode`. The optional native log reads the first and last 256 KiB for the version, available progress markers and terminal text. A terminal marker provides neither an exit code nor a geometry or SCF match. Log pseudopotential filenames and local file digests document separate evidence. Preserve the original pseudopotential source and the execution receipt. [CP2K EXT_RESTART](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/EXT_RESTART.html) · [Quantum ESPRESSO INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
+
+```json mcp=md_analysis_aimd case=inspect-qe-run
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "inspect_engine_run", "engine": "qe", "input_path": "md.pwi",
+    "output_path": "md.pwo", "expected_version": "7.4.1",
+    "artifacts": {"O.upf": "pseudos/O.upf", "H.upf": "pseudos/H.upf"}
+  }
+}
+```
+
+If inspection reports missing copies, reconcile their literal names and add the matching files. On version or output identity conflicts, recover the matching output and rerun inspection. For QE restart preserve the original compatible `.save` contents and check the restart requirements and parallel layout of that QE version. Recover each finished stdout separately and use supported `step_offset` and `time_offset_fs` to join verified trajectory segments. For CP2K recover the matching restart file, position and companion outputs. Ingest the supported formats to check SCF and geometry before selecting frames or binding labels.
+
 For constrained or biased dynamics, `bias_evidence` joins a project-local, SHA-256-pinned CSV to observed AIMD steps and times. Each method uses `step,time_fs,cv` followed by its declared columns. Use comparable, uniform production observations with no gaps or rejected SCF. The optional distance CV crosscheck uses the listed zero-based atom pair and minimum-image geometry. Supply engine version, signed multiplier convention and the metric derivation in the method evidence referenced by `method_ref`.
 
-- Blue Moon uses `lambda,metric_weight,metric_correction`. Provide the positive inverse-square-root metric weight and the already derived additive correction in energy per declared CV unit. The response gives the weighted mean of signed multiplier plus correction at one fixed target and the weight ESS. It does not integrate a PMF or estimate decorrelation. [Sprik and Ciccotti, 1998](https://doi.org/10.1063/1.477419)
+- Blue Moon uses `lambda,metric_weight,metric_correction`. Provide the positive inverse-square-root metric weight and the already derived additive correction in energy per declared CV unit. The response gives the weighted mean of signed multiplier plus correction at one fixed target and the metric weight ESS. `integrate_blue_moon` verifies each window again and integrates these gradients by trapezoidal quadrature relative to the first target. Keep the CV, Hamiltonian, temperature, constraints and signed convention consistent. Check equilibration, autocorrelation and spacing between targets separately. [Sprik and Ciccotti, 1998](https://doi.org/10.1063/1.477419)
 - Umbrella uses `bias`. It checks the declared harmonic bias including periodic CV wrapping when applicable. Collect `wham_window` across windows with matching temperature, CV units, period and Hamiltonian, then call `md_analysis_bias` to check overlap and calculate PMF.
 - Well-tempered metadynamics uses `bias,offset_ct`. Supply independently recorded, time-aligned V and c(t). Pass the returned `metadynamics` object to `md_analysis_bias`. Check weight concentration and independent sampling there. [PLUMED REWEIGHT_METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_e_w_e_i_g_h_t__m_e_t_a_d.html)
 
@@ -559,6 +574,55 @@ For constrained or biased dynamics, `bias_evidence` joins a project-local, SHA-2
 ```
 
 On a mismatch check the hash, physical time origin, CV and SCF evidence. Correct the source mapping and pin the new evidence before retrying. These checks audit normalized terms. The original constraint or bias artifacts still establish how those terms were produced.
+
+Supply integration windows in increasing target order with distinct observation hashes. Replace the illustrative digests with the SHA-256 of each CSV. Check `relative_free_energy_kj_mol`, `metric_weight_ess` and `evidence_sha256` in each window. The weight ESS measures concentration of the metric weights. Estimates of sampling and quadrature uncertainty require additional evidence.
+
+```json mcp=md_analysis_aimd case=blue-moon-integration
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "integrate_blue_moon",
+    "windows": [
+      {
+        "store_path": "constraint-1.db", "observation_path": "constraint-1.csv",
+        "observation_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "options": {
+          "cv_unit": "angstrom", "temperature_k": 300, "energy_unit": "kJ/mol",
+          "method_ref": "constraint-gradient-convention", "distance_atoms": [0, 1],
+          "method": {"kind": "blue_moon", "target": 1, "target_tolerance": 0.001, "multiplier_to_gradient_sign": -1}
+        }
+      },
+      {
+        "store_path": "constraint-2.db", "observation_path": "constraint-2.csv",
+        "observation_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "options": {
+          "cv_unit": "angstrom", "temperature_k": 300, "energy_unit": "kJ/mol",
+          "method_ref": "constraint-gradient-convention", "distance_atoms": [0, 1],
+          "method": {"kind": "blue_moon", "target": 2, "target_tolerance": 0.001, "multiplier_to_gradient_sign": -1}
+        }
+      }
+    ]
+  }
+}
+```
+
+For i-PI, `ipi_centroid` merges one native positions XYZ stream per bead in zero-based bead order. Supply the saved step origin, stride, physical time origin and integration timestep. The tool derives time from that declared grid and reports steps missing any or all beads. Use `max_link_distance_angstrom` when links may cross periodic boundaries. Choose a physically justified bound shorter than half the shortest periodic lattice translation. Without a bound, supply positions already unwrapped into a common image. A centroid describes the ring geometry and carries no electronic energy, force or stress label. Coordinate and cell output use Å. Same-element atom permutations are unverified. [i-PI output tags](https://docs.ipi-code.org/output-tags.html)
+
+```json mcp=md_analysis_aimd case=ipi-centroid
+{
+  "project_root": "/absolute/project",
+  "request": {
+    "operation": "ipi_centroid",
+    "bead_paths": ["positions_0.xyz", "positions_1.xyz"],
+    "options": {
+      "first_saved_step": 1, "first_time_fs": 0, "timestep_fs": 0.5,
+      "save_stride": 2, "last_step": 7, "max_link_distance_angstrom": 2
+    }
+  }
+}
+```
+
+Compare `frame_count`, `rejected_steps`, `missing_examples` and `truncated_bead_tails` before publishing. Wait for incomplete writes to finish or narrow the window to complete steps. Publish by adding `destination` to the request and setting `execute=true`. Choose a new project-local directory. Read the resulting EXTXYZ together with its manifest, which records the accepted steps and the input hashes.
 
 With `pause_on_companion_conflict=true`, an open segment also stops before duplicate companion steps or conflicting energy, stress, force, atom-order or cell-volume evidence. Check the companion path and native step in `pending_tail`. Correct the uncommitted record before resupplying the segment. The parser starts at the complete-frame watermark when the committed prefixes can be verified. A change without a verifiable prefix replays the affected segment and checks all prior complete frames. A change to already committed evidence requires the corresponding sealed suffix replacement or a separately rebuilt store. Use the same save cadence for CP2K cell and position files. [CP2K 2025.1 CELL](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/CELL.html)
 

@@ -6,7 +6,12 @@ from itertools import pairwise
 
 import numpy as np
 from ase.geometry import find_mic
-from ase.io.espresso import read_espresso_in, read_espresso_out, read_fortran_namelist
+from ase.io.espresso import (
+    get_atomic_species,
+    read_espresso_in,
+    read_espresso_out,
+    read_fortran_namelist,
+)
 
 from .aimd_models import TrajectorySourceError
 
@@ -31,15 +36,31 @@ def _read_text(path, limit):
     return body.decode("utf-8")
 
 
-def _input(path):
+def input_evidence(path):
     text = _read_text(path, 1024 * 1024)
-    sections, _ = read_fortran_namelist(StringIO(text))
+    sections, cards = read_fortran_namelist(StringIO(text))
     control = sections.get("control", {})
+    system = sections.get("system", {})
     mode = str(control.get("calculation", "scf")).strip().lower()
     if mode not in {"scf", "md", "vc-md", "relax", "vc-relax"}:
         raise ValueError("PWscf input calculation is outside the supported replay modes")
-    occupations = str(sections.get("system", {}).get("occupations", "fixed")).strip().lower()
-    return mode, occupations, read_espresso_in(StringIO(text))
+    occupations = str(system.get("occupations", "fixed")).strip().lower()
+    try:
+        species = get_atomic_species(cards, system["ntyp"])
+        if not species or len({item[0] for item in species}) != len(species):
+            raise ValueError("PWscf input requires distinct atomic species labels")
+        atoms = read_espresso_in(StringIO(text))
+    except (KeyError, StopIteration, TypeError, IndexError, AssertionError) as exc:
+        raise ValueError("PWscf input has incomplete or unsupported geometry or species cards") from exc
+    return dict(
+        calculation=mode,
+        occupations=occupations,
+        pseudo_dir=control.get("pseudo_dir"),
+        pseudopotentials={label: filename for label, _, filename in species},
+        restart_mode=control.get("restart_mode", "from_scratch"),
+        prefix=control.get("prefix"),
+        outdir=control.get("outdir"),
+    ), atoms
 
 
 def _status(lines):
@@ -72,9 +93,11 @@ def normalized_images(segment, evidence):
         runs = [int(match[1]) for line in lines if (match := _DYNAMICS.match(line))]
         if any(left >= right for left, right in pairwise(runs)):
             raise ValueError("PWscf dynamics iterations reset; split the restart")
-        declared, occupations, input_atoms = (
-            _input(segment.input_path) if segment.input_path else (None, None, None)
+        input_metadata, input_atoms = (
+            input_evidence(segment.input_path) if segment.input_path else ({}, None)
         )
+        declared = input_metadata.get("calculation")
+        occupations = input_metadata.get("occupations")
         bounds = list(zip(marks, [*marks[1:], len(lines)], strict=True))
         statuses = [_status(lines[begin:end]) for begin, end in bounds]
         has_values = [_single_evaluation(lines[begin:end]) for begin, end in bounds]
@@ -117,6 +140,7 @@ def normalized_images(segment, evidence):
             version=version_match[1] if version_match else None,
             input_calculation=declared,
             input_occupations=occupations,
+            input_metadata=input_metadata or None,
             observed_dynamics_iterations=len(runs),
             step_basis="printed_configuration_ordinal_with_declared_origin_and_stride",
             native_dynamics_thermo="not_bound_to_geometry_in_stdout_replay",

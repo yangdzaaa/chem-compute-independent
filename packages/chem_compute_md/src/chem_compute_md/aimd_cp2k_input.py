@@ -19,7 +19,7 @@ def input_evidence(path):
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError("CP2K input exceeds the metadata inspection budget")
-    values, sections = {}, []
+    values, sections, dependencies = {}, [], {}
     for line in raw.decode("utf-8").splitlines():
         if line.lstrip().startswith("@"):
             return dict(
@@ -44,6 +44,15 @@ def input_evidence(path):
             _set(values, "RUN_TYPE" if name == "RUN_TYPE" else "PROJECT", args)
         elif sections == ["MOTION", "MD"] and name in {"TIMESTEP", "ENSEMBLE"}:
             _set(values, name, args)
+        elif sections == ["FORCE_EVAL", "DFT"] and name in {
+            "BASIS_SET_FILE_NAME", "POTENTIAL_FILE_NAME",
+        }:
+            if len(args) != 1:
+                raise ValueError(f"invalid CP2K input {name}")
+            dependencies[args[0]] = name.lower()
+        elif sections == ["EXT_RESTART"] and name == "RESTART_FILE_NAME":
+            _set(values, name, args)
+            dependencies[args[0]] = "restart_file_name"
     if sections:
         raise ValueError("CP2K input has an unterminated section")
     timestep = values.get("TIMESTEP")
@@ -61,6 +70,7 @@ def input_evidence(path):
         ensemble=_first(values, "ENSEMBLE"),
         project_name=(values.get("PROJECT") or [None])[0],
         timestep_fs=dt,
+        declared_dependencies=dependencies,
         output_identity="checked_only_against_available_native_time_and_run_type",
     )
 
