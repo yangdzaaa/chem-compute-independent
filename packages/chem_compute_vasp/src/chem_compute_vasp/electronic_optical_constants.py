@@ -89,6 +89,7 @@ def optical_constants(energy, real, imag, direction, geometry, options, window):
         "model": model,
         "normal_cartesian_unit": normal.tolist(),
         "window_ev": list(window),
+        "energy_ev": [float(value) for value in sample_energy],
         "cell_height_angstrom": height_m * 1e10 if height_m else None,
         "unavailable_rows": int((~np.isfinite(data[quantity])).sum()),
         "integral": {"quantity": quantity, "value": integral if math.isfinite(integral) else None},

@@ -111,41 +111,44 @@ def observations(record, source, dos, quality):
     if optics:
         if optics["negative_loss_points"]:
             quality["absorption"] = "negative_loss"
-        columns = {
+        base_columns = {
             "epsilon_real": (optics["epsilon_real"], "dimensionless"),
             "epsilon_imag": (optics["epsilon_imag"], "dimensionless"),
         }
         constants = optics.get("optical_constants")
-        values = constants["values"] if constants else optics
         if constants and constants["unavailable_rows"]:
             quality["optical_constants"] = "some_optical_modes_unavailable"
-        for field, quantity, unit in (
-            ("absorption_cm_inverse", "absorption", "cm^-1"),
-            ("refractive_index", "refractive_index", "dimensionless"),
-            ("extinction_coefficient", "extinction_coefficient", "dimensionless"),
-            ("reflectance", "reflectance", "dimensionless"),
-            ("sheet_conductivity_real_s", "sheet_conductivity_real", "S"),
-            ("sheet_conductivity_imag_s", "sheet_conductivity_imag", "S"),
-        ):
-            if field in values:
-                columns[quantity] = values[field], unit
-        for i, energy in enumerate(optics["photon_ev"]):
-            for quantity, (column, unit) in columns.items():
-                yield (
-                    quantity,
-                    energy,
-                    "photon",
-                    column[i],
-                    unit,
-                    None,
-                    None,
-                    None,
-                    None,
-                    [],
-                    None,
-                    None,
-                    sha,
-                )
+        if not constants:
+            base_columns["absorption"] = (optics["absorption_cm_inverse"], "cm^-1")
+        if constants and len(constants.get("energy_ev", ())) != len(optics["photon_ev"]):
+            quality["optical_constants_grid"] = "derived_quantities_use_interpolated_window_grid"
+
+        def emit(columns, energies):
+            for i, energy in enumerate(energies):
+                for quantity, (column, unit) in columns.items():
+                    if i >= len(column):
+                        quality[quantity] = "optical_quantity_grid_length_mismatch"
+                        continue
+                    yield (
+                        quantity, energy, "photon", column[i], unit, None, None, None, None,
+                        [], None, None, sha,
+                    )
+
+        yield from emit(base_columns, optics["photon_ev"])
+        if constants:
+            derived = constants["values"]
+            derived_columns = {}
+            for field, quantity, unit in (
+                ("absorption_cm_inverse", "absorption", "cm^-1"),
+                ("refractive_index", "refractive_index", "dimensionless"),
+                ("extinction_coefficient", "extinction_coefficient", "dimensionless"),
+                ("reflectance", "reflectance", "dimensionless"),
+                ("sheet_conductivity_real_s", "sheet_conductivity_real", "S"),
+                ("sheet_conductivity_imag_s", "sheet_conductivity_imag", "S"),
+            ):
+                if field in derived:
+                    derived_columns[quantity] = derived[field], unit
+            yield from emit(derived_columns, constants.get("energy_ev", optics["photon_ev"]))
     for kind in ("cohp", "coop"):
         bond = record.get(kind, {})
         spectrum = bond.pop("_spectrum", None)

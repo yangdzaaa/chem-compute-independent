@@ -854,6 +854,33 @@ def test_spectral_export(tmp_path):
     assert failed["dataset"]["csv"] == full["dataset"]["csv"]
 
 
+def test_spectral_export_optical_constants_uses_window_grid(tmp_path):
+    import csv
+    import io
+
+    args = optical_inputs(tmp_path)
+    args["dataset"]["spectra"].update(
+        photon_window_ev=[0.25, 1.5],
+        optical_constants={"model": "bulk", "surface_normal": [0, 0, 1]},
+        selection={
+            "reference": "photon",
+            "quantities": ["epsilon_real", "refractive_index", "absorption"],
+        },
+    )
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    result = render(args)
+    rows = list(csv.DictReader(io.StringIO(result["spectra"]["csv"])))
+    derived = [
+        row for row in rows
+        if row["sample_id"] == "1" and row["quantity"] in {"refractive_index", "absorption"}
+    ]
+    assert [float(row["energy_ev"]) for row in derived] == pytest.approx([0.25, 0.25, 1.5, 1.5])
+    assert all(row["unit"] in {"dimensionless", "cm^-1"} for row in derived)
+    assert result["spectra"]["issues"]["1"]["optical_constants_grid"] == (
+        "derived_quantities_use_interpolated_window_grid"
+    )
+
+
 def test_selected_pdos_skill_example_through_mcp(tmp_path):
     import csv
     import io

@@ -1370,7 +1370,10 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
 
             job = {k: prov[k] for k in ("id", "path", "source_sha256")}
             job.update(
-                {k: v for k, v in config["spectra"].items() if k in ("polarization", "response", "optical_constants")}
+                {k: v for k, v in config["spectra"].items() if k in (
+                    "polarization", "response", "photon_window_ev", "max_photon_step_ev",
+                    "optical_regime", "optical_constants",
+                )}
             )
             analysis = band_batch(
                 root,
