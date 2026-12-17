@@ -147,12 +147,14 @@ def dos_schema():
 
 def analysis_schema():
     sample = source_schema()
+    optical_reference = source_schema()
+    optical_reference["properties"]["response"] = {"type": "string"}
     sample["properties"].update(
         scf=source_schema(),
         kind={
             "type": "string",
-            "enum": ["bands", "optics", "gw", "bse", "dfpt", "wannier_eig", "many_body_input"],
-            "description": "Default bands. XML for bands, optics, BSE and dfpt. OUTCAR for GW, .eig for Wannier, INCAR for many_body_input.",
+            "enum": ["bands", "optics", "gw", "bse", "dfpt", "piezoelectric", "wannier_eig", "many_body_input", "boltzwann"],
+            "description": "Default bands. XML for bands, optics, BSE and dfpt. OUTCAR for GW and piezoelectric, .eig for Wannier, .wpout for BoltzWann and INCAR for many_body_input.",
         },
         response={
             "type": "string",
@@ -170,10 +172,25 @@ def analysis_schema():
             "items": {"type": "number", "minimum": 0},
             "description": "Optics only. Integrate projected dielectric loss inside a covered interval and retain native points in that interval.",
         },
+        max_photon_step_ev={
+            "type": "number", "exclusiveMinimum": 0,
+            "description": "Optics only. Reject a native interpolation segment wider than this bound within the photon window.",
+        },
+        optical_regime={
+            "type": "string", "enum": ["metal", "insulator", "unknown"],
+            "description": "Optics only. Caller-declared metallic regime suppresses interpretation of a finite static limit.",
+        },
+        optical_reference={
+            **optical_reference,
+            "description": "Optics only. Hash-bound independent-particle XML for comparison with a BSE spectrum on the same ordered geometry.",
+        },
         gw_iteration={
             "type": "integer", "minimum": 1,
             "description": "GW only. Select the numbered QP iteration as printed by VASP.",
         },
+        transport_tables=object_schema({
+            "conductivity": source_schema(), "seebeck": source_schema(), "heat_current_coefficient": source_schema(),
+        }),
         input_context=object_schema(
             {
                 "vasp_version": {"type": "string", "pattern": r"^\d+\.\d+(?:\.\d+[a-z]?)?$"},

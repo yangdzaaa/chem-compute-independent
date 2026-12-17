@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 GW_ALGORITHMS = {"g0w0", "gw0", "gw", "evgw0", "evgw", "qpgw0", "qpgw", "gw0r", "gwr", "g0w0r", "evgw0r"}
 TENSOR_COMPONENTS = ("energy", "xx", "yy", "zz", "xy", "yz", "zx")
 _BSE_CONTROLS = {"IBSE", "NBANDS", "NBANDSO", "NBANDSV", "OMEGAMAX", "ANTIRES", "LMODELHF"}
+_OPTICS_CONTROLS = {"NBANDS", "NEDOS", "ISMEAR", "SIGMA", "CSHIFT", "OMEGAMAX", "ENCUTGW", "WPLASMAI"}
 
 
 class ResponseTarget:
@@ -21,18 +22,30 @@ class ResponseTarget:
         self.algorithm = None
         self.version = None
         self.controls = {}
+        self.settings = {}
+        self.settings_by_scope = {}
         self.tensor = None
+        self.geometry = {}
         self.builder = None
         self.depth = 0
         self.rows = 0
         self.scope = []
+        self.separators = []
 
     def start(self, tag, attrs):
         self.scope.append(tag)
+        if self.scope[0] != "modeling":
+            raise ValueError("vasp_modeling_xml_required")
+        if tag == "separator":
+            self.separators.append(attrs.get("name", "unnamed"))
         if len(self.scope) > 128:
             raise ValueError("response_xml_depth_limit")
         if not self.depth:
             name = attrs.get("name")
+            geometry_section = not self.transitions and (
+                (self.scope == ["modeling", "atominfo", "array"] and name == "atoms")
+                or (self.scope == ["modeling", "structure"] and name == "finalpos")
+            )
             requested = (
                 tag == "varray" and attrs.get("name") == "opticaltransitions"
                 if self.transitions
@@ -46,12 +59,10 @@ class ResponseTarget:
                         if self.transitions
                         else "select_one_dielectric_response_by_comment"
                     )
-            elif tag != "i" or (name not in {"ALGO", "LOPTICS", "LEPSILON", "LCALCEPS"} and not (
-                self.transitions and (
-                    (self.scope == ["modeling", "generator", "i"] and name == "version")
-                    or (self.scope[1:2] == ["parameters"] and name in _BSE_CONTROLS)
-                )
-            )):
+            elif not geometry_section and (tag != "i" or (name not in {"ALGO", "LOPTICS", "LEPSILON", "LCALCEPS"} and not (
+                (self.scope == ["modeling", "generator", "i"] and name == "version")
+                or (self.scope[1:2] == ["parameters"] and name in (_BSE_CONTROLS if self.transitions else _OPTICS_CONTROLS))
+            ))):
                 return
             self.builder = ET.TreeBuilder()
         if tag in {"v", "r"}:
@@ -67,6 +78,8 @@ class ResponseTarget:
 
     def end(self, tag):
         self.scope.pop()
+        if tag == "separator":
+            self.separators.pop()
         if self.depth:
             self.builder.end(tag)
             self.depth -= 1
@@ -82,9 +95,17 @@ class ResponseTarget:
                         self.algorithm = value
                     elif flag == "version":
                         self.version = value
-                    elif flag in _BSE_CONTROLS:
-                        if self.controls.setdefault(flag, value) != value:
-                            raise ValueError("conflicting_bse_parameter:" + flag)
+                    elif flag in _BSE_CONTROLS | _OPTICS_CONTROLS:
+                        section = "/".join(self.separators)
+                        scoped = self.settings_by_scope.setdefault(flag, {})
+                        if scoped.setdefault(section, value) != value:
+                            raise ValueError("conflicting_response_parameter:" + flag)
+                        distinct = set(scoped.values())
+                        if len(distinct) == 1:
+                            self.settings[flag] = value
+                        else:
+                            self.settings.pop(flag, None)
+                            self.settings.update({f"{name}/{flag}": v for name, v in scoped.items()})
                     else:
                         logical = value.lower().strip(".")
                         if logical not in {"t", "f", "true", "false"}:
@@ -93,6 +114,13 @@ class ResponseTarget:
                         if flag in self.controls and self.controls[flag] != enabled:
                             raise ValueError("conflicting_optical_flag:" + flag)
                         self.controls[flag] = enabled
+                elif tag == "array":
+                    self.geometry["species"] = [(row.findtext("c") or "").strip() for row in node.findall("set/rc")]
+                elif tag == "structure":
+                    for key, xpath in (
+                        ("cell", "crystal/varray[@name='basis']/v"), ("positions", "varray[@name='positions']/v"),
+                    ):
+                        self.geometry[key] = [(row.text or "").split() for row in node.findall(xpath)]
                 else:
                     self.tensor = node
 
@@ -127,7 +155,7 @@ def dielectric_tables(path, stamp, response):
     energy = real[:, 0]
     if energy[0] < 0 or not np.all(np.diff(energy) > 0) or not np.array_equal(energy, imag[:, 0]):
         raise ValueError("dielectric_grid_mismatch")
-    return target.algorithm, label, target.controls, real, imag
+    return target.algorithm, label, target.controls, target.settings, target.version, target.geometry, real, imag
 
 
 def read_response(path, target):
@@ -166,13 +194,83 @@ def optical_method(algorithm, controls):
     return "unverified"
 
 
-def optics(path, item, *, cache=None):
+def optical_source(path, item, cache):
     import json
 
     import numpy as np
-    from scipy.constants import c, electron_volt, hbar
 
     from chem_compute_vasp.electronic_descriptors import file_stamp, unchanged
+
+    stamp = file_stamp(path)
+    response = item.get("response")
+    if cache is None:
+        return dielectric_tables(path, stamp, response)
+
+    def read():
+        *metadata, real, imag = dielectric_tables(path, stamp, response)
+        return json.dumps([*metadata, real.tolist(), imag.tolist()], allow_nan=False)
+
+    key = ["dielectric_tables.v6", path.suffix.lower(), item["source_sha256"].lower(), response]
+    *metadata, real, imag = json.loads(cache.get(key, read))
+    unchanged([(path, stamp)])
+    return (*metadata, np.asarray(real), np.asarray(imag))
+
+
+def paired_optics(path, item, cache, weights, geometry, family, label, lo, hi, energy, epsilon, settings):
+    import numpy as np
+    from pymatgen.core import Lattice
+    from scipy.integrate import trapezoid
+
+    reference = item["optical_reference"]
+    algorithm, other_label, controls, other_settings, version, other_geometry, real, imag = optical_source(
+        path, reference, cache,
+    )
+    if family != "bethe_salpeter" or optical_method(algorithm, controls) != "independent_particle":
+        raise ValueError("bse_and_independent_particle_spectra_required")
+    if label != other_label:
+        raise ValueError("optical_pair_response_convention_mismatch")
+    species = geometry.get("species")
+    if not species or species != other_geometry.get("species") or not all(species):
+        raise ValueError("optical_pair_ordered_species_unverified")
+    cell, other_cell = (np.asarray(g.get("cell", []), float) for g in (geometry, other_geometry))
+    positions, other_positions = (np.asarray(g.get("positions", []), float) for g in (geometry, other_geometry))
+    if (
+        cell.shape != (3, 3) or other_cell.shape != cell.shape
+        or positions.shape != (len(species), 3) or other_positions.shape != positions.shape
+        or not all(np.isfinite(v).all() for v in (cell, other_cell, positions, other_positions))
+        or abs(np.linalg.det(cell)) <= 1e-12
+        or not np.allclose(cell, other_cell, atol=1e-5, rtol=0)
+    ):
+        raise ValueError("optical_pair_cell_or_positions_unverified")
+    lattice = Lattice(cell)
+    if any(lattice.get_distance_and_image(left, right)[0] > 1e-5 for left, right in zip(positions, other_positions, strict=True)):
+        raise ValueError("optical_pair_positions_mismatch")
+    axis = real[:, 0]
+    if not axis[0] <= lo < hi <= axis[-1]:
+        raise ValueError("independent_particle_window_outside_grid")
+    if "max_photon_step_ev" in item and np.diff(axis)[(axis[:-1] < hi) & (axis[1:] > lo)].max() > item["max_photon_step_ev"]:
+        raise ValueError("independent_particle_frequency_segment_exceeds_requested_step")
+    knots = np.unique(np.r_[lo, energy[(energy > lo) & (energy < hi)], axis[(axis > lo) & (axis < hi)], hi])
+    ips = np.interp(knots, axis, imag[:, 1:] @ weights)
+    bse_values = np.interp(knots, energy, epsilon.imag)
+    return {
+        "reference_source": reference, "reference_vasp_version": version, "same_ordered_geometry": True,
+        "window_ev": [lo, hi], "points": len(knots),
+        "bse_epsilon_imag_integral_ev": float(trapezoid(bse_values, knots)),
+        "independent_particle_epsilon_imag_integral_ev": float(trapezoid(ips, knots)),
+        "difference_integral_ev": float(trapezoid(bse_values - ips, knots)),
+        "effective_parameter_differences": {
+            key: [settings.get(key), other_settings.get(key)]
+            for key in sorted(settings.keys() | other_settings.keys()) if settings.get(key) != other_settings.get(key)
+        },
+        "matched_convergence_verified": False,
+        "binding_energy_ev": None,
+    }
+
+
+def optics(path, item, *, cache=None):
+    import numpy as np
+    from scipy.constants import c, electron_volt, hbar
 
     direction = np.asarray(item["polarization"], float)
     scale = float(np.max(np.abs(direction))) if direction.shape == (3,) else 0
@@ -181,29 +279,36 @@ def optics(path, item, *, cache=None):
     direction = direction / scale
     x, y, z = direction / np.linalg.norm(direction)
     weights = np.array([x * x, y * y, z * z, 2 * x * y, 2 * y * z, 2 * z * x])
-    stamp = file_stamp(path)
-    response = item.get("response")
-    if cache is None:
-        algorithm, label, controls, real, imag = dielectric_tables(path, stamp, response)
-    else:
-        def read():
-            algorithm, label, controls, real, imag = dielectric_tables(path, stamp, response)
-            return json.dumps([algorithm, label, controls, real.tolist(), imag.tolist()], allow_nan=False)
-
-        key = ["dielectric_tables.v2", path.suffix.lower(), item["source_sha256"].lower(), response]
-        algorithm, label, controls, eps_real, eps_imag = json.loads(cache.get(key, read))
-        real, imag = np.asarray(eps_real), np.asarray(eps_imag)
-    unchanged([(path, stamp)])
+    algorithm, label, controls, settings, version, geometry, real, imag = optical_source(path, item, cache)
     energy = real[:, 0]
     epsilon = real[:, 1:] @ weights + 1j * (imag[:, 1:] @ weights)
     window = item.get("photon_window_ev")
+    lo, hi = window if window is not None else (energy[0], energy[-1])
+    if not energy[0] <= lo < hi <= energy[-1]:
+        raise ValueError("dielectric_window_outside_grid")
+    segments = np.diff(energy)[(energy[:-1] < hi) & (energy[1:] > lo)]
+    maximum_step = float(segments.max())
+    allowed_step = item.get("max_photon_step_ev")
+    if allowed_step is not None and maximum_step > allowed_step:
+        raise ValueError("dielectric_frequency_segment_exceeds_requested_step")
+    issues = {}
+    if item.get("optical_regime") == "metal":
+        issues["static_limit"] = "metallic_static_dielectric_limit_not_finite"
+    family = optical_method(algorithm, controls)
+    pair = None
+    if "optical_reference" in item:
+        from pathlib import Path
+
+        pair = paired_optics(
+            Path(item["optical_reference"]["path"]), item, cache, weights, geometry, family,
+            label, lo, hi, energy, epsilon, settings,
+        )
+    zero_sample = energy[0] == 0
+    static_real = float(epsilon.real[0]) if zero_sample and not issues else None
     spectral_weight = None
     if window is not None:
         from scipy.integrate import trapezoid
 
-        lo, hi = window
-        if not energy[0] <= lo < hi <= energy[-1]:
-            raise ValueError("dielectric_window_outside_grid")
         knots = np.r_[lo, energy[(energy > lo) & (energy < hi)], hi]
         loss = np.interp(knots, energy, epsilon.imag)
         spectral_weight = {
@@ -213,17 +318,33 @@ def optics(path, item, *, cache=None):
         keep = (energy >= lo) & (energy <= hi)
         energy, real, imag, epsilon = energy[keep], real[keep], imag[keep], epsilon[keep]
     alpha = 2 * energy * electron_volt * np.sqrt(epsilon).imag / (hbar * c * 100)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        longitudinal_loss = (-1 / epsilon).imag
     return {
         "algorithm": algorithm,
-        "method_evidence": {"response_family": optical_method(algorithm, controls), "flags": controls},
+        "vasp_version": version,
+        "effective_optical_parameters_as_stored": settings,
+        "method_evidence": {"response_family": family, "flags": controls},
         "response": label,
         "unit_vector": [x, y, z],
         "photon_ev": energy.tolist(),
         "tensor_order": list(TENSOR_COMPONENTS[1:]),
+        "tensor_basis": "cartesian",
+        "dielectric_unit": "1",
+        "energy_grid": {"maximum_step_in_window_ev": maximum_step},
+        "static_limit": {
+            "status": "unavailable" if issues else "zero_frequency_sample" if zero_sample else "not_reported",
+            "projected_real": static_real,
+        },
+        "issues": issues,
+        **({"independent_particle_comparison": pair} if pair else {}),
         "real": real[:, 1:].tolist(),
         "imag": imag[:, 1:].tolist(),
         "epsilon_real": epsilon.real.tolist(),
         "epsilon_imag": epsilon.imag.tolist(),
+        "longitudinal_loss": [
+            float(value) if math.isfinite(value) else None for value in longitudinal_loss
+        ],
         "absorption_cm_inverse": [
             float(a) if im >= 0 else None for a, im in zip(alpha, epsilon.imag, strict=True)
         ],
@@ -257,9 +378,7 @@ def bse(path, item):
         "vasp_version": target.version,
         "method_evidence": {
             "family": optical_method(target.algorithm, {}),
-            "effective_parameters_as_stored": {
-                name: value for name, value in target.controls.items() if name in _BSE_CONTROLS
-            },
+            "effective_parameters_as_stored": target.settings,
         },
         "energy_reference": "excitation_energy",
         "points": len(transitions),
@@ -297,8 +416,9 @@ def gw(path, item):
                 if algorithm is not None and algorithm.lower() != found.lower():
                     raise ValueError("conflicting_gw_algorithm")
                 algorithm = found
-            if match := re.match(r"\s*(NELMGW|NELM|NBANDS|NBANDSGW|NOMEGA|ENCUTGW)\s*=\s*([\d.EeDd+-]+)", line):
-                name, raw_value = match.groups()
+            for name, raw_value in re.findall(
+                r"\b(NELMGW|NELM|NBANDS|NBANDSGW|NOMEGA|ENCUTGW|ISPIN|NKPTS)\s*=\s*([\d.EeDd+-]+)", line,
+            ):
                 value = numbers([raw_value])[0]
                 if controls.setdefault(name, value) != value:
                     raise ValueError("conflicting_gw_parameter:" + name)
@@ -363,6 +483,25 @@ def gw(path, item):
         not block for block in blocks.values()
     ):
         raise ValueError("incomplete_qp_blocks")
+    channel_ids = {spin for spin, _ in blocks}
+    if channel_ids not in ({None}, {1}, {2}, {1, 2}):
+        raise ValueError("inconsistent_qp_spin_labels")
+    spin_issues = []
+    if controls.get("ISPIN") == 2 and channel_ids != {1, 2}:
+        spin_issues.append("collinear_qp_spin_coverage_incomplete")
+    if controls.get("ISPIN") == 1 and 2 in channel_ids:
+        raise ValueError("qp_spin_channel_conflicts_with_ispin")
+    if channel_ids == {1, 2}:
+        up = {k: position for (spin, k), position in block_coordinates.items() if spin == 1}
+        down = {k: position for (spin, k), position in block_coordinates.items() if spin == 2}
+        if up.keys() != down.keys() or any(
+            up[k] is None or down[k] is None or any(
+                not math.isclose(a - b, round(a - b), abs_tol=1e-6, rel_tol=0)
+                for a, b in zip(up[k], down[k], strict=True)
+            )
+            for k in up.keys() & down.keys()
+        ):
+            spin_issues.append("collinear_qp_kpoint_grids_unmatched")
     if len(iteration_records) > 1:
         raise ValueError("mixed_gw_iterations")
     selected_iteration = next(iter(iteration_records))
@@ -379,6 +518,12 @@ def gw(path, item):
         },
         "vasp_version": version,
         "reported_controls": controls,
+        "spin_evidence": {
+            "printed_channels": sorted(v for v in channel_ids if v is not None),
+            "declared_ispin": controls.get("ISPIN"),
+            "issues": spin_issues,
+        },
+        **({"response_status": "partial"} if spin_issues else {}),
         "correction_reference": baseline_kind,
         "quasiparticles": points,
         "kpoint_blocks": [

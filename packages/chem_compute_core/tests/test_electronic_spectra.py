@@ -419,6 +419,10 @@ def test_optical_window_skill_example_stdio(tmp_path):
         record = run(4)["records"][0]
         assert record["photon_ev"] == [.6]
         assert record["epsilon_imag"] == pytest.approx([1.2])
+        assert record["longitudinal_loss"] == pytest.approx([1.2 / (1 + 1.2**2)])
+        assert record["static_limit"]["status"] == "zero_frequency_sample"
+        assert record["static_limit"]["projected_real"] == pytest.approx(1)
+        assert record["energy_grid"]["maximum_step_in_window_ev"] == pytest.approx(1.4)
         assert record["method_evidence"] == {"response_family": "independent_particle", "flags": {"LOPTICS": True}}
         assert record["spectral_weight"]["loss_integral_ev"] == pytest.approx(1.5**2 - .25**2)
         sample["photon_window_ev"] = [0, 3]
@@ -464,6 +468,60 @@ def test_optical_window_skill_example_stdio(tmp_path):
         assert run(13)["errors"][0]["reason"] == "invalid_dielectric_tensor_columns"
         write(payload)
         assert run(14)["records"][0] == record
+        sample["max_photon_step_ev"] = 1.3
+        assert run(15)["errors"][0]["reason"] == "dielectric_frequency_segment_exceeds_requested_step"
+        sample["max_photon_step_ev"] = 1.5
+        sample["optical_regime"] = "metal"
+        metal = run(16)["records"][0]
+        assert metal["static_limit"] == {"status": "unavailable", "projected_real": None}
+        assert metal["longitudinal_loss"] == record["longitudinal_loss"]
+        structure = (
+            '<atominfo><array name="atoms"><set><rc><c>Si</c></rc></set></array></atominfo>'
+            '<structure name="finalpos"><crystal><varray name="basis">'
+            '<v>3 0 0</v><v>0 4 0</v><v>0 0 5</v></varray></crystal>'
+            '<varray name="positions"><v>0 0 0</v></varray></structure>'
+        )
+        bse = xml.replace('>Normal<', '>BSE<').replace("</modeling>", structure + "</modeling>")
+        ip = xml.replace("<r>.6 .6 .6 0 .6 0 0</r>", "<r>1 1 1 0 1 0 0</r>").replace(
+            "<r>.6 1 1 1 0 0 0</r>", "<r>1 1 1 1 0 0 0</r>",
+        )
+        ip = ip.replace("</modeling>", structure.replace("<v>0 0 0</v>", "<v>1 0 0</v>") + "</modeling>")
+        ip = ip.replace(
+            "</modeling>",
+            '<parameters><i name="CSHIFT">0.2</i>'
+            '<separator name="linear response parameters"><i name="OMEGAMAX">20</i></separator>'
+            '<separator name="response functions"><i name="OMEGAMAX">-30</i></separator>'
+            '</parameters></modeling>',
+        )
+        ref = tmp_path / "ip.xml.gz"
+
+        def bind_reference(text):
+            payload = gzip.compress(text.encode(), mtime=0)
+            ref.write_bytes(payload)
+            sample["optical_reference"] = {
+                "id": "ip", "path": ref.name, "source_sha256": hashlib.sha256(payload).hexdigest(),
+                "response": "density",
+            }
+
+        write(gzip.compress(bse.encode(), mtime=0))
+        sample.pop("optical_regime")
+        bind_reference(ip)
+        report = run(17)
+        assert not report["errors"], report
+        paired = report["records"][0]["independent_particle_comparison"]
+        assert paired["same_ordered_geometry"] and not paired["matched_convergence_verified"]
+        assert paired["difference_integral_ev"] == pytest.approx(0, abs=1e-14)
+        assert paired["effective_parameter_differences"]["CSHIFT"] == [None, "0.2"]
+        assert paired["effective_parameter_differences"]["response functions/OMEGAMAX"] == [None, "-30"]
+        bind_reference(ip.replace("<v>1 0 0</v>", "<v>.25 0 0</v>"))
+        assert run(18)["errors"][0]["reason"] == "optical_pair_positions_mismatch"
+        bind_reference(ip)
+        assert run(19)["records"][0]["independent_particle_comparison"] == paired
+        sample.pop("optical_reference")
+        write(gzip.compress(xml.replace("modeling", "unrelated").encode()))
+        assert run(20)["errors"][0]["reason"] == "vasp_modeling_xml_required"
+        write(payload)
+        assert run(21)["records"][0]["spectral_weight"] == record["spectral_weight"]
     finally:
         server.kill()
         server.wait()
@@ -525,6 +583,7 @@ def test_static_response_skill_example_stdio(tmp_path):
         assert record["method_evidence"]["effective_flags"] == {"LEPSILON": True, "IBRION": 8, "LRPA": False}
         assert record["dielectric"]["ion_clamped"]["tensor"][2][2] == 6
         assert record["dielectric"]["ionic_contribution"]["tensor"][2][2] == 3
+        assert record["dielectric"]["relaxed_ion_sum"]["tensor"][2][2] == 9
         charges = record["born_effective_charges"]
         assert charges["acoustic_sum_residual"] == [[0] * 3] * 3
         assert [atom["symbol"] for atom in charges["atoms"]] == ["Na", "Cl"]
@@ -549,6 +608,219 @@ def test_static_response_skill_example_stdio(tmp_path):
     finally:
         server.kill()
         server.wait()
+
+
+def test_piezoelectric_skill_example_stdio(tmp_path):
+    import gzip
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="piezoelectric_outcar")
+    args["workdir"] = str(tmp_path)
+    sample = args["analysis_batch"]["samples"][0]
+    table = (
+        "vasp.6.4.3\n"
+        "PIEZOELECTRIC TENSOR for field in x, y, z (C/m^2)\n"
+        "XX YY ZZ XY YZ XZ\n----\nx 1 2 3 4 5 6\ny 2 3 4 5 6 7\nz 3 4 5 6 7 8\n"
+        "PIEZOELECTRIC TENSOR IONIC CONTR for field in x, y, z (C/m^2)\n"
+        "XX YY ZZ XY YZ XZ\n----\nx 0 0 0 0 0 1\ny 0 0 0 0 1 0\nz 0 0 0 1 0 0\n"
+    )
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    proc = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(proc)
+        assert "electronic-post" in call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(proc, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        assert sample["kind"] in schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]["kind"]["enum"]
+
+        def run(index, contents):
+            data = gzip.compress(contents.encode(), mtime=0)
+            (tmp_path / sample["path"]).write_bytes(data)
+            sample["source_sha256"] = hashlib.sha256(data).hexdigest()
+            return call_mcp_tool(proc, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)["result"]
+
+        valid = run(4, table)["records"][0]
+        assert valid["piezoelectric"]["ion_clamped"][0] == [1, 2, 3, 4, 5, 6]
+        assert valid["piezoelectric"]["ionic"][0][-1] == 1
+        partial = run(5, table.rsplit("\nz ", 1)[0])
+        assert partial["status"] == "partial"
+        assert partial["records"][0]["issues"]["ionic"] == "incomplete_piezoelectric_tensor"
+        legacy = run(6, table.replace("6.4.3", "5.4.4"))
+        assert "sign" in legacy["records"][0]["issues"]
+        assert run(7, table)["records"][0] == valid
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_boltzwann_skill_example_stdio(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="boltzwann_tables")
+    args["workdir"] = str(tmp_path)
+    sample = args["analysis_batch"]["samples"][0]
+
+    def bind(reference, content):
+        data = content.encode()
+        (tmp_path / reference["path"]).write_bytes(data)
+        reference["source_sha256"] = hashlib.sha256(data).hexdigest()
+
+    bind(sample, """| Relaxation Time (fs) : 10 |
+| Minimum Value of Chemical Potential (eV) : 1 |
+| Maximum Value of Chemical Potential (eV) : 1.3 |
+| Step size for Chemical Potential (eV) : .2 |
+| Minimum Value of Temperature (K) : 300 |
+| Maximum Value of Temperature (K) : 350 |
+| Step size for Temperature (K) : 50 |
+Number of electrons per state: 2
+Transport properties calculated.
+""")
+    tables = sample["transport_tables"]
+    sigma = "# Mu(eV) Temp(K) ElCond_xx ElCond_xy ElCond_yy ElCond_xz ElCond_yz ElCond_zz\n"
+    seebeck = "# Mu(eV) Temp(K) Seebeck_xx Seebeck_xy Seebeck_xz Seebeck_yx Seebeck_yy Seebeck_yz Seebeck_zx Seebeck_zy Seebeck_zz\n"
+    heat = "# Mu(eV) Temp(K) Kappa_xx Kappa_xy Kappa_yy Kappa_xz Kappa_yz Kappa_zz\n"
+    rows = "1 300 1 2 3 4 5 6\n1 350 7 8 9 10 11 12\n1.2 300 13 14 15 16 17 18\n1.2 350 19 20 21 22 23 24\n"
+    bind(tables["conductivity"], sigma + rows)
+    bind(tables["seebeck"], seebeck + "1 300 1 2 3 4 5 6 7 8 9\n1 350 9 8 7 6 5 4 3 2 1\n1.2 300 2 3 4 5 6 7 8 9 10\n1.2 350 10 9 8 7 6 5 4 3 2\n")
+    bind(tables["heat_current_coefficient"], heat + rows)
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    args["analysis_batch"]["persistent_cache"] = True
+    proc = start_mcp_server("compute", env_overrides=env)
+    try:
+        initialize_mcp(proc)
+        assert "electronic-post" in call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        schema = call_mcp_tool(proc, "chem_compute_list_tools", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        assert "transport_tables" in schema["properties"]["analysis_batch"]["properties"]["samples"]["items"]["properties"]
+
+        def run(index):
+            return call_mcp_tool(proc, "chem_compute_call_tool", {
+                "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+            }, index)["result"]
+
+        good = run(4)["records"][0]
+        assert good["transport"]["conductivity"]["values"][1] == [7, 8, 9, 10, 11, 12]
+        assert good["relaxation_time_fs"] == 10
+        assert good["completion_reported"]
+        assert good["electrons_per_state_as_reported"] == 2
+        assert good["same_seed_names"] and not good["same_run_verified"]
+        assert good["carrier_concentration"] is None
+        assert good["coordinates"][1] == {"chemical_potential_ev": 1, "temperature_k": 350}
+        assert good["coordinates"][2:] == [
+            {"chemical_potential_ev": 1.2, "temperature_k": 300},
+            {"chemical_potential_ev": 1.2, "temperature_k": 350},
+        ]
+        bind(tables["seebeck"], seebeck + "1.01 300 1 2 3 4 5 6 7 8 9\n1 350 9 8 7 6 5 4 3 2 1\n1.2 300 2 3 4 5 6 7 8 9 10\n1.2 350 10 9 8 7 6 5 4 3 2\n")
+        shifted = run(4)
+        assert shifted["status"] == "partial"
+        assert shifted["records"][0]["issues"]["seebeck"] == "boltzwann_grid_incomplete_or_inconsistent"
+        bind(tables["seebeck"], seebeck + "1 300 1 2 3 4 5 6 7 8 9\n1 350 9 8 7 6 5 4 3 2 1\n1.2 300 2 3 4 5 6 7 8 9 10\n1.2 350 10 9 8 7 6 5 4 3 2\n")
+        bind(tables["conductivity"], sigma + rows.splitlines()[0])
+        partial = run(5)
+        assert partial["status"] == "partial"
+        assert "conductivity" in partial["records"][0]["issues"]
+        assert partial["records"][0]["transport"]["seebeck"] == good["transport"]["seebeck"]
+        bind(tables["conductivity"], sigma + rows)
+        assert run(6)["records"][0] == good
+        args["analysis_batch"]["detail"] = False
+        assert "values" not in run(7)["records"][0]["transport"]["conductivity"]
+        args["analysis_batch"]["detail"] = True
+        original_log = (tmp_path / sample["path"]).read_text()
+        bind(sample, original_log.replace("Transport properties calculated.", ""))
+        incomplete = run(8)
+        assert incomplete["status"] == "partial"
+        assert incomplete["records"][0]["issues"]["completion"] == "boltzwann_calculation_completion_unverified"
+        bind(sample, original_log.replace("350 |", "390 |"))
+        assert run(9)["records"][0]["table_rows"] == 4
+        bind(sample, original_log)
+        assert run(10)["records"][0] == good
+        (tmp_path / "renamed.wpout").write_text(original_log)
+        sample["path"] = "renamed.wpout"
+        assert not run(11)["records"][0]["same_seed_names"]
+        sample["path"] = "Si.wpout"
+        assert run(12)["records"][0] == good
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_boltzwann_selective_cache_and_concurrent_recovery(tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import sha256
+
+    from chem_compute_vasp.electronic_bands import batch
+
+    from chem_compute_vasp import electronic_transport
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    cache = load_mcp_module("servers.electronic_cache").ElectronicCache()
+
+    def bind(name, text):
+        path = tmp_path / name
+        path.write_text(text)
+        return {"id": name, "path": name, "source_sha256": sha256(path.read_bytes()).hexdigest()}
+
+    sample = bind("Si.wpout", """| Relaxation Time (fs) : 10 |
+| Minimum Value of Chemical Potential (eV) : 1 |
+| Maximum Value of Chemical Potential (eV) : 1 |
+| Step size for Chemical Potential (eV) : .2 |
+| Minimum Value of Temperature (K) : 300 |
+| Maximum Value of Temperature (K) : 300 |
+| Step size for Temperature (K) : 50 |
+Number of electrons per state: 2
+Transport properties calculated.
+""")
+    sample["kind"] = "boltzwann"
+    sample["transport_tables"] = {}
+    for quantity, (prefix, axes, _) in electronic_transport._TABLES.items():
+        text = "# Mu(eV) Temp(K) " + " ".join(f"{prefix}_{axis}" for axis in axes) + "\n"
+        text += "1 300 " + " ".join(str(i) for i in range(len(axes))) + "\n"
+        sample["transport_tables"][quantity] = bind("Si" + electronic_transport._SUFFIX[quantity], text)
+    counts = []
+    original = electronic_transport.output_table
+
+    def tracked(path, quantity):
+        counts.append(quantity)
+        return original(path, quantity)
+
+    monkeypatch.setattr(electronic_transport, "output_table", tracked)
+    options = {"samples": [sample], "detail": True}
+
+    def run(_=None):
+        return batch(tmp_path, options, cache=cache)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one, two = list(pool.map(run, range(2)))
+    assert one["records"] == two["records"]
+    assert sorted(counts) == sorted(electronic_transport._TABLES)
+    counts.clear()
+    assert run()["records"] == one["records"] and counts == []
+    sigma = sample["transport_tables"]["conductivity"]
+    text = (tmp_path / sigma["path"]).read_text()
+    sigma.update(bind(sigma["path"], text.replace("1 300 0 1", "1 300 9 1")))
+    changed = run()
+    assert counts == ["conductivity"]
+    assert changed["records"][0]["transport"]["conductivity"]["values"][0][0] == 9
+    assert changed["records"][0]["transport"]["seebeck"] == one["records"][0]["transport"]["seebeck"]
+    counts.clear()
+    table_key = ["boltzwann_table.v1", "seebeck", sample["transport_tables"]["seebeck"]["source_sha256"], ".dat"]
+    (cache.directory / (cache.key_digest(table_key) + ".json")).write_text("{interrupted")
+    # A renamed log invalidates the outer record while preserving table identities.
+    sample.update(bind("other.wpout", (tmp_path / "Si.wpout").read_text()))
+    recovered = run()
+    assert counts == ["seebeck"]
+    assert not recovered["records"][0]["same_seed_names"]
+    assert recovered["records"][0]["transport"] == changed["records"][0]["transport"]
+    assert all(json.loads(path.read_text()) for path in cache.directory.glob("*.json"))
 
 
 def test_many_body_input_skill_example_stdio(tmp_path):
@@ -779,6 +1051,28 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
         assert replay(25)["errors"][0]["reason"] == "requested_gw_iteration_missing"
         selected["gw_iteration"] = iteration
         assert replay(26)["records"] == recovered["records"]
+        name = "polarized.OUTCAR"
+        spin_up = " spin component 1\n" + qp
+        spin_down = " spin component 2\n" + qp
+        spin_control = method + " ISPIN = 2; NKPTS = 1\n"
+
+        def bind_spin(payload):
+            (tmp_path / name).write_text(payload)
+            args["analysis_batch"]["samples"] = [{
+                "id": name, "kind": "gw", "path": name,
+                "source_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+                "gw_iteration": iteration,
+            }]
+
+        bind_spin(spin_control + spin_up + spin_down)
+        channels = replay(27)["records"][0]["spin_evidence"]
+        assert channels["printed_channels"] == [1, 2] and channels["issues"] == []
+        bind_spin(spin_control + spin_up + spin_down.replace("1 : 0 0 0", "1 : .5 0 0"))
+        assert replay(28)["records"][0]["spin_evidence"]["issues"] == ["collinear_qp_kpoint_grids_unmatched"]
+        bind_spin(spin_control + spin_up)
+        assert replay(29)["records"][0]["spin_evidence"]["issues"] == ["collinear_qp_spin_coverage_incomplete"]
+        bind_spin(spin_control + spin_up + spin_down)
+        assert replay(30)["records"][0]["spin_evidence"] == channels
     finally:
         server.kill()
         server.wait()
