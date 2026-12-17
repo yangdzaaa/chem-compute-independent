@@ -268,11 +268,14 @@ def test_bond_window_skill_example_stdio(tmp_path):
         assert revised["dataset"]["rows"][0]["cohp_window.unpolarized"] == pytest.approx(0.5)
         assert revised["dataset_summary"]["disk_hits"] >= 3 * len(config["files"])
         config["bond_window_ev"] = example["dataset"]["bond_window_ev"]
-        assert run(8)["dataset"] == good
+        warm = run(8)
+        assert warm["dataset"] == good
         profile = tmp_path / "1" / "lobsterout"
         quality = profile.read_text()
         profile.write_text(quality + "abs. total spilling: 1.2 %\n")
-        assert run(9)["dataset"]["sources"]["1"]["issues"]["cohp"] == "lobster_spilling_spin_count_mismatch"
+        changed_log = run(9)
+        assert changed_log["dataset"]["sources"]["1"]["issues"]["cohp"] == "lobster_spilling_spin_count_mismatch"
+        assert changed_log["dataset_summary"]["disk_hits"] >= warm["dataset_summary"]["disk_hits"]
         profile.write_text(quality)
         assert run(10)["dataset"] == good
         config["components"].append("bader")
