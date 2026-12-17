@@ -27,7 +27,7 @@ license: LicenseRef-Chem-Compute-Source-Available-1.0
 
 ## kmos 和 kmcos 的分阶段对照
 
-在 `chem_compute_campaign_plan_followups` 中复用 Skill 的 `spatial_potential_protocol` 输入。设置 `handoff.options.backend` 为 `kmos` 或 `kmcos`，移除该示例的 `handoff.document.track_exposure`，并将 `stop_time_s` 设为 1.5。进程的 `CHEM_COMPUTE_EVIDENCE_ROOT` 应指向已存在的仓外绝对路径。此例的前向吸附在首段为零，0.5 s 后重新启用。一次构建固定的有限晶格过程目录，在每个切换时刻重设 Fortran 方向速率并核对占据、物理时间和事件计数。跨越切换的旧条件试探事件会回退占据并重新抽样。
+在 `chem_compute_campaign_plan_followups` 中复用 [Skill 的 `spatial_potential_protocol` 输入](../SKILL.md#run-and-resume-spatial-kmc-through-mcp)，设置 `handoff.options.backend` 为 `kmos` 或 `kmcos`。此例的前向吸附在首段为零，0.5 s 后重新启用。用首段返回的检查点续算至 1.5 s，可比较两个切换点的占据摘要。原生引擎构建固定的有限晶格过程目录，在每个切换时刻重设 Fortran 方向速率并核对占据、物理时间和事件计数。跨越切换的旧条件试探事件会回退占据并重新抽样。
 
 读 `replicas[].stage_switches` 核对切换时刻、累计接受事件数和占据摘要。删除 `stop_time_s`，提交返回的 `handoff.checkpoint` 和原始模型，跨进程也会重放并核验前缀。修改条件应从新轨迹开始。对单个副本可设置 `options.native_event_page`，例如 `{"seed":1,"offset":0,"limit":16}`。响应页给出物理时间、阶段索引、方向、规则和参与格点，使用 `next_offset` 继续查看同一轨迹。只统计落在所请求的半开窗口内的已接受事件。分段、竞争首达和覆盖度用于合成小晶格数值对照，生产期跨越条件切换时应按受驱动过程解读。
 

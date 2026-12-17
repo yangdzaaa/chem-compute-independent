@@ -223,6 +223,7 @@ def test_spatial_potential_samples_and_sizes_preserve_reference_grid(tmp_path):
     args = skill_example("chem-reaction-kinetics", tool, case="spatial_potential_protocol")
     handoff = args["task"]["handoff"]
     document = handoff["document"]
+    document.update(seeds=[1, 3, 7, 9], track_exposure=["adsorb"])
     document["lattice"] = {
         "mode": "periodic", "source": "synthetic 1D cell", "shape": [4], "periodic": [True],
         "basis": [{"id": "a", "site_type": "A", "initial": "*"}],
@@ -301,7 +302,6 @@ def test_spatial_potential_pair_interaction_and_local_balance(tmp_path, backend)
     kbt = 8.617333262145e-5 * 300
     reference = 0.35
     document["seeds"] = list(range(8))
-    document.pop("track_exposure")
     document["lattice"]["sites"].extend([
         {"id": "b", "site_type": "A", "initial": "*"},
         {"id": "s", "site_type": "spectator", "initial": "*"},
@@ -505,9 +505,7 @@ def test_native_potential_protocol_through_stdio(tmp_path, backend):
     args = skill_example("chem-reaction-kinetics", tool, case="spatial_potential_protocol")
     handoff = args["task"]["handoff"]
     document = handoff["document"]
-    document.pop("track_exposure")
-    document["seeds"] = [1, 3, 7, 9, 12, 19, 22, 30]
-    handoff["options"].update(backend=backend, stop_time_s=1.5)
+    handoff["options"]["backend"] = backend
     environment = {
         "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
         "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path / "projects"),
@@ -529,7 +527,17 @@ def test_native_potential_protocol_through_stdio(tmp_path, backend):
             pytest.skip(f"{backend} launcher and interpreter are not installed")
         response = call_mcp_tool(process, tool, args, 4)
         assert response["status"] == "partial", response["caveats"]
-        partial = response["required_followups"][0]
+        first = response["required_followups"][0]
+        assert first["chemical_balance"]["status"] == "checked"
+        for replica in first["replicas"]:
+            assert replica["stage_switches"][0]["time_s"] == replica["trajectory_time_s"] == 0.5
+            assert replica["events_total"] == 0 and replica["absorbed_at_s"] is None
+        assert first["windows"]["production"]["competition"]["status"] == "incomplete"
+        handoff["checkpoint"] = first["checkpoint"]
+        handoff["options"]["stop_time_s"] = 1.5
+        middle = call_mcp_tool(process, tool, args, 16)
+        assert middle["status"] == "partial", middle["caveats"]
+        partial = middle["required_followups"][0]
         assert any(row["events_total"] > 0 for row in partial["replicas"])
         assert all(row["absorbed_at_s"] is None for row in partial["replicas"])
         for row in partial["replicas"]:
