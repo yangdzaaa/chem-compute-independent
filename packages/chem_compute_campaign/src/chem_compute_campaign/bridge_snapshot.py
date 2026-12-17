@@ -58,7 +58,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v21", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v23", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
         self.previous = None
         self.unavailable_ids = set()
@@ -304,6 +304,18 @@ class Snapshot:
     def page(self, token, page, detail_ids):
         from bisect import bisect_left
 
+        if isinstance(page, dict) and "trajectory_block" in page:
+            from .bridge_trajectory import project_trajectory_block
+
+            if set(page) != {"trajectory_block"} or detail_ids or token is not None:
+                raise ValueError("trajectory_block_requires_standalone_projection")
+            return project_trajectory_block(page["trajectory_block"])
+        if isinstance(page, dict) and "inventory_audit" in page:
+            from .bridge_inventory import audit_inventory_trace
+
+            if set(page) != {"inventory_audit"} or detail_ids or token is not None:
+                raise ValueError("inventory_audit_requires_standalone_projection")
+            return audit_inventory_trace(page["inventory_audit"])
         if self.manifest is None:
             raise ValueError("snapshot_page_requires_available_baseline")
         if isinstance(page, dict) and "inspect" in page:

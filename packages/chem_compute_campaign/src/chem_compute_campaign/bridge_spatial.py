@@ -37,7 +37,8 @@ def bind_spatial(item, prediction):
     if lattice["mode"] != "explicit":
         raise ValueError("spatial_bridge_requires_explicit_lattice")
     sites = lattice["sites"]
-    if set(binding) == {"task_id", "mapping_ref", "products"}:
+    binding_keys = binding.keys() - {"film_replay"}
+    if binding_keys == {"task_id", "mapping_ref", "products"}:
         products = binding["products"]
         if (
             source
@@ -57,7 +58,7 @@ def bind_spatial(item, prediction):
             )
         particles = {}
     else:
-        if set(binding) != {"task_id", "frame_ref", "site_particle_ids", "mapping_ref"}:
+        if binding_keys != {"task_id", "frame_ref", "site_particle_ids", "mapping_ref"}:
             raise ValueError("spatial_bridge_requires_explicit_frame_and_particle_mapping")
         if (
             not source.get("input_identity_checked")
@@ -110,8 +111,16 @@ def bind_spatial(item, prediction):
     if not 0 <= start < end or end != prediction["time_s"]:
         raise ValueError("spatial_bridge_requires_matching_time_window")
     window, resolution = window_production(prediction, start)
-    network = resolved_open_network(prediction)
-    mapped = dict(document, network=dict(context, document=network, source=binding["mapping_ref"]))
+    film_replay = None
+    if "film_replay" in binding:
+        from .bridge_film import bind_film_replay
+
+        network, film_replay = bind_film_replay(
+            prediction, binding["film_replay"], context, mapping
+        )
+    else:
+        network = dict(context, document=resolved_open_network(prediction), source=mapping)
+    mapped = dict(document, network=network)
     activities = prediction["reservoir_activities"]
     reaction_conditions = {
         row["ts"]: dict(
@@ -164,6 +173,18 @@ def bind_spatial(item, prediction):
     )
     if not source:
         evidence["geometry_basis"] = "caller_synthetic_sites"
+    if film_replay is not None:
+        evidence["film_replay"] = film_replay
+        evidence["spatial_design_sha256"] = _digest(
+            _encode(
+                [
+                    evidence["spatial_design_sha256"],
+                    film_replay["stage_end_times_s"],
+                    network["potential_response"],
+                ],
+                sort_keys=True,
+            )
+        )
     if reaction_conditions:
         evidence["reaction_enthalpy_conditions"] = reaction_conditions
     if molecular := prediction.get("molecular_thermal"):

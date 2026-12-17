@@ -1,5 +1,67 @@
 # 快照 73 既有 AI 审阅笔记，待人工确认
 
+## 多段 MLP 轨迹到局域暴露和空间速率
+
+`mlp_read_receipt` 的 `trajectory_extxyz` 页在每个回执内按 `next_offset` 读完，单页最多 128 帧。将机器学习势轨迹段按时间顺序排列。每段保留原始页，并从同一回执读取 `section="summary"`。按页顺序直接连接 extxyz 字节，作为 `md_analysis_interface` 的单个嵌入拓扑文件。桥接核对组合文件的 SHA-256、每页帧数、段内回执及请求身份，以及跨段运行指纹、续跑步界、动量恢复、模型、轨迹、母体系、原子、时间和步号。该核对覆盖生产者回执中的续跑记录。逐次核实载入的检查点哈希仍需查看原始执行记录。配置应保留所分析帧的完整坐标和来源哈希。缺页、换模型、重叠或跳过的时间窗须先在生产者侧核对。来源标记为 `unlabeled_geometry`，几何可用于选帧。反应能垒和速率需要独立的热化学或有来源的动力学参数。
+
+将片段应用于完整的 MD 界面交接项。用读取的页和摘要分别替换每段中的占位对象。段边界保持一个保存步长，续跑段沿用同一运行指纹。
+
+```json mcp=chem_compute_campaign_plan_followups case=mlp-contiguous-segments
+{"task":{"handoff":{"md_analysis":{"mlp_trajectory":{"segments":[{"pages":[{}],"summary":{}},{"pages":[{}],"summary":{}}]}}}}}
+```
+
+多副本使用 `mlp_trajectory.replicas`，每行提供 `seed` 与对应的 `trajectory`。各行按 seed 绑定到 MD 返回的轨迹路径。每条轨迹保留独立 ID，同批副本应共享母体系和模型。每个副本按自己的已观测时长计算局部量，组间权重沿用动力学采样设计。轨迹 ID 不提供独立性证据。
+
+### 按页交接源帧
+
+仅需当前页的结构时，把 `mlp_read_receipt(section="trajectory_extxyz")` 的完整单页响应放入 `snapshot_page.trajectory_block.page`。`particle_ids` 按生产者的原子顺序给出，`selection` 使用源回执内从零起算的帧号。无需先建立批次快照。该投影只检查提交的生产者回包，不重读回执文件。下一页仍由生产者读取，同时提交桥接返回的 `next_cursor`，核对同一回执、原子映射和相邻时钟。若换了分段回执，开始新的分页，并在需要拼接时用上面的运行摘要验证段间连续性。将 `trajectory_block` 替换为 `{"schema":true}` 可查询分块参数。
+
+```json mcp=chem_compute_campaign_plan_followups case=mlp-trajectory-block
+{"task":{"task_family":"bridge_batch","batch_ref":"geometry-review","project_id":"controlled-interface","source_ref":"MLP dynamics","changes_only":true,"snapshot_page":{"trajectory_block":{"page":{},"particle_ids":[1,2,3],"selection":[126,127]}}}}
+```
+
+`selection` 输出逐行保留源帧、块内帧、选择索引、原生步号和时间（fs）。把 `handoff` 直接用于 `task_family="md_interface"`，补中心与邻居粒子、截断距离、平衡起点和目标引擎。代表帧选择需要至少两个符合条件的样本，返回结构只代表所选帧。需要局部分块 MD 分析时，指定 `include_extxyz=true` 并仅保存当前页的原始字节。用 `block_sha256` 核验文件，用 `md_aimd_grid` 声明当前页的时间网格。该字段为空时先核对时间间隔和 PBC。回执中 `materialized=false` 表示桥接本身只返回数据。即使一页覆盖整个生产者回执，`complete_trajectory=false` 仍要求独立验证完整运行。单页或跳选的结果只覆盖其标明的窗口，不能用来推断跨页驻留、删失和全轨迹误差。错页时按原回执和 `next_offset` 重读，别改游标绕过验证。
+
+### 跨页接触统计
+
+从源帧 0 开始，在每页传入相同的 `contact_statistics`。中心和邻居按粒子 ID 指定，距离按周期像与截断距离（Å）判定。统计使用页中所有观察帧。`selection` 只控制输出的结构，`series_selection_index` 在续页中累加。每段时间以左端帧为准，上一页的末帧会覆盖到新页首帧，最终帧之后的时长不计。结果同时给出采样帧比例和实测时间比例，各邻居及共同接触分别报告。
+
+```json mcp=chem_compute_campaign_plan_followups case=mlp-contact-statistics
+{"task":{"task_family":"bridge_batch","batch_ref":"geometry-review","project_id":"controlled-interface","source_ref":"MLP dynamics","changes_only":true,"snapshot_page":{"trajectory_block":{"page":{},"particle_ids":[1,2,3],"selection":[0,2],"contact_statistics":{"center":1,"neighbors":[2,3],"cutoff_angstrom":2.0,"expected_step_interval":2}}}}}
+```
+
+用生产者摘要中的 `sample_stride` 填 `expected_step_interval`。当页只有一帧时，这个值仍可用于核对跨页步差。下次调用使用原样 `next_cursor`，其中存有统计前缀及完整性摘要。重复、跳页、原生帧间隔异常或选取条件改变会被拒绝。损坏后从最近完整游标重读，换统计条件则从首帧重新开始。`contiguous_receipt_prefix` 覆盖当前已验证前缀，`complete_receipt_segment` 覆盖一个回执。误差、驻留删失和跨回执完整性仍需别的证据。
+
+### 有限传质与空间竞争
+
+`film_boundary` 将维持的外层边界活度与可耗竭层活度分开。用时间分层暴露驱动有限层时，应有依据将 MD 采样区解释为外层边界，并按声明的 `solution-1M` 和活度模型换算。跨时段连续传递表面覆盖度和层库存。为中性储库独立给定初始层活度、交换常数 `exchange_s_inv`（s⁻¹）和容量 `amount_per_site_per_activity`（每参考位点、每单位活度的粒子数）。输出按窗口给出流入、反应交换和库存残差，保留成组的端点层活度协方差。缺少独立性时保留原诊断。
+
+通过 `spatial_from_task.film_replay`，空间 kMC 可重放同体系 MKM 在记录时刻的层活度。该模型将有来源的无量纲活度左持至下一阶段，由既有空间事件模型和反应计量计算正逆事件率。它是外部驱动的空间重放，空间事件不反向更新层库存。提供同一工作电位的已核对自由能网格，目标必须是网格参照点。每个阶段末端必须是 MKM 记录点，最后一个阶段覆盖整个预测。把下列片段加到空间子项，并为占位网格填入该体系的完整观测条件。同一体相、无有限层的对照沿用常规固定活度空间桥接。
+
+```json mcp=chem_compute_campaign_plan_followups case=film-activity-replay
+{"task":{"spatial_from_task":{"film_replay":{
+  "evidence":"controlled matched film trajectory",
+  "stage_end_times_s":[2.0,20.0],"max_sampled_activity_error":0.1,
+  "potential_response":{}
+}}}}
+```
+
+读取 `film_replay.max_sampled_activity_error`、kMC 阶段速率、竞争首达与产物选择性。误差只检查已记录点。在采样点误差超限时缩短阶段并增加上游采样，按原源项重新提交。分母未分辨时保留选择性点值的限制。不同时间、物种、参照态或动态层身份的输入需要更正。采样误差与动力学种子误差之间缺少联合证据时分别报告。分段常数率的时间推进沿用积分强度方法。[Anderson 2007](https://doi.org/10.1063/1.2799998)
+
+空间重放报告 `film_replay.spatial_inventory.status="unknown"`，库存量与闭合残差返回空值。原 MKM 的闭合记录仍可回查。若下游必须使用事件更新的库存，给 `film_replay` 设置 `require_inventory_feedback=true`。当前桥接在启动空间求解前以 `spatial_film_inventory_feedback_blocked_requires_event_coupled_solver` 拒绝。需要能随事件更新有量纲库存、校验传质及粒子守恒的耦合求解器。仅在研究问题允许外部驱动对照时，才用原始输入显式改回外部重放。升级后提交一次完整批次，以原始证据建立含该库存诊断的新快照基线。
+
+### 逐事件库存对账
+
+`snapshot_page.inventory_audit` 可复核完整事件记录中单一封闭储库的逐次消耗或释放。库存用模拟晶胞内粒子数，正向每次消耗一个粒子，每指派速率按事件前的无量纲活度缩放。反向每次释放一个粒子，采用声明的常数速率。下侧样例是构造的三次事件。接口还可用 `{"schema":true}` 查询对账参数。
+
+```json mcp=chem_compute_campaign_plan_followups case=spatial-inventory-audit
+{"task":{"task_family":"bridge_batch","batch_ref":"inventory-audit","project_id":"controlled-interface","source_ref":"closed inventory","changes_only":true,"snapshot_page":{"inventory_audit":{"basis":"closed_unit_exchange","source_ref":"constructed closed-adsorption events","evidence_kind":"controlled","reservoir":"A","amount_per_activity":3,"initial_count":3,"end_time_s":2,"final_count":2,"event_count":3,"events_complete":true,"consume_unit_activity_rate_s_inv":3,"release_rate_s_inv":0.5,"events":[{"index":0,"time_s":0.25,"direction":"consume","before_count":3,"after_count":2,"rate_per_assignment_s_inv":3},{"index":1,"time_s":0.5,"direction":"consume","before_count":2,"after_count":1,"rate_per_assignment_s_inv":2},{"index":2,"time_s":1,"direction":"release","before_count":1,"after_count":2,"rate_per_assignment_s_inv":0.5}]}}}}
+```
+
+对账检查事件编号与时间、每次库存、事件前的速率以及期末闭合。缺少完整窗口或只有外部活度重放时返回 `unknown`。事件错序、耗尽后继续消耗、速率沿用旧库存或终态不闭合会阻断。恢复时重新读取原始事件记录和期末清点。对账通过仅覆盖提交的记录与模型，空间位点可用性、等待时间采样和外层传质仍需独立验证。
+
+当前 `lattice_kmc` 返回计数和预设阶段速率，缺少每次事件前后的有限库存与倾向率。最小后续接口是在空间求解输入声明储库初值、容量和交换律，每次事件更新库存后重算受影响倾向率。回执需提供事件顺序、时间、正逆事件及储库计量、前后库存和事件前速率。检查点同时保存库存、时钟、随机状态和事件序号。这样可将真实回执交给上述对账，继续核验带传质或多储库的扩展模型。
+
 ## review:R05 · 覆盖度对表观动力学的影响
 
 表面中间体的形成与消耗共同决定覆盖度。取覆盖度接近 0 或 1 的常数极限会简化 Tafel 推导，适用性取决于电位范围。作者更正补充了以 1 M 为标准浓度的约定。
