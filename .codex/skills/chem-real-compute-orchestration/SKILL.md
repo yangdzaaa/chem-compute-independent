@@ -410,7 +410,7 @@ The synthetic baseline blocks both rows. To verify recovery, keep its batch, sou
 
 Use `summary_limit` to cap the initial or delta reply. Check `matching_row_count` and `rows_truncated` before using that reply as a complete change list. To browse recorded statuses, supply the resulting token as `since_token` and keep it fixed for each page. The page reads the saved batch and can include requested `detail_ids`. A fresh evaluation requires a separate replay.
 
-The snapshot index supports summary pages even when some detail records are unavailable. Use `snapshot_page.unavailable_only=true` with the original token to find the inputs needed for recovery. Omit `detail_ids` and `compare_to_token` for this view. Include every unavailable input in `changes` or explicitly remove its ID. When this affects a small subset, recovery decodes the affected details and the dependencies it needs. It still verifies the other compressed files, and reevaluates descendants if recovered parent identities change. A missing manifest or index requires full inputs. Read `snapshot_io` for bytes read and written separately from the solver count.
+The snapshot index supports summary pages even when some detail records are unavailable. Use `snapshot_page.unavailable_only=true` with the original token to find the inputs needed for recovery. Omit `detail_ids` and `compare_to_token` for this view. The check verifies all compressed detail shards and lists task IDs from the indexes of the missing or damaged shards. Include every unavailable input in `changes` or explicitly remove its ID. When this affects a small subset, recovery decodes the affected details and the dependencies it needs. It reevaluates descendants if recovered parent identities change. A missing manifest or required index requires full inputs. Read `snapshot_io` for bytes read and written separately from the solver count.
 
 Snapshots store compressed detail and index shards with separate content hashes. A compact warm replay of an unchanged batch still hashes the stored bytes. It skips decompression and evaluation only when the previous batch passed without mutable inputs. For a small delta, send `changes`, optional `removed_ids` and only the `detail_ids` you need. The same scoped load supports `retry_ids` and `resume_ids`. The bridge loads changed inputs, their dependency closure and any failed, paused or mutable inputs that require rechecks. Unaffected records can be reused without decoding their details. A corrupt index requires the full submitted items to rebuild the baseline. Read `snapshot_io` as stored bytes transferred to or from the filesystem. Changes to replay semantics can invalidate tokens even when the storage format is unchanged. Resend the full batch to establish a new baseline and use its token for subsequent changes.
 
@@ -597,6 +597,17 @@ Store the unchanged `vasp_neb_qualify_barrier` result as `handoff.neb_qualificat
 ```
 
 An unmodified molecular analysis or cycle case with `enthalpy_evidence_status=complete` already contains its enthalpy records. Pass it as `molecular` and choose the case when applicable. When mapping a molecular thermal correction, `required_environment` requires the same environment label in the producer conditions. Report the environment and temperature together with the standard state. Keep missing enthalpy visible and resolve conflicting evidence at the source.
+
+If the network writes a reversible NEB channel in the opposite direction from its source receipt, keep `initial` and `final` in source order and set `direction` to `reverse`. The top-level network rate and barrier fields follow network order in s⁻¹ and eV. The producer's temperature grid, downhill checks and enthalpy retain source order. The derived `thermal_grid.network_tst` gives both network directions at the reported temperatures for unit-transmission unimolecular harmonic TST. Unresolved directions leave both rates null. These rows use the same fixed geometry and vibrational model and carry no constant-potential qualification. Check `network_forward_source_direction` and `source_endpoint_species` before comparing directions. A direction mismatch blocks the channel. Correct the endpoint mapping and retry with the original receipt.
+
+```json mcp=chem_compute_campaign_plan_followups case=reverse-neb-channel
+{
+  "task": {"handoff": {"steps": [
+    {"ts": "diffusion", "reactants": {"H_bridge": 1}, "products": {"H_top": 1},
+     "neb": {"initial": "H_top", "final": "H_bridge", "direction": "reverse"}}
+  ]}}
+}
+```
 
 For a periodic producer's fixed-cell enthalpy, the bridge reads the three records from `harmonic_barriers.enthalpy_evidence` and retains the pressure, common pV term and energy basis. It checks the absolute state enthalpies and both activation enthalpies at the working temperature and every supplied grid point. Use independently aligned G/S evidence only when the absolute H and kinetic G share a common zero. A distinct caller H record requires resolving the discrepancy before replay.
 

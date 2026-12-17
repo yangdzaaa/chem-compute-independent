@@ -268,7 +268,7 @@ def bind_periodic_state(data, render, free_energy):
 
 
 def bind_neb(data):
-    """Import thermal forward barriers only after checking endpoint closure."""
+    """Import thermal barriers in the network direction after checking source closure."""
     from .bridge_thermochemistry import (
         EV_TO_KJ_MOL,
         checked_enthalpy,
@@ -342,12 +342,16 @@ def bind_neb(data):
         if comparison["status"] != "review" or comparison.get("blockers"):
             raise ValueError("endpoint_review_failed:" + str(comparison.get("blockers")))
         a, b = binding["initial"], binding["final"]
+        direction = binding.get("direction", "forward")
+        if direction not in ("forward", "reverse"):
+            raise ValueError("neb_direction_must_be_forward_or_reverse")
+        reactant, product = (a, b) if direction == "forward" else (b, a)
         if (
             "forward_barrier_ev" in row
             or not data["species"][a]["sites"]
             or data["species"][a]["sites"] != data["species"][b]["sites"]
-            or row["reactants"] != {a: 1}
-            or row["products"] != {b: 1}
+            or row["reactants"] != {reactant: 1}
+            or row["products"] != {product: 1}
             or binding["reference_state"] != row["reference_state"]
             or r["method_profile"]["profile_id"] != row["method_profile"]
             or r["method_profile"]["profile_version"] != binding["method_version"]
@@ -373,9 +377,9 @@ def bind_neb(data):
             for side in ("forward", "reverse")
             for key in ("delta_vibrational_energy_ev", "delta_entropy_ev_per_k", "closure_error_ev")
         )
-        for direction, name in (("forward", "initial"), ("reverse", "final")):
-            el = r[direction + "_barrier_ev"]
-            terms = h[direction]
+        for source_direction, name in (("forward", "initial"), ("reverse", "final")):
+            el = r[source_direction + "_barrier_ev"]
+            terms = h[source_direction]
             if thermal:
                 ts, endpoint = states["transition"], states[name]
                 du = (
@@ -440,7 +444,7 @@ def bind_neb(data):
             )
         ):
             raise ValueError("network_neb_free_energy_mismatch")
-        row["forward_barrier_ev"] = barriers[0]
+        row["forward_barrier_ev"] = barriers[0 if direction == "forward" else 1]
         tst = comparison.get("tst")
         if tst is not None:
             from scipy.constants import Boltzmann, Planck, elementary_charge
@@ -472,8 +476,11 @@ def bind_neb(data):
             reference_state_source="caller",
             closure_error_ev=comparison["closure_error_ev"],
         )
+        if "direction" in binding:
+            evidence[row["ts"]]["network_forward_source_direction"] = direction
+            evidence[row["ts"]]["source_endpoint_species"] = dict(initial=a, final=b)
         if "temperature_rows" in h:
-            evidence[row["ts"]]["thermal_grid"] = _neb_thermal_grid(r, h, states)
+            evidence[row["ts"]]["thermal_grid"] = _neb_thermal_grid(r, h, states, direction)
         producer_enthalpy = h.get("enthalpy_evidence")
         if (
             producer_enthalpy is not None
@@ -618,7 +625,11 @@ def _producer_enthalpy(report, harmonic, states, reference, base_values):
     return conditions
 
 
-def _neb_thermal_grid(report, harmonic, states):
+def _neb_thermal_grid(report, harmonic, states, network_direction):
+    from scipy.constants import Boltzmann
+
+    from .kinetic_handoff import eyring_pair
+
     rows = harmonic["temperature_rows"]
     temperatures = [row["temperature_k"] for row in rows]
     if (
@@ -638,6 +649,7 @@ def _neb_thermal_grid(report, harmonic, states):
         ):
             raise ValueError("neb_temperature_grid_thermal_closure_failed")
 
+    rate_rows = []
     for i, row in enumerate(rows):
         temperature = row["temperature_k"]
         components = {name: state["temperature_rows"][i] for name, state in states.items()}
@@ -662,10 +674,33 @@ def _neb_thermal_grid(report, harmonic, states):
                 require_close(barrier, harmonic[direction]["harmonic_free_energy_barrier_ev"])
             barriers.append(barrier)
         require_close(barriers[0] - barriers[1], row["reaction_harmonic_free_energy_ev"])
+        if network_direction == "reverse":
+            barriers.reverse()
+        rate = dict(
+            temperature_k=temperature,
+            forward_barrier_ev=barriers[0],
+            reverse_barrier_ev=barriers[1],
+            reaction_free_energy_ev=barriers[0] - barriers[1],
+            forward_s_inv=None,
+            reverse_s_inv=None,
+        )
+        try:
+            forward, reverse = eyring_pair(Boltzmann * temperature, *barriers)
+        except (ValueError, ArithmeticError) as exc:
+            rate.update(status="unresolved", reason=str(exc))
+        else:
+            rate.update(status="review", forward_s_inv=forward, reverse_s_inv=reverse)
+        rate_rows.append(rate)
     return dict(
         scope="fixed_geometry_vibrational_partition_function",
         basis="eV_per_cell_for_unchanged_composition",
         rows=rows,
+        network_tst=dict(
+            scope="unimolecular_harmonic",
+            transmission_coefficient=1.0,
+            network_forward_source_direction=network_direction,
+            rows=rate_rows,
+        ),
         frequency_sha256={name: state["outcar_sha256"] for name, state in states.items()},
     )
 

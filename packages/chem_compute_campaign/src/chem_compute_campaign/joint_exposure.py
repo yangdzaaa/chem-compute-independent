@@ -8,6 +8,12 @@ import numpy as np
 from ase.geometry import find_mic
 from pydantic import Field
 
+from .bridge_md_elapsed import (
+    MDClockOffset,
+    native_boundaries,
+    residence_entries,
+    snap_time_boundaries,
+)
 from .kinetic_handoff import Input, Name
 from .md_profile import _correlation, _uniform_time_grid
 
@@ -21,10 +27,12 @@ class Exposure(Input):
     groups: list[list[int]] | None = None
     independent_groups_ref: Name | None = None
     max_sample_gap_ps: float | None = Field(default=None, gt=0)
+    clock_offsets: list[MDClockOffset] = Field(default_factory=list, max_length=64)
     paired_covariance: bool = False
+    retain_window_observations: bool = False
 
 
-def _local(md, frame, site, cfg):
+def _local(md, frame, site, cfg, charges):
     cell = np.asarray(frame.cell())
     a, b, c = cell
     normal = np.cross(a, b)
@@ -34,7 +42,8 @@ def _local(md, frame, site, cfg):
     if 2 * radius >= area / max(np.linalg.norm(a), np.linalg.norm(b)):
         raise ValueError("site_cylinder_self_overlap")
     xyz = np.asarray(frame.xyz_nm)
-    relative = xyz[md.carbon + md.nitrogen] - xyz[site]
+    markers = md.carbon + md.nitrogen
+    relative = (xyz[markers] if charges is None else xyz) - xyz[site]
     relative -= np.rint(relative @ normal / (c @ normal))[:, None] * c
     z = relative @ normal
     _, distance = find_mic(relative - z[:, None] * normal, cell, pbc=[True, True, False])
@@ -44,10 +53,13 @@ def _local(md, frame, site, cfg):
         & (z >= low)
         & ((z <= high) if high == md.result.edges_nm[-1] else (z < high))
     )
+    volume = math.pi * radius**2 * (high - low)
+    charge_density = None
+    if charges is not None:
+        charge_density = math.fsum(charges[inside]) / volume
+        inside = inside[markers]
     n = len(md.carbon)
-    return np.array([inside[:n].sum(), inside[n:].sum()]) / (
-        math.pi * radius**2 * (high - low) * 0.602214076
-    )
+    return np.array([inside[:n].sum(), inside[n:].sum()]) / (volume * 0.602214076), charge_density
 
 
 def _summary(samples, groups, independent, products, duration, *, covariance, selectivity):
@@ -62,6 +74,10 @@ def _summary(samples, groups, independent, products, duration, *, covariance, se
         groups=n,
         joint_fraction=float(averages("joint").mean()),
     )
+    if "observation" in next(iter(samples.values())):
+        result["replica_observations"] = [
+            dict(seed=seed, **row["observation"]) for seed, row in samples.items()
+        ]
     for field, names, label, error in [
         ("concentration", ["C", "N"], "concentration_mol_L", "concentration_sem_mol_L"),
         ("production", products, "production_per_site_s", "production_sem_per_site_s"),
@@ -126,6 +142,10 @@ def _summary(samples, groups, independent, products, duration, *, covariance, se
                 *(f"net_flux_per_site_s:{name}" for name in steps),
                 *(f"net_production_per_site_s:{name}" for name in products),
             ]
+            if all(row.get("charge_density") is not None for row in samples.values()):
+                charge = averages("charge_density")
+                fields.append("charge_density_e_nm3")
+                omitted = np.column_stack((omitted, (charge.sum() - charge) / (n - 1)))
             if leave_selectivity is not None:
                 fields.extend(f"selectivity:{name}" for name in products)
                 omitted = np.column_stack((omitted, leave_selectivity))
@@ -139,6 +159,8 @@ def _summary(samples, groups, independent, products, duration, *, covariance, se
 
 
 def _window_intervals(times, boundaries, max_gap):
+    if not np.all(np.diff(boundaries) > 0):
+        raise ValueError("local_exposure_native_boundaries_not_strictly_increasing")
     if boundaries[0] < times[0] or boundaries[-1] > times[-1]:
         raise ValueError("local_exposure_window_outside_replica_support")
     starts = np.searchsorted(times, boundaries[:-1], side="right") - 1
@@ -154,13 +176,29 @@ def _window_intervals(times, boundaries, max_gap):
     windows = []
     for (lo, hi), start, stop in zip(pairwise(boundaries), starts, stops, strict=True):
         spans = np.diff(times[start : stop + 1].clip(lo, hi))
-        windows.append((slice(start - first, stop - first), spans * 1e-12))
+        windows.append((slice(int(start - first), int(stop - first)), spans * 1e-12))
     return first, last, windows
 
 
 def _constant_activity_spans(activities, durations):
     starts = np.r_[0, np.flatnonzero(np.any(activities[1:] != activities[:-1], axis=1)) + 1]
     return activities[starts], np.add.reduceat(durations, starts)
+
+
+def _residence(times, bounds, occupied, *, preceding_occupied):
+    start, end = bounds
+    grid = np.r_[start, times[1:], end]
+    # Left-hold makes the last sampled state cover the open interval up to end.
+    flags = np.r_[occupied, occupied[-1]][:, None]
+    entries, summaries = residence_entries(
+        grid, bounds, flags, observed_at_start=preceding_occupied is False
+    )
+    return dict(
+        summaries[0],
+        observed_entries=int(entries[0, :2, 0].sum()),
+        right_censored_entries=int(entries[0, 1, 0]),
+        boundary_basis="left_hold",
+    )
 
 
 def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
@@ -174,6 +212,7 @@ def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
     ):
         raise ValueError("require_solution_1M_and_matching_observation_duration")
     seeds = [md.result.seed for md in runs]
+    native_windows = native_boundaries(boundaries, seeds, exp.clock_offsets)
     groups = exp.groups if exp.groups is not None else [[s] for s in seeds]
     if not all(groups) or sorted(s for g in groups for s in g) != sorted(seeds):
         raise ValueError("groups_must_partition_seeds")
@@ -194,14 +233,26 @@ def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
         if index not in runs[0].surface:
             raise ValueError("site_must_be_surface_particle")
         windows = [{} for _ in boundaries[1:]]
-        for md in runs:
+        for md, native in zip(runs, native_windows, strict=True):
             r = md.result
             if not r.snapshots:
                 raise ValueError("local_exposure_requires_aligned_coordinates")
-            first, last, intervals = _window_intervals(
-                np.asarray(r.time_ps), boundaries, exp.max_sample_gap_ps
+            times_ps = np.asarray(r.time_ps)
+            if exp.clock_offsets:
+                native = snap_time_boundaries(times_ps, native)
+            first, last, intervals = _window_intervals(times_ps, native, exp.max_sample_gap_ps)
+            charges = (
+                np.asarray(md.charge_mapping.charges_e)
+                if exp.retain_window_observations and md.charge_mapping is not None
+                else None
             )
-            trace = np.array([_local(md, f, index, cfg) for f in r.snapshots[first:last]])
+            # Include the adjacent samples for classifying entries and exits on window boundaries.
+            offset = max(first - 1, 0) if exp.retain_window_observations else first
+            stop = last + int(exp.retain_window_observations)
+            all_values, all_charge = zip(
+                *(_local(md, f, index, cfg, charges) for f in r.snapshots[offset:stop]), strict=True
+            )
+            trace = np.asarray(all_values[first - offset : last - offset])
             activities = np.asarray(
                 [
                     [
@@ -255,6 +306,39 @@ def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
                     surface=list(out["coverage"]),
                     steps=[s.ts for s in net.steps],
                 )
+                if exp.retain_window_observations:
+                    lo, hi = native[w : w + 2]
+                    begin, end = first + interval.start, first + interval.stop
+                    preceding = None
+                    if (
+                        begin > offset
+                        and times_ps[begin] == lo
+                        and exp.max_sample_gap_ps is not None
+                        and lo - times_ps[begin - 1] <= exp.max_sample_gap_ps
+                    ):
+                        preceding = bool((all_values[begin - 1 - offset] > 0).all())
+                    charge_density = (
+                        float(np.average(all_charge[begin - offset : end - offset], weights=times))
+                        if charges is not None
+                        else None
+                    )
+                    windows[w][r.seed].update(
+                        charge_density=charge_density,
+                        observation=dict(
+                            native_window_ps=[lo, hi],
+                            observed_intervals=end - begin,
+                            charge_density_e_nm3=charge_density,
+                            charge_source_ref=md.charge_mapping.source_ref
+                            if charges is not None
+                            else None,
+                            residence=_residence(
+                                times_ps[begin:end],
+                                [lo, hi],
+                                cooccupied[interval],
+                                preceding_occupied=preceding,
+                            ),
+                        ),
+                    )
             clocks.append(
                 dict(
                     site_particle_id=sid,
@@ -262,6 +346,7 @@ def propagate(runs, source, cfg, net, solve, selectivity, absolute_tolerance):
                     frame_spacing_s=float(dt.mean()),
                     max_frame_spacing_s=float(dt.max()),
                     correlation=diag,
+                    **({"native_boundaries_ps": native} if exp.clock_offsets else {}),
                 )
             )
         for i, samples in enumerate(windows):

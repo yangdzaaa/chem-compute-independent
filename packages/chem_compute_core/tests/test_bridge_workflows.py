@@ -891,7 +891,7 @@ def test_paired_cross_source_md_uncertainty_uses_group_cross_terms(tmp_path, mon
     carbon = np.array([[0, 1, 0, 0, 1, 1], [1, 0, 1, 1, 0, 1], [0, 1, 1, 1, 0, 0]])
     nitrogen = np.array([[1, 1, 1, 0, 1, 0], [0, 1, 0, 1, 0, 1], [1, 1, 0, 0, 1, 1]])
 
-    def source(name, base, is_aimd):
+    def source(name, base, is_aimd, *, charge_mapping=charge):
         specs, concentrations = [], []
         for i, (c, n) in enumerate(zip(carbon, nitrogen, strict=True)):
             coords = np.zeros((6, 3, 3), np.float32)
@@ -936,7 +936,7 @@ def test_paired_cross_source_md_uncertainty_uses_group_cross_terms(tmp_path, mon
             joint_blocks=True,
             sampling_tick_ps=1.0,
             max_interval_ps=2.0,
-            charge_profile=charge,
+            charge_profile=charge_mapping,
         )
         if is_aimd:
             args["aimd"] = dict(
@@ -959,7 +959,7 @@ def test_paired_cross_source_md_uncertainty_uses_group_cross_terms(tmp_path, mon
             surface=[0],
             carbon=[1],
             nitrogen=[2],
-            charge_mapping=charge,
+            charge_mapping=charge_mapping,
         )
         network = coupled(profile)
         network["local_activity"].update(
@@ -1008,6 +1008,7 @@ def test_paired_cross_source_md_uncertainty_uses_group_cross_terms(tmp_path, mon
         out = first["details"]["compare"]["required_followups"][0]
         paired = out["difference_uncertainty"]
         assert paired["status"] == "paired_delete_one_trajectory_pair"
+        assert paired["charge_comparability"] == "matching_charge_mapping"
         selectivity = paired["fields"].index("selectivity:COout")
         density = paired["fields"].index("charge_density_e_nm3")
 
@@ -1025,6 +1026,33 @@ def test_paired_cross_source_md_uncertainty_uses_group_cross_terms(tmp_path, mon
             indices
         ] == pytest.approx(expected_cross)
         assert abs(expected_cross[0, 0]) > 1e-5
+        different_charge, _ = source(
+            "aimd",
+            11,
+            True,
+            charge_mapping=dict(charges_e=[0, 2, -2], source_ref=charge["source_ref"]),
+        )
+        mismatch = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(batch, since_token=first["snapshot_token"], changes=[different_charge])),
+            23,
+        )
+        guarded = mismatch["details"]["compare"]["required_followups"][0]["difference_uncertainty"]
+        assert guarded["status"] == "paired_delete_one_trajectory_pair"
+        assert guarded["charge_comparability"] == "incompatible_charge_mappings"
+        keep = [i for i, name in enumerate(paired["fields"]) if name != "charge_density_e_nm3"]
+        assert guarded["fields"] == [paired["fields"][i] for i in keep]
+        np.testing.assert_allclose(
+            guarded["covariance"], np.asarray(paired["covariance"])[np.ix_(keep, keep)]
+        )
+        recovered = call_mcp_tool(
+            process,
+            campaign,
+            dict(task=dict(batch, since_token=mismatch["snapshot_token"], changes=[comparison])),
+            24,
+        )
+        assert recovered["details"] == first["details"]
         original = deepcopy(reducer)
         bad_spec = reducer["md_condition_comparison"]["pairing"]["pairs"]
         bad_spec[2]["comparison_seeds"] = bad_spec[1]["comparison_seeds"]
@@ -2392,6 +2420,19 @@ def _check_calibrated_spatial_chain(process, call, options, solved):
             )
         )
     np.testing.assert_allclose(contrast["mean_delta_per_site_s"], (values[1] - values[0]).mean(0))
+    joint_contrast = contrast["joint_variance"]
+    source_covariances = [
+        by_design[digest]["joint_variance"]["conditional_simulation_covariance_per_site_s2"]
+        for digest in contrast["designs"]
+    ]
+    np.testing.assert_allclose(
+        joint_contrast["conditional_simulation_covariance_per_site_s2"],
+        np.sum(source_covariances, axis=0),
+    )
+    np.testing.assert_allclose(
+        np.diag(joint_contrast["conditional_simulation_covariance_per_site_s2"]),
+        contrast["mean_conditional_simulation_variance_per_site_s2"],
+    )
     assert design["draw_indices"] == indices
     for row, source in zip(design["first_passage_by_draw"], paired, strict=True):
         exposure = row["rules"]["C_hop"]
@@ -2544,6 +2585,44 @@ def test_spatial_joint_covariance_requires_paired_replica_fluxes():
     assert report([1.0, 2.0, 3.0], missing_replica=True) == {
         "status": "requires_paired_replica_fluxes"
     }
+
+
+def test_spatial_single_window_selectivity_exposes_sparse_denominator():
+    from chem_compute_campaign.bridge_spatial import compare_spatial
+
+    def reservoir(flux):
+        return [
+            dict(reservoir=name, tof_per_site_s=dict(mean=value))
+            for name, value in zip(("P", "Q"), flux, strict=True)
+        ]
+
+    def comparison(samples):
+        result = dict(
+            replicas=[
+                dict(windows=dict(production=dict(reservoir_fluxes=reservoir(row))))
+                for row in samples
+            ],
+            windows=dict(
+                production=dict(
+                    replica_count=len(samples), reservoir_fluxes=reservoir(np.mean(samples, axis=0))
+                )
+            ),
+        )
+        return compare_spatial(
+            result, dict(products=["P", "Q"], mean_field_flux_per_site_s={"P": 0.25, "Q": 0.75})
+        )
+
+    sparse = comparison([[0, 0], [0, 0], [1, 3]])
+    selectivity = sparse["kmc_window_selectivity"]
+    assert selectivity["values"] == pytest.approx({"P": 0.25, "Q": 0.75})
+    assert selectivity["conditional_simulation_ratio_evidence"]["P"]["status"] == (
+        "denominator_unresolved"
+    )
+    defined = comparison([[1, 3], [2, 2], [3, 1]])
+    paired = defined["kmc_window_selectivity"]["conditional_simulation_ratio_evidence"]
+    assert paired["P"]["status"] == "bounded"
+    assert paired["P"]["paired_standard_error"] == pytest.approx(1 / (4 * np.sqrt(3)))
+    assert defined["difference_uncertainty"]["status"] == "joint_covariance_unavailable"
 
 
 def test_spatial_selectivity_covariance_uses_product_row_jacobian():

@@ -9,6 +9,7 @@ from pydantic import Field
 from scipy.constants import Boltzmann, elementary_charge
 from scipy.integrate import solve_ivp
 
+from .bridge_md_elapsed import MDClockOffset, native_boundaries
 from .joint_exposure import Exposure, propagate
 from .kinetic_handoff import Input, Name, eyring_pair
 
@@ -225,12 +226,6 @@ class ActivityCoefficient(Input):
     evidence: Name
 
 
-class MDClockOffset(Input):
-    seed: int = Field(gt=0)
-    native_minus_common_ps: float
-    evidence: Name
-
-
 class MDSupportWindow(Input):
     time_ps: list[float] = Field(min_length=2, max_length=2)
     max_sample_gap_ps: Positive
@@ -238,12 +233,7 @@ class MDSupportWindow(Input):
     clock_offsets: list[MDClockOffset] = Field(default_factory=list, max_length=64)
 
     def native_windows(self, seeds):
-        offsets = {row.seed: row.native_minus_common_ps for row in self.clock_offsets}
-        if self.clock_offsets and (
-            offsets.keys() != set(seeds) or len(offsets) != len(self.clock_offsets)
-        ):
-            raise ValueError("MD_clock_offsets_must_cover_each_replica_once")
-        return [[value + offsets.get(seed, 0.0) for value in self.time_ps] for seed in seeds]
+        return native_boundaries(self.time_ps, seeds, self.clock_offsets)
 
 
 class LocalActivity(Input):
