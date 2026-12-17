@@ -64,6 +64,8 @@
 
 ## 本机环境（macOS）
 
+- **按开发需要主动补齐科研依赖。** 具体开发任务需要成熟科学库或工具时，先查本机科研软件登记表，优先复用已有安装。确需补装时，主动调研来源、许可证和版本兼容性。对许可证兼容、安装风险可控且在用户授权范围内的常规依赖，无须逐项确认。按本机规范选定版本，安装到可跨项目复用的共享位置，完成配置，用最小算例验证所需功能并刷新登记表。仅修订规范或列出未来候选工具时不触发安装。
+- 并行开发的子会话也可按上述条件自行安装所需依赖。对同一共享环境的写入应串行进行，写入前复核现场版本与清单，避免覆盖其他会话的更新。
 - Python 环境用 `~/Python/environments/main-py312`，不新建重复环境；`compat-py312`、`mace-py312` 用于依赖冲突的场景。
 - 开发仓库已迁到本机内置盘 `/Users/yangz/Chem_Compute/chem_compute_codex_workspace`，后续开发和验证使用此目录。SSD 上的旧副本仅保留备份，不再用于开发。pypi.org 不通时用 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`。
 - 测试：`CHEM_COMPUTE_TEST_PYTHON=~/Python/environments/main-py312/bin/python python tools/run_focused_tests.py <测试>`。
