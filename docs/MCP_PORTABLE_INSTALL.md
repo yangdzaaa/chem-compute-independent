@@ -271,12 +271,24 @@ python /absolute/path/release/manage.py rollback --manager-root /absolute/path/m
 
 分支期可运行 `test_portable_science_workflows.py::test_source_skill_templates_match_live_catalog`。
 此测试启动源码 stdio，从实时工具目录取得 schema 并检查 Skill 示例绑定。
-例如 `supported-intervals` 的构造矩阵沿用示例中的候选 ID，避免把区间上下文绑定到其他样本。
+例如 `supported-intervals` 的构造矩阵沿用示例中的候选 ID，避免把区间上下文绑定到其他样本。空回归表按示例特征顺序填入带独立分组的样本，TreeSHAP 的占位样本 ID 取自同一回归表。
 
-`tools/mcp/runtime_parity.py` 的命令行模式会额外读取 manager 的当前绑定，
-报告活动发行、解释器和清单摘要。它与新进程的 `server_version` 一起用于区分
-已经切换的活动发行和仍持有旧 schema 的在途会话。旧会话继续完成当前请求，后续新进程
-应使用 manager 当前绑定并重新发现完整 schema。
+`test_portable_science_workflows.py` 还包含源码与隔离发行的 Optuna 检查点恢复、TreeSHAP 回执与加和检验、SISSO++ 拟合与公式重放，以及 CP2K 和 VASP 格式的 AIMD 多流恢复。Optuna 和 SHAP 运行对应的本机可选库。SISSO++ 测试需要提供 `CHEM_COMPUTE_SISSOPP_EXECUTABLE` 和独立核验的 `CHEM_COMPUTE_SISSOPP_SHA256`，使用 v1.2.6 的原生单进程后端。AIMD 用构造的引擎输出回放，核对 eV/Å 力、eV/Å³ 应力和 Å/fs 速度。样本用于验证软件结果、单位和恢复。 [Optuna Study](https://optuna.readthedocs.io/en/stable/reference/generated/optuna.study.Study.html) · [SHAP TreeExplainer](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html) · [SISSO++](https://doi.org/10.21105/joss.03960) · [CP2K MD](https://www.cp2k.org/howto:md)
+
+### 验证运行会话并接续到活动发行
+
+1. 在原会话调用 `chem_compute_list_servers`，传入 `{"compact":true}`，记录返回的 `server_version`。若有写请求正在执行，保留请求和任务标识。
+2. 用同一个注册脚本和解释器检查后续进程会加载的发行。迁移后仍使用原注册的 `launch.py`。直接绑定 manager 的客户端使用 `launch_active.py`。
+
+   ```sh
+   python tools/mcp/runtime_parity.py tools/mcp /absolute/path/to/launch.py \\
+     --python /absolute/path/to/env/bin/python --session-version "$SESSION_VERSION"
+   ```
+
+3. 检查 `fresh_process.probed_release` 与 `fresh_process.active_binding`。`confirmed` 表示探测到的发行目录、解释器、发行标识和已登记的清单摘要与读取的活动绑定相符。若返回 `retry_probe`，等切换完成后重查。若返回 `fresh_launch_unverified`，用 `verify` 定位生效入口或发行故障。`legacy_probe` 表示旧发行仅提供来源路径等早期探测字段。命令退出码仍按源码与新进程的一致性判定。
+4. `session_version_differs` 时，通过现有注册打开一条新的 MCP 连接。对于把 stdio 子进程共享给多个聊天的宿主，使用客户端提供的重新连接或 MCP 重载功能。也可打开独立客户端进程，原连接可等在途请求完成后退出。新连接先查 `chem_compute_list_servers`，确认与 `fresh_process.server_version` 一致，再对需要的域调用 `chem_compute_list_tools`，指定 `detail="full"`，按返回的游标继续。已有请求若结果不明，先用原任务标识查询状态再决定是否重试。
+
+stdio 连接的读写流绑定到其子进程。已经连接的会话继续使用自己的代码和 schema。`same_runtime_version` 比对的是运行内容版本。路径、解释器和清单身份见 `probed_release`。安装探测与实际 MCP 握手分别报告。 [MCP stdio 传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP 连接生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 
 ## 项目和远程配置
 
