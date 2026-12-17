@@ -15,6 +15,7 @@ class FilmReplay(Input):
     stage_end_times_s: list[Annotated[float, Field(gt=0)]] = Field(min_length=2, max_length=32)
     max_sampled_activity_error: Annotated[float, Field(gt=0)]
     potential_response: PotentialResponse
+    require_inventory_feedback: bool = False
 
 
 def bind_film_replay(prediction, request, context, mapping):
@@ -22,6 +23,8 @@ def bind_film_replay(prediction, request, context, mapping):
     film = prediction.get("film_boundary")
     if not film or prediction.get("lateral_interactions"):
         raise ValueError("spatial_film_replay_requires_film_without_mean_field_interactions")
+    if cfg.require_inventory_feedback:
+        raise ValueError("spatial_film_inventory_feedback_blocked_requires_event_coupled_solver")
     grid = cfg.potential_response
     if grid.potential_v != grid.reference_potential_v:
         raise ValueError("spatial_film_replay_requires_fixed_reference_potential")
@@ -71,6 +74,12 @@ def bind_film_replay(prediction, request, context, mapping):
         dict(
             basis="externally_prescribed_MKM_film_activity",
             coupled_to_spatial_events=False,
+            spatial_inventory=dict(
+                status="unknown",
+                reason="spatial_events_do_not_update_prescribed_film",
+                amount_per_site=None,
+                balance_error_per_site=None,
+            ),
             source=cfg.evidence,
             stage_end_times_s=ends,
             stage_start_activity=held,

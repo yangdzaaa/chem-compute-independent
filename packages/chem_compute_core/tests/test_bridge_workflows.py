@@ -636,6 +636,164 @@ def kinetics_case(case):
     return json.loads(text.split(f"case={case}\n", 1)[1].split("\n```", 1)[0])["task"]
 
 
+def test_project_mlp_pages_to_interface_without_full_trajectory(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from json import dumps
+    from time import perf_counter
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    call = "chem_compute_campaign_plan_followups"
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        assert call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="chem-compute", tool=call, detail="full"),
+            2,
+        )["tools"][0]["inputSchema"]
+        xyz = np.tile(np.array([[0, 0, 0], [0, 0, 0.1], [0, 0, 0.5]]), (132, 1, 1))
+        xyz[-1, 2, 2] = 0.15
+        first, second = _mlp_geometry_page(process, tmp_path, xyz, page_limit=128)["pages"]
+        args = kinetics_case("mlp-trajectory-block")
+        schema = call_mcp_tool(
+            process,
+            call,
+            {"task": args | {"snapshot_page": {"trajectory_block": {"schema": True}}}},
+            3,
+        )["schema"]
+        assert set(schema["required"]) == {"page", "particle_ids"}
+        assert schema["properties"]["page"]["$ref"].endswith("/_Page")
+        block = args["snapshot_page"]["trajectory_block"]
+        block["page"] = first
+        start = perf_counter()
+        result = call_mcp_tool(process, call, {"task": args}, 10)
+        compact_seconds = perf_counter() - start
+        assert result["status"] == "ok", result
+        assert result["coverage"] == "partial_page"
+        assert result["materialized"] is False and result["complete_trajectory"] is False
+        assert result["source_frame_range"] == [0, 128]
+        assert [row["source_frame"] for row in result["selection"]] == [126, 127]
+
+        block["include_extxyz"] = True
+        start = perf_counter()
+        raw = call_mcp_tool(process, call, {"task": args}, 11)
+        raw_seconds = perf_counter() - start
+        text = raw.pop("extxyz")
+        assert raw == result
+        assert text == first["value"]["extxyz"]
+        assert sha256(text.encode()).hexdigest() == result["block_sha256"]
+        compact_bytes = len(dumps(result).encode())
+        raw_bytes = len(dumps(raw | {"extxyz": text}).encode())
+        print(
+            f"128-frame page compact={compact_bytes} bytes/{compact_seconds:.4f}s "
+            f"with_extxyz={raw_bytes} bytes/{raw_seconds:.4f}s",
+            flush=True,
+        )
+        assert compact_bytes < raw_bytes / 4
+        block.update(page=second, selection=[128, 131], cursor=result["next_cursor"])
+        block.pop("include_extxyz")
+        resumed = call_mcp_tool(process, call, {"task": args}, 12)
+        assert resumed["clock_status"] == "previous_page_boundary_checked", resumed
+        assert resumed["source_frame_range"] == [128, 132] and resumed["next_cursor"] is None
+        assert resumed["md_aimd_grid"] == dict(
+            first_step=266, first_time_ps=0.256, step_interval=2, frame_interval_fs=2.0
+        )
+        assert [
+            (row["source_frame"], row["block_frame"], row["selection_index"])
+            for row in resumed["selection"]
+        ] == [(128, 0, 0), (131, 3, 1)]
+
+        handoff = resumed["handoff"] | dict(
+            center=1, neighbors=[2, 3], cutoff_angstrom=2.0, equilibrated_after_ps=0, target="dft"
+        )
+        structure = call_mcp_tool(
+            process, call, {"task": task("frame", handoff, "md_interface")}, 13
+        )
+        representative = structure["required_followups"][0]
+        assert representative["geometry_only"]
+        assert representative["time_ps"] == pytest.approx(0.256)
+        assert representative["contact_ids"] == [2]
+        assert not list(tmp_path.glob("*.extxyz"))
+
+        block_path = tmp_path / "frames-128-131.extxyz"
+        block_bytes = second["value"]["extxyz"].encode()
+        assert sha256(block_bytes).hexdigest() == resumed["block_sha256"]
+        block_path.write_bytes(block_bytes)
+        tool = dict(server="md-analysis", tool="md_analysis_interface")
+        assert call_mcp_tool(process, "chem_compute_list_tools", dict(tool, detail="full"), 20)[
+            "tools"
+        ][0]["inputSchema"]
+        md = call_mcp_tool(
+            process,
+            "chem_compute_call_tool",
+            dict(
+                tool,
+                arguments=dict(
+                    topology=str(block_path),
+                    paths=[str(block_path)],
+                    aimd=resumed["md_aimd_grid"],
+                    discard_ps=0,
+                    stride=1,
+                    block_frames=2,
+                    extract=[row["block_frame"] for row in resumed["selection"]],
+                    surface=[0],
+                    carbon=[1],
+                    nitrogen=[2],
+                    edges_nm=[0.0, 0.25, 0.5],
+                    joint_blocks=True,
+                ),
+            ),
+            21,
+        )
+        assert not md["error"] and md["result"]["status"] == "ok", md
+        local = md["result"]
+        assert local["frames"] == 4
+        for snapshot, index in zip(local["snapshots"], resumed["selection"], strict=True):
+            assert snapshot["source_frame"] == index["block_frame"]
+            assert snapshot["step"] == index["step"]
+            assert snapshot["time_ps"] == pytest.approx(index["time_fs"] * 1e-3)
+
+        block["selection"] = [127]
+        rejected = call_mcp_tool(process, call, {"task": args}, 14)
+        assert rejected["caveats"] == ["trajectory_block_selection_must_be_unique_in_page"]
+        block.update(selection=[128, 131], particle_ids=[1, 3, 2])
+        rejected = call_mcp_tool(process, call, {"task": args}, 15)
+        assert rejected["caveats"] == [
+            "trajectory_block_cursor_requires_same_receipt_and_atom_mapping"
+        ]
+        block["particle_ids"] = [1, 2, 3]
+        old_step = block["cursor"]["last_step"]
+        block["cursor"]["last_step"] -= 2
+        rejected = call_mcp_tool(process, call, {"task": args}, 16)
+        assert rejected["caveats"] == ["trajectory_block_cursor_native_grid_mismatch"]
+        block["cursor"]["last_step"] = old_step
+        truncated = deepcopy(second)
+        truncated["value"]["extxyz"] = "".join(
+            second["value"]["extxyz"].splitlines(keepends=True)[:5]
+        )
+        block["page"] = truncated
+        rejected = call_mcp_tool(process, call, {"task": args}, 18)
+        assert rejected["caveats"] == ["trajectory_block_frame_count_mismatch"]
+        block["page"] = second
+        assert call_mcp_tool(process, call, {"task": args}, 17) == resumed
+
+        block.update(
+            page=_mlp_geometry_page(process, tmp_path, xyz[:4], trajectory_id="short"),
+            selection=[0, 3],
+            cursor=None,
+        )
+        complete_segment = call_mcp_tool(process, call, {"task": args}, 19)
+        assert complete_segment["coverage"] == "complete_receipt_segment"
+        assert complete_segment["complete_trajectory"] is False
+        assert complete_segment["materialized"] is False
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def _spatial_task(predictor, frame):
     rates = [
         ("tsC", "*", "C*"),
@@ -2212,11 +2370,26 @@ def _check_film_spatial_chain(process, call, options, fixed):
         "spatial_film_replay_sampled_activity_error_exceeded"
     ]
     replay["max_sampled_activity_error"] = 0.1
+    replay["require_inventory_feedback"] = True
+    blocked = call_mcp_tool(process, call, dict(task=film), 105)
+    assert blocked["details"]["mean"]["status"] == "ok"
+    assert blocked["details"]["spatial"]["status"] == "BLOCK"
+    assert blocked["details"]["spatial"]["required_followups"] == []
+    assert blocked["details"]["spatial"]["caveats"] == [
+        "spatial_film_inventory_feedback_blocked_requires_event_coupled_solver"
+    ]
+    replay["require_inventory_feedback"] = False
     passed = call_mcp_tool(process, call, dict(task=film), 104)
     assert passed["status"] == "ok", passed["details"]["spatial"]["caveats"]
     result = passed["details"]["spatial"]["required_followups"][0]
     comparison = result["mean_field_comparison"]
     assert comparison["film_replay"]["coupled_to_spatial_events"] is False
+    assert comparison["film_replay"]["spatial_inventory"] == dict(
+        status="unknown",
+        reason="spatial_events_do_not_update_prescribed_film",
+        amount_per_site=None,
+        balance_error_per_site=None,
+    )
     assert comparison["film_replay"]["stage_start_activity"] == [
         {"C": 0.0},
         finite["history"][0]["film_activities"],
