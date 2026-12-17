@@ -168,6 +168,60 @@ def _check_allocation_shares(rows):
         raise ValueError("scheduler_allocation_overallocated")
 
 
+def reused_allocation_costs(rows):
+    """Reconcile explicit slices against their original scheduler allocation."""
+    groups = defaultdict(list)
+    for row in rows:
+        if "allocation_share" in row:
+            key = row["target"], str(row["job_id"]), row["_verified_allocation_epoch"]
+            groups[key].append(row)
+    result = []
+    for (target, job, epoch), group in groups.items():
+        fraction = sum(Fraction(str(row["allocation_share"]["fraction"])) for row in group)
+        first = group[0]
+        # The normalized rows hold their charged slices. The verified basis holds
+        # the original total or observed lower bound before attribution.
+        original = dict(
+            zip(
+                (*ALLOCATION_COSTS, *(key + "_lower" for key in ALLOCATION_COSTS)),
+                first["_allocation_share_basis"][-1],
+                strict=True,
+            )
+        )
+        complete = all(
+            (row.get("scheduler_state") or row.get("state")) not in _OPEN_ACCOUNTING_STATES
+            for row in group
+        )
+        source = {metric: _cost_bounds([original], metric, complete) for metric in ALLOCATION_COSTS}
+        result.append(
+            dict(
+                target=target,
+                job_id=job,
+                allocation_epoch=epoch,
+                source_ref=first["allocation_share"]["source_ref"],
+                charged_system_ids=sorted({row["system_id"] for row in group}),
+                charged_fraction=float(fraction),
+                unassigned_fraction=float(1 - fraction),
+                source_cost_bounds=source,
+                charged_cost_bounds={
+                    metric: _cost_bounds(group, metric, complete) for metric in ALLOCATION_COSTS
+                },
+                unassigned_cost_bounds={
+                    metric: [
+                        bound * float(1 - fraction)
+                        if bound is not None
+                        else 0
+                        if fraction == 1
+                        else None
+                        for bound in bounds
+                    ]
+                    for metric, bounds in source.items()
+                },
+            )
+        )
+    return result
+
+
 def _stats(rows, key, *, validate=True):
     values = [value for row in rows if (value := row.get(key)) is not None]
     if validate and any(not _number(value) or value < 0 for value in values):
@@ -303,6 +357,42 @@ def execution_wall_time(rows, *, window_complete):
         observed=observed,
         incomplete_attempts=incomplete,
         busy_union_s_bounds=[lower, lower if window_complete and not incomplete else None],
+    )
+
+
+def scientific_delivery_wall_time(attempts_by_system, *, population, window_complete):
+    """Makespan from first preparation to last supported acceptance in a cohort."""
+    starts, completions = [], []
+    timed = 0
+    for attempts in attempts_by_system:
+        prepared = [row.get("prepared_s") for row in attempts]
+        accepted = [
+            row.get("accepted_s")
+            for row, decision in zip(attempts, scientific_attempt_decisions(attempts), strict=True)
+            if decision is True
+        ]
+        if any(not _number(v) for v in prepared + accepted if v is not None):
+            raise ValueError("invalid_paired_delivery_time")
+        first = min((v for v in prepared if v is not None), default=None)
+        end = min(accepted) if accepted and None not in accepted else None
+        if first is not None:
+            starts.append(first)
+        if end is not None:
+            if first is not None and end < first:
+                raise ValueError("invalid_paired_delivery_time")
+            completions.append(end)
+        if first is not None and end is not None and None not in prepared + accepted:
+            timed += 1
+    observed = max(0, max(completions) - min(starts)) if starts and completions else None
+    if observed is not None and not _number(observed):
+        raise ValueError("paired_delivery_time_overflow")
+    return dict(
+        delivered_with_timestamps=timed,
+        roster_size=population,
+        cohort_makespan_s_bounds=[
+            observed,
+            observed if window_complete and timed == population else None,
+        ],
     )
 
 

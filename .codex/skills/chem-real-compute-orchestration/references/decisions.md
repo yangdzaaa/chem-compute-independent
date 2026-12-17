@@ -135,3 +135,29 @@ Fe 样例先因 rot_matrix 设 ISYM=0，再改 ISMEAR=2、SIGMA=0.2 eV，最后�
 **教学算例。** 计划 100 个唯一结构，含重试共 120 次提交。90 个结构有终态退出，85 个回收齐，80 个可解析，72 个满足收敛，65 个满足拟议比较的模型条件。这里假定集合逐层包含。可报终态覆盖 90/100、已解析中的收敛 72/80、最终可比 65/100。若是 50 对匹配比较，只有 65 个单体合格时，完整对数可能低至 15、高至 32。须按配对 ID 交集报告。
 
 同时给出失败聚集在哪类体系、每个合格结果的累计花费和未判定数量。容易收敛的样本往往也更容易被保留，不能把合格子集的分布无条件外推到被淘汰者。
+
+用 `chem_compute_campaign_evidence_matrix` 将同一母结构的直接 DFT、高度扫描和 ML 预优化与后续 DFT 回执绑定。每臂的 `execution_wall_time` 同时报执行区间并集、首尾跨度和累计运行秒数，`delivery_wall_time` 从最早准备算到每个体系首个仍有效验收中的最晚时间。仍在运行的作业可凭观测时间贡献执行下界，缺少完整验收时间时交付上界为空。CPU·h 和 GPU·h 单独核对。示例的 B 臂重试后验收，从准备到交付 60 秒，执行并集 35 秒，累计 2 核时。每有效结果核时界以至少有一个有效结果为条件，计入重复结果、未决和未抽取体系；未抽取体系没有核时上界。
+
+跨批次共用洁净基底时，在任务中使用带调度分配标识的 `allocation_share`，给出该批的实际分配比例与来源。示例把 4 核时账单的 1/4 计入本批，`allocation_reuse` 记录已计入的 1 核时和未归属本次回放的 3 核时。再用 `overhead_allocation` 在本批的 A/B/C 间分配这 1 核时。补齐缺账单或更正调度标识后重放，按同一来源校验分配比例累计不超过 1。比例只用于可加资源，公共步骤的运行秒数不能按比例解释成交付墙钟。 [Slurm 核算字段](https://slurm.schedmd.com/sacct.html)
+
+筛选回执按同一批次、候选名册和 DFT 设置对照时，`screening_contrasts` 给出较后臂减较前臂的保守差值界。差值下界为后臂下界减前臂上界，上界为后臂上界减前臂下界。该界允许缺失依赖筛选结果，并沿用上游关于有限参考能量和有效候选数的条件。同一金属的结论限于匹配方法和硬件；用亲本等权界复核单个亲本的多个旋转是否主导名册界。 [AdsorbML](https://arxiv.org/html/2211.16486v3)
+
+筛选策略明确淘汰的 B 或 C 候选仍计入名册。用一条 `SCREENED_OUT` 记录提供 `screening_source_ref`、`accepted=false`、`execution_skipped=true`、`dft_core_hours=0` 及实际筛选资源。这里的 `execution_skipped` 指后续 DFT。原本没有回执的候选仍为未决。若筛选失败后实际上提交了 DFT，使用作业尝试回执重放。
+
+```json mcp=chem_compute_campaign_evidence_matrix case=paired-delivery-allocation
+{
+  "paired": {
+    "from_tasks": true, "closed": true, "holdout_metals": ["Cu"],
+    "origins": [{"pair_id":"p","initial_hash":"geometry","parent_id":"slab","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu"}],
+    "overhead_system_ids": {"shared":["clean-current"]},
+    "overhead_allocation": {"shared":{"usage":{"A":1,"B":2,"C":1}}}
+  },
+  "tasks": [
+    {"pair_id":"p","arm":"A","system_id":"a","attempt":1,"state":"COMPLETED","accepted":true,"result_id":"a-result","initial_hash":"geometry","parent_id":"slab","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"cpu-1","dft_core_hours":4,"prepared_s":10,"execution_started_s":20,"execution_stopped_s":60,"accepted_s":80},
+    {"pair_id":"p","arm":"B","system_id":"b","attempt":1,"state":"FAILED","initial_hash":"geometry","parent_id":"slab","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"cpu-1","dft_core_hours":1,"prepared_s":10,"execution_started_s":15,"execution_stopped_s":25},
+    {"pair_id":"p","arm":"B","system_id":"b","attempt":2,"state":"COMPLETED","accepted":true,"result_id":"b-result","initial_hash":"geometry","parent_id":"slab","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"cpu-1","dft_core_hours":1,"prepared_s":30,"execution_started_s":35,"execution_stopped_s":60,"accepted_s":70},
+    {"pair_id":"p","arm":"C","system_id":"c","attempt":1,"state":"COMPLETED","accepted":true,"result_id":"c-result","initial_hash":"geometry","parent_id":"slab","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"pbe","acceptance_rule":"intact","environment":"cpu","hardware":"cpu-1","dft_core_hours":3,"prepared_s":12,"execution_started_s":19,"execution_stopped_s":50,"accepted_s":65},
+    {"system_id":"clean-current","attempt":1,"cost_only":true,"engine":"vasp","job_id":"77_4","remote_workdir":"/fixture/clean","allocation_share":{"fraction":0.25,"source_ref":"batch-split"},"scheduler_receipt":{"JobId":"77_4","WorkDir":"/fixture/clean","target":"lab","SLUID":"epoch","JobState":"COMPLETED","ElapsedRaw":3600,"AllocCPUS":4,"AllocTRES":"gres/gpu=2","hardware":"cpu-1"}}
+  ]
+}
+```

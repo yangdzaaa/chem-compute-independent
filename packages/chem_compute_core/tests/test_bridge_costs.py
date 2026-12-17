@@ -191,6 +191,147 @@ def test_finite_roster_stratified_variance_matches_hand_calculation():
     )
 
 
+def test_paired_delivery_and_cross_batch_allocation_stdio(tmp_path):
+    tool = "chem_compute_campaign_evidence_matrix"
+    skill = "chem-real-compute-orchestration"
+    binding = portable_test_binding()
+    sources = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
+    (tmp_path / skill).mkdir()
+    (tmp_path / skill / "SKILL.md").symlink_to(sources / skill / "references/decisions.md")
+    args = skill_example(skill, tool, case="paired-delivery-allocation", skills_root=tmp_path)
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            dict(server="compute", tool=tool, detail="full"),
+            2,
+        )["tools"][0]["inputSchema"]
+        assert "overhead_allocation" in schema["properties"]["paired"]["properties"]
+
+        def call(i):
+            return call_mcp_tool(process, tool, args, i)
+
+        base = call(3)
+        assert base["status"] == "ok", base
+        paired = base["paired"]
+        b = paired["comparisons"][0]["arm_summary"]["B"]
+        assert b["dft_core_hours_bounds"] == [2, 2]
+        assert b["roster_dft_core_hours_per_valid_bounds"] == [2, 2]
+        assert b["execution_wall_time"]["observed"] == dict(
+            elapsed_s=45,
+            busy_union_s=35,
+            cumulative_s=35,
+        )
+        assert b["delivery_wall_time"]["cohort_makespan_s_bounds"] == [60, 60]
+        reuse = paired["allocation_reuse"][0]
+        assert reuse["charged_fraction"] == 0.25
+        for metric, original in (("dft_core_hours", 4), ("gpu_hours", 2)):
+            assert reuse["source_cost_bounds"][metric] == [original, original]
+            assert reuse["charged_cost_bounds"][metric] == [original / 4] * 2
+            assert reuse["unassigned_cost_bounds"][metric] == [3 * original / 4] * 2
+        shares = paired["overhead_sensitivity"]["usage"]["shared"]["dft_core_hours"]["shares"]
+        assert shares == {"A": [0.25, 0.25], "B": [0.5, 0.5], "C": [0.25, 0.25]}
+
+        retry = args["tasks"][2]
+        completed = deepcopy(retry)
+        for key in ("accepted", "accepted_s", "execution_stopped_s"):
+            retry.pop(key)
+        retry.update(state="RUNNING", observed_s=48, dft_core_hours=0.5)
+        b = call(4)["paired"]["comparisons"][0]["arm_summary"]["B"]
+        assert b["execution_wall_time"]["busy_union_s_bounds"] == [23, None]
+        assert b["dft_core_hours_bounds"] == [1.5, None]
+        assert b["roster_unique_valid_bounds"] == [0, 1]
+        assert b["roster_dft_core_hours_per_valid_bounds"] == [1.5, None]
+        assert b["delivery_wall_time"]["cohort_makespan_s_bounds"] == [None, None]
+        args["tasks"][2] = completed
+
+        alternative = args["tasks"][3]
+        screened = {
+            key: value
+            for key, value in alternative.items()
+            if key not in {"accepted_s", "result_id", "execution_started_s", "execution_stopped_s"}
+        }
+        screened.update(
+            state="SCREENED_OUT",
+            accepted=False,
+            execution_skipped=True,
+            dft_core_hours=0,
+            mlip_cpu_hours=0.125,
+            screening_source_ref="model-selection",
+        )
+        args["tasks"][3] = screened
+        c = call(41)["paired"]["comparisons"][1]["arm_summary"]["C"]
+        assert c["screened_out"] == 1
+        assert c["roster_acceptance_bounds"] == [0, 0]
+        assert c["roster_dft_core_hours_per_valid_bounds"] == [None, None]
+        assert c["other_resource_bounds"]["mlip_cpu_hours"] == [0.125, 0.125]
+        screened["job_id"] = "actually-submitted"
+        assert call(42)["reason"] == "invalid_paired_screened_out_receipt"
+        args["tasks"][3] = alternative
+        assert call(43) == base
+
+        other_batch = deepcopy(args["tasks"][-1])
+        other_batch.update(system_id="clean-prior")
+        other_batch["allocation_share"]["fraction"] = 0.8
+        args["tasks"].append(other_batch)
+        refs = args["paired"]["overhead_system_ids"]["shared"]
+        refs.append("clean-prior")
+        assert call(5)["reason"] == "scheduler_allocation_overallocated"
+        other_batch["allocation_share"]["fraction"] = 0.75
+        total = call(6)["paired"]
+        assert total["allocation_reuse"][0]["unassigned_fraction"] == 0
+        assert total["overhead"]["shared"]["cost_bounds"]["dft_core_hours"] == [4, 4]
+        refs.pop()
+        args["tasks"].pop()
+        assert call(7) == base
+
+        origin = args["paired"]["origins"][0]
+        sibling = dict(origin, pair_id="q", parent_id="second-slab", initial_hash="second-geometry")
+        args["paired"]["origins"].append(sibling)
+        other = (
+            completed
+            | sibling
+            | dict(
+                system_id="b-q",
+                attempt=1,
+                result_id="b-q-result",
+                prepared_s=18,
+                execution_started_s=22,
+                execution_stopped_s=50,
+                accepted_s=75,
+            )
+        )
+        args["tasks"].append(other)
+        parallel = call(8)["paired"]["comparisons"][0]["arm_summary"]["B"]
+        assert parallel["execution_wall_time"]["observed"] == dict(
+            elapsed_s=45,
+            busy_union_s=45,
+            cumulative_s=63,
+        )
+        assert parallel["delivery_wall_time"]["cohort_makespan_s_bounds"] == [65, 65]
+        assert parallel["roster_dft_core_hours_per_valid_bounds"] == [1.5, 1.5]
+        other.update(acceptance_withdrawn=True, withdrawal_source_ref="review-revoked")
+        withdrawn = call(9)["paired"]["comparisons"][0]["arm_summary"]["B"]
+        assert withdrawn["delivery_wall_time"]["cohort_makespan_s_bounds"] == [60, None]
+        assert withdrawn["roster_dft_core_hours_per_valid_bounds"] == [1.5, 3]
+        args["tasks"].pop()
+        args["paired"]["origins"].pop()
+        assert call(10) == base
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+
+
 def test_pair_draw_keeps_holdout_populations_separate_and_uses_frozen_labels():
     from test_bridge_replay import matrix
 
@@ -599,6 +740,38 @@ def test_paired_ml_relabel_preserves_screen_uncertainty_stdio(tmp_path, monkeypa
         assert projected["pool_top_k_recall"] is None
         assert projected["false_elimination_interval"] == report["false_elimination_interval"]
         assert projected["finite_pool_bounds"]["false_elimination_rate"] == approx([0.5, 0.8])
+
+        args["arguments"]["aligned_frames"] = frames["aligned_frames"]
+        plan.update(arms={"B": "m1", "C": "m2"})
+        for key in ("expected_design_sha256", "sampling", "draw"):
+            plan.pop(key)
+        # Restore the shared references, giving C's preferred candidate an unknown label.
+        for row in frames["aligned_frames"]:
+            row["dft"]["valid"] = True
+            if row["candidate_id"] == "2":
+                row["dft"].pop("valid")
+        partial = call_mcp_tool(process, "chem_compute_call_tool", args, 20)["result"]["aligned"]
+        report = replay(partial, 21)["paired"]
+        [contrast] = report["screening_contrasts"]
+        assert contrast["arms"] == ["B", "C"] and contrast["pairs"] == 3
+        assert contrast["difference_bounds"]["false_elimination_rate"] == approx([0, 0.5])
+        for row in frames["aligned_frames"]:
+            row["dft"]["valid"] = row["candidate_id"] != "2"
+        excluded = call_mcp_tool(process, "chem_compute_call_tool", args, 25)["result"]["aligned"]
+        [completed_contrast] = replay(excluded, 26)["paired"]["screening_contrasts"]
+        assert completed_contrast["difference_bounds"]["false_elimination_rate"] == [0.5, 0.5]
+        for row in frames["aligned_frames"]:
+            row["dft"]["valid"] = True
+        census = call_mcp_tool(process, "chem_compute_call_tool", args, 22)["result"]["aligned"]
+        [contrast] = replay(census, 23)["paired"]["screening_contrasts"]
+        assert contrast["difference_bounds"]["top_k_recall"] == [-1, -1]
+        assert contrast["difference_bounds"]["false_elimination_rate"] == [0, 0]
+        changed = deepcopy(census)
+        changed["paired"]["runs"] = [
+            run for run in census["paired"]["runs"] if (run["pair_id"], run["arm"]) != ("2", "C")
+        ]
+        changed["paired_sha256"] = digest(changed["paired"])
+        assert "screening_contrasts" not in replay(changed, 24)["paired"]
 
         inject = deepcopy(after["paired"])
         inject["from_tasks"] = True
