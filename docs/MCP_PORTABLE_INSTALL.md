@@ -75,7 +75,11 @@ python tools/codex_install.py verify \
 返回结果保留所调用虚拟环境的 Python 路径；Codex 可直接使用 `launch_argv`、
 `verify_argv` 和依赖提示中的 `argv` 参数数组。文本命令按当前系统引用空格和特殊字符，
 Windows 使用 PowerShell 字面量参数。源码目录不完整时检查不会报告就绪；验证超过
-120 秒或启动失败时返回结构化诊断。缺少依赖属于待处理提示，不等于副本文件已损坏。
+120 秒或启动失败时返回结构化诊断。已注册的 `launch.py` 可以直接链接到仓外的
+`launch_active.py`。验证器识别本平台生成的 manager 启动器，核对生效发行的标识、
+清单摘要、文件和导入。链式链接、循环和未知启动器返回 `installed_launcher_unsafe`。
+若旧绑定缺少清单摘要，可用当前发行的 `manage.py activate` 核验并刷新 manager。
+若验证期间入口或绑定变化，`manager_registered_binding_changed` 表示应核对切换结果后重试。
 `check` 检查 Python 范围和依赖发行包是否存在，不能替代安装后的清单与导入验证；
 它不证明所有可选科学软件或其版本已经兼容。`verify` 会分别报告源码完整性
 (`source_integrity_status=not_checked`)、安装清单结构和文件哈希
@@ -160,6 +164,8 @@ Windows 的解释器通常位于独立环境的 `Scripts/python.exe`。客户端
 安装目录包含 `install-manifest.json`，记录来源提交、工作树是否有改动、包版本、程序文件大小与 SHA-256。启动器每次启动检查文件清单。文件缺失、内容改变、未登记的 Python 模块或包目录均会拒绝启动；结构化验证结果提供 `affected_file`。工作树和安装程序均查验选中的路径，复制源中的符号链接或外部目录会被拒绝。`mcp-config.json` 是本机连接配置，移动目录后可调整它。清单验证范围是安装副本完整性，发布者身份需通过另行验证的来源确认。
 
 核心依赖使用带版本和分发文件哈希的通用锁定清单，适用范围为 Python 3.12/3.13。当前工具注册方式使用 MCP SDK 1.x，依赖范围明确限制为 `mcp>=1.28.0,<2`；SDK 2.x 需要另行迁移，不能直接升级。开发者修改运行依赖后，应更新 `tools/mcp/portable-requirements.in`，再用 `uv pip compile ... --universal --python-version 3.12 --generate-hashes` 重新生成 `portable-requirements.lock`。安装器会检查声明依赖是否与输入清单一致。
+
+PostgreSQL 状态存储同时需要 `psycopg` 和独立发行包 `psycopg-pool`。只安装前者时，`check` 会列出缺失的 `psycopg-pool`，安装版的 `verify` 会报告导入模块 `psycopg_pool` 缺失，并保留文件完整性检查结果。用实际绑定的 Python 和锁定依赖修复后重新验证。[Psycopg 连接池安装](https://www.psycopg.org/psycopg3/docs/basic/install.html#installing-the-connection-pool) · [psycopg-pool 3.3.4](https://pypi.org/project/psycopg-pool/3.3.4/)
 
 随包提供 `docs/MCP_USAGE.md` 和 `skills/` 中的项目技能，其中 `vasp-calculation-brain` 是 VASP 科学规划与证据审查补充包，包含检索索引和辅助脚本。该技能中的来源资料按其 `NOTICE` 和来源许可说明保留，未完成逐来源再分发审查前仅限本项目内部使用，不得作为公开发行包发布。科学可选依赖按当前包声明导出到 `requirements-extras/`，每组都有版本和分发文件哈希锁，包含结构建模与 Materials Project 的 `mp-api` SDK、缺陷、声子、机器学习势、搜索、结构审查、Gaussian 的 cclib 解析和可视化。MP 工具使用时仍需配置 `CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY`；未安装 SDK 不影响 MCP 启动，`chem_compute_mp_status` 会报告 MP 能力当前不可用。只在隔离科学环境中用 `python -m pip install --require-hashes -r <选择的文件>` 安装实际需要的集合。锁文件不代表对应平台或科学流程已经验收；互斥依赖应保留独立环境。更新包的可选依赖时也要更新 `tools/mcp/portable-extras/` 中对应的 `.in` 与 `.lock`，安装器拒绝过期声明。
 
@@ -262,6 +268,10 @@ python /absolute/path/release/manage.py rollback --manager-root /absolute/path/m
 命令行的 `chem-compute project <action> --request /absolute/path/request.json [--manager-root /absolute/path/manager]` 使用同一已安装 MCP 项目入口，支持准备、提交、状态、回收、分析、列任务、取消、核查和恢复。未提供 flag 时也可用 `CHEM_COMPUTE_MANAGER_ROOT`；两者都未设置时采用上方平台默认与旧路径回退规则。便携副本也可直接运行 `python -I /absolute/path/manager/launch_active.py --cli project tasks --request /absolute/path/request.json`；JSON 中仍需明确项目范围，写入仍检查许可。`chem-compute run` 仅为开发模拟，不生成真实计算证据。
 
 持续验证脚本 `tools/portable_install_smoke.py` 用官方 MCP Python SDK 在隔离环境启动源码、迁移后的 `launch.py` 和 manager 入口。它比较全域工具与完整定义，解析并绑定项目 Skill 的已标记 JSON。实际调用由测试中的固定清单选择，包含 MD 自由能和输运、周期构型统计、成本回执、路由纠正及 ML 目录恢复。复用令牌同一部署跨进程验证，跨部署时重新取定义。切换和回滚时分别查询旧、新进程首次加载的域，记录实际版本和安装、验证、首查、切换、回滚耗时。`verify` 的 `runtime_sha256` 前 12 位对应新进程报告的运行版本后缀，`source_commit` 记录安装时的源码提交。构造输入验证工具行为和量的单位。科学资格仍需独立证据。自动工作流配置了 macOS、Windows 和 Linux 的 Python 3.12、3.13、3.14，验收以对应 runner 的实际执行为准。 [MCP 2025-11-25 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [Python SDK 1.30](https://github.com/modelcontextprotocol/python-sdk/tree/v1.30.0)
+
+分支期可运行 `test_portable_science_workflows.py::test_source_skill_templates_match_live_catalog`。
+此测试启动源码 stdio，从实时工具目录取得 schema 并检查 Skill 示例绑定。
+例如 `supported-intervals` 的构造矩阵沿用示例中的候选 ID，避免把区间上下文绑定到其他样本。
 
 ## 项目和远程配置
 

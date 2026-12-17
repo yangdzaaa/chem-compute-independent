@@ -222,7 +222,10 @@ if verify_mode:
     import importlib
     try:
         if not files_only:
-            for dependency in ("mcp.server", "yaml", "jsonschema", "pydantic", "starlette", "uvicorn"):
+            for dependency in (
+                "mcp.server", "yaml", "jsonschema", "pydantic", "starlette", "uvicorn",
+                "psycopg", "psycopg_pool",
+            ):
                 importlib.import_module(dependency)
     except ModuleNotFoundError as exc:
         print(json.dumps({

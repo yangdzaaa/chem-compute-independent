@@ -43,6 +43,96 @@ def test_check_report_is_codex_machine_readable_and_scope_limited() -> None:
     )
 
 
+def test_requirement_extras_report_psycopg_pool_distribution(tmp_path):
+    interface = _load_interface()
+    requirements = tmp_path / "requirements.in"
+    requirements.write_text("psycopg[binary,pool]>=3.3.4,<4\n", encoding="utf-8")
+    assert interface._requirement_names(requirements) == ["psycopg", "psycopg-pool"]
+
+
+def test_check_flags_missing_pool_when_psycopg_is_installed(monkeypatch):
+    interface = _load_interface()
+    monkeypatch.setattr(interface, "_distribution_status", lambda name: {
+        "name": name, "status": "missing" if name == "psycopg-pool" else "installed",
+    })
+    report = interface.build_check_report(ROOT)
+    assert report["status"] == "needs_attention"
+    assert report["missing_python_dependencies"] == ["psycopg-pool"]
+    action = next(item for item in report["next_actions"] if item["kind"] == "install_python_dependencies")
+    assert action["argv"][-1].endswith("portable-requirements.lock")
+
+
+def test_verify_accepts_trusted_registered_manager_symlink(tmp_path, monkeypatch):
+    from tools.mcp import install_portable_mcp, manage_portable_mcp
+
+    interface = _load_interface()
+    release = install_portable_mcp.install(tmp_path / "release")
+    manager = tmp_path / "manager"
+    manage_portable_mcp.activate(manager, release, Path(sys.executable))
+    registered = tmp_path / "registered"
+    registered.mkdir()
+    linked_entry = registered / "launch.py"
+    manager_entry = manager / "launch_active.py"
+    try:
+        linked_entry.symlink_to(Path("..") / manager.name / manager_entry.name)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows symlink privilege unavailable")
+
+    result = interface.verify_install(registered)
+
+    assert result["status"] == "verified"
+    assert result["binding_layout"] == "registered_manager_symlink"
+    assert result["registered_manager_root"] == str(manager)
+    assert result["registered_launcher_path"] == str(registered / "launch.py")
+
+    manifest = release / "install-manifest.json"
+    original_manifest = manifest.read_bytes()
+    manifest.write_bytes(original_manifest + b"\n")
+    failed = interface.verify_install(registered)
+    assert failed["error_code"] == "manager_release_manifest_mismatch"
+    assert failed["affected_file"] == "install-manifest.json"
+    manifest.write_bytes(original_manifest)
+    assert interface.verify_install(registered)["status"] == "verified"
+
+    run = interface.subprocess.run
+    alternate = manager_entry.with_name("different.py")
+    alternate.write_text("raise AssertionError('untrusted replacement')", encoding="utf-8")
+
+    def change_link(*args, **kwargs):
+        linked_entry.unlink()
+        linked_entry.symlink_to(alternate)
+        return run(*args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(interface.subprocess, "run", change_link)
+        assert interface.verify_install(registered)["error_code"] == "manager_registered_binding_changed"
+    linked_entry.unlink()
+    linked_entry.symlink_to(manager_entry)
+
+    def forbid_launch(*_args, **_kwargs):
+        pytest.fail("unrecognized registered entry must not spawn a process")
+
+    monkeypatch.setattr(interface.subprocess, "run", forbid_launch)
+    original_entry = manager_entry.read_bytes()
+    manager_entry.write_bytes(original_entry + b"# changed\n")
+    assert interface.verify_install(registered)["error_code"] == "installed_launcher_unsafe"
+    manager_entry.write_bytes(original_entry)
+    indirect = registered / "indirect" / manager_entry.name
+    indirect.parent.mkdir()
+    indirect.symlink_to(manager_entry)
+    linked_entry.unlink()
+    linked_entry.symlink_to(indirect)
+    assert interface.verify_install(registered)["error_code"] == "installed_launcher_unsafe"
+    linked_entry.unlink()
+    linked_entry.symlink_to(linked_entry.name)
+    assert interface.verify_install(registered)["error_code"] == "installed_launcher_unsafe"
+    linked_entry.unlink()
+    linked_entry.symlink_to(release / "launch.py")
+    assert interface.verify_install(registered)["error_code"] == "installed_launcher_unsafe"
+
+
 def test_install_project_uses_existing_portable_installer_without_codex_registration(
     monkeypatch,
     tmp_path: Path,
@@ -156,14 +246,15 @@ def test_verify_separates_manifest_installed_and_runtime_handshake_status(tmp_pa
     assert result["runtime_handshake_status"] == "not_checked"
 
 
-def test_verify_preserves_integrity_pass_when_import_dependency_is_missing(tmp_path):
+@pytest.mark.parametrize("module", ["mcp", "psycopg_pool"])
+def test_verify_preserves_integrity_pass_when_import_dependency_is_missing(tmp_path, module):
     interface = _load_interface()
     launch = tmp_path / "launch.py"
     launch.write_text(
         "import json, sys\n"
         "print(json.dumps({"
         "'status':'failed','error_code':'runtime_dependency_missing',"
-        "'missing_dependency':'mcp',"
+        f"'missing_dependency':{module!r},"
         "'manifest_integrity_verified':True,'installed_integrity_verified':True,"
         "'runtime_imports_verified':False,'verified_files':12}))\n"
         "sys.exit(2)\n",
@@ -176,7 +267,9 @@ def test_verify_preserves_integrity_pass_when_import_dependency_is_missing(tmp_p
     assert result["installed_integrity_verified"] is True
     assert result["runtime_imports_verified"] is False
     assert result["runtime_handshake_verified"] is False
-    assert result["dependency"] == "mcp"
+    assert result["dependency"] == module
+    if module == "psycopg_pool":
+        assert result["dependency_distribution"] == "psycopg-pool"
 
 
 def test_install_and_migrate_classify_full_storage(monkeypatch, tmp_path):
