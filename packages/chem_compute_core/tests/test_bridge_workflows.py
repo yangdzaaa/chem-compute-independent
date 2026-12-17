@@ -969,6 +969,164 @@ def test_spatial_inventory_trace_audit_across_processes(tmp_path, monkeypatch):
         assert call_mcp_tool(second, call, {"task": args}, 15) == verified
 
 
+def _reduced_film_fixture(net):
+    """One reactive marker, one observed spectator, two sinks from a shared precursor."""
+    del net["species"]["NH3*"], net["species"]["NH3out"], net["initial"]["NH3*"]
+    net["species"]["right_out"] = dict(net["species"]["COout"])
+    adsorption, _, left, _ = net["steps"]
+    left["ts"] = "left"
+    right = dict(left, ts="right", products={"*": 1, "right_out": 1})
+    net["steps"] = [adsorption, left, right]
+    net["local_activity"]["products"] = ["COout", "right_out"]
+    net["film_boundary"] = {
+        "CO": dict(
+            initial_activity=1.0,
+            exchange_s_inv=1e-6,
+            amount_per_site_per_activity=1.0,
+            evidence="constructed well-mixed layer",
+        )
+    }
+    return net
+
+
+def test_closed_finite_film_from_recorded_mkm_across_processes(tmp_path, monkeypatch):
+    from itertools import pairwise
+
+    from test_md_profile_handoff import coupled
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    call = "chem_compute_campaign_plan_followups"
+    args = kinetics_case("finite-film-reference")
+    inspect = args["snapshot_page"]["inspect"]["finite_film"]
+    scope = {key: val for key, val in args.items() if key not in {"since_token", "snapshot_page"}}
+    with _bridge_process() as first:
+        md = _md_receipt(first, tmp_path, aimd=True, mlp=True, mlp_segments=True)
+        net = _reduced_film_fixture(coupled(md))
+        mk = task("mean", net)
+        published = call_mcp_tool(
+            first, call, {"task": scope | dict(items=[mk], detail_ids=["mean"])}, 40
+        )
+        assert published["status"] == "ok", published
+        parent = published["details"]["mean"]["required_followups"][0]
+        assert parent["md_source"]["mlp_trajectory"]["sampled_frames"] == 132
+        assert parent["film_boundary"]["CO"]["bulk_activity"] == pytest.approx(
+            parent["reservoir_activities"]["CO"]
+        )
+        assert parent["uncertainty"]["status"] == "paired_delete_one_block"
+        args["since_token"] = published["snapshot_token"]
+    with _bridge_process() as second:
+        assert second.pid != first.pid
+        schema = call_mcp_tool(
+            second, call, {"task": scope | {"snapshot_page": {"finite_film_schema": True}}}, 41
+        )
+        assert "site_count" in schema["schema"]["properties"]
+        inspect["product_barrier_covariance"] = {
+            "steps": ["left", "right"],
+            "covariance_ev2": [[0.0001, 0.00005], [0.00005, 0.0001]],
+            "source_ref": "constructed same saddle reference",
+        }
+        result = call_mcp_tool(second, call, {"task": args}, 42)
+        assert result["status"] == "ok", result
+        reference = result["finite_film"]
+        assert reference["coupled_to_spatial_events"]
+        assert reference["initial_count"] == 2
+        assert (
+            reference["rates_per_assignment_s_inv"]["adsorption_at_unit_activity"]
+            == (parent["rates"][0]["forward_s_inv"])
+        )
+        ratio = reference["conditional_product_ratio"]
+        assert ratio["values"] == {"COout": 0.5, "right_out": 0.5}
+        from scipy.constants import Boltzmann, elementary_charge
+
+        expected = (0.25 / (Boltzmann * 300 / elementary_charge)) ** 2 * 0.0001
+        assert ratio["covariance"][0] == pytest.approx([expected, -expected])
+        for replica in reference["replicas"]:
+            assert (
+                replica["final_count"]
+                + replica["final_occupied_sites"]
+                + sum(replica["product_counts"].values())
+            ) == 2
+            assert replica["inventory_audit"]["balance_residual_count"] == 0
+        assert any(replica["final_count"] == 0 for replica in reference["replicas"])
+        assert reference["omitted_exchange_evidence"]["paired_activity_status"] == "not_available"
+        trace = reference["replicas"][0]["inventory_trace"]
+        recorded_events = reference["replicas"][0]["spatial_events"]
+        assert [event["index"] for event in recorded_events] == list(range(len(recorded_events)))
+        assert all(
+            left["time_s"] < right["time_s"] and left["after_count"] == right["before_count"]
+            for left, right in pairwise(recorded_events)
+        )
+        audited = call_mcp_tool(
+            second, call, {"task": scope | {"snapshot_page": {"inventory_audit": trace}}}, 43
+        )
+        assert audited == reference["replicas"][0]["inventory_audit"]
+        stripped = deepcopy(args)
+        stripped["snapshot_page"]["inspect"]["finite_film"]["trace_seeds"] = []
+        small = call_mcp_tool(second, call, {"task": stripped}, 44)["finite_film"]
+        assert "inventory_trace" not in small["replicas"][0]
+        assert small["product_selectivity"] == reference["product_selectivity"]
+        from json import dumps
+
+        compact_bytes = len(dumps(small).encode())
+        traced_bytes = len(dumps(reference).encode())
+        print(f"finite film reference compact={compact_bytes} bytes traced={traced_bytes} bytes")
+        assert compact_bytes < traced_bytes
+        inspect["max_omitted_exchange_probability"] = 0.0
+        denied = call_mcp_tool(second, call, {"task": args}, 45)
+        assert denied["caveats"] == ["finite_film_bulk_exchange_probability_exceeds_tolerance"]
+        inspect["max_omitted_exchange_probability"] = 0.001
+        inspect["require_paired_bulk_activity"] = True
+        missing = call_mcp_tool(second, call, {"task": args}, 50)
+        assert missing["caveats"] == ["finite_film_requires_paired_bulk_activity_evidence"]
+        del inspect["require_paired_bulk_activity"]
+        inspect["product_barrier_covariance"]["covariance_ev2"][0][1] *= 100
+        denied = call_mcp_tool(second, call, {"task": args}, 46)
+        assert denied["caveats"] == ["finite_film_product_barrier_covariance_must_be_symmetric_psd"]
+        inspect["product_barrier_covariance"]["covariance_ev2"][0][1] = 0.00005
+        assert call_mcp_tool(second, call, {"task": args}, 47)["finite_film"] == reference
+
+        reversible = deepcopy(net)
+        del reversible["md_analysis"], reversible["local_activity"]
+        for key in ("NH3", "COout", "right_out"):
+            del reversible["species"][key]
+        reversible["species"]["CO"]["activity"] = 0.0
+        reversible["steps"] = reversible["steps"][:1]
+        reversible["time_s"] = 0.4
+        one = call_mcp_tool(
+            second, call, {"task": scope | dict(items=[task("mean", reversible)])}, 48
+        )
+        assert one["status"] == "ok", one
+        args["since_token"] = one["snapshot_token"]
+        del inspect["product_barrier_covariance"]
+        inspect.update(product_steps=[], site_count=1, seeds=list(range(64)))
+        endpoint = call_mcp_tool(second, call, {"task": args}, 49)
+        assert endpoint["status"] == "ok", endpoint
+        model = endpoint["finite_film"]
+        rates = model["rates_per_assignment_s_inv"]
+        forward, reverse = rates["adsorption_at_unit_activity"], rates["desorption"]
+        from math import expm1
+
+        exact = -expm1(-(forward + reverse) * reversible["time_s"]) * forward / (forward + reverse)
+        assert model["reversible_exact_endpoint"]["expected_occupied_sites"] == pytest.approx(exact)
+        sampled = np.mean([row["final_occupied_sites"] for row in model["replicas"]])
+        assert sampled == pytest.approx(exact, abs=0.15)
+
+        wrong_reference = deepcopy(reversible)
+        for row in [*wrong_reference["species"].values(), *wrong_reference["steps"]]:
+            row["reference_state"] = "fixture-1bar"
+        changed = call_mcp_tool(
+            second, call, {"task": scope | dict(items=[task("mean", wrong_reference)])}, 51
+        )
+        assert changed["status"] == "ok", changed
+        args["since_token"] = changed["snapshot_token"]
+        assert call_mcp_tool(second, call, {"task": args}, 52)["caveats"] == [
+            "finite_film_requires_fixed_solution_1M_rates"
+        ]
+        args["since_token"] = one["snapshot_token"]
+        assert call_mcp_tool(second, call, {"task": args}, 53)["finite_film"] == model
+
+
 def _spatial_task(predictor, frame):
     rates = [
         ("tsC", "*", "C*"),
@@ -1799,6 +1957,7 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         ([0, 2, 3, 5, 6, 7], [0, 1, 0, 1, 1, 0], [1, 0, 1, 1, 0, 1]),
     )
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
     process = start_mcp_server("compute")
     try:
         initialize_mcp(process)
@@ -1979,6 +2138,39 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         dropped = mapped.sum(0) - mapped
         fractions = dropped[:, 0] / dropped.sum(1)
         assert error["selectivity_covariance"][0][0] == pytest.approx(2 * fractions.var())
+        finite = _reduced_film_fixture(deepcopy(network))
+        finite["local_activity"]["retain_paired_replays"] = True
+        finite_args = kinetics_case("finite-film-reference")
+        finite_read = finite_args["snapshot_page"]["inspect"]["finite_film"]
+        finite_read["require_paired_bulk_activity"] = True
+        scope = {k: v for k, v in finite_args.items() if k not in {"since_token", "snapshot_page"}}
+        batch = call_mcp_tool(
+            process, call, {"task": scope | dict(items=[task("mean", finite)])}, 25
+        )
+        assert batch["status"] == "ok", batch
+        finite_args["since_token"] = batch["snapshot_token"]
+        with _bridge_process() as reader:
+            finite_result = call_mcp_tool(reader, call, {"task": finite_args}, 26)
+            assert finite_result["status"] == "ok", finite_result.get("caveats")
+            envelope = finite_result["finite_film"]["omitted_exchange_evidence"]
+            from math import expm1
+
+            expected_bounds = [
+                -expm1(-1e-6 * (2 * activity + 2) * finite["time_s"])
+                for activity in dropped[:, 0] / 2
+            ]
+            assert envelope["paired_activity_envelope"] == pytest.approx(
+                [min(expected_bounds), max(expected_bounds)]
+            )
+            assert envelope["checked_upper_bound"] == pytest.approx(max(expected_bounds))
+            assert envelope["omitted_seeds"] == [[1, 2], [3], [4]]
+            finite_read["max_omitted_exchange_probability"] = (
+                envelope["checked_upper_bound"] + envelope["point_upper_bound"]
+            ) / 2
+            rejected = call_mcp_tool(reader, call, {"task": finite_args}, 27)
+            assert rejected["caveats"] == [
+                "finite_film_bulk_exchange_probability_exceeds_tolerance"
+            ]
         cfg["replica_groups"] = [[1, 2], [2], [4]]
         assert call_mcp_tool(process, call, task_request, 8)["caveats"] == [
             "replica_groups_must_partition_seeds"
@@ -2559,6 +2751,7 @@ def _check_film_spatial_chain(process, call, options, fixed):
     result = passed["details"]["spatial"]["required_followups"][0]
     comparison = result["mean_field_comparison"]
     assert comparison["film_replay"]["coupled_to_spatial_events"] is False
+    assert comparison["film_replay"]["approximation"]["spatial_feedback_error_bound"] is None
     assert comparison["film_replay"]["spatial_inventory"] == dict(
         status="unknown",
         reason="spatial_events_do_not_update_prescribed_film",

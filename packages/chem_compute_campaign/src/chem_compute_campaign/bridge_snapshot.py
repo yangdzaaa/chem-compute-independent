@@ -58,7 +58,7 @@ class Snapshot:
         if not all(isinstance(v, str) and v.strip() for v in refs):
             raise ValueError("project_source_and_batch_required")
         project = Path(os.environ.get("CHEM_COMPUTE_PROJECT_ROOT") or Path.cwd()).resolve()
-        self.scope = ["bridge.v23", uid, str(project), *refs, task.get("system_ref")]
+        self.scope = ["bridge.v24", uid, str(project), *refs, task.get("system_ref")]
         self.scope_digest = _digest(_encode(self.scope))
         self.previous = None
         self.unavailable_ids = set()
@@ -316,6 +316,14 @@ class Snapshot:
             if set(page) != {"inventory_audit"} or detail_ids or token is not None:
                 raise ValueError("inventory_audit_requires_standalone_projection")
             return audit_inventory_trace(page["inventory_audit"])
+        if page == {"finite_film_schema": True} and page["finite_film_schema"] is True:
+            from .bridge_finite_film import FiniteFilm
+
+            if detail_ids or token is not None:
+                raise ValueError("finite_film_schema_requires_standalone_projection")
+            return dict(
+                status="ok", schema=FiniteFilm.model_json_schema(), can_promote_to_success=False
+            )
         if self.manifest is None:
             raise ValueError("snapshot_page_requires_available_baseline")
         if isinstance(page, dict) and "inspect" in page:
@@ -453,10 +461,11 @@ class Snapshot:
         )
 
     def _inspect(self, token, request):
+        projections = {"md_elapsed", "local_exposure", "finite_film"}
         if (
             not isinstance(request, dict)
-            or request.keys() - {"task_id", "input", "md_elapsed", "local_exposure"}
-            or {"md_elapsed", "local_exposure"} <= request.keys()
+            or request.keys() - ({"task_id", "input"} | projections)
+            or len(request.keys() & projections) > 1
             or not isinstance(request.get("task_id"), str)
             or request["task_id"] not in self.manifest["task_ids"]
             or type(request.get("input", False)) is not bool
@@ -501,6 +510,15 @@ class Snapshot:
             from .joint_exposure import inspect_exposure
 
             reply["local_exposure"] = inspect_exposure(result, request["local_exposure"])
+        if "finite_film" in request:
+            from .bridge_finite_film import solve_finite_film
+
+            if response["status"] != "ok":
+                raise ValueError("finite_film_requires_completed_MKM_prediction")
+            reply["finite_film"] = solve_finite_film(
+                result, request["finite_film"], f"snapshot:{token}:{key}"
+            )
+            reply["solver_invocations"] = 1
         return reply
 
     @staticmethod
