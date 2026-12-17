@@ -428,6 +428,7 @@ def analyze_frames(
             t if tick else None,
             joint=result.get("joint_blocks"),
             contact=(contact, joint_contact_nm) if contact is not None else None,
+            frame_times=t,
         )
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
@@ -673,6 +674,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     from chem_compute_md.trajectory_stream import _identity, blocks
 
+    if "time_dependent" in options.get("charge_profile", {}) and (
+        options.get("detail") == "density" or replicas or "aimd" in options
+    ):
+        raise ValueError(
+            "Time-dependent charge requires separate full classical analysis for each replica"
+        )
     if options.get("detail", "full") != "density" and options.pop("stream_joint_residence", False):
         raise ValueError("stream_joint_residence requires density detail")
     if options.get("detail", "full") != "density" and "charge_segment_page" in options:

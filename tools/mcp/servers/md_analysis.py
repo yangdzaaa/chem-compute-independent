@@ -30,6 +30,11 @@ def tools() -> list[ToolSpec]:
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
+    transport_signal = {"type": "array", "items": samples}
+    current_contributors = {
+        "type": "object", "minProperties": 2, "maxProperties": 32,
+        "additionalProperties": transport_signal,
+    }
     limits={**edges,"minItems":3,"maxItems":3,"description":"Mean minimum, mean maximum, max absolute half-window drift"}
     cv_pair = {**edges, "maxItems": 2}
     paired_samples = {"type": "array", "items": cv_pair, "minItems": 1, "maxItems": 100000}
@@ -169,6 +174,10 @@ def tools() -> list[ToolSpec]:
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
                     "resume_state":{"type":"object","description":"Density only. Pass the prior state with the ordered paths, either unpacked or as the prior packed receipt."},
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
+                    "resume_response": {
+                        "enum": ["full", "delta"],
+                        "description": "Density only. Return changed per-replica states and removed seeds against the supplied resume_state. Single-run state is omitted only when unchanged.",
+                    },
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "surface_motion": {"type": "boolean", "description": "Track the selected reference plane's periodic fractional height and candidate nonaffine normal displacement; requires stride=1."},
@@ -190,6 +199,11 @@ def tools() -> list[ToolSpec]:
                     },
                     "charge_profile": object_schema(
                         {"charges_e": samples, "source_ref": {"type": "string", "minLength": 1},
+                         "time_dependent": object_schema({
+                             "atom_indices": indices,
+                             "time_ps": samples,
+                             "charges_e": {"type": "array", "minItems": 2, "items": samples},
+                         }, required=["atom_indices", "time_ps", "charges_e"]),
                          "electrode_atoms": indices | {"description": "The electrode atom indices for slab charge compensation. Use the same topology order as charges_e."}},
                         required=["charges_e", "source_ref"],
                     ),
@@ -316,9 +330,12 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_python_probe",
-            description="Probe numpy/pandas and optional MDAnalysis/MDTraj imports.",
+            description="Probe MD analysis imports. Optionally inspect local MD executables and parameterization libraries in the audited runtime.",
             input_schema=object_schema(
-                {"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}}
+                {
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
+                    "probe_backends": {"type": "boolean"},
+                }
             ),
             handler=md_analysis_python_probe,
         ),
@@ -416,6 +433,8 @@ def tools() -> list[ToolSpec]:
                         "lambda": {"type": "number"},
                         "time_ps": samples,
                         "dudlambda_kj_mol": samples,
+                        "time_range_ps": {**samples, "minItems": 2, "maxItems": 2},
+                        "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
                     }, required=["lambda", "time_ps", "dudlambda_kj_mol"]),
                 },
                 "blocks": {"type":"integer","minimum":2,"maximum":64},
@@ -449,37 +468,56 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_transport_properties",
-            description="Analyze uniformly sampled, fixed-volume shear stress (bar) or total charge current (e nm/ps). Return descriptive Green-Kubo integrals or multi-origin Einstein-Helfand slopes.",
+            description="Analyze fixed-volume shear stress (bar) or total charge current (e nm/ps). Green-Kubo requires uniform sampling; Einstein-Helfand also accepts explicit physical lags.",
             input_schema=object_schema({
                 "method": {"enum":["green_kubo","einstein_helfand"]},
                 "property": {"enum":["viscosity","conductivity"]},
                 "time_ps": samples,
-                "observable": {"type":"array","items":{"type":"array","items":{"type":"number"}}},
-                "flux": {"type":"array","items":{"type":"array","items":{"type":"number"}}},
+                "observable": transport_signal,
+                "flux": transport_signal,
+                "replicas": {
+                    "type": "array", "minItems": 2, "maxItems": 16,
+                    "items": object_schema({
+                        "id": {"type": "string", "minLength": 1, "maxLength": 96},
+                        "time_ps": samples,
+                        "observable": transport_signal,
+                        "flux": transport_signal,
+                        "volume_nm3": {"type": "number", "exclusiveMinimum": 0},
+                        "current_contributors": current_contributors,
+                    }, required=["id", "time_ps"]) | {
+                        "oneOf": [{"required": ["observable"]}, {"required": ["flux"]}],
+                    },
+                },
                 "observable_unit": {"enum":["bar","e_nm_ps"]},
                 "flux_unit": {"enum":["bar","e_nm_ps"]},
                 "temperature_k": {"type":"number","exclusiveMinimum":0},
                 "volume_nm3": {"type":"number","exclusiveMinimum":0},
                 "max_lag": {"type":"integer","minimum":1},
+                "gk_stream_state": {
+                    "type": "object",
+                    "description": "Green-Kubo single-trajectory stream. Pass {} initially, then the returned state with only adjacent new rows or one identical boundary row.",
+                },
+                "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
+                "lags_ps": {**samples, "minItems": 3, "maxItems": 512},
+                "curve_page": object_schema({
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 0, "maximum": 2048},
+                }),
                 "blocks": {"type":"integer","minimum":2,"maximum":64},
                 "variable_volume": {"type": "boolean"},
                 "plateau_window_ps": {
                     **samples, "minItems": 2, "maxItems": 2,
                 },
-                "current_contributors": {
-                    "type": "object", "minProperties": 2, "maxProperties": 32,
-                    "additionalProperties": {
-                        "type": "array", "items": {
-                            "type": "array", "items": {"type": "number"},
-                        },
-                    },
-                },
+                "plateau_tolerance": {"type": "number", "exclusiveMinimum": 0},
+                "current_contributors": current_contributors,
                 "fit_start_ps": {"type":"number","minimum":0},
                 "fit_end_ps": {"type":"number","exclusiveMinimum":0},
                 **refs,
-            }, required=["method","property","time_ps","temperature_k"]) | {"oneOf": [
-                {"properties":{"method":{"const":"green_kubo"}}, "required":["observable","observable_unit","volume_nm3"]},
-                {"properties":{"method":{"const":"einstein_helfand"}}, "required":["flux","flux_unit","fit_start_ps","fit_end_ps"]},
+            }, required=["method","property","temperature_k"]) | {"oneOf": [
+                {"properties":{"method":{"const":"green_kubo"}}, "required":["observable_unit"],
+                 "oneOf": [{"required": ["observable", "time_ps", "volume_nm3"]}, {"required": ["replicas"]}]},
+                {"properties":{"method":{"const":"einstein_helfand"}}, "required":["flux_unit","fit_start_ps","fit_end_ps"],
+                 "oneOf": [{"required": ["flux", "time_ps"]}, {"required": ["replicas"]}]},
             ]},
             handler=md_analysis_transport_properties,
         ),
@@ -610,6 +648,13 @@ def md_analysis_bias(arguments: JsonDict) -> JsonDict:
     return md_boundary_payload({"status": "ok", "readiness": readiness, **result})
 
 
+def _resume_state_changed(prior, updated):
+    digest = updated.get("state_sha256")
+    if digest is not None and isinstance(prior, dict):
+        return digest != prior.get("state_sha256")
+    return updated != prior
+
+
 def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["blockers"]:
@@ -619,7 +664,10 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     options={k: v for k, v in arguments.items() if not k.endswith("_ref")}
     response=options.pop("response_detail","auto")
     encoding = options.pop("resume_encoding", "json")
+    resume_response = options.pop("resume_response", "full")
     state = options.get("resume_state") or {}
+    if resume_response == "delta" and options.get("detail") != "density":
+        raise ValueError("resume_response=delta requires density detail")
     if encoding != "json" or "encoding" in state:
         from chem_compute_md.trajectory_state import ENCODING, pack_state, unpack_state
 
@@ -628,6 +676,25 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         if "encoding" in state:
             options["resume_state"] = unpack_state(state)
     result = analyze_segments(**options)
+    if resume_response == "delta" and "resume_state" in result:
+        prior = options.get("resume_state") or {}
+        updated = result.pop("resume_state")
+        if options.get("replicas") and prior:
+            rebuilt = {
+                str(run["seed"]) for run in result["replicas"] if run.get("rebuilt_corrupt_state")
+            }
+            upsert = {
+                key: value for key, value in updated.items()
+                if key in rebuilt or _resume_state_changed(prior.get(key), value)
+            }
+            result["resume_state_delta"] = {
+                "upsert": upsert if encoding == "json" or not upsert else pack_state(upsert),
+                "removed_seeds": sorted(prior.keys() - updated.keys()),
+            }
+        elif not result.get("rebuilt_corrupt_state") and not _resume_state_changed(prior, updated):
+            result["resume_state_reused"] = True
+        else:
+            result["resume_state"] = updated
     if encoding != "json" and "resume_state" in result:
         result["resume_state"] = pack_state(result["resume_state"])
     replica_extract = {row["seed"]: row["extract"] for row in options.get("replicas", []) if "extract" in row}
@@ -691,27 +758,73 @@ def md_analysis_profile(_arguments: JsonDict) -> JsonDict:
 
 def md_analysis_python_probe(arguments: JsonDict) -> JsonDict:
     code = """
-import importlib, json
+import contextlib, importlib, importlib.metadata, json, shutil, sys
+
+def probe(name, distribution=None):
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            module = importlib.import_module(name)
+        try:
+            version = importlib.metadata.version(distribution or name)
+        except importlib.metadata.PackageNotFoundError:
+            version = getattr(module, "__version__", "unknown")
+        return {"available": True, "version": version}
+    except Exception as exc:
+        return {"available": False, "error": type(exc).__name__ + ": " + str(exc)[:512]}
+
 mods = {}
 for name in ["numpy", "pandas", "MDAnalysis", "mdtraj"]:
-    try:
-        mod = importlib.import_module(name)
-        mods[name] = {"available": True, "version": getattr(mod, "__version__", "unknown")}
-    except Exception as exc:
-        mods[name] = {"available": False, "error": type(exc).__name__ + ": " + str(exc)}
-print(json.dumps(mods, ensure_ascii=False))
+    mods[name] = probe(name)
+
+engines = {}
+if "--backends" in sys.argv:
+    for name, distribution in {
+        "pymbar": "pymbar", "alchemlyb": "alchemlyb", "openff.toolkit": "openff-toolkit",
+        "parmed": "ParmEd", "openmm": "openmm",
+    }.items():
+        mods[name] = probe(name, distribution)
+    for name, candidates in {
+        "gromacs": ["gmx", "gmx_mpi"], "lammps": ["lmp", "lmp_mpi", "lammps"],
+        "plumed": ["plumed"], "ambertools": ["antechamber", "tleap", "parmchk2"],
+        "packmol": ["packmol"],
+    }.items():
+        paths = {candidate: shutil.which(candidate) for candidate in candidates}
+        if name == "packmol" and paths["packmol"] is None:
+            from pathlib import Path
+            import os
+            try:
+                binary = Path(importlib.metadata.distribution("packmol").locate_file(
+                    "packmol/binaries/packmol"
+                ))
+                if binary.is_file() and os.access(binary, os.X_OK):
+                    paths["packmol"] = str(binary)
+            except importlib.metadata.PackageNotFoundError:
+                pass
+        engines[name] = {
+            "status": "found" if all(paths.values()) or (name != "ambertools" and any(paths.values()))
+                      else ("partial" if any(paths.values()) else "not_found"),
+            "paths": paths, "executed": False,
+        }
+print(json.dumps({"libraries": mods, "executables": engines} if engines else mods,
+                 ensure_ascii=False))
 """
+    extended = arguments.get("probe_backends", False)
     result = run_process(
-        command=[MAIN_PYTHON, "-c", code],
+        command=[MAIN_PYTHON, "-c", code, *(["--backends"] if extended else [])],
         workdir=tempfile.gettempdir(),
         timeout_seconds=int(arguments.get("timeout_seconds") or 60),
         tool_id="md-analysis-python-probe",
         env_id="main-python",
         side_effect_level="P1_local_process",
-        qualification_boundary="MD analysis import probe only",
+        qualification_boundary="MD library import and optional executable discovery",
     )
     if result["status"] == "completed":
-        result["libraries"] = json.loads(result["stdout"])
+        report = json.loads(result["stdout"])
+        if extended:
+            result["libraries"] = report["libraries"]
+            result["executables"] = report["executables"]
+        else:
+            result["libraries"] = report
     return md_boundary_payload(result, evidence_ceiling="developer_tool_md_import_probe_only")
 
 
@@ -867,10 +980,12 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["status"] != "PASS":
         return md_analysis_blocked_payload(readiness)
-    from chem_compute_md.transport_properties import einstein_helfand, green_kubo
+    from chem_compute_md.transport_properties import analyze_transport
     options = {key: value for key, value in arguments.items() if not key.endswith("_ref")}
+    if "gk_stream_state" in options:
+        options["sampling_ref"] = arguments.get("sampling_ref")
     method = options.pop("method")
-    result = green_kubo(options) if method == "green_kubo" else einstein_helfand(options)
+    result = analyze_transport(method, options)
     return md_boundary_payload({"status":"ok", "readiness":readiness, **result})
 
 

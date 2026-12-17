@@ -507,6 +507,41 @@ def test_router(tmp_path):
             assert separately["charge_profile"]["elapsed"]["compensation"][
                 "compensation_fraction"
             ] == pytest.approx(charge["compensation_fraction"])
+            varying = skill_example(
+                "chem-md-real-compute-runbook",
+                "md_analysis_interface",
+                case="time_dependent_electrode_charge",
+            )
+            varying.update(paths=dwell_paths[:1], topology=single["topology"])
+            varying_spec = varying["charge_profile"]
+            trace = varying_spec["time_dependent"]
+            invalid = varying | dict(
+                charge_profile=varying_spec
+                | dict(time_dependent=trace | dict(time_ps=[0, 1, 2, 3, 4.25, 7.5]))
+            )
+            await stream(invalid, expected="error")
+            await stream(varying | dict(detail="density"), expected="error")
+            per_frame = (await stream(varying))["charge_profile"]
+            elapsed = per_frame["elapsed"]
+            expected = np.average(np.arange(1, 6) / [4, 8, 4, 8, 4], weights=[1, 1, 1, 1, 3.5])
+            assert elapsed["compensation"]["electrode_e_nm2"] == pytest.approx(expected)
+            assert elapsed["density_e_nm3"] == pytest.approx([0.2])
+            assert per_frame["time_dependent_charge"]["net_cell_charge_range_e"] == [0, 0]
+            assert per_frame["cell_neutral"] is True
+            offset = [[0.2, 0], [-0.2, 0], *[[0, 0]] * 4]
+            nonneutral_request = varying | dict(
+                charge_profile=varying_spec
+                | dict(
+                    time_dependent=trace
+                    | dict(charges_e=(np.asarray(trace["charges_e"]) + offset).tolist())
+                )
+            )
+            nonneutral = (await stream(nonneutral_request))["charge_profile"]
+            assert nonneutral["net_cell_charge_e"] == pytest.approx(0)
+            assert nonneutral["cell_neutral"] is False
+            assert nonneutral["time_dependent_charge"][
+                "max_abs_net_cell_charge_e"
+            ] == pytest.approx(0.2)
             assert all(
                 row["charge_compensation"]["status"] == "descriptive"
                 for row in full["joint_blocks"]["elapsed"]["blocks"]
@@ -1600,6 +1635,12 @@ def test_router(tmp_path):
                 assert streamed["ensemble"]["C"][key] == pytest.approx(expected, rel=1e-12)
             unchanged = await stream(streamed_timing | dict(resume_state=streamed["resume_state"]))
             assert [replica["new_frames"] for replica in unchanged["replicas"]] == [0, 0]
+            delta = await stream(
+                streamed_timing
+                | dict(resume_state=unchanged["resume_state"], resume_response="delta")
+            )
+            assert delta["resume_state_delta"] == {"upsert": {}, "removed_seeds": []}
+            assert "resume_state" not in delta
             for run in layered["replicas"]:
                 assert run["shell"]["representative"]["atom_indices"] == [0, 1, 2]
             partial = await stream(
@@ -1636,6 +1677,36 @@ def test_router(tmp_path):
             assert resumed["replicas"][0]["new_frames"] == 1
             assert resumed["replicas"][1]["new_frames"] == 0
             assert resumed["ensemble"] == response.structuredContent["result"]["ensemble"]
+            resume_args = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="replica_state_delta"
+            )
+            resume_args.update(paths=paths[:2], topology=str(top), replicas=density["replicas"])
+            initial_delta = await stream(resume_args | dict(paths=paths[:1]))
+            previous_state = initial_delta["resume_state"]
+            append = await stream(resume_args | dict(resume_state=previous_state))
+            changes = append["resume_state_delta"]
+            assert set(changes["upsert"]) == {"23"}
+            assert changes["removed_seeds"] == []
+            merged = previous_state | changes["upsert"]
+            whole = await stream(resume_args | dict(resume_response="full"))
+            assert merged == whole["resume_state"]
+            assert append["ensemble"] == whole["ensemble"]
+            assert len(json.dumps(changes)) < len(json.dumps(whole["resume_state"]))
+            from chem_compute_md.trajectory_state import unpack_state
+
+            packed_append = await stream(
+                resume_args | dict(resume_state=previous_state, resume_encoding="gzip_base64")
+            )
+            assert unpack_state(packed_append["resume_state_delta"]["upsert"]) == changes["upsert"]
+            corrupted = json.loads(json.dumps(merged))
+            corrupted["23"]["mean"][0][0] += 1
+            corrupted["99"] = corrupted["34"]
+            repaired = await stream(resume_args | dict(resume_state=corrupted))
+            repair = repaired["resume_state_delta"]
+            assert repair["removed_seeds"] == ["99"]
+            assert repair["upsert"] == {"23": whole["resume_state"]["23"]}
+            assert repaired["replicas"][0]["rebuilt_corrupt_state"] is True
+            assert repaired["replicas"][1]["recovery"]["decoded_frames"] == 0
             single = {k: v for k, v in density.items() if k != "replicas"}
             online = await stream(
                 single

@@ -35,6 +35,16 @@ def _fep_reverse(reverse, beta):
     return -_fep_forward(reverse, beta)
 
 
+def _exponential_weight_diagnostics(work, beta):
+    log_weights = -beta * (work - np.min(work))
+    normalization = logsumexp(log_weights)
+    ess = float(np.exp(2 * normalization - logsumexp(2 * log_weights)))
+    return dict(
+        weight_effective_sample_count=min(ess, len(work)),
+        max_normalized_weight=float(np.exp(-normalization)),
+    )
+
+
 def _bar(forward, reverse, beta):
     # PyMBAR 4 other_estimators.bar_zero uses M=ln(N_F/N_R).
     shift = math.log(len(forward) / len(reverse))
@@ -52,13 +62,21 @@ def _bar(forward, reverse, beta):
             "BAR equation has no finite bracket, indicating insufficient bidirectional overlap"
         )
     delta = float(brentq(equation, lo, hi, xtol=1e-12, rtol=1e-12))
-    overlap = min(
-        float(np.mean(expit(-beta * (forward - delta) - shift))),
-        float(np.mean(expit(-beta * (reverse + delta) + shift))),
-    )
-    if overlap < 1e-6:
+    logits = [
+        -beta * (forward - delta) - shift,
+        -beta * (reverse + delta) + shift,
+    ]
+    forward_acceptance, reverse_acceptance = (float(np.mean(expit(x))) for x in logits)
+    if min(forward_acceptance, reverse_acceptance) < 1e-6:
         raise ValueError("BAR bidirectional work distributions have insufficient overlap")
-    return delta
+    # Two-state MBAR overlap scalar. The logits use opposite orientations in the two ensembles.
+    mixing = math.fsum(float(np.sum(expit(x) * expit(-x))) for x in logits)
+    overlap = min(1.0, mixing * (1 / len(forward) + 1 / len(reverse)))
+    return delta, dict(
+        two_state_overlap=overlap,
+        forward_acceptance=forward_acceptance,
+        reverse_acceptance=reverse_acceptance,
+    )
 
 
 def _estimate(forward, reverse, beta, method):
@@ -67,7 +85,7 @@ def _estimate(forward, reverse, beta, method):
     if method == "fep_reverse":
         return _fep_reverse(reverse, beta)
     if method == "bar":
-        return _bar(forward, reverse, beta)
+        return _bar(forward, reverse, beta)[0]
     raise ValueError("method must be fep_forward, fep_reverse or bar")
 
 
@@ -125,12 +143,37 @@ def _ti_window(window, blocks):
         raise ValueError("TI window time_ps must strictly increase and match the derivative rows")
     if blocks is not None and (type(blocks) is not int or not 2 <= blocks <= 64):
         raise ValueError("TI blocks must be between 2 and 64")
+    time_range = window.get("time_range_ps")
+    if time_range is not None:
+        start, stop = time_range
+        if not time[0] <= start < stop <= time[-1]:
+            raise ValueError("TI time_range_ps must lie within the recorded window")
+        selection = (time > start) & (time < stop)
+        boundaries = np.interp([start, stop], time, derivatives)
+        source_start = max(0, np.searchsorted(time, start, side="right") - 1)
+        source_stop = min(len(time) - 1, np.searchsorted(time, stop))
+        source_gaps = np.diff(time[source_start : source_stop + 1])
+        recorded = time[(time >= start) & (time <= stop)]
+        derivatives = np.r_[boundaries[0], derivatives[selection], boundaries[1]]
+        time = np.r_[start, time[selection], stop]
+    else:
+        source_gaps = np.diff(time)
+        recorded = time
+    if len(recorded) < 2:
+        raise ValueError("TI time_range_ps must contain at least two recorded samples")
+    largest_gap = float(max(source_gaps))
+    if "max_sample_gap_ps" in window:
+        limit = window["max_sample_gap_ps"]
+        if not math.isfinite(limit) or limit <= 0 or largest_gap > limit * (1 + 1e-10):
+            raise ValueError("TI window exceeds max_sample_gap_ps or its limit is invalid")
+    bounds = time[[0, -1]].tolist()
+    recorded = recorded - time[0]
     time = time - time[0]
     integral = cumulative_trapezoid(derivatives, time, initial=0)
     count = blocks or 1
     edges = np.linspace(0, time[-1], count + 1)
-    owned_samples = np.diff(np.searchsorted(time, edges, side="left"))
-    owned_samples[-1] += 1
+    owned_samples = np.diff(np.searchsorted(recorded, edges, side="left"))
+    owned_samples[-1] += np.count_nonzero(recorded == edges[-1])
     if blocks is not None and np.any(owned_samples < 2):
         raise ValueError("Each TI time block requires at least two recorded samples")
     # Evaluate the integral of the piecewise-linear signal at exact block boundaries.
@@ -142,7 +185,9 @@ def _ti_window(window, blocks):
     return dict(
         mean_kj_mol=float(integral[-1] / time[-1]),
         duration_ps=float(time[-1]),
-        sample_count=len(time),
+        sample_count=len(recorded),
+        time_range_ps=bounds,
+        largest_sample_gap_ps=largest_gap,
         block_means_kj_mol=block_means.tolist() if blocks else None,
         sem_kj_mol=float(block_means.std(ddof=1) / math.sqrt(blocks)) if blocks else None,
     )
@@ -261,7 +306,11 @@ def estimate(spec):
         if reverse is not None:
             indices, sampling["reverse"] = _decorrelated_indices(reverse, 0)
             reverse = reverse[indices]
-    delta = _estimate(forward, reverse, beta, method)
+    bar_diagnostics = None
+    if method == "bar":
+        delta, bar_diagnostics = _bar(forward, reverse, beta)
+    else:
+        delta = _estimate(forward, reverse, beta, method)
     result = dict(
         method=method,
         delta_kj_mol=delta,
@@ -283,12 +332,24 @@ def estimate(spec):
     )
     if sampling:
         result["sampling"] = sampling
+    result["work_weight_diagnostics"] = {
+        label: _exponential_weight_diagnostics(work, beta)
+        for label, work in (("forward", forward), ("reverse", reverse))
+        if work is not None
+    }
     if reverse is not None and forward is not None:
-        result["fep_crosscheck_kj_mol"] = dict(
-            forward=_fep_forward(forward, beta),
-            reverse=_fep_reverse(reverse, beta),
-            bar=delta if method == "bar" else _bar(forward, reverse, beta),
-        )
+        crosscheck = dict(forward=_fep_forward(forward, beta), reverse=_fep_reverse(reverse, beta))
+        if method == "bar":
+            crosscheck["bar"] = delta
+        else:
+            try:
+                crosscheck["bar"], bar_diagnostics = _bar(forward, reverse, beta)
+            except ValueError as exc:
+                crosscheck["bar"] = None
+                result["bar_crosscheck_diagnostic"] = str(exc)
+        result["fep_crosscheck_kj_mol"] = crosscheck
+    if bar_diagnostics is not None:
+        result["bar_overlap"] = bar_diagnostics
     return result
 
 
@@ -317,12 +378,12 @@ def mbar_delta(spec):
         or counts.ndim != 1
         or len(counts) < 2
         or counts.dtype.kind not in "iu"
-        or reduced.shape[0] <= len(counts)
+        or reduced.shape[0] < len(counts)
         or np.any(counts <= 0)
         or not np.isfinite(reduced).all()
     ):
         raise ValueError(
-            "reduced_potentials must include K sampled rows and at least one unsampled target row"
+            "reduced_potentials must include K sampled rows before any unsampled target rows"
         )
     if reduced.shape[1] != counts.sum():
         raise ValueError("sample_counts do not match the reduced potential columns")

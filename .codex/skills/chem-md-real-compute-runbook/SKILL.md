@@ -34,6 +34,13 @@ When the submit route supports a background monitor, the Agent selects its notif
 Use default `assist` mode for project work. Neither `assist` nor `reproducible` requires the full research approval chain merely to prepare, execute, collect, or analyze an ordinary task. Do not request research decision packages, task-center admission, state-center snapshots, or signed scientific reviews for those operations.
 
 - Discover current `md-engine` and `md-analysis` schemas through `chem_compute_list_tools`.
+
+用 `md_analysis_python_probe` 检查本机 Python 分析和参数化库，以及 GROMACS、LAMMPS、PLUMED、AmberTools 和 Packmol 的可执行文件。对 AmberTools，`partial` 表示所需程序只找到一部分。查询仅验证库导入及程序路径，原生算例仍需单独执行。工具找不到时用登记环境核对路径，随后重新探测。
+
+```json mcp=md_analysis_python_probe case=classical_backends
+{"probe_backends": true, "timeout_seconds": 30}
+```
+
 - Apply the user's latest resource/action authorization, including explicit changes to an earlier scope. Update the MCP record with a new `authorization_create_project_lease` ID, keep the old execution record, and explicitly pass its returned `lease_path` as `project_lease_path`; do not let an obsolete ticket override the user or request the same permission again. Keep unchanged constraints and actual backend limits; an agent-selected default is not a permanent user cap.
 - Call `md_engine_gromacs_run(operation="submit", execute=true)` for an authorized TPR or structured `pipeline`. A pipeline requires staged GRO/TOP basenames, four MDP texts, independent seeds and `expected_input_identity` SHA-256 values for all staged inputs. The scheduler script verifies inputs, runs `grompp` on the compute node and reports each seed's exit code. Use a new `deffnm` for a deliberate continuation after reconciling the previous launch. A seed mapped to `complete` must pass the saved stage and trajectory hash checks. Use `operation="collect"` with the pipeline and launch name to collect the per-seed results and artifact hashes.
 - The runner also accepts AMBER `INPCRD/RST7 + PRMTOP/PARM7` pairs. Supply matching files from the same preparation. The coordinate format has no atom names, so `atom_mapping` records positional correspondence and the particle count check. Preview reports the periodic box, residue and system charges, constraints and content hashes. Keep the original parameterization records for the charge method and force-field version. Use GRO/TOP for Packmol region and molecule-order checks. [OpenMM AMBER application guide](https://docs.openmm.org/latest/userguide/application/02_running_sims.html) [ParmEd source](https://github.com/ParmEd/ParmEd)
@@ -154,6 +161,18 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 各副本的生产终点不同时，其他副本在 `replicas[].expected_last_step` 声明各自末步。失败副本可能在 `carried_prior_state_seeds` 中出现，其 `resume_state` 条目仅供修复输入后重试，仍须通过来源核验。仅以 `replicas` 中本次成功处理的记录解释结果。
 
+`resume_response=delta` 的首次调用返回完整状态。续读时在原先保留的种子映射上删除 `resume_state_delta.removed_seeds`，再应用 `upsert`。使用 `resume_encoding=gzip_base64` 时先解包非空的 `upsert`。单副本暖读的 `resume_state_reused=true` 表示直接保留原状态。丢失基准或合并不确定时改用完整回包，必要时从有序原轨重建。
+
+```json mcp=md_analysis_interface case=replica_state_delta
+{
+  "paths": ["run0.xtc", "run1.xtc"], "seed": 23,
+  "replicas": [{"paths": ["run2.trr"], "seed": 34}],
+  "topology": "top.gro", "surface": [0], "carbon": [1], "nitrogen": [2],
+  "edges_nm": [0, 0.5], "discard_ps": 0, "stride": 1, "block_frames": 2,
+  "step_interval": 100, "detail": "density", "resume_response": "delta"
+}
+```
+
 不同副本可在 `replicas[].extract` 指定自己的局部帧索引，空列表表示跳过该副本抽帧。密度快照附带 `seed`、零基拓扑 `atom_indices` 和 `nm_to_angstrom`，`coordinate_mode=as_saved` 指原文件保存的坐标。连续构型交接仍用完整分析并带全套来源和采样证据。续读回执按种子绑定，交换副本回执会拒绝。
 
 增长轨迹的短重启重叠可与可信前段最后八帧的坐标和晶胞摘要核对，声明步长时也核对源步号。从核对完的新段字节位置继续解码，`overlap_fingerprint_frames` 给出摘要核对的重复帧数。重叠超出该范围时回读旧轨迹并记录 `overlap_reread_frames`。时间、坐标、晶胞或已声明步号冲突时，核对来源后重新提交正确的有序路径。文件变更仍按路径身份和增长前缀校验。
@@ -242,6 +261,26 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 `joint_contact_nm` 在相同空间层中按三维最短镜像判断 C/N 接触。用 `contact_time_ps` 除以 `coexposure_time_ps` 得到共同出现时的接触比例，并查看接触条件下的浓度、电荷密度及 C 的配位。分母为各层接触为真的观测期间所有选定 C 的原子时间。分别用两侧分箱解释结果，保留原始条件定义和力场电荷来源。整读提供等时长块和删除一块的标准误，移除任何一块后无暴露时区间留空。密度模式支持续读及时间窗回查，后者见 `elapsed_window.contact`。输入改变后按重建规则复验。
 
 完整分析可在 `joint_contact` 示例追加 `thermo`。逐副本提供与轨迹对齐的 `time_ps`、`temperature_k`、`pressure_bar` 及各自的均值范围与半程漂移上限。选择 `weighting="elapsed_time"` 按真实时间积分，末帧之后没有观测时长。可选 `elapsed_blocks=4` 给出等时长块的标准误及每块覆盖的观测数。检查 `within_limits`、`sufficient_samples` 和块依赖性，短轨上通过人为限值只说明本次轨迹落在该范围。
+
+对恒电位计算留存的逐帧电荷，可在 `charge_profile.time_dependent` 提供原子列与 ps 时间戳。电荷行按去重、裁剪和抽样后的轨迹帧顺序，覆盖 `atom_indices` 的固定电荷。读取 `time_dependent_charge.net_cell_charge_range_e` 核验逐帧中性，零平均电荷可能来自正负残差抵消。以全量模式分别分析每个独立副本。时间错配时修复电荷记录和轨迹对齐再重试。结果可用于层电荷和补偿诊断，恒电位算法是否生效仍需引擎与电位证据。
+
+```json mcp=md_analysis_interface case=time_dependent_electrode_charge
+{
+  "paths": ["dwell-0.trr"],
+  "topology": "sample.gro",
+  "surface": [0], "carbon": [1], "nitrogen": [2],
+  "edges_nm": [0, 0.5], "block_frames": 2, "stride": 1, "discard_ps": 0,
+  "sampling_tick_ps": 0.25, "max_interval_ps": 3.5, "joint_blocks": true,
+  "charge_profile": {
+    "source_ref": "constructed-electrode-charge", "charges_e": [0, 0, 0],
+    "electrode_atoms": [0],
+    "time_dependent": {
+      "atom_indices": [0, 2], "time_ps": [0, 1, 2, 3, 4, 7.5],
+      "charges_e": [[1, -1], [2, -2], [3, -3], [4, -4], [5, -5], [6, -6]]
+    }
+  }
+}
+```
 
 ```json mcp=md_analysis_interface case=joint_contact
 {
@@ -339,7 +378,11 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
-`method=ti` 可对 `lambda` 和 `dudlambda_kj_mol` 均值积分。需要误差估计时，改传包含实际时间和同步导数的 `ti_windows`。每窗按物理时长分块，边界内插后计算时间均值，再传播各窗方差。应提供连续的平衡段并检查采样空档。区间假定窗口彼此独立、块足够长，且不含积分离散误差。时间回退、分块样本不足或只提供窗口均值时，修正窗口输入或去掉 `blocks`。以下非均匀示例的积分为 3 kJ/mol。
+检查 `work_weight_diagnostics` 的权重有效样本量及最大归一化权重，定位被少数功值主导的 FEP。BAR 的 `two_state_overlap` 使用 PyMBAR 两态重叠标量，同向的重复采样仍需单独考虑。单向 FEP 与失败的双向交叉检查可以同时返回。此时使用 `bar_crosscheck_diagnostic` 定位需要补采样的证据。[PyMBAR BAR](https://pymbar.readthedocs.io/en/4.0.3/other_estimators.html)
+
+用 alchemlyb 复核 TI 时，先按实际采样时间分块，再用各独立块均值构造对照。直接归并不等间隔原始点会改变积分权重。BAR 和 MBAR 对照时保持同一温度、状态和采样列顺序。alchemlyb 的 BAR 和 MBAR 也调用 PyMBAR，因此主要核验状态组织、符号与换算。[alchemlyb 估计器](https://alchemlyb.readthedocs.io/en/latest/estimators.html)
+
+`method=ti` 可对 `lambda` 和 `dudlambda_kj_mol` 均值积分。需要误差估计时，改传包含实际时间和同步导数的 `ti_windows`。用每窗的 `time_range_ps` 裁去热化段，用 `max_sample_gap_ps` 拒绝穿越记录空档的积分。每窗按物理时长分块，边界内插后计算时间均值，再传播各窗方差。区间假定窗口彼此独立、块足够长，且不含积分离散误差。时间回退或分块样本不足时，修正窗口输入。只提供窗口均值时省略 `blocks`。以下非均匀示例的积分为 3 kJ/mol。
 
 ```json mcp=md_analysis_free_energy case=ti_timed_windows
 {
@@ -347,13 +390,13 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
   "temperature_k": 300,
   "blocks": 2,
   "ti_windows": [
-    {"lambda": 0, "time_ps": [0, 0.5, 1.5, 3, 4], "dudlambda_kj_mol": [0, 0.5, 1.5, 3, 4]},
+    {"lambda": 0, "time_ps": [-1, 0, 0.5, 1.5, 3, 4], "dudlambda_kj_mol": [20, 0, 0.5, 1.5, 3, 4], "time_range_ps": [0, 4], "max_sample_gap_ps": 1.5},
     {"lambda": 1, "time_ps": [10, 11, 12, 14], "dudlambda_kj_mol": [4, 4, 4, 4]}
   ]
 }
 ```
 
-`method=mbar` 使用同温的无量纲约化势。前 K 行为采样态，列按 `sample_counts` 的状态顺序分组，后续各行为零自采样目标态，可包括无偏态。可指定各态的 `equilibration_start_indices`，也可传与原始列一一对应的 `decorrelation_observables`。查询 `selected_input_column_indices` 时设置 `include_sample_indices=true`。权重有效量用于检查目标态的样本权重是否集中，时间序列有效量用于诊断相关性。PyMBAR 的协方差误差以保留样本近似独立为前提。若采样态在指定重叠阈值下失联，检查相邻态证据、补采样再计算。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/4.0.3/mbar.html)
+`method=mbar` 使用同温的无量纲约化势。前 K 行为采样态，列按 `sample_counts` 的状态顺序分组。可追加零自采样目标态，例如无偏态。可指定各态的 `equilibration_start_indices`，也可传与原始列一一对应的 `decorrelation_observables`。查询 `selected_input_column_indices` 时设置 `include_sample_indices=true`。权重有效量用于检查目标态的样本权重是否集中，时间序列有效量用于诊断相关性。PyMBAR 的协方差误差以保留样本近似独立为前提。若采样态在指定重叠阈值下失联，检查相邻态证据、补采样再计算。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/4.0.3/mbar.html)
 
 ```json mcp=md_analysis_free_energy case=mbar_targets
 {
@@ -371,7 +414,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
-`md_analysis_transport_properties` 接收等间隔、定体积的平衡段。Green–Kubo 的黏度输入应为 bar 剪切应力，电导输入应为 e·nm/ps 总电流，使用 `volume_nm3` 和 `temperature_k`。用 `plateau_window_ps` 核对至少三个滞后点的积分均值、斜率和端点变化。改变区间后核对结果及各块的一致性。对不等间隔或变体积记录，选择同一固定体积下的均匀采样连续段重新分析。[GROMACS 参考手册](https://manual.gromacs.org/current/reference-manual/special/viscosity-calculation.html)
+`md_analysis_transport_properties` 接收定体积的平衡段。Green–Kubo 的黏度输入应为 bar 剪切应力，电导输入应为 e·nm/ps 总电流，使用 `volume_nm3` 和 `temperature_k`。用 `plateau_window_ps` 核对至少三个滞后点的积分均值、斜率和端点变化。改变区间后核对结果及各块的一致性。变体积记录应选择独立的定体积平衡段分析。[GROMACS 参考手册](https://manual.gromacs.org/current/reference-manual/special/viscosity-calculation.html)
 
 Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 xy/xz/yz，或按 xx/yy/zz/xy/xz/yz 排列的应力，黏度只取剪切项。电导率输入一个或三个方向的总电流 Σqᵢvᵢ，先还原任何已除体积的电流密度。每块至少 16 帧且能覆盖相同的积分区间，否则延长采样或缩短 `max_lag`。以下构造数据只核对单位。
 
@@ -385,6 +428,23 @@ Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 
   "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   "observable": [[-1], [-1], [-1], [-1], [-1], [-1], [-1], [-1], [1], [1], [1], [1], [1], [1], [1], [1]],
   "max_lag": 1
+}
+```
+
+Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的 `max_lag`，保留返回的状态，下次只传相邻新样本，可带一个值完全相同的边界重复行。用 `stream_samples` 查累计及新增行数。状态保留跨段配对所需的边界信号与有限滞后矩，同一观测量、单位、温度和体积应保持一致。各独立种子单独续算。流式状态当前用于总信号端点或平台的估计。块误差和离子分解使用整段输入。发现时间缺口、旧段重写或状态损坏时，先恢复对应源和原状态，必要时整读重建。
+
+```json mcp=md_analysis_transport_properties case=gk_stream
+{
+  "method": "green_kubo",
+  "property": "viscosity",
+  "temperature_k": 300,
+  "volume_nm3": 8,
+  "observable_unit": "bar",
+  "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  "observable": [[-1], [-1], [-1], [-1], [-1], [-1], [-1], [-1], [1], [1], [1], [1], [1], [1], [1], [1]],
+  "max_lag": 1,
+  "curve_page": {"limit": 1},
+  "gk_stream_state": {}
 }
 ```
 
@@ -402,6 +462,45 @@ Einstein–Helfand 对通量做梯形积分，对所有可用时间原点计算�
   "fit_start_ps": 2,
   "fit_end_ps": 4,
   "max_lag": 5
+}
+```
+
+Einstein–Helfand 对不等间隔序列可指定从 0 开始的 `lags_ps` 和原始采样最长允许间隔 `max_sample_gap_ps`。每个滞后以观测帧为起点，对线性内插的通量积分。密采区域贡献更多起点，块按观测帧数划分，逐块核对拟合窗覆盖。拒绝的空档应以连续原始段恢复。Green–Kubo 仍使用均匀网格。若给出 `plateau_tolerance`，用对应输出单位比较指定区间内每个分量的峰谷差，保留独立收敛判断。用 `curve_page` 限制两个方法的曲线回包，可传 `limit=0` 仅取摘要。分页计算仍使用全部输入，各页应沿用同一信号与设置。
+
+```json mcp=md_analysis_transport_properties case=helfand_irregular_page
+{
+  "method": "einstein_helfand",
+  "property": "conductivity",
+  "temperature_k": 300,
+  "volume_nm3": 8,
+  "flux_unit": "e_nm_ps",
+  "time_ps": [0, 0.5, 1.2, 1.8, 2.2, 2.9, 3.4, 4, 4.6, 5.2, 5.8, 6.4, 7, 7.6, 8.2, 9],
+  "flux": [[1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1]],
+  "fit_start_ps": 0.4,
+  "fit_end_ps": 1.2,
+  "lags_ps": [0, 0.4, 0.8, 1.2],
+  "max_sample_gap_ps": 0.81,
+  "curve_page": {"offset": 2, "limit": 2}
+}
+```
+
+独立种子可用 `replicas` 分别提交时间轴、通量和可选的实测定容体积。汇总对相同滞后支持、分量和单位的副本等权计算均值及描述性 t 区间。一个副本出错时，其他副本结果仍可读取。修正失败输入后复算整组。使用相同物理窗口与滞后网格复核 `different_lag_support_or_components`。下例的两个信号仅用于核对端点积分和分页摘要。
+
+```json mcp=md_analysis_transport_properties case=gk_replicas
+{
+  "method": "green_kubo",
+  "property": "viscosity",
+  "temperature_k": 300,
+  "volume_nm3": 8,
+  "observable_unit": "bar",
+  "max_lag": 1,
+  "curve_page": {"limit": 0},
+  "replicas": [
+    {"id": "11", "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+     "observable": [[-1], [-1], [-1], [-1], [-1], [-1], [-1], [-1], [1], [1], [1], [1], [1], [1], [1], [1]]},
+    {"id": "19", "time_ps": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
+     "observable": [[-2], [-2], [-2], [-2], [-2], [-2], [-2], [-2], [2], [2], [2], [2], [2], [2], [2], [2]]}
+  ]
 }
 ```
 
@@ -514,7 +613,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
-以下 AMBER 示例用 ParmEd 写出的中性两粒子夹具。先预览，换回配对的文件后重试任何粒子数或周期盒错误。执行后将 `interface_inputs.topology` 中的 PRMTOP 与 TRR 一同交给分析。结束测试前用第二次调用续算两个种子。
+以下 AMBER 示例用 ParmEd 写出的中性两粒子夹具。先预览，换回配对的文件后重试粒子数或周期盒错误。用 `charge_audit` 携带外部参数记录中的原子索引、名称和电荷，逐项比较 OpenMM 解析后的值。核对零基索引以及带符号电荷，纠正后再运行。预览和执行都执行这项检查。执行后将 `interface_inputs.topology` 中的 PRMTOP 与 TRR 一同交给分析。结束测试前用第二次调用续算两个种子。
 
 ```json mcp=md_engine_openmm_run case=amber_checkpoint
 {
@@ -523,6 +622,11 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
   "output_dir": "amber-output",
   "seeds": [11, 19],
   "execute": true,
+  "charge_audit": {
+    "source_ref": "constructed-parmed-pair",
+    "atoms": [{"index": 0, "name": "AR", "charge_e": 0.25},
+              {"index": 1, "name": "AR", "charge_e": -0.25}]
+  },
   "protocol": {
     "temperature_k": 300.0,
     "pressure_bar": 1.0,

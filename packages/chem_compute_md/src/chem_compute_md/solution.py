@@ -253,6 +253,7 @@ def _inspect_topology(
     *,
     prepare_run=False,
     verify_packmol_positions=False,
+    charge_audit=None,
 ):
     import hashlib
     from pathlib import Path
@@ -276,7 +277,7 @@ def _inspect_topology(
     if top_path.suffix.lower() in {".prmtop", ".parm7"}:
         if recipe or verify_packmol_positions:
             raise ValueError("Packmol molecule and coordinate checks require GRO/TOP")
-        return _inspect_amber(coordinate_path, top_path, cutoff_nm, prepare_run)
+        return _inspect_amber(coordinate_path, top_path, cutoff_nm, prepare_run, charge_audit)
     gro = GromacsGroFile(coordinate)
     positions = gro.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
     if not np.isfinite(positions).all():
@@ -449,6 +450,8 @@ def _inspect_topology(
             tolerance_nm=0.001,
             definition="Each mobile molecule block is checked against its declared initial region. Fixed template positions require the original PDB.",
         )
+    if charge_audit is not None:
+        observed["charge_audit"] = _audit_atom_charges(top.topology, forces[0], charge_audit)
     return observed, (gro, top, xml)
 
 
@@ -467,7 +470,48 @@ def _verified_digest(path, before):
     return digest
 
 
-def _inspect_amber(coordinate, topology, cutoff_nm, prepare_run):
+def _audit_atom_charges(topology, nonbonded, audit):
+    from openmm import unit
+
+    atoms = list(topology.atoms())
+    source = audit["source_ref"]
+    tolerance = audit.get("tolerance_e", 1e-4)
+    rows = audit["atoms"]
+    indices = [row["index"] for row in rows]
+    if (
+        not source.strip()
+        or not 0 < tolerance <= 1
+        or not 1 <= len(rows) <= 4096
+        or len(set(indices)) != len(indices)
+        or any(type(i) is not int or not 0 <= i < len(atoms) for i in indices)
+    ):
+        raise ValueError(
+            "charge_audit requires a source, positive tolerance and distinct topology indices"
+        )
+    deviations = []
+    for row in rows:
+        index = row["index"]
+        atom = atoms[index]
+        observed = nonbonded.getParticleParameters(index)[0].value_in_unit(unit.elementary_charge)
+        expected = row["charge_e"]
+        if atom.name != row["name"] or not math.isfinite(expected) or not math.isfinite(observed):
+            raise ValueError(f"charge_audit atom identity or charge is invalid at index {index}")
+        difference = abs(observed - expected)
+        if difference > tolerance:
+            raise ValueError(
+                f"charge_audit mismatch at atom {index} ({atom.name}): {observed:g} e vs {expected:g} e"
+            )
+        deviations.append(difference)
+    return dict(
+        source_ref=source,
+        scope="explicit_atom_subset",
+        checked_atoms=len(rows),
+        tolerance_e=tolerance,
+        max_absolute_difference_e=max(deviations),
+    )
+
+
+def _inspect_amber(coordinate, topology, cutoff_nm, prepare_run, charge_audit):
     from hashlib import sha256
 
     import numpy as np
@@ -548,4 +592,8 @@ def _inspect_amber(coordinate, topology, cutoff_nm, prepare_run):
         forces=[type(force).__name__ for force in system.getForces()],
         energy_evaluated=False,
     )
+    if charge_audit is not None:
+        observed["charge_audit"] = _audit_atom_charges(
+            resolved_topology, nonbonded[0], charge_audit
+        )
     return observed, (restart, parameters, xml)

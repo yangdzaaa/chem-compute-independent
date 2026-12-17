@@ -367,6 +367,7 @@ def run_openmm(arguments):
         str(topology),
         cutoff_nm=protocol.cutoff_nm,
         prepare_run=arguments.get("execute") is True,
+        charge_audit=arguments.get("charge_audit"),
     )
     if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
         raise ValueError("segment exceeds two million saved particle positions")
@@ -415,10 +416,13 @@ def run_openmm(arguments):
         finally:
             os.close(fd)
     complete = all(row["complete"] for row in runs)
-    return dict(
+    result = dict(
         status="ok" if complete else "partial",
         execution_performed=True,
         scientific_qualification_passed=False,
         topology_sources=topology_info["topology_sources"],
         replicas=runs,
     )
+    if "charge_audit" in topology_info:
+        result["charge_audit"] = topology_info["charge_audit"]
+    return result
