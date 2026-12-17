@@ -73,10 +73,11 @@ from chem_compute_ml.mlp_fitting_data import (
     labeled_frames_from_extxyz,
     mace_label_extxyz,
 )
+from chem_compute_ml.mlp_neb import NebRequest, run_mlp_neb
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
-OPERATION_REVISION = 13
-AIMD_IMPORT_REVISION = 14
+OPERATION_REVISION = 14
+AIMD_IMPORT_REVISION = 15
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
 FORCE_PAGE_LIMIT = 16
@@ -230,6 +231,14 @@ class DynamicsOperation(MlpInput):
         return self
 
 
+class NebOperation(MlpInput):
+    operation: Literal["neb"]
+    settings: NebRequest
+    model: ModelRef
+    steps: Annotated[int, Field(strict=True, ge=1, le=100)] | None = None
+    previous: FileRef | None = None
+
+
 class RelaxOperation(MlpInput):
     operation: Literal["relax"]
     settings: RelaxationSettings
@@ -247,7 +256,8 @@ class AimdEventRef(MlpInput):
 
 class PlanOperation(MlpInput):
     operation: Literal["plan_relabel"]
-    segments: tuple[FileRef, ...] = Field(min_length=1, max_length=8)
+    segments: tuple[FileRef, ...] = Field(default=(), max_length=8)
+    neb_paths: tuple[FileRef, ...] = Field(default=(), max_length=4)
     budget: RelabelBudget
     previous_plans: tuple[FileRef, ...] = Field(default=(), max_length=8)
     known_labels: tuple[FileRef, ...] = Field(default=(), max_length=8)
@@ -264,6 +274,8 @@ class PlanOperation(MlpInput):
 
     @model_validator(mode="after")
     def _local_needs_models(self):
+        if not self.segments and not self.neb_paths:
+            raise ValueError("plan_relabel_requires_dynamics_or_neb_path")
         if self.local is not None and not self.comparison_models:
             raise ValueError("local relabel windows require comparison_models")
         if self.aimd_events and (self.local is None or self.max_event_candidates is None):
@@ -313,6 +325,7 @@ class InspectOperation(MlpInput):
         "summary",
         "artifact",
         "checkpoint",
+        "path",
         "frames",
         "records",
         "relabel_candidates",
@@ -333,6 +346,8 @@ class InspectOperation(MlpInput):
         "trajectory_extxyz",
         "candidates_extxyz",
         "relabel_extxyz",
+        "neb_path",
+        "neb_candidates",
     ] = "summary"
     offset: Annotated[int, Field(strict=True, ge=0)] = 0
     limit: Annotated[int, Field(strict=True, ge=1, le=128)] = 20
@@ -357,6 +372,7 @@ Operation = Annotated[
     | EvaluateOperation
     | ScoreOperation
     | DynamicsOperation
+    | NebOperation
     | RelaxOperation
     | PlanOperation
     | AimdOperation
@@ -474,6 +490,7 @@ def _source_refs(operation):
         model = getattr(operation, key, None)
         if model is not None:
             yield model.receipt
+    yield from getattr(operation, "neb_paths", ())
     frames = getattr(operation, "frames", None)
     if frames is not None:
         if frames.dataset is not None:
@@ -831,6 +848,20 @@ def _perform(
                 checkpoint_sha256=previous_sha,
             )
             return {**segment, "forked_from": fork} if fork is not None else segment
+        case NebOperation():
+            previous = None
+            previous_sha = None
+            if operation.previous is not None:
+                previous_result = _result_envelope(receipts[operation.previous], "neb")
+                previous = previous_result["checkpoint"]
+                previous_sha = previous_result["checkpoint_sha256"]
+            return run_mlp_neb(
+                operation.settings,
+                *_model(operation.model, receipts),
+                segment_steps=operation.steps,
+                checkpoint=previous,
+                checkpoint_sha256=previous_sha,
+            )
         case PlanOperation():
             comparison_refs = operation.comparison_models or ()
             refs = dict.fromkeys((*comparison_refs, *operation.protected_models))
@@ -895,8 +926,14 @@ def _perform(
                 if active_models != prior_models:
                     retry_frames = [_without_stale_disagreement(row, prior_models) for row in retry_frames]
                 retry_accepted = feedback["frames"]
+            segments = [
+                _result_envelope(receipts[ref], "dynamics") for ref in operation.segments
+            ]
+            segments.extend(
+                _result_envelope(receipts[ref], "neb") for ref in operation.neb_paths
+            )
             manifest = plan_relabel_candidates(
-                [_result_envelope(receipts[ref], "dynamics") for ref in operation.segments],
+                segments,
                 operation.budget,
                 priors,
                 [
@@ -1703,6 +1740,11 @@ def inspect_mlp_workflow(arguments, *, project: Path):
             rows = result["manifest"]["frames"]
             value = _page(rows, request)
             value["extxyz"] = relabel_extxyz(value.pop("items"))
+        elif section in {"neb_path", "neb_candidates"}:
+            if envelope["operation"] != "neb":
+                raise MlpError("mlp_detail_unavailable", section)
+            field = "path" if section == "neb_path" else "relabel_candidates"
+            value = _page(result.get(field, []), request)
         elif section == "scoring_forces":
             manifest = result.get("manifest", {})
             if "scoring" not in manifest:

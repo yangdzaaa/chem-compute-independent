@@ -20,6 +20,7 @@ from chem_compute_ml.mlp_dynamics import (
 )
 from chem_compute_ml.mlp_fitting import fit_mlp, load_mlp_calculator, score_mlp_frames
 from chem_compute_ml.mlp_fitting_data import MlpError, digest, frame_from_force_reference
+from chem_compute_ml.mlp_neb import NebRequest, _run_neb
 
 from chem_compute_ml import local_worker
 
@@ -371,3 +372,72 @@ def test_candidate_export_feeds_hot_scoring_worker(silicon_model, tmp_path, monk
         f"Hot scoring {direct['successful_frames_per_second']:.1f} frames/s, "
         f"MD {segment['steps_per_second']:.1f} steps/s, Torch {result['runtime_resources']['torch_num_threads']} thread"
     )
+
+
+def _neb_request(**changes):
+    initial = deepcopy(GEOMETRY)
+    final = deepcopy(GEOMETRY)
+    initial["positions_angstrom"][1][0] = 2.2
+    final["positions_angstrom"][1][0] = 2.8
+    return {
+        "trajectory_id": "neb-pair",
+        "parent_id": "neb-parent",
+        "initial": initial,
+        "final": final,
+        "internal_images": 3,
+        "steps": 6,
+        "fmax_ev_per_angstrom": 1e-12,
+        "max_step_angstrom": 0.01,
+        "candidate_count": 2,
+        "fixed_indices": [0],
+        **changes,
+    }
+
+
+def _analytic_neb(request, steps, checkpoint=None):
+    return _run_neb(
+        NebRequest.model_validate(request),
+        HarmonicPair(),
+        "b" * 64,
+        {"ase": "fixture"},
+        segment_steps=steps,
+        checkpoint=checkpoint,
+    )
+
+
+def test_neb_path_checkpoint_and_candidate_identity():
+    request = _neb_request()
+    whole = _analytic_neb(request, 6)
+    first = _analytic_neb(request, 3)
+    resumed = _analytic_neb(request, 3, first["checkpoint"])
+    assert whole["status"] == resumed["status"] == "ok"
+    assert whole["checkpoint"] == resumed["checkpoint"]
+    assert whole["path"] == resumed["path"]
+    assert whole["path_sha256"] == digest(whole["path"])
+    assert len(whole["path"]) == 5
+    assert whole["path"][0]["geometry"] == request["initial"]
+    assert whole["path"][-1]["geometry"] == request["final"]
+    assert whole["candidate_count"] == 2
+    assert {row["selection_reason"] for row in whole["relabel_candidates"]} <= {
+        "neb_barrier_neighborhood", "neb_force_peak",
+    }
+    assert all(row["label_status"] == "unlabeled" for row in whole["relabel_candidates"])
+
+
+def test_neb_rejects_endpoint_and_checkpoint_tampering():
+    mismatch = _neb_request(final={**GEOMETRY, "positions_angstrom": [[0, 0, 0], [2.8, 0, 0]],
+                                  "cell_angstrom": [[8.1, 0, 0], [0, 8, 0], [0, 0, 8]]})
+    with pytest.raises(ValueError, match="neb_endpoint_cell_mismatch"):
+        NebRequest.model_validate(mismatch)
+    first = _analytic_neb(_neb_request(), 2)
+    broken = deepcopy(first["checkpoint"])
+    broken["images"][1]["positions_angstrom"][1][0] += 0.01
+    with pytest.raises(MlpError, match="neb_checkpoint_digest_mismatch"):
+        _run_neb(
+            NebRequest.model_validate(_neb_request()),
+            HarmonicPair(),
+            "b" * 64,
+            {"ase": "fixture"},
+            segment_steps=1,
+            checkpoint={**broken, "_sha256": first["checkpoint_sha256"]},
+        )
