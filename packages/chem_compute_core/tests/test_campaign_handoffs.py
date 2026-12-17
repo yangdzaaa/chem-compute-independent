@@ -348,6 +348,140 @@ def test_source_mcp_kinetics_backend_probe_and_replay(kinetics):
         process.wait(timeout=10)
 
 
+def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch):
+    """Run the upstream CO oxidation fixture with an open CO2 reservoir."""
+    import math
+    from collections import Counter
+    from pathlib import Path
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from chem_compute_campaign.kinetics_inference_forward import digest
+
+    catmap = pytest.importorskip("catmap")
+    tutorials = Path(catmap.__file__).resolve().parents[1] / "tutorials" / "2-creating_microkinetic_model"
+    if not (tutorials / "CO_oxidation.mkm").is_file():
+        pytest.skip("CatMAP tutorial fixtures are unavailable in this runtime")
+    monkeypatch.chdir(tmp_path)
+    setup = (tutorials / "CO_oxidation.mkm").read_text()
+    setup = setup.replace("resolution = 15", "resolution = 2").replace(
+        "tolerance = 1e-50", "tolerance = 1e-14"
+    )
+    (tmp_path / "CO_oxidation.mkm").write_text(setup)
+    (tmp_path / "energies.txt").write_text((tutorials / "energies.txt").read_text())
+    model = catmap.ReactionModel(setup_file="CO_oxidation.mkm")
+    model.descriptor_ranges = [[1.6, 1.7], [1.6, 1.7]]
+    model.output_variables = ["coverage", "production_rate", "turnover_frequency", "rate_constant"]
+    model.run(recalculate=True)
+    assert model.coverage_map and model.production_rate_map and model.turnover_frequency_map
+    production = model.production_rate_map[0][1]
+    assert max(float(value) for value in production) > 1e-12
+    gas_flux = dict(zip(model.gas_names, map(float, production), strict=True))
+    assert gas_flux["CO2_g"] > 0
+    coverage = model.coverage_map[0][1]
+    adsorbates = dict(
+        zip(model.adsorbate_names, map(float, coverage[: len(model.adsorbate_names)]), strict=True)
+    )
+    assert 0 <= sum(adsorbates.values()) <= 1
+    descriptor = list(map(float, model.coverage_map[0][0]))
+    steps = []
+    rate_constants = list(map(float, model.rate_constant_map[0][1]))
+    elementary = model.elementary_rxns
+    temperature = float(model.temperature)
+    thermal_ev = 8.617333262e-5 * temperature
+    prefactor = 8.617333262e-5 * temperature / 4.135667696e-15
+    for index, reaction in enumerate(elementary):
+        forward = max(rate_constants[index], 1e-300)
+        reverse = max(rate_constants[index + len(elementary)], 1e-300)
+        steps.append(
+            dict(
+                id=f"catmap-rxn-{index}",
+                reactants=dict(Counter(reaction[0])),
+                products=dict(Counter(reaction[-1])),
+                forward_barrier_ev=max(0.0, -thermal_ev * math.log(forward / prefactor)),
+                reverse_barrier_ev=max(0.0, -thermal_ev * math.log(reverse / prefactor)),
+                evidence="CatMAP upstream rate_constant_map",
+            )
+        )
+    species_names = list(
+        dict.fromkeys(name for reaction in elementary for side in reaction for name in side)
+    )
+    species_names = list(dict.fromkeys([*species_names, *model.gas_names]))
+    pressures = {name: float(model.species_definitions[name]["pressure"]) for name in model.gas_names}
+    args = skill_example(
+        "chem-reaction-kinetics",
+        "chem_compute_campaign_plan_followups",
+        case="catmap-data-export",
+    )
+    export = args["task"]["handoff"]["catmap_export"]
+    export.update(
+        model_profile="CatMAP upstream CO oxidation non-equilibrium",
+        temperature_k=temperature,
+        pressure_bar=sum(pressures.values()),
+        gas_partial_pressures_bar=pressures,
+        descriptor_names=list(model.descriptor_names),
+        descriptor_values=[descriptor],
+        barrier_reference_descriptor=descriptor,
+        species_names=species_names,
+        coverage_species=list(model.adsorbate_names),
+        steps=steps,
+        source="CatMAP upstream CO oxidation fixture with CO2_g pressure zero",
+    )
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        },
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        listing = call_mcp_tool(
+            process,
+            "chem_compute_list_tools",
+            {"server": "chem-compute", "tool": "chem_compute_campaign_plan_followups", "detail": "full"},
+            2,
+        )
+        assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
+        exported = call_mcp_tool(process, "chem_compute_campaign_plan_followups", args, 3)
+        assert exported["status"] == "ok"
+        receipt = exported["required_followups"][0]
+        result = dict(
+            source_version=getattr(catmap, "__version__", "unknown"),
+            source_sha256=digest(
+                {"descriptor": descriptor, "coverage": adsorbates, "gas_flux": gas_flux}
+            ),
+            points=[
+                dict(
+                    descriptor=descriptor,
+                    coverage=adsorbates,
+                    net_gas_flux_per_site_s=gas_flux,
+                )
+            ],
+        )
+        read = {
+            "task": dict(
+                args["task"],
+                handoff={
+                    "catmap_readback": {
+                        "payload": receipt["payload"],
+                        "payload_sha256": receipt["payload_sha256"],
+                        "result": result,
+                    }
+                },
+            )
+        }
+        replayed = call_mcp_tool(process, "chem_compute_campaign_plan_followups", read, 4)
+        assert replayed["status"] == "ok"
+        output = replayed["required_followups"][0]
+        assert output["readback"]["non_equilibrium"]["status"] == "reservoir_driven"
+        assert output["readback"]["non_equilibrium"]["positive_flux_points"] >= 1
+        assert output["readback"]["evaluated_points"] == 1
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_source_mcp_kinetics_probe_import_failure_keeps_replay_reachable(
     kinetics, tmp_path, monkeypatch
 ):
@@ -450,6 +584,13 @@ def test_stdio_cantera_surface_native_transient_and_rejects_unlisted_mechanism(t
         assert len(prediction["history"]) == 2
         assert sum(prediction["coverage"].values()) == pytest.approx(1.0)
         assert prediction["steady"]["status"] == "within_tolerance"
+        assert prediction["non_equilibrium"]["status"] == "reservoir_driven"
+        assert prediction["non_equilibrium"]["gas_net_interface_fluxes"]
+        assert prediction["non_equilibrium"]["gas_net_interface_fluxes"]["CO2"] > 0
+        assert prediction["non_equilibrium"]["gas_net_interface_fluxes"]["H2O"] > 0
+        assert any(
+            value > 0 for value in prediction["non_equilibrium"]["gas_net_interface_fluxes"].values()
+        )
         assert prediction["history"][-1]["time_s"] == 1e-4
         assert prediction["history"][-1]["rates"]["max_abs_coverage_derivative_s_inv"] > 1e-7
         assert prediction["selectivity"] is not None
@@ -512,6 +653,7 @@ def test_catmap_export_readback_is_data_only_and_digest_bound(tmp_path):
         }
         reported = call_mcp_tool(process, tool, readback, 10)["required_followups"][0]
         assert reported["readback"]["status"] == "external_coverage_replayed"
+        assert reported["readback"]["non_equilibrium"]["status"] == "net_flux_unresolved"
         assert reported["readback"]["missing_points"] == 1
         bound["result"]["points"][0]["descriptor"] = [-0.21]
         rejected = call_mcp_tool(process, tool, readback, 11)
