@@ -4,7 +4,8 @@ from collections import defaultdict
 
 from pydantic import Field
 
-from chem_compute_ml.grouped_regression import _Record, _strata
+from chem_compute_ml.grouped_regression import LabelEvidence, _Record, _strata
+from chem_compute_ml.matrix_regression import candidate_metadata_matches, digest
 from chem_compute_ml.split_calibration import components
 
 
@@ -26,6 +27,7 @@ class ScreenRow(_Record):
     dft_ev: float | None = None
     converged: bool | None = None
     inclusion_probability: float | None = Field(default=None, gt=0, le=1)
+    label_evidence: LabelEvidence | None = None
 
     @property
     def split(self):
@@ -46,7 +48,7 @@ class Screen(_Record):
     draw: Draw | None = None
 
 
-def evaluate_screen(request, predictions, provenance):
+def evaluate_screen(request, predictions, provenance, metadata=None):
     from chem_compute_ml.dft_validation import screening
 
     plan = request.screen
@@ -73,6 +75,10 @@ def evaluate_screen(request, predictions, provenance):
         raise ValueError("screen_candidate_set_mismatch")
     grouped = defaultdict(list)
     seen = {k: set(v) for k, v in artifact["seen"].items()}
+    label_context = artifact.get("label_provenance")
+    known_observations = set(artifact.get("label_observation_sha256", []))
+    observed = set()
+    metadata = metadata or {}
     ids = components(plan.rows)
     errors = []
     for row, group in zip(plan.rows, ids, strict=True):
@@ -87,12 +93,28 @@ def evaluate_screen(request, predictions, provenance):
             value = getattr(row, field)
             if (value.lower() if field == "source_sha256" else value) in prior:
                 raise ValueError(f"screen_overlap:{field}:{key}")
+        declared = metadata.get(key, {})
+        if declared and not candidate_metadata_matches(row.model_dump(), declared):
+            raise ValueError(f"screen_candidate_metadata_mismatch:{key}")
         if artifact["label_context"] != dict(
             reference=row.reference, settings_hash=row.settings_hash
         ):
             raise ValueError(f"screen_label_context_mismatch:{key}")
         if (row.valid is not None or row.dft_ev is not None) and row.converged is not True:
             raise ValueError(f"screen_reference_not_converged:{key}")
+        evidence = row.label_evidence
+        if row.dft_ev is not None and label_context and evidence is None:
+            raise ValueError(f"screen_missing_label_evidence:{key}")
+        if evidence:
+            if row.dft_ev is None or evidence.kind not in {"dft", "electronic_structure"} or (
+                evidence.unit != artifact["target"]["unit"]
+                or (label_context and evidence.method != label_context["method"])
+            ):
+                raise ValueError(f"screen_label_evidence_mismatch:{key}")
+            observation = digest([evidence.artifact_sha256, evidence.observation_id])
+            if observation in known_observations or observation in observed:
+                raise ValueError(f"screen_label_observation_reused:{key}")
+            observed.add(observation)
         pred = lookup[key]
         if row.valid and row.dft_ev is not None:
             errors.append(

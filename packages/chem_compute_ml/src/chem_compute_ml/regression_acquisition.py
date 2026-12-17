@@ -256,7 +256,7 @@ def _bayesian_scores(artifact, options, keys, vectors, costs):
 def propose(request, predictions, input_links, domain, scale, center, vectors, context):
     import numpy as np
 
-    from chem_compute_ml.matrix_regression import digest
+    from chem_compute_ml.matrix_regression import candidate_metadata_matches, digest
 
     plan = request.acquisition
     artifact = request.artifact
@@ -285,11 +285,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         identity = row.model_dump()
         identity.update(links[key])
         metadata = context.get(key, {})
-        if any(
-            metadata[field] != identity[field]
-            for field in ("parent_id", "material_id", "rotation_group", "element", "species")
-            if metadata.get(field) is not None and identity.get(field) is not None
-        ):
+        if not candidate_metadata_matches(identity, metadata):
             raise ValueError("acquisition_candidate_metadata_mismatch:" + key)
         if not identity["task_id"] or any(
             str(identity[field]).strip().lower() in {"", "?", "unknown", "none", "n/a"}
@@ -302,10 +298,13 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         ):
             unavailable["seen_identity"] += 1
             protected_groups.add(group)
-        elif held_out and (not identity.get(category) or identity[category] in held_out):
+        elif held_out and (
+            not identity.get(category)
+            or identity[category].lower() in {"unknown", "?", "n/a", "none"}
+            or identity[category] in held_out
+        ):
             unavailable["holdout_category_or_missing"] += 1
-            if identity.get(category) in held_out:
-                protected_groups.add(group)
+            protected_groups.add(group)
         elif plan.outside == "exclude" and domains[key]["status"] != "inside":
             unavailable["outside_or_unverified"] += 1
         else:

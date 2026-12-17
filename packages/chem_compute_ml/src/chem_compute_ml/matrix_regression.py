@@ -359,6 +359,30 @@ def unpack(matrix):
     return features, spec
 
 
+def candidate_metadata_matches(declared, observed):
+    """Compare available identity fields and normalize tagged adsorbate symbols."""
+    from collections import Counter
+
+    from ase.formula import Formula
+
+    for field in ("parent_id", "material_id", "rotation_group", "element", "species"):
+        claim, evidence = declared.get(field), observed.get(field)
+        if claim is None or evidence is None:
+            continue
+        if field == "species" and isinstance(evidence, list):
+            if not evidence:
+                continue
+            try:
+                if Formula(claim, strict=True).count() == Counter(evidence):
+                    continue
+            except (ValueError, TypeError):
+                pass
+            return False
+        if claim != evidence:
+            return False
+    return True
+
+
 def electronic_features(matrix, data):
     features, spec = unpack(matrix)
     if data is None:
@@ -704,6 +728,8 @@ def convert(raw, *, partial_from=None, partial_labels=False):
                 or label.task_id != src["task_id"]
             ):
                 raise ValueError("dataset_parent_or_task_mismatch:" + key)
+            if not candidate_metadata_matches(label.model_dump(), meta):
+                raise ValueError("dataset_label_metadata_mismatch:" + key)
         if label.task_id is not None and label.task_id != src.get("task_id"):
             raise ValueError(f"label_task_mismatch:{key}")
         if label.source_sha256.lower() != src["source_sha256"].lower():

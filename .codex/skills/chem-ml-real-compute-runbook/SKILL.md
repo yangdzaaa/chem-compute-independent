@@ -655,6 +655,27 @@ When `record_stress=true`, score records include `stress_tensile_ev_per_angstrom
 
 - Native Tree SHAP reports the model baseline, per-column contributions in target units, and the checked additivity residual. Review each candidate's training support before interpreting the contributions. Values outside the domain and the descriptive baseline give no causal or independent error evidence. For the next page keep the complete ordered input, use `page.next_offset` and pin `expected_pool_sha256` to `page.pool_sha256`. Screening and acquisition still see the whole candidate pool. Set `cache_policy="use"` to reuse a checked analysis in the same process. After restart, submit the same inputs and digest to recover the page. Use `refresh` to recompute or `discard` to evict. Recover a digest mismatch using the original input and independently retained artifact digest.
 
+- Native replay parses model data in a bounded local worker. If loading fails, restore the original trusted artifact and use the library version recorded at export. For replay, pin `expected_prediction_sha256` from `page.prediction_sha256` to detect changes to predictions and their bounds. Pin `expected_analysis_sha256` from `page.analysis_sha256` when the screen's reference evidence or the acquisition result also needs to match.
+
+```json mcp=ml_train_evaluate_predictions case=supported-intervals
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "predict_grouped_v1",
+    "artifact": {},
+    "expected_sha256": "<independently retained artifact SHA-256>",
+    "feature_matrix": {},
+    "interval_policy": "supported_only",
+    "interval_contexts": {
+      "candidate-1": {"element": "Fe", "species": "O", "settings_hash": "pbe-450", "reference": "clean+O"}
+    },
+    "page_size": 100
+  }
+}
+```
+
+- Replace the candidate ID and context with the intended reference and settings. `supported_only` withholds bounds for a replayed sample, missing descriptor support, or an element and species pair absent from either training or calibration. A retained bound uses the global independent-group residual radius and carries no per-stratum coverage claim. To inspect the radius as a diagnostic for an extrapolation study use the default `diagnostic` and omit `interval_contexts`. Use a fresh export when an earlier artifact lacks the training and calibration support lists.
+
 ```json mcp=ml_train_evaluate_predictions case=symbolic-dimensional
 {
   "project_root": "<project_root>",
@@ -697,6 +718,7 @@ Check the live schema for each operation. A source checkout can support options 
 
 - For electronic descriptors use `ml-train/ml_train_evaluate_predictions` with `request.operation=matrix_regression_v1`. Supply `feature_matrix`, `labels` and the corresponding component `dataset` when available. Put further batches with the same columns, units, method and reference in `additional_batches`. Match each sample ID, source hash, task and parent. Inspect `matrix.trainable_samples` and resolve missing feature reasons upstream. Preserve blocked exports and missing values.
 - For labels taken from DFT, an electronic structure calculation, an MLP, or a microkinetic model, optionally supply `label_evidence` with `kind` (`dft`, `electronic_structure`, `mlp`, or `mkm`), `method`, `unit`, `artifact_sha256` and `observation_id` on every row. Keep the descriptor's `source_sha256` separate. Use one label method, reference, settings and target unit per fit. Resolve missing or duplicate observations before retrying. The receipt and portable model pin the declared label bindings. Source artifacts require their own verification.
+- When screening a provenance-bound model against numeric DFT references, include `screen.rows[].label_evidence` with the comparable method and target unit. Reusing an observation from training, calibration, test or another candidate in the same screen blocks the call. Recover with an independently bound observation, or leave its energy unknown.
 - Keep parents and rotations together. For metal extrapolation use `leave_out_by=element` with element labels. For a separate calibration experiment assign disjoint groups to `train`, `calibration` and `test`. Report support and baseline by fold. With `export_model=true` store the JSON artifact and trusted digest separately. Reload with `predict_grouped_v1`, `artifact`, `expected_sha256`, and ordered `feature_matrices` with corresponding `datasets`. Replaying training rows checks serialization only.
 - For a new candidate pool, supply `acquisition.rows` with material, parent, rotation and per-candidate cost. Set the count, budget, cost unit, diversity weight and how to handle candidates outside feature support. The plan links each selected row to its descriptor and source hashes. Preserve the plan digest separately. For feedback, keep the original training inputs and append the new descriptor batches with available labels for selected candidates. Pass `feedback.plan`, `feedback.expected_plan_sha256` and `feedback.new_batches`. Use `feedback.previous` to replay a prior partial round. Treat tree spread and training feature distances as screening diagnostics and check empirical coverage on independent groups.
 
