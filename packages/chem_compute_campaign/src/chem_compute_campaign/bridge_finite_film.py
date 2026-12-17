@@ -1,15 +1,16 @@
 """Bounded finite-reservoir reference for independent equivalent sites."""
 
 import math
-from typing import Annotated
+from typing import Annotated, Literal
 
 import numpy as np
 from pydantic import Field
-from scipy.constants import Boltzmann, elementary_charge
+from scipy.constants import Avogadro, Boltzmann, elementary_charge
 from scipy.linalg import expm
 
 from .bridge_inventory import audit_inventory_trace
 from .kinetic_handoff import Input, Name
+from .lattice_kmc import run_lattice_kmc
 from .lattice_kmc_products import paired_ratio_evidence
 from .open_kinetics import net_product_selectivity
 
@@ -20,6 +21,11 @@ class ProductBarrierCovariance(Input):
         min_length=2, max_length=2
     )
     source_ref: Name
+
+
+class SweepCondition(Input):
+    grid_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    index: Annotated[int, Field(ge=0)]
 
 
 class FiniteFilm(Input):
@@ -33,6 +39,12 @@ class FiniteFilm(Input):
     trace_seeds: list[int] = Field(default_factory=list, max_length=4)
     product_barrier_covariance: ProductBarrierCovariance | None = None
     require_paired_bulk_activity: bool = False
+    exchange_model: Literal["closed", "immigration_death"] = "closed"
+    volume_nm3: Annotated[float, Field(gt=0)] | None = None
+    volume_source_ref: Name | None = None
+    event_budget: Annotated[int, Field(ge=1, le=4096)] = 4096
+    checkpoint: dict | None = None
+    sweep_condition: SweepCondition | None = None
 
 
 def _integer_inventory(value):
@@ -98,6 +110,12 @@ def _closed_cell(prediction, cfg):
     capacity = cfg.site_count * layer["amount_per_site_per_activity"]
     if not math.isfinite(capacity) or capacity <= 0:
         raise ValueError("finite_film_invalid_cell_capacity")
+    if (cfg.volume_nm3 is None) != (cfg.volume_source_ref is None):
+        raise ValueError("finite_film_requires_volume_and_source_together")
+    if cfg.volume_nm3 is not None and not math.isclose(
+        capacity, cfg.volume_nm3 * 1e-24 * Avogadro, rel_tol=1e-8
+    ):
+        raise ValueError("finite_film_volume_disagrees_with_ideal_1M_capacity")
     count = _integer_inventory(capacity * layer["initial_activity"])
     covered = _integer_inventory(cfg.site_count * prediction["initial"][occupied])
     horizon = prediction["time_s"]
@@ -166,97 +184,213 @@ def _product_ratio(cfg, products, temperature):
     )
 
 
-def _run(cfg, params, seed, horizon, source):
-    ads, products, capacity, initial, covered, _, _ = params
-    k_ads, k_des = ads["forward_s_inv"], ads["reverse_s_inv"]
-    rng = np.random.default_rng(seed)
-    count, occupancy, time = initial, covered, 0.0
-    events = []
-    spatial_events = []
-    yields = dict.fromkeys(products, 0)
-    trace_requested = seed in cfg.trace_seeds
+def _model_document(cfg, params, source):
+    ads, products, capacity, initial, covered, layer, horizon = params
     product_order = list(products)
-    for event_index in range(20_000):
-        consume = k_ads * (count / capacity)
-        per_channel = [consume * (cfg.site_count - occupancy), k_des * occupancy]
-        per_channel.extend(rate * occupancy for rate in products.values())
-        cumulative = np.cumsum(per_channel)
-        summed = cumulative[-1]
-        if not math.isfinite(summed):
-            raise ValueError("finite_film_nonfinite_propensity")
-        if not summed:
-            break
-        event_time = time + rng.exponential() / summed
-        if event_time > horizon:
-            break
-        if event_time <= time:
-            raise ValueError("finite_film_event_clock_resolution_exhausted")
-        time = float(event_time)
-        draw = min(rng.random() * summed, np.nextafter(summed, 0.0))
-        channel = int(np.searchsorted(cumulative, draw, side="right"))
-        before_count, before_occupancy = count, occupancy
-        if channel < 2:
-            change = -1 if channel == 0 else 1
-            events.append(
-                dict(
-                    index=len(events),
-                    time_s=time,
-                    direction="consume" if channel == 0 else "release",
-                    before_count=count,
-                    after_count=count + change,
-                    rate_per_assignment_s_inv=consume if channel == 0 else k_des,
-                )
-            )
-            count += change
-            occupancy -= change
+    product_names = {name: f"product:{name}" for name in product_order}
+    sites = [
+        {"id": f"site-{index}", "site_type": "A", "initial": "C" if index < covered else "*"}
+        for index in range(cfg.site_count)
+    ]
+    inventory = {
+        cfg.reservoir: {
+            "initial_amount": initial,
+            "source": layer["evidence"],
+        },
+        **{
+            product_names[name]: {
+                "initial_amount": 0,
+                "refill_rate_per_s": 0,
+                "source": "finite-film-product-counter",
+            }
+            for name in product_order
+        },
+    }
+    rules = [
+        {
+            "id": cfg.adsorption_step,
+            "roles": [{"site_type": "A", "before": "*", "after": "C"}],
+            "rate": {
+                "mode": "supplied",
+                "forward_s_inv": ads["forward_s_inv"] / capacity,
+                "reverse_s_inv": ads["reverse_s_inv"],
+                "unit": "s^-1",
+                "source": "MKM:" + ads["ts"],
+                "evidence_kind": "replay",
+                "reservoir_change": {cfg.reservoir: -1},
+            },
+        },
+        *[
+            {
+                "id": step,
+                "roles": [{"site_type": "A", "before": "C", "after": "*"}],
+                "rate": {
+                    "mode": "supplied",
+                    "forward_s_inv": rate,
+                    "reverse_s_inv": 0.0,
+                    "unit": "s^-1",
+                    "source": "MKM:" + step,
+                    "evidence_kind": "replay",
+                    "reservoir_change": {product_names[product]: 1},
+                },
+            }
+            for step, (product, rate) in zip(product_order, products.items(), strict=True)
+        ],
+    ]
+    site_types = {"A": ["*", "C"]}
+    if cfg.exchange_model == "immigration_death" and layer["exchange_s_inv"]:
+        # One auxiliary state bit lets the existing solver schedule exchange
+        # jumps without introducing a coverage-bearing catalytic site.
+        if any(row["id"].startswith("film-bulk:") for row in rules):
+            raise ValueError("finite_film_reserved_bulk_rule_prefix")
+        site_types["film-bulk"] = ["0", "1"]
+        sites.append({"id": "film-bulk", "site_type": "film-bulk", "initial": "0"})
+        for direction, rate, change in (
+            ("feed", layer["exchange_s_inv"] * capacity * layer["bulk_activity"], 1),
+            ("efflux", layer["exchange_s_inv"], -1),
+        ):
+            if rate:
+                for before, after in (("0", "1"), ("1", "0")):
+                    rules.append(
+                        dict(
+                            id=f"film-bulk:{direction}:{before}",
+                            pathway=direction,
+                            roles=[dict(site_type="film-bulk", before=before, after=after)],
+                            rate=dict(
+                                mode="supplied",
+                                forward_s_inv=rate,
+                                reverse_s_inv=0.0,
+                                unit="s^-1",
+                                source=layer["evidence"],
+                                evidence_kind="replay",
+                                reservoir_change={cfg.reservoir: change},
+                            ),
+                        )
+                    )
+    return {
+        "lattice": {
+            "mode": "explicit",
+            "source": f"{source}; {cfg.site_equivalence_ref}",
+            "sites": sites,
+            "edges": [],
+        },
+        "site_types": site_types,
+        "tof_site_types": ["A"],
+        "rules": rules,
+        "inventory": inventory,
+        "seeds": cfg.seeds,
+        "equilibration_s": 0.0,
+        "end_time_s": horizon,
+        "production_blocks": 4,
+    }
+
+
+def _trace_from_native(cfg, params, row, source):
+    ads, _, capacity, initial, _, layer, _ = params
+    is_open = cfg.exchange_model == "immigration_death"
+    feed = layer["exchange_s_inv"] * capacity * layer["bulk_activity"] if is_open else 0.0
+    efflux = layer["exchange_s_inv"] if is_open else 0.0
+    events = []
+    for event in row["inventory_events"]:
+        before = _integer_inventory(event["before"][cfg.reservoir])
+        after = _integer_inventory(event["after"][cfg.reservoir])
+        if after == before:
+            continue
+        rule = event["rule_id"]
+        if rule.startswith("film-bulk:"):
+            direction = rule.split(":")[1]
+            rate = feed if direction == "feed" else efflux * before
         else:
-            yields[product_order[channel - 2]] += 1
-            occupancy -= 1
-        if trace_requested:
-            spatial_events.append(
-                dict(
-                    index=event_index,
-                    time_s=time,
-                    event=("adsorption", "desorption")[channel] if channel < 2 else "product",
-                    product=product_order[channel - 2] if channel >= 2 else None,
-                    before_count=before_count,
-                    after_count=count,
-                    before_occupied_sites=before_occupancy,
-                    after_occupied_sites=occupancy,
-                    total_propensity_s_inv=float(summed),
-                )
+            if rule != cfg.adsorption_step:
+                raise ValueError("finite_film_unexpected_inventory_rule")
+            direction = "consume" if event["direction"] == "forward" else "release"
+            rate = (
+                ads["forward_s_inv"] * (before / capacity)
+                if direction == "consume"
+                else ads["reverse_s_inv"]
             )
-    else:
-        raise ValueError("finite_film_reference_event_budget_exhausted")
-    if (
-        count < 0
-        or not 0 <= occupancy <= cfg.site_count
-        or count + occupancy + sum(yields.values()) != initial + covered
-    ):
-        raise ValueError("finite_film_reference_particle_balance_failure")
-    trace = dict(
-        basis="closed_unit_exchange",
-        source_ref=f"{source}; seed={seed}",
-        evidence_kind="controlled",
+        events.append(
+            dict(
+                index=len(events),
+                time_s=event["time_s"],
+                direction=direction,
+                before_count=before,
+                after_count=after,
+                rate_per_assignment_s_inv=rate,
+            )
+        )
+    return dict(
+        basis="immigration_death_unit_exchange" if is_open else "closed_unit_exchange",
+        source_ref=f"{source}; seed={row['seed']}",
+        evidence_kind="producer_trace",
         reservoir=cfg.reservoir,
         amount_per_activity=capacity,
         initial_count=initial,
-        end_time_s=horizon,
-        final_count=count,
+        end_time_s=row["trajectory_time_s"],
+        final_count=_integer_inventory(row["inventory"][cfg.reservoir]),
         event_count=len(events),
-        events_complete=True,
-        consume_unit_activity_rate_s_inv=k_ads,
-        release_rate_s_inv=k_des,
+        events_complete=row["inventory_event_count"] == len(row["inventory_events"]),
+        consume_unit_activity_rate_s_inv=ads["forward_s_inv"],
+        release_rate_s_inv=ads["reverse_s_inv"],
+        feed_rate_s_inv=feed,
+        efflux_per_particle_s_inv=efflux,
         events=events,
     )
-    return dict(
-        seed=seed,
-        final_count=count,
-        final_occupied_sites=occupancy,
-        product_counts=yields,
-        inventory_audit=audit_inventory_trace(trace),
-        **({"inventory_trace": trace, "spatial_events": spatial_events} if trace_requested else {}),
+
+
+def _run(cfg, params, source):
+    if cfg.checkpoint is not None and any(
+        row.get("event_count", 0) + cfg.event_budget > 4096
+        for row in cfg.checkpoint.get("replicas", [])
+        if isinstance(row, dict) and type(row.get("event_count")) is int
+    ):
+        raise ValueError("finite_film_checkpoint_event_history_limit")
+    native = run_lattice_kmc(
+        _model_document(cfg, params, source),
+        options={
+            "event_budget": cfg.event_budget,
+            "detail": "replicas",
+            "rate_update": "full",
+        },
+        checkpoint=cfg.checkpoint,
     )
+    products = list(params[1])
+    rows = []
+    for row in native["replicas"]:
+        trace = _trace_from_native(cfg, params, row, source)
+        product_counts = {
+            product: _integer_inventory(row["inventory"][f"product:{product}"])
+            for product in products
+        }
+        occupied = sum(state == "C" for state in row["site_state"].values())
+        audit = (
+            audit_inventory_trace(trace)
+            if trace["end_time_s"] > 0
+            else {"status": "unknown", "reason": "zero_observed_duration"}
+        )
+        if audit["status"] == "verified":
+            total = trace["final_count"] + occupied + sum(product_counts.values())
+            expected = params[3] + params[4] + audit["feed_count"] - audit["efflux_count"]
+            if total != expected:
+                raise ValueError("finite_film_reference_particle_balance_failure")
+        rows.append(
+            {
+                "seed": row["seed"],
+                "final_count": trace["final_count"],
+                "final_occupied_sites": occupied,
+                "product_counts": product_counts,
+                "observation_time_s": trace["end_time_s"],
+                "spatial_event_count": row["inventory_event_count"],
+                "retained_spatial_event_count": len(row["inventory_events"]),
+                "inventory_audit": audit,
+                **(
+                    {"inventory_trace": trace, "spatial_events": trace["events"]}
+                    if row["seed"] in cfg.trace_seeds
+                    else {}
+                ),
+            }
+        )
+    return native, rows
 
 
 def _reversible_endpoint(cfg, parameters, horizon):
@@ -285,6 +419,19 @@ def _reversible_endpoint(cfg, parameters, horizon):
     )
 
 
+def _open_equilibrium(parameters):
+    ads, products, capacity, _, _, layer, _ = parameters
+    if products or not layer["exchange_s_inv"]:
+        return None
+    activity = layer["bulk_activity"]
+    forward = ads["forward_s_inv"] * activity
+    return dict(
+        basis="reversible_poisson_inventory_binomial_site_occupancy",
+        expected_reservoir_count=capacity * activity,
+        expected_coverage=forward / (forward + ads["reverse_s_inv"]),
+    )
+
+
 def solve_finite_film(prediction, request, source):
     cfg = FiniteFilm.model_validate(request)
     if (
@@ -293,14 +440,39 @@ def solve_finite_film(prediction, request, source):
         or (set(cfg.trace_seeds) - set(cfg.seeds))
     ):
         raise ValueError("finite_film_requires_distinct_seeds_and_known_trace_seeds")
+    condition = None
+    if prediction.get("type") == "open_condition_sweep":
+        selected = cfg.sweep_condition
+        if selected is None or selected.grid_sha256 != prediction["grid_sha256"]:
+            raise ValueError("finite_film_requires_matching_sweep_grid_and_condition")
+        row = next(
+            (row for row in prediction["conditions"] if row["index"] == selected.index), None
+        )
+        if (
+            row is None
+            or row["status"] != "evaluated"
+            or row.get("prediction", {}).get("type") != "open_mass_action"
+        ):
+            raise ValueError("finite_film_requires_evaluated_full_sweep_condition")
+        condition = {
+            "grid_sha256": selected.grid_sha256,
+            **{key: value for key, value in row.items() if key != "prediction"},
+        }
+        source = f"{source}; grid:{selected.grid_sha256}; condition:{selected.index}"
+        prediction = row["prediction"]
+    elif cfg.sweep_condition is not None:
+        raise ValueError("finite_film_requires_matching_sweep_grid_and_condition")
     params = _closed_cell(prediction, cfg)
     ads, products, capacity, initial, covered, _, horizon = params
     upstream = prediction.get("uncertainty", {})
-    omission = _exchange_bound(cfg, params, upstream)
+    is_open = cfg.exchange_model == "immigration_death"
+    omission = None if is_open else _exchange_bound(cfg, params, upstream)
+    if is_open and cfg.require_paired_bulk_activity:
+        raise ValueError("finite_film_paired_bulk_activity_requires_closed_omission_review")
     ratio = _product_ratio(cfg, products, ads["temperature_k"])
-    rows = [_run(cfg, params, seed, horizon, source) for seed in cfg.seeds]
+    native, rows = _run(cfg, params, source)
     selection = None
-    if products:
+    if products and native["status"] == "complete":
         samples = np.asarray([[row["product_counts"][key] for key in products] for row in rows])
         scale = cfg.site_count * horizon
         flux = dict(zip(products, samples.mean(0) / scale, strict=True))
@@ -324,14 +496,22 @@ def solve_finite_film(prediction, request, source):
             else None
         )
     return dict(
-        status="ok",
-        model="closed_independent_site_finite_film_reference",
+        status="ok" if native["status"] == "complete" else "partial",
+        model=f"{cfg.exchange_model}_independent_site_finite_film_reference",
+        solver=native["solver"],
+        rate_update=native["rate_update"],
+        solver_input_sha256=native["input_sha256"],
+        solver_result_status=native["status"],
+        **({"checkpoint": native["checkpoint"]} if native["status"] != "complete" else {}),
         source_ref=source,
+        sweep_condition=condition,
         site_equivalence_ref=cfg.site_equivalence_ref,
         coupled_to_spatial_events=True,
         reference_state=ads["reference_state"],
         temperature_k=ads["temperature_k"],
         amount_per_activity=capacity,
+        bulk_activity=params[5]["bulk_activity"],
+        exchange_s_inv=params[5]["exchange_s_inv"] if is_open else 0.0,
         rates_per_assignment_s_inv=dict(
             adsorption_at_unit_activity=ads["forward_s_inv"],
             desorption=ads["reverse_s_inv"],
@@ -348,11 +528,17 @@ def solve_finite_film(prediction, request, source):
         site_count=cfg.site_count,
         initial_count=initial,
         initial_occupied_sites=covered,
-        bulk_exchange_omitted_probability_upper_bound=omission["checked_upper_bound"],
+        bulk_exchange_omitted_probability_upper_bound=omission["checked_upper_bound"]
+        if omission
+        else None,
         omitted_exchange_evidence=omission,
         conditional_product_ratio=ratio,
         reversible_exact_endpoint=_reversible_endpoint(cfg, params, horizon)
-        if not products
+        if not products and (not is_open or not params[5]["exchange_s_inv"])
+        else None,
+        open_reversible_equilibrium=_open_equilibrium(params) if is_open else None,
+        volume={"value_nm3": cfg.volume_nm3, "source_ref": cfg.volume_source_ref}
+        if cfg.volume_nm3 is not None
         else None,
         thermal_flux_uncertainty="not_propagated",
         upstream_sampling=dict(
