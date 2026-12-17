@@ -402,7 +402,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_free_energy",
-            description="Estimate alchemical free-energy differences with FEP, BAR, TI or PyMBAR. Results stay exploratory until equilibration and overlap are qualified.",
+            description="Estimate A to B free energy in kJ/mol. Forward work A to B, reverse work B to A. TI means do not support blocks. MBAR uses dimensionless potentials at one temperature.",
             input_schema=object_schema({
                 "temperature_k": {"type":"number","exclusiveMinimum":0},
                 "method": {"enum":["fep_forward","fep_reverse","bar","ti","mbar"]},
@@ -414,12 +414,21 @@ def tools() -> list[ToolSpec]:
                 "reduced_potentials": {"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1}},
                 "sample_counts": {"type":"array","items":{"type":"integer","minimum":1},"minItems":2},
                 **refs,
-            }, required=["temperature_k"]),
+            }, required=["temperature_k"]) | {"oneOf": [
+                {"properties":{"method":{"const":"bar"}}, "required":["forward_delta_u_kj_mol","reverse_delta_u_kj_mol"]},
+                *[{"properties":{"method":{"const":method}}, "required":["method", *keys]}
+                  for method, keys in (
+                      ("fep_forward", ["forward_delta_u_kj_mol"]),
+                      ("fep_reverse", ["reverse_delta_u_kj_mol"]),
+                      ("ti", ["lambda","dudlambda_kj_mol"]),
+                      ("mbar", ["reduced_potentials","sample_counts"]),
+                  )],
+            ]},
             handler=md_analysis_free_energy,
         ),
         ToolSpec(
             name="md_analysis_transport_properties",
-            description="Compute Green-Kubo or Einstein-Helfand transport diagnostics from explicitly unit-labelled time series.",
+            description="Green-Kubo uses uniformly sampled shear stress (bar) or total charge current (e nm/ps), volume in nm^3. Einstein-Helfand returns a descriptive slope only.",
             input_schema=object_schema({
                 "method": {"enum":["green_kubo","einstein_helfand"]},
                 "property": {"enum":["viscosity","conductivity"]},
@@ -435,7 +444,10 @@ def tools() -> list[ToolSpec]:
                 "fit_start_ps": {"type":"number","minimum":0},
                 "fit_end_ps": {"type":"number","exclusiveMinimum":0},
                 **refs,
-            }, required=["method","property","time_ps","temperature_k"]),
+            }, required=["method","property","time_ps","temperature_k"]) | {"oneOf": [
+                {"properties":{"method":{"const":"green_kubo"}}, "required":["observable","observable_unit","volume_nm3"]},
+                {"properties":{"method":{"const":"einstein_helfand"}}, "required":["flux","flux_unit","fit_start_ps","fit_end_ps"]},
+            ]},
             handler=md_analysis_transport_properties,
         ),
     ]

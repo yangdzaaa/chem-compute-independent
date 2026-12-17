@@ -32,14 +32,16 @@ def _fep_forward(delta, beta):
 
 
 def _fep_reverse(reverse, beta):
-    log_mean = logsumexp(beta * reverse) - math.log(len(reverse))
-    return log_mean / beta
+    return -_fep_forward(reverse, beta)
 
 
 def _bar(forward, reverse, beta):
+    # PyMBAR 4 other_estimators.bar_zero uses M=ln(N_F/N_R).
+    shift = math.log(len(forward) / len(reverse))
+
     def equation(delta):
-        left = expit(-beta * (forward - delta)).sum()
-        right = expit(-beta * (reverse + delta)).sum()
+        left = expit(-beta * (forward - delta) - shift).sum()
+        right = expit(-beta * (reverse + delta) + shift).sum()
         return left - right
 
     values = np.r_[forward, -reverse]
@@ -51,8 +53,8 @@ def _bar(forward, reverse, beta):
         )
     delta = float(brentq(equation, lo, hi, xtol=1e-12, rtol=1e-12))
     overlap = min(
-        float(np.mean(expit(-beta * (forward - delta)))),
-        float(np.mean(expit(-beta * (reverse + delta)))),
+        float(np.mean(expit(-beta * (forward - delta) - shift))),
+        float(np.mean(expit(-beta * (reverse + delta) + shift))),
     )
     if overlap < 1e-6:
         raise ValueError("BAR bidirectional work distributions have insufficient overlap")
@@ -72,13 +74,13 @@ def _estimate(forward, reverse, beta, method):
 def _uncertainty(forward, reverse, beta, method, blocks):
     if blocks is None:
         return dict(blocks=None, status="not_requested", ci95_kj_mol=None)
-    forward_blocks = _blocks(forward, blocks)
+    forward_blocks = _blocks(forward, blocks) if forward is not None else None
     reverse_blocks = _blocks(reverse, blocks) if reverse is not None else None
     estimates = []
     for index in range(blocks):
         estimates.append(
             _estimate(
-                forward_blocks[index],
+                forward_blocks[index] if forward_blocks is not None else None,
                 reverse_blocks[index] if reverse_blocks is not None else None,
                 beta,
                 method,
@@ -105,24 +107,12 @@ def _ti(lambdas, derivatives, blocks):
     x, y = lambdas[order], derivatives[order]
     if np.any(np.diff(x) <= 0):
         raise ValueError("TI lambda values must be strictly increasing")
-    delta = float(np.trapezoid(y, x))
+    from scipy.integrate import trapezoid
+
+    delta = float(trapezoid(y, x))
     result = dict(lambda_values=x.tolist(), mean_dudlambda=y.tolist())
     if blocks is not None:
-        groups = _blocks(np.arange(len(x)), blocks)
-        estimates = []
-        for group in groups:
-            if len(group) < 2:
-                raise ValueError("each TI block needs at least two lambda points")
-            estimates.append(float(np.trapezoid(y[group], x[group])))
-        estimates = np.asarray(estimates)
-        from scipy.stats import t
-
-        half = estimates.std(ddof=1) / math.sqrt(len(estimates)) * t.ppf(0.975, len(estimates) - 1)
-        result["block_uncertainty"] = dict(
-            blocks=blocks,
-            estimates_kj_mol=estimates.tolist(),
-            ci95_kj_mol=[float(estimates.mean() - half), float(estimates.mean() + half)],
-        )
+        raise ValueError("TI window means cannot supply time blocks. Omit blocks.")
     return delta, result
 
 
@@ -148,27 +138,39 @@ def estimate(spec):
             scientific_qualification_passed=False,
             limitations="Trapezoidal TI over supplied lambda means. Equilibration, lambda overlap and correlated error require independent evidence.",
         )
-    forward = _array(spec["forward_delta_u_kj_mol"], "forward_delta_u_kj_mol")
+    forward_values = spec.get("forward_delta_u_kj_mol")
+    forward = (
+        _array(forward_values, "forward_delta_u_kj_mol") if forward_values is not None else None
+    )
     reverse_values = spec.get("reverse_delta_u_kj_mol")
     reverse = (
         _array(reverse_values, "reverse_delta_u_kj_mol") if reverse_values is not None else None
     )
-    if method == "bar" and reverse is None:
-        raise ValueError("BAR requires reverse_delta_u_kj_mol")
+    if method in ("bar", "fep_reverse") and reverse is None:
+        raise ValueError(f"{method} requires reverse_delta_u_kj_mol")
+    if method in ("bar", "fep_forward") and forward is None:
+        raise ValueError(f"{method} requires forward_delta_u_kj_mol")
     delta = _estimate(forward, reverse, beta, method)
     result = dict(
         method=method,
         delta_kj_mol=delta,
         temperature_k=temperature,
         sample_counts=dict(
-            forward=len(forward), reverse=len(reverse) if reverse is not None else 0
+            forward=len(forward) if forward is not None else 0,
+            reverse=len(reverse) if reverse is not None else 0,
         ),
-        uncertainty=_uncertainty(forward, reverse, beta, method, blocks),
+        uncertainty=_uncertainty(
+            forward if method != "fep_reverse" else None,
+            reverse if method != "fep_forward" else None,
+            beta,
+            method,
+            blocks,
+        ),
         units="kJ/mol",
         scientific_qualification_passed=False,
         limitations="FEP/BAR use raw supplied work values. Time correlation, equilibration, bidirectional overlap and force-field comparability require independent evidence.",
     )
-    if reverse is not None:
+    if reverse is not None and forward is not None:
         result["fep_crosscheck_kj_mol"] = dict(
             forward=_fep_forward(forward, beta),
             reverse=_fep_reverse(reverse, beta),
@@ -182,10 +184,17 @@ def mbar_delta(spec):
         from pymbar import MBAR
     except ImportError as exc:
         raise ValueError("MBAR requires the installed PyMBAR extra") from exc
+    temperature = float(spec["temperature_k"])
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature_k must be positive")
+    rt = R_KJ_MOL_K * temperature
     reduced = np.asarray(spec["reduced_potentials"], dtype=float)
-    counts = np.asarray(spec["sample_counts"], dtype=int)
+    counts = np.asarray(spec["sample_counts"])
     if (
         reduced.ndim != 2
+        or counts.ndim != 1
+        or len(counts) < 2
+        or counts.dtype.kind not in "iu"
         or reduced.shape[0] != len(counts) + 1
         or np.any(counts <= 0)
         or not np.isfinite(reduced).all()
@@ -199,8 +208,9 @@ def mbar_delta(spec):
     delta = model.compute_free_energy_differences(compute_uncertainty=True)
     return dict(
         method="mbar",
-        free_energy_differences_kj_mol=np.asarray(delta["Delta_f"]).tolist(),
-        uncertainty_kj_mol=np.asarray(delta["dDelta_f"]).tolist(),
+        temperature_k=temperature,
+        free_energy_differences_kj_mol=(rt * np.asarray(delta["Delta_f"])).tolist(),
+        uncertainty_kj_mol=(rt * np.asarray(delta["dDelta_f"])).tolist(),
         overlap=model.compute_overlap()["matrix"].tolist(),
         scientific_qualification_passed=False,
         limitations="PyMBAR statistical uncertainty assumes the supplied reduced potentials and sample counts are comparable. Time correlation and equilibration remain external evidence.",

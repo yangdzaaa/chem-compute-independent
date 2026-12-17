@@ -341,7 +341,9 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `md_analysis_transport_properties` 接收单位明确的时间序列。Green-Kubo 的黏度输入应为 bar 应力分量，电导输入应为 e·nm/ps 电流分量，使用 `volume_nm3` 和 `temperature_k`。Einstein-Helfand 使用对应通量的累计积分并在显式 `fit_start_ps`、`fit_end_ps` 上给出斜率。`max_lag` 和 `blocks` 控制相关函数与块诊断。输出是描述性积分或斜率，须检查平台、块长、系综、体积和单位后再使用。
 
-本机 `main-py312` 已有 PyMBAR 4.0.3，源码 MCP 的 MBAR 结果已用两态解析约化势交叉。`alchemlyb`、OpenFF、AmberTools 和 ParmEd 当前没有可用登记，本批不把它们的功能冒充为已验证。需要这些工具生成的拓扑或 BAR 统计时，先核对环境和输入来源，再用等价单位与样本计数复算。
+正向功按 A→B、反向功按 B→A 输入，输出统一为 A→B。反向 FEP 可单独传反向样本。BAR 按两方向样本数比修正。TI 的窗口均值不能当作独立时间块，请去掉 `blocks`。PyMBAR 的各行必须使用同一温度，以 RT 将约化自由能和误差换算为 kJ/mol。按实际运行环境查 PyMBAR 及外部拓扑工具，保留样本计数和输入来源。
+
+Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 xy/xz/yz，或按 xx/yy/zz/xy/xz/yz 排列的应力，黏度只取剪切项。电导率输入一个或三个方向的总电流 Σqᵢvᵢ，先还原任何已除体积的电流密度。每块至少 16 帧且能覆盖相同的积分区间，否则延长采样或缩短 `max_lag`。以下构造数据只核对单位。
 
 ```json mcp=md_analysis_transport_properties case=green_kubo_viscosity
 {
@@ -351,9 +353,8 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
   "volume_nm3": 8,
   "observable_unit": "bar",
   "time_ps": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-  "observable": [[1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]],
-  "max_lag": 8,
-  "blocks": 2
+  "observable": [[-1], [-1], [-1], [-1], [-1], [-1], [-1], [-1], [1], [1], [1], [1], [1], [1], [1], [1]],
+  "max_lag": 1
 }
 ```
 

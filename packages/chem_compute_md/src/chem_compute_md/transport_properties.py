@@ -5,8 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-
-K_B_KJ_MOL_K = 0.00831446261815324
+from scipy.constants import Boltzmann, elementary_charge
 
 
 def _series(values, name):
@@ -32,11 +31,12 @@ def _blocks(values, count):
 
 
 def _acf(values, max_lag):
+    from scipy.signal import correlate
+
     centered = values - values.mean(axis=0, keepdims=True)
-    result = np.empty((max_lag + 1, values.shape[1]))
-    for lag in range(max_lag + 1):
-        result[lag] = np.mean(centered[: len(values) - lag] * centered[lag:], axis=0)
-    return result
+    n = len(values)
+    sums = [correlate(x, x, mode="full")[n - 1 : n + max_lag] for x in centered.T]
+    return np.asarray(sums).T / (n - np.arange(max_lag + 1))[:, None]
 
 
 def _integral(time, acf):
@@ -48,8 +48,15 @@ def _integral(time, acf):
 def green_kubo(spec):
     time = np.asarray(spec["time_ps"], dtype=float)
     values = _series(spec["observable"], "observable")
-    if time.ndim != 1 or len(time) != len(values) or np.any(np.diff(time) <= 0):
+    if (
+        time.ndim != 1
+        or len(time) != len(values)
+        or not np.isfinite(time).all()
+        or np.any(np.diff(time) <= 0)
+    ):
         raise ValueError("time_ps must be strictly increasing and match observable rows")
+    if not np.allclose(np.diff(time), time[1] - time[0], atol=0):
+        raise ValueError("Green-Kubo lag averaging requires uniform time spacing")
     temperature = float(spec["temperature_k"])
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("temperature_k must be positive")
@@ -68,24 +75,25 @@ def green_kubo(spec):
     if kind == "viscosity":
         if spec["observable_unit"] != "bar":
             raise ValueError("viscosity Green-Kubo expects pressure/stress in bar")
-        # bar² * ps * nm³ / (kJ/mol) -> mPa s
-        factor = volume_nm3 * 1e-4 / (K_B_KJ_MOL_K * temperature)
-        labels = ["xx", "yy", "zz", "xy", "xz", "yz"]
+        # V/(k_B T) times integrated shear stress correlation in SI, then Pa s to mPa s.
+        factor = volume_nm3 * 1e-27 * 1e10 * 1e-12 * 1e3 / (Boltzmann * temperature)
+        labels = {1: ["shear"], 3: ["xy", "xz", "yz"], 6: ["xx", "yy", "zz", "xy", "xz", "yz"]}[
+            values.shape[1]
+        ]
     else:
         if spec["observable_unit"] != "e_nm_ps":
             raise ValueError("conductivity Green-Kubo expects charge flux in e nm/ps")
-        # e² nm²/ps² * ps * nm³ / (kJ/mol) -> S/m
+        if values.shape[1] == 6:
+            raise ValueError("Total charge current requires one or three components")
+        # Total charge current sum(q_i v_i), so divide by V k_B T.
         factor = (
-            volume_nm3
-            * 1.602176634e-19**2
-            * 1e9
-            / (K_B_KJ_MOL_K * temperature * 1000 * 1.602176634e-19)
+            (elementary_charge * 1e3) ** 2 * 1e-12 / (volume_nm3 * 1e-27 * Boltzmann * temperature)
         )
-        labels = ["jx", "jy", "jz"]
+        labels = ["current"] if values.shape[1] == 1 else ["jx", "jy", "jz"]
     estimates = integral[-1] * factor
     if kind == "viscosity" and len(estimates) == 6:
-        estimates = np.asarray([np.mean(estimates[:3]), np.mean(estimates[3:])])
-        labels = ["diagonal_mean", "off_diagonal_mean"]
+        estimates = estimates[3:]
+        labels = labels[3:]
     result = dict(
         method="green_kubo",
         property=kind,
@@ -95,6 +103,7 @@ def green_kubo(spec):
         cumulative_integral=integral.tolist(),
         estimate=estimates.tolist(),
         components=labels,
+        correlation_components=(["xx", "yy", "zz", *labels] if values.shape[1] == 6 else labels),
         volume_nm3=volume_nm3,
         temperature_k=temperature,
         block_count=spec.get("blocks"),
@@ -103,15 +112,20 @@ def green_kubo(spec):
     )
     if spec.get("blocks") is not None:
         block_estimates = []
-        block_size = len(values) // spec["blocks"]
-        for index, block in enumerate(_blocks(values, spec["blocks"])):
+        blocks = _blocks(values, spec["blocks"])
+        block_size = len(blocks[0])
+        if max_lag >= block_size - 1:
+            raise ValueError(
+                "Use a shorter max_lag or longer blocks for the same integration interval"
+            )
+        for index, block in enumerate(blocks):
             block_time = time[index * block_size : (index + 1) * block_size]
             block_spec = dict(
                 spec,
                 observable=block.tolist(),
                 time_ps=(block_time - block_time[0]).tolist(),
                 blocks=None,
-                max_lag=min(max_lag, len(block) // 2 - 1),
+                max_lag=max_lag,
             )
             block_estimates.append(green_kubo(block_spec)["estimate"])
         block_estimates = np.asarray(block_estimates, dtype=float)
@@ -126,7 +140,12 @@ def green_kubo(spec):
 def einstein_helfand(spec):
     time = np.asarray(spec["time_ps"], dtype=float)
     values = _series(spec["flux"], "flux")
-    if len(time) != len(values) or np.any(np.diff(time) <= 0):
+    if (
+        time.ndim != 1
+        or len(time) != len(values)
+        or not np.isfinite(time).all()
+        or np.any(np.diff(time) <= 0)
+    ):
         raise ValueError("time_ps must match flux rows and increase")
     if spec["property"] not in ("viscosity", "conductivity"):
         raise ValueError("property must be viscosity or conductivity")
