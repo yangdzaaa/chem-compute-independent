@@ -713,7 +713,7 @@ def _permutation(model, x, y, groups, names, repeats, seed):
     return dict(zip(names, deltas.mean(axis=0).tolist(), strict=True))
 
 
-def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
+def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False, include_test_predictions=False):
     import numpy as np
     import sklearn
 
@@ -778,7 +778,7 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
     if pysr and not _symbolic_worker:
         from chem_compute_ml.symbolic_regression import run_symbolic_worker
 
-        return run_symbolic_worker(batch, matrix_spec)
+        return run_symbolic_worker(batch, matrix_spec, include_test_predictions=include_test_predictions)
     final_fit = bool(independent or batch.candidates or batch.verify_reload or batch.export_model or symbolic)
     tuning_reports = {}
     if batch.tuning is not None:
@@ -968,6 +968,8 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False):
         calibration = intervals(
             [dict(split="train", element=r.element) for r in rows] + predictions, batch.coverage
         )
+        if include_test_predictions:
+            result["test_predictions"] = [row for row in predictions if row["split"] == "test"]
         if "radius" in calibration:
             for candidate in result["candidates"]:
                 candidate.update(

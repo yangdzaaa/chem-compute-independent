@@ -268,6 +268,106 @@ def test_acquisition_feedback(call):
     assert "acquisition_parent_request_mismatch" in call(req)["message"]
 
 
+def test_acquisition_constraints_are_reported_before_pareto_selection(call):
+    request = training()
+    artifact = call(request)["receipt"]
+    pool = matrix(10, 5, offset=10)
+    rows = [
+        dict(
+            sample_id=key,
+            parent_id=key,
+            rotation_group=key,
+            material_id=key,
+            cost=1 if index != 3 else 2,
+            element="Fe" if index < 4 else "Ni",
+            species="O",
+        )
+        for index, key in enumerate(pool["samples"])
+    ]
+    query = dict(
+        operation="predict_grouped_v1",
+        artifact=artifact["artifact"],
+        expected_sha256=artifact["artifact_sha256"],
+        feature_matrix=pool,
+        acquisition=dict(
+            rows=rows,
+            count=2,
+            budget=3,
+            cost_unit="job",
+            diversity_weight=0.2,
+            outside="explore",
+            selection_mode="pareto",
+            objectives={"prediction": "minimize", "cost": "minimize"},
+            constraints=dict(
+                max_cost=1,
+                max_prediction=3.0,
+                allowed_elements=["Fe"],
+            ),
+        ),
+    )
+    plan = call(query)["receipt"]["acquisition"]
+    assert plan["cost"] <= 2
+    assert plan["excluded"]["constraint_max_cost"] >= 1
+    assert plan["excluded"]["constraint_element"] >= 1
+    assert all(
+        row["element"] == "Fe"
+        and row["cost"] == 1
+        and row["sample_id"] in {candidate["sample_id"] for candidate in rows}
+        for row in plan["selected"]
+    )
+
+
+def test_acquisition_feedback_preserves_failed_and_running_without_new_labels(call):
+    request = training()
+    original = call(request)["receipt"]
+    pool = matrix(10, 4, offset=10)
+    rows = [
+        dict(
+            sample_id=key,
+            parent_id=key,
+            rotation_group=key,
+            material_id=key,
+            cost=1,
+            element="Fe",
+            species="O",
+        )
+        for key in pool["samples"]
+    ]
+    query = dict(
+        operation="predict_grouped_v1",
+        artifact=original["artifact"],
+        expected_sha256=original["artifact_sha256"],
+        feature_matrix=pool,
+        acquisition=dict(
+            rows=rows,
+            count=3,
+            budget=3,
+            cost_unit="job",
+            diversity_weight=0,
+            outside="explore",
+        ),
+    )
+    plan = call(query)["receipt"]["acquisition"]
+    failed, running, pending = [row["sample_id"] for row in plan["selected"]]
+    request["feedback"] = dict(
+        plan=plan,
+        expected_plan_sha256=plan["plan_sha256"],
+        new_batches=0,
+        outcomes=[
+            dict(sample_id=failed, status="failed", reason="resource_limit"),
+            dict(sample_id=running, status="running"),
+        ],
+    )
+    updated = call(request)["receipt"]
+    feedback = updated["matrix"]["feedback"]
+    assert feedback["appended"] == []
+    assert feedback["failed"] == {failed: "resource_limit"}
+    assert feedback["running"] == [running]
+    assert pending in feedback["pending"]
+    assert feedback["statuses"] == {failed: "failed", running: "running"}
+    assert updated["artifact_sha256"] == original["artifact_sha256"]
+
+
 def test_temporal_feedback_and_dataset_version(call):
     request = training()
     request["prospective_holdout"] = True
@@ -813,6 +913,15 @@ def test_sissopp_dimensional_skill_pinned_native_and_formula_reload(tmp_path, mo
         assert fitted["metrics"]["mae"] < 1e-10
         assert fitted["symbolic"]["native_settings"]["fix_intercept"]
         assert fitted["reload"]["identical_predictions"]
+        tree = invoke(source, dict(
+            request, model_family="random_forest", sissopp=None, trees=16,
+        ), next(sequence))["receipt"]
+        def assignments(rows):
+            return [(r["sample_id"], r["fold"], r["group"]) for r in rows]
+
+        assert assignments(fitted["predictions"]) == assignments(tree["predictions"])
+        assert fitted["baseline"] == tree["baseline"]
+        assert fitted["metrics"]["mae"] < tree["metrics"]["mae"]
         blocked = dict(request, sissopp=dict(request["sissopp"], fit_intercept=True))
         assert "sissopp_fitted_intercept_requires_dimensionless_target" in invoke(
             source, blocked, next(sequence),
@@ -1195,6 +1304,158 @@ def test_pareto_fronts_match_exhaustive_dominance_with_ties():
 
     points = [(0, 3), (3, 0), (2, 2), (3, 3), (4, 4), (0, 3), (2, 4)]
     assert _pareto_ranks(list("abcdefg"), points) == dict(a=0, b=0, c=0, d=1, e=2, f=0, g=1)
+
+
+def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monkeypatch):
+    from itertools import count
+
+    pytest.importorskip("botorch", exc_type=ImportError)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "ml_train_evaluate_predictions"
+    options = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    server = start_mcp_server("compute", env_overrides=options)
+    sequence = count(2)
+
+    def invoke(request):
+        return call_mcp_tool(server, "chem_compute_call_tool", dict(
+            server="ml-train", tool=tool, arguments=dict(project_root=str(tmp_path), request=request),
+        ), next(sequence))["result"]
+
+    def receipt(request):
+        response = invoke(request)
+        assert response["status"] == "ok", response.get("message", response)
+        return response["receipt"]
+
+    try:
+        initialize_mcp(server)
+        assert "ml-train" in call_mcp_tool(
+            server, "chem_compute_list_servers", {"compact": True}, next(sequence),
+        )["servers"]
+        schema = call_mcp_tool(server, "chem_compute_list_tools", {
+            "server": "ml-train", "tool": tool, "detail": "full",
+        }, next(sequence))
+        assert "MultiobjectiveSelection" in schema["tools"][0]["inputSchema"]["$defs"]
+        energy = training()
+        energy["target"]["name"] = "energy"
+        charge = deepcopy(energy)
+        charge["target"] = dict(name="charge_transfer", unit="1", source="fixture population analysis")
+        for row in charge["labels"]:
+            row.update(label=(row["label"] + 1.0) / 10, reference="clean partition", settings_hash="population")
+        fit_request = skill_example("chem-ml-real-compute-runbook", tool, case="multiobjective-fit")["request"]
+        fit_request["targets"] = [energy, charge]
+        fitted = receipt(fit_request)
+        assert fitted["blind_front"]["groups"] == 2
+        assert fitted["blind_front"]["measured_front"] == ["s7", "s8"]
+        leaked = deepcopy(fit_request)
+        leaked["targets"][1]["labels"][-1]["parent_id"] = "changed"
+        assert "multiobjective_incompatible_holdout" in invoke(leaked)["message"]
+        pool = matrix(10, 5, offset=10)
+        query = skill_example("chem-ml-real-compute-runbook", tool, case="multiobjective-selection")["request"]
+        query.update(
+            bundle=fitted["bundle"], expected_bundle_sha256=fitted["bundle_sha256"],
+            feature_matrix=pool, compact=False, cache_policy="use",
+        )
+        query["selection"]["rows"] = [
+            dict(sample_id=key, material_id=key, parent_id=key, rotation_group=key, cost=(5 if i == 4 else 2),
+                 element="Fe", species="O")
+            for i, key in enumerate(pool["samples"])
+        ]
+        query["selection"]["rows"][3]["element"] = "Cu"
+        selected = receipt(query)
+        assert selected["cache_status"] == "miss"
+        plan = selected["plan"]
+        assert plan["front_verification"]["matching"]
+        assert plan["cost"] == 4
+        assert plan["excluded"] == {"holdout_category_or_missing": 1, "over_initial_budget": 1}
+        points = {row["sample_id"]: (
+            row["predictions"]["energy"]["prediction"],
+            -row["predictions"]["charge_transfer"]["prediction"],
+        ) for row in selected["candidates"][:3]}
+        expected = {
+            key for key, point in points.items()
+            if not any(other != point and all(a <= b for a, b in zip(other, point, strict=True))
+                       for other in points.values())
+        }
+        assert set(plan["pareto_front_ids"]) == expected
+        page = receipt(dict(query, expected_plan_sha256=plan["plan_sha256"], page_offset=1, page_size=2))
+        assert page["cache_status"] == "hit"
+        assert page["candidates"] == selected["candidates"][1:3]
+        wrong = invoke(dict(query, expected_bundle_sha256="0" * 64))
+        assert "multiobjective_bundle_digest_mismatch" in wrong["message"]
+        conservative = deepcopy(query)
+        conservative["selection"]["objectives"]["charge_transfer"]["score"] = "conservative"
+        unknown = receipt(conservative)
+        assert not unknown["plan"]["selected"]
+        assert unknown["constraint_diagnostics"]["charge_transfer:interval_unavailable"] == 5
+        repeated = deepcopy(query)
+        duplicated = repeated["feature_matrix"]
+        duplicated["values"][1] = list(duplicated["values"][0])
+        exported = duplicated["ml_export"]
+        lines = list(csv.reader(io.StringIO(exported["csv"])))
+        lines[2][3:] = lines[1][3:]
+        stream = io.StringIO(newline="")
+        csv.writer(stream).writerows(lines)
+        exported["csv"] = stream.getvalue()
+        exported["sha256"] = hashlib.sha256(exported["csv"].encode()).hexdigest()
+        assert "duplicate_feature_vector:s11" in invoke(repeated)["message"]
+        first, second = plan["selected"]
+        key = first["sample_id"]
+        label = dict(
+            energy["labels"][0], label=1.2, sample_id=key, source_sha256=first["source_sha256"],
+            task_id=first["task_id"], material_id=key, parent_id=key, rotation_group=key,
+        )
+        followup = deepcopy(fit_request)
+        followup["targets"][0]["additional_batches"] = [dict(feature_matrix=pool, labels=[label])]
+        followup["feedback"] = dict(
+            plan=plan, expected_plan_sha256=plan["plan_sha256"], new_batches={"energy": 1},
+            outcomes={"charge_transfer": [
+                dict(sample_id=key, status="failed", reason="budget cap"),
+                dict(sample_id=second["sample_id"], status="pending"),
+            ]},
+        )
+        updated = receipt(followup)
+        assert updated["bundle"]["holdout_sha256"] == fitted["bundle"]["holdout_sha256"]
+        assert updated["targets"]["energy"]["feedback"]["appended"] == [key]
+        assert updated["targets"]["charge_transfer"]["missing"] == 1
+        assert updated["targets"]["charge_transfer"]["feedback"]["failed"] == {key: "budget cap"}
+        assert updated["bundle"]["models"]["charge_transfer"] == fitted["bundle"]["models"]["charge_transfer"]
+        later = deepcopy(followup)
+        later["targets"][1]["additional_batches"] = [dict(
+            feature_matrix=pool, labels=[dict(label, label=0.28, reference="clean partition", settings_hash="population")],
+        )]
+        later["feedback"]["new_batches"]["charge_transfer"] = 1
+        later["feedback"]["outcomes"]["charge_transfer"][0] = dict(sample_id=key, status="completed")
+        arrived = receipt(later)
+        assert arrived["targets"]["charge_transfer"]["missing"] == 0
+        assert arrived["bundle"]["holdout_sha256"] == fitted["bundle"]["holdout_sha256"]
+        assert arrived["bundle"]["models"]["energy"] == updated["bundle"]["models"]["energy"]
+        followup["targets"][0]["additional_batches"][0]["labels"][0]["parent_id"] = "forged"
+        assert "acquisition_feedback_source_or_split_mismatch" in invoke(followup)["message"]
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+
+def test_multiobjective_conservative_constraints_use_both_interval_endpoints():
+    from chem_compute_ml.multiobjective_regression import Objective, _objective_values
+
+    objectives = {
+        "energy": Objective(direction="minimize", score="conservative", maximum=3),
+        "charge": Objective(direction="maximize", score="conservative", minimum=0.4),
+    }
+    scored = {
+        "valid": {"energy": {"lower": 1.0, "upper": 2.5}, "charge": {"lower": 0.5, "upper": 0.8}},
+        "straddles": {"energy": {"lower": 1.0, "upper": 3.5}, "charge": {"lower": 0.3, "upper": 0.8}},
+        "missing": {"energy": {"prediction": 2.0}, "charge": {"lower": 0.5, "upper": 0.8}},
+    }
+    points, excluded = _objective_values(objectives, scored)
+    assert points["valid"] == [2.5, -0.5]
+    assert excluded == {
+        "valid": [], "straddles": ["energy:above_maximum", "charge:below_minimum"],
+        "missing": ["energy:interval_unavailable"],
+    }
 
 
 def test_bayesian_skill_log_ei_budget_and_feedback(tmp_path, monkeypatch):

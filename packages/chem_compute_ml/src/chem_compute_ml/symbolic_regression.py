@@ -71,7 +71,7 @@ def _offline_runtime():
     )
 
 
-def run_symbolic_worker(batch, matrix_spec):
+def run_symbolic_worker(batch, matrix_spec, *, include_test_predictions=False):
     """Keep Julia initialization on the child main thread and isolate native errors."""
     _units([*batch.features, batch.target])
     if len(set(batch.symbolic.operators)) != len(batch.symbolic.operators):
@@ -82,6 +82,7 @@ def run_symbolic_worker(batch, matrix_spec):
         request = work / "request.json"
         request.write_text(json.dumps(dict(
             request=batch.model_dump(mode="json"), matrix_spec=matrix_spec,
+            include_test_predictions=include_test_predictions,
         ), allow_nan=False))
         env = local_process.local_science_environment(1)
         source = str(Path(__file__).resolve().parents[1])
@@ -260,6 +261,7 @@ def _run_worker():
 
         result = grouped_regression(
             raw["request"], matrix_spec=raw["matrix_spec"], _symbolic_worker=True,
+            include_test_predictions=raw["include_test_predictions"],
         )
     except (ImportError, OSError, ValueError) as exc:
         record = {"error": str(exc)[:500]}
