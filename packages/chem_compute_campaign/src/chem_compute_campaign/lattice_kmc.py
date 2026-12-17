@@ -11,6 +11,7 @@ import numpy as np
 from pydantic import Field
 
 from .kinetic_handoff import Input
+from .lattice_kmc_backends import input_receipt, probe_backends
 from .lattice_kmc_diagnostics import (
     DiagnosticHistory,
     Diagnostics,
@@ -70,6 +71,7 @@ class Options(Input):
     selectivity: ProductSelectivity | None = None
     diagnostics: Diagnostics | None = None
     rate_study: RateStudy | None = None
+    backend_probe: bool = False
 
 
 class ReplicaCheckpoint(Input):
@@ -105,6 +107,7 @@ def lattice_kmc_schema() -> dict:
         "size_checkpoint": SizeCheckpoint.model_json_schema(),
         "rate_study_checkpoint": RateStudyCheckpoint.model_json_schema(),
         "result_contract_version": RESULT_VERSION,
+        "backend_capabilities": probe_backends(),
     }
 
 
@@ -533,6 +536,12 @@ def _run_single(
     normalized = model.model_dump(mode="json")
     diagnostic_options = controls.diagnostics
     fingerprint = diagnostic_digest(model, diagnostic_options)
+    backend_capabilities = probe_backends() if controls.backend_probe else None
+    receipt = input_receipt(
+        model.model_dump(mode="json"),
+        controls.model_dump(mode="json"),
+        backend_capabilities=backend_capabilities,
+    )
     if len(set(model.seeds)) != len(model.seeds):
         raise ValueError("replica_seeds_must_be_unique")
     normalized["seeds"] = [0]
@@ -832,7 +841,10 @@ def _run_single(
         ],
         "windows": windows,
         "replicas": [metadata for _, _, metadata in observations],
+        "input_receipt": receipt,
     }
+    if backend_capabilities is not None:
+        summary["backend_capabilities"] = backend_capabilities
     if interactions is not None:
         summary["local_detailed_balance"] = deepcopy(interactions.report)
     if model.network is not None:
