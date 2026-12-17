@@ -1059,3 +1059,89 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
     finally:
         process.kill()
         process.wait()
+
+
+def test_phonon_force_series_stdio(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="phonon_force_series")
+    args = example["arguments"]
+    args["workdir"] = str(tmp_path)
+    spec = args["phonon_force_series"]
+    inputs = inputs_for(tmp_path, "phonon")
+    spec["modeling_request"]["source_structure"] = inputs["modeling_request"]["source_structure"]
+    entries = build_specialized_series("phonon", spec["modeling_request"], inputs["analysis_parameters"])
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"), "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    })
+    try:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {})["servers"]
+        schemas = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tools": ["vasp_task_family_check", "vasp_modeling_phonon_analyze"], "detail": "full",
+        })
+        assert "phonon_force_series" in schemas["tools"][0]["inputSchema"]["properties"]
+
+        def read():
+            response = call_mcp_tool(process, "chem_compute_call_tool", example)
+            assert response["call_status"] == "ok", response
+            return response["result"]
+
+        planned = read()
+        assert [row["key"] for row in planned["points"]] == [row["key"] for row in entries]
+        args["mode"] = "acceptance"
+        forces = []
+        for entry in entries:
+            key = entry["key"]
+            directory = tmp_path / key
+            write_outputs(directory, entry)
+            (directory / "INCAR").write_text("NSW=0;IBRION=-1;ENCUT=400\n")
+            (directory / "KPOINTS").write_text("Gamma\n0\nGamma\n1 1 1\n0 0 0\n")
+            (directory / "POTCAR").write_text("fixture potential")
+            xml = directory / "vasprun.xml"
+            candidate = entry["metadata"]["candidate"]["metadata"]
+            direction = np.asarray(candidate["displacement_cartesian_angstrom"])
+            displaced = candidate["displaced_atom_index"]
+            rows = np.zeros((2, 3))
+            rows[displaced] = -direction
+            rows[1 - displaced] = direction
+            forces.append(rows.tolist())
+            force_tags = "".join("<v>" + " ".join(map(str, row)) + "</v>" for row in rows)
+            xml.write_text(xml.read_text()
+                           .replace("</parameters>", '<i name="ENCUT">400</i></parameters>')
+                           .replace("</atominfo>", '<array name="atomtypes"><set><rc><c>2</c><c>Si</c>'
+                                    '<c>28</c><c>4</c><c>PAW_PBE Si</c></rc></set></array></atominfo>')
+                           .replace("<v>0.4 0.5 0.6</v>" * 2, force_tags))
+        last = tmp_path / entries[-1]["key"] / "vasprun.xml"
+        complete = last.read_bytes()
+        last.unlink()
+        missing = read()
+        assert missing["retry_points"] == [entries[-1]["key"]]
+        last.write_bytes(complete)
+        recovered = read()
+        assert recovered["status"] == "ok", recovered
+        assert recovered["reused_points"] == [entry["key"] for entry in entries[:-1]]
+        spec["mesh"] = [2, 2, 2]
+        remeshed = read()
+        assert remeshed["reused_points"] == [entry["key"] for entry in entries]
+        assert sum(remeshed["analysis"]["weights"]) == 8
+        reference = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "vasp", "tool": "vasp_modeling_phonon_analyze", "arguments": {
+                **spec["modeling_request"], **{k: v for k, v in spec.items() if k != "modeling_request"},
+                "forces": forces,
+            },
+        })
+        assert reference["call_status"] == "ok", reference
+        assert remeshed["analysis"]["frequencies_cm1"] == reference["result"]["frequencies_cm1"]
+        last.write_bytes(complete.replace(b">400</i>", b">500</i>"))
+        assert read()["retry_points"] == [entries[-1]["key"]]
+        last.write_bytes(complete)
+        assert read()["analysis"] == remeshed["analysis"]
+    finally:
+        process.kill()
+        process.wait()

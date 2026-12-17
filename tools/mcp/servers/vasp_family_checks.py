@@ -517,6 +517,18 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
 
+    if "phonon_force_series" in arguments:
+        from chem_compute_vasp.modeling.phonon_force_series import inspect_force_series
+
+        if (arguments["task_family"] != "phonon" or "series_directories" in arguments
+                or is_remote_backend(arguments.get("backend"))):
+            raise ValueError("phonon_force_series_requires_local_phonon_workdir")
+        return inspect_force_series(
+            Path(arguments["workdir"]).resolve(), arguments["phonon_force_series"],
+            preflight=arguments.get("mode") in {"preflight", "prepare"},
+            reuse=arguments.get("reuse_observations", False), workers=arguments.get("workers", 1),
+        )
+
     if "series_directories" in arguments:
         if is_remote_backend(arguments.get("backend")):
             raise ValueError("batch_requires_collected_local_directories")

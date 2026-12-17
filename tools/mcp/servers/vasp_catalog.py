@@ -431,6 +431,20 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "description": "Reviewed INCAR tag values. Compare the plan to collected INCAR in preflight and to executed OUTCAR echoes in acceptance.",
                     },
                     "compare_magnetic_axes": _magnetic_axis_review_schema(),
+                    "phonon_force_series": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "Replay generated local static VASP displacements and analyze collected forces with phonopy.",
+                        "required": ["modeling_request", "mesh", "temperatures_k", "imaginary_frequency_tolerance_cm1"],
+                        "properties": {
+                            "modeling_request": {"type": "object",
+                                                 "description": "vasp_modeling_phonon_displacements arguments."},
+                            "mesh": {"type": "array", "minItems": 3, "maxItems": 3,
+                                     "items": {"type": "integer", "minimum": 1, "maximum": 128}},
+                            "temperatures_k": {"type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                                               "items": {"type": "number", "minimum": 0}},
+                            "imaginary_frequency_tolerance_cm1": {"type": "number", "exclusiveMinimum": 0},
+                        },
+                    },
                     "charge_scan": {
                         "type": "object", "additionalProperties": False,
                         "description": "Defect batch. Shared formation references, per-directory charge_state and optional correction_terms_ev/correction_evidence_refs. Chemical bounds [minimum,maximum] per species.",

@@ -1409,19 +1409,20 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
         raise ValueError("specialized_v1_requires_static_NSW0_IBRIONminus1")
     last = run.ionic_steps[-1]
     metadata = entry["metadata"]
+    phonon_force_series = metadata.get("phonon_force_series", False)
     axis = metadata.get("axis")
     value = metadata.get("value")
     cutoff = value["encut"] if axis == "encut_kpoints" else value if axis == "encut" else None
     if cutoff is not None and run.parameters.get("ENCUT") != cutoff:
         raise ValueError("convergence_actual_encut_mismatch")
-    if "axis" in metadata and not getattr(run, "kpoints", None):
+    if ("axis" in metadata or phonon_force_series) and not getattr(run, "kpoints", None):
         raise ValueError("convergence_actual_mesh_missing")
     expected_mesh = metadata.get("reference_kpoints", metadata.get("value") if metadata.get("axis") == "kpoints" else None)
     if axis == "encut_kpoints":
         expected_mesh = value["kpoints"]
     if expected_mesh and list(run.kpoints.kpts[0]) != expected_mesh:
         raise ValueError("convergence_actual_mesh_mismatch")
-    if "axis" in metadata:
+    if "axis" in metadata or phonon_force_series:
         written = Incar.from_file(root / "INCAR")
         for tag in ("NSW", "IBRION", *_METHOD_TAGS):
             if tag in written and written[tag] != run.parameters.get(tag, run.incar.get(tag)):
@@ -1478,7 +1479,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
         if maximum >= metadata["force_threshold"]:
             raise ValueError("relaxed_clean_residual_force_too_large")
         evidence["active_max_force_ev_per_ang"] = maximum
-    if "axis" in metadata:
+    if "axis" in metadata or phonon_force_series:
         fixed = {key: run.parameters.get(key, run.incar.get(key)) for key in _METHOD_TAGS}
         evidence["executed_scan_settings"] = {"ENCUT": fixed["ENCUT"], "mesh": list(run.kpoints.kpts[0])}
         fixed["potcar"] = list(run.potcar_symbols or [])
@@ -1494,10 +1495,16 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
             evidence["reciprocal_mesh_spacing_inv_angstrom"] = (np.linalg.norm(reciprocal, axis=1) / mesh).tolist()
             if axis not in {"kpoints", "encut_kpoints"} or "reference_coefficient" in metadata:
                 fixed["mesh"] = list(run.kpoints.kpts[0])
-        if metadata["axis"] == "volume" and (
+        if (axis == "volume" or phonon_force_series) and (
             not _positive(fixed["ENCUT"]) or not fixed["potcar"] or not fixed.get("mesh")
         ):
-            raise ValueError("eos_requires_effective_cutoff_potential_and_k_mesh_evidence")
+            raise ValueError(("phonon" if phonon_force_series else "eos")
+                             + "_requires_effective_cutoff_potential_and_k_mesh_evidence")
+        if phonon_force_series:
+            import hashlib
+
+            with (root / "POTCAR").open("rb") as stream:
+                fixed["potcar_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         evidence["fixed_settings"] = fixed
     return {**evidence, "key": entry["key"], "structure_sha256": expected.content_sha256,
             "metadata": entry["metadata"], "final_step_index": len(run.ionic_steps) - 1,
