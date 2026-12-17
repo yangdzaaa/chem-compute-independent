@@ -184,7 +184,8 @@ def bind_template(skill, tool, case, arguments):
             bound["dos_batch"].setdefault("window_ev", [-0.5, 0.5])
             bound["dos_batch"].setdefault("near_fermi_ev", 0.25)
     if tool == "ml_train_evaluate_predictions" and case in {
-        "candidate-explanation", "boosted-matrix", "pareto-acquisition"
+        "candidate-explanation", "boosted-matrix", "boosted-replay",
+        "pareto-acquisition", "bayesian-acquisition",
     }:
         request = bound["request"]
         matrices = (request["candidate_explanation"].setdefault("feature_matrices", [])
@@ -207,11 +208,20 @@ def bind_template(skill, tool, case, arguments):
             })
         if case != "candidate-explanation" and request["feature_matrix"] == {}:
             request["feature_matrix"] = matrices[0]
-        if case == "pareto-acquisition" and request["acquisition"]["rows"] == []:
+        if case in {"pareto-acquisition", "bayesian-acquisition"} and request["acquisition"]["rows"] == []:
             request["acquisition"]["rows"] = [
                 dict(sample_id=k, parent_id=k, material_id=k, rotation_group=k, cost=1)
                 for k in matrices[0]["samples"]
             ]
+    if (
+        tool == "ml_train_evaluate_predictions"
+        and case == "symbolic-dimensional"
+        and bound["request"]["rows"] == []
+    ):
+        bound["request"]["rows"] = [
+            dict(sample_id=k, parent_id=k, material_id=k, values=[x], label=2 * x)
+            for k, x in (("left", 1.0), ("right", 2.0))
+        ]
     if tool == "ml_train_evaluate_predictions" and case == "candidate-ranking":
         candidates = bound["request"]["candidate_explanation"]["candidates"]
         if not candidates:
