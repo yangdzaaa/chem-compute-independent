@@ -131,7 +131,9 @@ def project_files_lock(arguments: JsonDict) -> Path:
 class ProjectExecutionRuntime:
     """Production file/remote port injected into engine-specific adapters."""
 
-    def __init__(self, *, executor: Any=run_remote_process, transfer: Any=run_process, snapshot_executor: Any=None) -> None:
+    def __init__(self, *, executor: Any=run_remote_process, transfer: Any=run_process,
+                 snapshot_executor: Any=None, recovery_constraints: Any=None,
+                 recovery_constraint_geometry: Any=None) -> None:
         def execute(**kwargs: Any) -> Any:
             kwargs.setdefault("expected_outputs", [])
             return executor(**kwargs)
@@ -141,6 +143,8 @@ class ProjectExecutionRuntime:
             run_remote_snapshot_process if executor is run_remote_process else None
         )
         self.transfer = transfer
+        self.recovery_constraints = recovery_constraints
+        self.recovery_constraint_geometry = recovery_constraint_geometry
 
     def run_remote_process(self, *args: Any, **kwargs: Any) -> Any:
         return self.executor(*args, **kwargs)

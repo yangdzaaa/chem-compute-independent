@@ -144,17 +144,23 @@ def _canonical_collection(project: Any, binding: Any) -> Any:
     return directory, collection
 
 
-def retain_vasp_collection(record: Any, previous: Any, action: Any, result: dict[str, Any], project_root: Any, *, execution_mode: Any=None) -> Any:
+def retain_vasp_collection(
+    record: Any, previous: Any, action: Any, result: dict[str, Any], project_root: Any, *,
+    authority: Any, execution_mode: Any = None,
+) -> Any:
     """Derive a private binding solely from a verified current collection result."""
     from chem_compute_ops.project_task_store import _calculation_id
 
     if record.get("context", {}).get("engine") != "vasp":
         return None
     project = Path(project_root).resolve()
-    arguments = {"project_root": str(project), "task_id": record["task_id"]}
-    trusted = _trusted_task(arguments)
-    if trusted is None or trusted.get("event_id") != previous.get("event_id"):
+    payload = (authority or {}).get("payload") or {}
+    if not (isinstance(payload.get("record"), dict)
+            or _DIGEST.fullmatch(str(payload.get("event_sha256") or ""))):
         return None
+    if (previous.get("event_id") != payload.get("event_id")
+            or previous.get("recorded_at_ns") != payload.get("event_recorded_at_ns")):
+        raise ValueError("retained_vasp_collection_event_changed")
     same = record.get("calculation_id") == _calculation_id(previous)
     old = deepcopy(previous.get(_FIELD)) if same else None
     collection = result.get("vasp_collection")

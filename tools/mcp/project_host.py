@@ -102,16 +102,32 @@ def _layout_operations():
     return module.inventory, module.organize_project
 
 
+def _vasp_recovery_constraints(poscar, policy, *, scratch, execute):
+    from chem_compute_core.file_output import write_new_bytes
+    from servers.vasp_input_compiler import apply_selective_dynamics_policy_to_poscar
+
+    write_new_bytes(scratch / "POSCAR", poscar)
+    return apply_selective_dynamics_policy_to_poscar(
+        poscar, policy, execute_vaspkit=execute, working_directory=scratch,
+    )
+
+
 def _recover_geometry(arguments, source, record, executor):
     plan = record.get("preparation_plan") or {}
     if str(plan.get("engine_adapter_version") or "").startswith("chem.compute."):
         from chem_compute_campaign.project_workbench import build_project_engines
         from chem_compute_ops.project_application import ProjectApplication
         from chem_compute_ops.project_execution import ProjectExecutionRuntime
+        from servers.structure_poscar import strip_poscar_velocity_block
 
-        runtime = ProjectExecutionRuntime(executor=executor)
+        runtime = ProjectExecutionRuntime(
+            executor=executor, recovery_constraints=_vasp_recovery_constraints,
+            recovery_constraint_geometry=strip_poscar_velocity_block,
+        )
         application = ProjectApplication(source["project_root"], engines=build_project_engines(runtime), executor=executor)
         return application.recover_geometry(arguments, source, record)
+    if "selective_dynamics_policy" in arguments:
+        raise ValueError("vaspkit_recovery_requires_collected_native_vasp_task")
     return importlib.import_module("project_vasp").recover_remote_geometry(
         arguments, source, record, executor
     )

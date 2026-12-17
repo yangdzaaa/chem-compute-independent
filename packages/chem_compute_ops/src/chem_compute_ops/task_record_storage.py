@@ -178,6 +178,7 @@ def meaningful_task_change(previous: JsonDict, record: JsonDict, result: JsonDic
         "status",
         "context",
         "job_ids",
+        "scheduler_identity",
         "input_identity",
         "output_identity",
         "analysis_id",
