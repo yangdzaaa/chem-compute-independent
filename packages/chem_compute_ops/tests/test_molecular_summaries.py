@@ -94,6 +94,42 @@ def test_gaussian_correlated_totals_ignore_archive_comments_and_reject_late_resu
     assert service.execute(args)["result"]["rows"][0]["energy_hartree"] == -1.02
 
 
+def test_gaussian_composite_and_mp4_totals_are_route_bound(application):
+    from chem_compute_gaussian.scientific_reader import VERSION, read_scientific
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"gaussian": (VERSION, read_scientific)},
+    )
+    path = root / "composite.log"
+    path.write_text(
+        "#p G4 SP\n-----\n"
+        " SCF Done: E(RHF) = -40.0 A.U.\n"
+        " G4(0 K) = -40.123456\n"
+        " Normal termination of Gaussian 16\n"
+    )
+    request = {"operation": "output_summaries", "parameters": {"sources": [
+        {"engine": "gaussian", "level": "G4", "path": path.name},
+    ]}}
+    row = service.execute(request)["result"]["rows"][0]
+    assert row["energy_hartree"] == -40.123456
+    assert row["printed_electronic"]["composite_totals"]["G4"]["label"] == "G4(0 K)"
+
+    path.write_text(
+        "#p MP4/cc-pVTZ SP\n-----\n"
+        " SCF Done: E(RHF) = -40.0 A.U.\n"
+        " E4(DQ)= -0.0100D+00 UMP4(DQ)= -40.123456D+00\n"
+        " E4(SDTQ)= -0.0200D+00 UMP4(SDTQ)= -40.234567D+00\n"
+        " Normal termination of Gaussian 16\n"
+    )
+    request["parameters"]["sources"][0].update(level="MP4")
+    row = service.execute(request)["result"]["rows"][0]
+    assert row["energy_hartree"] == -40.234567
+    path.write_text(path.read_text().replace("MP4/cc-pVTZ", "MP2/cc-pVTZ"))
+    assert service.execute(request)["result"]["rows"][0]["reason"] == "gaussian_method_not_confirmed"
+
+
 def test_batch_cache_failure_and_replacement(application):
     app, _, root, evidence = application
     readers = {}

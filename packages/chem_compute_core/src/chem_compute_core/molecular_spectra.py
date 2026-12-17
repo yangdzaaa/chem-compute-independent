@@ -37,6 +37,10 @@ def magnetic(text, s, gaussian):
         if len(matches) != 1 or not finite(freq) or freq <= 0 or num(matches[0]) <= 0:
             raise ValueError("single_printed_g_iso_and_positive_microwave_ghz_required")
         g = num(matches[0])
+        properties = {}
+        couplings = orca_hyperfine(text) if not gaussian else []
+        if couplings:
+            properties["hyperfine_couplings"] = couplings
         pattern = rf"(?im)^[ \t]*(?:g\(tot\)|g principal values\s*[:=])\s+({N})\s+({N})\s+({N})"
         tensors = re.findall(pattern, text)
         principal = None
@@ -65,6 +69,7 @@ def magnetic(text, s, gaussian):
                         microwave_ghz=freq,
                         x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * geff),
                         model="principal frame, Zeeman only",
+                        **properties,
                     )
                 )
             return lines
@@ -75,6 +80,7 @@ def magnetic(text, s, gaussian):
                 microwave_ghz=freq,
                 x=h * freq * 1e12 / (physical_constants["Bohr magneton"][0] * g),
                 model="isotropic resonance without hyperfine",
+                **properties,
             )
         ]
     if (
@@ -137,6 +143,31 @@ def magnetic(text, s, gaussian):
                     raise ValueError("shielding_trace_mismatch")
                 site["shielding_principal_ppm"] = values
     return lines
+
+
+def orca_hyperfine(text):
+    """ORCA's per-nucleus total, in the units declared by the local HFC heading."""
+    nuclei = list(re.finditer(r"(?im)^[ \t]*Nucleus[ \t]+(\d+)([A-Z][a-z]?)[ \t]*:[^\r\n]*", text))
+    heading = re.compile(r"(?im)^[ \t]*Raw HFC matrix \(all values in (MHz)\):[ \t\r]*$")
+    total = re.compile(
+        rf"(?im)^[ \t]*A\(Tot\)[ \t]+({N})[ \t]+({N})[ \t]+({N})[ \t]+A\(iso\)[ \t]*=[ \t]*({N})[ \t\r]*$"
+    )
+    couplings = []
+    for index, nucleus in enumerate(nuclei):
+        end = nuclei[index + 1].start() if index + 1 < len(nuclei) else len(text)
+        if (units := heading.search(text, nucleus.end(), end)) is None:
+            continue
+        rows = list(total.finditer(text, units.end(), end))
+        if len(rows) != 1:
+            raise ValueError("unique_orca_hyperfine_total_required")
+        a, b, c, iso = map(num, rows[0].groups())
+        if not math.isclose((a + b + c) / 3, iso, rel_tol=0, abs_tol=1e-3):
+            raise ValueError("orca_hyperfine_trace_mismatch")
+        couplings.append(dict(printed_nucleus=int(nucleus[1]), element=nucleus[2],
+                              value=iso, principal=[a, b, c], unit="MHz"))
+    if len({row["printed_nucleus"] for row in couplings}) != len(couplings):
+        raise ValueError("repeated_orca_hyperfine_nucleus")
+    return couplings
 
 
 def compare_magnetic(lines, s):

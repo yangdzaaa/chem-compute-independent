@@ -200,6 +200,16 @@ Report the requested operation and useful result, applicable technical checks, a
 
 用 `gaussian_audit_route` 检查显式 MP2、CCSD(T) 或 CASSCF route，`electronic_model_request` 回显已经识别的关键词与活性空间。活性空间和根的科学选择需另核对。相关能以日志独立总能行的 Hartree 为准，`correlated_total_labels` 保留打印标签。归档字符串和正常终止后追加的相关能不能补齐当段总能。缺证时回查原计算段。[Gaussian CASSCF 关键词](https://gaussian.com/casscf/)
 
+用 `output_summaries` 读取 MP3、MP4 或复合方法时，填写所选零基 `segment_index` 和 `level`。MP4 默认取 SDTQ，DQ 和 SDQ 各用显式级别。G4 等复合方法的 `energy_hartree` 是已含零点能的 0 K 值。在 `printed_electronic.composite_totals` 回查打印的温压和对应 U/H/G。该 0 K 总能会被独立单点热修正链拒绝，以免重复加零点能。出现方法不符或缺证时，回查含原始 route 及终止前复合汇总的段。[Gaussian 09 G4 实际输出](https://pubs.rsc.org/cc/article-supplement/556027/pdf/c7cc05300b1_suppl/)
+
+```json mcp=gaussian_audit_route case=g4_composite
+{"route":"#p G4 SP"}
+```
+
+```json mcp=visualization_molecular_analysis case=g4_total
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"sources":[{"engine":"gaussian","path":"composite.log","segment_index":0,"level":"G4"}]}}}
+```
+
 ```json mcp=gaussian_audit_route case=casscf_active_space
 {"route":"#p CASSCF(2,2)/STO-3G SP"}
 ```

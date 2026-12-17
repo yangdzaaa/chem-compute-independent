@@ -10,6 +10,7 @@ from typing import Any
 from chem_compute_orca.electronic_methods import (
     CORRELATED_METHODS,
     STREAM_MARKER,
+    active_occupations,
     casscf_states,
     corroborate_total,
     echoed_methods,
@@ -26,12 +27,12 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v21"
+VERSION = "orca.scientific-reader.v22"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
 _POST_END_RESULT = re.compile(
     r"(?im)^[ \t]*(?:FINAL SINGLE POINT ENERGY|VIBRATIONAL FREQUENCIES|IR SPECTRUM|RAMAN SPECTRUM|"
-    r"ABSORPTION SPECTRUM|CHEMICAL SHIELDING SUMMARY|ELECTRONIC G-MATRIX|g\(tot\))"
+    r"ABSORPTION SPECTRUM|CHEMICAL SHIELDING SUMMARY|ELECTRONIC G-MATRIX|g\(tot\)|Raw HFC matrix|A\(Tot\))"
 )
 
 THERMAL_FIELDS = {
@@ -133,6 +134,9 @@ def _accepted_energy(segment, level, route):
             raise ValueError("orca_casscf_active_space_spin_incompatible")
         if not math.isclose(root["energy_hartree"], energy, rel_tol=0, abs_tol=5e-8):
             raise ValueError("orca_casscf_root_energy_mismatch")
+        before_end = _NORMAL_END.search(segment).start()
+        if active_occupations(segment[:before_end], space)["status"] == "inconsistent":
+            raise ValueError("orca_casscf_active_occupation_mismatch")
         return energy, {"method": level, "label": "CAS-SCF STATES FOR BLOCK", "root": root,
                         "active_space": space, "final_total_hartree": energy}
     return energy, None

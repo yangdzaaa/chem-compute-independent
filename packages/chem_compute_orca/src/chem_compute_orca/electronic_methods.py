@@ -23,6 +23,9 @@ _CAS_STATE_BLOCK = re.compile(
     r"(?im)^[ \t]*CAS-SCF STATES FOR BLOCK[ \t]+(\d+)[ \t]+MULT=[ \t]*(\d+)[ \t]+NROOTS=[ \t]*(\d+)"
 )
 _CAS_ROOT = re.compile(rf"(?im)^[ \t]*ROOT[ \t]+(\d+):[ \t]+E=[ \t]*({NUMBER})[ \t]+Eh\b")
+_CAS_OCCUPATION = re.compile(r"(?im)^[ \t]*N\(occ\)[ \t]*=[ \t]*([^\r\n]+)")
+_CAS_FINAL_PRINT = re.compile(r"(?im)^[ \t]*-+[ \t]*DOING ONE FINAL ITERATION FOR PRINTING[ \t]*-+")
+_CAS_RESULTS = re.compile(r"(?im)^[ \t]*CASSCF RESULTS[ \t\r]*$")
 _NEVPT2_HEADER = re.compile(r"(?im)^[ \t]*NEVPT2 TOTAL ENERGIES[ \t\r]*$")
 _NEVPT2_ROOT = re.compile(
     rf"(?im)^[ \t]*(\d+):[ \t]+(\d+)[ \t]+(\d+)[ \t]+({NUMBER})[ \t]+EDIAG\[\d+\]",
@@ -38,6 +41,7 @@ STREAM_MARKER = (
     r"|THE COUPLED-CLUSTER ITERATIONS HAVE|ITERATIVE TRIPLES|TERMINATED ABNORMALLY|FINISHED BY ERROR"
     r"|NEVPT2 TOTAL ENERGIES|NEVPT2 TRANSITION ENERGIES|EDIAG\["
     r"|^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%casscf\b"
+    r"|DOING ONE FINAL ITERATION FOR PRINTING|CASSCF RESULTS|N\(occ\)"
 )
 
 
@@ -132,6 +136,29 @@ def casscf_states(segment):
     return rows
 
 
+def active_occupations(segment, space):
+    results = list(_CAS_RESULTS.finditer(segment))
+    start = next(reversed(list(_CAS_FINAL_PRINT.finditer(segment))), None)
+    if start is None or not results or results[-1].start() < start.end():
+        return {"status": "unavailable", "reason": "orca_final_occupation_block_unavailable"}
+    rows = list(_CAS_OCCUPATION.finditer(segment, start.end(), results[-1].start()))
+    if len(rows) != 1:
+        return {"status": "unavailable", "reason": "orca_final_occupation_row_missing_or_repeated"}
+    tokens = rows[0][1].split()
+    if any(re.fullmatch(NUMBER, token) is None for token in tokens):
+        return {"status": "inconsistent", "reason": "orca_final_occupation_row_invalid"}
+    occupations = list(map(_value, tokens))
+    if (
+        len(occupations) != space.get("orbitals")
+        or any(not 0 <= value <= 2 for value in occupations)
+        or not math.isclose(math.fsum(occupations), space.get("electrons", -1),
+                            rel_tol=0, abs_tol=len(occupations) * 0.00005)
+    ):
+        return {"status": "inconsistent", "reason": "orca_final_occupation_inventory_mismatch"}
+    return {"status": "observed", "label": "N(occ)", "occupations_e": occupations,
+            "sum_e": math.fsum(occupations), "scope": "active_space_final_iteration"}
+
+
 def multireference_evidence(segment, route):
     if "%casscf" not in segment.lower() and not (set(route.upper().split()) & _MULTIREFERENCE):
         return None
@@ -161,4 +188,5 @@ def multireference_evidence(segment, route):
                 perturbative = rows
     return {"status": "observed" if roots or perturbative else "roots_unavailable",
             "request": method, "casscf_roots": roots, "nevpt2_roots": perturbative,
+            "active_occupations": active_occupations(scoped, method["active_space"]),
             "scientifically_qualified": False}

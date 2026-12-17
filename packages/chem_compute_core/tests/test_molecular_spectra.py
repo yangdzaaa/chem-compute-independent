@@ -33,6 +33,10 @@ ORCA = """Program Version 6.1
  ****ORCA TERMINATED NORMALLY****
 """
 
+ORCA_HFC = (
+    " Nucleus 1H : A:ISTP= 1 I= 0.5\n Raw HFC matrix (all values in MHz):\n"
+    " A(Tot) -25.4056 -67.3536 -106.7045 A(iso)= -66.4879\n"
+)
 
 @pytest.mark.parametrize("engine,text", [("gaussian", GAUSS), ("orca", ORCA)])
 def test_magnetic(engine, text):
@@ -148,6 +152,25 @@ def test_epr_directions():
     assert isotropic["g_principal"] == [2.0022245, 2.0028196, 2.0028196]
     with pytest.raises(ValueError, match="principal_g_trace_mismatch"):
         magnetic(tutorial.replace("iso= 2.0026213", "iso= 2.1026213"), dict(kind="epr", microwave_ghz=9.5), False)
+
+
+def test_epr_preserves_printed_hyperfine_units():
+    from chem_compute_core.molecular_spectra import magnetic
+
+    text = ORCA.replace(
+        " CHEMICAL SHIELDING SUMMARY",
+        ORCA_HFC + " CHEMICAL SHIELDING SUMMARY",
+    )
+    row = magnetic(text, dict(kind="epr", microwave_ghz=9.5), False)[0]
+    assert row["hyperfine_couplings"] == [
+        dict(printed_nucleus=1, element="H", value=-66.4879,
+             principal=[-25.4056, -67.3536, -106.7045], unit="MHz"),
+    ]
+    with pytest.raises(ValueError, match="orca_hyperfine_trace_mismatch"):
+        magnetic(text.replace("-66.4879", "-65"), dict(kind="epr", microwave_ghz=9.5), False)
+    missing = magnetic(text.replace("(all values in MHz)", ""),
+                       dict(kind="epr", microwave_ghz=9.5), False)[0]
+    assert "hyperfine_couplings" not in missing
 
 
 def test_sampling():
@@ -1021,6 +1044,9 @@ def test_correlated_evidence_skill_through_source_stdio(tmp_path):
 |  7> end
  E(CAS)= -1.20 Eh DE= 0.10
  ---- THE CAS-SCF ENERGY HAS CONVERGED ----
+ ---- DOING ONE FINAL ITERATION FOR PRINTING ----
+ N(occ)= 1.87500 0.12500
+ CASSCF RESULTS
  CAS-SCF STATES FOR BLOCK 0 MULT= 1 NROOTS= 1
  ROOT 0: E= -1.23400000 Eh
  FINAL SINGLE POINT ENERGY -1.234
@@ -1054,6 +1080,9 @@ def test_correlated_evidence_skill_through_source_stdio(tmp_path):
         cas = first["rows"][1]["printed_electronic"]["energy_evidence"]
         assert cas["active_space"]["electrons"] == cas["active_space"]["orbitals"] == 2
         assert (cas["root"]["root"], cas["root"]["multiplicity"]) == (0, 1)
+        assert first["rows"][1]["printed_electronic"]["multireference"]["active_occupations"]["occupations_e"] == [
+            1.875, 0.125,
+        ]
         exported = {
             "project_root": str(project), "operation": "export_data",
             "document": first, "output_path": "correlated.xlsx", "format": "xlsx",
@@ -1077,6 +1106,8 @@ def test_correlated_evidence_skill_through_source_stdio(tmp_path):
         triples.write_text(OUT.replace("! DLPNO-CCSD(T) def2-TZVP", "! HF def2-TZVP # DLPNO-CCSD(T)"))
         assert read(10)["rows"][0]["reason"] == "orca_method_not_confirmed"
         triples.write_text(OUT)
+        casscf.write_text(cas_log.replace("0.12500", "0.02500"))
+        assert read(12)["rows"][1]["reason"] == "orca_casscf_active_occupation_mismatch"
         casscf.write_text(cas_log)
         assert read(6)["analysis_id"] == first["analysis_id"]
         route_args = skill_example("chem-gaussian-real-compute-runbook", audit, case="casscf_active_space")
@@ -1085,6 +1116,36 @@ def test_correlated_evidence_skill_through_source_stdio(tmp_path):
             "server": "gaussian", "tool": audit, "arguments": route_args,
         }, 7)["result"]["electronic_model_request"]
         assert result == {"methods": ["CASSCF"], "active_spaces": [{"electrons": 2, "orbitals": 2}]}
+        audit_g4 = skill_example("chem-gaussian-real-compute-runbook", audit, case="g4_composite")
+        validate(audit_g4, schemas[audit])
+        g4 = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "gaussian", "tool": audit, "arguments": audit_g4,
+        }, 11)["result"]["electronic_model_request"]
+        assert g4 == {"methods": ["G4"], "active_spaces": []}
+        g4_total = skill_example("chem-gaussian-real-compute-runbook", tool, case="g4_total")
+        g4_total["arguments"]["project_root"] = str(project)
+        validate(g4_total["arguments"], schemas[tool])
+        composite = project / "composite.log"
+        g4_log = (
+            "#p G4 SP\n-----\n Temperature= 298.150000 Pressure= 1.000000\n"
+            " G4(0 K)= -1878.384375 G4 Energy= -1878.378656\n"
+            " G4 Enthalpy= -1878.377712 G4 Free Energy= -1878.413067\n"
+            " Normal termination of Gaussian\n--Link1--\n#p HF/STO-3G SP\n Error termination\n"
+        )
+        composite.write_text(g4_log)
+
+        def composite_row(number):
+            receipt = call_mcp_tool(process, "chem_compute_call_tool", g4_total, number)
+            return receipt["result"]["result"]["rows"][0]
+
+        row = composite_row(13)
+        assert row["energy_hartree"] == -1878.384375
+        printed = row["printed_electronic"]["composite_totals"]["G4"]
+        assert printed["gibbs_hartree"] == -1878.413067 and printed["temperature_kelvin"] == 298.15
+        composite.write_text(g4_log.replace("#p G4 SP", "#p HF/STO-3G SP", 1))
+        assert composite_row(14)["reason"] == "gaussian_method_not_confirmed"
+        composite.write_text(g4_log)
+        assert composite_row(15)["energy_hartree"] == row["energy_hartree"]
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -1329,6 +1390,8 @@ def test_weighted_spectrum_skill_through_source_stdio(tmp_path):
 
 
 def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
+    import json
+
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
     from openpyxl import load_workbook
@@ -1341,7 +1404,9 @@ def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
     )
     (project / "visible.out").write_text(ORCA_UV)
     (project / "magnetic.log").write_text(GAUSS)
-    (project / "magnetic.out").write_text(ORCA)
+    magnetic_out = project / "magnetic.out"
+    magnetic_text = ORCA.replace(" CHEMICAL SHIELDING SUMMARY", ORCA_HFC + " CHEMICAL SHIELDING SUMMARY")
+    magnetic_out.write_text(magnetic_text)
     tool = "visualization_molecular_analysis"
     request = skill_example("chem-gaussian-real-compute-runbook", tool, case="five_spectra")
     args = request["arguments"]
@@ -1366,6 +1431,8 @@ def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
             assert [row["status"] for row in report["rows"]] == ["available"] * 5, report["rows"]
             assert [row["x_unit"] for row in report["rows"]] == ["cm^-1", "cm^-1", "eV", "ppm", "mT"]
             if reused:
+                hfc = report["rows"][-1]["sticks"][0]["hyperfine_couplings"]
+                assert hfc[0]["unit"] == "MHz" and hfc[0]["value"] == -66.4879
                 export = dict(project_root=str(project), operation="export_data", format="xlsx",
                               output_path="five.xlsx", document=report)
                 validate(export, schema)
@@ -1378,6 +1445,8 @@ def test_five_spectra_skill_checks_source_and_reuses_projections(tmp_path):
                 for values in sticks:
                     row = dict(zip(header, values, strict=True))
                     stick = report["rows"][row["case"]]["sticks"][row["index"]]
+                    if "hyperfine_couplings" in stick:
+                        assert json.loads(row["hyperfine_couplings"]) == hfc
                     for key in ("weight", "x", "frequency_cm1", "energy_ev", "printed_wavenumber_cm1", "shielding_ppm", "g_iso"):
                         if stick.get(key) is not None:
                             assert row[key] == pytest.approx(stick[key])
