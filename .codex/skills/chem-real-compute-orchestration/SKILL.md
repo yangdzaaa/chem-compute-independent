@@ -1130,7 +1130,7 @@ Use `chem_compute_campaign_evidence_matrix` for read-only evaluation. Supply mat
 
 The efficiency report exposes `C_valid` and `P_first` explicitly. `C_valid.value` counts distinct accepted `result_id` values. The count bounds allow unresolved outcomes to add distinct results. `C_valid.rate_bounds` instead uses the count of systems with a valid result divided by the number of supplied systems. Repeated attempts for one system can change the distinct result count. They contribute at most one system to the coverage rate. A submission with missing first-attempt evidence enters `P_first` as pending, even when a later retry passed. A closed window with no pending outcomes can provide a final rate. `cost_per_valid_result_bounds` keeps DFT/MLIP allocation hours, GPU-hours, transfer seconds, queue seconds and human seconds as separate quantities. An open accounting window withholds upper cost bounds.
 
-For A/B/C, keep `rotation_group` in the same metal split even when rotated files have different hashes. Geometry and rotation identities shared across parent names within the split form one statistical unit for uncertainty. Use `per_stratum` and `seed` for uniform draws within the metal × facet × adsorbate strata. `finite_roster` reweights each stratum by its population and provides a finite-population sampling standard error when each incomplete stratum has at least two measured pairs. This targets the supplied roster of configurations. The parent-weighted statistic targets parent means. Missing sampled outcomes withhold the roster estimate, and a partial roster cannot establish a full near-degenerate top-k set or trigger a workflow priority. [Stratified sampling](https://online.stat.psu.edu/stat506/Lesson06)
+For A/B/C, keep `rotation_group` in the same metal split even when rotated files have different hashes. Geometry and rotation identities shared across parent names within the split form one statistical unit for uncertainty. Use `per_stratum` and `seed` for uniform draws within the metal × facet × adsorbate strata. Set `stratify_by` to add available design dimensions such as site, generator, model version, weight hash, settings, acceptance rule, environment or hardware. Each selected dimension must be present on every origin. Fine strata can increase the draw to a census and enlarge the result payload, so check the returned inclusion probabilities and selected roster before interpreting cost or uncertainty. `finite_roster` reweights each stratum by its population and provides a finite-population sampling standard error when each incomplete stratum has at least two measured pairs. This targets the supplied roster of configurations. The parent-weighted statistic targets parent means. Missing sampled outcomes withhold the roster estimate, and a partial roster cannot establish a full near-degenerate top-k set or trigger a workflow priority. [Stratified sampling](https://online.stat.psu.edu/stat506/Lesson06)
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=paired-sampled-cost
 {
@@ -1138,10 +1138,11 @@ For A/B/C, keep `rotation_group` in the same metal split even when rotated files
     "holdout_metals": ["Cu"],
     "per_stratum": 1,
     "seed": 5,
+    "stratify_by": ["metal", "facet", "adsorbate", "model_version"],
     "origins": [
-      {"pair_id":"one","parent_id":"p1","initial_hash":"sha1","rotation_group":"rot1","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"s","acceptance_rule":"intact","environment":"cpu"},
-      {"pair_id":"two","parent_id":"p2","initial_hash":"sha2","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"s","acceptance_rule":"intact","environment":"cpu"},
-      {"pair_id":"three","parent_id":"p3","initial_hash":"sha3","metal":"Cu","facet":"100","adsorbate":"NO","dft_settings_hash":"s","acceptance_rule":"intact","environment":"cpu"}
+      {"pair_id":"one","parent_id":"p1","initial_hash":"sha1","rotation_group":"rot1","metal":"Cu","facet":"111","adsorbate":"NO","model_version":"m1","dft_settings_hash":"s","acceptance_rule":"intact","environment":"cpu"},
+      {"pair_id":"two","parent_id":"p2","initial_hash":"sha2","model_version":"m1","metal":"Cu","facet":"111","adsorbate":"NO","dft_settings_hash":"s","acceptance_rule":"intact","environment":"cpu"},
+      {"pair_id":"three","parent_id":"p3","initial_hash":"sha3","model_version":"m1","metal":"Cu","facet":"100","adsorbate":"NO","dft_settings_hash":"s","acceptance_rule":"intact","environment":"cpu"}
     ],
     "runs": []
   }

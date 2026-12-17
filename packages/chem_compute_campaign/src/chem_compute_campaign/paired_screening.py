@@ -40,6 +40,19 @@ METRICS = (
     "top_k_recall",
     "false_elimination_rate",
 )
+PAIR_STRATA = (
+    "metal",
+    "facet",
+    "adsorbate",
+    "site",
+    "generator",
+    "model_version",
+    "weights_sha256",
+    "dft_settings_hash",
+    "acceptance_rule",
+    "environment",
+    "hardware",
+)
 
 
 def _pair_difference(a, b, field):
@@ -80,13 +93,13 @@ def _paired_delta(pairs, field, parent_units):
     }
 
 
-def _sampled_delta(pairs, field, strata):
+def _sampled_delta(pairs, field, strata, dimensions):
     """Finite-roster mean and SRSWOR standard error, distinct from a parent mean."""
     values = defaultdict(list)
     for direct, alternative in pairs:
         value = _pair_difference(direct, alternative, field)
         if value is not None:
-            key = tuple(direct[k] for k in ("metal", "facet", "adsorbate"))
+            key = tuple(direct[k] for k in dimensions)
             values[key].append(value)
     population = sum(total for total, _ in strata.values())
     complete = all(len(values[key]) == drawn for key, (_, drawn) in strata.items())
@@ -112,6 +125,7 @@ def _sampled_delta(pairs, field, strata):
         observed_pairs=sum(map(len, values.values())),
         delta=mean_delta,
         standard_error=standard_error,
+        stratification_dimensions=list(dimensions),
     )
 
 
@@ -232,9 +246,20 @@ def evaluate_pairs(plan, tasks=()):
 
     selected = {}
     strata = defaultdict(list)
+    dimensions = plan.get("stratify_by", ("metal", "facet", "adsorbate"))
+    if (
+        not isinstance(dimensions, (list, tuple))
+        or not dimensions
+        or any(not isinstance(dimension, str) for dimension in dimensions)
+        or len(set(dimensions)) != len(dimensions)
+        or set(dimensions) - set(PAIR_STRATA)
+    ):
+        raise ValueError("invalid_pair_stratification")
     for row in plan["origins"]:
         if not all(row.get(k) for k in (*MATCH, "pair_id")):
             raise ValueError("incomplete_matching_fields")
+        if any(not row.get(key) for key in dimensions):
+            raise ValueError("missing_pair_stratum")
         split = "test" if row["metal"] in held else "development"
         isolation = [("parent", row["parent_id"]), ("geometry", row["initial_hash"])]
         if "rotation_group" in row:
@@ -252,7 +277,7 @@ def evaluate_pairs(plan, tasks=()):
         if row["pair_id"] in selected:
             raise ValueError("duplicate_pair_id")
         selected[row["pair_id"]] = {**row, "split": split}
-        strata[(row["metal"], row["facet"], row["adsorbate"])].append(row["pair_id"])
+        strata[tuple(row[key] for key in dimensions)].append(row["pair_id"])
     sample = {}
     if "per_stratum" in plan:
         budget = plan["per_stratum"]
@@ -342,13 +367,15 @@ def evaluate_pairs(plan, tasks=()):
             population_complete = True
             if sample:
                 group_strata = {
-                    (selected[i]["metal"], selected[i]["facet"], selected[i]["adsorbate"])
+                    tuple(selected[i][field] for field in dimensions)
                     for i in ids
                 }
                 group_sample = {key: sample[key] for key in sorted(group_strata)}
                 population_complete = all(total == drawn for total, drawn in group_sample.values())
                 for field in METRICS:
-                    metrics[field]["finite_roster"] = _sampled_delta(pairs, field, group_sample)
+                    metrics[field]["finite_roster"] = _sampled_delta(
+                        pairs, field, group_sample, dimensions
+                    )
             limits = plan.get("limits", {})
             decision = "insufficient_evidence"
             direct_cost = summaries["A"]["dft_core_hours_per_unique_valid"]

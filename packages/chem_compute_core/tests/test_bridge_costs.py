@@ -6,6 +6,33 @@ from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, star
 from pytest import approx
 
 
+def test_finite_roster_stratified_variance_matches_hand_calculation():
+    from chem_compute_campaign.paired_screening import _sampled_delta
+
+    pairs = [
+        (dict(metal="Cu", dft_core_hours=10), dict(dft_core_hours=12)),
+        (dict(metal="Cu", dft_core_hours=10), dict(dft_core_hours=16)),
+        (dict(metal="Ag", dft_core_hours=10), dict(dft_core_hours=20)),
+        (dict(metal="Ag", dft_core_hours=10), dict(dft_core_hours=22)),
+    ]
+    result = _sampled_delta(
+        pairs,
+        "dft_core_hours",
+        {("Cu",): (3, 2), ("Ag",): (2, 2)},
+        ("metal",),
+    )
+    assert result == dict(
+        population=5,
+        observed_pairs=4,
+        delta=6.8,
+        standard_error=12**0.5 / 5,
+        stratification_dimensions=["metal"],
+    )
+    assert _sampled_delta(pairs[:1], "dft_core_hours", {("Cu",): (3, 2)}, ("metal",))[
+        "delta"
+    ] is None
+
+
 def test_accounting_observations_stdio(tmp_path):
     tool = "chem_compute_campaign_evidence_matrix"
     request = skill_example("chem-real-compute-orchestration", tool, case="allocation-observations")
@@ -262,12 +289,10 @@ def test_stratified_pair_estimate_and_rotation_holdout_stdio(tmp_path):
         schema = call_mcp_tool(
             process, "chem_compute_list_tools", dict(server="compute", tool=tool, detail="full"), 2
         )
-        assert (
-            schema["tools"][0]["inputSchema"]["properties"]["paired"]["properties"]["per_stratum"][
-                "minimum"
-            ]
-            == 1
-        )
+        paired_schema = schema["tools"][0]["inputSchema"]["properties"]["paired"]["properties"]
+        assert paired_schema["per_stratum"]["minimum"] == 1
+        assert paired_schema["stratify_by"]["uniqueItems"] is True
+        assert "weights_sha256" in paired_schema["stratify_by"]["items"]["enum"]
         draw = call_mcp_tool(process, tool, args, 3)["paired"]["design"]
         assert sorted(row["inclusion_probability"] for row in draw) == [0.5, 1]
         plan["runs"] = [
@@ -294,7 +319,11 @@ def test_stratified_pair_estimate_and_rotation_holdout_stdio(tmp_path):
         stat = aggregate["metrics"]["dft_core_hours"]
         assert stat["delta"] == 5
         assert stat["finite_roster"] == dict(
-            population=3, observed_pairs=2, delta=4, standard_error=None
+            population=3,
+            observed_pairs=2,
+            delta=4,
+            standard_error=None,
+            stratification_dimensions=["metal", "facet", "adsorbate", "model_version"],
         )
         assert aggregate["decision"] == "insufficient_evidence"
         assert result["paired"]["causal_savings"] is None
@@ -359,8 +388,84 @@ def test_stratified_pair_estimate_and_rotation_holdout_stdio(tmp_path):
         )
         roster = aggregate["metrics"]["dft_core_hours"]["finite_roster"]
         assert roster == dict(
-            population=5, observed_pairs=3, delta=26 / 5, standard_error=32**0.5 / 5
+            population=5,
+            observed_pairs=3,
+            delta=26 / 5,
+            standard_error=32**0.5 / 5,
+            stratification_dimensions=["metal", "facet", "adsorbate", "model_version"],
         )
+
+        plan.update(
+            per_stratum=2,
+            stratify_by=["metal", "facet", "adsorbate", "model_version"],
+            origins=[
+                dict(plan["origins"][0], pair_id="m1a", parent_id="p1", initial_hash="m1a"),
+                dict(plan["origins"][0], pair_id="m1b", parent_id="p2", initial_hash="m1b"),
+                dict(plan["origins"][0], pair_id="m1c", parent_id="p5", initial_hash="m1c"),
+                dict(
+                    plan["origins"][0],
+                    pair_id="m2",
+                    parent_id="p3",
+                    initial_hash="m2",
+                    model_version="model-two",
+                ),
+                dict(
+                    plan["origins"][2],
+                    pair_id="other-facet",
+                    parent_id="p4",
+                    initial_hash="other-facet",
+                ),
+            ],
+            runs=[],
+        )
+        for row in plan["origins"]:
+            if row["pair_id"] != "m2":
+                row["model_version"] = "model-one"
+        stratified = call_mcp_tool(process, tool, args, 11)["paired"]
+        assert sorted(row["inclusion_probability"] for row in stratified["design"]) == [
+            2 / 3,
+            2 / 3,
+            1,
+            1,
+        ]
+        deltas = iter((2, 6))
+        for row in stratified["design"]:
+            delta = (
+                next(deltas)
+                if row["model_version"] == "model-one" and row["facet"] == "111"
+                else 10
+            )
+            for arm, hours in (("A", 10), ("B", 10 + delta)):
+                plan["runs"].append(
+                    dict(
+                        row,
+                        arm=arm,
+                        accepted=True,
+                        result_id=row["pair_id"],
+                        hardware="cpu0",
+                        dft_core_hours=hours,
+                    )
+                )
+        stratified = call_mcp_tool(process, tool, args, 12)["paired"]
+        aggregate = next(
+            row for row in stratified["comparisons"] if row["metal"] is None and row["arm"] == "B"
+        )
+        roster = aggregate["metrics"]["dft_core_hours"]["finite_roster"]
+        assert roster == dict(
+            population=5,
+            observed_pairs=4,
+            delta=6.4,
+            standard_error=12**0.5 / 5,
+            stratification_dimensions=["metal", "facet", "adsorbate", "model_version"],
+        )
+        plan["origins"][0].pop("model_version")
+        assert call_mcp_tool(process, tool, args, 13)["reason"] == "missing_pair_stratum"
+        plan["stratify_by"].append("model_version")
+        invalid_dimensions = call_mcp_tool(process, tool, args, 14)
+        assert invalid_dimensions["status"] == "error"
+        plan["stratify_by"][-1] = ["model_version"]
+        malformed_dimensions = call_mcp_tool(process, tool, args, 15)
+        assert malformed_dimensions["status"] == "error"
     finally:
         process.terminate()
         process.communicate(timeout=10)
