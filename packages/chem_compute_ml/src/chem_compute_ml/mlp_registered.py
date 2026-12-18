@@ -139,6 +139,8 @@ def _session(recipe, versions):
                     info = call({"recipe": recipe, "versions": versions})
                     info["load_seconds"] = perf_counter() - start
                     yield call, info
+                    if weight_stat(recipe["weights_path"]) != recipe["verified_weight_stat"]:
+                        raise MlpError("registered_mlp_weights_changed_during_segment")
             finally:
                 # Closing the write direction lets the worker exit at the next read.
                 parent.close()
