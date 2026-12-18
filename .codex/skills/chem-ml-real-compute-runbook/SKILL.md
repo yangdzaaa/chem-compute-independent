@@ -887,7 +887,34 @@ Check the live schema for each operation. A source checkout can support options 
 }
 ```
 
-- For partial feedback, pass `feedback.plan`, `feedback.expected_plan_sha256` and a per-target `new_batches` count plus any `outcomes`. Append only completed labels with matching source and candidate identities in that target's `additional_batches`. Use a zero count and failed or pending statuses for targets awaiting labels. Replay cumulative results from the original round when a delayed label arrives. Use `feedback.previous` when moving to a later plan. The original calibration and test groups remain frozen. Use `compact=false` with `page_offset`, `page_size` and the retained `expected_plan_sha256` to inspect candidate diagnostics. With `cache_policy="use"`, these pages reuse model evaluations within the active server process.
+- For a cost-aware Bayesian batch, export a training-only Bayesian reference for every target with `export_bayesian_reference=true`. The selection needs an explicit hypervolume reference point in each target's native unit, with at least one joint training observation strictly better in all directions. With BoTorch, fixed independent RBF GPs and seeded Sobol draws compute incremental log noisy expected hypervolume improvement. Each added candidate enters the pending set, and the selector divides the next candidate's expected improvement by its declared cost. Thresholds and supported intervals prefilter the pool using the portable models. The GP scores are exploratory and have no empirical coverage interpretation. If shared training representatives are insufficient, use the Pareto selection on the same bundle or reconsider the target panel. [BoTorch multi-objective tutorial](https://botorch.org/docs/tutorials/multi_objective_bo/)
+
+```json mcp=ml_train_evaluate_predictions case=multiobjective-bayesian
+{
+  "project_root": "<project_root>",
+  "request": {
+    "operation": "predict_multiobjective_v1",
+    "bundle": {},
+    "expected_bundle_sha256": "<retained bundle SHA-256>",
+    "feature_matrix": {},
+    "selection": {
+      "rows": [],
+      "count": 2,
+      "budget": 3,
+      "cost_unit": "core-hour",
+      "diversity_weight": 0,
+      "outside": "explore",
+      "front_mode": "summary",
+      "objectives": {"energy": {"direction": "minimize"}, "charge_transfer": {"direction": "maximize"}},
+      "bayesian": {"reference_point": {"energy": 4.0, "charge_transfer": -0.1}, "seed": 7}
+    }
+  }
+}
+```
+
+For large tie fronts, `selection.front_mode="summary"` returns the number and digest of sorted front IDs. Read `on_pareto_front` in each detail page. Keep the selection settings and pinned plan digest when moving between pages. Use the default `front_mode="ids"` when a single reply should contain every front ID.
+
+- For partial feedback, pass `feedback.plan`, `feedback.expected_plan_sha256` and a per-target `new_batches` count plus any `outcomes`. Append only completed labels with matching source and candidate identities in that target's `additional_batches`. Use a zero count and failed, disputed or pending statuses for targets awaiting labels. A disputed outcome holds the observation out of training until resolved. Use `feedback_coverage` to see per-target statuses and how many selected candidates have all targets observed. Its denominator is the selected batch. Replay cumulative results from the original round when a delayed label arrives. Use `feedback.previous` when moving to a later plan. The original calibration and test groups remain frozen. Use `compact=false` with `page_offset`, `page_size` and the retained `expected_plan_sha256` to inspect candidate diagnostics. With `cache_policy="use"`, these pages reuse model evaluations within the active server process.
 
 - When `blind_objectives` is present, inspect each target's `interval_summary` for native-unit width and empirical coverage. `blind_interval_coverage` counts a blind group as covered only when every target covers every row in that group. It reports the measured group count or the unavailable interval targets. Interpret this as observed coverage on the supplied groups. [Split conformal prediction](https://arxiv.org/abs/2107.07511)
 

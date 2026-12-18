@@ -258,6 +258,10 @@ def tools() -> list[ToolSpec]:
                 " A partial multiobjective tuning receipt names the target to resume. "
                 " Optional disagreement compares a digest-pinned model for the same target and frozen dataset to prioritize within Pareto fronts. "
                 " Verify the Pareto front with BoTorch or Optuna and resume feedback using its plan digest. "
+                " For cost-aware batch acquisition set selection.bayesian with one native-unit hypervolume reference per target and a seed. "
+                " Export train-only Bayesian references for all targets. BoTorch ranks incremental noisy expected hypervolume improvement per cost. "
+                " Use selection.front_mode=summary for a front count and digest with per-candidate membership on detail pages. "
+                " Feedback can retain disputed outcomes without admitting their labels. "
                 " compact=true omits individual predictions in screening and acquisition summaries."
             ),
             input_schema=_evaluation_schema(),

@@ -1459,7 +1459,7 @@ def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monke
             plan=plan, expected_plan_sha256=plan["plan_sha256"], new_batches={"energy": 1},
             outcomes={"charge_transfer": [
                 dict(sample_id=key, status="failed", reason="budget cap"),
-                dict(sample_id=second["sample_id"], status="pending"),
+                dict(sample_id=second["sample_id"], status="disputed", reason="reference review"),
             ]},
         )
         updated = receipt(followup)
@@ -1467,6 +1467,14 @@ def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monke
         assert updated["targets"]["energy"]["feedback"]["appended"] == [key]
         assert updated["targets"]["charge_transfer"]["missing"] == 1
         assert updated["targets"]["charge_transfer"]["feedback"]["failed"] == {key: "budget cap"}
+        assert updated["targets"]["charge_transfer"]["feedback"]["disputed"] == {
+            second["sample_id"]: "reference review",
+        }
+        assert updated["feedback_coverage"]["by_target"] == {
+            "energy": {"completed": 1, "unreported": 1},
+            "charge_transfer": {"failed": 1, "disputed": 1},
+        }
+        assert updated["feedback_coverage"]["completed_targets_per_candidate"] == {"0": 1, "1": 1}
         assert updated["bundle"]["models"]["charge_transfer"] == fitted["bundle"]["models"]["charge_transfer"]
         later = deepcopy(followup)
         later["targets"][1]["additional_batches"] = [dict(
@@ -1476,9 +1484,12 @@ def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monke
             )],
         )]
         later["feedback"]["new_batches"]["charge_transfer"] = 1
+        later["feedback"]["outcomes"]["charge_transfer"][0] = dict(sample_id=key, status="disputed")
+        assert "acquisition_feedback_label_status_mismatch" in invoke(later)["message"]
         later["feedback"]["outcomes"]["charge_transfer"][0] = dict(sample_id=key, status="completed")
         arrived = receipt(later)
         assert arrived["targets"]["charge_transfer"]["missing"] == 0
+        assert arrived["feedback_coverage"]["completed_targets_per_candidate"] == {"0": 1, "2": 1}
         assert arrived["bundle"]["holdout_sha256"] == fitted["bundle"]["holdout_sha256"]
         assert arrived["bundle"]["models"]["energy"] == updated["bundle"]["models"]["energy"]
         followup["targets"][0]["additional_batches"][0]["labels"][0]["parent_id"] = "forged"
@@ -1486,6 +1497,173 @@ def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monke
     finally:
         server.terminate()
         server.wait(timeout=10)
+
+
+def test_multiobjective_bayesian_skill_batches_and_restarts(tmp_path, monkeypatch):
+    from math import log
+    from time import perf_counter
+
+    pytest.importorskip("botorch", exc_type=ImportError)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "ml_train_evaluate_predictions"
+    options = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        "TORCH_EXTENSIONS_DIR": str(tmp_path / "torch_extensions"), "OMP_NUM_THREADS": "1",
+    }
+    energy = training()
+    energy.update(export_bayesian_reference=True)
+    energy["target"]["name"] = "energy"
+    charge = deepcopy(energy)
+    charge["target"] = dict(name="charge_transfer", unit="1", source="fixture population analysis")
+    for row in charge["labels"]:
+        row.update(label=row["label"] / 10, reference="clean partition", settings_hash="population")
+    fit = skill_example("chem-ml-real-compute-runbook", tool, case="multiobjective-fit")["request"]
+    fit["targets"] = [energy, charge]
+    query = skill_example("chem-ml-real-compute-runbook", tool, case="multiobjective-bayesian")["request"]
+    pool = matrix(10, 5, offset=10)
+    query.update(feature_matrix=pool, cache_policy="use", compact=False)
+    query["selection"]["rows"] = [
+        dict(sample_id=key, material_id=key, parent_id=key, rotation_group=key,
+             cost=2 if i == 0 else 1, element="Cu" if i == 4 else "Fe", species="O")
+        for i, key in enumerate(pool["samples"])
+    ]
+
+    for attempt in range(2):
+        server = start_mcp_server("compute", env_overrides=options)
+
+        def invoke(request, process=server):
+            return call_mcp_tool(process, "chem_compute_call_tool", dict(
+                server="ml-train", tool=tool, arguments=dict(project_root=str(tmp_path), request=request),
+            ), 8)["result"]
+
+        try:
+            initialize_mcp(server)
+            assert "ml-train" in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+            schema = call_mcp_tool(server, "chem_compute_list_tools", {
+                "server": "ml-train", "tool": tool, "detail": "full",
+            }, 3)
+            assert "MultiobjectiveBayesian" in schema["tools"][0]["inputSchema"]["$defs"]
+            if attempt == 0:
+                fitted = invoke(fit)["receipt"]
+                query.update(bundle=fitted["bundle"], expected_bundle_sha256=fitted["bundle_sha256"])
+                wrong = deepcopy(query)
+                wrong["selection"]["bayesian"]["reference_point"].pop("energy")
+                assert "multiobjective_bayesian_reference_targets_mismatch" in invoke(wrong)["message"]
+                wrong["selection"]["bayesian"]["reference_point"] = {"energy": -4.0, "charge_transfer": 1.0}
+                assert "multiobjective_bayesian_reference_requires_dominated_point" in invoke(wrong)["message"]
+            response = invoke(query)
+            assert response["status"] == "ok", response
+            receipt = response["receipt"]
+            assert receipt["cache_status"] == "miss"
+            plan = receipt["plan"]
+            assert plan["selection_mode"] == "bayesian"
+            assert plan["method"] == "multiobjective_botorch_qlognehvi_v1"
+            assert plan["bayesian"]["shared_training_points"] == 4
+            assert len(plan["selected"]) == 2
+            assert plan["cost"] <= query["selection"]["budget"]
+            assert plan["excluded"] == {"holdout_category_or_missing": 1}
+            assert [row["pending_selected_count"] for row in plan["selected"]] == [0, 1]
+            assert {row["sample_id"] for row in plan["selected"]} <= set(pool["samples"][:-1])
+            for row in plan["selected"]:
+                assert row["log_expected_hypervolume_improvement_per_cost"] == pytest.approx(
+                    row["log_expected_hypervolume_improvement"] - log(row["cost"])
+                )
+            if attempt == 0:
+                first = plan
+                page = invoke(dict(query, expected_plan_sha256=plan["plan_sha256"], page_size=1))["receipt"]
+                assert page["cache_status"] == "hit"
+                assert page["candidates"] == receipt["candidates"][:1]
+                permuted = deepcopy(query)
+                permuted["selection"]["rows"].reverse()
+                reordered = invoke(permuted)["receipt"]["plan"]
+                assert reordered["random_baseline"] == plan["random_baseline"]
+                assert reordered["selected"] == plan["selected"]
+                first_id, second_id = (row["sample_id"] for row in plan["selected"])
+                second_alone = deepcopy(query)
+                for row in second_alone["selection"]["rows"]:
+                    if row["sample_id"] != second_id:
+                        row["cost"] = second_alone["selection"]["budget"] + 1
+                alone = invoke(second_alone)["receipt"]["plan"]["selected"]
+                assert [row["sample_id"] for row in alone] == [second_id]
+                assert first_id != second_id
+                assert alone[0]["log_expected_hypervolume_improvement"] != pytest.approx(
+                    plan["selected"][1]["log_expected_hypervolume_improvement"]
+                )
+                blind_changed = deepcopy(fit)
+                blind_changed["targets"][0]["labels"][-1]["label"] += 100
+                refitted = invoke(blind_changed)["receipt"]
+                assert refitted["targets"]["energy"]["test_metrics"] != fitted["targets"]["energy"]["test_metrics"]
+                altered = invoke(dict(
+                    query, bundle=refitted["bundle"], expected_bundle_sha256=refitted["bundle_sha256"],
+                ))["receipt"]["plan"]
+                assert altered["bayesian"] == plan["bayesian"]
+                assert altered["selected"] == plan["selected"]
+
+                selected = plan["selected"][0]
+                sample = selected["sample_id"]
+                update = deepcopy(fit)
+                label = {
+                    field: selected[field] for field in (
+                        "sample_id", "source_sha256", "task_id", "material_id", "parent_id",
+                        "rotation_group", "element", "species",
+                    )
+                } | dict(label=1.2, split="train", settings_hash="pbe-450", reference="clean+O")
+                update["targets"][0]["additional_batches"] = [dict(feature_matrix=pool, labels=[label])]
+                update["feedback"] = dict(
+                    plan=plan, expected_plan_sha256=plan["plan_sha256"], new_batches={"energy": 1},
+                    outcomes={"charge_transfer": [dict(sample_id=sample, status="disputed", reason="review")]},
+                )
+                retrained = invoke(update)
+                assert retrained["status"] == "ok", retrained
+                assert retrained["receipt"]["targets"]["energy"]["feedback"]["appended"] == [sample]
+                assert retrained["receipt"]["bundle"]["holdout_sha256"] == fitted["bundle"]["holdout_sha256"]
+
+                large = deepcopy(query)
+                large["feature_matrix"] = matrix(100, 1000, offset=100)
+                large["selection"].pop("bayesian")
+                large["selection"]["rows"] = [
+                    dict(sample_id=key, material_id=key, parent_id=key, rotation_group=key,
+                         cost=1, element="Fe", species="O")
+                    for key in large["feature_matrix"]["samples"]
+                ]
+                start = perf_counter()
+                compact = invoke(dict(large, compact=True))["receipt"]
+                cold = perf_counter() - start
+                start = perf_counter()
+                page = invoke(dict(
+                    large, page_size=4, page_offset=996, expected_plan_sha256=compact["plan"]["plan_sha256"],
+                ))["receipt"]
+                warm = perf_counter() - start
+                assert compact["cache_status"] == "miss"
+                assert page["cache_status"] == "hit"
+                assert page["plan"] == compact["plan"]
+                assert [row["sample_id"] for row in page["candidates"]] == large["feature_matrix"]["samples"][-4:]
+                bypassed = invoke(dict(
+                    large, cache_policy="bypass", page_size=4, page_offset=996,
+                ))["receipt"]
+                assert bypassed["plan"] == page["plan"]
+                assert bypassed["candidates"] == page["candidates"]
+                full_front = deepcopy(large)
+                full_front["selection"]["front_mode"] = "ids"
+                full = invoke(dict(full_front, compact=True))["receipt"]
+                front = full["plan"]["pareto_front_ids"]
+                from chem_compute_ml.matrix_regression import digest
+
+                assert compact["plan"]["pareto_front"] == {"count": len(front), "sha256": digest(front)}
+                assert all(row["on_pareto_front"] == (row["sample_id"] in front) for row in page["candidates"])
+                assert compact["plan"]["selected"] == full["plan"]["selected"]
+                print(
+                    f"1k Pareto rows cold={cold:.3f}s warm_page={warm:.3f}s "
+                    f"full_front_bytes={len(json.dumps(full).encode())} "
+                    f"summary_bytes={len(json.dumps(compact).encode())} page_bytes={len(json.dumps(page).encode())}"
+                )
+            else:
+                assert first == plan
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
 
 
 def test_multiobjective_conservative_constraints_use_both_interval_endpoints():
