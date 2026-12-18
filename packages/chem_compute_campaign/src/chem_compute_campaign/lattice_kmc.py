@@ -464,6 +464,31 @@ def _accumulate_exposure(row, rates, duration):
             raise ValueError("lattice_compensator_out_of_range")
 
 
+def _inventory_window_report(model, compiled, records, row_index):
+    values = []
+    for record in records:
+        counts = record.counts[row_index]
+        net = Counter()
+        for rule_index, rate in enumerate(compiled.rates):
+            change = counts[2 * rule_index] - counts[2 * rule_index + 1]
+            for name, stoichiometry in rate.reservoir_change.items():
+                net[name] += change * stoichiometry
+        values.append(dict(sorted(net.items())))
+    names = sorted(model.inventory)
+    mean = {
+        name: math.fsum(row.get(name, 0) / len(values) for row in values)
+        for name in names
+    }
+    return {
+        "basis": "accepted_reservoir_changing_events",
+        "unit": "particles_per_simulated_cell",
+        "reservoirs": names,
+        "per_replica_net_exchange": values,
+        "mean_net_exchange": mean,
+        "deterministic_feed_reported_separately": True,
+    }
+
+
 def _anchor(boundaries, time, last_event):
     stage = bisect_right(boundaries, time)
     return max(last_event, boundaries[stage - 1]) if stage else last_event
@@ -1040,6 +1065,10 @@ def _run_single(
             if row_limit is not None:
                 windows[window]["row_counts"]["event_exposure"] = len(tracked)
         windows[window]["completed_replica_count"] = len(eligible)
+        if model.inventory:
+            windows[window]["inventory_exchange"] = _inventory_window_report(
+                model, compiled, records, index
+            )
         windows[window]["absorbed_at_window_start_count"] = sum(
             metadata["absorbed_at_s"] is not None and metadata["absorbed_at_s"] <= start
             for _, _, metadata in observations

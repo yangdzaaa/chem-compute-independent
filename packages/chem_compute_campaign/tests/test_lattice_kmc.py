@@ -733,6 +733,31 @@ def test_open_two_reservoir_competition_keeps_non_equivalent_sites_and_balances(
     assert all(row["absorbed_at_s"] is None for row in result["replicas"])
 
 
+def test_inventory_window_exchange_report_matches_replica_event_counts():
+    document = model(4, seeds=(2, 5, 11), end=3., equilibrate=1.)
+    document["inventory"] = {
+        "C(g)": {
+            "initial_amount": 2., "capacity": 4., "refill_rate_per_s": .5,
+            "source": "synthetic staged feed",
+        }
+    }
+    result = run(document, detail="replicas", include_checkpoint=True, budget=1000)
+    window = result["windows"]["production"]["inventory_exchange"]
+    observed = [
+        sum(event["net_exchange"]["C(g)"] for event in row["inventory_events"]
+            if event["time_s"] >= 1.)
+        for row in result["replicas"]
+    ]
+    assert window["basis"] == "accepted_reservoir_changing_events"
+    assert window["deterministic_feed_reported_separately"] is True
+    assert window["per_replica_net_exchange"] == [
+        {"C(g)": value} for value in observed
+    ]
+    assert window["mean_net_exchange"]["C(g)"] == pytest.approx(
+        sum(observed) / len(observed)
+    )
+
+
 def test_native_inventory_feedback_has_explicit_boundary():
     document = model(1, seeds=(1, 3), end=1.0)
     document["inventory"] = {

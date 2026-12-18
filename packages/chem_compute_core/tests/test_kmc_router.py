@@ -880,6 +880,9 @@ def test_inventory_event_page_counts_only_reservoir_changes_through_stdio(tmp_pa
         assert result["inventory_event_page"]["cumulative_exchange"] == (
             row["inventory_cumulative_exchange"]
         )
+        exchange = result["windows"]["production"]["inventory_exchange"]
+        assert exchange["basis"] == "accepted_reservoir_changing_events"
+        assert exchange["reservoirs"] == ["C(g)"]
         assert [event["index"] for event in row["inventory_events"]] == list(
             range(row["inventory_trace_count"])
         )
