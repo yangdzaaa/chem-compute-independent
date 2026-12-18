@@ -497,10 +497,13 @@ def test_native_force_series_stdio(tmp_path, monkeypatch, method, record_propert
                     key: lbte["readback_arguments"][key]
                     for key in ("kappa_file", "thermal_conductivity_unit", "solver", "primitive_cell")
                 }
+                condition["fixed_volume_angstrom3"] = condition["phono3py"]["primitive_cell"]["volume_angstrom3"]
+                condition["fixed_volume_phono3py"] = dict(condition["phono3py"])
             joined = run(qha)
             assert joined["status"] == "review", joined
             paired = joined["equilibrium_transport"]
             assert [row["transport"]["tensor_w_m_k"] for row in paired] == tensors.tolist()
+            assert paired[0]["transport"]["fixed_volume_comparison"]["spectral_difference_w_m_k"] == pytest.approx(0)
             lattice = paired[0]["transport"]["lattice_phono3py"]
             assert lattice == lbte["lattice_phono3py"]
             _electronic_lattice_projection(process, evidence, lattice, tensors[0], skill_example, call_mcp_tool)
