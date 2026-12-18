@@ -1020,8 +1020,9 @@ def test_closed_finite_film_from_recorded_mkm_across_processes(tmp_path, monkeyp
         schema = call_mcp_tool(
             second, call, {"task": scope | {"snapshot_page": {"finite_film_schema": True}}}, 41
         )
-        assert "site_count" in schema["schema"]["properties"]
-        assert "components" in schema["schema"]["properties"]
+        assert {"site_count", "components", "refill_protocols", "stop_time_s"} <= (
+            schema["schema"]["properties"].keys()
+        )
         inspect["product_barrier_covariance"] = {
             "steps": ["left", "right"],
             "covariance_ev2": [[0.0001, 0.00005], [0.00005, 0.0001]],
@@ -1246,6 +1247,8 @@ def test_closed_finite_film_from_recorded_mkm_across_processes(tmp_path, monkeyp
 
 
 def test_multi_component_finite_film_uses_typed_site_and_reservoir_inventories():
+    from math import expm1
+
     from chem_compute_campaign.bridge_finite_film import solve_finite_film
 
     prediction = {
@@ -1253,14 +1256,16 @@ def test_multi_component_finite_film_uses_typed_site_and_reservoir_inventories()
         "film_boundary": {
             "C": {
                 "initial_activity": 1.0,
+                "bulk_activity": 1.0,
                 "exchange_s_inv": 0.0,
                 "amount_per_site_per_activity": 1.0,
                 "evidence": "constructed C reservoir",
             },
             "N": {
                 "initial_activity": 1.0,
+                "bulk_activity": 1.0,
                 "exchange_s_inv": 0.0,
-                "amount_per_site_per_activity": 1.0,
+                "amount_per_site_per_activity": 0.5,
                 "evidence": "constructed N reservoir",
             },
         },
@@ -1292,66 +1297,63 @@ def test_multi_component_finite_film_uses_typed_site_and_reservoir_inventories()
             "C": {"sites": {}},
             "N": {"sites": {}},
         },
-        "pools": {"top": 1.0, "bridge": 1.0},
+        "pools": {"top": 1.0, "bridge": 0.5},
         "reservoir_activities": {"C": 1.0, "N": 1.0},
-        "initial": {"C-top": 0.0, "N-bridge": 0.0},
+        "initial": {"vacant-top": 1.0, "C-top": 0.0,
+                    "vacant-bridge": 0.5, "N-bridge": 0.0},
         "time_s": 2.0,
     }
-    result = solve_finite_film(
-        prediction,
-        {
-            "reservoir": "C",
-            "adsorption_step": "ads-C",
-            "components": [
-                {"reservoir": "C", "adsorption_step": "ads-C", "site_type": "top", "site_count": 2},
-                {"reservoir": "N", "adsorption_step": "ads-N", "site_type": "bridge", "site_count": 1},
-            ],
-            "site_count": 3,
-            "seeds": [2, 7],
-            "max_omitted_exchange_probability": 0.5,
-            "site_equivalence_ref": "constructed typed site populations",
-            "trace_seeds": [2],
-            "event_budget": 256,
-        },
-        "test:multi-component",
-    )
+    request = {
+        "components": [
+            {"reservoir": "C", "adsorption_step": "ads-C", "site_type": "top", "site_count": 2},
+            {"reservoir": "N", "adsorption_step": "ads-N", "site_type": "bridge", "site_count": 1},
+        ],
+        "site_count": 3,
+        "seeds": [2, 7],
+        "max_omitted_exchange_probability": 0.5,
+        "site_equivalence_ref": "constructed typed site populations",
+        "trace_seeds": [2],
+        "event_budget": 256,
+    }
+    result = solve_finite_film(prediction, request, "test:multi-component")
     assert result["status"] == "ok"
     assert result["model"] == "closed_multi_component_finite_film_reference"
     assert result["amount_per_activity"] == {"C": 2.0, "N": 1.0}
+    exact_n = result["reversible_references"]["N"]
+    assert exact_n["time_s"] == prediction["time_s"]
+    assert exact_n["expected_occupied_sites"] == pytest.approx(-0.6 * expm1(-10))
     assert {row["site_type"] for row in result["components"]} == {"top", "bridge"}
     for row in result["replicas"]:
         assert row["inventory_audit"]["status"] == "verified"
         assert set(row["final_inventory"]) >= {"C", "N"}
         assert row["final_occupied_sites_by_type"]["top"] <= 2
         assert row["final_occupied_sites_by_type"]["bridge"] <= 1
-    assert "inventory_events" in result["replicas"][0]
+    events = result["replicas"][0]["inventory_events"]
+    carbon = [row for row in events if row["rule_id"] == "ads-C"
+              and row["direction"] == "forward"]
+    assert carbon
+    for row in carbon:
+        assert row["rate_per_assignment_s_inv"] == pytest.approx(row["before"]["C"])
+    wrong_pool = deepcopy(prediction)
+    wrong_pool["pools"]["bridge"] = 1.0
+    with pytest.raises(ValueError, match="component_site_counts_disagree_with_MKM_pool_basis"):
+        solve_finite_film(wrong_pool, request, "test:invalid-basis")
 
     opened = deepcopy(prediction)
     for layer in opened["film_boundary"].values():
         layer.update(initial_activity=0.0, bulk_activity=1.0, exchange_s_inv=2.0)
+    with pytest.raises(ValueError, match="bulk_exchange_probability_exceeds_tolerance"):
+        solve_finite_film(opened, request, "test:invalid-omission")
     open_result = solve_finite_film(
         opened,
-        {
-            "reservoir": "C",
-            "adsorption_step": "ads-C",
-            "components": [
-                {"reservoir": "C", "adsorption_step": "ads-C", "site_type": "top", "site_count": 2},
-                {"reservoir": "N", "adsorption_step": "ads-N", "site_type": "bridge", "site_count": 1},
-            ],
-            "site_count": 3,
-            "seeds": [2, 7],
-            "max_omitted_exchange_probability": 0.5,
-            "site_equivalence_ref": "constructed typed site populations",
-            "trace_seeds": [2],
-            "exchange_model": "immigration_death",
-            "event_budget": 256,
-        },
+        dict(request, exchange_model="immigration_death"),
         "test:multi-component-open",
     )
     assert open_result["status"] == "ok"
     assert open_result["exchange_s_inv"] == {"C": 2.0, "N": 2.0}
+    assert open_result["reversible_references"]["C"]["expected_coverage"] == pytest.approx(2 / 3)
     assert any(
-        event["rule_id"].startswith("film-bulk:C:feed")
+        event["rule_id"].startswith("film-bulk:0:feed")
         for row in open_result["replicas"]
         for event in row.get("inventory_events", [])
     )
@@ -1359,91 +1361,201 @@ def test_multi_component_finite_film_uses_typed_site_and_reservoir_inventories()
     wrong_temperature = deepcopy(prediction)
     wrong_temperature["rates"][1]["temperature_k"] = 310.0
     with pytest.raises(ValueError, match="finite_film_components_require_common_temperature"):
-        solve_finite_film(
-            wrong_temperature,
-            {
-                "reservoir": "C",
-                "adsorption_step": "ads-C",
-                "components": [
-                    {"reservoir": "C", "adsorption_step": "ads-C", "site_type": "top", "site_count": 2},
-                    {"reservoir": "N", "adsorption_step": "ads-N", "site_type": "bridge", "site_count": 1},
-                ],
-                "site_count": 3,
-                "seeds": [2, 7],
-                "max_omitted_exchange_probability": 0.5,
-                "site_equivalence_ref": "constructed typed site populations",
-            },
-            "test:multi-component-invalid-temperature",
-        )
+        solve_finite_film(wrong_temperature, request, "test:invalid-temperature")
+
+
+def _two_film_pools(net):
+    net["species"]["vacant-bridge"] = dict(net["species"]["*"], sites={"bridge": 1})
+    net["species"]["NH3*"]["sites"] = {"bridge": 1}
+    net["initial"]["vacant-bridge"] = 1.0
+    net["pools"]["bridge"] = 1.0
+    net["time_s"] = 4.0
+    net["film_boundary"] = {
+        name: dict(initial_activity=0.0, exchange_s_inv=exchange,
+                   amount_per_site_per_activity=1.0, evidence=f"controlled {name} film")
+        for name, exchange in (("CO", 0.4), ("NH3", 0.5))
+    }
+    net["steps"][1]["reactants"] = {"vacant-bridge": 1, "NH3": 1}
+    net["steps"][-1]["products"] = {"vacant-bridge": 1, "NH3out": 1}
+    return net
 
 
 def test_multi_component_finite_film_source_mcp_round_trip(tmp_path, monkeypatch):
+    from json import dumps
+    from time import perf_counter
+
     from test_md_profile_handoff import coupled
 
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
     call = "chem_compute_campaign_plan_followups"
-    args = kinetics_case("finite-film-reference")
+    args = kinetics_case("finite-film-scheduled-refill")
     scope = {key: val for key, val in args.items() if key not in {"since_token", "snapshot_page"}}
+    inspect = args["snapshot_page"]["inspect"]["finite_film"]
     with _bridge_process() as process:
         md = _md_receipt(process, tmp_path, aimd=True, mlp=True, mlp_segments=True)
-        net = _reduced_film_fixture(coupled(md))
-        net["species"]["vacant-bridge"] = dict(net["species"]["*"], sites={"bridge": 1})
-        net["species"]["N-bridge"] = dict(net["species"]["CO*"], sites={"bridge": 1})
-        net["species"]["Nfeed"] = dict(net["species"]["CO"], sites={}, activity=1.0)
-        net["initial"]["N-bridge"] = 0.0
-        net["initial"]["vacant-bridge"] = 1.0
-        net["pools"]["bridge"] = 1.0
-        net["film_boundary"]["Nfeed"] = {
-            "initial_activity": 1.0,
-            "exchange_s_inv": 0.0,
-            "amount_per_site_per_activity": 1.0,
-            "evidence": "constructed N reservoir",
-        }
-        net["steps"].append(
-            dict(
-                net["steps"][0],
-                ts="tsN",
-                reactants={"vacant-bridge": 1, "Nfeed": 1},
-                products={"N-bridge": 1},
-                connectivity_evidence="Nfeed.adsorption",
-            )
-        )
+        net = _two_film_pools(coupled(md))
         published = call_mcp_tool(
             process,
             call,
-            {"task": scope | {"items": [task("mean", net)], "detail_ids": ["mean"]}},
+            {"task": scope | {"items": [task("mean", net), observation("unrelated")],
+                              "detail_ids": ["mean"]}},
             70,
         )
         assert published["status"] == "ok", published
+        mean = published["details"]["mean"]["required_followups"][0]
+        assert mean["md_source"]["mlp_trajectory"]["sampled_frames"] == 132
+        assert mean["uncertainty"]["status"] == "paired_delete_one_block"
+        assert mean["film_boundary"]["CO"]["bulk_activity"] == mean["reservoir_activities"]["CO"]
         args["since_token"] = published["snapshot_token"]
-        inspect = args["snapshot_page"]["inspect"]["finite_film"]
-        args["snapshot_page"]["inspect"]["task_id"] = "mean"
-        inspect.update(
-            reservoir="CO",
-            adsorption_step="tsC",
-            product_steps=[],
-            components=[
-                {"reservoir": "CO", "adsorption_step": "tsC", "site_type": "M", "site_count": 1},
-                {
-                    "reservoir": "Nfeed",
-                    "adsorption_step": "tsN",
-                    "site_type": "bridge",
-                    "site_count": 1,
-                },
-            ],
-            site_count=2,
-            seeds=[2, 7],
-            trace_seeds=[2],
-            max_omitted_exchange_probability=0.5,
-            site_equivalence_ref="constructed source-MCP typed populations",
-        )
-        result = call_mcp_tool(process, call, {"task": args}, 72)
+        invalid = deepcopy(args)
+        invalid["snapshot_page"]["inspect"]["finite_film"]["refill_protocols"]["NH3"]["stages"][-1][
+            "end_time_s"
+        ] = 3.0
+        assert call_mcp_tool(process, call, {"task": invalid}, 86)["caveats"] == [
+            "finite_film_refill_end_times_must_cover_MKM_horizon"
+        ]
+        result = call_mcp_tool(process, call, {"task": args}, 71)
         assert result["status"] == "ok", result
-        model = result["finite_film"]
-        assert model["model"] == "closed_multi_component_finite_film_reference"
-        assert model["amount_per_activity"] == {"CO": 1.0, "Nfeed": 1.0}
-        assert all(row["inventory_audit"]["status"] == "verified" for row in model["replicas"])
+        partial = result["finite_film"]
+        assert partial["status"] == "partial" and partial["product_selectivity"] is None
+        for replica in partial["replicas"]:
+            assert replica["observation_time_s"] == 1.25
+            balance = replica["inventory_audit"]["reservoirs"]
+            assert balance["CO"]["final_amount"] == balance["CO"]["integrated_feed_amount"] == 0
+            assert balance["NH3"]["integrated_feed_amount"] == pytest.approx(1.25)
+
+    with _bridge_process() as restarted:
+        assert restarted.pid != process.pid
+        revised = observation("unrelated")
+        revised["handoff"]["engine"] = "vasp"
+        updated = call_mcp_tool(restarted, call, {"task": scope | {
+            "since_token": args["since_token"], "changes": [revised],
+        }}, 72)
+        assert updated["status"] == "ok", updated
+        assert updated["solver_invocations"] == 1 and updated["reused"] == 1
+        assert updated["snapshot_token"] != args["since_token"]
+        args["since_token"] = updated["snapshot_token"]
+        inspect.pop("stop_time_s")
+        inspect["checkpoint"] = partial["checkpoint"]
+        damaged = deepcopy(args)
+        damaged["snapshot_page"]["inspect"]["finite_film"]["checkpoint"]["replicas"][0][
+            "time_s"
+        ] += 0.25
+        assert call_mcp_tool(restarted, call, {"task": damaged}, 73)["caveats"] == [
+            "lattice_checkpoint_integrity_mismatch"
+        ]
+        changed = deepcopy(args)
+        changed["snapshot_page"]["inspect"]["finite_film"]["refill_protocols"]["CO"]["stages"][0][
+            "refill_rate_per_s"
+        ] = 1.0
+        assert call_mcp_tool(restarted, call, {"task": changed}, 74)["caveats"] == [
+            "lattice_checkpoint_model_mismatch"
+        ]
+        start = perf_counter()
+        resumed = call_mcp_tool(restarted, call, {"task": args}, 75)
+        resume_seconds = perf_counter() - start
+        assert resumed["status"] == "ok", resumed
+        model = resumed["finite_film"]
+        assert model["status"] == "ok"
+        assert model["solver_input_sha256"] == partial["solver_input_sha256"]
+        assert model["model"] == "immigration_death_multi_component_finite_film_reference"
+        assert model["amount_per_activity"] == {"CO": 1.0, "NH3": 1.0}
+        assert model["conditional_product_ratio"] is None
+        for row in model["replicas"]:
+            audit = row["inventory_audit"]
+            assert audit["status"] == audit["cumulative_balance_status"] == "verified"
+            for name, feed in (("CO", 4.125), ("NH3", 2.5)):
+                balance = audit["reservoirs"][name]
+                assert balance["integrated_feed_amount"] == pytest.approx(feed)
+                assert balance["cumulative_feed_events"] == 0
+                assert balance["total_particle_residual"] == pytest.approx(0.0)
+        for event in model["replicas"][0]["inventory_events"]:
+            if event["rule_id"] in {"tsC", "tsN"} and event["direction"] == "forward":
+                reservoir = "CO" if event["rule_id"] == "tsC" else "NH3"
+                ads = model["rates_per_assignment_s_inv"]["adsorption_at_unit_activity"][reservoir]
+                assert event["rate_per_assignment_s_inv"] == pytest.approx(
+                    ads * event["before"][reservoir] / model["amount_per_activity"][reservoir]
+                )
+        assert model["product_selectivity"]["denominator_per_site_s"] > 0
+        selectivity = model["product_selectivity"]
+        counts = np.array([[r["product_counts"][name] for name in selectivity["product_order"]]
+                           for r in model["replicas"]])
+        assert np.asarray(selectivity["sampling_covariance_per_site_s2"]) == pytest.approx(
+            np.cov(counts.T, ddof=1) / len(counts) / 8**2
+        )
+        inspect.pop("checkpoint")
+        start = perf_counter()
+        direct = call_mcp_tool(restarted, call, {"task": args}, 76)["finite_film"]
+        direct_seconds = perf_counter() - start
+        assert direct == model
+        inspect["trace_seeds"] = []
+        compact = call_mcp_tool(restarted, call, {"task": args}, 77)["finite_film"]
+        assert compact["product_selectivity"] == selectivity
+        compact_bytes, trace_bytes = (len(dumps(row).encode()) for row in (compact, direct))
+        assert compact_bytes < trace_bytes
+        print(f"scheduled film resume={resume_seconds:.4f}s full={direct_seconds:.4f}s "
+              f"compact={compact_bytes} bytes with trace={trace_bytes} bytes")
+
+        # Use the real MKM sweep pages. Their solver condition is independent of view position.
+        sweep = deepcopy(net)
+        del sweep["md_analysis"], sweep["local_activity"]
+        sweep["condition_sweep"] = {
+            "reservoir_cases": [
+                {"id": label, "activities": activities, "evidence": "controlled outer layer"}
+                for label, activities in (
+                    ("md-boundary", mean["reservoir_activities"]),
+                    ("no-bulk", dict(CO=0.0, NH3=0.0)),
+                )
+            ]
+        }
+        for reservoir, activity in mean["reservoir_activities"].items():
+            sweep["species"][reservoir]["activity"] = activity
+        sweep["page"] = {"limit": 1, "detail": "full"}
+
+        def publish_page(i):
+            return call_mcp_tool(
+                restarted, call, {"task": scope | {
+                    "items": [task("mean", sweep)], "detail_ids": ["mean"],
+                }}, i,
+            )
+
+        page_one = publish_page(78)
+        assert page_one["status"] == "ok", page_one
+        grid = page_one["details"]["mean"]["required_followups"][0]
+        args["since_token"] = page_one["snapshot_token"]
+        inspect["sweep_condition"] = {"grid_sha256": grid["grid_sha256"], "index": 0}
+        inspect["stop_time_s"] = 1.25
+        first_grid_run = call_mcp_tool(restarted, call, {"task": args}, 79)
+        assert first_grid_run["status"] == "ok", first_grid_run
+        paused_grid = first_grid_run["finite_film"]
+        assert paused_grid["sweep_condition"]["reservoir"]["id"] == "md-boundary"
+        inspect.pop("stop_time_s")
+        inspect["checkpoint"] = paused_grid["checkpoint"]
+        sweep["page"]["cursor"] = grid["next_cursor"]
+        page_two = publish_page(80)
+        assert page_two["status"] == "ok", page_two
+        args["since_token"] = page_two["snapshot_token"]
+        assert call_mcp_tool(restarted, call, {"task": args}, 81)["caveats"] == [
+            "finite_film_requires_evaluated_full_sweep_condition"
+        ]
+        inspect["sweep_condition"]["index"] = 1
+        assert call_mcp_tool(restarted, call, {"task": args}, 82)["caveats"] == [
+            "lattice_checkpoint_model_mismatch"
+        ]
+        inspect.pop("checkpoint")
+        next_condition = call_mcp_tool(restarted, call, {"task": args}, 83)["finite_film"]
+        assert next_condition["sweep_condition"]["reservoir"]["id"] == "no-bulk"
+        inspect["sweep_condition"]["grid_sha256"] = "0" * 64
+        assert call_mcp_tool(restarted, call, {"task": args}, 84)["caveats"] == [
+            "finite_film_requires_matching_sweep_grid_and_condition"
+        ]
+        args["since_token"] = page_one["snapshot_token"]
+        inspect["sweep_condition"] = {"grid_sha256": grid["grid_sha256"], "index": 0}
+        inspect["checkpoint"] = paused_grid["checkpoint"]
+        repaired = call_mcp_tool(restarted, call, {"task": args}, 85)["finite_film"]
+        assert repaired["status"] == "ok"
+        assert repaired["solver_input_sha256"] == paused_grid["solver_input_sha256"]
 
 
 def _spatial_task(predictor, frame):
@@ -2457,6 +2569,39 @@ def test_grouped_irregular_replicas_propagate_correlated_outputs(tmp_path, monke
         dropped = mapped.sum(0) - mapped
         fractions = dropped[:, 0] / dropped.sum(1)
         assert error["selectivity_covariance"][0][0] == pytest.approx(2 * fractions.var())
+        open_args = kinetics_case("finite-film-scheduled-refill")
+        open_scope = {k: v for k, v in open_args.items() if k not in {"since_token", "snapshot_page"}}
+        open_network = _two_film_pools(deepcopy(network))
+        open_cfg = open_args["snapshot_page"]["inspect"]["finite_film"]
+        del open_cfg["refill_protocols"], open_cfg["stop_time_s"]
+        open_snapshot = call_mcp_tool(
+            process, call, {"task": open_scope | {"items": [task("mean", open_network)]}}, 28
+        )
+        assert open_snapshot["status"] == "ok", open_snapshot
+        open_args["since_token"] = open_snapshot["snapshot_token"]
+        opened = call_mcp_tool(process, call, {"task": open_args}, 29)
+        assert opened["status"] == "ok", opened
+        feed = opened["finite_film"]["bulk_feed_evidence"]
+        assert feed["status"] == "paired_activity_covariance_transformed_to_feed_intensity"
+        assert feed["reservoir_order"] == ["CO", "NH3"]
+        feed_samples = mapped * [0.4, 0.5]
+        assert list(feed["feed_intensity_particles_per_s"].values()) == pytest.approx(
+            feed_samples.mean(0)
+        )
+        assert np.asarray(feed["covariance_particles2_per_s2"]) == pytest.approx(
+            np.cov(feed_samples.T) / 3
+        )
+        open_network["local_activity"].pop("independent_groups_ref")
+        unpaired_snapshot = call_mcp_tool(process, call, {"task": open_scope | {
+            "since_token": open_args["since_token"], "changes": [task("mean", open_network)],
+        }}, 30)
+        open_args["since_token"] = unpaired_snapshot["snapshot_token"]
+        unpaired = call_mcp_tool(process, call, {"task": open_args}, 31)
+        assert unpaired["status"] == "ok", unpaired
+        unresolved = unpaired["finite_film"]["bulk_feed_evidence"]
+        assert unresolved["status"] == "missing_paired_bulk_activity_covariance"
+        assert unresolved["covariance_particles2_per_s2"] is None
+
         finite = _reduced_film_fixture(deepcopy(network))
         finite["local_activity"]["retain_paired_replays"] = True
         finite_args = kinetics_case("finite-film-reference")

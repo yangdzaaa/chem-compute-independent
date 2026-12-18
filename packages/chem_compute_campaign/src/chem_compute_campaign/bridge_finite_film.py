@@ -1,4 +1,4 @@
-"""Bounded finite-reservoir reference for independent equivalent sites."""
+"""Finite-reservoir references for independent site populations."""
 
 import math
 from typing import Annotated, Literal
@@ -11,6 +11,7 @@ from scipy.linalg import expm
 from .bridge_inventory import audit_inventory_trace
 from .kinetic_handoff import Input, Name
 from .lattice_kmc import run_lattice_kmc
+from .lattice_kmc_model import RefillStage, digest
 from .lattice_kmc_products import paired_ratio_evidence
 from .open_kinetics import net_product_selectivity
 
@@ -37,9 +38,14 @@ class FilmComponent(Input):
     site_count: Annotated[int, Field(ge=1, le=64)]
 
 
+class RefillProtocol(Input):
+    source_ref: Name
+    stages: list[RefillStage] = Field(min_length=1, max_length=32)
+
+
 class FiniteFilm(Input):
-    reservoir: Name
-    adsorption_step: Name
+    reservoir: Name | None = None
+    adsorption_step: Name | None = None
     product_steps: list[Name] = Field(default_factory=list, max_length=2)
     site_count: Annotated[int, Field(ge=1, le=64)]
     seeds: list[Annotated[int, Field(ge=0, le=2**32 - 1)]] = Field(min_length=2, max_length=64)
@@ -52,7 +58,9 @@ class FiniteFilm(Input):
     volume_nm3: Annotated[float, Field(gt=0)] | None = None
     volume_source_ref: Name | None = None
     event_budget: Annotated[int, Field(ge=1, le=4096)] = 4096
+    stop_time_s: Annotated[float, Field(gt=0)] | None = None
     checkpoint: dict | None = None
+    refill_protocols: dict[Name, RefillProtocol] | None = Field(default=None, min_length=1)
     sweep_condition: SweepCondition | None = None
     components: list[FilmComponent] | None = Field(
         default=None,
@@ -143,8 +151,6 @@ def _closed_cell(prediction, cfg):
 def _component_cell(prediction, cfg):
     """Validate and normalize an explicit multi-reservoir film declaration."""
     components = cfg.components
-    if not components:
-        raise ValueError("finite_film_components_required")
     film = prediction.get("film_boundary") or {}
     reservoirs = {component.reservoir for component in components}
     site_types = {component.site_type for component in components}
@@ -157,24 +163,35 @@ def _component_cell(prediction, cfg):
         raise ValueError("finite_film_components_require_fixed_open_network")
     if len(reservoirs) != len(components) or len(site_types) != len(components):
         raise ValueError("finite_film_components_require_unique_reservoirs_and_site_types")
+    if any(value.startswith("film-bulk:") for value in site_types):
+        raise ValueError("finite_film_reserved_bulk_rule_prefix")
     if sum(component.site_count for component in components) != cfg.site_count:
         raise ValueError("finite_film_component_site_counts_must_sum_to_site_count")
     rates = {row["ts"]: row for row in prediction["rates"]}
-    requested = [component.adsorption_step for component in components]
-    if len(set(requested)) != len(requested) or any(step not in rates for step in requested):
-        raise ValueError("finite_film_components_require_distinct_adsorption_steps")
+    if any(identifier.startswith("film-bulk:") for identifier in rates):
+        raise ValueError("finite_film_reserved_bulk_rule_prefix")
+    requested = [component.adsorption_step for component in components] + cfg.product_steps
+    if len(set(requested)) != len(requested) or set(requested) != rates.keys():
+        raise ValueError("finite_film_requires_complete_adsorption_and_product_network")
     if any(
         row["reference_state"] != "solution-1M" or row.get("coverage_barrier")
         for row in rates.values()
-        if row["ts"] in requested or row["ts"] in cfg.product_steps
     ):
         raise ValueError("finite_film_requires_fixed_solution_1M_rates")
     species = prediction["species"]
     if not prediction["pools"] or any(value <= 0 for value in prediction["pools"].values()):
         raise ValueError("finite_film_components_require_positive_site_pools")
-    if not site_types <= set(prediction["pools"]):
+    if site_types != prediction["pools"].keys():
         raise ValueError("finite_film_components_require_declared_site_pools")
+    reference_sites = cfg.site_count / math.fsum(prediction["pools"].values())
+    if any(
+        not math.isclose(item.site_count / reference_sites, prediction["pools"][item.site_type],
+                         rel_tol=1e-10)
+        for item in components
+    ):
+        raise ValueError("finite_film_component_site_counts_disagree_with_MKM_pool_basis")
     activities = prediction["reservoir_activities"]
+    _check_refill(cfg, reservoirs, prediction["time_s"])
     normalized = []
     seen_surface = set()
     temperatures = set()
@@ -202,19 +219,16 @@ def _component_cell(prediction, cfg):
             raise ValueError("finite_film_component_requires_unit_site_adsorption")
         seen_surface.update((reactant_surface[0], product_surface[0]))
         layer = film[component.reservoir]
-        if cfg.exchange_model == "immigration_death" and (
-            "bulk_activity" not in layer or "exchange_s_inv" not in layer
-        ):
-            raise ValueError("finite_film_components_require_open_exchange_parameters")
-        capacity = component.site_count * layer["amount_per_site_per_activity"]
+        capacity = reference_sites * layer["amount_per_site_per_activity"]
         if not math.isfinite(capacity) or capacity <= 0:
             raise ValueError("finite_film_invalid_cell_capacity")
         count = _integer_inventory(capacity * layer["initial_activity"])
         covered = _integer_inventory(
-            component.site_count * prediction["initial"].get(product_surface[0], 0.0)
+            reference_sites * prediction["initial"][product_surface[0]]
         )
-        if covered > component.site_count:
-            raise ValueError("finite_film_component_initial_coverage_exceeds_capacity")
+        vacant_count = _integer_inventory(reference_sites * prediction["initial"][reactant_surface[0]])
+        if covered + vacant_count != component.site_count:
+            raise ValueError("finite_film_component_initial_site_balance_failure")
         temperatures.add(row["temperature_k"])
         normalized.append(
             dict(
@@ -230,30 +244,33 @@ def _component_cell(prediction, cfg):
                 covered=covered,
             )
         )
+    if seen_surface != prediction["initial"].keys():
+        raise ValueError("finite_film_components_require_all_surface_species")
+    temperatures.update(rates[key]["temperature_k"] for key in cfg.product_steps)
     if len(temperatures) != 1:
         raise ValueError("finite_film_components_require_common_temperature")
     product_rates = {}
     product_steps = {}
     product_component = {}
     for key in cfg.product_steps:
-        if key not in rates:
-            raise ValueError("finite_film_components_require_complete_product_network")
         row = rates[key]
         matches = [item for item in normalized if row["reactants"] == {item["occupied"]: 1}]
         products = row["products"].keys() - {item["vacant"] for item in matches}
+        product = next(iter(products), None)
         if (
             len(matches) != 1
             or len(products) != 1
-            or row["products"] != {matches[0]["vacant"]: 1, next(iter(products)): 1}
-            or next(iter(products)) in reservoirs
-            or activities.get(next(iter(products))) != 0
-            or next(iter(products)) in product_rates
+            or row["products"] != {matches[0]["vacant"]: 1, product: 1}
+            or product in reservoirs
+            or activities.get(product) != 0
+            or product in product_rates
         ):
             raise ValueError("finite_film_components_require_distinct_zero_activity_product_sinks")
-        product = next(iter(products))
         product_rates[product] = row["forward_s_inv"]
         product_steps[product] = key
         product_component[product] = matches[0]["site_type"]
+    if reservoirs & {f"product:{product}" for product in product_rates}:
+        raise ValueError("finite_film_reservoir_conflicts_with_product_counter")
     if (cfg.volume_nm3 is None) != (cfg.volume_source_ref is None):
         raise ValueError("finite_film_requires_volume_and_source_together")
     if cfg.volume_nm3 is not None:
@@ -269,9 +286,57 @@ def _component_cell(prediction, cfg):
         product_steps=product_steps,
         product_component=product_component,
         rates=rates,
+        reference_sites=reference_sites,
         horizon=prediction["time_s"],
         temperature_k=next(iter(temperatures)),
     )
+
+
+def _check_refill(cfg, reservoirs, horizon):
+    if not cfg.refill_protocols:
+        return
+    if cfg.exchange_model != "immigration_death":
+        raise ValueError("finite_film_refill_requires_open_exchange")
+    if cfg.refill_protocols.keys() - reservoirs:
+        raise ValueError("finite_film_refill_requires_mapped_reservoir")
+    for protocol in cfg.refill_protocols.values():
+        ends = [stage.end_time_s for stage in protocol.stages]
+        if ends != sorted(set(ends)) or ends[-1] != horizon:
+            raise ValueError("finite_film_refill_end_times_must_cover_MKM_horizon")
+
+
+def _add_exchange_rules(
+    rules, sites, site_types, reservoir, layer, capacity, *, prefix, refill, activity_scale
+):
+    exchange = layer["exchange_s_inv"]
+    if not exchange:
+        return
+    feed = 0.0 if refill else exchange * capacity * layer["bulk_activity"]
+    efflux = exchange * activity_scale
+    if not math.isfinite(feed) or not math.isfinite(efflux):
+        raise ValueError("finite_film_exchange_propensity_out_of_range")
+    # A single auxiliary bit schedules exchange without changing catalytic occupancy.
+    site_types[prefix] = ["0", "1"]
+    sites.append({"id": prefix, "site_type": prefix, "initial": "0"})
+    for direction, rate, change in (("feed", feed, 1), ("efflux", efflux, -1)):
+        if rate:
+            for before, after in (("0", "1"), ("1", "0")):
+                rules.append(
+                    dict(
+                        id=f"{prefix}:{direction}:{before}",
+                        pathway=direction,
+                        roles=[dict(site_type=prefix, before=before, after=after)],
+                        rate=dict(
+                            mode="supplied",
+                            forward_s_inv=rate,
+                            reverse_s_inv=0.0,
+                            unit="s^-1",
+                            source=layer["evidence"],
+                            evidence_kind="replay",
+                            reservoir_change={reservoir: change},
+                        ),
+                    )
+                )
 
 
 def _component_model_document(cfg, params, source):
@@ -282,31 +347,39 @@ def _component_model_document(cfg, params, source):
     site_types = {}
     inventory = {}
     rules = []
-    for item in components:
-        site_types[item["site_type"]] = ["*", item["occupied"]]
+    protocols = cfg.refill_protocols or {}
+    for population, item in enumerate(components):
+        site_types[item["site_type"]] = [item["vacant"], item["occupied"]]
         sites.extend(
             {
-                "id": f"{item['site_type']}-{index}",
+                "id": f"site:{population}:{index}",
                 "site_type": item["site_type"],
-                "initial": item["occupied"] if index < item["covered"] else "*",
+                "initial": item["occupied"] if index < item["covered"] else item["vacant"],
             }
             for index in range(item["site_count"])
         )
-        inventory[item["reservoir"]] = {
+        reservoir = item["reservoir"]
+        inventory[reservoir] = {
             "initial_amount": item["initial_count"],
             "source": item["layer"]["evidence"],
-            "amount_per_activity": item["layer"]["amount_per_site_per_activity"],
+            "amount_per_activity": item["capacity"],
         }
+        if protocol := protocols.get(reservoir):
+            inventory[reservoir].update(
+                refill_stages=[stage.model_dump() for stage in protocol.stages],
+                source=protocol.source_ref,
+            )
         rate = params["rates"][item["adsorption_step"]]
         rules.append(
             {
                 "id": item["adsorption_step"],
                 "roles": [
-                    {"site_type": item["site_type"], "before": "*", "after": item["occupied"]}
+                    {"site_type": item["site_type"], "before": item["vacant"],
+                     "after": item["occupied"]}
                 ],
                 "rate": {
                     "mode": "supplied",
-                    "forward_s_inv": rate["forward_s_inv"] / item["capacity"],
+                    "forward_s_inv": rate["forward_s_inv"],
                     "reverse_s_inv": rate["reverse_s_inv"],
                     "unit": "s^-1",
                     "source": "MKM:" + rate["ts"],
@@ -320,13 +393,14 @@ def _component_model_document(cfg, params, source):
         rules.append(
             {
                 "id": params["product_steps"][product],
-                "roles": [{"site_type": item["site_type"], "before": item["occupied"], "after": "*"}],
+                "roles": [{"site_type": item["site_type"], "before": item["occupied"],
+                           "after": item["vacant"]}],
                 "rate": {
                     "mode": "supplied",
                     "forward_s_inv": rate,
                     "reverse_s_inv": 0.0,
                     "unit": "s^-1",
-                    "source": "MKM:product",
+                    "source": "MKM:" + params["product_steps"][product],
                     "evidence_kind": "replay",
                     "reservoir_change": {product_names[product]: 1},
                 },
@@ -338,36 +412,12 @@ def _component_model_document(cfg, params, source):
             "source": "finite-film-product-counter",
         }
     if cfg.exchange_model == "immigration_death":
-        for item in components:
-            layer = item["layer"]
-            if not layer["exchange_s_inv"]:
-                continue
-            bulk_type = f"film-bulk:{item['reservoir']}"
-            site_types[bulk_type] = ["0", "1"]
-            sites.append({"id": bulk_type, "site_type": bulk_type, "initial": "0"})
-            feed = layer["exchange_s_inv"] * item["capacity"] * layer["bulk_activity"]
-            for direction, rate, change in (
-                ("feed", feed, 1),
-                ("efflux", layer["exchange_s_inv"], -1),
-            ):
-                if rate:
-                    for before, after in (("0", "1"), ("1", "0")):
-                        rules.append(
-                            {
-                                "id": f"film-bulk:{item['reservoir']}:{direction}:{before}",
-                                "pathway": direction,
-                                "roles": [{"site_type": bulk_type, "before": before, "after": after}],
-                                "rate": {
-                                    "mode": "supplied",
-                                    "forward_s_inv": rate,
-                                    "reverse_s_inv": 0.0,
-                                    "unit": "s^-1",
-                                    "source": layer["evidence"],
-                                    "evidence_kind": "replay",
-                                    "reservoir_change": {item["reservoir"]: change},
-                                },
-                            }
-                        )
+        for population, item in enumerate(components):
+            _add_exchange_rules(
+                rules, sites, site_types, item["reservoir"], item["layer"], item["capacity"],
+                prefix=f"film-bulk:{population}", refill=item["reservoir"] in protocols,
+                activity_scale=item["capacity"],
+            )
     return {
         "lattice": {"mode": "explicit", "source": f"{source}; {cfg.site_equivalence_ref}", "sites": sites, "edges": []},
         "site_types": site_types,
@@ -381,10 +431,73 @@ def _component_model_document(cfg, params, source):
     }
 
 
+def _refill_amount(protocol, end_time_s):
+    start = 0.0
+    terms = []
+    for stage in protocol.stages:
+        terms.append((min(stage.end_time_s, end_time_s) - start) * stage.refill_rate_per_s)
+        if end_time_s <= stage.end_time_s:
+            break
+        start = stage.end_time_s
+    return math.fsum(terms)
+
+
+def _component_balance(row, params, protocols):
+    fluxes = {
+        event["rule_id"]: event
+        for event in row["windows"]["production"].get("event_fluxes", [])
+    }
+    result = {}
+    for index, item in enumerate(params["components"]):
+        name = item["reservoir"]
+        accounting = row["inventory_balance"][name]
+        if (protocol := protocols.get(name)) is not None and not math.isclose(
+            accounting["integrated_feed_amount"],
+            _refill_amount(protocol, row["trajectory_time_s"]),
+            rel_tol=1e-9, abs_tol=1e-12,
+        ):
+            raise ValueError(f"finite_film_refill_integral_mismatch:{name}")
+        feed, efflux = (
+            sum(
+                fluxes[rule]["forward_events"]["mean"]
+                for before in ("0", "1")
+                if (rule := f"film-bulk:{index}:{direction}:{before}") in fluxes
+            )
+            for direction in ("feed", "efflux")
+        )
+        products = sum(
+            row["inventory"][f"product:{product}"]
+            for product, site in params["product_component"].items()
+            if site == item["site_type"]
+        )
+        occupied = sum(
+            row["site_state"][f"site:{index}:{slot}"] == item["occupied"]
+            for slot in range(item["site_count"])
+        )
+        residual = math.fsum((
+            accounting["final_amount"], occupied, products, -item["initial_count"],
+            -item["covered"], -accounting["integrated_feed_amount"], -feed, efflux,
+        ))
+        scale = max(item["initial_count"] + item["covered"],
+                    accounting["integrated_feed_amount"] + feed, 1.0)
+        if abs(residual) > 1e-9 * scale:
+            raise ValueError(f"finite_film_reference_particle_balance_failure:{name}")
+        result[name] = dict(
+            accounting,
+            cumulative_feed_events=int(feed),
+            cumulative_efflux_events=int(efflux),
+            final_occupied_sites=occupied,
+            cumulative_product_particles=products,
+            total_particle_residual=residual,
+        )
+    return result
+
+
 def _run_components(cfg, params, source):
     native = run_lattice_kmc(
         _component_model_document(cfg, params, source),
-        options={"event_budget": cfg.event_budget, "detail": "replicas", "rate_update": "full"},
+        options={"event_budget": cfg.event_budget, "detail": "replicas", "rate_update": "local",
+                 "stop_time_s": cfg.stop_time_s},
         checkpoint=cfg.checkpoint,
     )
     product_order = list(params["products"])
@@ -394,20 +507,14 @@ def _run_components(cfg, params, source):
             product: _integer_inventory(row["inventory"][f"product:{product}"])
             for product in product_order
         }
-        occupied = {
-            item["site_type"]: sum(
-                state == item["occupied"]
-                for site, state in row["site_state"].items()
-                if site.startswith(item["site_type"] + "-")
-            )
-            for item in params["components"]
-        }
+        balance = _component_balance(row, params, cfg.refill_protocols or {})
         audit = {
             "status": "unknown"
             if row["inventory_trace_truncated"]
             else "verified",
             "basis": "native_inventory_balance",
-            "reservoirs": row["inventory_balance"],
+            "reservoirs": row["inventory_balance"] | balance,
+            "cumulative_balance_status": "verified",
             "event_count": row["inventory_event_count"],
             "retained_event_count": row["inventory_trace_count"],
             "trace_truncated": row["inventory_trace_truncated"],
@@ -416,7 +523,10 @@ def _run_components(cfg, params, source):
             {
                 "seed": row["seed"],
                 "final_inventory": row["inventory"],
-                "final_occupied_sites_by_type": occupied,
+                "final_occupied_sites_by_type": {
+                    item["site_type"]: balance[item["reservoir"]]["final_occupied_sites"]
+                    for item in params["components"]
+                },
                 "product_counts": product_counts,
                 "observation_time_s": row["trajectory_time_s"],
                 "spatial_event_count": row["inventory_event_count"],
@@ -434,19 +544,34 @@ def _run_components(cfg, params, source):
 
 def _exchange_bound(cfg, parameters, upstream):
     _, _, capacity, count, covered, layer, horizon = parameters
+    return _omitted_exchange(cfg, [(cfg.reservoir, capacity, count, covered, layer)], horizon, upstream)
 
-    def bound(bulk_activity):
+
+def _omitted_exchange(cfg, reservoirs, horizon, upstream):
+    def bound(bulk_activities):
         # Up to the first omitted exchange, efflux is bounded by the initial cell inventory.
-        hazard = layer["exchange_s_inv"] * (capacity * bulk_activity + count + covered)
+        hazard = math.fsum(
+            layer["exchange_s_inv"] * (capacity * activity + count + covered)
+            for (_, capacity, count, covered, layer), activity
+            in zip(reservoirs, bulk_activities, strict=True)
+            if layer["exchange_s_inv"]
+        )
         return -math.expm1(-hazard * horizon)
 
-    point = bound(layer["bulk_activity"])
+    point = bound([layer["bulk_activity"] for *_, layer in reservoirs])
     evidence = upstream.get("paired_leave_one_out") or {}
-    field = f"activity:{cfg.reservoir}"
+    fields = evidence.get("fields", [])
+    required = [
+        f"activity:{name}" if len(reservoirs) == 1 or layer["exchange_s_inv"] else None
+        for name, _, _, _, layer in reservoirs
+    ]
     estimates = []
-    if field in evidence.get("fields", []):
-        column = evidence["fields"].index(field)
-        estimates = [bound(row[column]) for row in evidence["estimates"]]
+    if any(required) and all(field is None or field in fields for field in required):
+        columns = [fields.index(field) if field is not None else None for field in required]
+        estimates = [
+            bound([row[column] if column is not None else 0.0 for column in columns])
+            for row in evidence["estimates"]
+        ]
     if not estimates and cfg.require_paired_bulk_activity:
         raise ValueError("finite_film_requires_paired_bulk_activity_evidence")
     worst = max([point, *estimates])
@@ -549,34 +674,12 @@ def _model_document(cfg, params, source):
     ]
     site_types = {"A": ["*", "C"]}
     if cfg.exchange_model == "immigration_death" and layer["exchange_s_inv"]:
-        # One auxiliary state bit lets the existing solver schedule exchange
-        # jumps without introducing a coverage-bearing catalytic site.
         if any(row["id"].startswith("film-bulk:") for row in rules):
             raise ValueError("finite_film_reserved_bulk_rule_prefix")
-        site_types["film-bulk"] = ["0", "1"]
-        sites.append({"id": "film-bulk", "site_type": "film-bulk", "initial": "0"})
-        for direction, rate, change in (
-            ("feed", layer["exchange_s_inv"] * capacity * layer["bulk_activity"], 1),
-            ("efflux", layer["exchange_s_inv"], -1),
-        ):
-            if rate:
-                for before, after in (("0", "1"), ("1", "0")):
-                    rules.append(
-                        dict(
-                            id=f"film-bulk:{direction}:{before}",
-                            pathway=direction,
-                            roles=[dict(site_type="film-bulk", before=before, after=after)],
-                            rate=dict(
-                                mode="supplied",
-                                forward_s_inv=rate,
-                                reverse_s_inv=0.0,
-                                unit="s^-1",
-                                source=layer["evidence"],
-                                evidence_kind="replay",
-                                reservoir_change={cfg.reservoir: change},
-                            ),
-                        )
-                    )
+        _add_exchange_rules(
+            rules, sites, site_types, cfg.reservoir, layer, capacity,
+            prefix="film-bulk", refill=False, activity_scale=1.0,
+        )
     return {
         "lattice": {
             "mode": "explicit",
@@ -661,6 +764,7 @@ def _run(cfg, params, source):
             "event_budget": cfg.event_budget,
             "detail": "replicas",
             "rate_update": "full",
+            "stop_time_s": cfg.stop_time_s,
         },
         checkpoint=cfg.checkpoint,
     )
@@ -703,12 +807,12 @@ def _run(cfg, params, source):
     return native, rows
 
 
-def _reversible_endpoint(cfg, parameters, horizon):
+def _reversible_endpoint(site_count, parameters, horizon):
     ads, _, capacity, count, occupied, _, _ = parameters
     total = count + occupied
-    states = np.arange(min(total, cfg.site_count) + 1)
+    states = np.arange(min(total, site_count) + 1)
     birth = (
-        ads["forward_s_inv"] * ((total - states[:-1]) / capacity) * (cfg.site_count - states[:-1])
+        ads["forward_s_inv"] * ((total - states[:-1]) / capacity) * (site_count - states[:-1])
     )
     death = ads["reverse_s_inv"] * states[1:]
     matrix = np.diag(birth, 1) + np.diag(death, -1)
@@ -742,34 +846,102 @@ def _open_equilibrium(parameters):
     )
 
 
-def _solve_components(cfg, params, source, upstream):
-    native, rows = _run_components(cfg, params, source)
-    products = params["products"]
-    selection = None
-    if products and native["status"] == "complete":
-        product_order = list(products)
-        samples = np.asarray([[row["product_counts"][key] for key in product_order] for row in rows])
-        scale = cfg.site_count * params["horizon"]
-        flux = dict(zip(product_order, samples.mean(0) / scale, strict=True))
-        selection = net_product_selectivity(flux, product_order, dict.fromkeys(product_order, 0.0))
-        selection["flux_per_site_s"] = flux
-        selection["sampling_covariance_per_site_s2"] = (
-            np.atleast_2d(np.cov(samples.T, ddof=1)) / len(rows) / scale**2
-        ).tolist()
-        selection["product_order"] = product_order
-        selection["conditional_ratio_evidence"] = (
-            dict(
-                zip(
-                    product_order,
-                    paired_ratio_evidence(
-                        samples.tolist(), [1.0] * len(product_order), selection["values"].values()
-                    ),
-                    strict=True,
-                )
-            )
-            if selection["values"] is not None
-            else None
+def _selection(products, rows, scale):
+    order = list(products)
+    samples = np.asarray([[row["product_counts"][key] for key in order] for row in rows])
+    flux = dict(zip(order, samples.mean(0) / scale, strict=True))
+    selection = net_product_selectivity(flux, order, dict.fromkeys(order, 0.0))
+    selection["flux_per_site_s"] = flux
+    selection["sampling_covariance_per_site_s2"] = (
+        np.atleast_2d(np.cov(samples.T, ddof=1)) / len(rows) / scale**2
+    ).tolist()
+    selection["product_order"] = order
+    selection["conditional_ratio_evidence"] = (
+        dict(zip(
+            order,
+            paired_ratio_evidence(samples.tolist(), [1.0] * len(order), selection["values"].values()),
+            strict=True,
+        ))
+        if selection["values"] is not None
+        else None
+    )
+    return selection
+
+
+def _bulk_feed_evidence(cfg, components, upstream):
+    coefficients = {
+        item["reservoir"]: item["capacity"] * item["layer"]["exchange_s_inv"]
+        for item in components
+        if item["reservoir"] not in (cfg.refill_protocols or {}) and item["layer"]["exchange_s_inv"]
+    }
+    rates = {
+        name: coefficients[name] * item["layer"]["bulk_activity"]
+        for item in components if (name := item["reservoir"]) in coefficients
+    }
+    result = {
+        "reservoir_order": list(coefficients),
+        "feed_intensity_particles_per_s": rates,
+        "covariance_particles2_per_s2": None,
+        "status": "missing_paired_bulk_activity_covariance" if rates else "no_bulk_driven_feed",
+    }
+    evidence = upstream.get("paired_observations") or {}
+    fields = evidence.get("covariance_fields", [])
+    names = [f"activity:{name}" for name in coefficients]
+    if names and evidence.get("covariance") is not None and all(name in fields for name in names):
+        indices = [fields.index(name) for name in names]
+        scale = np.asarray(list(coefficients.values()))
+        covariance = np.asarray(evidence["covariance"])[np.ix_(indices, indices)]
+        result.update(
+            status="paired_activity_covariance_transformed_to_feed_intensity",
+            upstream_sampling_status=upstream["status"],
+            covariance_particles2_per_s2=(covariance * np.outer(scale, scale)).tolist(),
         )
+    return result
+
+
+def _component_reversible_references(cfg, params):
+    references = {}
+    for item in params["components"]:
+        reservoir = item["reservoir"]
+        if reservoir in (cfg.refill_protocols or {}) or item["site_type"] in (
+            params["product_component"].values()
+        ):
+            continue
+        horizon = params["horizon"]
+        layer = item["layer"]
+        local = (
+            params["rates"][item["adsorption_step"]], None, item["capacity"],
+            item["initial_count"], item["covered"], layer, horizon,
+        )
+        if cfg.exchange_model == "immigration_death" and layer["exchange_s_inv"]:
+            references[reservoir] = _open_equilibrium(local)
+        else:
+            references[reservoir] = dict(
+                _reversible_endpoint(item["site_count"], local, horizon), time_s=horizon
+            )
+    return references
+
+
+def _solve_components(cfg, params, source, upstream, model_source):
+    products = params["products"]
+    is_open = cfg.exchange_model == "immigration_death"
+    if is_open and cfg.require_paired_bulk_activity:
+        raise ValueError("finite_film_paired_bulk_activity_requires_closed_omission_review")
+    omission = None if is_open else _omitted_exchange(
+        cfg,
+        [(item["reservoir"], item["capacity"], item["initial_count"], item["covered"], item["layer"])
+         for item in params["components"]],
+        params["horizon"], upstream,
+    )
+    shared_precursor = len(set(params["product_component"].values())) <= 1
+    if not shared_precursor and cfg.product_barrier_covariance is not None:
+        raise ValueError("finite_film_conditional_barrier_covariance_requires_shared_precursor")
+    ratio = _product_ratio(cfg, products, params["temperature_k"]) if shared_precursor else None
+    native, rows = _run_components(cfg, params, model_source)
+    selection = (
+        _selection(products, rows, cfg.site_count * params["horizon"])
+        if products and native["status"] == "complete" else None
+    )
     return dict(
         status="ok" if native["status"] == "complete" else "partial",
         model=f"{cfg.exchange_model}_multi_component_finite_film_reference",
@@ -783,18 +955,18 @@ def _solve_components(cfg, params, source, upstream):
         coupled_to_spatial_events=True,
         reference_state="solution-1M",
         temperature_k=params["temperature_k"],
+        reference_sites_per_cell=params["reference_sites"],
+        catalytic_sites_per_cell=cfg.site_count,
         amount_per_activity={
             item["reservoir"]: item["capacity"] for item in params["components"]
         },
         bulk_activity={
-            item["reservoir"]: item["layer"].get(
-                "bulk_activity", item["layer"]["initial_activity"]
-            )
+            item["reservoir"]: item["layer"]["bulk_activity"]
             for item in params["components"]
         },
         exchange_s_inv={
-            item["reservoir"]: item["layer"].get("exchange_s_inv", 0.0)
-            if cfg.exchange_model == "immigration_death"
+            item["reservoir"]: item["layer"]["exchange_s_inv"]
+            if is_open
             else 0.0
             for item in params["components"]
         },
@@ -821,9 +993,18 @@ def _solve_components(cfg, params, source, upstream):
             for item in params["components"]
         ],
         product_steps=params["product_steps"],
-        conditional_product_ratio=_product_ratio(cfg, products, params["temperature_k"]),
+        conditional_product_ratio=ratio,
         product_selectivity=selection,
-        omitted_exchange_evidence=None,
+        reversible_references=_component_reversible_references(cfg, params),
+        omitted_exchange_evidence=omission,
+        refill_protocols={
+            name: protocol.model_dump() for name, protocol in (cfg.refill_protocols or {}).items()
+        },
+        inventory_hazard_method=native["inventory_model"]["hazard_method"],
+        bulk_feed_evidence=_bulk_feed_evidence(cfg, params["components"], upstream)
+        if is_open else None,
+        volume={"value_nm3": cfg.volume_nm3, "source_ref": cfg.volume_source_ref}
+        if cfg.volume_nm3 is not None else None,
         thermal_flux_uncertainty="not_propagated",
         upstream_sampling=dict(
             status=upstream.get("status", "not_supplied"),
@@ -835,7 +1016,7 @@ def _solve_components(cfg, params, source, upstream):
     )
 
 
-def solve_finite_film(prediction, request, source):
+def solve_finite_film(prediction, request, source, *, model_scope=None):
     cfg = FiniteFilm.model_validate(request)
     if (
         len(set(cfg.seeds)) != len(cfg.seeds)
@@ -865,15 +1046,37 @@ def solve_finite_film(prediction, request, source):
         prediction = row["prediction"]
     elif cfg.sweep_condition is not None:
         raise ValueError("finite_film_requires_matching_sweep_grid_and_condition")
-    if cfg.components is not None:
-        if cfg.product_barrier_covariance is not None and not cfg.product_steps:
-            raise ValueError("finite_film_barrier_covariance_requires_product_steps")
-        return _solve_components(
+    if (cfg.reservoir is None) != (cfg.adsorption_step is None):
+        raise ValueError("finite_film_requires_reservoir_and_adsorption_step_together")
+    if cfg.components is not None or cfg.refill_protocols is not None:
+        if cfg.reservoir is not None and cfg.components is not None and not any(
+            (item.reservoir, item.adsorption_step) == (cfg.reservoir, cfg.adsorption_step)
+            for item in cfg.components
+        ):
+            raise ValueError("finite_film_legacy_fields_disagree_with_components")
+        if cfg.components is None:
+            if cfg.reservoir is None:
+                raise ValueError("finite_film_requires_legacy_pair_or_components")
+            _closed_cell(prediction, cfg)
+            pool, = prediction["pools"]
+            cfg = cfg.model_copy(update={"components": [FilmComponent(
+                reservoir=cfg.reservoir, adsorption_step=cfg.adsorption_step,
+                site_type=pool, site_count=cfg.site_count,
+            )]})
+        model_source = source
+        if model_scope is not None:
+            model_source = f"finite-film:{model_scope}"
+            if condition is not None:
+                model_source += f":{digest({'prediction': prediction, 'condition': condition})}"
+        return dict(_solve_components(
             cfg,
             _component_cell(prediction, cfg),
             source,
             prediction.get("uncertainty", {}),
-        )
+            model_source,
+        ), sweep_condition=condition)
+    if cfg.reservoir is None:
+        raise ValueError("finite_film_requires_legacy_pair_or_components")
     params = _closed_cell(prediction, cfg)
     ads, products, capacity, initial, covered, _, horizon = params
     upstream = prediction.get("uncertainty", {})
@@ -883,30 +1086,10 @@ def solve_finite_film(prediction, request, source):
         raise ValueError("finite_film_paired_bulk_activity_requires_closed_omission_review")
     ratio = _product_ratio(cfg, products, ads["temperature_k"])
     native, rows = _run(cfg, params, source)
-    selection = None
-    if products and native["status"] == "complete":
-        samples = np.asarray([[row["product_counts"][key] for key in products] for row in rows])
-        scale = cfg.site_count * horizon
-        flux = dict(zip(products, samples.mean(0) / scale, strict=True))
-        selection = net_product_selectivity(flux, list(products), dict.fromkeys(products, 0.0))
-        selection["flux_per_site_s"] = flux
-        selection["sampling_covariance_per_site_s2"] = (
-            np.atleast_2d(np.cov(samples.T, ddof=1)) / len(rows) / scale**2
-        ).tolist()
-        selection["product_order"] = list(products)
-        selection["conditional_ratio_evidence"] = (
-            dict(
-                zip(
-                    products,
-                    paired_ratio_evidence(
-                        samples.tolist(), [1.0] * len(products), selection["values"].values()
-                    ),
-                    strict=True,
-                )
-            )
-            if selection["values"] is not None
-            else None
-        )
+    selection = (
+        _selection(products, rows, cfg.site_count * horizon)
+        if products and native["status"] == "complete" else None
+    )
     return dict(
         status="ok" if native["status"] == "complete" else "partial",
         model=f"{cfg.exchange_model}_independent_site_finite_film_reference",
@@ -945,7 +1128,7 @@ def solve_finite_film(prediction, request, source):
         else None,
         omitted_exchange_evidence=omission,
         conditional_product_ratio=ratio,
-        reversible_exact_endpoint=_reversible_endpoint(cfg, params, horizon)
+        reversible_exact_endpoint=_reversible_endpoint(cfg.site_count, params, horizon)
         if not products and (not is_open or not params[5]["exchange_s_inv"])
         else None,
         open_reversible_equilibrium=_open_equilibrium(params) if is_open else None,
