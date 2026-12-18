@@ -277,6 +277,7 @@ def _observation_values(record: Any, previous: Any, result: dict[str, Any], *, a
         and action
         in {
             "status",
+            "monitor",
             "reconcile",
             "cancel",
             "adjust_queue",
@@ -438,23 +439,28 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
             if history.get(key) != receipt:
                 history[key] = deepcopy(receipt)
                 meaningful = True
-    if action in {"status", "monitor", "reconcile"}:
+    damaged_collection = action == "collect" and (result.get("monitor") or {}).get("lifecycle") == "evidence_changed"
+    if action in {"status", "monitor", "reconcile"} or damaged_collection:
         record["last_queried_at_ns"] = time.time_ns()
         fields = {"status", "scheduler", "scheduler_states", "scheduler_resources", "job_ids",
                   "scheduler_terminal_confirmed", "scheduler_identity_verified", "submission_uncertain",
                   "observed_at", "logs", "progress", "blockers", "warnings", "failure_diagnosis",
                   "local_run_id", "local_process_status", "local_terminal_confirmed", "exit_code",
                   "scientific_qualification_passed", "parser_contract", "analysis_id", "monitor",
-                  "monitor_snapshot", "checkpoint", "receipt_sha256", "task", "next_action",
-                  "recovery", "task_engine", "task_site", "monitor_attempt"}
+                  "monitor_snapshot", "receipt_sha256", "input_sha256", "task", "next_action",
+                  "recovery", "task_engine", "task_site"}
         observation = {key: deepcopy(value) for key, value in result.items() if key in fields}
-        failed = result.get("status") in {"unknown", "blocked", "error"}
+        failed = result.get("status") in {"unknown", "blocked", "error"} and not (
+            action == "monitor" and result.get("monitor_snapshot")
+            and (result["monitor_snapshot"].get("state") == "exit_unconfirmed"
+                 or result["monitor_snapshot"].get("source") == "openmm_native_checkpoints")
+        )
         record["last_observation_attempt"] = {"observed_at": result.get("observed_at"),
             "status": result.get("status"), "blockers": result.get("blockers") or [],
             "diagnostics": [{"source_id": source.get("source_id"), **(source.get("error") or {})}
                             for source in (result.get("scheduler") or {}).get("sources", [])
                             if source.get("error")]}
-        if not failed or not previous.get("last_observation"):
+        if not failed or damaged_collection or not previous.get("last_observation"):
             record["last_observation"] = observation
         if result.get("analysis_result"):
             from chem_compute_ops.task_record_storage import compact_analysis_payload
@@ -511,7 +517,7 @@ def _save_task_event_locked(
             action in {"prepare", "submit_intent", "assess"}
             and previous.get("event_id") != expected_record.get("event_id")
         ) or (
-            action in {"cancel", "adjust_queue", "reconcile", "status", "collect", "analyze", "assess", "recover_inputs"}
+            action in {"cancel", "adjust_queue", "reconcile", "status", "monitor", "collect", "analyze", "assess", "recover_inputs"}
             and any(
                 previous.get(field) != expected_record.get(field)
                 for field in ("scheduler_identity", "historical_job")
@@ -519,6 +525,17 @@ def _save_task_event_locked(
         )
     ):
         raise ValueError("task_context_changed_during_operation")
+    if arguments.get("aimd_run_id") and action in {"monitor", "collect"}:
+        prior_attempt = (previous.get("context") or {}).get("aimd_attempt", 1)
+        requested_attempt = arguments.get("aimd_attempt", 1)
+        if prior_attempt > requested_attempt:
+            raise ValueError("aimd_newer_attempt_already_recorded")
+        if action == "collect" and prior_attempt != requested_attempt:
+            raise ValueError("aimd_task_binding_conflict")
+    if action == "monitor" and arguments.get("openmm_seeds") and previous:
+        saved_seeds = (previous.get("context") or {}).get("openmm_seeds")
+        if saved_seeds != arguments["openmm_seeds"]:
+            raise ValueError("openmm_task_binding_conflict")
     returned_result = result
     result = _event_result(result, previous)
     prepared_inputs = _has_prepared_inputs(action, arguments, result)
@@ -546,6 +563,11 @@ def _save_task_event_locked(
             operations.pop(name, None)
         record.pop("scheduler_resources", None)
     same_attempt = same_calculation and not verified_requeue
+    if action in {"monitor", "collect"} and arguments.get("aimd_run_id") and result.get("output_identity") == {}:
+        same_attempt = False
+        operations = record.get("operation_results") or {}
+        for name in ("collect", "analyze", "assess", "status_analysis"):
+            operations.pop(name, None)
     retained = None if verified_requeue else retain_vasp_collection(
         record, previous, action, result, project,
         authority=authority, execution_mode=arguments.get("execution_mode"),

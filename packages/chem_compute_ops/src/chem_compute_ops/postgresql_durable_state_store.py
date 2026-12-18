@@ -183,8 +183,8 @@ class PostgresqlDurableStateStore:
             conditions.append("entity_id = ANY(%s)")
             parameters.append(entity_ids)
         for field, value in (payload_equals or {}).items():
-            conditions.append("payload_json::jsonb ->> %s = %s")
-            parameters.extend([field, value])
+            conditions.append("payload_json::jsonb #>> %s::text[] = %s")
+            parameters.extend([field.split("."), value])
         filters = " and ".join(conditions)
         if include_total:
             total_row = self._fetchone(

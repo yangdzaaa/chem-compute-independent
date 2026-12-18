@@ -168,7 +168,9 @@ For the existing local CP2K or Quantum ESPRESSO AIMD runner, pass
 `aimd_run_id` and optional `aimd_attempt` to the same monitor. It calls the
 native `md_engine_aimd_run(operation="status")` reader once and reports the
 bounded tail step, receipt state, checkpoint identity and output-verification
-diagnostic. `exit_unconfirmed` remains a live or uncertain process state. A
+diagnostic. `exit_unconfirmed` means process liveness and exit are both unknown.
+A failed receipt can supply `recovery.retry` for the next attempt of the same
+run with the exact original protocol and input digest. A
 finished or deliberately stopped MD attempt with a usable checkpoint exposes
 `recovery.continuation`. Pass it unchanged (including the attempt number)
 to `md_engine_aimd_run` with `operation=prepare` and the same physical protocol.
@@ -177,12 +179,48 @@ If the card is absent, inspect the checkpoint diagnostic and the process state.
 QE thermostat state cannot be resumed here. A stopped segment is partial.
 Normal termination alone leaves numerical convergence unknown.
 
-Classical local MD receipts already saved by the project task are observed from
-their persisted segment and checkpoint metadata. The monitor reports the last
-verified step and checkpoint-chain state without rerunning GROMACS, LAMMPS or
-OpenMM. An unindexed AIMD or local-MD attempt may be observed once with its
-explicit run ID and then becomes bound to that task. Reusing the same run ID
-under another task is rejected before the engine reader is called.
+For an unindexed CP2K or PWscf attempt, supply a new project task ID and the exact
+native run ID. A verified start identity binds the task to the run. An absent
+attempt creates no task, and a different task cannot claim a bound run.
+If output verification fails, recheck the native attempt before using its
+trajectory or checkpoint. The reported native step is a step index. A live tail
+step is an excerpt observation, while the published trajectory contains verified
+frame indices. Keep simulation time and convergence evidence with the engine.
+
+Use `chem_compute_project_collect` with the bound task ID and explicit file
+names from `output_artifacts`. It revalidates the current attempt and records
+the selected hashes and existing local paths. Use the returned `ingest_segment`
+for trajectory analysis. QE files with native nested paths travel through
+that engine handoff. If collection reports changed output, monitor again
+before choosing a continuation or using any previously recorded output.
+
+For local OpenMM, use a lowercase task ID and pass the original seeds to the
+monitor. Call with `execute=false` to get the project's `output_dir` for the
+original runner. Set `execute=true` to verify existing checkpoints and bind the
+run to the task. Later calls can use the task ID alone.
+The monitor reports each replica's latest verified segment, native step and time
+in ps. A checkpoint records the saved state. Live process status and ensemble
+convergence remain unknown. Missing or damaged checkpoint files suppress
+continuation for the affected replica. Resume a returned seed with the original
+coordinate, topology, protocol and output directory through `md_engine_openmm_run`.
+The runner verifies the full checkpoint chain before continuing. Binary
+checkpoints require a compatible OpenMM version, platform and system.
+
+Older classical MD tasks may have only saved segment metadata. Verify those
+files with the engine before continuing.
+
+To compare saved monitor observations together, pass `task_ids` in the intended
+order. Add `execute=true` to refresh the registered local tasks in the same
+request. The batch returns compact rows. Read `last_attempt` for newer
+observation failures, and refresh the individual task before acting on a stale
+recovery card. Missing and unobserved tasks remain visible.
+
+```json mcp=chem_compute_project_monitor case=saved_monitor_batch
+{
+  "project_root": "/path/to/project",
+  "task_ids": ["water-local", "cp2k-md"]
+}
+```
 
 ```json mcp=chem_compute_project_monitor case=one_shot_non_vasp_monitor
 {
@@ -202,6 +240,24 @@ under another task is rejected before the engine reader is called.
   "backend": "local",
   "aimd_run_id": "cp2k-md",
   "aimd_attempt": 1,
+  "execute": true
+}
+```
+
+```json mcp=chem_compute_project_collect case=local_aimd_outputs
+{
+  "project_root": "/path/to/project",
+  "task_id": "cp2k-md",
+  "artifact_names": ["stdout.log"],
+  "execute": true
+}
+```
+
+```json mcp=chem_compute_project_monitor case=local_openmm_checkpoint
+{
+  "project_root": "/path/to/project",
+  "task_id": "argon-local",
+  "openmm_seeds": [11, 19],
   "execute": true
 }
 ```

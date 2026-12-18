@@ -213,6 +213,14 @@ def _blocked_projection(action: Any, call_arguments: Any, result: dict[str, Any]
 
 
 def _reuse_submission(action: Any, arguments: dict[str, Any], hydrated: Any, record: Any, *, execute: Any, mode: Any) -> Any:
+    context = (record or {}).get("context", {})
+    if execute and action in {"prepare", "submit"} and (context.get("aimd_run_id") or context.get("openmm_seeds")):
+        return _finish(action, hydrated, _blocked_projection(action, hydrated, {
+            "status": "blocked", "blockers": [
+                "aimd_run_managed_by_native_runner" if context.get("aimd_run_id") else "openmm_run_managed_by_native_runner"
+            ],
+            "retry_permitted": False, "next_action": "monitor",
+        }, execution_mode=mode))
     if execute and record and record.get("local_run_id") and action in {"prepare", "submit"}:
         card = tasks.task_recovery_card(record)
         same = action == "submit" and tasks._same_submission_request(arguments, record)
@@ -462,6 +470,9 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             raise
         result["recording_error"] = str(exc) if isinstance(exc, (ValueError, OSError)) else type(exc).__name__
         result["retry_permitted"] = False
+        if action == "monitor" and (hydrated.get("aimd_run_id") or hydrated.get("openmm_seeds")):
+            result.update(persistence_status="failed", next_action="monitor")
+            result.pop("recovery", None)
         if retained_pin is not None:
             result.update(
                 status="blocked",
@@ -673,7 +684,8 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
         # Engine output or a later concurrent latest-task record is not that event.
         result.pop("calculation_id", None)
         retained_pin = result.pop("_retained_vasp_collection_pin", None)
-        if execute:
+        skip_monitor_record = action == "monitor" and result.pop("_skip_monitor_record", False)
+        if execute and not skip_monitor_record:
             result = _commit_execution_result(action, hydrated, result, record, reservation, retained_pin)
             result = _register_monitor_result(action, hydrated, result, background_monitor_options)
         if record:

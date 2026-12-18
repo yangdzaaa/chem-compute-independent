@@ -43,11 +43,12 @@ def no_remote(**_):
 save = project_task_store.save_task_event
 mode = sys.argv[2]
 def injected(arguments, **event):
-    if event['action'] != 'submit' or not event['result'].get('local_run_id'):
+    monitor_disconnect = mode == 'monitor_disconnect' and event['action'] == 'monitor'
+    if not monitor_disconnect and (event['action'] != 'submit' or not event['result'].get('local_run_id')):
         return save(arguments, **event)
     if mode == 'crash':
         os._exit(73)
-    if mode == 'disconnect':
+    if mode == 'disconnect' or monitor_disconnect:
         from contextlib import contextmanager
         import psycopg
         original = PostgresqlDurableStateStore._connect
@@ -170,14 +171,254 @@ def test_project_monitor_reads_local_aimd_attempt_via_skill(native_case):
     namespace = "aimd-" + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:24]
     folder = Path(env["CHEM_COMPUTE_EVIDENCE_ROOT"]) / namespace / request["aimd_run_id"] / "attempt-2"
     folder.mkdir(parents=True)
-    (folder / "started.json").write_text(json.dumps({"engine": "cp2k", "input_sha256": "a" * 64}))
-    with _server(env) as process:
-        validate(request, _discover(process, [MONITOR])[MONITOR])
-        result = call_mcp_tool(process, MONITOR, request, 4)
+    base = {"engine": "cp2k", "input_sha256": "a" * 64, "task": "md",
+            "run_id": request["aimd_run_id"], "attempt": 2}
+    (folder / "started.json").write_text(json.dumps(base))
+    with _server(env, "monitor_disconnect") as disconnected:
+        failed = call_mcp_tool(disconnected, MONITOR, request, 3)
+        assert failed["persistence_status"] == "failed", failed
+        assert failed["next_action"] == "monitor"
+        assert "task_record_ref" not in failed and "recovery" not in failed
+    with _server(env) as first, _server(env) as second:
+        schema = _discover(first, [MONITOR])[MONITOR]
+        missing = {**request, "task_id": "missing", "aimd_run_id": "absent"}
+        blocked = call_mcp_tool(first, MONITOR, missing, 4)
+        assert blocked["blockers"] == ["aimd_attempt_not_found"], blocked
+        assert "task_record_ref" not in blocked
+        validate(request, schema)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            gate = Barrier(2)
+
+            def monitor(server, args):
+                gate.wait(timeout=5)
+                return call_mcp_tool(server, MONITOR, args, 5)
+
+            left = pool.submit(monitor, first, request)
+            right = pool.submit(monitor, second, {**request, "task_id": "alias"})
+            responses = [left.result(), right.result()]
+        result = next(row for row in responses if row.get("task_record_ref"))
+        rejected = next(row for row in responses if not row.get("task_record_ref"))
+        assert rejected["blockers"] == ["aimd_run_id_bound_to_other_task"], rejected
+        assert rejected["bound_task_id"] == result["task_id"]
+        batch = skill_example("chem-real-compute-orchestration", MONITOR, case="saved_monitor_batch")
+        batch.update(project_root=str(root), task_ids=[rejected["task_id"], result["task_id"], "missing"])
+        validate(batch, schema)
+        saved = call_mcp_tool(first, MONITOR, batch, 6)
+        assert [row["status"] for row in saved["tasks"]] == ["missing", "saved", "missing"], saved
+        assert saved["tasks"][1]["monitor"]["lifecycle"] == "unknown"
+        next_call = call_mcp_tool(first, TASKS, {
+            "project_root": str(root), "task_id": result["task_id"],
+        }, 7)["task"]["next_call"]
+        assert next_call["tool"] == MONITOR
+        live = call_mcp_tool(first, MONITOR, {**batch, "execute": True}, 8)
+        assert live["source"] == "live_local_observation"
+        assert [row["task_id"] for row in live["tasks"]] == batch["task_ids"]
+        assert live["tasks"][1]["monitor"]["lifecycle"] == "unknown"
+        assert live["tasks"][1]["source"] == "live"
+        latest = {**request, "task_id": result["task_id"]}
+        new_start = {**base, "input_sha256": "b" * 64}
+        (folder / "started.json").write_text(json.dumps(new_start))
+        changed = call_mcp_tool(first, MONITOR, latest, 9)
+        assert changed["blockers"] == ["aimd_input_identity_changed"], changed
+        assert "task_record_ref" not in changed
+        (folder / "started.json").write_text(json.dumps(base))
     assert result.get("state") == "exit_unconfirmed", json.dumps(result, default=str)
     assert result["monitor"]["convergence"]["status"] == "unknown"
     assert result["next_action"] == "monitor"
     assert "continuation" not in result["recovery"]
+
+
+@pytest.mark.parametrize("engine", ["cp2k", "qe"])
+def test_project_monitor_tracks_real_local_aimd_outputs(native_case, engine):
+    _, root, env = native_case
+    tool = "md_engine_aimd_run"
+    if engine == "cp2k":
+        executable = os.getenv("CHEM_COMPUTE_TEST_CP2K")
+        basis_dir = os.getenv("CHEM_COMPUTE_TEST_CP2K_DATA")
+        if not executable or not basis_dir:
+            pytest.skip("requires the native CP2K executable and public basis/potential data")
+        sources = {name: Path(basis_dir) / name for name in ("BASIS_MOLOPT", "GTH_POTENTIALS")}
+    else:
+        executable = os.getenv("CHEM_COMPUTE_TEST_PW_X")
+        potential = os.getenv("CHEM_COMPUTE_TEST_H_UPF")
+        if not executable or not potential:
+            pytest.skip("requires the native PWscf executable and public H UPF")
+        sources = {"H.upf": Path(potential)}
+    receipts = {}
+    for name, source in sources.items():
+        data = source.read_bytes()
+        (root / name).write_bytes(data)
+        receipts[name] = {"path": name, "sha256": hashlib.sha256(data).hexdigest()}
+    if engine == "cp2k":
+        method = {"engine": "cp2k", "basis": receipts["BASIS_MOLOPT"],
+                  "potential": receipts["GTH_POTENTIALS"], "cutoff_ry": 280, "relative_cutoff_ry": 40,
+                  "kinds": {"H": {"basis": "DZVP-MOLOPT-GTH", "potential": "GTH-PBE-q1"}}}
+        version = os.getenv("CHEM_COMPUTE_TEST_CP2K_VERSION", "7.1")
+    else:
+        method = {"engine": "qe", "cutoff_ry": 35, "density_cutoff_ry": 280,
+                  "kinds": {"H": {"potential": receipts["H.upf"], "mass_amu": 1.008}}}
+        version = os.getenv("CHEM_COMPUTE_TEST_QE_VERSION", "7.6")
+    protocol = {
+        "task": "md", "steps": 2, "timestep_fs": 0.5, "temperature_k": 100,
+        "expected_version": version, "method_ref": engine + "-public-h2",
+        "geometry": {"symbols": ["H", "H"], "positions_angstrom": [[2.5, 3, 3], [3.45, 3, 3]],
+                     "cell_angstrom": [[6, 0, 0], [0, 6, 0], [0, 0, 6]]}, "method": method,
+    }
+    request = {"project_root": str(root), "protocol": protocol}
+    monitor_args = skill_example("chem-real-compute-orchestration", MONITOR, case="local_cp2k_snapshot")
+    monitor_args.update(project_root=str(root), task_id="small-h2", aimd_run_id="h2")
+    env = {**env, "PATH": str(Path(executable).parent) + os.pathsep + os.defpath}
+    with _server(env) as process:
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {
+            "selections": {"chem-compute": [MONITOR, COLLECT], "md-engine": [tool]}, "detail": "full",
+        }, 2)
+        schemas = {row["name"]: row["inputSchema"] for row in catalog["tools"]}
+        validate(monitor_args, schemas[MONITOR])
+
+        def native(args, request_id):
+            validate(args, schemas[tool])
+            reply = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "md-engine", "tool": tool, "arguments": args,
+            }, request_id)
+            assert reply["call_status"] == "ok", reply
+            return reply["result"]
+
+        preview = native({**request, "operation": "prepare"}, 3)
+        original = native({**request, "operation": "run", "execute": True,
+                           "run_id": "h2", "expected_input_sha256": preview["input_sha256"]}, 4)
+        assert original["state"] == "finished", original
+        report = call_mcp_tool(process, MONITOR, monitor_args, 5)
+        assert report["monitor"]["collection"]["status"] == "verified_local_outputs", report
+        assert report["monitor"]["convergence"]["status"] == "unknown"
+        assert report["monitor"]["latest_valid_step"]["value"] == original["parsed_trajectory"]["last_native_step"]
+        assert report["output_artifacts"] == original["output_artifacts"]
+        collect = skill_example("chem-real-compute-orchestration", COLLECT, case="local_aimd_outputs")
+        collect.update(project_root=str(root), task_id="small-h2")
+        validate(collect, schemas[COLLECT])
+        collected = call_mcp_tool(process, COLLECT, collect, 15)
+        assert collected["status"] == "ok" and collected["collect_executed"] is True, collected
+        assert collected["receipt_sha256"] == original["receipt_sha256"]
+        assert collected["ingest_segment"] == original["ingest_segment"]
+        assert collected["output_identity"]["stdout.log"]["sha256"] == (
+            original["output_artifacts"]["stdout.log"]["sha256"]
+        )
+        assert "task_record_ref" in collected
+        absent = call_mcp_tool(process, COLLECT, {**collect, "artifact_names": ["absent"]}, 16)
+        assert absent["blockers"] == ["aimd_output_name_not_in_receipt"], absent
+        continuation = report["recovery"]["continuation"]
+        assert continuation["receipt_sha256"] == original["receipt_sha256"]
+        resumed = native({**request, "operation": "prepare", "continuation": continuation}, 6)
+        assert resumed["status"] == "ok", resumed
+        checkpoint = report["checkpoint"]
+        assert checkpoint["native_step"] >= report["monitor"]["latest_valid_step"]["value"]
+        child = native({**request, "operation": "run", "execute": True, "run_id": "h2-child",
+                        "continuation": continuation, "expected_input_sha256": resumed["input_sha256"]}, 7)
+        assert child["state"] == "finished", child
+        assert child["parsed_trajectory"]["last_native_step"] > original["parsed_trajectory"]["last_native_step"]
+
+        stdout = Path(original["attempt_path"]) / "stdout.log"
+        stdout.write_bytes(stdout.read_bytes() + b"\nchanged\n")
+        refused = call_mcp_tool(process, COLLECT, collect, 17)
+        assert refused["blockers"] == ["aimd_artifact_changed"], refused
+        assert not refused["output_identity"] and "ingest_segment" not in refused
+        damaged = call_mcp_tool(process, MONITOR, monitor_args, 8)
+        assert damaged["monitor"]["lifecycle"] == "evidence_changed", damaged
+        assert "continuation" not in damaged["recovery"]
+        assert damaged["monitor"]["latest_valid_step"] is None
+
+
+def test_project_monitor_tracks_real_openmm_checkpoints(native_case):
+    pytest.importorskip("openmm")
+    pytest.importorskip("mdtraj")
+    _, root, env = native_case
+    tool = "md_engine_openmm_run"
+    coordinate = root / "input.gro"
+    coordinate.write_text(
+        "Argon\n3\n    1ARG     AR    1   0.100   0.100   0.100\n"
+        "    2ARG     AR    2   0.900   0.900   0.900\n"
+        "    3ARG     AR    3   1.500   1.500   1.500\n 2 2 2\n"
+    )
+    topology = root / "test.top"
+    topology.write_text(
+        "[ defaults ]\n1 2 yes 0.5 0.5\n[ atomtypes ]\nAR 18 39.95 0.0 A 0.34 0.99\n"
+        "[ moleculetype ]\nARG 1\n[ atoms ]\n1 AR 1 ARG AR 1 0 39.95\n"
+        "[ system ]\nArgon test\n[ molecules ]\nARG 3\n"
+    )
+    monitor = skill_example("chem-real-compute-orchestration", MONITOR, case="local_openmm_checkpoint")
+    monitor["project_root"] = str(root)
+    project_id = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
+    output = Path(env["CHEM_COMPUTE_EVIDENCE_ROOT"]) / "projects" / project_id / "openmm" / monitor["task_id"]
+    output.parent.mkdir(parents=True)
+    run = skill_example("chem-md-real-compute-runbook", tool, case="local_checkpoint")
+    run.update(coordinate=str(coordinate), topology=str(topology), output_dir=str(output))
+    with _server(env) as process:
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {
+            "selections": {"chem-compute": [MONITOR], "md-engine": [tool]}, "detail": "full",
+        }, 2)
+        schemas = {item["name"]: item["inputSchema"] for item in catalog["tools"]}
+        validate(monitor, schemas[MONITOR])
+        validate(run, schemas[tool])
+        preview = call_mcp_tool(process, MONITOR, {**monitor, "execute": False}, 10)
+        assert preview["status"] == "planned" and Path(preview["output_dir"]) == output, preview
+        assert "task_record_ref" not in preview
+
+        def execute(arguments, request_id):
+            receipt = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "md-engine", "tool": tool, "arguments": arguments,
+            }, request_id)
+            assert receipt["call_status"] == "ok", receipt
+            return receipt["result"]
+
+        absent = call_mcp_tool(process, MONITOR, monitor, 3)
+        assert absent["status"] == "unknown" and "task_record_ref" not in absent, absent
+        started = execute(run, 4)
+        observed = call_mcp_tool(process, MONITOR, monitor, 5)
+        assert observed["status"] == "partial" and "task_record_ref" in observed, observed
+        assert observed["monitor"]["process"]["terminal_confirmed"] is False
+        assert observed["monitor"]["collection"]["status"] == "verified_local_outputs"
+        assert observed["recovery"]["resume_seeds"] == run["seeds"]
+        for original, row in zip(started["replicas"], observed["replicas"], strict=True):
+            assert row["last_step"] == original["last_step"]
+            assert row["checkpoint_sha256"] == original["checkpoint_chain"]["last_checkpoint_sha256"]
+            assert row["last_time_ps"] == pytest.approx(original["last_step"] * run["protocol"]["dt_ps"])
+        alias = call_mcp_tool(process, MONITOR, {**monitor, "task_id": "unrelated"}, 6)
+        assert alias["status"] == "unknown" and "task_record_ref" not in alias, alias
+        (output.parent / "unrelated").symlink_to(output, target_is_directory=True)
+        linked = call_mcp_tool(process, MONITOR, {**monitor, "task_id": "unrelated"}, 11)
+        assert linked["status"] == "output_unverified" and "task_record_ref" not in linked, linked
+        continued = execute({**run, "seeds": observed["recovery"]["resume_seeds"],
+                             "output_dir": observed["recovery"]["output_dir"]}, 7)
+        assert continued["status"] == "ok", continued
+        batch = call_mcp_tool(process, MONITOR, {
+            "project_root": str(root), "task_ids": ["unrelated", monitor["task_id"]], "execute": True,
+        }, 8)
+        complete = batch["tasks"][1]
+        assert complete["status"] == "completed", batch
+        assert complete["monitor"]["convergence"]["status"] == "unknown"
+        assert complete["recovery"]["resume_seeds"] == []
+        assert complete["monitor_snapshot"]["replicas"][0]["outputs"]["trajectory.trr"]["sha256"] == (
+            continued["replicas"][0]["segments"][-1]["files"]["trajectory.trr"]
+        )
+        lookup = {"project_root": str(root), "task_ids": ["unrelated", monitor["task_id"]]}
+        started_at = time.perf_counter()
+        individual = [call_mcp_tool(process, TASKS, {
+            "project_root": str(root), "task_id": task, "view": "full",
+        }, request_id) for request_id, task in enumerate(lookup["task_ids"], 20)]
+        individual_ms = (time.perf_counter() - started_at) * 1000
+        started_at = time.perf_counter()
+        saved = call_mcp_tool(process, MONITOR, lookup, 22)
+        batch_ms = (time.perf_counter() - started_at) * 1000
+        assert saved["tasks"][0]["status"] == "missing"
+        assert saved["tasks"][1]["monitor"] == individual[1]["task"]["last_observation"]["monitor"]
+        individual_bytes = sum(len(json.dumps(row, ensure_ascii=False).encode()) for row in individual)
+        batch_bytes = len(json.dumps(saved, ensure_ascii=False).encode())
+        print(f"Saved monitor, 2 tasks: 2 calls {individual_ms:.1f} ms / {individual_bytes} B; "
+              f"1 call {batch_ms:.1f} ms / {batch_bytes} B")
+        checkpoint = Path(continued["replicas"][0]["segments"][-1]["checkpoint_path"])
+        checkpoint.unlink()
+        damaged = call_mcp_tool(process, MONITOR, monitor, 9)
+        assert [row["status"] for row in damaged["replicas"]] == ["output_unverified", "completed"], damaged
+        assert damaged["recovery"]["resume_seeds"] == []
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
@@ -559,6 +800,27 @@ def test_native_local_run_reconciles_without_redispatch(native_case, fault, monk
             assert complete["exit_code"] == (42 if fault == "solver_failed" else -9)
             blocked = call_mcp_tool(first, COLLECT, {**context, "artifact_names": ["water.out"]}, 12)
             assert "completed_local_run_required" in blocked["blockers"]
+            if fault == "timeout":
+                from chem_compute_ops.project_task_store import task_directory
+
+                task_files, _ = task_directory({**context, "project_root": str(_root)})
+                # A surviving PID in the receipt can now identify a different
+                # live process. The worker lease and exit receipt are the evidence.
+                receipt = task_files / "local-run-exit.json"
+                start = task_files / "local-engine-start.json"
+                terminal, original_start = receipt.read_bytes(), start.read_bytes()
+                receipt.unlink()
+                start.write_text(json.dumps({**json.loads(original_start), "pid": os.getpid()}))
+                try:
+                    observation = call_mcp_tool(first, MONITOR, {
+                        "project_root": str(_root), "task_id": context["task_id"],
+                    }, 13)
+                    assert observation["monitor"]["lifecycle"] == "uncertain", observation
+                    assert observation["next_action"] == "reconcile"
+                    assert not observation.get("local_pid")
+                finally:
+                    start.write_bytes(original_start)
+                    receipt.write_bytes(terminal)
             return
         assert complete["exit_code"] == 0
         output = workdir / "water.out"
