@@ -23,10 +23,12 @@ from chem_compute_ml.matrix_regression import (
 )
 from chem_compute_ml.portable_forest import IntervalContext, PredictGrouped, _predict
 from chem_compute_ml.regression_acquisition import (
+    MULTIOBJECTIVE_METHODS,
     AcquisitionConstraints,
     AcquisitionRow,
     FeedbackOutcome,
     _pareto_ranks,
+    multiobjective_bayesian,
     propose,
 )
 from chem_compute_ml.regression_cache import RegressionCache
@@ -75,6 +77,14 @@ class Objective(_Record):
         return self
 
 
+class MultiobjectiveBayesian(_Record):
+    reference_point: dict[str, float]
+    seed: int = Field(ge=0, le=2**32 - 1)
+    length_scale: float = Field(default=0.5, gt=0, le=10)
+    noise_variance: float = Field(default=0.01, ge=1e-5, le=1)
+    mc_samples: Literal[16, 32, 64, 128] = 32
+
+
 class MultiobjectiveSelection(_Record):
     rows: list[AcquisitionRow] = Field(min_length=1, max_length=10000)
     count: int = Field(ge=1, le=128)
@@ -86,7 +96,9 @@ class MultiobjectiveSelection(_Record):
     max_cost: int | None = Field(default=None, ge=1)
     include_cost_in_front: bool = False
     front_verification: Literal["botorch", "optuna"] | None = None
+    front_mode: Literal["ids", "summary"] = Field(default="ids", exclude_if=lambda value: value == "ids")
     objectives: dict[str, Objective]
+    bayesian: MultiobjectiveBayesian | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def check_limits(self):
@@ -94,6 +106,13 @@ class MultiobjectiveSelection(_Record):
             raise ValueError("acquisition_external_front_maximum_512_rows")
         if self.include_cost_in_front and any(row.cost > 2**53 for row in self.rows):
             raise ValueError("acquisition_pareto_cost_exceeds_exact_float_range")
+        if self.bayesian:
+            if self.bayesian.reference_point.keys() != self.objectives.keys():
+                raise ValueError("multiobjective_bayesian_reference_targets_mismatch")
+            if len(self.rows) > 512 or self.count > 16:
+                raise ValueError("multiobjective_bayesian_maximum_512_rows_and_16_selections")
+            if any(row.cost > 2**53 for row in self.rows):
+                raise ValueError("acquisition_bayesian_cost_exceeds_exact_float_range")
         return self
 
     @property
@@ -101,7 +120,6 @@ class MultiobjectiveSelection(_Record):
         return AcquisitionConstraints(max_cost=self.max_cost) if self.max_cost is not None else None
 
     selection_mode: ClassVar[str] = "pareto"
-    bayesian: ClassVar[None] = None
 
 
 class MultiobjectivePredict(_Record):
@@ -137,7 +155,7 @@ def _identity(rows):
 def _objective_feedback(feedback, names):
     plan = {key: value for key, value in feedback.plan.items() if key != "plan_sha256"}
     if (
-        plan.get("method") != "multiobjective_pareto_v1"
+        plan.get("method") not in MULTIOBJECTIVE_METHODS
         or digest(plan) != feedback.expected_plan_sha256
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256
         or set(plan.get("targets", {})) != names
@@ -251,6 +269,26 @@ def fit_multiobjective(raw):
         membership_sha256=digest(membership), holdout_sha256=digest(protected),
     )
     result = dict(bundle=bundle, bundle_sha256=digest(bundle), targets=summary)
+    if request.feedback:
+        selected = request.feedback.plan["selected"]
+        counts = {key: Counter() for key in summary}
+        joint = Counter()
+        statuses = {key: target["feedback"]["statuses"] for key, target in summary.items()}
+        completed = {key: set(target["feedback"]["completed"]) for key, target in summary.items()}
+        for row in selected:
+            sample = row["sample_id"]
+            observed_targets = 0
+            for key in summary:
+                state = "completed" if sample in completed[key] else statuses[key].get(sample, "unreported")
+                counts[key][state] += 1
+                observed_targets += state == "completed"
+            joint[observed_targets] += 1
+        result["feedback_coverage"] = dict(
+            selected=len(selected),
+            by_target={key: dict(values) for key, values in counts.items()},
+            completed_targets_per_candidate={str(n): count for n, count in sorted(joint.items())},
+            scope="Observed outcomes among the selected candidates in this round.",
+        )
     if request.blind_objectives:
         result["blind_front"] = _blind_front(request.blind_objectives, blind, shared)
         result["blind_interval_coverage"] = _blind_interval_coverage(blind, shared)
@@ -347,6 +385,8 @@ def _predict_pool(request):
         raise ValueError("acquisition_candidate_set_mismatch")
     metadata = request.dataset["sample_metadata"] if request.dataset is not None else {}
     comparison = request.disagreement
+    if selection.bayesian and comparison is not None:
+        raise ValueError("multiobjective_choose_bayesian_or_model_disagreement")
     alternative = None
     if comparison is not None:
         if comparison.target not in models:
@@ -424,13 +464,20 @@ def _predict_pool(request):
             scores[row.sample_id].append(row.cost)
     domain_spec = sources["feature_domain"]
     template = sources | {"seen": seen, "held_out_categories": sorted(held)}
+    outcomes = {"values": scores, "excluded": excluded, "disagreement": disagreement}
+    if selection.bayesian:
+        outcomes["batch_acquisition"] = lambda: multiobjective_bayesian(selection, models, ids, vectors)
     plan = propose(
         SimpleNamespace(acquisition=selection, artifact=template, expected_sha256=request.expected_bundle_sha256),
         [{"sample_id": sample} for sample in ids], result["input_links"], list(domains.values()),
         np.asarray(domain_spec["scale"]), np.asarray(domain_spec["center"]), np.asarray(vectors), metadata,
-        outcomes={"values": scores, "excluded": excluded, "disagreement": disagreement},
+        outcomes=outcomes,
     )
     plan.pop("plan_sha256")
+    front = plan["pareto_front_ids"]
+    if selection.front_mode == "summary":
+        plan.pop("pareto_front_ids")
+        plan["pareto_front"] = {"count": len(front), "sha256": digest(front)}
     plan["targets"] = proofs
     plan["units"] = {key: model["artifact"]["target"]["unit"] for key, model in models.items()}
     plan["selection_shortfall"] = selection.count - len(plan["selected"])
@@ -444,7 +491,10 @@ def _predict_pool(request):
         )
     plan["candidate_analysis_sha256"] = digest([ids, scored, excluded, disagreement])
     plan["plan_sha256"] = digest(plan)
-    return dict(plan=plan, ids=ids, scored=scored, excluded=excluded, disagreement=disagreement)
+    return dict(
+        plan=plan, ids=ids, scored=scored, excluded=excluded, disagreement=disagreement,
+        front=front if selection.front_mode == "summary" else None,
+    )
 
 
 def predict_multiobjective(raw):
@@ -469,10 +519,12 @@ def predict_multiobjective(raw):
         if start >= len(ids):
             raise ValueError("multiobjective_page_offset_out_of_range")
         reasons = Counter(reason for errors in excluded.values() for reason in errors)
+        front = set(analysis["front"]) if analysis["front"] is not None else None
         response.update(
             candidates=[
                 dict(sample_id=key, predictions=scored[key], diagnostics=excluded[key])
                 | ({"model_disagreement": analysis["disagreement"][key]} if request.disagreement else {})
+                | ({"on_pareto_front": key in front} if front is not None else {})
                 for key in ids[start:end]
             ],
             page=dict(offset=start, next_offset=end if end < len(ids) else None),

@@ -16,6 +16,8 @@ from chem_compute_ml.grouped_regression import (
 )
 from chem_compute_ml.split_calibration import components
 
+MULTIOBJECTIVE_METHODS = ("multiobjective_pareto_v1", "multiobjective_botorch_qlognehvi_v1")
+
 
 class AcquisitionRow(_Record):
     sample_id: str
@@ -203,9 +205,7 @@ def bayesian_reference(batch, dataset_version):
     return reference | {"sha256": digest(reference)}
 
 
-def _bayesian_scores(artifact, options, keys, vectors, costs):
-    from importlib.metadata import version
-
+def _validated_bayesian_reference(artifact):
     import numpy as np
 
     from chem_compute_ml.matrix_regression import digest
@@ -226,14 +226,46 @@ def _bayesian_scores(artifact, options, keys, vectors, costs):
         or not set(ids) <= set(artifact["seen"]["sample_id"])
     ):
         raise ValueError("invalid_bayesian_representatives")
+    center, scale = np.asarray(reference["center"]), np.asarray(reference["scale"])
+    column_count = len(artifact["features"])
+    train = np.asarray([row["values"] for row in rows])
+    if (
+        center.shape != (column_count,) or scale.shape != (column_count,)
+        or not np.isfinite(center).all() or not np.isfinite(scale).all() or np.any(scale <= 0)
+        or train.shape != (len(rows), column_count) or not np.isfinite(train).all()
+    ):
+        raise ValueError("invalid_bayesian_descriptor_reference")
+    return reference
+
+
+def _fixed_gp(train, labels, options):
+    import torch
+    from botorch.models import SingleTaskGP
+    from gpytorch.kernels import RBFKernel
+    from gpytorch.means import ZeroMean
+
+    target = torch.as_tensor(labels[:, None], dtype=torch.float64, device="cpu")
+    kernel = RBFKernel().to(target)
+    kernel.lengthscale = target.new_tensor(options.length_scale)
+    return SingleTaskGP(
+        torch.as_tensor(train, dtype=torch.float64, device="cpu"), target,
+        train_Yvar=torch.full_like(target, options.noise_variance),
+        covar_module=kernel, mean_module=ZeroMean(), outcome_transform=None,
+    ).eval()
+
+
+def _bayesian_scores(artifact, options, keys, vectors, costs):
+    from importlib.metadata import version
+
+    import numpy as np
+
+    reference = _validated_bayesian_reference(artifact)
+    rows = reference["representatives"]
     if not keys:
         return {}, dict(training_groups=len(rows), reference_sha256=reference["sha256"])
     try:
         import torch
         from botorch.acquisition.analytic import LogExpectedImprovement
-        from botorch.models import SingleTaskGP
-        from gpytorch.kernels import RBFKernel
-        from gpytorch.means import ZeroMean
     except (ImportError, OSError) as exc:
         raise ValueError("acquisition_bayesian_requires_botorch") from exc
     y = np.asarray([row["label"] for row in rows])
@@ -243,22 +275,11 @@ def _bayesian_scores(artifact, options, keys, vectors, costs):
     column_count = len(artifact["features"])
     train = np.asarray([row["values"] for row in rows])
     candidates = np.asarray([vectors[key] for key in keys])
-    if (
-        center.shape != (column_count,) or scale.shape != (column_count,)
-        or not np.isfinite(center).all() or not np.isfinite(scale).all() or np.any(scale <= 0)
-        or train.shape != (len(rows), column_count) or not np.isfinite(train).all()
-        or candidates.shape != (len(keys), column_count) or not np.isfinite(candidates).all()
-    ):
+    if candidates.shape != (len(keys), column_count) or not np.isfinite(candidates).all():
         raise ValueError("invalid_bayesian_descriptor_reference")
     dtype = torch.float64
-    target = torch.tensor(((y - y.mean()) / y.std())[:, None], dtype=dtype, device="cpu")
-    kernel = RBFKernel().to(dtype=dtype, device="cpu")
-    kernel.lengthscale = torch.tensor(options.length_scale, dtype=dtype, device="cpu")
-    gp = SingleTaskGP(
-        torch.tensor((train - center) / scale, dtype=dtype, device="cpu"), target,
-        train_Yvar=torch.full_like(target, options.noise_variance),
-        covar_module=kernel, mean_module=ZeroMean(), outcome_transform=None,
-    ).eval()
+    target = (y - y.mean()) / y.std()
+    gp = _fixed_gp((train - center) / scale, target, options)
     maximize = options.direction == "maximize"
     improvement = LogExpectedImprovement(
         gp, best_f=(target.max() if maximize else target.min()), maximize=maximize
@@ -280,6 +301,101 @@ def _bayesian_scores(artifact, options, keys, vectors, costs):
         quantity="Fixed RBF GP log expected improvement per unit cost, standardized target.",
         scope="Single-candidate posterior frozen across batch selection. No calibrated coverage.",
         log_expected_improvement=dict(zip(keys, scores.tolist(), strict=True)),
+    )
+
+
+def multiobjective_bayesian(selection, models, ids, vectors):
+    """Return the incremental acquisition and the data needed to reproduce it."""
+    from importlib.metadata import version
+
+    import numpy as np
+
+    references = {
+        name: _validated_bayesian_reference(item["artifact"]) for name, item in sorted(models.items())
+    }
+    rows = {
+        name: {row["sample_id"]: row for row in reference["representatives"]}
+        for name, reference in references.items()
+    }
+    shared = sorted(set.intersection(*(set(target) for target in rows.values())))
+    if len(shared) < 2:
+        raise ValueError("multiobjective_bayesian_requires_two_shared_training_representatives")
+    first = next(iter(rows))
+    representative = rows[first]
+    for target in rows.values():
+        for key in shared:
+            if any(target[key][field] != representative[key][field] for field in ("source_sha256", "values")):
+                raise ValueError(f"multiobjective_bayesian_shared_training_identity_mismatch:{key}")
+    baseline = np.asarray([representative[key]["values"] for key in shared])
+    all_training = np.asarray([row["values"] for target in rows.values() for row in target.values()])
+    center, scale = np.median(all_training, axis=0), np.ptp(all_training, axis=0)
+    scale[scale == 0] = 1
+    if not np.isfinite(center).all() or not np.isfinite(scale).all():
+        raise ValueError("invalid_bayesian_descriptor_reference")
+    opts = selection.bayesian
+    parameters, signed_reference, observed = {}, [], []
+    for name, target in rows.items():
+        labels = np.asarray([row["label"] for row in target.values()])
+        location, spread = float(labels.mean()), float(labels.std())
+        if not np.isfinite([location, spread]).all() or spread <= 0:
+            raise ValueError(f"bayesian_reference_requires_label_variation:{name}")
+        direction = 1 if selection.objectives[name].direction == "maximize" else -1
+        point = direction * (opts.reference_point[name] - location) / spread
+        if not np.isfinite(point):
+            raise ValueError(f"multiobjective_bayesian_nonfinite_scaled_reference:{name}")
+        signed_reference.append(point)
+        observed.append([direction * (target[key]["label"] - location) / spread for key in shared])
+        parameters[name] = (
+            (np.asarray([row["values"] for row in target.values()]) - center) / scale,
+            direction * (labels - location) / spread,
+        )
+    if not np.any((signed_reference < np.asarray(observed).T).all(axis=1)):
+        raise ValueError("multiobjective_bayesian_reference_requires_dominated_point")
+    try:
+        import torch
+        from botorch.acquisition.multi_objective.logei import (
+            qLogNoisyExpectedHypervolumeImprovement,
+        )
+        from botorch.models import ModelListGP
+        from botorch.sampling.normal import SobolQMCNormalSampler
+    except (ImportError, OSError) as exc:
+        raise ValueError("acquisition_bayesian_requires_botorch") from exc
+
+    scaled_candidates = (np.asarray(vectors) - center) / scale
+    scaled_baseline = (baseline - center) / scale
+    if (
+        not np.isfinite(scaled_candidates).all() or not np.isfinite(scaled_baseline).all()
+        or any(not np.isfinite(x).all() or not np.isfinite(y).all() for x, y in parameters.values())
+    ):
+        raise ValueError("invalid_bayesian_scaled_values")
+    model = ModelListGP(*(_fixed_gp(x, y, opts) for x, y in parameters.values())).eval()
+    candidates = torch.as_tensor(scaled_candidates, dtype=torch.float64)
+    index = {key: i for i, key in enumerate(ids)}
+    with torch.no_grad():
+        acquisition = qLogNoisyExpectedHypervolumeImprovement(
+            model=model, ref_point=signed_reference,
+            X_baseline=torch.as_tensor(scaled_baseline, dtype=torch.float64),
+            sampler=SobolQMCNormalSampler(torch.Size([opts.mc_samples]), seed=opts.seed),
+            incremental_nehvi=True, cache_pending=True,
+        )
+
+    def scores(pool, selected):
+        with torch.no_grad():
+            if selected:
+                acquisition.set_X_pending(candidates[[index[key] for key in selected]])
+            batch = candidates[[index[key] for key in pool]]
+            values = torch.cat([acquisition(chunk[:, None, :]) for chunk in batch.split(64)]).numpy()
+        if not np.isfinite(values).all():
+            raise ValueError("nonfinite_multiobjective_bayesian_acquisition")
+        return dict(zip(pool, values.tolist(), strict=True))
+
+    return scores, dict(
+        method="botorch_qlognehvi_per_cost_v1", backend="botorch", version=version("botorch"),
+        dependencies={name: version(name) for name in ("gpytorch", "torch")},
+        shared_training_points=len(shared),
+        training_points={name: len(target) for name, target in rows.items()},
+        reference_sha256={name: ref["sha256"] for name, ref in references.items()},
+        scope="Incremental noisy hypervolume improvement in standardized target coordinates.",
     )
 
 
@@ -376,7 +492,8 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             del eligible[key]
             unavailable["linked_to_seen_or_holdout_family"] += 1
     pareto = plan.selection_mode == "pareto"
-    bayesian = plan.bayesian is not None
+    bayesian = outcomes is None and plan.bayesian is not None
+    batch_acquisition = outcomes.get("batch_acquisition") if outcomes is not None else None
     verification = None
     if pareto or bayesian:
         # A candidate that cannot fit the initial budget cannot define a feasible front.
@@ -442,6 +559,8 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     selected_groups = set()
     novelty = np.zeros(len(indices))
     chosen_descriptors = set()
+    descriptor_keys = {key: tuple(by_vector[key]) for key in eligible} if outcomes is not None else {}
+    batch_scores, batch_report = batch_acquisition() if batch_acquisition else (None, None)
 
     def score(key):
         distance = float(novelty[indices[key]])
@@ -454,12 +573,21 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             key
             for key, (group, row) in eligible.items()
             if group not in selected_groups and row["cost"] <= remaining and (
-                outcomes is None or tuple(by_vector[key]) not in chosen_descriptors
+                key not in descriptor_keys or descriptor_keys[key] not in chosen_descriptors
             )
         ]
         if not pool:
             break
-        key = min(pool, key=lambda item: (ranks[item], -score(item), eligible[item][1]["cost"], item))
+        if batch_scores:
+            log_improvements = batch_scores(pool, [row["sample_id"] for row in selected])
+            log_efficiency = {
+                key: value - np.log(eligible[key][1]["cost"]) for key, value in log_improvements.items()
+            }
+            maximum = max(log_efficiency.values())
+            priorities = {key: float(np.exp(value - maximum)) for key, value in log_efficiency.items()}
+        key = min(pool, key=lambda item: (
+            0 if batch_scores else ranks[item], -score(item), eligible[item][1]["cost"], item,
+        ))
         group, identity = eligible[key]
         selected.append(dict(
             identity, acquisition_score=score(key), domain=domains[key]["status"],
@@ -467,9 +595,15 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         ))
         if key in gaps:
             selected[-1]["model_disagreement"] = gaps[key]
+        if batch_scores:
+            selected[-1].update(
+                log_expected_hypervolume_improvement=log_improvements[key],
+                log_expected_hypervolume_improvement_per_cost=float(log_efficiency[key]),
+                pending_selected_count=len(selected) - 1,
+            )
         selected_groups.add(group)
         if outcomes is not None:
-            chosen_descriptors.add(tuple(by_vector[key]))
+            chosen_descriptors.add(descriptor_keys[key])
         remaining -= identity["cost"]
         if plan.diversity_weight and len(selected) < plan.count:
             distances = np.linalg.norm(normalized - normalized[indices[key]], axis=1)
@@ -477,13 +611,20 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     random_remaining = plan.budget
     random_groups = set()
     random_selected = []
-    pool_digest = digest([row.model_dump() | links[row.sample_id] for row in plan.rows])
-    for key in sorted(eligible, key=lambda item: digest([pool_digest, item])):
+    random_descriptors = set()
+    bound_pool = [row.model_dump() | links[row.sample_id] for row in plan.rows]
+    pool_digest = digest(bound_pool)
+    random_seed = digest(sorted(bound_pool, key=lambda row: row["sample_id"]))
+    for key in sorted(eligible, key=lambda item: digest([random_seed, item])):
         group, identity = eligible[key]
-        if group in random_groups or identity["cost"] > random_remaining:
+        if group in random_groups or identity["cost"] > random_remaining or (
+            key in descriptor_keys and descriptor_keys[key] in random_descriptors
+        ):
             continue
         random_selected.append(key)
         random_groups.add(group)
+        if key in descriptor_keys:
+            random_descriptors.add(descriptor_keys[key])
         random_remaining -= identity["cost"]
         if len(random_selected) == plan.count:
             break
@@ -496,7 +637,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         artifact_sha256=request.expected_sha256,
         parent_request_sha256=artifact["request_sha256"],
         dataset_sha256=training_data["sha256"],
-        pool_sha256=digest([row.model_dump() | links[row.sample_id] for row in plan.rows]),
+        pool_sha256=pool_digest,
         selected=selected,
         available=len(eligible),
         excluded=dict(unavailable),
@@ -524,7 +665,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             pareto_front_ids=sorted(key for key, rank in ranks.items() if rank == 0),
             front_verification=verification,
             excluded_candidate_count=len(plan.rows) - len(eligible),
-            repeated_descriptor_candidates=len(eligible) - len({tuple(by_vector[key]) for key in eligible}),
+            repeated_descriptor_candidates=len(eligible) - len(set(descriptor_keys.values())),
             uncertainty_basis="Per-target marginal intervals when supported.",
         )
     elif pareto:
@@ -532,6 +673,11 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
                       pareto_front_ids=sorted(key for key, rank in ranks.items() if rank == 0))
         if plan.front_verification:
             result["front_verification"] = verification
+    if batch_report:
+        result.update(
+            method="multiobjective_botorch_qlognehvi_v1", selection_mode="bayesian", bayesian=batch_report,
+            selection_scope="Greedy incremental hypervolume improvement per declared cost with batch diversity.",
+        )
     if bayesian:
         scores = bayes_report.pop("log_expected_improvement", {})
         for row in selected:
@@ -546,7 +692,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
 
 class FeedbackOutcome(_Record):
     sample_id: str
-    status: Literal["completed", "failed", "running", "pending"]
+    status: Literal["completed", "failed", "running", "pending", "disputed"]
     reason: str | None = None
 
 
@@ -570,7 +716,7 @@ def bind_feedback(previous, incoming, provenance, raw):
             "pareto_tree_disagreement_and_diversity_v1",
             "pareto_prediction_cost_and_diversity_v1",
             "botorch_log_ei_cost_and_diversity_v1",
-            "multiobjective_pareto_v1",
+            *MULTIOBJECTIVE_METHODS,
         )
         or digest(plan) != feedback.expected_plan_sha256
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256
@@ -625,13 +771,15 @@ def bind_feedback(previous, incoming, provenance, raw):
         ):
             raise ValueError("acquisition_feedback_reference_predates_prediction:" + key)
     failed = {key: row.reason for key, row in outcomes.items() if row.status == "failed"}
+    disputed = {key: row.reason for key, row in outcomes.items() if row.status == "disputed"}
     return dict(
         plan_sha256=feedback.expected_plan_sha256,
         previous_artifact_sha256=plan["artifact_sha256"],
         appended=ids,
         previous_dataset_sha256=plan["dataset_sha256"],
-        pending=sorted(selected.keys() - set(ids) - failed.keys()),
+        pending=sorted(selected.keys() - set(ids) - failed.keys() - disputed.keys()),
         failed=failed,
+        **({"disputed": disputed} if disputed else {}),
         running=sorted(key for key, row in outcomes.items() if row.status == "running"),
         statuses={
             key: outcome.status for key, outcome in sorted(outcomes.items())
