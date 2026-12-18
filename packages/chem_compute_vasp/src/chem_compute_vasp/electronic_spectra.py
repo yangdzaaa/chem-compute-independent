@@ -393,6 +393,15 @@ def bse(path, item):
         )
     if not transitions:
         raise ValueError("discrete_optical_transitions_missing")
+    direct_gap = item.get("direct_gap_ev")
+    if direct_gap is not None:
+        if "direct_gap_source" not in item:
+            raise ValueError("direct_gap_source_required")
+        if direct_gap < min(v["energy_ev"] for v in transitions):
+            raise ValueError("bse_transition_above_direct_gap_required")
+        binding_energy = direct_gap - min(v["energy_ev"] for v in transitions)
+    else:
+        binding_energy = None
     return {
         "algorithm": target.algorithm,
         "vasp_version": target.version,
@@ -407,8 +416,9 @@ def bse(path, item):
         "transitions": transitions,
         "lowest_reported_transition_ev": min(v["energy_ev"] for v in transitions),
         "nonpositive_transition_count": sum(v["energy_ev"] <= 0 for v in transitions),
-        "optical_gap_ev": None,
-        "binding_energy_ev": None,
+        "optical_gap_ev": direct_gap,
+        "binding_energy_ev": binding_energy,
+        "direct_gap_source": item.get("direct_gap_source"),
     }
 
 
