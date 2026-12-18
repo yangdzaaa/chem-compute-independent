@@ -72,9 +72,12 @@ def test_blue_moon_integration_checks_window_sources_and_units(tmp_path):
             assert profile["ordinary_mean_force_comparison"] == "not_provided"
             assert profile["windows"][0]["target"] == pytest.approx(1)
             assert profile["windows"][0]["gradient_uncertainty"]["block_count"] == 3
-            assert profile["uncertainty_status"].startswith("window_gradient_block_error")
+            assert profile["uncertainty_status"] == (
+                "window_gradient_block_error_propagated_independent_intervals"
+            )
             assert [item["gradient"] for item in profile["windows"]] == pytest.approx([3, 5])
             assert [item["relative_free_energy_kj_mol"] for item in profile["windows"]] == pytest.approx([0, 4])
+            assert [item["relative_free_energy_uncertainty_kj_mol"] for item in profile["windows"]] == pytest.approx([0, 1 / 6**0.5])
             assert all(item["metric_weight_ess"] == pytest.approx(16 / 6) for item in profile["windows"])
             assert len({item["evidence_sha256"] for item in profile["windows"]}) == 2
             assert profile == _ok(await _example(client, example))

@@ -110,7 +110,7 @@ CP2K 7.1 的本机实测中，CSVR 输入可能在原生日志报告为 Nose-Hoo
 
 `inspection.input.sampling_declarations` 和导入后的伴随证据会保留字面约束与偏置声明。CP2K 报告 `CONSTRAINT`、`RESTRAINT`、`METADYN` 和 `USE_PLUMED`。PWscf 报告 `CONSTRAINTS` 卡、固定笛卡尔分量所涉及的原子和离子动力学设置。波函数、电荷和轨迹的恢复验证限本机单 rank 固定胞 NVE；变胞、外部偏置、约束积分器、硬停机和不同二进制须分别验证。自由能与偏置分析仍需时间对齐的观测量和适用的再加权证据。 [QE INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
 
-Blue Moon 返回的 `evidence_layer="constraint_mean_force"` 和 `gradient_definition="constraint_multiplier_with_metric_correction"` 表示窗口梯度包含约束乘子和几何度量修正。伞形窗口返回 `evidence_layer="harmonic_bias_window"`，PLUMED well-tempered COLVAR 返回 `evidence_layer="well_tempered_bias"`。Blue Moon 结果不是普通无约束平均力。返回 `ordinary_mean_force_comparison="not_provided"` 时，只能解释窗口内的约束自由能差，不能声称已与普通平均力交叉验证。每个窗口仍需独立轨迹、SCF、坐标、约束观测量和原子顺序证据。
+Blue Moon 返回的 `evidence_layer="constraint_mean_force"` 和 `gradient_definition="constraint_multiplier_with_metric_correction"` 表示窗口梯度包含约束乘子和几何度量修正。`metric_weight_ess` 是由质量度量权重得到的有效样本数，`gradient_uncertainty` 是连续块均值标准误。多窗口积分会用相邻窗口的梯度误差按独立区间传播，并在每个窗口给出 `relative_free_energy_uncertainty_kj_mol`。这只使用已有块误差证据，不假设跨窗口相关性。伞形窗口返回 `evidence_layer="harmonic_bias_window"`，PLUMED well-tempered COLVAR 返回 `evidence_layer="well_tempered_bias"`。Blue Moon 结果不是普通无约束平均力。返回 `ordinary_mean_force_comparison="not_provided"` 时，只能解释窗口内的约束自由能差，不能声称已与普通平均力交叉验证。每个窗口仍需独立轨迹、SCF、坐标、约束观测量和原子顺序证据。
 
 已知要复算的优化步可用 `static_steps` 精确导出，即使原输出没有物理时间。选择前用 `frame` 核对步号、SCF 和原子顺序，避免把优化帧当作 MD 样本。SCF 证据不足时先改选有证据的步或重新回收源日志。
 
