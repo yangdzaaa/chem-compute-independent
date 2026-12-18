@@ -39,6 +39,8 @@ license: LicenseRef-Chem-Compute-Source-Available-1.0
 
 核对 `replicas[].inventory_balance` 的初末值、累计有效补给、有符号反应交换和残差。事件页给出绝对秒数、规则方向、位点、库存前后值、所选匹配的 s⁻¹ 速率，以及各可用方向在所有匹配位点组合上的总倾向。每条库存事件还带 `cumulative_exchange`，可与当前库存减去初值和补给量逐项对账。库存事件计数只包含实际改变储库数量的事件，扩散和其他无库存交换事件仍计入 `events_total`。每副本的前 256 条库存事件用于分页，`trace_truncated` 标记后续仍有未保留事件。完整轨迹的计数和余额继续累计。用原模型、种子和 v5 检查点恢复有限库存运行。收到旧版或损坏检查点的阻断时，恢复可信原件或从相同初态重跑。
 
+窗口摘要中的 `inventory_exchange` 按每副本给出该窗口接受的库存变更净计数及其均值。它的单位是模拟晶胞内粒子数，确定性补给仍在 `inventory_balance.integrated_feed_amount` 单独报告。把窗口净计数与副本事件页、期末累计交换相加核对，避免把补给量重复计入反应通量。
+
 联合尺寸比较默认各晶胞共用同一份绝对库存和补给设定。检查 `finite_size.cases[].initial_inventory_amount_per_site` 后再解释尺寸差异。晶格几何与每格点装载量可能同时变化。要对比固定装载量，按目标晶格大小明确各自的库存、补料和活度换算，提交独立输入。
 
 单规则、固定速率、无补料的可逆单位粒子交换可用 `options.inventory_audit="C(g)"` 生成下游审计输入。在原例移除分开的 `desorb`，令 `adsorb` 的 `reverse_s_inv=2`，把补料置零。使用 `replicas[].inventory_audit.trace` 替换桥接调用的 `task.snapshot_page.inventory_audit`。开放补料或耦合速率超出当前桥接审计，事件和余额仍可在 kMC 回执中核对。kmos 和 kmcos 的本机有限晶胞接口可用于固定外生活度和分段外生电位对照。提交有限库存输入会返回 `lattice_native_inventory_feedback_requires_internal_backend`。[桥接样例](cases.md#逐事件库存对账)
