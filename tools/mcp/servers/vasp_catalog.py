@@ -1296,7 +1296,30 @@ def _native_phonon_schema() -> JsonDict:
                  "temperatures_k", "dos_sigma_thz", "imaginary_tolerance_thz", "enforce_acoustic_sum_rule"])
 
 
+def _phono3py_cell_binding_schema() -> JsonDict:
+    digest = {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}
+    fields = {
+        "phono3py_yaml": {"type": "string", "minLength": 1},
+        "kappa_sha256": digest,
+        "yaml_sha256": digest,
+        "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
+        "volume_tolerance_angstrom3": {"type": "number", "minimum": 0},
+    }
+    return object_schema(fields, required=list(fields))
+
+
 def _phonon_qha_schema() -> JsonDict:
+    native = _native_phonon_schema()
+    shared_keys = {
+        "unitcell_poscar", "supercell_matrix", "displacement_angstrom", "mesh", "q_path",
+        "imaginary_tolerance_thz", "enforce_acoustic_sum_rule", "reuse_observations",
+        "subtract_residual_forces", "masses_amu", "born_file", "born_sha256",
+    }
+    force_series = object_schema(
+        {key: value for key, value in native["properties"].items() if key in shared_keys},
+        required=[key for key in native["required"] if key in shared_keys],
+    )
+    eos = {"enum": ["vinet", "murnaghan", "birch_murnaghan"]}
     point = object_schema(
         {
             "source_ref": {"type": "string", "minLength": 1},
@@ -1309,8 +1332,11 @@ def _phonon_qha_schema() -> JsonDict:
             "heat_capacity_j_mol_k": {"type": "array", "minItems": 3, "maxItems": 128, "items": {"type": "number"}},
             "imaginary_mode_count": {"type": "integer", "minimum": 0},
             "reference_ref": {"type": "string", "minLength": 1},
+            "force_directory": {"type": "string", "minLength": 1},
+            "force_plan_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "born_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         },
-        required=["source_ref", "volume_angstrom3", "static_energy_ev", "unit_cell_atoms"],
+        required=["source_ref", "volume_angstrom3", "unit_cell_atoms"],
     )
     return object_schema(
         {
@@ -1319,8 +1345,34 @@ def _phonon_qha_schema() -> JsonDict:
                 "type": "array", "minItems": 3, "maxItems": 128, "uniqueItems": True,
                 "items": {"type": "number", "minimum": 0},
             },
-            "pressure_gpa": {"type": "number", "minimum": 0},
-            "eos": {"enum": ["vinet", "murnaghan", "birch_murnaghan"]},
+            "pressure_gpa": {"type": "number"},
+            "eos": eos,
+            "force_series": force_series,
+            "comparison_mesh": native["properties"]["mesh"],
+            "comparison_tolerance_ev_per_cell": {"type": "number", "exclusiveMinimum": 0},
+            "equilibrium_temperatures_k": {
+                "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                "items": {"type": "number", "minimum": 0},
+            },
+            "equilibrium_transport": object_schema({
+                "volume_tolerance_angstrom3": {"type": "number", "minimum": 0},
+                "sources": {"type": "array", "minItems": 1, "maxItems": 32, "items": object_schema({
+                    "temperature_k": {"type": "number", "minimum": 0},
+                    "phono3py": object_schema({
+                        "kappa_file": {"type": "string", "minLength": 1},
+                        "thermal_conductivity_unit": {"const": "W/m/K"},
+                        "solver": {"enum": ["lbte", "rta"]},
+                        "primitive_cell": _phono3py_cell_binding_schema(),
+                    }, required=["kappa_file", "thermal_conductivity_unit", "primitive_cell"]),
+                }, required=["temperature_k", "phono3py"])},
+            }, required=["volume_tolerance_angstrom3", "sources"]),
+            "sensitivity": object_schema({
+                "comparison_eos": {"type": "array", "maxItems": 2, "uniqueItems": True, "items": eos},
+                "comparison_pressures_gpa": {
+                    "type": "array", "maxItems": 4, "uniqueItems": True, "items": {"type": "number"},
+                },
+                "leave_one_volume_out": {"type": "boolean"},
+            }),
             "t_max": {"type": "number", "minimum": 0},
             "reference_ref": {"type": "string", "minLength": 1},
             "energy_reference": {"const": "same_unit_cell_total"},
@@ -1546,18 +1598,7 @@ def output_tools(_handlers) -> list[ToolSpec]:
                                     "lattice_tolerance_angstrom": {"type": "number", "minimum": 0},
                                 },
                             },
-                            "primitive_cell": {
-                                "type": "object", "additionalProperties": False,
-                                "required": ["phono3py_yaml", "kappa_sha256", "yaml_sha256",
-                                             "volume_angstrom3", "volume_tolerance_angstrom3"],
-                                "properties": {
-                                    "phono3py_yaml": {"type": "string", "minLength": 1},
-                                    "kappa_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
-                                    "yaml_sha256": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"},
-                                    "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
-                                    "volume_tolerance_angstrom3": {"type": "number", "minimum": 0},
-                                },
-                            },
+                            "primitive_cell": _phono3py_cell_binding_schema(),
                         },
                     },
                     "frequency_outcar": {

@@ -762,10 +762,12 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
 
     workdir = Path(arguments["workdir"]).resolve()
     if spec := arguments.get("qha"):
+        if arguments.keys() - {"workdir", "qha"}:
+            raise ValueError("qha_requires_separate_call")
         try:
             from chem_compute_vasp.modeling.phonon_qha import solve_qha
 
-            return solve_qha(spec)
+            return solve_qha(spec, workdir=workdir)
         except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError) as exc:
             return {"status": "unavailable", "reason": str(exc), "scientific_qualification_status": "not_evaluated"}
     if spec := arguments.get("native_force_series"):
