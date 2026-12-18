@@ -20,7 +20,9 @@ from .result_cost import (
     check_distinct_allocations,
     execution_wall_time,
     observed_attempt,
+    reused_allocation_costs,
     scientific_attempt_decisions,
+    scientific_delivery_wall_time,
 )
 
 MATCH = (
@@ -57,6 +59,9 @@ _RETRY_COSTS = (
 _BINARY_METRICS = ("accepted", "identity_retained")
 _OPTIONAL_MATCH = ("clean_reference_sha256", "dft_resource_profile")
 _DECISION_METRICS = (*_BINARY_METRICS, "dft_core_hours", "top_k_recall", "false_elimination_rate")
+_TIMING_FIELDS = frozenset(
+    ("execution_started_s", "execution_stopped_s", "execution_skipped", "prepared_s", "accepted_s")
+)
 _RELIABILITY_LIMITS = (
     "min_recall",
     "max_false_elimination",
@@ -163,7 +168,7 @@ def _sampled_delta(pairs, field, strata, dimensions, stratum_by_pair=None):
     )
 
 
-def _arm_summary(rows, closed, population):
+def _arm_summary(rows, closed, population, attempt_groups):
     accepted = _outcomes([r.get("accepted") for r in rows], closed)
     identity = _outcomes([r.get("identity_retained") for r in rows], closed)
     costs = _stats(rows, "dft_core_hours")
@@ -178,14 +183,20 @@ def _arm_summary(rows, closed, population):
     minimum = _cost_bounds(rows, "dft_core_hours", False)[0] + (observed["sum"] or 0)
     results = [r.get("result_id") for r in rows if r.get("accepted") is True]
     unique = len(set(results)) if all(results) else None
-    return {
+    identified = {value for value in results if value}
+    unidentified = sum(not value for value in results)
+    maximum_unique = len(identified) + unidentified + accepted["pending"] + population - len(rows)
+    minimum_unique = max(len(identified), bool(results))
+    summary = {
         "acceptance": accepted,
+        "screened_out": sum(r.get("state") == "SCREENED_OUT" for r in rows),
         "roster_acceptance_bounds": [
             accepted["yes"] / population,
             (population - accepted["n"] + accepted["yes"] + accepted["pending"]) / population,
         ],
         "identity_retained": identity,
         "unique_valid": unique,
+        "roster_unique_valid_bounds": [minimum_unique, maximum_unique],
         "dft_core_hours": costs,
         "dft_core_hours_bounds": [
             minimum,
@@ -198,6 +209,35 @@ def _arm_summary(rows, closed, population):
         if closed and unique and not accepted["pending"] and not costs["unknown"]
         else None,
     }
+    if costs["n"] or minimum:
+        summary["roster_dft_core_hours_per_valid_bounds"] = _per_valid_bounds(
+            [
+                minimum,
+                summary["dft_core_hours_bounds"][1] if population == len(rows) else None,
+            ],
+            summary["roster_unique_valid_bounds"],
+        )
+    attempts = [row for group in attempt_groups for row in group]
+    if any(_TIMING_FIELDS & row.keys() for row in attempts):
+        covered = closed and len(attempt_groups) == population
+        summary["execution_wall_time"] = execution_wall_time(
+            attempts, window_complete=covered and not any(map(_active, attempts))
+        )
+        summary["delivery_wall_time"] = scientific_delivery_wall_time(
+            attempt_groups, population=population, window_complete=covered
+        )
+    return summary
+
+
+def _per_valid_bounds(cost_bounds, result_bounds):
+    minimum_cost, maximum_cost = cost_bounds
+    minimum_results, maximum_results = result_bounds
+    if not maximum_results:
+        return [None, None]
+    return [
+        minimum_cost / maximum_results,
+        maximum_cost / max(1, minimum_results) if maximum_cost is not None else None,
+    ]
 
 
 def _active(row):
@@ -395,6 +435,7 @@ def _join_tasks(plan, tasks):
     )
     check_distinct_allocations(attempts)
     for row in attempts:
+        _screened_out_attempt(row)
         if row["system_id"] in overhead_index:
             if row.get("pair_id"):
                 raise ValueError("paired_overhead_cannot_include_arm_attempt")
@@ -410,6 +451,7 @@ def _join_tasks(plan, tasks):
         for i, row in enumerate(group, 1):
             if (
                 row["attempt"] != i
+                or (row.get("state") == "SCREENED_OUT" and len(group) != 1)
                 or any(
                     row.get(k) != last.get(k)
                     for k in (*MATCH, *_OPTIONAL_MATCH, "hardware", "system_id", "rotation_group")
@@ -466,7 +508,37 @@ def _join_tasks(plan, tasks):
             result["wall_s_basis"] = "observed_execution_union"
         merged.append(result)
     overhead = _summarize_overhead(overhead_rows, overhead_index, plan["closed"])
-    return merged + list(metadata.values()), overhead, frozenset(groups)
+    return merged + list(metadata.values()), overhead, groups, reused_allocation_costs(attempts)
+
+
+def _screened_out_attempt(row):
+    """Bind an explicit branch disposition, without inferring it from a missing job."""
+    if str(row.get("state") or "").strip().upper() != "SCREENED_OUT":
+        return
+    source = row.get("screening_source_ref")
+    if (
+        row.get("arm") not in {"B", "C"}
+        or row.get("execution_skipped") is not True
+        or not isinstance(source, str)
+        or not source.strip()
+        or type(row.get("dft_core_hours")) not in (int, float)
+        or row["dft_core_hours"] != 0
+        or row.get("dft_core_hours_lower") not in (None, 0)
+        or row.get("accepted") is not False
+        or row.get("submitted") is True
+        or row.get("scheduler_accepted") is True
+        or any(
+            row.get(key) is not None
+            for key in (
+                "job_id",
+                "scheduler_state",
+                "accepted_s",
+                "result_id",
+            )
+        )
+    ):
+        raise ValueError("invalid_paired_screened_out_receipt")
+    row["state"] = "SCREENED_OUT"
 
 
 def _binary_roster_bounds(ids, runs, arm, field, parent_by_pair, parent_sizes, population):
@@ -526,6 +598,7 @@ def _finite_pool_bounds(summary):
 
 def _screen_receipts(runs):
     screens = {}
+    members = defaultdict(set)
     for run in runs:
         if "evidence_sha256" not in run:
             continue
@@ -553,9 +626,46 @@ def _screen_receipts(runs):
         }
         if screens.setdefault(screen, summary) != summary:
             raise ValueError("conflicting_paired_screen_summary")
+        members[screen].add(run["pair_id"])
     for summary in screens.values():
         summary["finite_pool_bounds"] = _finite_pool_bounds(summary)
-    return screens
+    return screens, members
+
+
+def _screening_contrasts(screens, members):
+    """Marginal worst-case differences on identical observed screening rosters."""
+    by_roster = defaultdict(list)
+    for digest, summary in screens.items():
+        if not summary["batch_sha256"] or not summary["dft_settings_hash"]:
+            continue
+        key = summary["batch_sha256"], summary["dft_settings_hash"], frozenset(members[digest])
+        by_roster[key].append((digest, summary))
+    contrasts = []
+    for (_, _, roster), entries in by_roster.items():
+        for i, (direct_id, direct) in enumerate(entries):
+            for alternative_id, alternative in entries[i + 1 :]:
+                if direct["arm"] == alternative["arm"]:
+                    continue
+                left_id, right_id = direct_id, alternative_id
+                left, right = direct, alternative
+                if left["arm"] > right["arm"]:
+                    left_id, right_id, left, right = right_id, left_id, right, left
+                a, b = left["finite_pool_bounds"], right["finite_pool_bounds"]
+                bounds = {
+                    metric: [b[metric][0] - a[metric][1], b[metric][1] - a[metric][0]]
+                    for metric in sorted(a.keys() & b.keys())
+                }
+                if bounds:
+                    contrasts.append(
+                        dict(
+                            arms=[left["arm"], right["arm"]],
+                            screen_sha256=[left_id, right_id],
+                            pairs=len(roster),
+                            difference_bounds=bounds,
+                            basis="same_batch_roster_marginal_bounds",
+                        )
+                    )
+    return contrasts
 
 
 def _screening_decision_blockers(pairs, screens, limits):
@@ -655,14 +765,15 @@ def evaluate_pairs(plan, tasks=()):
                 if k in plan
             },
         }
-    screening = _screen_receipts(plan.get("runs", []))
+    screening, screen_members = _screen_receipts(plan.get("runs", []))
     overhead = {}
     overhead_sensitivity = {}
     overhead_allocation_complete = True
-    joined = frozenset()
+    joined = {}
+    allocation_reuse = []
     if plan.get("from_tasks"):
         plan = dict(plan, closed=plan.get("closed") is True)
-        plan["runs"], overhead, joined = _join_tasks(plan, tasks)
+        plan["runs"], overhead, joined, allocation_reuse = _join_tasks(plan, tasks)
         overhead_sensitivity, overhead_allocation_complete = _overhead_sensitivity(overhead, plan)
     elif "overhead_system_ids" in plan or "overhead_allocation" in plan:
         _overhead_index(plan)
@@ -778,6 +889,8 @@ def evaluate_pairs(plan, tasks=()):
                 if profiles.setdefault((pid, field), origin.get(field, value)) != value:
                     raise ValueError(reason)
         state = str(run.get("state") or "").strip().upper()
+        if not joined_attempt:
+            _screened_out_attempt(run)
         if not joined_attempt and state in OPEN_STATES and run.get("accepted") is not None:
             raise ValueError("unresolved_pair_outcome")
         if not joined_attempt and run.get("accepted") is True and state in FAILED_STATES:
@@ -828,7 +941,12 @@ def evaluate_pairs(plan, tasks=()):
         full_cost_scope = population == len(ids) == len(selected)
         summaries = {
             arm: _arm_summary(
-                [runs.get((i, arm), {}) for i in ids], plan.get("closed", True), population
+                [runs.get((i, arm), {}) for i in ids],
+                plan.get("closed", True),
+                population,
+                [joined[i, arm] for i in ids if (i, arm) in joined]
+                if plan.get("from_tasks")
+                else [[runs[i, arm]] for i in ids if (i, arm) in runs],
             )
             for arm in "ABC"
         }
@@ -948,6 +1066,12 @@ def evaluate_pairs(plan, tasks=()):
         **({"overhead_sensitivity": overhead_sensitivity} if overhead_sensitivity else {}),
         **({"overhead_allocation_complete": overhead_allocation_complete} if overhead else {}),
         **({"screening": screening} if screening else {}),
+        **(
+            {"screening_contrasts": contrasts}
+            if (contrasts := _screening_contrasts(screening, screen_members))
+            else {}
+        ),
+        **({"allocation_reuse": allocation_reuse} if allocation_reuse else {}),
         "missing": [[i, k] for i in selected for k in "ABC" if (i, k) not in runs],
         "interval_assumption": (
             "independent parent means, merging parents linked by geometry or rotation group; "
