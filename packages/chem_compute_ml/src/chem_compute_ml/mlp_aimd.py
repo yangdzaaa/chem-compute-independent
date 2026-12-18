@@ -793,6 +793,7 @@ def _select_by_disagreement(
     if not states[0] or any(row["electronic_state"] != states[0] for row in eligible):
         raise MlpError("relabel_comparison_state_mismatch")
     events = [row for row in eligible if row.get("selection_reason") == "aimd_event_window"]
+    event_limit = len(events) if max_event_candidates is None else max_event_candidates
     boundary = [
         row
         for row in eligible
@@ -856,7 +857,7 @@ def _select_by_disagreement(
     for row in [*boundary, *_coverage_order(events, by_parent=True), *ordered] if limit else ():
         reason = row.get("selection_reason")
         event = reason == "aimd_event_window"
-        if event and event_count >= max_event_candidates:
+        if event and event_count >= event_limit:
             continue
         run = _selection_origin(row)
         if reason not in {
