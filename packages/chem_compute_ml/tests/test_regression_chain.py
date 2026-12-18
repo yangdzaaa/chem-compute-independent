@@ -1284,6 +1284,8 @@ def test_pareto_acquisition_preserves_group_and_budget_contract(call):
     assert plan["selection_mode"] == "pareto"
     assert len(plan["pareto_front_ids"]) >= 1
     assert plan["cost"] == 2
+    assert plan["random_baseline"]["count"] == 2
+    assert plan["random_baseline"]["cost"] == 2
     assert len({row["parent_id"] for row in plan["selected"]}) == 2
     assert rows[-1]["sample_id"] not in plan["pareto_front_ids"]
     for verifier in ("optuna", "botorch"):
@@ -1383,6 +1385,7 @@ def test_multiobjective_skill_front_feedback_and_blind_partition(tmp_path, monke
         plan = selected["plan"]
         assert plan["front_verification"]["matching"]
         assert plan["cost"] == 4
+        assert plan["random_baseline"]["cost"] <= query["selection"]["budget"]
         assert plan["excluded"] == {"holdout_category_or_missing": 1, "over_initial_budget": 1}
         points = {row["sample_id"]: (
             row["predictions"]["energy"]["prediction"],
