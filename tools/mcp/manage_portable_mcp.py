@@ -652,7 +652,9 @@ def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict
     return _success_state(state)
 
 
-def _manager_launcher_sources(*, binding: dict[str, Any] | None = None) -> tuple[str, set[str]]:
+def _manager_launcher_sources(
+    *, binding: dict[str, Any] | None = None, probe_diagnostics: bool = True
+) -> tuple[str, set[str]]:
     """Provide the current platform template and known sources eligible for refresh."""
     launcher_header = """from pathlib import Path
 import json, os, sys
@@ -746,7 +748,18 @@ if "manifest_sha256" in state:
         for block in (prior_identity, identity)
         for tail in (posix_tail, windows_tail)
     }
-    source += checks + identity + argv
+    guarded_source = source + checks + identity + argv
+    prior.update(guarded_source + tail for tail in (posix_tail, windows_tail))
+    source = guarded_source
+    if probe_diagnostics:
+        source = source.replace(
+            'sys.argv[1:] == ["--verify-install"]',
+            'sys.argv[1:] in (["--verify-install"], ["--runtime-probe"])',
+        )
+        source = source.replace(
+            'payload = {"status": "failed", "error_code": code, "repair_hint": repair}',
+            'payload = {"status": "failed", "error_code": code, "repair_hint": repair, "python": str(python)}',
+        )
     posix_source, windows_source = source + posix_tail, source + windows_tail
     current_source = windows_source if os.name == "nt" else posix_source
     if binding is not None:

@@ -157,12 +157,20 @@ def probe_new_process(
     include_binding: bool = False,
 ) -> dict[str, Any]:
     """Import the installed router in a fresh process and return its metadata."""
-    entrypoint = None
-    if installed_root.name in {"launch.py", "launch_active.py"} and not installed_root.is_dir():
-        entrypoint = installed_root.parent.resolve() / installed_root.name
-        installed_root = entrypoint.parent
-    else:
-        installed_root = installed_root.resolve()
+    python = os.path.expanduser(python_executable or sys.executable)
+    if os.path.dirname(python):
+        # The probe changes cwd. Keep interpreter paths relative to the caller and
+        # preserve a venv's executable symlink so Python still finds pyvenv.cfg.
+        python = os.path.abspath(python)
+    try:
+        entrypoint = None
+        if installed_root.name in {"launch.py", "launch_active.py"} and not installed_root.is_dir():
+            entrypoint = installed_root.parent.resolve() / installed_root.name
+            installed_root = entrypoint.parent
+        else:
+            installed_root = installed_root.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {"status": "error", "error_code": "runtime_layout_unavailable"}
     runtime = (
         installed_root / "tools" / "mcp"
         if (installed_root / "tools" / "mcp").is_dir()
@@ -205,7 +213,7 @@ def probe_new_process(
         else:
             return {"status": "error", "error_code": "runtime_layout_invalid"}
         completed = subprocess.run(
-            [python_executable or sys.executable, "-I", *launch_probe],
+            [python, "-I", *launch_probe],
             cwd=installed_root,
             env=environment,
             stdin=subprocess.DEVNULL,
@@ -238,7 +246,11 @@ def probe_new_process(
             "returncode": completed.returncode,
             "stdout": completed.stdout[-2000:],
         }
-    if not isinstance(payload, dict):
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("server_version"), str)
+        or not payload["server_version"]
+    ):
         return {"status": "error", "error_code": "runtime_probe_invalid_response"}
     payload["status"] = "ok"
     if include_origin and "runtime_root" not in payload and launch_probe[0] == "-c":

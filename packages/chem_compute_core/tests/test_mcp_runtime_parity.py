@@ -146,6 +146,24 @@ def test_probe_preserves_dependency_diagnostic_from_launcher(tmp_path, monkeypat
     assert result["installed_integrity_verified"] is True
 
 
+def test_probe_resolves_relative_interpreter_before_changing_working_directory(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from tools.mcp import install_portable_mcp
+
+    release = install_portable_mcp.install(tmp_path / "中文 release")
+    monkeypatch.chdir(tmp_path)
+    if Path(sys.executable).drive != tmp_path.drive:
+        import pytest
+
+        pytest.skip("a relative interpreter path requires the same Windows drive")
+    relative = os.path.relpath(sys.executable, tmp_path)
+    response = probe_new_process(release, relative, include_binding=True)
+    assert response["status"] == "ok", response
+    assert Path(response["probed_release"]["python"]) == Path(sys.executable)
+
+
 def test_smoke_refuses_checkout_output_before_creating_it(tmp_path, monkeypatch):
     import asyncio
 

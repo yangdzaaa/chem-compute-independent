@@ -87,6 +87,12 @@ def test_verify_accepts_trusted_registered_manager_symlink(tmp_path, monkeypatch
     assert result["registered_manager_root"] == str(manager)
     assert result["registered_launcher_path"] == str(registered / "launch.py")
 
+    previous_guarded, _ = manage_portable_mcp._manager_launcher_sources(probe_diagnostics=False)
+    manager_entry.write_text(previous_guarded, encoding="utf-8")
+    assert interface.verify_install(registered)["status"] == "verified"
+    manage_portable_mcp.activate(manager, release, Path(sys.executable))
+    assert manager_entry.read_text(encoding="utf-8") != previous_guarded
+
     manifest = release / "install-manifest.json"
     original_manifest = manifest.read_bytes()
     manifest.write_bytes(original_manifest + b"\n")
