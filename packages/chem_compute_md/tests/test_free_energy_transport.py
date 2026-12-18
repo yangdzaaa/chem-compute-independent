@@ -121,6 +121,18 @@ def test_mbar_converts_reduced_energy_to_kj_per_mole():
         )
     )
     assert constant["overlap_diagnostics"]["identifiability"] == "connected"
+    assert constant["overlap_diagnostics"]["threshold_source"] == "floating_point_floor"
+    assert constant["overlap_diagnostics"]["requested_threshold"] is None
+    near_neighbor = mbar_delta(
+        dict(
+            temperature_k=300,
+            reduced_potentials=[[0, 0, 0, 0, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0, 0, 0]],
+            sample_counts=[4, 4],
+            minimum_sampled_overlap=1e-12,
+        )
+    )
+    assert near_neighbor["overlap_diagnostics"]["threshold_source"] == "explicit"
+    assert near_neighbor["overlap_diagnostics"]["requested_threshold"] == pytest.approx(1e-12)
     with pytest.raises(ValueError, match="numerically disconnected"):
         mbar_delta(
             dict(
@@ -184,6 +196,9 @@ def test_mbar_identifies_endpoints_through_an_intermediate_window():
     with pytest.raises(FreeEnergyIdentifiabilityError) as exc:
         mbar_delta(dict(spec, minimum_sampled_overlap=0.3))
     assert exc.value.diagnostic["status"] == "disconnected_at_requested_threshold"
+    assert exc.value.diagnostic["threshold_source"] == "explicit"
+    assert exc.value.diagnostic["weakest_adjacent_link_state_indices"] == [0, 1]
+    assert "weakest adjacent" in exc.value.diagnostic["suggestion"]
 
 
 def test_mbar_tracks_decorrelated_columns_and_checks_sampled_overlap():
@@ -228,6 +243,27 @@ def test_mbar_tracks_decorrelated_columns_and_checks_sampled_overlap():
         mbar_delta(dict(spec, minimum_sampled_overlap=0.99))
     with pytest.raises(ValueError, match="match its original"):
         mbar_delta(dict(spec, decorrelation_observables=[observables[0][1:], *observables[1:]]))
+
+
+def test_mbar_numeric_solver_failure_returns_identifiability_diagnostic(monkeypatch):
+    import pymbar
+    from chem_compute_md.free_energy import FreeEnergyIdentifiabilityError, mbar_delta
+
+    class BrokenMbar:
+        def __init__(self, *args, **kwargs):
+            raise pymbar.utils.ConvergenceError("fixture solver failure")
+
+    monkeypatch.setattr(pymbar, "MBAR", BrokenMbar)
+    with pytest.raises(FreeEnergyIdentifiabilityError) as exc:
+        mbar_delta(
+            dict(
+                temperature_k=300,
+                reduced_potentials=[[0] * 8, [1] * 8],
+                sample_counts=[4, 4],
+            )
+        )
+    assert exc.value.diagnostic["status"] == "numerically_unstable"
+    assert "intermediate windows" in exc.value.diagnostic["suggestion"]
 
 
 def test_work_decorrelation_reduces_correlated_samples():
@@ -905,6 +941,7 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
             assert blocked["status"] == "blocked"
             assert blocked["result"]["identifiability"]["status"] == "numerically_disconnected"
             assert "intermediate lambda" in blocked["result"]["identifiability"]["suggestion"]
+            assert blocked["result"]["identifiability"]["threshold_source"] == "floating_point_floor"
             explicit = await session.call_tool(
                 "chem_compute_call_tool",
                 dict(
@@ -917,6 +954,10 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
             assert (
                 explicit.structuredContent["result"]["identifiability"]["status"]
                 == "disconnected_at_requested_threshold"
+            )
+            assert (
+                explicit.structuredContent["result"]["identifiability"]["threshold_source"]
+                == "explicit"
             )
             sampled_only = skill_example(skill, free_tool, case="mbar_targets")
             sampled_only["reduced_potentials"] = sampled_only["reduced_potentials"][:2]

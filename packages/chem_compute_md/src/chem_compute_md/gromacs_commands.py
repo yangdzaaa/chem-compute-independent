@@ -16,7 +16,7 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
     tpr_path = str(plan["tpr_path"])
     resources = dict(plan["resources"])
     dhdl_name = f"{plan['deffnm']}.dhdl.xvg"
-    writes_dhdl = dhdl_name in plan["artifact_names"]
+    writes_dhdl = dhdl_name in plan.get("artifact_names", ())
     protected = [
         str(plan["deffnm"]) + suffix
         for suffix in (".log", ".edr", ".xtc", ".trr", ".gro", ".cpt", "_prev.cpt", ".tng")
