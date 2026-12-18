@@ -290,7 +290,28 @@ Supply a complete reversible open network for this finite-layer fragment. The ex
 
 For piecewise constant potential, pH or bulk activity, discover `schema=potential_protocol` with `task_family=microkinetics`. Supply a complete open network and a CHE or tabulated-energy convention when varying potential. Only CHE supports a pH override. Each stage starts from the baseline potential, pH and bulk activities and applies the overrides stated in that stage. Supply dimensionless `reservoir.activities` with evidence for their standard state and any concentration conversion. For a finite film the bulk activity may jump, while the protocol carries the layer activity and surface amounts through the jump. Each segment's times are in seconds from that segment's start. The top-level yield sums reaction exchange over the protocol. Capacitive current, migration and transient double-layer physics require separate models. On failure inspect the segment index, correct the conditions and rerun.
 
-Set `potential_protocol.selectivity_products` to declared reservoir product species when a staged trajectory has competing product channels. The returned `selectivity` uses cumulative signed net reservoir production over the full protocol and remains unresolved when a product is consumed or its denominator is below the reported flux resolution. This aggregate does not replace a stationary degree-of-selectivity-control analysis. Use `steady_review` with paired barrier perturbations for rate or selectivity control and retain the stage evidence, standard states and per-reference-site units.
+Set `potential_protocol.selectivity_products` to declared reservoir product species when a staged trajectory has competing product channels. Each segment and the complete protocol report selectivity from signed net reservoir production integrated over their own durations. Net consumption or an unresolved denominator withholds the fraction. Read `denominator_resolution_per_site_s` for the numerical threshold, which is duration-weighted for the protocol. With `detail="summary"`, the segments retain condition evidence, endpoint inventories and signed yields. Read `condition_context` for the common temperature and reference state. Request `detail="full"` for sampled histories and individual rates. Both modes integrate the same trajectory. For stationary control, `steady_review` returns `degree_of_product_rate_control` and `degree_of_selectivity_control` for each declared product from the same paired barrier perturbations. Both derivatives are dimensionless and require resolved stationary product fluxes.
+
+Complete the following feed-step fragment with the surface network and two zero-activity product reservoirs. For the synthetic test the two release steps share the same adsorbed precursor. Correct an undeclared or surface product name and resubmit the same protocol if validation blocks it.
+
+```json mcp=chem_compute_campaign_plan_followups case=product-feed-step
+{
+  "task": {
+    "task_id": "synthetic-product-feed-step", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "potential_protocol": {
+        "evidence": "synthetic two-stage feed with competing outputs",
+        "selectivity_products": ["B", "C"], "detail": "summary",
+        "stages": [
+          {"duration_s": 0.2, "reservoir": {"activities": {"CO": 0.5}, "evidence": "fixture standard"}},
+          {"duration_s": 0.3, "sample_times_s": [0.0, 0.3], "reservoir": {"activities": {"CO": 3.0}, "evidence": "fixture standard"}}
+        ]
+      }
+    }
+  }
+}
+```
 
 For a film coupled to an electrochemical stage sequence, inspect `film_inventory` across the complete sequence. Its signed reaction exchange and integrated bulk influx must account for the final minus initial film inventory in molecules per reference site. Supply unchanged film capacity and exchange coefficient across stages. Set a distinct evidence-backed stage bulk activity if the inlet changes with the potential. An explicit `exchange_s_inv=0` closes that layer to the bulk while retaining exchange with the surface. Such a layer conserves its inventory plus the amount transferred to the surface by reaction.
 
@@ -331,6 +352,24 @@ For a film coupled to an electrochemical stage sequence, inspect `film_inventory
 ```
 
 Discover `schema=condition_sweep` for independent conditions over temperature, potential, pH and reservoir activity. Supply complete, referenced species and barrier free energies for each requested temperature. A tabulated potential response remains isothermal. The grid varies reservoir cases fastest, then pH, potential and temperature. Each named `reservoir_cases` row replaces the specified dimensionless activities for that condition and keeps the others at baseline. Set electron and proton conditions through CHE. Every condition starts from the original initial state. A page attempts at most `limit` conditions and reports evaluated and failed counts, with failed rows identified by index and reason. Film summaries retain the final layer activities. Keep the source inputs and reuse `next_cursor` after each page, or request a specific `offset` with `limit=1` and `detail="full"` for evidence. A changed grid invalidates the cursor. Store completed pages externally and resume with the last cursor after interruption. The sweep is a forward prediction, with separate fit and experimental validation requirements.
+
+Supply `steady_review` alongside `condition_sweep` to run a stationary product control analysis at each condition. Each point applies its own physical condition before perturbing the transition states. Page costs increase with the number of starting states and perturbed steps. The summary retains the controls and failure states. Request a full row to inspect its initial states, convergence and propagated covariance. Complete this example with the CHE convention, the adsorption step and two reversible release channels for the declared products. A failed condition retains its index and reason. If correcting that condition changes the grid, omit the old cursor and query the affected index in the new grid.
+
+```json mcp=chem_compute_campaign_plan_followups case=electrochemical-control-sweep
+{
+  "task": {
+    "task_id": "synthetic-control-sweep", "task_family": "microkinetics", "gate_status": "PASS",
+    "handoff": {
+      "model": "open", "condition_sweep": {"potentials_v": [-0.06, 1.0, 0.05], "ph_values": [1.0]},
+      "page": {"limit": 2},
+      "steady_review": {
+        "initials": [{"*": 0.0, "H*": 1.0}], "coverage_tolerance": 1e-7,
+        "product": "B", "products": ["B", "C"], "step_ev": 1e-5
+      }
+    }
+  }
+}
+```
 
 ```json mcp=chem_compute_campaign_plan_followups case=reservoir-grid
 {
@@ -767,7 +806,7 @@ For a native Cantera surface calculation, discover the domain schema with a gate
 }
 ```
 
-To cross-check your own open network, use `{"cantera_schema":"mapped"}` and pass it as `cantera_mapped.network`. Supply a measured or synthetic site density in mol cm⁻² with its source, and pressure and standard pressure in bar for every ideal-gas reservoir. The mapping uses one unit-capacity pool with neutral, monodentate species and fixed conditions. It translates the supplied free energies at the stated temperature to Cantera thermochemistry, then derives reverse rates from the same equilibrium constants. Build separate complete energy inputs for other temperatures. Coverage, rates and flux comparisons are reported per reference site. The endpoint derivative tests local stationarity at the specified time. Electrochemical conventions, explicit activity-only reservoirs, lateral interactions, coverage-dependent barriers and film transport require the corresponding internal MKM model. The example expects a complete compatible open network to be supplied as `network`.
+To cross-check your own open network, use `{"cantera_schema":"mapped"}` and pass it as `cantera_mapped.network`. Supply the reference site density in mol cm⁻² with its source, and partial and standard pressures in bar for every ideal-gas reservoir. The mapping supports neutral monodentate species and multiple conserved site pools, including spillover that preserves each pool inventory. It represents the pools in one ideal Cantera surface phase. The native phase density is the reference site density multiplied by the sum of pool capacities. Returned `coverage` is amount per reference site and each sample reports `pool_balance_error_per_reference_site`. The mapped equilibrium constants use the supplied free energies at the chosen temperature. Supply complete energy inputs for each new temperature. The endpoint derivative tests stationarity at the specified time. Use the internal MKM model for CHE, liquid activities, lateral interactions, coverage-dependent barriers and film transport. Correct the site mapping or use that model for multidentate species. [Cantera 3.1 surface thermodynamics](https://www.cantera.org/3.1/python/thermo.html)
 
 ```json mcp=chem_compute_campaign_plan_followups case=cantera-mapped-open
 {"task":{"task_id":"cantera-mapped-fixture","task_family":"microkinetics","gate_status":"PASS",
@@ -793,6 +832,8 @@ For a data-only CatMAP handoff, discover `{"catmap_schema":"export"}` or `{"catm
 For cross-checking CatMAP at the barrier reference descriptor, supply `catmap_readback.comparison` with the matched open `network` and `flux_tolerance_per_site_s`. Bind explicit gas partial pressures to the export and use a matching 1 bar standard for every gas. Specify identical elementary-step IDs, directions, and two barriers. A single unreported surface species can be recovered by the unit site inventory. Include signed `net_gas_flux_per_site_s` for each gas when comparing rates. The comparison checks stationarity of the supplied coverage and the sampled terminal window of the internal trajectory. When either is unresolved, retain the external coverage receipt and revisit the solver residual, model or observation horizon.
 
 For an open, non-equilibrium CatMAP replay, provide signed `net_gas_flux_per_site_s` for every declared gas species. The readback reports `non_equilibrium.status="reservoir_driven"` when any flux exceeds the fixed numerical threshold, plus positive and negative flux counts. Use separate product names and inspect their signed fluxes before calculating selectivity. A zero-flux or equilibrium point is reported as `net_flux_unresolved`, so it does not support a finite catalytic turnover claim. The native Cantera surface route applies the same distinction to its fixed gas reservoirs and returns the selected product fluxes in `gas_net_interface_fluxes`. Preserve the K, Pa, bar, site-density and reference-state fields from the source receipt when comparing engines.
+
+Use CatMAP's signed `turnover_frequency_map` for replay. Its `production_rate_map` clips net consumption to zero. The upstream CO oxidation regression at 500 K runs with CO₂ partial pressure zero and checks both reactant-to-product flux ratios. The source MCP readback compares the reference coverage and gas turnover with the internal solver using the same directional constants and 1 bar standard state. When roundoff in gross forward and reverse fluxes dominates the requested tolerance, inspect `external_residual_resolution_s_inv` or choose a condition with resolved net rates. The test uses the reviewed CatMAP source on the test interpreter's Python path and selects `native_catmap_nonequilibrium_co_oxidation_replay`. [CatMAP solver output implementation](https://github.com/SUNCAT-Center/catmap/blob/ed04f9146a787b0e63b6febd96d8fe3b314c251b/catmap/solvers/solver_base.py)
 
 To reproduce the external run and round trip with CatMAP 0.3.1 at `ed04f914`, run `chem-compute-test packages/chem_compute_core/tests/test_campaign_handoffs.py -k native_catmap_dissociative_adsorption_replay` from a source checkout with the reviewed CatMAP source on the test interpreter's Python path. The test authors a fixed H₂ dissociation mechanism with frozen free energies, four temperature/pressure coordinates and a known equilibrium. It reads `coverage_map` and signed `turnover_frequency_map` from the external engine, then compares each reference condition through source MCP. This equilibrium example tests zero net flux and site occupancy. It does not qualify finite catalytic turnover or electrochemical kinetics. [CatMAP source revision](https://github.com/SUNCAT-Center/catmap/tree/ed04f9146a787b0e63b6febd96d8fe3b314c251b)
 

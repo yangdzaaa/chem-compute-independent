@@ -214,11 +214,11 @@ def test_stdio_reservoir_step_transports_layer_and_surface_state():
 
 
 def test_potential_protocol_reports_cumulative_competing_product_selectivity(tmp_path):
-    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="reservoir-step")
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="product-feed-step")
     data = competition.__wrapped__()
     data.pop("time_s")
     data.update(args["task"]["handoff"])
-    data["potential_protocol"]["selectivity_products"] = ["B", "C"]
+    protocol = data["potential_protocol"]
     for name, barrier in (("B", 0.70), ("C", 0.82)):
         data["species"][name] = dict(data["species"]["CO"], pressure_bar=0.0)
         data["steps"].append(
@@ -239,18 +239,38 @@ def test_potential_protocol_reports_cumulative_competing_product_selectivity(tmp
         },
     )
     try:
-        initialize_mcp(process)
-        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
-        result = call_mcp_tool(process, CAMPAIGN, args, 2)
-        assert result["status"] == "ok", result
-        result = result["required_followups"][0]
+        schema = _discover_mkm(process, "potential_protocol")
+        assert "detail" in schema["$defs"]["PotentialProtocol"]["properties"]
+        summary = call_mcp_tool(process, CAMPAIGN, args, 5)["required_followups"][0]
+        protocol["detail"] = "full"
+        result = call_mcp_tool(process, CAMPAIGN, args, 6)["required_followups"][0]
+        assert summary["yield_per_site"] == result["yield_per_site"]
+        assert summary["selectivity"] == result["selectivity"]
+        assert summary["condition_context"] == result["condition_context"] == dict(
+            temperature_k=300.0, reference_state="fixture-1bar", method_profile="test", unit="eV"
+        )
+        assert summary["selectivity"]["denominator_resolution_per_site_s"] == pytest.approx(2e-8)
+        assert len(json.dumps(summary)) < len(json.dumps(result)) / 2
+        for compact, full in zip(summary["segments"], result["segments"], strict=True):
+            assert compact["selectivity"] == full["selectivity"]
+            assert "history" not in compact["prediction"]
+            assert compact["prediction"]["coverage"] == full["prediction"]["coverage"]
+        protocol["selectivity_products"] = ["B", "CO*"]
+        rejected = call_mcp_tool(process, CAMPAIGN, args, 7)
+        assert "products_require_reservoir_species" in repr(rejected["caveats"])
+        protocol["selectivity_products"] = ["B", "C"]
+        assert call_mcp_tool(process, CAMPAIGN, args, 8)["required_followups"][0] == result
     finally:
         process.terminate()
         process.wait(timeout=10)
     selectivity = result["selectivity"]
     assert selectivity["status"] == "resolved"
     assert sum(selectivity["values"].values()) == pytest.approx(1.0)
-    assert selectivity["values"]["B"] > selectivity["values"]["C"]
+    thermal_ev = Boltzmann * 300 / elementary_charge
+    fraction = 1 / (1 + math.exp(-(0.82 - 0.70) / thermal_ev))
+    assert selectivity["values"]["B"] == pytest.approx(fraction, abs=1e-10)
+    for row in result["segments"]:
+        assert row["selectivity"]["values"]["B"] == pytest.approx(fraction, abs=1e-10)
     assert result["selectivity_basis"] == "cumulative_net_reservoir_production_over_protocol"
 
 
@@ -265,12 +285,19 @@ def test_stdio_potential_and_film_inventory_against_independent_radau(tmp_path):
     net["initial"]["CO*"] = 0.0
     net["film_boundary"] = {"CO": dict(initial_activity=0.2, exchange_s_inv=0.7,
         amount_per_site_per_activity=2.0, evidence="synthetic film")}
+    net["lateral_interactions"] = dict(
+        model="quadratic_mean_field", interactions_ev_per_amount={
+            "H*": {"H*": 0.04, "CO*": 0.02},
+            "CO*": {"H*": 0.02, "CO*": 0.03},
+        }, evidence="synthetic interaction matrix",
+    )
     net.pop("time_s")
     net.update(args["task"]["handoff"])
     args["task"]["handoff"] = net
     stages = net["potential_protocol"]["stages"]
     for stage, bulk in zip(stages, (0.3, 2.8), strict=True):
         stage["reservoir"] = dict(activities={"CO": bulk}, evidence="synthetic inlet")
+    stages[1]["ph"] = 1.0
     process = start_mcp_server("compute", env_overrides={
         "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)
     })
@@ -307,9 +334,12 @@ def test_stdio_potential_and_film_inventory_against_independent_radau(tmp_path):
         def derivative(_time, values, bulk, h_forward, h_reverse):
             h, co, film, _ = values
             vacant = 1 - co - h
-            adsorption = co_rate * (vacant * film / 2 - co)
+            co_mu = 0.02 * h + 0.03 * co
+            h_mu = 0.04 * h + 0.02 * co
+            adsorption = co_rate * (vacant * film / 2 - co * math.exp(co_mu / kt))
             exchange = 0.7 * (2 * bulk - film)
-            return h_forward * vacant - h_reverse * h, adsorption, exchange - adsorption, exchange
+            h_net = h_forward * vacant - h_reverse * h * math.exp(h_mu / kt)
+            return h_net, adsorption, exchange - adsorption, exchange
 
         independent = solve_ivp(derivative, (0, stage["duration_s"]), state, method="Radau",
                                 rtol=1e-12, atol=1e-14, args=(bulk, h_forward, h_reverse))
@@ -317,6 +347,10 @@ def test_stdio_potential_and_film_inventory_against_independent_radau(tmp_path):
         state = independent.y[:, -1]
         assert row["prediction"]["coverage"]["H*"] == pytest.approx(state[0], abs=5e-9)
         assert row["prediction"]["coverage"]["CO*"] == pytest.approx(state[1], abs=5e-9)
+        for reaction in row["prediction"]["rates"]:
+            assert reaction["instantaneous_forward_s_inv"] / reaction[
+                "instantaneous_reverse_s_inv"
+            ] == pytest.approx(math.exp(-reaction["instantaneous_reaction_ev"] / kt))
     inventory = prediction["film_inventory"]["CO"]
     assert inventory["final_inventory_per_site"] == pytest.approx(state[2], abs=5e-9)
     assert inventory["integrated_bulk_influx_per_site"] == pytest.approx(state[3], abs=5e-9)
@@ -703,6 +737,10 @@ def test_competing_products_selectivity_control_and_covariance(competition):
     b_fraction = 1 / (1 + math.exp(-0.03 / kt))
     assert result["selectivity"]["B"] == pytest.approx(b_fraction)
     control = result["degree_of_selectivity_control"]
+    rate_control = result["degree_of_product_rate_control"]
+    assert rate_control["B"] == result["degree_of_rate_control"]
+    assert sum(rate_control["B"].values()) == pytest.approx(1, abs=1e-8)
+    assert sum(rate_control["C"].values()) == pytest.approx(1, abs=1e-8)
     assert control["B"] == pytest.approx(
         {"tsC": 0, "B": 1 - b_fraction, "C": b_fraction - 1}, abs=1e-8
     )
@@ -710,6 +748,62 @@ def test_competing_products_selectivity_control_and_covariance(competition):
     joint = result["production_selectivity_covariance"]
     assert [row["product"] for row in joint["order"]] == ["B", "C", "B", "C"]
     assert joint["matrix"][2][3] == pytest.approx(-(result["selectivity_sigma"]["B"] ** 2))
+
+
+def test_stdio_steady_control_sweep_binds_che_and_keeps_point_failures(tmp_path):
+    args = skill_example("chem-reaction-kinetics", CAMPAIGN, case="electrochemical-control-sweep")
+    net = redox(voltage=0.0)
+    net["che"]["potential_range_v"] = [-0.2, 0.2]
+    net.update(args["task"]["handoff"])
+    args["task"]["handoff"] = net
+    for product, barrier in (("B", 0.69), ("C", 0.72)):
+        species = dict(net["species"]["H+"], formula="H2", charge=0, activity=0.0)
+        net["species"][product] = species
+        net["steps"].append(dict(
+            net["steps"][0], ts=product, reactants={"H*": 2}, products={product: 1, "*": 2},
+            forward_barrier_ev=barrier, connectivity_evidence=f"synthetic {product} channel",
+        ))
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)
+    })
+    try:
+        schema = _discover_mkm(process, "condition_sweep")
+        assert "$ref" in schema["properties"]["steady_review"]["anyOf"][0]
+        first = call_mcp_tool(process, CAMPAIGN, args, 5)["required_followups"][0]
+        assert (first["evaluated_conditions"], first["failed_conditions"]) == (1, 1)
+        row, rejected = first["conditions"]
+        assert (row["potential_v"], row["ph"]) == (-0.06, 1.0)
+        assert "potential_range_requires" in rejected["reason"]
+        review = row["prediction"]["steady_review"]
+        assert review["status"] == "consistent_sampled_endpoints"
+        assert sum(review["degree_of_product_rate_control"]["B"].values()) == pytest.approx(
+            1.0, abs=1e-7
+        )
+        assert sum(review["degree_of_selectivity_control"]["B"].values()) == pytest.approx(
+            0.0, abs=1e-7
+        )
+        net["page"] = dict(cursor=first["next_cursor"])
+        remaining = call_mcp_tool(process, CAMPAIGN, args, 6)["required_followups"][0]
+        assert remaining["conditions"][0]["potential_v"] == 0.05
+        net["condition_sweep"]["potentials_v"][1] = 0.03
+        stale = call_mcp_tool(process, CAMPAIGN, args, 7)
+        assert "cursor_does_not_match_input_grid" in repr(stale["caveats"])
+        net["page"] = {"limit": 2}
+        recovered = call_mcp_tool(process, CAMPAIGN, args, 8)["required_followups"][0]
+        assert recovered["failed_conditions"] == 0
+        assert recovered["conditions"][0] == row
+        other = recovered["conditions"][1]
+        assert other["prediction"]["coverage"]["H*"] < row["prediction"]["coverage"]["H*"]
+        net["page"] = dict(detail="full", offset=1, limit=1)
+        detail = call_mcp_tool(process, CAMPAIGN, args, 9)["required_followups"][0]["conditions"][0]
+        check_review = detail["prediction"]["steady_review"]
+        assert check_review["degree_of_product_rate_control"] == (
+            other["prediction"]["steady_review"]["degree_of_product_rate_control"]
+        )
+        assert check_review["starts"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
 
 
 def test_distinct(competition):

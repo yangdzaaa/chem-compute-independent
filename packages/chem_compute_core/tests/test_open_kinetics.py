@@ -1,8 +1,10 @@
 import math
 
+import numpy as np
 import pytest
 from scipy.constants import Boltzmann, Planck, elementary_charge
 from scipy.integrate import solve_ivp
+from scipy.linalg import expm
 from scipy.optimize import brentq
 from test_campaign_handoffs import plan
 
@@ -78,6 +80,92 @@ def test_first_order_limit(competition):
         2 * k / (2 * k + r) * (1 - math.exp(-(2 * k + r) * 0.01))
     )
     assert not result["residual_within_tolerance"]
+
+
+def test_stdio_cantera_two_site_pools_with_spillover(competition, tmp_path):
+    pytest.importorskip("cantera")
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_campaign_plan_followups"
+    request = skill_example("chem-reaction-kinetics", tool, case="cantera-mapped-open")
+    mapped = request["task"]["handoff"]["cantera_mapped"]
+    mapped.pop("sensitivity")
+    mapped["network"] = network = competition
+    mapped["selectivity_products"] = ["B", "C"]
+    network.update(
+        pools={"M": 0.5, "N": 1.5},
+        initial={"*": 0.5, "CO*": 0.0, "vN": 1.5, "CON": 0.0},
+        time_s=40.0, sample_times_s=[0.0, 0.3, 4.0, 30.0],
+    )
+    species = network["species"]
+    del species["N2*"], species["N2"]
+    species.update(
+        vN=dict(species["*"], sites={"N": 1}),
+        CON=dict(species["CO*"], sites={"N": 1}),
+        B=dict(species["CO"], pressure_bar=0.0),
+        C=dict(species["CO"], pressure_bar=0.2, standard_pressure_bar=2.0),
+    )
+    network["steps"].pop()
+    for ts, left, right, barrier in [
+        ("spillover", {"CO*": 1, "vN": 1}, {"*": 1, "CON": 1}, 0.66),
+        ("release-M", {"CO*": 1}, {"*": 1, "B": 1}, 0.77),
+        ("release-N", {"CON": 1}, {"vN": 1, "C": 1}, 0.78),
+    ]:
+        network["steps"].append(dict(
+            network["steps"][0], ts=ts, reactants=left, products=right,
+            forward_barrier_ev=barrier, connectivity_evidence=ts,
+        ))
+    process = start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+                                   "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)},
+    )
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "chem-compute", "tool": tool, "detail": "full"
+        }, 2)
+        assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
+        schema = {"task": dict(request["task"], handoff={"cantera_schema": "mapped"})}
+        assert "site_density_mol_cm2" in call_mcp_tool(
+            process, tool, schema, 3
+        )["required_followups"][0]["properties"]
+        reply = call_mcp_tool(process, tool, request, 4)
+        assert reply["status"] == "ok", reply
+        prediction = reply["required_followups"][0]
+        species["CON"]["sites"] = {"N": 2}
+        rejected = call_mcp_tool(process, tool, request, 5)
+        assert "neutral_monodentate_species" in repr(rejected["caveats"])
+        species["CON"]["sites"] = {"N": 1}
+        assert call_mcp_tool(process, tool, request, 6)["required_followups"][0] == prediction
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+    kt = Boltzmann * 300 / elementary_charge
+    prefactor = Boltzmann * 300 / Planck
+    ads, spill, b, c = [prefactor * math.exp(-barrier / kt) for barrier in (0.76, 0.66, 0.77, 0.78)]
+    # Equal directional spillover constants cancel the bilinear occupied-site term.
+    generator = np.array([
+        [-3 * ads - b - 1.5 * spill, 0.5 * spill, ads],
+        [1.5 * spill, -0.5 * spill - 1.1 * c, 0.15 * c],
+        [0.0, 0.0, 0.0],
+    ])
+    assert prediction["total_surface_site_density_mol_cm2"] == pytest.approx(4e-9)
+    assert prediction["comparison"]["history_max_abs_coverage_difference"] < 2e-9
+    assert prediction["comparison"]["max_abs_log_equilibrium_ratio_difference"] < 1e-12
+    assert prediction["steady"]["status"] == "within_endpoint_tolerance"
+    for row in prediction["history"]:
+        onsite, offsite, _ = expm(row["time_s"] * generator)[:, -1]
+        assert row["coverage"]["CO*"] == pytest.approx(onsite, abs=1e-9)
+        assert row["coverage"]["CON"] == pytest.approx(offsite, abs=1e-9)
+        assert row["pool_balance_error_per_reference_site"] == pytest.approx(
+            {"M": 0.0, "N": 0.0}, abs=1e-10
+        )
+        assert row["reservoir_production_per_site_s"] == pytest.approx({
+            "CO": -ads * (2 * (0.5 - onsite) - onsite),
+            "B": b * onsite, "C": c * (offsite - 0.1 * (1.5 - offsite)),
+        }, abs=2e-9)
+    assert sum(prediction["endpoint"]["selectivity"].values()) == pytest.approx(1)
 
 
 def test_ideal_solution_uses_declared_standard_state_and_replays(competition):

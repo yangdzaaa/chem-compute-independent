@@ -2764,7 +2764,7 @@ def test_checkpoint_digest_streams_canonical_json_with_less_peak_memory():
 
 
 def test_source_mcp_fit_forward_replay_and_independent_site_kmc_limit():
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     offset = 0.012
     temperature = 300.0
@@ -2931,6 +2931,25 @@ def test_source_mcp_fit_forward_replay_and_independent_site_kmc_limit():
         )
         assert coverage["mean"] == pytest.approx(expected, abs=0.035)
         assert sampled["scientific_qualification"] == "not_evaluated"
+
+        probe = skill_example("chem-reaction-kinetics", tool, case="kinetics-backend-probe")
+        capabilities = call_mcp_tool(process, tool, probe, 20)["backends"]["cantera"]
+        if capabilities["native_operations"]["cantera_mapped"]["status"] == "available":
+            native_args = skill_example("chem-reaction-kinetics", tool, case="cantera-mapped-open")
+            native = native_args["task"]["handoff"]["cantera_mapped"]
+            native.pop("sensitivity")
+            native["network"] = dict(
+                heldout["fitted_network"], time_s=15.0, sample_times_s=[0.0, 1.0, 5.0]
+            )
+            native_reply = call_mcp_tool(process, tool, native_args, 21)
+            assert native_reply["status"] == "ok", native_reply
+            native_history = native_reply["required_followups"][0]["history"]
+            for row in native_history:
+                exact = kf / (kf + kr) * -math.expm1(-row["time_s"] * (kf + kr))
+                assert row["coverage"]["X*"] == pytest.approx(exact, abs=1e-9)
+            assert native_history[1]["coverage"]["X*"] == pytest.approx(
+                replay["coverage"]["X*"], abs=1e-9
+            )
 
         mapped = kmc["network"]["document"]
         mapped["lateral_interactions"] = {

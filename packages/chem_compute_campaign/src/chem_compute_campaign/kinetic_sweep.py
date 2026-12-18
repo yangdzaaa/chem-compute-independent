@@ -10,6 +10,7 @@ from .kinetic_conditions import (
     Conditions,
     PotentialResponse,
     ReservoirActivities,
+    Review,
     validate_reservoir_targets,
     with_reservoir_activities,
 )
@@ -79,6 +80,7 @@ class SweepNetwork(OpenNetwork):
     che: Conditions | None = None
     potential_response: PotentialResponse | None = None
     condition_sweep: SweepGrid
+    steady_review: Review | None = None
     page: SweepPage = Field(default_factory=SweepPage)
 
     @model_validator(mode="after")
@@ -129,6 +131,8 @@ def condition_sweep(data, solve):
     canonical["page"] = SweepPage().model_dump(mode="json")
     if not cfg.condition_sweep.reservoir_cases:
         del canonical["condition_sweep"]["reservoir_cases"]
+    if cfg.steady_review is None:
+        del canonical["steady_review"]
     serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     # Match the canonical identity's mapping order in floating-point accumulation.
     base = json.loads(serialized)
@@ -203,6 +207,11 @@ def condition_sweep(data, solve):
                 row["prediction"]["film_activities"] = {
                     name: boundary["activity"]
                     for name, boundary in prediction["film_boundary"].items()
+                }
+            if page.detail == "summary" and "steady_review" in prediction:
+                row["prediction"]["steady_review"] = {
+                    key: value for key, value in prediction["steady_review"].items()
+                    if key not in {"starts", "production_selectivity_covariance"}
                 }
         except (ValueError, ArithmeticError) as exc:
             row.update(status="failed", reason=str(exc))

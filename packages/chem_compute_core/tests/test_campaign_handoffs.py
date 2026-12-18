@@ -358,6 +358,7 @@ def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch)
 
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from chem_compute_campaign.kinetics_inference_forward import digest
+    from scipy.constants import Boltzmann, Planck, elementary_charge
 
     catmap = pytest.importorskip("catmap")
     tutorials = Path(catmap.__file__).resolve().parents[1] / "tutorials" / "2-creating_microkinetic_model"
@@ -365,49 +366,49 @@ def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch)
         pytest.skip("CatMAP tutorial fixtures are unavailable in this runtime")
     monkeypatch.chdir(tmp_path)
     setup = (tutorials / "CO_oxidation.mkm").read_text()
-    setup = setup.replace("resolution = 15", "resolution = 2").replace(
-        "tolerance = 1e-50", "tolerance = 1e-14"
-    )
+    setup = setup.replace("resolution = 15", "resolution = 2")
     (tmp_path / "CO_oxidation.mkm").write_text(setup)
     (tmp_path / "energies.txt").write_text((tutorials / "energies.txt").read_text())
     model = catmap.ReactionModel(setup_file="CO_oxidation.mkm")
-    model.descriptor_ranges = [[1.6, 1.7], [1.6, 1.7]]
+    model.use_numbers_solver = False
+    model.descriptor_ranges = [[1.5, 1.6], [2.3, 2.4]]
     model.output_variables = ["coverage", "production_rate", "turnover_frequency", "rate_constant"]
     model.run(recalculate=True)
     assert model.coverage_map and model.production_rate_map and model.turnover_frequency_map
-    production = model.production_rate_map[0][1]
-    assert max(float(value) for value in production) > 1e-12
-    gas_flux = dict(zip(model.gas_names, map(float, production), strict=True))
-    assert gas_flux["CO2_g"] > 0
-    coverage = model.coverage_map[0][1]
+    descriptor, coverage = model.coverage_map[0]
+    signed = dict((tuple(point), values) for point, values in model.turnover_frequency_map)
+    gas_flux = dict(zip(model.gas_names, map(float, signed[tuple(descriptor)]), strict=True))
+    assert gas_flux["CO2_g"] > 1e-12
+    assert gas_flux["CO_g"] == pytest.approx(-gas_flux["CO2_g"], rel=1e-8, abs=1e-14)
+    assert gas_flux["O2_g"] == pytest.approx(-0.5 * gas_flux["CO2_g"], rel=1e-8, abs=1e-14)
     adsorbates = dict(
         zip(model.adsorbate_names, map(float, coverage[: len(model.adsorbate_names)]), strict=True)
     )
     assert 0 <= sum(adsorbates.values()) <= 1
-    descriptor = list(map(float, model.coverage_map[0][0]))
+    descriptor = list(map(float, descriptor))
     steps = []
     rate_constants = list(map(float, model.rate_constant_map[0][1]))
     elementary = model.elementary_rxns
     temperature = float(model.temperature)
-    thermal_ev = 8.617333262e-5 * temperature
-    prefactor = 8.617333262e-5 * temperature / 4.135667696e-15
+    thermal_ev = Boltzmann * temperature / elementary_charge
+    prefactor = Boltzmann * temperature / Planck
     for index, reaction in enumerate(elementary):
-        forward = max(rate_constants[index], 1e-300)
-        reverse = max(rate_constants[index + len(elementary)], 1e-300)
+        forward = rate_constants[index]
+        reverse = rate_constants[index + len(elementary)]
+        assert 0 < forward <= prefactor and 0 < reverse <= prefactor
         steps.append(
             dict(
                 id=f"catmap-rxn-{index}",
                 reactants=dict(Counter(reaction[0])),
                 products=dict(Counter(reaction[-1])),
-                forward_barrier_ev=max(0.0, -thermal_ev * math.log(forward / prefactor)),
-                reverse_barrier_ev=max(0.0, -thermal_ev * math.log(reverse / prefactor)),
+                forward_barrier_ev=-thermal_ev * math.log(forward / prefactor),
+                reverse_barrier_ev=-thermal_ev * math.log(reverse / prefactor),
                 evidence="CatMAP upstream rate_constant_map",
             )
         )
-    species_names = list(
-        dict.fromkeys(name for reaction in elementary for side in reaction for name in side)
-    )
-    species_names = list(dict.fromkeys([*species_names, *model.gas_names]))
+    species_names = list(dict.fromkeys(
+        name for step in steps for side in ("reactants", "products") for name in step[side]
+    ))
     pressures = {name: float(model.species_definitions[name]["pressure"]) for name in model.gas_names}
     args = skill_example(
         "chem-reaction-kinetics",
@@ -427,6 +428,41 @@ def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch)
         coverage_species=list(model.adsorbate_names),
         steps=steps,
         source="CatMAP upstream CO oxidation fixture with CO2_g pressure zero",
+    )
+    # Use surface energies as a gauge and recover the three gas energies
+    # from the signed forward/reverse barrier differences at this descriptor.
+    gas_energies = {}
+    for step in steps:
+        gas_name, = (step["reactants"].keys() | step["products"].keys()) & pressures.keys()
+        nu = step["products"].get(gas_name, 0) - step["reactants"].get(gas_name, 0)
+        gas_energies[gas_name] = (step["forward_barrier_ev"] - step["reverse_barrier_ev"]) / nu
+    context = dict(temperature_k=temperature, unit="eV", method_profile="CatMAP reference rates",
+                   reference_state="ideal gas 1 bar")
+    active = set(species_names) - pressures.keys()
+    vacancy, = active - adsorbates.keys()
+    net = dict(
+        model="open", pools={"s": 1.0},
+        initial=adsorbates | {vacancy: 1.0 - sum(adsorbates.values())},
+        time_s=1.0, sample_times_s=[0.5, 1.0],
+        residual_tolerance_s_inv=1e-5,
+        species={
+            name: dict(
+                **context, formula=name.rsplit("_", 1)[0] if name != vacancy else "",
+                sites={"s": 1} if name in active else {}, charge=0,
+                g_ev=gas_energies.get(name, 0.0), evidence="CatMAP reference rate ratio",
+                **({"pressure_bar": pressures[name], "standard_pressure_bar": 1.0}
+                   if name in pressures else {}),
+            )
+            for name in species_names
+        },
+        steps=[
+            dict(
+                **context, ts=step["id"], reactants=step["reactants"], products=step["products"],
+                forward_barrier_ev=step["forward_barrier_ev"], imaginary_modes=1,
+                connectivity_evidence=step["evidence"],
+            )
+            for step in steps
+        ],
     )
     process = start_mcp_server(
         "compute",
@@ -469,6 +505,7 @@ def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch)
                         "payload": receipt["payload"],
                         "payload_sha256": receipt["payload_sha256"],
                         "result": result,
+                        "comparison": {"network": net, "flux_tolerance_per_site_s": 1e-5},
                     }
                 },
             )
@@ -477,8 +514,25 @@ def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch)
         assert replayed["status"] == "ok"
         output = replayed["required_followups"][0]
         assert output["readback"]["non_equilibrium"]["status"] == "reservoir_driven"
-        assert output["readback"]["non_equilibrium"]["positive_flux_points"] >= 1
+        assert output["readback"]["non_equilibrium"]["positive_flux_points"] == 1
+        assert output["readback"]["non_equilibrium"]["negative_flux_points"] == 2
+        assert output["result"]["points"][0]["net_gas_flux_per_site_s"] == gas_flux
         assert output["readback"]["evaluated_points"] == 1
+        compared = output["comparison"]
+        assert compared["status"] == "compared", compared
+        assert compared["flow_status"] == "within_tolerance", compared
+        assert max(map(abs, compared["coverage_external_minus_internal"].values())) < 1e-11
+        net["residual_tolerance_s_inv"] = 1e-14
+        unresolved = call_mcp_tool(process, "chem_compute_campaign_plan_followups", read, 7)
+        assert unresolved["required_followups"][0]["comparison"]["status"] == (
+            "external_steady_state_unresolved"
+        )
+        net["residual_tolerance_s_inv"] = 1e-5
+        net["species"]["CO_g"]["standard_pressure_bar"] = 2.0
+        mismatched = call_mcp_tool(process, "chem_compute_campaign_plan_followups", read, 5)
+        assert mismatched["required_followups"][0]["comparison"]["status"] == "condition_mismatch"
+        net["species"]["CO_g"]["standard_pressure_bar"] = 1.0
+        assert call_mcp_tool(process, "chem_compute_campaign_plan_followups", read, 6) == replayed
     finally:
         process.terminate()
         process.wait(timeout=10)
