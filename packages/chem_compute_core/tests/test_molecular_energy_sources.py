@@ -59,7 +59,10 @@ def test_isotope_rate_wigner_is_explicit_and_bounded(monkeypatch):
     reaction_profile = load_mcp_module("servers.reaction_profile")
     from chem_compute_campaign import molecular_kinetics
 
-    def fake_transient(_request):
+    evaluated = []
+
+    def fake_transient(request):
+        evaluated.append(request["case_id"])
         return {
             "rates": [{
                 "reactant": "reactant", "product": "product", "ts": "ts",
@@ -78,6 +81,12 @@ def test_isotope_rate_wigner_is_explicit_and_bounded(monkeypatch):
             }
             if imaginary is not None:
                 row["imaginary_cm1"] = [imaginary]
+                row.update(
+                    frequencies_cm1=[imaginary, 200],
+                    expected_mode_count=2,
+                    imaginary_modes=[{"mode_index": 0, "frequency_cm1": imaginary}],
+                    g_hartree=-2.0, sha256="a" * 64, segment_index=0,
+                )
                 row["irc"] = {
                     "atomnos": [6],
                     "records": {
@@ -127,11 +136,209 @@ def test_isotope_rate_wigner_is_explicit_and_bounded(monkeypatch):
     )
     assert compared["rates"][0]["wigner"]["numerator_imaginary_cm1"] == 100.0
 
+    evaluated.clear()
     blocked = reaction_profile.reaction_profile_isotope_rates({
         "molecular": run(-500.0), "rate_model": "wigner",
-        "pairs": [{"numerator": "light", "denominator": "heavy"}],
+        "pairs": [{"numerator": "light", "denominator": "heavy"}] * 2,
     })
     assert blocked["status"] == "BLOCK"
     assert blocked["comparisons"][0]["reason"] == (
         "wigner_dimensionless_frequency_outside_low_order_boundary"
     )
+    assert blocked["comparisons"][1] == blocked["comparisons"][0]
+    assert evaluated == ["light"]
+
+    report = run(-100.0)
+    report["runs"][0]["conformers"][-1]["imaginary_cm1"] = [-150.0]
+    wrong_mode = reaction_profile.reaction_profile_isotope_rates({
+        "molecular": report, "rate_model": "wigner",
+        "pairs": [{"numerator": "light", "denominator": "heavy"}],
+    })
+    assert wrong_mode["comparisons"][0]["reason"] == "wigner_ts_frequency_evidence_mismatch"
+
+    report = run(-100.0)
+    rounded_case = report["runs"][1]
+    rounded_case["id"] = "rounded"
+    for row in rounded_case["conformers"]:
+        row["isotope_masses_amu"][-1] = 1.007825
+    rounded = reaction_profile.reaction_profile_isotope_rates({
+        "molecular": report,
+        "pairs": [{"numerator": "light", "denominator": "rounded"}],
+    })
+    assert rounded["comparisons"][0]["reason"] == "distinct_isotope_inventories_required"
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_wigner_irc_ensemble_skill_through_stdio(tmp_path, engine):
+    import math
+    from copy import deepcopy
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+    from scipy.constants import Boltzmann, Planck, R, c, physical_constants
+
+    project = tmp_path / "project"
+    project.mkdir()
+    template = batch(project, engine)["parameters"]
+    template.update(environment="Water", solvation_model="CPCM", qh_cutoff_cm1=250, rrho_confirmed=True)
+    solvent = " CPCM(Water)" if engine == "orca" else " SCRF=(CPCM,Solvent=Water)"
+    originals = {path.stem: path.read_text().replace("def2-SVP\n", f"def2-SVP{solvent}\n")
+                 for path in project.glob("*.out")}
+    temperature = 298.15
+    eh = physical_constants["Hartree energy"][0]
+
+    def case(name, mass, freqs, gap, t=temperature):
+        parameters = deepcopy(template)
+        parameters["temperature_k"] = t
+        if engine == "orca":
+            masses = (" NO LB ZA FRAG MASS X Y Z\n 0 C 6.0000 0 12.000 0 0 0\n"
+                      f" 1 O 8.0000 0 15.995 0 0 0\n 2 H 1.0000 0 {mass} 0 0 0\n\n")
+        else:
+            masses = f" AtmWgt= 12.000 15.995 {mass}\n"
+
+        def write(role, *, satellite=False):
+            text = originals[role].replace("298.15", f"{t:.2f}")
+            if role == "ts":
+                text = text.replace("-100", str(-freqs[satellite]))
+                value = -112.44 + gap if satellite else -112.44
+                text = text.replace("-112.44", f"{value:.8f}")
+            if satellite:
+                text = text.replace("1.4 0 0", "1.42 0 0")
+            path = project / f"{name}-{role}{'-2' if satellite else ''}.out"
+            path.write_text(masses + text)
+            return path.name
+
+        paths = {role: write(role) for role in originals}
+        for species in parameters["species"].values():
+            species["isotope_masses_amu"] = [12.0, 15.995, mass]
+            for conf in species["conformers"]:
+                conf["path"] = paths[conf["path"].removesuffix(".out")]
+        saddles = parameters["species"]["ts"]["conformers"]
+        extra = deepcopy(saddles[0])
+        extra.update(path=write("ts", satellite=True), degeneracy=3)
+        for item in (saddles[0], extra):
+            for role, source in item["irc"]["sources"].items():
+                source["path"] = write(role, satellite=True) if item is extra and role in (
+                    "forward", "reverse",
+                ) else paths[role]
+        saddles.append(extra)
+        return dict(id=name, engine=engine, parameters=parameters)
+
+    cases = [
+        case("light", 1.008, (100, 300), .001),
+        case("heavy", 2.014, (75, 200), .002),
+        case("light-hot", 1.008, (100, 300), .001, t=345),
+        case("heavy-hot", 2.014, (75, 200), .002, t=345),
+    ]
+    isotope_tool, analysis_tool = "reaction_profile_isotope_rates", "visualization_molecular_analysis"
+    skill = "chem-orca" if engine == "orca" else "chem-gaussian-real-compute-runbook"
+    isotope = skill_example(skill, isotope_tool, case="irc_isotopes_wigner")
+    analyze = dict(server="visualization", tool=analysis_tool, arguments={
+        "project_root": str(project), "operation": "reaction_free_energies",
+        "parameters": {"cases": cases, "workers": 2},
+    })
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        domains = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert {"visualization", "reaction-profile"} <= set(domains["servers"])
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {
+            "selections": {"visualization": [analysis_tool], "reaction-profile": [isotope_tool]},
+            "detail": "full",
+        }, 3)
+        schemas = {row["name"]: row["inputSchema"] for row in catalog["tools"]}
+
+        def call(request, i):
+            validate(request["arguments"], schemas[request["tool"]])
+            envelope = call_mcp_tool(process, "chem_compute_call_tool", request, i)
+            assert envelope["call_status"] == "ok", envelope
+            return envelope["result"]
+
+        panel = call(analyze, 4)["result"]
+        assert [run["status"] for run in panel["runs"]] == ["complete"] * 4, panel["runs"]
+        isotope["arguments"]["molecular"] = panel
+        isotope["arguments"]["pairs"].append(dict(numerator="light-hot", denominator="heavy-hot"))
+        corrected = call(isotope, 5)
+        assert corrected["status"] == "ok", corrected
+        classical = deepcopy(isotope)
+        classical["arguments"]["rate_model"] = "classical_eyring"
+        baseline = call(classical, 6)
+        for i, t in enumerate((temperature, 345)):
+            channel, = corrected["comparisons"][i]["rates"]
+            reference, = baseline["comparisons"][i]["rates"]
+            found = channel["wigner"]
+            for prefix, gap, frequencies in (
+                ("numerator", .001, (100, 300)), ("denominator", .002, (75, 200)),
+            ):
+                second = 3 * math.exp(-gap * eh / (Boltzmann * t))
+                factors = [1 + (Planck * c * 100 * f / (Boltzmann * t))**2 / 24 for f in frequencies]
+                expected = (factors[0] + second * factors[1]) / (1 + second)
+                assert found[f"{prefix}_factor"] == pytest.approx(expected)
+                assert found[f"{prefix}_members"][1]["weight"] == pytest.approx(second / (1 + second))
+                assert found[f"{prefix}_members"][1]["mode_index"] == 0
+                assert all(len(member["sha256"]) == 64 for member in found[f"{prefix}_members"])
+                reverse = channel["reverse"][f"{prefix}_s_inv"]
+                case_index = 2 * i + int(prefix == "denominator")
+                delta = panel["runs"][case_index]["reactions"][0]["delta_g_kj_mol"]
+                assert channel["forward"][f"{prefix}_s_inv"] / reverse == pytest.approx(
+                    math.exp(-1000 * delta / (R * t))
+                )
+            for direction in ("forward", "reverse"):
+                assert channel[direction]["rate_ratio"] == pytest.approx(
+                    reference[direction]["rate_ratio"] * found["numerator_factor"] / found["denominator_factor"]
+                )
+
+        bad = deepcopy(isotope)
+        bad["arguments"]["wigner_max_imaginary_cm1"] = 250
+        bound = call(bad, 7)
+        assert bound["comparisons"][0]["reason"] == "wigner_imaginary_frequency_outside_low_order_boundary"
+        bad = deepcopy(isotope)
+        member = bad["arguments"]["molecular"]["runs"][0]["conformers"][-1]
+        member["irc_mode_alignment"] = {"frequency_cm1": -999}
+        assert call(bad, 8)["comparisons"][0]["reason"] == "wigner_ts_frequency_evidence_mismatch"
+
+        bad = deepcopy(isotope)
+        member = bad["arguments"]["molecular"]["runs"][0]["conformers"][0]
+        member["quasi_rrho_printed"] = True
+        assert call(bad, 13)["comparisons"][0]["reason"] == (
+            "isotope_cases_require_same_conformer_states_and_energy_models"
+        )
+
+        saddles = cases[0]["parameters"]["species"]["ts"]["conformers"]
+        paths = saddles[1]["irc"]["sources"]
+        duplicated = deepcopy(paths)
+        for direction in ("forward", "reverse"):
+            paths[direction] = deepcopy(saddles[0]["irc"]["sources"][direction])
+        copied = call(analyze, 14)["result"]
+        assert copied["runs"][0]["status"] == "complete"
+        isotope["arguments"]["molecular"] = copied
+        assert call(isotope, 15)["comparisons"][0]["reason"] == (
+            "wigner_requires_independent_irc_for_each_ts_conformer"
+        )
+        paths.update(duplicated)
+        endpoint = paths.pop("reactant")
+        missing = call(analyze, 16)["result"]
+        assert missing["runs"][0]["conformers"][-1]["irc"]["missing_roles"] == ["reactant"]
+        paths["reactant"] = endpoint
+
+        damaged = project / paths["reverse"]["path"]
+        original = damaged.read_text()
+        damaged.write_text(original.rsplit("\n", 2)[0] + "\n")
+        partial = call(analyze, 9)["result"]
+        isotope["arguments"]["molecular"] = partial
+        failed = call(isotope, 10)
+        assert failed["status"] == "partial"
+        assert failed["comparisons"][0]["reason"] == "complete_isotope_case_required"
+        assert failed["comparisons"][1] == corrected["comparisons"][1]
+        damaged.write_text(original)
+        rebuilt = call(analyze, 11)["result"]
+        assert rebuilt["analysis_id"] == panel["analysis_id"]
+        assert rebuilt["reused_sources"] == rebuilt["parsed_sources"]
+        isotope["arguments"]["molecular"] = rebuilt
+        assert call(isotope, 12) == corrected
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

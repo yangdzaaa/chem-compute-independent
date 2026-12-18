@@ -8,6 +8,7 @@ from pathlib import Path
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 
 HARTREE_TO_KJMOL = 2625.49962
+ISOTOPE_CASE_ERRORS = (ValueError, KeyError, TypeError, IndexError, ArithmeticError)
 
 
 def tools() -> list[ToolSpec]:
@@ -32,8 +33,8 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "reaction_profile_isotope_rates",
-            "Compare classical forward and reverse Eyring rates from selected isotope cases "
-            "of one complete reaction_free_energies batch.",
+            "Compare forward and reverse Eyring rates from matching isotope cases of a "
+            "reaction_free_energies batch, optionally with ensemble-weighted Wigner correction.",
             object_schema({
                 "molecular": {"type": "object", "description": "The molecular.cycles.v1 report."},
                 "rate_model": {
@@ -138,7 +139,7 @@ def reaction_profile_from_gaussian_gates(arguments: JsonDict) -> JsonDict:
 
 def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
     from chem_compute_campaign.molecular_kinetics import molecular_transient
-    from scipy.constants import Boltzmann, Planck, c, elementary_charge
+    from scipy.constants import Boltzmann, elementary_charge
 
     rate_model = arguments.get("rate_model", "classical_eyring")
     if rate_model not in {"classical_eyring", "wigner"}:
@@ -162,34 +163,34 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
     if len(runs) != len(report["runs"]):
         raise ValueError("duplicate_molecular_case")
     calculated = {}
+    rejected = {}
 
     def evaluate(case):
+        if case in rejected:
+            raise ValueError(rejected[case])
         if case not in calculated:
-            run = runs[case]
-            if run["status"] != "complete":
-                raise ValueError("complete_isotope_case_required")
-            graphs, masses = _isotope_case_evidence(run)
-            sides = dict.fromkeys(
-                species for row in run["reactions"] if row.get("ts")
-                for side in ("reactants", "products") for species in row[side]
-            )
-            initial = dict.fromkeys(sides, 0)
-            initial[next(iter(sides))] = 1
-            result = molecular_transient({
-                "molecular": report, "case_id": case, "initial": initial, "time_s": 1e-12,
-            })
-            rates = result["rates"]
-            if rate_model == "wigner":
-                rates = _apply_wigner_correction(
-                    run,
-                    rates,
-                    temperature_k=run["conditions"]["temperature_k"],
-                    max_frequency_cm1=max_frequency,
-                    max_dimensionless_frequency=max_dimensionless,
-                    planck=Planck,
-                    speed_of_light=c,
-                    boltzmann=Boltzmann,
+            try:
+                run = runs[case]
+                if run["status"] != "complete":
+                    raise ValueError("complete_isotope_case_required")
+                graphs, masses = _isotope_case_evidence(run)
+                sides = dict.fromkeys(
+                    species for row in run["reactions"] if row.get("ts")
+                    for side in ("reactants", "products") for species in row[side]
                 )
+                if not sides:
+                    raise ValueError("isotope_rate_channels_required")
+                initial = dict.fromkeys(sides, 0)
+                initial[next(iter(sides))] = 1
+                result = molecular_transient({
+                    "molecular": report, "case_id": case, "initial": initial, "time_s": 1e-12,
+                })
+                rates = result["rates"]
+                if rate_model == "wigner":
+                    rates = _apply_wigner_correction(run, rates, max_frequency, max_dimensionless)
+            except ISOTOPE_CASE_ERRORS as exc:
+                rejected[case] = str(exc)
+                raise
             calculated[case] = (graphs, masses, rates)
         return calculated[case]
 
@@ -202,48 +203,62 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
             a, b = runs[first], runs[second]
             if a["engine"] != b["engine"] or a["conditions"] != b["conditions"]:
                 raise ValueError("isotope_cases_require_same_engine_and_conditions")
-            graphs_a, masses_a, rates_a = evaluate(first)
-            graphs_b, masses_b, rates_b = evaluate(second)
+            (graphs_a, models_a), masses_a, rates_a = evaluate(first)
+            (graphs_b, models_b), masses_b, rates_b = evaluate(second)
             if graphs_a != graphs_b:
                 raise ValueError("isotope_cases_require_same_mapped_reaction")
-            if masses_a.keys() != masses_b.keys() or masses_a == masses_b:
+            if models_a != models_b:
+                raise ValueError("isotope_cases_require_same_conformer_states_and_energy_models")
+            if masses_a.keys() != masses_b.keys() or all(
+                [round(value) for value in masses_a[name]] == [round(value) for value in masses_b[name]]
+                for name in masses_a
+            ):
                 raise ValueError("distinct_isotope_inventories_required")
             kbt_ev = Boltzmann * a["conditions"]["temperature_k"] / elementary_charge
             contrasts = []
-            for left, right in zip(rates_a, rates_b, strict=True):
-                roles = ("reactant", "product", "ts")
-                if any(left[key] != right[key] for key in roles):
-                    raise ValueError("isotope_cases_require_same_rate_channels")
-                rate = {key: left[key] for key in roles}
+            roles = ("reactant", "product", "ts")
+            indexed_a = {tuple(rate[key] for key in roles): rate for rate in rates_a}
+            indexed_b = {tuple(rate[key] for key in roles): rate for rate in rates_b}
+            if indexed_a.keys() != indexed_b.keys():
+                raise ValueError("isotope_cases_require_same_rate_channels")
+            for channel, left in indexed_a.items():
+                right = indexed_b[channel]
+                rate = dict(zip(roles, channel, strict=True))
+                log_correction = 0.0
+                if rate_model == "wigner":
+                    log_correction = math.log(left["wigner_factor"] / right["wigner_factor"])
                 for side in ("forward", "reverse"):
                     key = side + "_barrier_ev"
-                    log_ratio = (right[key] - left[key]) / kbt_ev
-                    if rate_model == "wigner":
-                        log_ratio += math.log(left[side + "_wigner_factor"])
-                        log_ratio -= math.log(right[side + "_wigner_factor"])
+                    log_ratio = (right[key] - left[key]) / kbt_ev + log_correction
                     try:
                         ratio = math.exp(log_ratio) or None
                     except OverflowError:
                         ratio = None
                     rate[side] = {"numerator_s_inv": left[side + "_s_inv"],
                                   "denominator_s_inv": right[side + "_s_inv"],
+                                  "numerator_barrier_ev": left[key],
+                                  "denominator_barrier_ev": right[key],
                                   "log_rate_ratio": log_ratio, "rate_ratio": ratio}
                     if rate_model == "wigner":
-                        rate[side + "_wigner_factor"] = left[side + "_wigner_factor"]
+                        rate[side + "_wigner_factor"] = left["wigner_factor"]
                 if rate_model == "wigner":
+                    members_a, members_b = left["wigner_members"], right["wigner_members"]
                     rate["wigner"] = {
-                        "numerator_imaginary_cm1": left["wigner_imaginary_cm1"],
-                        "denominator_imaginary_cm1": right["wigner_imaginary_cm1"],
-                        "numerator_dimensionless_frequency": left["wigner_dimensionless_frequency"],
-                        "denominator_dimensionless_frequency": right["wigner_dimensionless_frequency"],
-                        "numerator_factor": left["forward_wigner_factor"],
-                        "denominator_factor": right["forward_wigner_factor"],
+                        "numerator_factor": left["wigner_factor"],
+                        "denominator_factor": right["wigner_factor"],
+                        "numerator_members": members_a,
+                        "denominator_members": members_b,
                     }
+                    if len(members_a) == len(members_b) == 1:
+                        for prefix, (member,) in (("numerator", members_a), ("denominator", members_b)):
+                            rate["wigner"][prefix + "_imaginary_cm1"] = member["imaginary_cm1"]
+                            rate["wigner"][prefix + "_dimensionless_frequency"] = member["dimensionless_frequency"]
                 contrasts.append(rate)
             row.update(status="compared", temperature_k=a["conditions"]["temperature_k"],
+                       conditions=a["conditions"],
                        numerator_isotope_masses_amu=masses_a, denominator_isotope_masses_amu=masses_b,
                        rates=contrasts)
-        except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, StopIteration) as exc:
+        except ISOTOPE_CASE_ERRORS as exc:
             row["reason"] = str(exc)
     successes = sum(row["status"] == "compared" for row in rows)
     payload = {
@@ -256,78 +271,121 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
             wigner_boundary={
                 "max_imaginary_cm1": max_frequency,
                 "max_dimensionless_frequency": max_dimensionless,
-                "formula": "1 + (h*c*abs(nu_imag)/(k*T))^2/24",
+                "formula": "1 + (h*c*100*abs(nu_imag_cm1)/(k*T))^2/24",
             },
         )
     return boundary(payload, status="ok" if successes == len(rows) else "partial" if successes else "BLOCK",
         side_effect_level="P0_readonly")
 
 
-def _apply_wigner_correction(
-    run,
-    rates,
-    *,
-    temperature_k,
-    max_frequency_cm1,
-    max_dimensionless_frequency,
-    planck,
-    speed_of_light,
-    boltzmann,
-):
+def _apply_wigner_correction(run, rates, max_frequency_cm1, max_dimensionless_frequency):
+    from scipy.constants import Boltzmann, Planck, c, physical_constants
+    from scipy.special import softmax
+
+    kt = Boltzmann * run["conditions"]["temperature_k"]
+    rt = kt / physical_constants["Hartree energy"][0]
+    by_species = {}
+    for row in run["conformers"]:
+        by_species.setdefault(row["species"], []).append(row)
     corrected = []
     for rate in rates:
-        candidates = [row for row in run["conformers"] if row["species"] == rate["ts"]]
-        if len(candidates) != 1:
-            raise ValueError("wigner_requires_one_ts_conformer")
-        frequencies = candidates[0].get("imaginary_cm1")
-        if not isinstance(frequencies, list) or len(frequencies) != 1:
-            raise ValueError("wigner_requires_one_imaginary_frequency")
-        frequency = frequencies[0]
-        if (
-            type(frequency) not in (int, float)
-            or not math.isfinite(frequency)
-            or frequency >= 0
-        ):
-            raise ValueError("wigner_requires_negative_imaginary_frequency")
-        frequency = abs(frequency)
-        if frequency > max_frequency_cm1:
-            raise ValueError("wigner_imaginary_frequency_outside_low_order_boundary")
-        dimensionless = planck * speed_of_light * 100 * frequency / (boltzmann * temperature_k)
-        if dimensionless > max_dimensionless_frequency:
-            raise ValueError("wigner_dimensionless_frequency_outside_low_order_boundary")
-        factor = 1 + dimensionless**2 / 24
-        item = dict(rate)
+        candidates = by_species[rate["ts"]]
+        origin = min(row["g_hartree"] for row in candidates)
+        weights = softmax([
+            math.log(row["degeneracy"]) - (row["g_hartree"] - origin) / rt for row in candidates
+        ])
+        members = []
+        used_paths = set()
+        for row, weight in zip(candidates, weights, strict=True):
+            frequency, index = _wigner_mode(row)
+            if len(candidates) > 1:
+                records = row["irc"]["records"]
+                directions = (records["forward"], records["reverse"])
+                paths = {
+                    (record["sha256"], record["segment"]["segment_index"], record.get("path_direction"))
+                    for record in directions
+                }
+                if len(paths) != 2 or used_paths.intersection(paths):
+                    raise ValueError("wigner_requires_independent_irc_for_each_ts_conformer")
+                used_paths.update(paths)
+            if frequency > max_frequency_cm1:
+                raise ValueError("wigner_imaginary_frequency_outside_low_order_boundary")
+            dimensionless = Planck * c * 100 * frequency / kt
+            if dimensionless > max_dimensionless_frequency:
+                raise ValueError("wigner_dimensionless_frequency_outside_low_order_boundary")
+            members.append({
+                "sha256": row["sha256"], "segment_index": row["segment_index"],
+                "mode_index": index, "imaginary_cm1": frequency, "dimensionless_frequency": dimensionless,
+                "weight": float(weight), "factor": 1 + dimensionless**2 / 24,
+            })
+        # A shared factor for both directions preserves the channel's equilibrium constant.
+        factor = math.fsum(member["weight"] * member["factor"] for member in members)
+        item = dict(rate, wigner_members=members, wigner_factor=factor)
         for side in ("forward", "reverse"):
             item[side + "_s_inv"] *= factor
-            item[side + "_wigner_factor"] = factor
-        item["wigner_imaginary_cm1"] = frequency
-        item["wigner_dimensionless_frequency"] = dimensionless
         corrected.append(item)
     return corrected
+
+
+def _wigner_mode(row):
+    frequencies = row.get("frequencies_cm1")
+    if not isinstance(frequencies, list) or not frequencies or any(
+        type(value) not in (int, float) or not math.isfinite(value) or value == 0
+        for value in frequencies
+    ):
+        raise ValueError("wigner_requires_complete_ts_frequencies")
+    negative = [(index, value) for index, value in enumerate(frequencies) if value < 0]
+    if len(negative) != 1:
+        raise ValueError("wigner_requires_one_imaginary_frequency")
+    index, frequency = negative[0]
+    alignment = row.get("irc_mode_alignment")
+    if (
+        len(frequencies) != row.get("expected_mode_count")
+        or row.get("imaginary_cm1") != [frequency]
+        or row.get("imaginary_modes") != [{"mode_index": index, "frequency_cm1": frequency}]
+        or (
+            alignment is not None
+            and (not isinstance(alignment, dict) or alignment.get("frequency_cm1") != frequency)
+        )
+    ):
+        raise ValueError("wigner_ts_frequency_evidence_mismatch")
+    return abs(frequency), index
 
 
 def _isotope_case_evidence(run):
     masses = {}
     graphs = {}
-    degeneracies = {}
+    models = {}
     for row in run["conformers"]:
         name = row["species"]
         values = row.get("isotope_masses_amu")
-        if values is None:
+        if not values or any(not math.isfinite(value) or value <= 0 for value in values):
             raise ValueError("isotope_comparison_requires_printed_mapped_masses")
-        if masses.setdefault(name, values) != values:
+        if any(
+            not math.isclose(left, right, rel_tol=0, abs_tol=0.01)
+            for left, right in zip(masses.setdefault(name, values), values, strict=True)
+        ):
             raise ValueError("mixed_isotopes_in_case_ensemble")
-        degeneracies.setdefault(name, []).append(row["degeneracy"])
+        # Match state and degeneracy per mapped path, retaining repeated pathways.
+        key = (tuple(row["state"]), row["degeneracy"])
         if irc := row.get("irc"):
             endpoints = [
                 (tuple(map(tuple, record["bonds"])), record.get("stereo_sign"))
                 for record in (irc["records"]["reactant"], irc["records"]["product"])
             ]
-            key = (tuple(irc["atomnos"]), tuple(row["state"]), tuple(endpoints))
-            graphs.setdefault(name, set()).add(key)
+            key += (tuple(irc["atomnos"]), tuple(endpoints))
+            graphs.setdefault(name, Counter())[key] += 1
+        rotor = row.get("integrated_rotor") or row.get("external_rotor") or {}
+        model = (
+            row.get("energy_scope", "molecular"), row.get("layer_model"),
+            "single_point" in row, "fragments" in row, bool(row.get("quasi_rrho_printed")),
+            rotor.get("model", "external") if rotor else None, rotor.get("method"),
+            rotor.get("mode_index"), rotor.get("symmetry_number"),
+        )
+        models.setdefault(name, Counter())[key + model] += 1
     if not graphs:
         raise ValueError("matched_bidirectional_irc_required")
-    return (graphs, {key: sorted(values) for key, values in degeneracies.items()}), masses
+    return (graphs, models), masses
 
 
 def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
