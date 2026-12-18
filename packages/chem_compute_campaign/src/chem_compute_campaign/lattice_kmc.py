@@ -121,6 +121,7 @@ class ReplicaCheckpoint(Input):
     inventory: dict[str, float] = Field(default_factory=dict)
     inventory_time_s: Seconds = 0.0
     inventory_feed: dict[str, Seconds] = Field(default_factory=dict)
+    inventory_cumulative_exchange: dict[str, int] = Field(default_factory=dict)
     inventory_events: list[dict] = Field(default_factory=list, max_length=TRACE_LIMIT)
 
 
@@ -306,6 +307,7 @@ def _initial_record(seed, initial, compiled, layout, sampling, tracked):
         rng_state=format(bits["state"], "032x"),
         rng_increment=format(bits["inc"], "032x"),
         inventory={},
+        inventory_cumulative_exchange={},
     )
 
 
@@ -359,6 +361,13 @@ def _load_checkpoint(
             )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
+        if model.inventory and record.inventory and not record.inventory_cumulative_exchange:
+            record.inventory_cumulative_exchange = {
+                name: record.inventory[name]
+                - model.inventory[name].initial_amount
+                - record.inventory_feed.get(name, 0.0)
+                for name in model.inventory
+            }
         anchor = _anchor(boundaries, record.time_s, record.last_event_time_s)
         _check_inventory_checkpoint(record, model, compiled, anchor)
         _check_checkpoint_history(record, model, initial, compiled, sampling, groups, anchor)
@@ -386,6 +395,7 @@ def _checkpoint_payload(checkpoint):
             record.pop("diagnostics")
         if checkpoint.contract_version == CHECKPOINT_VERSION:
             record.pop("inventory_event_count", None)
+            record.pop("inventory_cumulative_exchange", None)
             if not record["inventory_feed"]:
                 record.pop("inventory_feed")
     return payload
@@ -467,6 +477,7 @@ def _check_inventory_checkpoint(record, model, compiled, anchor):
     if (
         record.inventory.keys() != model.inventory.keys()
         or record.inventory_feed.keys() != model.inventory.keys()
+        or record.inventory_cumulative_exchange.keys() != model.inventory.keys()
         or record.inventory_time_s != anchor
         or record.inventory_event_count > record.event_count
         or len(record.inventory_events) != min(record.inventory_event_count, TRACE_LIMIT)
@@ -482,7 +493,14 @@ def _check_inventory_checkpoint(record, model, compiled, anchor):
         ):
             raise ValueError("invalid_lattice_checkpoint_inventory_event")
         last = time
-    _inventory_balance(record, model, compiled, record.inventory, record.inventory_feed)
+    balance = _inventory_balance(
+        record, model, compiled, record.inventory, record.inventory_feed
+    )
+    if any(
+        record.inventory_cumulative_exchange[name] != row["net_event_change"]
+        for name, row in balance.items()
+    ):
+        raise ValueError("invalid_lattice_checkpoint_inventory_cumulative_exchange")
 
 
 def _inventory_balance(record, model, compiled, amounts, supplied):
@@ -523,6 +541,9 @@ def _inventory_event(
             raise ValueError(f"lattice_inventory_event_outside_bounds:{name}")
         after[name] = max(0., amount) if cap is None else min(cap, max(0., amount))
     if channel.changes and index < TRACE_LIMIT:
+        next_cumulative = record.inventory_cumulative_exchange.copy()
+        for name, delta in channel.changes.items():
+            next_cumulative[name] += delta
         available = [
             {
                 "rule_id": model.rules[column // 2].id,
@@ -540,12 +561,15 @@ def _inventory_event(
             "before": before,
             "after": after,
             "net_exchange": channel.changes.copy(),
+            "cumulative_exchange": next_cumulative,
             "rate_per_assignment_s_inv": (
                 coefficient * phase.factor(direction, elapsed)
             ),
             "available_events": available,
         })
     if channel.changes:
+        for name, delta in channel.changes.items():
+            record.inventory_cumulative_exchange[name] += delta
         record.inventory_event_count += 1
     account_feed(before, time)
     record.inventory.update(after)
@@ -572,6 +596,14 @@ def _advance(
         if not record.inventory:
             record.inventory = {name: spec.initial_amount for name, spec in model.inventory.items()}
             record.inventory_feed = dict.fromkeys(model.inventory, 0.)
+            record.inventory_cumulative_exchange = dict.fromkeys(model.inventory, 0)
+        elif not record.inventory_cumulative_exchange:
+            record.inventory_cumulative_exchange = {
+                name: record.inventory[name]
+                - model.inventory[name].initial_amount
+                - record.inventory_feed.get(name, 0.0)
+                for name in model.inventory
+            }
         reservoirs = Reservoirs(model.inventory, record.inventory, compiled)
     phase = reservoirs.phase(anchor, trees) if reservoirs else None
     start_total = phase.total(record.time_s - anchor) if phase else propensities.total
@@ -728,6 +760,7 @@ def _advance(
         inventory_metadata = {
             "inventory": amounts,
             "inventory_balance": _inventory_balance(record, model, compiled, amounts, feed),
+            "inventory_cumulative_exchange": record.inventory_cumulative_exchange.copy(),
             "inventory_event_count": record.inventory_event_count,
             "inventory_trace_count": len(record.inventory_events),
             "inventory_trace_truncated": record.inventory_event_count > len(record.inventory_events),
@@ -1168,6 +1201,7 @@ def _run_single(
             "total_events": record.inventory_event_count,
             "retained_events": len(record.inventory_events),
             "trace_truncated": record.inventory_event_count > len(record.inventory_events),
+            "cumulative_exchange": record.inventory_cumulative_exchange.copy(),
         }
     if controls.inventory_audit:
         from .bridge_inventory import audit_inventory_trace
