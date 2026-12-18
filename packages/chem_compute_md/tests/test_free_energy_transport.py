@@ -20,6 +20,9 @@ def test_alchemical_estimators_have_crosschecks_and_reject_bad_overlap():
     )
     assert result["delta_kj_mol"] == pytest.approx(1)
     assert result["fep_crosscheck_kj_mol"]["forward"] == pytest.approx(1)
+    assert result["hysteresis_kj_mol"] == pytest.approx(0)
+    assert result["cycle_closure_kj_mol"] == pytest.approx(0)
+    assert result["cycle_closure_diagnostic"]["status"] == "descriptive"
     assert result["uncertainty"]["ci95_kj_mol"] == pytest.approx([1, 1])
     ti = estimate(
         dict(
@@ -74,6 +77,10 @@ def test_forward_reference_and_unequal_sample_counts():
     assert observed["delta_kj_mol"] == pytest.approx(expected)
     assert observed["bar_overlap"]["two_state_overlap"] == pytest.approx(
         bar_overlap(forward / rt, reverse / rt)
+    )
+    assert observed["cycle_closure_kj_mol"] == pytest.approx(
+        observed["fep_crosscheck_kj_mol"]["forward"]
+        - observed["fep_crosscheck_kj_mol"]["reverse"]
     )
     weights = np.exp(-forward / rt)
     normalized = weights / weights.sum()
@@ -605,51 +612,65 @@ def test_openmm_lambda_sampling_feeds_ti_bar_and_mbar_over_mcp(tmp_path):
     force.addEnergyParameterDerivative("lambda")
     force.addBond([0], [])
     system.addForce(force)
-    integrator = openmm.LangevinMiddleIntegrator(
-        temperature * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds
-    )
-    integrator.setRandomNumberSeed(2027)
-    simulation = app.Simulation(
-        topology, system, integrator, openmm.Platform.getPlatformByName("Reference")
-    )
-    reduced_by_window = []
-    derivative_by_window = []
-    time_by_window = []
+    reduced_replicas_by_window = []
+    derivative_replicas_by_window = []
+    time_replicas_by_window = []
     for state_lambda in lambdas:
-        simulation.context.setParameter("lambda", state_lambda)
-        simulation.context.setPositions([[state_lambda, 0, 0]] * unit.nanometer)
-        simulation.context.setVelocitiesToTemperature(
-            temperature * unit.kelvin, 100 + int(state_lambda * 10)
-        )
-        simulation.step(200)
-        positions = []
-        derivatives = []
-        times = []
-        for frame in range(120):
-            simulation.step(2)
-            state = simulation.context.getState(positions=True, parameterDerivatives=True)
-            x = float(state.getPositions(asNumpy=True)[0, 0] / unit.nanometer)
-            positions.append(x)
-            derivative = state.getEnergyParameterDerivatives()["lambda"]
-            assert derivative == pytest.approx(-force_constant * (x - state_lambda) + 2 + state_lambda)
-            derivatives.append(derivative)
-            times.append(frame * 0.004)
-        energies = []
-        for target_lambda in lambdas:
-            simulation.context.setParameter("lambda", target_lambda)
-            target_energies = []
-            for x in positions:
-                simulation.context.setPositions([[x, 0, 0]] * unit.nanometer)
-                target_energies.append(
-                    float(
-                        simulation.context.getState(getEnergy=True).getPotentialEnergy()
-                        / unit.kilojoule_per_mole
-                    )
+        replica_reduced, replica_derivatives, replica_times = [], [], []
+        for seed in (2027, 2028):
+            integrator = openmm.LangevinMiddleIntegrator(
+                temperature * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds
+            )
+            integrator.setRandomNumberSeed(seed)
+            simulation = app.Simulation(
+                topology, system, integrator, openmm.Platform.getPlatformByName("Reference")
+            )
+            simulation.context.setParameter("lambda", state_lambda)
+            simulation.context.setPositions([[state_lambda, 0, 0]] * unit.nanometer)
+            simulation.context.setVelocitiesToTemperature(
+                temperature * unit.kelvin, seed + int(state_lambda * 100)
+            )
+            simulation.step(200)
+            positions = []
+            derivatives = []
+            times = []
+            for frame in range(120):
+                simulation.step(2)
+                state = simulation.context.getState(positions=True, parameterDerivatives=True)
+                x = float(state.getPositions(asNumpy=True)[0, 0] / unit.nanometer)
+                positions.append(x)
+                derivative = state.getEnergyParameterDerivatives()["lambda"]
+                assert derivative == pytest.approx(
+                    -force_constant * (x - state_lambda) + 2 + state_lambda
                 )
-            energies.append(target_energies)
-        reduced_by_window.append(np.asarray(energies) / (0.00831446261815324 * temperature))
-        derivative_by_window.append(derivatives)
-        time_by_window.append(times)
+                derivatives.append(derivative)
+                times.append(frame * 0.004)
+            energies = []
+            for target_lambda in lambdas:
+                simulation.context.setParameter("lambda", target_lambda)
+                target_energies = []
+                for x in positions:
+                    simulation.context.setPositions([[x, 0, 0]] * unit.nanometer)
+                    target_energies.append(
+                        float(
+                            simulation.context.getState(getEnergy=True).getPotentialEnergy()
+                            / unit.kilojoule_per_mole
+                        )
+                    )
+                energies.append(target_energies)
+            replica_reduced.append(
+                np.asarray(energies) / (0.00831446261815324 * temperature)
+            )
+            replica_derivatives.append(derivatives)
+            replica_times.append(times)
+        reduced_replicas_by_window.append(replica_reduced)
+        derivative_replicas_by_window.append(replica_derivatives)
+        time_replicas_by_window.append(replica_times)
+    reduced_by_window = [
+        np.concatenate(replicas, axis=1) for replicas in reduced_replicas_by_window
+    ]
+    derivative_by_window = [replicas[0] for replicas in derivative_replicas_by_window]
+    time_by_window = [replicas[0] for replicas in time_replicas_by_window]
     reduced = np.concatenate(reduced_by_window, axis=1)
     counts = [values.shape[1] for values in reduced_by_window]
     rt = 0.00831446261815324 * temperature
@@ -703,6 +724,10 @@ def test_openmm_lambda_sampling_feeds_ti_bar_and_mbar_over_mcp(tmp_path):
     np.testing.assert_allclose(
         mbar["free_energy_differences_kj_mol"], exact[None, :] - exact[:, None], atol=0.03
     )
+    assert bar["cycle_closure_kj_mol"] == pytest.approx(
+        bar["fep_crosscheck_kj_mol"]["forward"] - bar["fep_crosscheck_kj_mol"]["reverse"]
+    )
+    assert bar["cycle_closure_diagnostic"]["requires_equilibrated_bidirectional_samples"]
     assert bar["delta_kj_mol"] == pytest.approx(exact[1] - exact[0], abs=0.03)
     assert ti["delta_kj_mol"] == pytest.approx(exact[-1] - exact[0], abs=0.03)
 
@@ -897,8 +922,21 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
                 "md_analysis_free_energy",
                 skill_example(skill, "md_analysis_free_energy", case="bar_bidirectional"),
             )
+            unequal_directions = await call(
+                "md_analysis_free_energy",
+                dict(
+                    method="fep_forward",
+                    temperature_k=300,
+                    forward_delta_u_kj_mol=[1.0] * 16,
+                    reverse_delta_u_kj_mol=[-2.0] * 16,
+                ),
+            )
             assert free["delta_kj_mol"] == pytest.approx(1)
             assert free["bar_overlap"]["two_state_overlap"] == pytest.approx(1)
+            assert free["cycle_closure_kj_mol"] == pytest.approx(0)
+            assert free["cycle_closure_diagnostic"]["status"] == "descriptive"
+            assert unequal_directions["cycle_closure_kj_mol"] == pytest.approx(-1)
+            assert unequal_directions["uncertainty"]["ci95_kj_mol"] is None
             assert free["work_weight_diagnostics"]["forward"][
                 "weight_effective_sample_count"
             ] == pytest.approx(16)

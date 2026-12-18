@@ -623,7 +623,21 @@ def estimate(spec):
         if work is not None
     }
     if reverse is not None and forward is not None:
-        crosscheck = dict(forward=_fep_forward(forward, beta), reverse=_fep_reverse(reverse, beta))
+        forward_fep = _fep_forward(forward, beta)
+        reverse_fep = _fep_reverse(reverse, beta)
+        crosscheck = dict(forward=forward_fep, reverse=reverse_fep)
+        cycle_closure = float(forward_fep - reverse_fep)
+        result["hysteresis_kj_mol"] = cycle_closure
+        result["cycle_closure_kj_mol"] = cycle_closure
+        result["cycle_closure_diagnostic"] = dict(
+            status="descriptive",
+            value_kj_mol=cycle_closure,
+            interpretation=(
+                "The forward A->B and reverse B->A estimates do not close by this residual. "
+                "It is a sampling-consistency diagnostic, not an uncertainty interval."
+            ),
+            requires_equilibrated_bidirectional_samples=True,
+        )
         if method == "bar":
             crosscheck["bar"] = delta
         else:
