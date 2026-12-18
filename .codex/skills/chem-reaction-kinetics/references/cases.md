@@ -338,12 +338,14 @@ MKM 的初始活度乘以每位点容量和模拟位点数得到粒子数。初�
 
 ## bridge:multi-component-finite-film · 双储库和非等价位点有限膜
 
-`chem_compute_campaign_plan_followups` 的 `open` 预测可交给 `finite_film`。旧请求继续使用
-`reservoir`、`adsorption_step` 和 `site_count`。需要多个组分时增加 `components`，每项声明
+`chem_compute_campaign_plan_followups` 的 `open` 预测可交给 `finite_film`。单组分请求使用
+`reservoir`、`adsorption_step` 和 `site_count`。多组分请求使用 `components`，每项声明
 `reservoir`、`adsorption_step`、`site_type` 和该类型的 `site_count`，顶层 `site_count` 必须等于各项之和。
 每个组分的速率必须来自同一 `solution-1M`、同一温度和无覆盖度势垒的开放网络。桥接层把每个储库
 映射为原生 `lattice_kmc` 的独立 `inventory`，逐事件保留 `before`、`after`、规则和方向，按站点类型
-返回覆盖度与终态库存。`exchange_model="immigration_death"` 时，每个储库单独生成补给/流出通道，
+返回终态占据数和库存。各类型的格点数与 MKM 池容量必须成同一比例。该比例给出每模拟晶胞的
+MKM 参考位点数，乘以每参考位点、每单位活度的粒子数得到该组分的 `amount_per_activity`。
+`exchange_model="immigration_death"` 时，各储库独立处理补给与流出，
 仍受原生库存事件预算和截断诊断约束。
 
 该路径只适用于显式声明的表面池、每个组分一个单位计量吸附步以及零活度产物汇。不同温度、标准态、重复
@@ -358,3 +360,33 @@ MKM 的初始活度乘以每位点容量和模拟位点数得到粒子数。初�
 示例中的上游快照必须已经包含 `film_boundary`、两个独立站点池和同温度的 `ads-C`、`ads-N`。
 源 MCP 先以 `detail="full"` 保存该条件，再提交这个投影。跨进程恢复沿用返回的 `checkpoint`，
 不重写 `solver_input_sha256` 或组件身份。
+
+### 分段补给与跨进程续算
+
+在 `exchange_model="immigration_death"` 的有限膜请求中，`refill_protocols` 按储库声明分段恒定的
+连续补给。各阶段给绝对结束时间（秒）和补给量（每模拟晶胞每秒的粒子当量），末段结束时间须等于 MKM
+预测时长。指定组分使用确定性的连续补给代替恒定泊松流入，库存可包含小数。当库存达到一个粒子当量时，
+消耗事件才可发生。吸附每次消耗一个粒子，脱附每次归还一个粒子。流出使用上游固定交换系数和当前库存
+计算倾向。分段流出系数和随机分段流入需要相应求解器能力。积分倾向可在阶段内部随库存连续变化。
+[Anderson 2007](https://arxiv.org/abs/0708.0370)
+
+```json mcp=chem_compute_campaign_plan_followups case=finite-film-scheduled-refill
+{"task":{"task_family":"bridge_batch","project_id":"fixture","source_ref":"finite-film","batch_ref":"scheduled-film","changes_only":true,"since_token":"replace-with-MKM-snapshot","snapshot_page":{"inspect":{"task_id":"mean","finite_film":{"components":[{"reservoir":"CO","adsorption_step":"tsC","site_type":"M","site_count":1},{"reservoir":"NH3","adsorption_step":"tsN","site_type":"bridge","site_count":1}],"product_steps":["COout","NH3out"],"site_count":2,"seeds":[2,7,11,19],"trace_seeds":[2],"max_omitted_exchange_probability":0.001,"site_equivalence_ref":"controlled typed site populations","exchange_model":"immigration_death","refill_protocols":{"CO":{"source_ref":"controlled CO pump","stages":[{"end_time_s":1.25,"refill_rate_per_s":0.0},{"end_time_s":4.0,"refill_rate_per_s":1.5}]},"NH3":{"source_ref":"controlled NH3 pump","stages":[{"end_time_s":2.0,"refill_rate_per_s":1.0},{"end_time_s":4.0,"refill_rate_per_s":0.25}]}},"stop_time_s":1.25,"event_budget":256}}}}}
+```
+
+先保存 4 秒 MKM 预测。上游应有两个池及 `CO`、`NH3` 的 `film_boundary`，产物为零活度汇。
+`stop_time_s` 到点后返回检查点，保留规定的补给阶段。下一次在同一请求填入 `checkpoint` 并移除
+`stop_time_s` 即可续跑。换页或更新无关任务时，数据相同的 MKM 条件可复用检查点。条件、种子、阶段或
+所绑定证据改变后，使用新输入重新初始化。回执的 `integrated_feed_amount` 可与阶段时间积分独立对照，
+`cumulative_efflux_events`、产物清点和 `total_particle_residual` 可继续核对库存闭合。逐事件记录仅按
+`trace_seeds` 返回，截断时事件审计为 `unknown`，累计物料账仍可核对。
+使用旧版组分容量换算产生的多组分检查点时，从同一个已核对的 MKM 预测重新初始化。
+
+结果给出按总催化位点和秒归一化的窗口平均产物流量，附同种子产品计数的抽样协方差。不同前体的产物
+可比较窗口产率，条件竞争比例仅适用于共用前体的出口。泵的输入量须有来源。MD 分块协方差描述边界
+条件的不确定性。对于使用恒定体相活度的泊松补给，`bulk_feed_evidence` 用
+`k_ex * amount_per_activity` 将上游联合活度协方差转换为补给强度协方差，保留储库间的交叉项，
+单位为粒子数²/秒²。缺失联合估计时协方差为空。显式给定的泵流量需要其自身的测量误差，产品
+选择性附带的种子误差适用于给定补给和速率条件。
+对于无产物出口、定常交换的独立组分，`reversible_references` 给出泊松库存与二项覆盖度的稳态对照。
+关闭交换时给出指定预测终点的出生–死亡过程矩阵指数解。分段补给的储库需按其实际时间窗做独立对照。

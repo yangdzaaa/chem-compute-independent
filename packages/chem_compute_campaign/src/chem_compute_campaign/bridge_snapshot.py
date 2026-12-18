@@ -515,8 +515,15 @@ class Snapshot:
 
             if response["status"] != "ok":
                 raise ValueError("finite_film_requires_completed_MKM_prediction")
+            is_sweep = result.get("type") == "open_condition_sweep"
+            receipt = (
+                _digest(_encode(record["parents"], sort_keys=True)) if is_sweep else summary[key][1]
+            )
             reply["finite_film"] = solve_finite_film(
-                result, request["finite_film"], f"snapshot:{token}:{key}"
+                result,
+                request["finite_film"],
+                f"snapshot:{token}:{key}",
+                model_scope=f"{self.scope_digest}:{key}:{receipt}",
             )
             reply["solver_invocations"] = 1
         return reply
