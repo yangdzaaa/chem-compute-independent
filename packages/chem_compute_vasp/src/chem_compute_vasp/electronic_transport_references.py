@@ -13,13 +13,20 @@ from chem_compute_vasp.phonon_transport import read_thermal_conductivity
 def lattice_artifact(root, recipe, *, cache=None):
     """Use the phonon reader's native tensor convention and verify the source revision."""
     ref = recipe["source"]
-    path, stamp = verified_file(root, ref, 512_000_000, incremental=True)
+    path, stamp = verified_file(root, ref, 512_000_000, incremental=cache is not None)
+    stamps = [(path, stamp)]
     spec = {
         "kappa_file": str(path.relative_to(root)),
         "thermal_conductivity_unit": recipe["unit"],
     }
     if "solver" in recipe:
         spec["solver"] = recipe["solver"]
+    if cell := recipe.get("primitive_cell"):
+        cell_path, cell_stamp = verified_file(root, {
+            "path": cell["phono3py_yaml"], "source_sha256": cell["yaml_sha256"],
+        }, 1_000_000, incremental=cache is not None)
+        stamps.append((cell_path, cell_stamp))
+        spec["primitive_cell"] = {**cell, "phono3py_yaml": str(cell_path.relative_to(root))}
     digest = ref["source_sha256"].lower()
 
     def read():
@@ -33,11 +40,12 @@ def lattice_artifact(root, recipe, *, cache=None):
             "mesh": report["mesh"],
             "dataset": report["kappa_dataset"],
             "solver_evidence": report["solver_evidence"],
+            "primitive_volume_angstrom3": report.get("primitive_cell", {}).get("primitive_volume_angstrom3"),
         }, allow_nan=False)
 
-    key = ["transport_phono3py.v1", digest, recipe["unit"], recipe.get("solver")]
+    key = ["transport_phono3py.v2", digest, recipe["unit"], recipe.get("solver"), spec.get("primitive_cell")]
     raw = cache.get(key, read, count=False) if cache is not None else read()
-    unchanged([(path, stamp)])
+    unchanged(stamps)
     return json.loads(raw)
 
 
@@ -85,10 +93,12 @@ def lattice_series(options, artifact, direction, inactive):
     return (), (), "lattice_thermal_conductivity_unavailable"
 
 
-def bracket(axis, coordinate, *, interpolate):
+def bracket(axis, coordinate, *, interpolate, exact_atol=0.0):
     index = bisect_left(axis, coordinate)
-    if index < len(axis) and axis[index] == coordinate:
-        return index, index, 0.0
+    candidates = [j for j in (index - 1, index) if 0 <= j < len(axis) and abs(axis[j] - coordinate) <= exact_atol]
+    if candidates:
+        match = min(candidates, key=lambda j: abs(axis[j] - coordinate))
+        return match, match, 0.0
     if interpolate and 0 < index < len(axis):
         return index - 1, index, (coordinate - axis[index - 1]) / (axis[index] - axis[index - 1])
     return None
@@ -125,7 +135,7 @@ class CarrierReference:
 
     def at(self, mu, temperature):
         axis, series = self.series.get(temperature, ((), {}))
-        match = bracket(axis, mu, interpolate=self.interpolate)
+        match = bracket(axis, mu, interpolate=self.interpolate, exact_atol=1e-12)
         if match is None:
             return None, None, "unmatched"
         left, right, fraction = match

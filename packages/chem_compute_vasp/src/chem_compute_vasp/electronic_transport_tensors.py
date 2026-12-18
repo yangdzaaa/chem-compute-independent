@@ -93,7 +93,35 @@ def reciprocal_reduction(conductivity, seebeck, heat, temperature):
         return power, kappa, None
 
 
-def transport_page(tables, coordinates, inactive, options, *, artifact=None, artifact_issue=None):
+def _carrier_target_grid(coordinates, reference, interpolate):
+    native_grid = {}
+    for index, row in enumerate(coordinates):
+        native_grid.setdefault(row["temperature_k"], {})[row["chemical_potential_ev"]] = index
+    axes = {temperature: sorted(points) for temperature, points in native_grid.items()}
+    targets, matches = [], []
+    shift = reference.get("offset_to_wannier_ev", 0.0)
+    for target in reference["values"]:
+        temperature = target["temperature_k"]
+        mu = target["chemical_potential_ev"] + shift
+        axis = axes.get(temperature, ())
+        found = bracket(axis, mu, interpolate=interpolate, exact_atol=1e-12)
+        targets.append({
+            **target, "chemical_potential_ev": mu,
+            "transport_match_method": (
+                "temperature_unmatched" if not axis else "chemical_potential_unmatched" if found is None
+                else "exact" if found[0] == found[1] else "interpolated_mu"
+            ),
+        })
+        if found is None:
+            matches.append(None)
+        else:
+            left, right, fraction = found
+            points = native_grid[temperature]
+            matches.append((points[axis[left]], points[axis[right]], fraction))
+    return targets, matches
+
+
+def transport_page(tables, coordinates, inactive, options, *, artifact=None, artifact_issue=None, zt_issue=None):
     active = tuple(axis for axis in "xyz" if axis != inactive)
     vector = options.get("direction")
     direction = None
@@ -122,7 +150,17 @@ def transport_page(tables, coordinates, inactive, options, *, artifact=None, art
     )
     lattice_issue = artifact_issue or lattice_issue
     lattice_interpolate = options.get("lattice_temperature_interpolation") == "linear"
-    carrier = CarrierReference(options.get("carrier_reference"))
+    carrier_reference = options.get("carrier_reference")
+    carrier = CarrierReference(carrier_reference)
+    target_grid = options.get("coordinate_mode") == "carrier_targets"
+    if "transport_mu_interpolation" in options and not target_grid:
+        raise ValueError("transport_mu_interpolation_requires_carrier_targets")
+    matches = None
+    if target_grid:
+        empty_reference = {"values": []}
+        coordinates, matches = _carrier_target_grid(
+            coordinates, carrier_reference or empty_reference, options.get("transport_mu_interpolation") == "linear",
+        )
     sort_by = options.get("sort_by", "native")
     for window in (mu_window, temperature_window):
         if window is not None and (not np.isfinite(window).all() or window[0] > window[1]):
@@ -144,24 +182,43 @@ def transport_page(tables, coordinates, inactive, options, *, artifact=None, art
             temperature = coordinates[index]["temperature_k"]
             if sort_by == "temperature":
                 return temperature, mu
-            _, concentration, _ = carrier.at(mu, temperature)
+            concentration = coordinates[index].get("concentration_cm3")
+            if not target_grid:
+                _, concentration, _ = carrier.at(mu, temperature)
             return concentration is None, concentration or 0, temperature, mu
 
         indices = sorted(indices, key=sort_key)[offset:offset + limit]
-    tensors = {name: matrices(table, active, indices) for name, table in tables.items()} if indices else {}
+    read_indices = indices if matches is None else sorted({
+        endpoint for index in indices if matches[index] is not None for endpoint in matches[index][:2]
+    })
+    positions = {index: position for position, index in enumerate(read_indices)}
+    tensors = {name: matrices(table, active, read_indices) for name, table in tables.items()} if read_indices else {}
     rows = []
-    for position, index in enumerate(indices):
+    for index in indices:
         row = dict(coordinates[index])
         temperature = row["temperature_k"]
-        carrier_type, concentration, carrier_match = carrier.at(row["chemical_potential_ev"], temperature)
+        if target_grid:
+            carrier_type = row["carrier_type"]
+            concentration = row.pop("concentration_cm3")
+            carrier_match = "target"
+        else:
+            carrier_type, concentration, carrier_match = carrier.at(row["chemical_potential_ev"], temperature)
         row["carrier_type"] = carrier_type
         row["carrier_concentration_cm3"] = concentration
         row["carrier_reference_match"] = carrier_type is not None
         row["carrier_match_method"] = carrier_match
-        quantities = {name: values[position] for name, values in tensors.items()}
+        match = (index, index, 0) if matches is None else matches[index]
+        quantities = {}
+        if match is not None:
+            left, right, fraction = match
+            quantities = {
+                name: (1 - fraction) * values[positions[left]] + fraction * values[positions[right]]
+                for name, values in tensors.items()
+            }
         sigma = quantities.get("conductivity")
         seebeck = quantities.get("seebeck")
         heat = quantities.get("heat_current_coefficient")
+        native_kappa = quantities.get("open_circuit_kappa")
         power = kappa = None
         if sigma is None:
             status = "unavailable"
@@ -169,12 +226,22 @@ def transport_page(tables, coordinates, inactive, options, *, artifact=None, art
             status, _ = dissipation(sigma)
             status = status.item()
         row["conductivity_dissipation"] = status
-        if status != "positive_definite":
+        if match is None:
+            issue = "transport_" + row["transport_match_method"]
+        elif status != "positive_definite":
             issue = "conductivity_" + status
         elif seebeck is None:
             issue = "seebeck_unavailable"
         else:
             power, kappa, issue = reciprocal_reduction(sigma, seebeck, heat, temperature)
+            if native_kappa is not None and issue == "heat_current_coefficient_unavailable":
+                thermal_status, _ = dissipation(native_kappa)
+                issue = {
+                    "indefinite": "indefinite_open_circuit_thermal_dissipation",
+                    "negative_within_roundoff": "negative_thermal_dissipation_within_roundoff",
+                }.get(thermal_status.item())
+                if thermal_status != "indefinite":
+                    kappa = native_kappa
         row["reduction_issue"] = issue
         match = bracket(temperatures, temperature, interpolate=lattice_interpolate)
         lattice_value = None
@@ -205,8 +272,8 @@ def transport_page(tables, coordinates, inactive, options, *, artifact=None, art
                 row[name] = value if value is not None and np.isfinite(value) else None
             electronic_kappa, power_factor = row["open_circuit_kappa_w_m_k"], row["power_factor_w_m_k2"]
             if lattice_value is not None:
-                row["total_zt_reason"] = issue or "open_circuit_electronic_transport_unavailable"
-                if issue is None and electronic_kappa is not None and power_factor is not None:
+                row["total_zt_reason"] = issue or zt_issue or "open_circuit_electronic_transport_unavailable"
+                if issue is None and zt_issue is None and electronic_kappa is not None and power_factor is not None:
                     total = electronic_kappa + lattice_value
                     row["total_zt_reason"] = "invalid_total_thermal_conductivity"
                     if math.isfinite(total) and total > 0 and electronic_kappa >= 0 and power_factor >= 0:
@@ -224,7 +291,7 @@ def transport_page(tables, coordinates, inactive, options, *, artifact=None, art
         "next_offset": offset + len(rows) if rows and offset + len(rows) < matched_rows else None,
         "encoding": encoding,
         "total_zt": None,
-        "total_zt_reason": lattice_issue or "see_directional_rows",
+        "total_zt_reason": lattice_issue or zt_issue or "see_directional_rows",
         "rows_with_total_zt": sum(row["total_zt"] is not None for row in rows),
         "lattice_source_evidence": (
             {key: value for key, value in artifact.items() if key not in {"temperatures_k", "tensors_w_m_k"}}
@@ -237,6 +304,17 @@ def transport_page(tables, coordinates, inactive, options, *, artifact=None, art
         ),
         "reduction_issues": dict(Counter(row["reduction_issue"] for row in rows if row["reduction_issue"])),
     }
+    if target_grid:
+        result["coordinate_mode"] = "carrier_targets"
+        result["transport_mu_interpolation"] = options.get("transport_mu_interpolation", "exact")
+        if carrier_reference is None:
+            result["carrier_targets_issue"] = "carrier_reference_unavailable"
+    if carrier_reference is not None:
+        result["carrier_reference_evidence"] = {
+            key: carrier_reference[key] for key in
+            ("source", "source_sha256", "energy_reference", "offset_to_wannier_ev", "normalization")
+            if key in carrier_reference
+        }
     if direction is not None:
         cartesian = dict(zip(active, direction.tolist(), strict=True))
         result["cartesian_unit_direction"] = [cartesian.get(axis, 0) for axis in "xyz"]
@@ -250,6 +328,8 @@ def transport_page(tables, coordinates, inactive, options, *, artifact=None, art
             "carrier_concentration_cm3", "carrier_reference_match", "carrier_match_method",
             "total_zt_reason", "lattice_temperature_match",
         )
+        if target_grid:
+            columns += ("transport_match_method",)
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)

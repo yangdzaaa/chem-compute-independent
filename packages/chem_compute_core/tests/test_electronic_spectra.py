@@ -1548,6 +1548,38 @@ def test_bse_transitions_and_qp_blocks(tmp_path):
         invalid = dict(samples[0], direct_gap_ev=2.5, direct_gap_source="bands:direct-gap")
         args["analysis_batch"]["samples"] = [invalid]
         assert replay(32)["errors"][0]["reason"] == "bse_transition_above_direct_gap_required"
+        bound_args = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render",
+                                   case="bse_with_gw_direct_gap")
+        sample = bound_args["analysis_batch"]["samples"][0]
+        companion = sample["direct_gap_gw"]
+        flags = '<i name="ISPIN">1</i><i name="LSORBIT">F</i><i name="LNONCOLLINEAR">F</i>'
+        kpoints = '<kpoints><varray name="kpointlist"><v>0 0 0</v></varray></kpoints>'
+        revised_bse = bse.replace("</parameters>", flags + "</parameters>" + kpoints)
+        revised_gw = method + " ISPIN = 1; NKPTS = 1; LSORBIT = F; LNONCOLLINEAR = F\n" + qp
+
+        def bind(ref, content):
+            (tmp_path / ref["path"]).write_text(content)
+            ref["source_sha256"] = hashlib.sha256(content.encode()).hexdigest()
+
+        bind(sample, revised_bse)
+        bind(companion, revised_gw)
+        args["analysis_batch"] = bound_args["analysis_batch"]
+        record = replay(33)["records"][0]
+        assert record["direct_gap_evidence"]["direct_gap_ev"] == pytest.approx(3.7)
+        assert record["binding_energy_ev"] == pytest.approx(.7)
+        assert record["bright_binding_energy_ev"] == pytest.approx(.6)
+        assert record["binding_energy_status"] == "sampled_qp_gap_difference"
+        bind(companion, revised_gw.replace("1 : 0 0 0", "1 : .5 0 0"))
+        mismatch = replay(34)["records"][0]
+        assert mismatch["transitions"] == record["transitions"]
+        assert mismatch["binding_energy_ev"] is None
+        assert mismatch["issues"] == {"direct_gap_gw": "bse_gw_pair_kpoint_mismatch"}
+        companion["source_sha256"] = "0" * 64
+        corrupted = replay(35)["records"][0]
+        assert corrupted["issues"] == {"direct_gap_gw": "source_hash_mismatch"}
+        assert corrupted["lowest_bright_transition_ev"] == 3.1
+        bind(companion, revised_gw)
+        assert replay(36)["records"][0] == record
     finally:
         server.kill()
         server.wait()

@@ -326,7 +326,9 @@ def _direct_lbte(root, spec, harmonic_forces, transport_forces):
     return engine.thermal_conductivity.kappa[0]
 
 
-def _electronic_lattice_projection(process, evidence, lattice_reference, tensor, skill_example, call_mcp_tool):
+def _electronic_lattice_projection(process, evidence, lattice_reference, primitive, tensor, skill_example, call_mcp_tool):
+    from test_electronic_boltztrap2 import _write_result
+
     route = call_mcp_tool(process, "chem_compute_list_tools", {
         "server": "electronic-post", "tool": "sumo_band_dos_render", "detail": "full",
     })
@@ -377,6 +379,40 @@ Transport properties calculated.
     expected = direction @ rotation @ tensor @ rotation.T @ direction / (direction @ direction)
     assert row["lattice_thermal_conductivity_w_m_k"] == pytest.approx(expected)
     assert row["total_zt"] is not None
+    # Match two electronic readbacks to the same phono3py tensor.
+    boltztrap = _write_result(evidence / "model.btj") | {"kind": "boltztrap2", "relaxation_time_fs": 10}
+    analysis = boltztrap["transport_analysis"] = {
+        "direction": direction.tolist(),
+        "lattice_phono3py": {
+            **sample["transport_analysis"]["lattice_phono3py"],
+            "electronic_source_sha256": boltztrap["source_sha256"], "primitive_cell": primitive,
+        },
+    }
+    args["analysis_batch"]["samples"] = [sample, boltztrap]
+
+    def run():
+        return call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "electronic-post", "tool": "sumo_band_dos_render", "arguments": args,
+        })["result"]
+
+    comparison = run()
+    assert comparison["status"] == "ok", comparison
+    wannier, boltztrap_result = comparison["records"]
+    assert wannier == result["records"][0]
+    page = boltztrap_result["transport_analysis"]
+    assert page["lattice_source_evidence"]["volume_pairing"]["source"] == "electronic_output"
+    assert page["rows"][0]["lattice_thermal_conductivity_w_m_k"] == pytest.approx(expected)
+    assert page["rows"][0]["total_zt"] == pytest.approx(
+        300 * 1e-6 * (4 * 2 + 3 + 4) / (6 * expected + 4 * .5 + .6 + .7),
+    )
+    analysis["lattice_phono3py"].update(electronic_volume_angstrom3=63)
+    mismatched = run()
+    assert mismatched["status"] == "partial"
+    assert mismatched["records"][0] == wannier
+    incompatible = mismatched["records"][1]
+    assert incompatible["issues"]["lattice_phono3py"] == "lattice_pair_electronic_source_volume_mismatch"
+    assert incompatible["transport_analysis"]["rows"][0]["total_zt"] is None
+    assert incompatible["transport_analysis"]["rows"][0]["open_circuit_kappa_w_m_k"] is not None
 
 
 @pytest.mark.parametrize("method", ["harmonic", "rta", "lbte"])
@@ -506,7 +542,10 @@ def test_native_force_series_stdio(tmp_path, monkeypatch, method, record_propert
             assert paired[0]["transport"]["fixed_volume_comparison"]["spectral_difference_w_m_k"] == pytest.approx(0)
             lattice = paired[0]["transport"]["lattice_phono3py"]
             assert lattice == lbte["lattice_phono3py"]
-            _electronic_lattice_projection(process, evidence, lattice, tensors[0], skill_example, call_mcp_tool)
+            _electronic_lattice_projection(
+                process, evidence, lattice, lbte["readback_arguments"]["primitive_cell"], tensors[0],
+                skill_example, call_mcp_tool,
+            )
             join["sources"][1]["temperature_k"] = 450
             partial_join = run(qha)
             assert partial_join["status"] == "partial"
