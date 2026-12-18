@@ -118,7 +118,9 @@ def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
         assert withdrawn["metrics"]["accepted"]["roster_bounds"] == [-1, 0]
         assert withdrawn["arm_summary"]["B"]["dft_core_hours_bounds"] == [4, 4]
         assert withdrawn["dft_cost_sensitivity"]["usage"]["B"] == dict(
-            dft_core_hours_bounds=[5, 5], dft_core_hours_per_unique_valid=None
+            dft_core_hours_bounds=[5, 5],
+            dft_core_hours_per_unique_valid=None,
+            roster_dft_core_hours_per_valid_bounds=[5, 5],
         )
         review.pop("acceptance_withdrawn")
         review.pop("withdrawal_source_ref")
@@ -224,7 +226,8 @@ def test_paired_delivery_and_cross_batch_allocation_stdio(tmp_path):
         base = call(3)
         assert base["status"] == "ok", base
         paired = base["paired"]
-        b = paired["comparisons"][0]["arm_summary"]["B"]
+        comparison = paired["comparisons"][0]
+        b = comparison["arm_summary"]["B"]
         assert b["dft_core_hours_bounds"] == [2, 2]
         assert b["roster_dft_core_hours_per_valid_bounds"] == [2, 2]
         assert b["execution_wall_time"]["observed"] == dict(
@@ -233,6 +236,10 @@ def test_paired_delivery_and_cross_batch_allocation_stdio(tmp_path):
             cumulative_s=35,
         )
         assert b["delivery_wall_time"]["cohort_makespan_s_bounds"] == [60, 60]
+        differences = comparison["workflow_difference_bounds"]
+        assert differences["busy_union_s_bounds"] == [-5, -5]
+        assert differences["cohort_makespan_s_bounds"] == [-10, -10]
+        assert differences["allocation_modes"]["usage"]["dft_core_hours_bounds"] == [-1.75, -1.75]
         reuse = paired["allocation_reuse"][0]
         assert reuse["charged_fraction"] == 0.25
         for metric, original in (("dft_core_hours", 4), ("gpu_hours", 2)):
@@ -247,12 +254,24 @@ def test_paired_delivery_and_cross_batch_allocation_stdio(tmp_path):
         for key in ("accepted", "accepted_s", "execution_stopped_s"):
             retry.pop(key)
         retry.update(state="RUNNING", observed_s=48, dft_core_hours=0.5)
-        b = call(4)["paired"]["comparisons"][0]["arm_summary"]["B"]
+        inflight = call(4)["paired"]["comparisons"][0]
+        b = inflight["arm_summary"]["B"]
         assert b["execution_wall_time"]["busy_union_s_bounds"] == [23, None]
         assert b["dft_core_hours_bounds"] == [1.5, None]
         assert b["roster_unique_valid_bounds"] == [0, 1]
         assert b["roster_dft_core_hours_per_valid_bounds"] == [1.5, None]
         assert b["delivery_wall_time"]["cohort_makespan_s_bounds"] == [None, None]
+        assert inflight["workflow_difference_bounds"]["busy_union_s_bounds"] == [-17, None]
+        assert inflight["workflow_difference_bounds"]["allocation_modes"]["usage"][
+            "roster_dft_core_hours_per_valid_bounds"
+        ] == [-2.25, None]
+        observed = args["tasks"][1]
+        observed["observed_core_hours"] = observed.pop("dft_core_hours")
+        retry["observed_core_hours"] = retry.pop("dft_core_hours")
+        assert call(40)["paired"]["comparisons"][0]["arm_summary"]["B"][
+            "dft_core_hours_bounds"
+        ] == [1.5, None]
+        observed["dft_core_hours"] = observed.pop("observed_core_hours")
         args["tasks"][2] = completed
 
         alternative = args["tasks"][3]
@@ -269,6 +288,7 @@ def test_paired_delivery_and_cross_batch_allocation_stdio(tmp_path):
             mlip_cpu_hours=0.125,
             screening_source_ref="model-selection",
         )
+        screened.pop("hardware")
         args["tasks"][3] = screened
         c = call(41)["paired"]["comparisons"][1]["arm_summary"]["C"]
         assert c["screened_out"] == 1
@@ -511,6 +531,14 @@ def test_shared_dft_charge_can_reverse_trial_priority():
         [costs[mode][arm]["dft_core_hours_per_unique_valid"] for arm in "AB"]
         for mode in ("none", "equal", "usage")
     ] == [[4, 3], [5, 4], [4.5, 5]]
+    gains = comparison["workflow_difference_bounds"]["allocation_modes"]
+    assert [
+        gains[mode]["roster_dft_core_hours_per_valid_bounds"] for mode in ("none", "equal", "usage")
+    ] == [
+        [-1, -1],
+        [-1, -1],
+        [0.5, 0.5],
+    ]
     assert comparison["decision"] == "retain_direct_control"
     assert comparison["decision_reasons"] == ["cost_per_valid_result_not_lower"]
     plan["overhead_allocation"]["shared"]["usage"] = dict.fromkeys("ABC", 1e308)
@@ -700,6 +728,13 @@ def test_paired_ml_relabel_preserves_screen_uncertainty_stdio(tmp_path, monkeypa
         rebound = replay(after, 41, tasks=tasks)["paired"]["comparisons"][0]
         assert "screening_pool_limits_unresolved_or_exceeded" not in rebound["decision_reasons"]
         assert rebound["arm_summary"]["B"]["dft_core_hours_bounds"] == [9, 9]
+        assert rebound["metrics"]["top_k_recall"]["pairs"] == 1
+        assert rebound["decision"] == "prioritize_height_test"
+        # A signed pool cannot qualify a subgroup with missing coverage.
+        incomplete = [row for row in tasks if row["system_id"] != "A-2"]
+        scoped = replay(after, 42, tasks=incomplete)["paired"]["comparisons"][0]
+        assert "screening_pool_scope_unresolved" in scoped["decision_reasons"]
+        assert scoped["decision"] == "insufficient_evidence"
         assert all(row["decision"] == "insufficient_evidence" for row in final["comparisons"])
         assert final["causal_savings"] is None
 
