@@ -41,10 +41,12 @@ from chem_compute_ml.grouped_regression import (
 from chem_compute_ml.matrix_regression import DescriptorMatrix, convert, digest
 from chem_compute_ml.portable_boosting import FORMATS, booster_version, score_booster
 from chem_compute_ml.portable_forest import export, predict, versions
+from chem_compute_ml.regression_cache import RegressionCache
 from chem_compute_ml.split_calibration import components
 
 EXACT_SHAP_MAX_COLUMNS = 4
 _INTERVENTIONAL_RELATIVE_TOLERANCE = 1e-6
+_OBJECTIVE_PREDICTIONS = RegressionCache()
 
 
 @dataclass
@@ -55,12 +57,12 @@ class Evaluation:
 
 
 class CandidateExplanation(_Record):
-    candidates: list[Candidate] | None = Field(default=None, min_length=1, max_length=1000)
+    candidates: list[Candidate] | None = Field(default=None, min_length=1, max_length=10000)
     feature_matrices: list[DescriptorMatrix] | None = Field(
         default=None, min_length=1, max_length=8
     )
     datasets: list[dict] | None = Field(default=None, min_length=1, max_length=8)
-    contexts: dict[str, CandidateContext] = Field(default_factory=dict, max_length=1000)
+    contexts: dict[str, CandidateContext] = Field(default_factory=dict, max_length=10000)
     pairs: list[CandidatePair] = Field(default_factory=list, max_length=64)
     ratios: list[DescriptorRatio] = Field(default_factory=list, max_length=16)
     ranking: CandidateRanking | None = None
@@ -78,9 +80,13 @@ class CandidateExplanation(_Record):
             self.feature_matrices is None or len(self.datasets) != len(self.feature_matrices)
         ):
             raise ValueError("candidate_explanation_dataset_count_mismatch")
-        if (
-            self.feature_matrices
-            and sum(len(matrix.samples) for matrix in self.feature_matrices) > 1000
+        count = len(self.candidates) if self.candidates is not None else sum(
+            len(matrix.samples) for matrix in self.feature_matrices
+        )
+        if count > 10000:
+            raise ValueError("candidate_explanation_maximum_10000_rows")
+        if count > 1000 and (
+            not self.multi_model_ranking or len(self.multi_model_ranking.models) != 2 or self.ranking
         ):
             raise ValueError("candidate_explanation_maximum_1000_rows")
         if any(pair.left == pair.right for pair in self.pairs) or len(
@@ -438,6 +444,7 @@ def check_portable(
     local=(),
     candidates=None,
     ranking_fit=None,
+    cache_policy="bypass",
 ):
     """Replay the existing data-only format, cross-checking tree nodes and held predictions."""
     names = [column.name for column in batch.features]
@@ -562,13 +569,13 @@ def check_portable(
         dataset_sha256=native["dataset_version"]["sha256"],
         independently_pinned=expected_pin is not None,
         origin_authenticated=False,
-        candidates=_explain_candidates(candidates, artifact, names, query, ranking_fit, batch)
+        candidates=_explain_candidates(candidates, artifact, names, query, ranking_fit, batch, cache_policy)
         if candidates
         else None,
     )
 
 
-def _explain_candidates(request, artifact, names, replay_query, ranking_fit, batch):
+def _explain_candidates(request, artifact, names, replay_query, ranking_fit, batch, cache_policy):
     from ase.formula import Formula
 
     query = {
@@ -711,6 +718,7 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
     supported_strata = {(row.element, row.species) for row in training_rows} & {
         (row.element, row.species) for row in batch.rows if row.split == "calibration"
     }
+    used_pairs = {sample for pair in request.pairs for sample in (pair.left, pair.right)}
     for row, domain in zip(predicted["predictions"], predicted["domain"], strict=True):
         sample_id = row["sample_id"]
         source = sources.get(sample_id, {})
@@ -733,16 +741,18 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
         )
         withheld = request.domain_policy == "supported_only" and (not in_support or unseen_element)
         path = {}
-        if not withheld and trees is not None:
+        if not withheld and trees is not None and (len(vectors) <= 1000 or sample_id in used_pairs):
             path = portable_contributions(
                 trees, vectors[sample_id], row["prediction"], background=background
             )
             path["contributions"] = dict(zip(names, path["contributions"], strict=True))
             path["method"] = "tree_path"
-        elif not withheld:
+        elif not withheld and trees is None:
             local = native_local[sample_id]
             path = {key: value for key, value in local.items() if key not in {"domain", "sample_id"}}
             path["reconstructed"] = local["prediction"] + local["additivity_residual"]
+        elif not withheld:
+            path = dict(prediction=row["prediction"], attribution_status="select_candidate_pair")
         reference = artifact["label_context"]
         same_reference = (
             context is not None and reference is not None
@@ -783,7 +793,6 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
             )
         )
     by_sample = {record["sample_id"]: record for record in records}
-    used_pairs = {sample for pair in request.pairs for sample in (pair.left, pair.right)}
     columns = {column["name"]: column["unit"] for column in artifact["features"]}
     ratios = ratio_evidence(request.ratios, {key: vectors[key] for key in used_pairs}, columns)
     pairs = [
@@ -809,17 +818,49 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
             }
             if request.datasets is not None:
                 multi_model_input["datasets"] = request.datasets
+        candidate_inputs_sha = digest([
+            list(vectors.items()), predicted.get("input_links_sha256"),
+            request.model_dump(mode="json", include={"feature_matrices", "datasets"}),
+        ])
+
+        def score_objective(objective_query):
+            family = objective_query["artifact"].get("model_family")
+            runtime = versions()
+            if isinstance(family, str) and family in FORMATS:
+                runtime[family] = booster_version(family)
+            key = digest([
+                candidate_inputs_sha, objective_query["expected_sha256"],
+                objective_query.get("local_sample_ids"), runtime,
+            ])
+            prediction, _, _ = _OBJECTIVE_PREDICTIONS.resolve(
+                key, lambda: predict(objective_query), cache_policy,
+            )
+            return prediction
+
         multi_model_ranking = multi_model_report(
             request.multi_model_ranking,
             vectors,
             request.contexts,
             artifact,
-            predict,
+            score_objective,
             lambda trees, vector, prediction: portable_contributions(
                 trees, vector, prediction
             ),
             multi_model_input,
+            pairs=request.pairs,
+            primary_records=by_sample,
+            primary_prediction=predicted,
         )
+    if len(vectors) > 1000:
+        for row in records:
+            if row["sample_id"] in used_pairs:
+                continue
+            if row["element_support"]["status"] == "unknown":
+                row.pop("element_support")
+            if row["prediction_interval"]["status"] == "calibration_unavailable":
+                row.pop("prediction_interval")
+            if not row["source"]:
+                row.pop("source")
     return dict(
         scope="unlabelled_candidate_prediction",
         records=records,
@@ -847,6 +888,10 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
             label_basis=training_label_basis(artifact),
         ),
         applicability="Training descriptor range and nearest-neighbor distance; new-material error is unassessed.",
+        **({"omitted_candidate_evidence": {
+            "element_support": "unknown", "prediction_interval": "calibration_unavailable",
+            "source": "unavailable",
+        }} if len(vectors) > 1000 else {}),
     )
 
 

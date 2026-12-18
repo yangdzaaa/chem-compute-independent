@@ -71,6 +71,37 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
                 ),
             )
             candidates["multi_model_ranking"] = multi
+        if isinstance(candidates.get("multi_model_ranking"), dict):
+            multi = candidates["multi_model_ranking"].copy()
+            if request.compact and len(records) > 1000 and "cohorts" in multi:
+                multi["pareto_front_count"] = len(multi.pop("pareto_front_ids"))
+                multi["objectives"] = _large_pool_objectives(multi["objectives"])
+                multi["cohorts"] = [
+                    dict(
+                        {key: value for key, value in cohort.items()
+                         if key not in {"eligible_ids", "pareto_front_ids", "objectives"}},
+                        pareto_front_count=len(cohort["pareto_front_ids"]),
+                        objectives=_large_pool_objectives(cohort["objectives"]),
+                    )
+                    for cohort in multi["cohorts"]
+                ]
+            pairs = []
+            start = request.relative_offset
+            stop = start + request.relative_limit
+            for pair in multi.get("relative_decomposition", []):
+                records = pair.get("records", [])
+                page_pair = pair.copy()
+                page_pair["records"] = records[start:stop]
+                page_pair["page"] = dict(
+                    total=len(records),
+                    offset=start,
+                    returned=len(page_pair["records"]),
+                    next_offset=stop if stop < len(records) else None,
+                )
+                pairs.append(page_pair)
+            if "relative_decomposition" in multi:
+                multi["relative_decomposition"] = pairs
+            candidates["multi_model_ranking"] = multi
         if candidates["ranking"] and request.compact and not request.include_ranking_boundary_members:
             candidates["ranking"] = _compact_ranking(candidates["ranking"])
         replay["candidates"] = candidates
@@ -103,6 +134,17 @@ def project_report(analysis, request, request_sha, analysis_sha, cache_status):
             f"explanation_output_budget_exceeded: bytes={size}, max_output_bytes={request.max_output_bytes}; use an effect page or compact output"
         )
     return report
+
+
+def _large_pool_objectives(objectives):
+    return {
+        name: dict(
+            objective, boundary={
+                key: value for key, value in objective["boundary"].items() if key != "near_boundary"
+            }
+        )
+        for name, objective in objectives.items()
+    }
 
 
 def _compact_ranking(ranking):
