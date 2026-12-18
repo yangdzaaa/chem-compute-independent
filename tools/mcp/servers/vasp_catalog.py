@@ -1366,7 +1366,9 @@ def _phonon_qha_schema() -> JsonDict:
                     }, required=["kappa_file", "thermal_conductivity_unit", "primitive_cell"]),
                     "fixed_volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
                     "fixed_volume_phono3py": object_schema({
-                        "kappa_file": {"type": "string", "minLength": 1},
+                        "kappa_file": {"type": "string", "minLength": 1,
+                                       "description": "Compare in the same Cartesian frame, mesh, solver and smearing. "
+                                       "A failed comparison retains the QHA tensor with partial status."},
                         "thermal_conductivity_unit": {"const": "W/m/K"},
                         "solver": {"enum": ["lbte", "rta"]},
                         "primitive_cell": _phono3py_cell_binding_schema(),

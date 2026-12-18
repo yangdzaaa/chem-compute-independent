@@ -126,6 +126,31 @@ def _equilibrium_conditions(targets, temperatures, equilibrium, supported, volum
     return rows
 
 
+def _fixed_volume_comparison(report, index, fixed, declared_volume, tolerance):
+    volume = fixed["primitive_cell"]["primitive_volume_angstrom3"]
+    if declared_volume is not None and (
+        not math.isfinite(declared_volume) or abs(volume - declared_volume) > tolerance
+    ):
+        raise ValueError("transport_fixed_volume_mismatch")
+    temperature = report["temperature_k"][index]
+    if temperature not in fixed["temperature_k"]:
+        raise ValueError("phono3py_fixed_volume_temperature_missing")
+    for field, reason in (("solver_evidence", "solver"), ("mesh", "mesh"),
+                          ("sigma_thz", "sigma"), ("sigma_cutoff_width", "sigma_cutoff")):
+        if report[field] != fixed[field]:
+            raise ValueError(f"transport_fixed_{reason}_mismatch")
+    fixed_index = fixed["temperature_k"].index(temperature)
+    difference = (np.asarray(report["kappa_tensors_w_m_k"][index])
+                  - np.asarray(fixed["kappa_tensors_w_m_k"][fixed_index]))
+    return {
+        "status": "review", "fixed_volume_angstrom3": volume,
+        "source_sha256": fixed["source_sha256"],
+        "tensor_difference_w_m_k": difference.tolist(),
+        "spectral_difference_w_m_k": float(np.linalg.norm(difference, ord=2)),
+        "scope": "same_temperature_and_declared_cell_convention",
+    }
+
+
 def _match_equilibrium_transport(workdir, conditions, requests, tolerance):
     from chem_compute_vasp.phonon_transport import read_thermal_conductivity
 
@@ -133,17 +158,21 @@ def _match_equilibrium_transport(workdir, conditions, requests, tolerance):
     if len(by_temperature) != len(requests):
         raise ValueError("phonon_qha_transport_temperatures_must_be_distinct")
     sources = {}
+
+    def read_once(request):
+        key = json.dumps(request, sort_keys=True)
+        if key not in sources:
+            sources[key] = read_thermal_conductivity(workdir, request)
+        return sources[key]
+
     for condition in conditions:
         temperature = condition["temperature_k"]
         if "equilibrium_volume_angstrom3" not in condition:
             condition["transport"] = {"status": "unavailable", "reason": condition["status"]}
             continue
         request = by_temperature[temperature]["phono3py"]
-        key = json.dumps(request, sort_keys=True)
         try:
-            if key not in sources:
-                sources[key] = read_thermal_conductivity(workdir, request)
-            report = sources[key]
+            report = read_once(request)
             actual = report["primitive_cell"]["primitive_volume_angstrom3"]
             target = condition["equilibrium_volume_angstrom3"]
             if abs(actual - target) > tolerance:
@@ -166,26 +195,20 @@ def _match_equilibrium_transport(workdir, conditions, requests, tolerance):
                 "mesh": report["mesh"], "tensor_w_m_k": report["kappa_tensors_w_m_k"][index],
                 "solver_evidence": report["solver_evidence"], "lattice_phono3py": reference,
             }
-            fixed_request = by_temperature[temperature].get("fixed_volume_phono3py")
-            if fixed_request is not None:
-                fixed = sources.setdefault(
-                    json.dumps(fixed_request, sort_keys=True),
-                    read_thermal_conductivity(workdir, fixed_request),
-                )
-                if temperature not in fixed["temperature_k"]:
-                    raise ValueError("phono3py_fixed_volume_temperature_missing")
-                fixed_index = fixed["temperature_k"].index(temperature)
-                fixed_tensor = np.asarray(fixed["kappa_tensors_w_m_k"][fixed_index], dtype=float)
-                qha_tensor = np.asarray(report["kappa_tensors_w_m_k"][index], dtype=float)
-                difference = qha_tensor - fixed_tensor
-                condition["transport"]["fixed_volume_comparison"] = {
-                    "fixed_volume_angstrom3": by_temperature[temperature].get("fixed_volume_angstrom3"),
-                    "tensor_difference_w_m_k": difference.tolist(),
-                    "spectral_difference_w_m_k": float(np.max(np.abs(np.linalg.eigvalsh(difference)))),
-                    "scope": "same_temperature_and_declared_cell_convention",
-                }
         except (ImportError, OSError, ValueError, ArithmeticError) as exc:
             condition["transport"] = {"status": "unavailable", "reason": str(exc)}
+            continue
+        fixed_request = by_temperature[temperature].get("fixed_volume_phono3py")
+        if fixed_request is not None:
+            try:
+                comparison = _fixed_volume_comparison(
+                    report, index, read_once(fixed_request), by_temperature[temperature].get("fixed_volume_angstrom3"),
+                    fixed_request["primitive_cell"]["volume_tolerance_angstrom3"],
+                )
+            except (ImportError, OSError, ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+                comparison = {"status": "unavailable", "reason": str(exc)}
+                condition["transport"]["status"] = "partial"
+            condition["transport"]["fixed_volume_comparison"] = comparison
 
 
 def _finite_array(values: Any, shape: tuple[int, ...], label: str) -> np.ndarray:

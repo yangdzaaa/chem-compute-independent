@@ -542,6 +542,18 @@ def test_native_force_series_stdio(tmp_path, monkeypatch, method, record_propert
             assert paired[0]["transport"]["fixed_volume_comparison"]["spectral_difference_w_m_k"] == pytest.approx(0)
             lattice = paired[0]["transport"]["lattice_phono3py"]
             assert lattice == lbte["lattice_phono3py"]
+            source = join["sources"][0]
+            source["fixed_volume_angstrom3"] = 1
+            mismatch = run(qha)
+            assert mismatch["status"] == "partial"
+            preserved = mismatch["equilibrium_transport"][0]["transport"]
+            assert preserved["lattice_phono3py"] == lattice
+            assert preserved["fixed_volume_comparison"]["reason"] == "transport_fixed_volume_mismatch"
+            del source["fixed_volume_angstrom3"]
+            source["fixed_volume_phono3py"]["solver"] = "rta"
+            changed = run(qha)["equilibrium_transport"][0]["transport"]
+            assert changed["fixed_volume_comparison"]["reason"] == "transport_fixed_solver_mismatch"
+            source["fixed_volume_phono3py"]["solver"] = "lbte"
             _electronic_lattice_projection(
                 process, evidence, lattice, lbte["readback_arguments"]["primitive_cell"], tensors[0],
                 skill_example, call_mcp_tool,
