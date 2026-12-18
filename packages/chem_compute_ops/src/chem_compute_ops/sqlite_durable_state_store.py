@@ -418,7 +418,9 @@ def _validate_recent_page(scope: Any, entity_prefix: Any, payload_equals: Any, b
         raise ValueError("durable state page limit invalid")
     if payload_equals is not None and (
         not isinstance(payload_equals, dict)
-        or any(not isinstance(field, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", field)
+        or any(not isinstance(field, str) or not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", field
+        )
                or not isinstance(value, str) for field, value in payload_equals.items())
     ):
         raise ValueError("durable state page filter invalid")

@@ -7,8 +7,10 @@ project implementation. Host adapters supply engine ports at composition time.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -17,6 +19,8 @@ from chem_compute_core.execution_mode import execution_mode_scope, normalize_exe
 from chem_compute_core.project_ports import ProjectEnginePort
 from chem_compute_core.runtime_support import JsonDict, run_remote_process
 
+from chem_compute_ops._file_lock import project_file_lock
+from chem_compute_ops.output_identity import safe_file_identity
 from chem_compute_ops.project_authorization import (
     configured_authorization_context,
     project_authorization_scope,
@@ -26,18 +30,20 @@ from chem_compute_ops.project_task_store import (
     TaskIntegrations,
     _task_authority_key,
     _task_authority_store,
+    aimd_task_binding,
     hydrate_task,
     latest_task,
     project_task_call,
     read_task_authority_scope,
     read_task_record,
+    selected_latest_tasks,
     task_integrations,
     task_integrations_scope,
 )
 from chem_compute_ops.project_task_store import (
     task_directory as task_directory_for_event,
 )
-from chem_compute_ops.task_record_storage import EVENT_SCHEMA, apply_record_changes
+from chem_compute_ops.task_record_storage import EVENT_SCHEMA, apply_record_changes, task_record_ref
 
 
 class ProjectApplication:
@@ -100,6 +106,8 @@ class ProjectApplication:
             if action == "history":
                 request["view"] = "history"
                 action = "tasks"
+            if action == "monitor" and "task_ids" in request:
+                return self._monitor_batch(request)
             if action == "tasks" and request.get("view") in {None, "summary"} and not request.get("task_id"):
                 # The page already contains each record. Enrich that page once
                 # instead of loading every task again after reducing it to cards.
@@ -111,6 +119,9 @@ class ProjectApplication:
             tracked_action = "prepare" if action == "check" else "status" if action == "logs" else action
             if action in {"status", "monitor"}:
                 request.setdefault("execute", True)
+            if action == "monitor" and (request.get("aimd_run_id") or "openmm_seeds" in request):
+                request.setdefault("engine", "md")
+                request.setdefault("backend", "local")
             if action == "check":
                 request["check_only"] = True
             if action == "logs":
@@ -121,7 +132,83 @@ class ProjectApplication:
                 return self.execute_action(tracked_action, values)
 
             invoke.__name__ = "project_application_" + tracked_action
-            return cast(JsonDict, project_task_call(invoke, action_name=tracked_action)(request))
+            lock = nullcontext()
+            if action == "monitor" and (run_id := request.get("aimd_run_id")) is not None:
+                if not isinstance(run_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", run_id):
+                    return {"status": "blocked", "blockers": ["aimd_run_id_invalid"]}
+                # Use the project's existing evidence directory. Hold this lock
+                # through task persistence so simultaneous aliases cannot bind.
+                lock_path = Path(self.authority_context["evidence_root"]) / (
+                    "aimd-binding-" + uuid.uuid5(uuid.NAMESPACE_URL, str(self.project_root) + "/" + run_id).hex
+                )
+                if request["execute"]:
+                    lock = project_file_lock(lock_path)
+            elif action == "monitor" and request.get("openmm_seeds") and request["execute"]:
+                lock_path = Path(self.authority_context["evidence_root"]) / (
+                    "openmm-binding-" + uuid.uuid5(uuid.NAMESPACE_URL, str(request.get("task_id"))).hex
+                )
+                lock = project_file_lock(lock_path)
+            with lock:
+                return cast(JsonDict, project_task_call(invoke, action_name=tracked_action)(request))
+
+    def _monitor_batch(self, arguments: JsonDict) -> JsonDict:
+        ids = arguments["task_ids"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 100 or any(
+            not isinstance(task, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", task)
+            for task in ids
+        ) or len(set(ids)) != len(ids) or any(
+            key in arguments for key in ("task_id", "aimd_run_id", "aimd_attempt", "openmm_seeds")
+        ):
+            return {"status": "blocked", "blockers": ["monitor_task_selection_invalid"]}
+        live = arguments.get("execute") is True
+        rows = []
+        for task, record in zip(ids, selected_latest_tasks(arguments), strict=True):
+            observation = (record or {}).get("last_observation") or {}
+            attempt = (record or {}).get("last_observation_attempt")
+            monitor = observation.get("monitor")
+            context = (record or {}).get("context") or {}
+            stale = bool(attempt and attempt.get("status") in {"blocked", "unknown", "error"}
+                         and attempt.get("observed_at") != observation.get("observed_at"))
+            row = {
+                "task_id": task, "engine": context.get("engine"), "backend": context.get("backend"),
+                "target": context.get("target"), "job_ids": (record or {}).get("job_ids", []),
+                "status": "missing" if record is None else "saved" if monitor else "unobserved",
+                "monitor": monitor, "last_attempt": attempt,
+                "monitor_snapshot": observation.get("monitor_snapshot"),
+                "recovery": None if stale else observation.get("recovery"),
+                "receipt_sha256": observation.get("receipt_sha256"),
+                "observed_at": observation.get("observed_at"),
+                "stale": stale,
+                "next_action": ("monitor" if attempt and attempt.get("status") in {"blocked", "unknown", "error"}
+                                else observation.get("next_action")),
+                "task_record_ref": task_record_ref(record, current=True) if record else None,
+            }
+            if live and record:
+                if context.get("engine") == "vasp":
+                    row.update(status="blocked", blockers=["project_monitor_non_vasp_only"], recovery=None)
+                elif context.get("backend") != "local":
+                    row.update(status="blocked", blockers=["monitor_batch_live_requires_local_task"], recovery=None)
+                else:
+                    result = self.call("monitor", {
+                        "task_id": task, "execute": True,
+                        "execution_mode": arguments.get("execution_mode", "assist"),
+                        "include_progress": arguments.get("include_progress", True),
+                        "include_logs": False,
+                    })
+                    row.update({key: result[key] for key in (
+                        "status", "monitor", "monitor_snapshot", "recovery", "receipt_sha256", "next_action",
+                        "task_record_ref", "blockers", "recording_error", "observed_at",
+                    ) if key in result})
+                    row.update(source="live", stale=bool(result.get("recording_error")))
+                    if "monitor" not in result or result.get("recording_error"):
+                        row.update(monitor=result.get("monitor"), monitor_snapshot=result.get("monitor_snapshot"),
+                                   recovery=None, receipt_sha256=None)
+            rows.append(row)
+        incomplete = {"missing", "blocked", "unknown", "uncertain", "unobserved", "error",
+                      "output_unverified", "evidence_changed"}
+        return {"status": "partial" if any(row["status"] in incomplete or row["stale"] or row.get("blockers")
+                                           for row in rows) else "ok",
+                "source": "live_local_observation" if live else "recorded_monitor_snapshot", "tasks": rows}
 
     def execute_action(self, action: str, arguments: JsonDict) -> JsonDict:
         """Shared use case for hosts already inside the existing task wrapper.
@@ -134,6 +221,8 @@ class ProjectApplication:
             outcome = {"status": "blocked", "blockers": ["native_project_workbench_requires_assist_or_reproducible"]}
         elif action == "monitor":
             outcome = self._monitor_action(arguments)
+        elif action == "collect" and arguments.get("aimd_run_id"):
+            outcome = self._collect_aimd_outputs(arguments)
         else:
             outcome = self._engine_action(action, arguments)
         return {"contract_version": "chem.mcp.project-facade.v1", "action": action,
@@ -148,6 +237,62 @@ class ProjectApplication:
                 or outcome.get("collect_executed") or outcome.get("output_parsed")),
             "can_promote_to_success": False, "scientific_warnings": outcome.get("warnings") or [],
             "observed_at": datetime.now(UTC).isoformat(), **outcome}
+
+    def _collect_aimd_outputs(self, arguments: JsonDict) -> JsonDict:
+        """Bind selected files from the verified native attempt to the project task."""
+        record = latest_task(arguments) or {}
+        context = record.get("context") or {}
+        run_id = arguments["aimd_run_id"]
+        attempt = arguments.get("aimd_attempt", 1)
+        if (
+            arguments.get("backend") != "local"
+            or context.get("engine") != "md"
+            or context.get("aimd_run_id") != run_id
+            or context.get("aimd_attempt", 1) != attempt
+        ):
+            return {"status": "blocked", "blockers": ["aimd_task_binding_conflict"]}
+        if arguments.get("local_dir") or arguments.get("target") or arguments.get("collect_arguments"):
+            return {"status": "blocked", "blockers": ["aimd_collection_uses_native_output_paths"]}
+        names = arguments.get("artifact_names")
+        if (
+            not isinstance(names, list) or not names
+            or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)
+                   or name in {".", ".."} for name in names)
+            or len(set(names)) != len(names)
+        ):
+            return {"status": "blocked", "blockers": ["aimd_collection_requires_unique_output_names"]}
+        if arguments.get("execute") is not True or arguments.get("dry_run") is True:
+            return {"status": "planned", "artifact_names": names, "collect_executed": False}
+        observed = self._monitor_action(arguments)
+        if observed.get("_skip_monitor_record") or (observed.get("monitor") or {}).get(
+            "collection", {}
+        ).get("status") != "verified_local_outputs":
+            damaged = observed.get("state") == "evidence_changed"
+            return {
+                "status": "blocked", "blockers": observed.get("blockers") or ["aimd_outputs_not_verified"],
+                "next_action": "monitor",
+                **({
+                    "output_identity": {}, "output_origin": None,
+                    "monitor": observed["monitor"], "monitor_snapshot": observed["monitor_snapshot"],
+                    "observed_at": observed["observed_at"], "input_sha256": observed["input_sha256"],
+                } if damaged else {}),
+            }
+        artifacts = observed["output_artifacts"]
+        identity = safe_file_identity({name: artifacts.get(name) for name in names})
+        if len(identity) != len(names):
+            return {"status": "blocked", "blockers": ["aimd_output_name_not_in_receipt"]}
+        return {
+            "status": "ok",
+            "collect_executed": True,
+            "artifacts": [
+                {"name": name, "local_path": artifacts[name]["path"], **identity[name]} for name in names
+            ],
+            "output_identity": identity,
+            "output_origin": "collected",
+            "receipt_sha256": observed["receipt_sha256"],
+            "ingest_segment": observed["ingest_segment"],
+            "next_action": "analyze",
+        }
 
     @staticmethod
     def _latest_valid_step(progress: Any) -> JsonDict | None:
@@ -199,20 +344,48 @@ class ProjectApplication:
         engine = str(context.get("engine") or arguments.get("engine") or "").lower()
         if engine == "vasp":
             return {"status": "blocked", "blockers": ["project_monitor_non_vasp_only"],
-                    "next_action": "status", "retry_permitted": False}
+                    "next_action": "status", "retry_permitted": False, "_skip_monitor_record": True}
         aimd_run_id = arguments.get("aimd_run_id") if engine == "md" else None
-        if aimd_run_id and not record:
-            for entry in read_task_authority_scope(arguments, limit=10000):
-                bound = entry.get("payload", {}).get("record", entry.get("payload", {}))
-                bound_context = bound.get("context") or {}
-                if bound_context.get("aimd_run_id") == aimd_run_id and bound.get("task_id") != arguments.get("task_id"):
-                    return {"status": "blocked", "blockers": ["aimd_run_id_bound_to_other_task"],
-                            "next_action": "use_bound_task", "retry_permitted": False,
-                            "bound_task_id": bound.get("task_id")}
+        if arguments.get("aimd_run_id") and not aimd_run_id:
+            return {"status": "blocked", "blockers": ["aimd_task_binding_conflict"],
+                    "_skip_monitor_record": True}
+        if aimd_run_id and arguments.get("execute") is not True:
+            return {"status": "planned", "next_action": "monitor"}
+        if "openmm_seeds" in arguments and arguments.get("execute") is not True:
+            return self._monitor_openmm(arguments, record)
+        if aimd_run_id and (arguments.get("backend") not in {None, "local"} or (
+            record and (context.get("aimd_run_id") != aimd_run_id or record.get("job_ids")
+                        or record.get("local_run_id") or record.get("submission_uncertain"))
+        )):
+            return {"status": "blocked", "blockers": ["aimd_task_binding_conflict"],
+                    "_skip_monitor_record": True}
+        if aimd_run_id and arguments.get("aimd_attempt", 1) < context.get("aimd_attempt", 1):
+            return {"status": "blocked", "blockers": ["aimd_newer_attempt_already_recorded"],
+                    "next_action": "monitor", "_skip_monitor_record": True}
+        if aimd_run_id and not record and (bound_task := aimd_task_binding(arguments)):
+            return {"status": "blocked", "blockers": ["aimd_run_id_bound_to_other_task"],
+                    "next_action": "use_bound_task", "retry_permitted": False,
+                    "bound_task_id": bound_task, "_skip_monitor_record": True}
+        if "openmm_seeds" in arguments and aimd_run_id:
+            return {"status": "blocked", "blockers": ["project_monitor_multiple_native_bindings"],
+                    "_skip_monitor_record": True}
         if aimd_run_id:
             observed = self._normalize_aimd_observation(
                 task_integrations().monitor_engine({**arguments, "engine": "md"})
             )
+            if observed.get("run_id", aimd_run_id) != aimd_run_id or observed.get(
+                "attempt", arguments.get("aimd_attempt", 1)
+            ) != arguments.get("aimd_attempt", 1):
+                return {"status": "blocked", "blockers": ["aimd_receipt_identity_mismatch"],
+                        "_skip_monitor_record": True}
+            previous = (record.get("last_observation") or {}).get("input_sha256")
+            if previous and observed.get("input_sha256") and previous != observed["input_sha256"]:
+                return {"status": "blocked", "blockers": ["aimd_input_identity_changed"],
+                        "_skip_monitor_record": True}
+            if not re.fullmatch(r"[0-9a-f]{64}", str(observed.get("input_sha256") or "")):
+                observed["_skip_monitor_record"] = True
+        elif "openmm_seeds" in arguments:
+            observed = self._monitor_openmm(arguments, record)
         elif engine == "md" and str(context.get("backend") or arguments.get("backend") or "") == "local":
             observed = self._local_md_record_observation(record)
             if observed is None:
@@ -225,19 +398,21 @@ class ProjectApplication:
         terminal = observed.get("local_terminal_confirmed") is True or observed.get(
             "scheduler_terminal_confirmed"
         ) is True
-        if observed.get("submission_uncertain") or observed.get("blockers"):
-            lifecycle = "uncertain" if observed.get("submission_uncertain") else "blocked"
-        elif local_status in {"starting", "running"} or raw_status in {"submitted", "pending", "running"}:
-            lifecycle = "running"
-        elif terminal and raw_status in {"completed", "stopped", "failed", "cancelled", "timeout"}:
+        if terminal or (observed.get("monitor_snapshot") or {}).get("source") == "openmm_native_checkpoints":
             lifecycle = raw_status
-        elif terminal:
-            lifecycle = "completed"
+        elif observed.get("submission_uncertain") or observed.get("blockers"):
+            lifecycle = "uncertain" if observed.get("submission_uncertain") else "blocked"
+        elif local_status in {"starting", "running"} or raw_status == "running":
+            lifecycle = "running"
         elif scheduler_states and all(str(state) in {"PENDING", "CONFIGURING"} for state in scheduler_states):
             lifecycle = "pending"
         else:
             lifecycle = raw_status
-        collected = bool(record.get("output_identity") and record.get("output_origin"))
+        invalidated_outputs = bool(aimd_run_id and (
+            lifecycle == "evidence_changed"
+            or arguments.get("aimd_attempt", 1) > context.get("aimd_attempt", 1)
+        ))
+        collected = bool(not invalidated_outputs and record.get("output_identity") and record.get("output_origin"))
         collection = "collected" if collected else "ready" if terminal and lifecycle == "completed" else "not_ready"
         progress = observed.get("progress")
         convergence = self._convergence_summary(progress)
@@ -248,7 +423,7 @@ class ProjectApplication:
         if isinstance(progress, dict):
             parsed = progress.get("parsed") if isinstance(progress.get("parsed"), dict) else progress
             markers = parsed.get("error_markers") or parsed.get("failure_class")
-            if markers:
+            if markers and markers != "none":
                 failure["status"] = "present"
                 failure["markers"] = markers
         if observed.get("submission_uncertain"):
@@ -277,25 +452,47 @@ class ProjectApplication:
                 "source_preserved": True,
             }
             checkpoint = observed.get("checkpoint")
+            attempt = arguments.get("aimd_attempt", 1)
+            if observed.get("ingest_segment") and lifecycle in {"completed", "stopped"}:
+                collection = "verified_local_outputs"
+                next_action = "analyze" if collected else "collect"
+            elif lifecycle in {"uncertain", "unknown"}:
+                next_action = "monitor"
+            elif lifecycle in {"output_unverified", "evidence_changed"}:
+                collection = lifecycle
+            if observed.get("state") == "failed" and observed.get("receipt_sha256") and attempt < 3:
+                recovery["retry"] = {"run_id": aimd_run_id, "attempt": attempt + 1,
+                                     "previous_receipt_sha256": observed["receipt_sha256"],
+                                     "expected_input_sha256": observed.get("input_sha256")}
+                recovery["requires_new_run_id"] = False
             if (lifecycle in {"completed", "stopped"} and observed.get("task") == "md"
                     and observed.get("receipt_sha256") and checkpoint
                     and checkpoint.get("thermostat_state") != "unavailable"):
                 recovery["continuation"] = {
                     "run_id": aimd_run_id,
-                    "attempt": arguments.get("aimd_attempt", 1),
+                    "attempt": attempt,
                     "receipt_sha256": observed["receipt_sha256"],
                 }
                 recovery["required_fields"] = ["operation=prepare", "project_root", "protocol", "continuation"]
                 if lifecycle == "stopped":
                     next_action = "prepare"
-        elif engine == "md" and observed.get("run_id"):
-            recovery["restart"] = {
-                "run_id": observed["run_id"],
-                "checkpoint": observed.get("checkpoint"),
-                "requires_new_run_id": True,
+        elif (observed.get("monitor_snapshot") or {}).get("source") == "openmm_native_checkpoints":
+            collection = "verified_local_outputs" if observed.get("output_available") else "not_ready"
+            next_action = "monitor" if lifecycle == "unknown" else "review_checkpoint"
+            recovery = {
+                "tool": "md_engine_openmm_run",
+                "output_dir": observed.get("output_dir"),
+                "resume_seeds": [row["seed"] for row in observed["replicas"] if row["status"] == "partial"],
+                "requires_original_inputs_and_protocol": True,
             }
+        elif (observed.get("monitor_snapshot") or {}).get("source") == "persisted_local_md_receipt":
+            next_action = "review_checkpoint"
+            collection = "recorded_outputs" if observed.get("replicas") or observed.get("checkpoint") else "not_ready"
+            recovery = {"checkpoint_status": "recorded_unverified",
+                        "requires_engine_checkpoint_verification": True}
         return {
             **observed,
+            **({"output_identity": {}, "output_origin": None} if invalidated_outputs else {}),
             "monitor": {
                 "lifecycle": lifecycle,
                 "scheduler": {"status": raw_status, "states": scheduler_states,
@@ -306,13 +503,38 @@ class ProjectApplication:
                 "failure": failure,
                 "convergence": convergence,
                 "latest_valid_step": self._latest_valid_step(progress),
-                "observed_at": observed.get("observed_at"),
+                "observed_at": observed.get("observed_at") or datetime.now(UTC).isoformat(),
             },
             "next_action": next_action,
             "recovery": recovery,
             "task_engine": context.get("engine") or arguments.get("engine"),
             "task_site": context.get("target") or arguments.get("target"),
         }
+
+    def _monitor_openmm(self, arguments: JsonDict, record: JsonDict) -> JsonDict:
+        context = record.get("context") or {}
+        seeds = arguments["openmm_seeds"]
+        task = arguments.get("task_id")
+        if (
+            not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", task)
+            or not isinstance(seeds, list) or not 1 <= len(seeds) <= 8
+            or any(type(seed) is not int or not 0 < seed < 2**31 for seed in seeds)
+            or len(set(seeds)) != len(seeds)
+        ):
+            return {"status": "blocked", "blockers": ["openmm_monitor_selection_invalid"], "_skip_monitor_record": True}
+        if (
+            arguments.get("engine") != "md" or arguments.get("backend") != "local"
+            or (record and (context.get("openmm_seeds") != seeds or record.get("job_ids")
+                            or record.get("local_run_id") or record.get("submission_uncertain")))
+        ):
+            return {"status": "blocked", "blockers": ["openmm_task_binding_conflict"], "_skip_monitor_record": True}
+        root = Path(self.authority_context["evidence_root"])
+        if arguments.get("execute") is not True:
+            return {"status": "planned", "output_dir": str(root / "openmm" / task), "_skip_monitor_record": True}
+        previous = ((record.get("last_observation") or {}).get("monitor_snapshot") or {}).get("identities", {})
+        return task_integrations().monitor_engine({
+            **arguments, "_openmm_evidence_root": str(root), "_openmm_identities": previous,
+        })
 
     @staticmethod
     def _normalize_aimd_observation(observed: Any) -> JsonDict:
@@ -321,16 +543,20 @@ class ProjectApplication:
             return {"status": "blocked", "blockers": ["aimd_observation_invalid"]}
         state = str(observed.get("state") or "")
         raw_status = str(observed.get("status") or "unknown")
-        if observed.get("blockers"):
+        if state == "evidence_changed":
+            lifecycle = "evidence_changed"
+        elif state == "output_unverified":
+            lifecycle = "output_unverified"
+        elif observed.get("blockers"):
             lifecycle = "blocked"
         elif state in {"exit_unconfirmed", "start_unconfirmed"}:
-            lifecycle = "running"
+            lifecycle = "unknown"
         elif state == "stopped" and raw_status in {"partial", "ok"}:
             lifecycle = "stopped"
         elif raw_status == "ok" and state == "finished":
             lifecycle = "completed"
         elif raw_status == "failed" or state == "failed":
-            lifecycle = "failed"
+            lifecycle = "timeout" if observed.get("failure") == "timeout" else "failed"
         elif raw_status == "partial":
             lifecycle = "unknown"
         else:
@@ -339,17 +565,19 @@ class ProjectApplication:
         if step is None:
             trajectory = observed.get("parsed_trajectory") or {}
             step = trajectory.get("last_native_step", trajectory.get("last_step"))
-        progress = {"latest_valid_step": step} if type(step) is int and step >= 0 else {}
-        if observed.get("parsed_trajectory"):
+        progress = ({"latest_valid_step": step} if type(step) is int and step >= 0
+                    and state != "evidence_changed" else {})
+        if observed.get("parsed_trajectory") and state != "evidence_changed":
             progress["parsed_trajectory"] = observed["parsed_trajectory"]
         failure = observed.get("failure") or observed.get("diagnostic")
         result = {
             **observed,
             "status": lifecycle,
             "local_process_status": lifecycle,
-            "local_terminal_confirmed": lifecycle in {"completed", "failed", "stopped"},
+            "local_terminal_confirmed": lifecycle in {"completed", "failed", "stopped", "timeout",
+                                                     "output_unverified", "evidence_changed"},
             "progress": progress,
-            "observed_at": observed.get("observed_at"),
+            "observed_at": observed.get("observed_at") or datetime.now(UTC).isoformat(),
             "monitor_snapshot": {
                 "engine": observed.get("engine") or (observed.get("inspection") or {}).get("engine") or "md",
                 "state": state or raw_status,
@@ -360,6 +588,9 @@ class ProjectApplication:
         }
         if failure:
             result["blockers"] = [str(failure)] if not isinstance(failure, list) else failure
+        if state == "evidence_changed":
+            for key in ("parsed_trajectory", "output_artifacts", "inspection"):
+                result.pop(key, None)
         return result
 
     @staticmethod
@@ -369,38 +600,59 @@ class ProjectApplication:
         if not isinstance(operations, dict):
             return None
         result = next(
-            (value for value in reversed(list(operations.values())) if isinstance(value, dict)
-             and (value.get("run_id") or value.get("segments") or value.get("checkpoint_chain"))),
+            (value for value in (operations.get("local_md_run"), operations.get("submit"))
+             if isinstance(value, dict)
+             and (value.get("segments") or value.get("checkpoint_chain") or value.get("replicas"))),
             None,
         )
         if result is None:
             return None
+        replicas = [
+            {
+                "seed": row.get("seed"),
+                "complete": row.get("complete") is True,
+                "last_step": row.get("last_step") if type(row.get("last_step")) is int else None,
+                "checkpoint": row.get("checkpoint_chain"),
+                "error": row.get("error"),
+            }
+            for row in (result.get("replicas") or [])
+            if isinstance(row, dict) and type(row.get("seed")) is int
+        ]
         status = str(result.get("status") or record.get("status") or "unknown").lower()
-        if result.get("complete") is True or status in {"ok", "completed"}:
+        if replicas:
+            lifecycle = "completed" if all(row["complete"] for row in replicas) else "partial"
+        elif result.get("complete") is True or ("complete" not in result and status == "completed"):
             lifecycle = "completed"
         elif status in {"failed", "error", "blocked"}:
             lifecycle = "failed" if status != "blocked" else "blocked"
         else:
-            lifecycle = "running"
+            lifecycle = "partial"
         segments = result.get("segments") if isinstance(result.get("segments"), list) else []
-        step = result.get("last_step") or result.get("end_step")
+        step = result.get("last_step", result.get("end_step"))
+        if len(replicas) == 1:
+            step = replicas[0]["last_step"]
         if step is None and segments:
             ends = [item.get("end_step") for item in segments if isinstance(item, dict)
                     and type(item.get("end_step")) is int]
             step = max(ends) if ends else None
+        recorded_at_ns = record.get("recorded_at_ns")
+        observed_at = (datetime.fromtimestamp(recorded_at_ns / 1e9, UTC).isoformat()
+                       if type(recorded_at_ns) is int else None)
         return {
             "status": lifecycle,
             "local_process_status": lifecycle,
-            "local_terminal_confirmed": lifecycle in {"completed", "failed"},
+            "local_terminal_confirmed": False,
             "progress": {"latest_valid_step": step} if type(step) is int and step >= 0 else {},
             "checkpoint": result.get("checkpoint_chain") or result.get("checkpoint"),
             "run_id": result.get("run_id"),
-            "observed_at": record.get("recorded_at"),
+            "replicas": replicas,
+            "observed_at": observed_at,
             "blockers": list(result.get("blockers") or []),
             "failure": result.get("failure") or result.get("diagnostic"),
             "monitor_snapshot": {"source": "persisted_local_md_receipt",
                                   "run_id": result.get("run_id"),
                                   "latest_valid_step": step,
+                                  "replicas": replicas,
                                   "checkpoint": result.get("checkpoint_chain") or result.get("checkpoint")},
         }
 

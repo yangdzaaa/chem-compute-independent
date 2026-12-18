@@ -162,8 +162,9 @@ CONTEXT_FIELDS = (
     "input_paths",
     "aimd_run_id",
     "aimd_attempt",
+    "openmm_seeds",
 )
-IDENTITY_FIELDS = ("engine", "target", "remote_workdir", "aimd_run_id")
+IDENTITY_FIELDS = ("engine", "target", "remote_workdir", "aimd_run_id", "openmm_seeds")
 TASK_AUTHORITY_SCHEMA = "chem_compute.task-authority.v1"
 TASK_AUTHORITY_SCOPE = TASK_SCOPE
 _AUTHORITY_MAX_TEXT_LENGTH = 160
@@ -387,6 +388,8 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
     if "project_root" not in arguments:
         return None
     arguments["execute"] = True
+    if action == "monitor" and (context.get("aimd_run_id") or context.get("openmm_seeds")):
+        return {"tool": "chem_compute_project_monitor", "arguments": arguments}
     if record.get("local_run_id"):
         tool = {"monitor": "status", "collect": "collect", "analyze": "analyze"}.get(action)
         if tool:
@@ -658,6 +661,13 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
     if record.get("submission_uncertain"):
         next_action = "reconcile"
     context = record.get("context") or {}
+    if context.get("aimd_run_id") and next_action != "done":
+        observation = record.get("last_observation") or {}
+        last_attempt = record.get("last_observation_attempt") or {}
+        next_action = ("monitor" if last_attempt.get("status") in {"blocked", "unknown", "error"}
+                       else observation.get("next_action") or "monitor")
+    if context.get("openmm_seeds") and next_action != "done":
+        next_action = "monitor"
     preparation = record.get("preparation_plan") or {}
     native_check = preparation.get("check")
     observations = preparation.get("source_input_observations") or {}
@@ -691,6 +701,8 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
     next_call = _task_next_call(record, next_action, stop_after=stop_after)
     monitor = _safe_background_monitor(record.get("background_monitor")) or {}
     recovery = {}
+    if context.get("aimd_run_id") and next_action in {"prepare", "recover", "analyze"}:
+        recovery["native_recovery"] = (record.get("last_observation") or {}).get("recovery")
     if (next_action == "monitor" and monitor.get("monitor_id") and record.get("project_root")
             and record.get("job_ids") and not record.get("scheduler_terminal_confirmed")):
         recovery["monitor_recovery"] = {
@@ -1052,6 +1064,17 @@ def _authority_recorded_at(record: JsonDict) -> datetime:
 
 
 _UNREAD_AUTHORITY = object()
+
+
+def aimd_task_binding(arguments: JsonDict) -> str | None:
+    """Find an existing binding in one statement, including older task records."""
+    prefix = _task_authority_key(arguments).entity_id.rsplit(":", 1)[0] + ":"
+    rows, _ = _task_authority_store(arguments, read_only=True).read_scope_recent_page(
+        TASK_AUTHORITY_SCOPE, entity_prefix=prefix,
+        payload_equals={"record.context.aimd_run_id": arguments["aimd_run_id"]},
+        limit=1, include_total=False,
+    )
+    return rows[0].payload["task_id"] if rows else None
 
 
 def _persist_task_authority(

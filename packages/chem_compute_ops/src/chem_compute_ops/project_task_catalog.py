@@ -30,8 +30,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         *_store.task_integrations().engine_tools(executor, facade=facade),
         ToolSpec(
             "chem_compute_project_monitor",
-            "Observe one indexed non-VASP task once and return scheduler/process state, bounded engine progress, convergence evidence, collection state, failure details and the next recovery action. For local CP2K or QE AIMD, aimd_run_id reads the existing native attempt receipt. It never resubmits and recovery remains an explicit follow-up.",
-            object_schema(
+            "Observe one non-VASP task or batch project tasks by ordered task_ids. A batch reads saved snapshots by default and refreshes local tasks with execute=true. Use aimd_run_id for a local CP2K or QE receipt or openmm_seeds for local OpenMM segments under this project's evidence directory.",
+            {**object_schema(
                 {
                     **common,
                     "include_progress": {"type": "boolean", "default": True},
@@ -40,9 +40,17 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "aimd_run_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
                                     "description": "Existing local CP2K or QE AIMD run ID for a bounded status snapshot."},
                     "aimd_attempt": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "openmm_seeds": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
+                                     "items": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                                     "description": "Read existing OpenMM replicas from openmm/<task_id> in the project-scoped evidence directory."},
+                    "task_ids": {"type": "array", "minItems": 1, "maxItems": 100,
+                                 "uniqueItems": True, "items": {"type": "string", "minLength": 1},
+                                 "description": "Up to 100 task IDs in order. With execute=true, refresh registered local tasks; otherwise read saved snapshots."},
                 },
-                required=["project_root", "task_id"],
-            ),
+                required=["project_root"],
+            ), "oneOf": [{"required": ["task_id"], "not": {"required": ["aimd_run_id", "openmm_seeds"]}},
+                        {"required": ["task_ids"], "not": {"anyOf": [{"required": [key]} for key in
+                         ("aimd_run_id", "aimd_attempt", "openmm_seeds")]}}]},
             lambda arguments: _store.task_integrations().monitor_action(arguments),
         ),
         ToolSpec(

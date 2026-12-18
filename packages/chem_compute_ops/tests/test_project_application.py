@@ -517,11 +517,11 @@ def test_one_shot_monitor_normalizes_local_cp2k_snapshot_and_recovery(applicatio
     save_task_event(arguments, action="submit", result={
         "status": "submitted", "aimd_run_id": "cp2k-md", "job_ids": [],
     })
-    snapshot = {"status": "partial", "state": "exit_unconfirmed",
+    snapshot = {"status": "partial", "state": "exit_unconfirmed", "input_sha256": "c" * 64,
                 "last_reported_tail_step": 7, "receipt_sha256": None}
     with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _args: snapshot)):
         observed = app.call("monitor", {**arguments, "include_progress": True})
-    assert observed["monitor"]["lifecycle"] == "running", observed
+    assert observed["monitor"]["lifecycle"] == "unknown", observed
     assert observed["monitor"]["latest_valid_step"] == {"name": "latest_valid_step", "value": 7, "unit": "step"}
     assert observed["next_action"] == "monitor"
     assert observed["recovery"]["tool"] == "md_engine_aimd_run"
@@ -532,6 +532,7 @@ def test_one_shot_monitor_normalizes_local_cp2k_snapshot_and_recovery(applicatio
     assert persisted["last_observation"]["recovery"]["tool"] == "md_engine_aimd_run"
     for state, status, lifecycle in (("finished", "ok", "completed"), ("stopped", "partial", "stopped")):
         snapshot = {"status": status, "state": state, "engine": "qe", "task": "md",
+                    "input_sha256": "c" * 64,
                     "parsed_trajectory": {"last_native_step": 0}, "receipt_sha256": "a" * 64,
                     "checkpoint": {"sha256": "b" * 64}}
         with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _args, data=snapshot: data)):
@@ -547,19 +548,21 @@ def test_one_shot_monitor_normalizes_local_cp2k_snapshot_and_recovery(applicatio
         assert persisted["last_observation"]["receipt_sha256"] == "a" * 64
     snapshot["checkpoint"] = None
     with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _args: snapshot)):
-        observed = app.call("monitor", arguments)
+        old_attempt = app.call("monitor", {**arguments, "aimd_attempt": 1})
+        observed = app.call("monitor", {**arguments, "aimd_attempt": 2})
+    assert old_attempt["blockers"] == ["aimd_newer_attempt_already_recorded"]
     assert "continuation" not in observed["recovery"]
 
 
 def test_unindexed_aimd_snapshot_is_bound_once_and_rejects_cross_task_reuse(application):
     app, _runtime, root, _ = application
-    snapshot = {"status": "partial", "state": "exit_unconfirmed", "engine": "cp2k",
+    snapshot = {"status": "partial", "state": "exit_unconfirmed", "engine": "cp2k", "input_sha256": "c" * 64,
                 "task": "md", "last_reported_tail_step": 4}
     arguments = {"project_root": str(root), "task_id": "unindexed-cp2k", "engine": "md",
                  "backend": "local", "aimd_run_id": "native-cp2k", "execute": True}
     with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _args: snapshot)):
         first = app.call("monitor", arguments)
-    assert first["monitor"]["lifecycle"] == "running", first
+    assert first["monitor"]["lifecycle"] == "unknown", first
     assert app.task("unindexed-cp2k")["context"]["aimd_run_id"] == "native-cp2k"
 
     called = []
@@ -570,6 +573,7 @@ def test_unindexed_aimd_snapshot_is_bound_once_and_rejects_cross_task_reuse(appl
     assert conflict["blockers"] == ["aimd_run_id_bound_to_other_task"], conflict
     assert conflict["bound_task_id"] == "unindexed-cp2k"
     assert not called
+    assert app.task("wrong-task") is None
 
 
 def test_local_classical_md_monitor_reuses_persisted_receipt(application):
@@ -587,9 +591,9 @@ def test_local_classical_md_monitor_reuses_persisted_receipt(application):
     observed = app.call("monitor", arguments)
     assert observed["monitor"]["lifecycle"] == "completed", observed
     assert observed["monitor"]["latest_valid_step"] == {"name": "latest_valid_step", "value": 120, "unit": "step"}
-    assert observed["next_action"] == "collect"
-    assert observed["recovery"]["restart"]["run_id"] == "openmm-md-1"
-    assert observed["recovery"]["restart"]["requires_new_run_id"] is True
+    assert observed["next_action"] == "review_checkpoint"
+    assert observed["monitor"]["process"]["terminal_confirmed"] is False
+    assert observed["recovery"]["checkpoint_status"] == "recorded_unverified"
 
 
 def test_monitor_requires_explicit_convergence_markers():

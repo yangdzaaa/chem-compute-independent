@@ -1,7 +1,9 @@
 """Compose MCP project ports without changing independent service defaults."""
 from __future__ import annotations
 
+import hashlib
 import importlib
+import json
 import os
 import uuid
 from dataclasses import replace
@@ -32,7 +34,8 @@ def native_application_result(action: str, arguments: JsonDict, *, executor, tra
     # Once a task has a saved plan, keep using the adapter that prepared it.
     # A repeated source_directory/input_path from the caller must not silently
     # switch an older project task to the native workbench on submit/collect.
-    native = native_plan or (
+    native_aimd_collection = action == "collect" and bool(arguments.get("aimd_run_id"))
+    native = native_plan or native_aimd_collection or (
         not plan and bool(arguments.get("source_directory") or arguments.get("input_path"))
     )
     if not native:
@@ -110,22 +113,122 @@ def _monitor_action(arguments):
 
 
 def _monitor_engine(arguments):
-    """Read a native local AIMD attempt through the existing MD state reader."""
+    """Read local MD evidence through the existing native receipt readers."""
     if str(arguments.get("engine") or "md").lower() != "md":
         return {"status": "blocked", "blockers": ["project_monitor_engine_not_supported"]}
+    if "openmm_seeds" in arguments:
+        return _monitor_openmm_checkpoints(arguments)
     run_id = arguments.get("aimd_run_id")
     if not run_id:
         return {"status": "blocked", "blockers": ["aimd_run_id_required"]}
-    from servers.md_engine import tools as md_tools
+    from mcp_tool_registry import build_tools, dispatch_tools
 
-    # The adapter re-exports the engine module. Only its registered tools are public.
-    status_reader = next(tool.handler for tool in md_tools() if tool.name == "md_engine_aimd_run")
+    status_reader = dispatch_tools("md-engine", build_tools)["md_engine_aimd_run"].handler
     return status_reader({
         "operation": "status",
         "project_root": arguments["project_root"],
         "run_id": run_id,
         "attempt": int(arguments.get("aimd_attempt") or 1),
     })
+
+
+def _monitor_openmm_checkpoints(arguments):
+    from chem_compute_md.openmm_run import OpenMMProtocol, _read_record
+    from chem_compute_ops.project_authorization import assert_no_reparse_path
+
+    root = Path(arguments["_openmm_evidence_root"])
+    directory = root / "openmm" / arguments["task_id"]
+    previous = arguments["_openmm_identities"]
+    identities = dict(previous)
+    rows = []
+
+    def checked_record(folder, identity, start, stop, names):
+        path = folder / "record.json"
+        assert_no_reparse_path(root, path)
+        if not path.is_file() or path.stat().st_size > 65_536:
+            raise ValueError(f"OpenMM segment record missing, invalid or over 64 KiB at {folder.name}")
+        for name in names:
+            path = folder / name
+            assert_no_reparse_path(root, path)
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f"OpenMM output missing or empty at {folder.name}/{name}")
+        return _read_record(folder, identity, start, stop)
+
+    for seed in arguments["openmm_seeds"]:
+        seed_directory = directory / f"seed-{seed}"
+        row = {"seed": seed}
+        rows.append(row)
+        try:
+            warmup = seed_directory / "equilibrated"
+            start_path = warmup / "record.json"
+            assert_no_reparse_path(root, start_path)
+            if not start_path.is_file():
+                if str(seed) in previous or any(seed_directory.glob("production-*")):
+                    raise ValueError("OpenMM equilibration checkpoint missing")
+                row["status"] = "unknown"
+                continue
+            with start_path.open("rb") as stream:
+                data = stream.read(65_537)
+            if len(data) > 65_536:
+                raise ValueError("OpenMM equilibration record exceeds 64 KiB")
+            identity = json.loads(data)["identity"]
+            if identity.get("seed") != seed:
+                raise ValueError("OpenMM seed identity mismatch")
+            protocol = OpenMMProtocol.model_validate(identity["protocol"])
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            if str(seed) in previous and digest != previous[str(seed)]:
+                raise ValueError("OpenMM input identity changed")
+            first = protocol.nvt_steps + protocol.npt_steps
+            final = first + protocol.production_steps
+            start = checked_record(warmup, identity, None, first, ("state.chk",))
+            identities[str(seed)] = digest
+            existing_names = {entry.name for entry in seed_directory.iterdir()}
+            present = [
+                step for step in range(first + protocol.segment_steps, final + 1, protocol.segment_steps)
+                if f"production-{step:09}" in existing_names
+            ]
+            if present and present[-1] != first + len(present) * protocol.segment_steps:
+                raise ValueError("OpenMM production segments contain a gap")
+            latest_step = present[-1] if present else first
+            latest = start
+            if present:
+                latest_directory = seed_directory / f"production-{latest_step:09}"
+                latest = checked_record(
+                    latest_directory,
+                    identity, latest_step - protocol.segment_steps, latest_step,
+                    ("state.chk", "trajectory.trr", "thermo.tsv"),
+                )
+                if len(present) == 1 and latest.get("parent_checkpoint_sha256") not in (
+                    None, start["files"]["state.chk"]
+                ):
+                    raise ValueError("OpenMM first segment checkpoint parent mismatch")
+                row["outputs"] = {name: {"path": str(latest_directory / name), "sha256": digest}
+                                  for name, digest in latest["files"].items()}
+            row.update(
+                status="completed" if latest_step == final else "partial",
+                last_step=latest_step,
+                last_time_ps=latest_step * protocol.dt_ps,
+                checkpoint_sha256=latest["files"]["state.chk"],
+                production_segment_verified=bool(present),
+            )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            row.update(status="output_unverified", diagnostic=str(exc))
+
+    states = {row["status"] for row in rows}
+    status = states.pop() if len(states) == 1 else "partial"
+    return {
+        "status": status,
+        "local_process_status": "unknown",
+        "local_terminal_confirmed": False,
+        "output_dir": str(directory),
+        "replicas": rows,
+        "output_available": any(row.get("production_segment_verified") for row in rows),
+        "progress": {"latest_valid_step": rows[0].get("last_step")} if len(rows) == 1 else {},
+        "blockers": ["openmm_checkpoint_unverified"]
+        if any(row["status"] == "output_unverified" for row in rows) else [],
+        "monitor_snapshot": {"source": "openmm_native_checkpoints", "replicas": rows, "identities": identities},
+        "_skip_monitor_record": not identities,
+    }
 
 
 def _layout_operations():

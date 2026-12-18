@@ -299,7 +299,18 @@ def local_output_block(tool: str, arguments: JsonDict) -> JsonDict | None:
         from chem_compute_ops.project_layout import directory_path
 
         try:
-            directory_path(project, output_dir)
+            if tool == "md_engine_openmm_run":
+                root = Path(configured_authorization_context({"project_root": str(project)})["evidence_root"])
+                if output_dir.parent == root / "openmm" and re.fullmatch(
+                    r"[a-z0-9][a-z0-9_.-]{0,127}", output_dir.name
+                ):
+                    assert_no_reparse_path(root, output_dir)
+                else:
+                    directory_path(project, output_dir)
+            else:
+                directory_path(project, output_dir)
+        except AuthorizationTicketRootPolicyError as exc:
+            return {"status": "BLOCK", "blockers": [exc.code]}
         except ValueError as exc:
             return {"status": "BLOCK", "blockers": [str(exc)]}
     for path in paths:
