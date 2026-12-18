@@ -87,7 +87,8 @@ def _trusted_manager_link(launch: Path) -> tuple[Path, str, dict[str, Any]] | No
         manager = runpy.run_path(str(ROOT / "tools/mcp/manage_portable_mcp.py"))
         launcher_sources = manager["_manager_launcher_sources"]
         expected, _ = launcher_sources()
-        if target.read_text(encoding="utf-8") != expected:
+        previous_guarded, _ = launcher_sources(probe_diagnostics=False)
+        if target.read_text(encoding="utf-8") not in {expected, previous_guarded}:
             return None
     except (OSError, RuntimeError, ValueError, TypeError, KeyError):
         return None

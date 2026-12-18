@@ -476,22 +476,24 @@ async def exercise_aimd_monitor(session, helpers, skill_root, snapshot, project,
     validate(args, snapshot["public"][tool]["inputSchema"])
     namespace = "aimd-" + hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:24]
     folder = evidence / namespace / args["aimd_run_id"] / f'attempt-{args["aimd_attempt"]}'
-    marker = folder / "started.json"
-    if marker.is_file():
-        marker.unlink()
-        folder.rmdir()
-    missing = await call(session, tool, args, metrics=metrics)
+    missing = await call(session, tool, {**args, "aimd_attempt": args["aimd_attempt"] + 1}, metrics=metrics)
     assert missing["monitor"]["lifecycle"] == "blocked", missing
+    assert missing["blockers"] == ["aimd_attempt_not_found"]
     folder.mkdir(parents=True, exist_ok=True)
-    marker.write_text(json.dumps({"engine": "cp2k", "input_sha256": "a" * 64}), encoding="utf-8")
+    (folder / "started.json").write_text(
+        json.dumps({"engine": "cp2k", "input_sha256": "a" * 64}), encoding="utf-8",
+    )
+    (folder / "stdout.log").write_text(" MD| Step number 7\n MD| Time [fs] 3.5\n", encoding="utf-8")
     observed = await call(session, tool, args, metrics=metrics)
     assert observed["state"] == "exit_unconfirmed", observed
     monitor = observed["monitor"]
     assert monitor["lifecycle"] == "running" and monitor["convergence"]["status"] == "unknown"
     assert not monitor["process"]["terminal_confirmed"] and observed["next_action"] == "monitor"
     assert "continuation" not in observed["recovery"]
+    step = monitor["latest_valid_step"]
+    assert step == {"name": "latest_valid_step", "value": 7, "unit": "step"}, monitor
     return {"missing": missing["blockers"], "state": observed["state"],
-            "convergence": monitor["convergence"], "recovery": observed["recovery"]}
+            "convergence": monitor["convergence"], "latest_valid_step": step, "recovery": observed["recovery"]}
 
 
 async def exercise_qha_transport(session, helpers, skill_root, snapshot, project, metrics):
@@ -981,11 +983,11 @@ async def smoke(base: Path):
         async with stdio_client(registered) as current_streams, ClientSession(*current_streams) as current:
             assert (await current.initialize()).serverInfo.version == init.serverInfo.version
             assert init.serverInfo.version != old_version
-        new_origin = parity.probe_new_process(standalone)
-        assert new_origin == installed_origin == parity.probe_new_process(migration_manager)
         migrated_binding = parity.probe_new_process(standalone / "launch.py", include_binding=True)
         assert migrated_binding["active_binding_status"] == "confirmed", migrated_binding
         assert migrated_binding["active_binding"]["manager_root"] == str(migration_manager)
+        new_origin = {key: migrated_binding[key] for key in installed_origin}
+        assert new_origin == installed_origin == parity.probe_new_process(migration_manager)
         await asyncio.to_thread(manager.rollback, migration_manager)
         async with stdio_client(registered) as rolled_streams, ClientSession(*rolled_streams) as rolled:
             assert (await rolled.initialize()).serverInfo.version == old_version

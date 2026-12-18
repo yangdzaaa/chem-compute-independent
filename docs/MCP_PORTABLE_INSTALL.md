@@ -287,13 +287,16 @@ python /absolute/path/release/manage.py rollback --manager-root /absolute/path/m
 
 3. 检查 `fresh_process.probed_release` 与 `fresh_process.active_binding`。`confirmed` 表示探测到的发行目录、解释器、发行标识和已登记的清单摘要与读取的活动绑定相符。若返回 `retry_probe`，等切换完成后重查。若返回 `fresh_launch_unverified`，用 `verify` 定位生效入口或发行故障。`legacy_probe` 表示旧发行仅提供来源路径等早期探测字段。命令退出码仍按源码与新进程的一致性判定。
    报告中的 `runtime_content_sha256` 覆盖 `tools/mcp` 和各包的 Python 源码。两端均提供摘要时，`runtime_content_match` 表示摘要一致。新版发行的 `--runtime-probe` 使用与 `--verify-install` 相同的核心依赖导入检查。若 `fresh_process.error_code` 为 `runtime_dependency_missing`，查看 `missing_dependency` 与 `python`，修复该解释器环境后重试。旧发行的探测若只返回退出码，可用 `verify --install-root` 检查核心依赖。
+   更新后的 manager 也会为 `--runtime-probe` 返回结构化的绑定错误。若提示 `manager_active_interpreter_unavailable`，先核对 `python`，再用可用解释器验证并启用发行。Windows 环境通常使用 `Scripts/python.exe`，Linux 和 macOS 使用 `bin/python`。从调用目录给出的相对解释器路径会在切换到发行目录前转换为绝对路径，以保留虚拟环境入口。
 4. `session_version_differs` 时，通过现有注册打开一条新的 MCP 连接。对于把 stdio 子进程共享给多个聊天的宿主，使用客户端提供的重新连接或 MCP 重载功能。也可打开独立客户端进程，原连接可等在途请求完成后退出。新连接先查 `chem_compute_list_servers`，确认与 `fresh_process.server_version` 一致，再对需要的域调用 `chem_compute_list_tools`，指定 `detail="full"`，按返回的游标继续。已有请求若结果不明，先用原任务标识查询状态再决定是否重试。
 
 stdio 连接的读写流绑定到其子进程。已经连接的会话继续使用自己的代码和 schema。`same_runtime_version` 比对的是运行内容版本。路径、解释器和清单身份见 `probed_release`。安装探测与实际 MCP 握手分别报告。 [MCP stdio 传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP 连接生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 
-便携烟测在源码和搬迁发行各建立一条 stdio 会话，复用实时发现的 schema 检查三条恢复路径。AIMD 监控从缺失的 CP2K attempt 恢复为 `exit_unconfirmed`，收敛仍为未知。QHA 拒绝来源与体积不符的输运记录，以同一参考晶胞的 Å³ 与 GPa 结果复核已提供的 W/m/K 张量。空间 kMC 拒绝电势网格外的请求，以 300 K 的 Eyring 速率复核 MKM 映射，并显式切回支持库存反馈的内部后端。manager 回滚后用新版 schema 令牌重查并重试定位同一 AIMD attempt。
+便携烟测在源码和搬迁发行各建立一条 stdio 会话，复用实时发现的 schema 检查三条恢复路径。AIMD 监控拒绝缺失的 CP2K attempt，改用正确 attempt 后读取最新步数，生命周期仍为 `exit_unconfirmed`，数值收敛为未知。QHA 拒绝来源与体积不符的输运记录，以同一参考晶胞的 Å³ 与 GPa 结果复核已提供的 W/m/K 张量。空间 kMC 拒绝电势网格外的请求，以 300 K 的 Eyring 速率复核 MKM 映射，并显式切回支持库存反馈的内部后端。manager 回滚后用新版 schema 令牌重查并重试定位同一 AIMD attempt。
 
-聚焦的 `test_portable_science_workflows.py` 复用相同协议实测另外两条链路。高斯格式的构造输出形成含打印质量和双向 IRC 的分子循环报告，经典 Eyring 速率比要求同温、同标准态，隧穿和回穿仍需独立证据。多目标回归从构造的已分组矩阵实际拟合小模型，使用固定摘要恢复 Pareto 选择，并复验同进程分页缓存及新进程首查。测试回执记录调用数、JSON 字节和耗时。 [Phonopy QHA](https://phonopy.github.io/phonopy/qha.html) · [SCIKIT-LEARN 分组交叉验证](https://scikit-learn.org/stable/modules/cross_validation.html#cross-validation-iterators-for-grouped-data)
+`test_portable_science_workflows.py::test_scientific_workflows_across_release_switch` 在源码、搬迁发行、启用第二发行后和回滚后各建立一条 stdio 会话。每条连接一次分组获取六项完整定义，随后复用该连接运行五条链路。旧连接的 schema 令牌仍有效，切换后的新进程使用旧令牌会重新收到完整定义。
+
+该测试使用 `h5py` 读取构造的输运张量，校核 300 K 和 600 K 的体积、张量、W/m/K 单位及文件摘要，并验证缺温度时保留已接受的行。同位素用例从构造的 Gaussian 输出取得映射质量和双向 IRC，对照 Eyring/Wigner 公式并验证低阶边界。多目标回归用 scikit-learn 在构造的分组矩阵上实际拟合，验证错误摘要拒绝、Pareto 选择、缓存刷新和重启读回。MKM/kMC 用内置模型，AIMD 用阶段回执。测试回执按入口记录初始化、发现、执行、调用数和 JSON 字节。 [Phonopy QHA](https://phonopy.github.io/phonopy/qha.html) · [Phono3py HDF5 输出](https://phonopy.github.io/phono3py/hdf5_howto.html) · [scikit-learn 分组交叉验证](https://scikit-learn.org/stable/modules/cross_validation.html#cross-validation-iterators-for-grouped-data)
 
 ## 项目和远程配置
 

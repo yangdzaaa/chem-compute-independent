@@ -88,6 +88,19 @@ def test_windows_activation_upgrades_original_launcher_and_preserves_arguments(m
     )
     assert launch.returncode == 17, launch.stderr
     assert json.loads(launch.stdout) == arguments
+    pointer = root / "active-release.json"
+    state = json.loads(pointer.read_bytes())
+    missing = root / "missing Python" / "python.exe"
+    state["current"]["python"] = str(missing)
+    pointer.write_text(json.dumps(state), encoding="utf-8")
+    launch = subprocess.run(
+        [sys.executable, "-I", str(launcher), "--runtime-probe"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert launch.returncode == 2 and launch.stderr == ""
+    diagnostic = json.loads(launch.stdout)
+    assert diagnostic["error_code"] == "manager_active_interpreter_unavailable"
+    assert Path(diagnostic["python"]) == missing
 
 
 def test_manager_rejects_empty_manifest_without_executing_launcher(tmp_path):
@@ -187,6 +200,7 @@ def test_manager_pins_manifest_revision_on_start_and_rollback(tmp_path):
 def test_manager_launch_rechecks_pinned_launcher_and_interpreter(tmp_path, monkeypatch):
     from tools import codex_install
     from tools.mcp import install_portable_mcp, manage_portable_mcp
+    from tools.mcp.runtime_parity import probe_new_process
 
     release = install_portable_mcp.install(tmp_path / "发行")
     manager = tmp_path / "manager"
@@ -213,8 +227,42 @@ def test_manager_launch_rechecks_pinned_launcher_and_interpreter(tmp_path, monke
     pointer.write_text(json.dumps(broken), encoding="utf-8")
     rejected = codex_install.verify_install(manager)
     assert rejected["error_code"] == "manager_active_interpreter_unavailable"
+    probe = probe_new_process(manager, include_binding=True)
+    assert probe["status"] == "error" and probe["error_code"] == rejected["error_code"]
+    assert probe["python"] == broken["current"]["python"]
     pointer.write_bytes(state)
     assert codex_install.verify_install(manager)["status"] == "verified"
+    assert probe_new_process(manager, include_binding=True)["active_binding_status"] == "confirmed"
+
+
+def test_activation_cannot_publish_interpreter_missing_core_dependencies(tmp_path):
+    from venv import EnvBuilder
+
+    from tools.mcp import install_portable_mcp, manage_portable_mcp
+    from tools.mcp.runtime_parity import probe_new_process
+
+    manager = tmp_path / "管理 入口"
+    release = install_portable_mcp.install(tmp_path / "发行 一")
+    candidate = install_portable_mcp.install(tmp_path / "发行 二")
+    manage_portable_mcp.activate(manager, release, Path(sys.executable))
+    state = (manager / "active-release.json").read_bytes()
+    environment = tmp_path / "no dependencies"
+    EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(environment)
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    probe = probe_new_process(candidate, str(python))
+    assert probe["status"] == "error" and probe["error_code"] == "runtime_dependency_missing"
+    assert probe["missing_dependency"] == "mcp" and Path(probe["python"]) == python
+    assert probe["installed_integrity_verified"] and not probe["runtime_imports_verified"]
+    with pytest.raises(manage_portable_mcp.ManagerFailure) as error:
+        manage_portable_mcp.activate(manager, candidate, python)
+    assert error.value.fields["verification_error_code"] == "runtime_dependency_missing"
+    assert error.value.fields["dependency"] == "mcp"
+    assert (manager / "active-release.json").read_bytes() == state
+    activated = manage_portable_mcp.activate(manager, candidate, Path(sys.executable))
+    assert activated["previous"]["release"] == str(release)
+    fresh = probe_new_process(manager, include_binding=True)
+    assert fresh["active_binding_status"] == "confirmed"
+    assert fresh["probed_release"] == activated["current"]
 
 
 def test_activation_rejects_release_and_manager_links(tmp_path):
