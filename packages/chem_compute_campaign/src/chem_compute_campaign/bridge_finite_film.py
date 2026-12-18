@@ -28,6 +28,15 @@ class SweepCondition(Input):
     index: Annotated[int, Field(ge=0)]
 
 
+class FilmComponent(Input):
+    """One finite reservoir coupled to one explicitly typed surface population."""
+
+    reservoir: Name
+    adsorption_step: Name
+    site_type: Name
+    site_count: Annotated[int, Field(ge=1, le=64)]
+
+
 class FiniteFilm(Input):
     reservoir: Name
     adsorption_step: Name
@@ -45,6 +54,15 @@ class FiniteFilm(Input):
     event_budget: Annotated[int, Field(ge=1, le=4096)] = 4096
     checkpoint: dict | None = None
     sweep_condition: SweepCondition | None = None
+    components: list[FilmComponent] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=8,
+        description=(
+            "Explicit reservoir/site populations for multi-component finite films. "
+            "Each component is independently inventory-audited."
+        ),
+    )
 
 
 def _integer_inventory(value):
@@ -120,6 +138,298 @@ def _closed_cell(prediction, cfg):
     covered = _integer_inventory(cfg.site_count * prediction["initial"][occupied])
     horizon = prediction["time_s"]
     return ads, product_rates, capacity, count, covered, layer, horizon
+
+
+def _component_cell(prediction, cfg):
+    """Validate and normalize an explicit multi-reservoir film declaration."""
+    components = cfg.components
+    if not components:
+        raise ValueError("finite_film_components_required")
+    film = prediction.get("film_boundary") or {}
+    reservoirs = {component.reservoir for component in components}
+    site_types = {component.site_type for component in components}
+    if (
+        prediction.get("type") != "open_mass_action"
+        or set(film) != reservoirs
+        or prediction.get("lateral_interactions")
+        or prediction.get("potential_response")
+    ):
+        raise ValueError("finite_film_components_require_fixed_open_network")
+    if len(reservoirs) != len(components) or len(site_types) != len(components):
+        raise ValueError("finite_film_components_require_unique_reservoirs_and_site_types")
+    if sum(component.site_count for component in components) != cfg.site_count:
+        raise ValueError("finite_film_component_site_counts_must_sum_to_site_count")
+    rates = {row["ts"]: row for row in prediction["rates"]}
+    requested = [component.adsorption_step for component in components]
+    if len(set(requested)) != len(requested) or any(step not in rates for step in requested):
+        raise ValueError("finite_film_components_require_distinct_adsorption_steps")
+    if any(
+        row["reference_state"] != "solution-1M" or row.get("coverage_barrier")
+        for row in rates.values()
+        if row["ts"] in requested or row["ts"] in cfg.product_steps
+    ):
+        raise ValueError("finite_film_requires_fixed_solution_1M_rates")
+    species = prediction["species"]
+    if not prediction["pools"] or any(value <= 0 for value in prediction["pools"].values()):
+        raise ValueError("finite_film_components_require_positive_site_pools")
+    if not site_types <= set(prediction["pools"]):
+        raise ValueError("finite_film_components_require_declared_site_pools")
+    activities = prediction["reservoir_activities"]
+    normalized = []
+    seen_surface = set()
+    temperatures = set()
+    for component in components:
+        row = rates[component.adsorption_step]
+        if (set(row["reactants"]) | set(row["products"])) - set(species):
+            raise ValueError("finite_film_component_unknown_species")
+        reactant_surface = [
+            name for name, amount in row["reactants"].items() if species[name]["sites"] and amount == 1
+        ]
+        product_surface = [
+            name for name, amount in row["products"].items() if species[name]["sites"] and amount == 1
+        ]
+        if (
+            row["reactants"].get(component.reservoir) != 1
+            or len(reactant_surface) != 1
+            or len(product_surface) != 1
+            or set(row["reactants"]) != {reactant_surface[0], component.reservoir}
+            or set(row["products"]) != {product_surface[0]}
+            or species[reactant_surface[0]]["sites"] != {component.site_type: 1}
+            or species[product_surface[0]]["sites"] != {component.site_type: 1}
+            or reactant_surface[0] in seen_surface
+            or product_surface[0] in seen_surface
+        ):
+            raise ValueError("finite_film_component_requires_unit_site_adsorption")
+        seen_surface.update((reactant_surface[0], product_surface[0]))
+        layer = film[component.reservoir]
+        if cfg.exchange_model == "immigration_death" and (
+            "bulk_activity" not in layer or "exchange_s_inv" not in layer
+        ):
+            raise ValueError("finite_film_components_require_open_exchange_parameters")
+        capacity = component.site_count * layer["amount_per_site_per_activity"]
+        if not math.isfinite(capacity) or capacity <= 0:
+            raise ValueError("finite_film_invalid_cell_capacity")
+        count = _integer_inventory(capacity * layer["initial_activity"])
+        covered = _integer_inventory(
+            component.site_count * prediction["initial"].get(product_surface[0], 0.0)
+        )
+        if covered > component.site_count:
+            raise ValueError("finite_film_component_initial_coverage_exceeds_capacity")
+        temperatures.add(row["temperature_k"])
+        normalized.append(
+            dict(
+                reservoir=component.reservoir,
+                adsorption_step=component.adsorption_step,
+                site_type=component.site_type,
+                site_count=component.site_count,
+                vacant=reactant_surface[0],
+                occupied=product_surface[0],
+                layer=layer,
+                capacity=capacity,
+                initial_count=count,
+                covered=covered,
+            )
+        )
+    if len(temperatures) != 1:
+        raise ValueError("finite_film_components_require_common_temperature")
+    product_rates = {}
+    product_steps = {}
+    product_component = {}
+    for key in cfg.product_steps:
+        if key not in rates:
+            raise ValueError("finite_film_components_require_complete_product_network")
+        row = rates[key]
+        matches = [item for item in normalized if row["reactants"] == {item["occupied"]: 1}]
+        products = row["products"].keys() - {item["vacant"] for item in matches}
+        if (
+            len(matches) != 1
+            or len(products) != 1
+            or row["products"] != {matches[0]["vacant"]: 1, next(iter(products)): 1}
+            or next(iter(products)) in reservoirs
+            or activities.get(next(iter(products))) != 0
+            or next(iter(products)) in product_rates
+        ):
+            raise ValueError("finite_film_components_require_distinct_zero_activity_product_sinks")
+        product = next(iter(products))
+        product_rates[product] = row["forward_s_inv"]
+        product_steps[product] = key
+        product_component[product] = matches[0]["site_type"]
+    if (cfg.volume_nm3 is None) != (cfg.volume_source_ref is None):
+        raise ValueError("finite_film_requires_volume_and_source_together")
+    if cfg.volume_nm3 is not None:
+        expected_capacity = cfg.volume_nm3 * 1e-24 * Avogadro
+        if any(
+            not math.isclose(item["capacity"], expected_capacity, rel_tol=1e-8)
+            for item in normalized
+        ):
+            raise ValueError("finite_film_components_volume_disagrees_with_ideal_1M_capacity")
+    return dict(
+        components=normalized,
+        products=product_rates,
+        product_steps=product_steps,
+        product_component=product_component,
+        rates=rates,
+        horizon=prediction["time_s"],
+        temperature_k=next(iter(temperatures)),
+    )
+
+
+def _component_model_document(cfg, params, source):
+    components = params["components"]
+    product_order = list(params["products"])
+    product_names = {name: f"product:{name}" for name in product_order}
+    sites = []
+    site_types = {}
+    inventory = {}
+    rules = []
+    for item in components:
+        site_types[item["site_type"]] = ["*", item["occupied"]]
+        sites.extend(
+            {
+                "id": f"{item['site_type']}-{index}",
+                "site_type": item["site_type"],
+                "initial": item["occupied"] if index < item["covered"] else "*",
+            }
+            for index in range(item["site_count"])
+        )
+        inventory[item["reservoir"]] = {
+            "initial_amount": item["initial_count"],
+            "source": item["layer"]["evidence"],
+            "amount_per_activity": item["layer"]["amount_per_site_per_activity"],
+        }
+        rate = params["rates"][item["adsorption_step"]]
+        rules.append(
+            {
+                "id": item["adsorption_step"],
+                "roles": [
+                    {"site_type": item["site_type"], "before": "*", "after": item["occupied"]}
+                ],
+                "rate": {
+                    "mode": "supplied",
+                    "forward_s_inv": rate["forward_s_inv"] / item["capacity"],
+                    "reverse_s_inv": rate["reverse_s_inv"],
+                    "unit": "s^-1",
+                    "source": "MKM:" + rate["ts"],
+                    "evidence_kind": "replay",
+                    "reservoir_change": {item["reservoir"]: -1},
+                },
+            }
+        )
+    for product, rate in params["products"].items():
+        item = next(row for row in components if row["site_type"] == params["product_component"][product])
+        rules.append(
+            {
+                "id": params["product_steps"][product],
+                "roles": [{"site_type": item["site_type"], "before": item["occupied"], "after": "*"}],
+                "rate": {
+                    "mode": "supplied",
+                    "forward_s_inv": rate,
+                    "reverse_s_inv": 0.0,
+                    "unit": "s^-1",
+                    "source": "MKM:product",
+                    "evidence_kind": "replay",
+                    "reservoir_change": {product_names[product]: 1},
+                },
+            }
+        )
+        inventory[product_names[product]] = {
+            "initial_amount": 0,
+            "refill_rate_per_s": 0,
+            "source": "finite-film-product-counter",
+        }
+    if cfg.exchange_model == "immigration_death":
+        for item in components:
+            layer = item["layer"]
+            if not layer["exchange_s_inv"]:
+                continue
+            bulk_type = f"film-bulk:{item['reservoir']}"
+            site_types[bulk_type] = ["0", "1"]
+            sites.append({"id": bulk_type, "site_type": bulk_type, "initial": "0"})
+            feed = layer["exchange_s_inv"] * item["capacity"] * layer["bulk_activity"]
+            for direction, rate, change in (
+                ("feed", feed, 1),
+                ("efflux", layer["exchange_s_inv"], -1),
+            ):
+                if rate:
+                    for before, after in (("0", "1"), ("1", "0")):
+                        rules.append(
+                            {
+                                "id": f"film-bulk:{item['reservoir']}:{direction}:{before}",
+                                "pathway": direction,
+                                "roles": [{"site_type": bulk_type, "before": before, "after": after}],
+                                "rate": {
+                                    "mode": "supplied",
+                                    "forward_s_inv": rate,
+                                    "reverse_s_inv": 0.0,
+                                    "unit": "s^-1",
+                                    "source": layer["evidence"],
+                                    "evidence_kind": "replay",
+                                    "reservoir_change": {item["reservoir"]: change},
+                                },
+                            }
+                        )
+    return {
+        "lattice": {"mode": "explicit", "source": f"{source}; {cfg.site_equivalence_ref}", "sites": sites, "edges": []},
+        "site_types": site_types,
+        "tof_site_types": [item["site_type"] for item in components],
+        "rules": rules,
+        "inventory": inventory,
+        "seeds": cfg.seeds,
+        "equilibration_s": 0.0,
+        "end_time_s": params["horizon"],
+        "production_blocks": 4,
+    }
+
+
+def _run_components(cfg, params, source):
+    native = run_lattice_kmc(
+        _component_model_document(cfg, params, source),
+        options={"event_budget": cfg.event_budget, "detail": "replicas", "rate_update": "full"},
+        checkpoint=cfg.checkpoint,
+    )
+    product_order = list(params["products"])
+    rows = []
+    for row in native["replicas"]:
+        product_counts = {
+            product: _integer_inventory(row["inventory"][f"product:{product}"])
+            for product in product_order
+        }
+        occupied = {
+            item["site_type"]: sum(
+                state == item["occupied"]
+                for site, state in row["site_state"].items()
+                if site.startswith(item["site_type"] + "-")
+            )
+            for item in params["components"]
+        }
+        audit = {
+            "status": "unknown"
+            if row["inventory_trace_truncated"]
+            else "verified",
+            "basis": "native_inventory_balance",
+            "reservoirs": row["inventory_balance"],
+            "event_count": row["inventory_event_count"],
+            "retained_event_count": row["inventory_trace_count"],
+            "trace_truncated": row["inventory_trace_truncated"],
+        }
+        rows.append(
+            {
+                "seed": row["seed"],
+                "final_inventory": row["inventory"],
+                "final_occupied_sites_by_type": occupied,
+                "product_counts": product_counts,
+                "observation_time_s": row["trajectory_time_s"],
+                "spatial_event_count": row["inventory_event_count"],
+                "retained_spatial_event_count": row["inventory_trace_count"],
+                "inventory_audit": audit,
+                **(
+                    {"inventory_events": row["inventory_events"]}
+                    if row["seed"] in cfg.trace_seeds
+                    else {}
+                ),
+            }
+        )
+    return native, rows
 
 
 def _exchange_bound(cfg, parameters, upstream):
@@ -432,6 +742,99 @@ def _open_equilibrium(parameters):
     )
 
 
+def _solve_components(cfg, params, source, upstream):
+    native, rows = _run_components(cfg, params, source)
+    products = params["products"]
+    selection = None
+    if products and native["status"] == "complete":
+        product_order = list(products)
+        samples = np.asarray([[row["product_counts"][key] for key in product_order] for row in rows])
+        scale = cfg.site_count * params["horizon"]
+        flux = dict(zip(product_order, samples.mean(0) / scale, strict=True))
+        selection = net_product_selectivity(flux, product_order, dict.fromkeys(product_order, 0.0))
+        selection["flux_per_site_s"] = flux
+        selection["sampling_covariance_per_site_s2"] = (
+            np.atleast_2d(np.cov(samples.T, ddof=1)) / len(rows) / scale**2
+        ).tolist()
+        selection["product_order"] = product_order
+        selection["conditional_ratio_evidence"] = (
+            dict(
+                zip(
+                    product_order,
+                    paired_ratio_evidence(
+                        samples.tolist(), [1.0] * len(product_order), selection["values"].values()
+                    ),
+                    strict=True,
+                )
+            )
+            if selection["values"] is not None
+            else None
+        )
+    return dict(
+        status="ok" if native["status"] == "complete" else "partial",
+        model=f"{cfg.exchange_model}_multi_component_finite_film_reference",
+        solver=native["solver"],
+        rate_update=native["rate_update"],
+        solver_input_sha256=native["input_sha256"],
+        solver_result_status=native["status"],
+        **({"checkpoint": native["checkpoint"]} if native["status"] != "complete" else {}),
+        source_ref=source,
+        site_equivalence_ref=cfg.site_equivalence_ref,
+        coupled_to_spatial_events=True,
+        reference_state="solution-1M",
+        temperature_k=params["temperature_k"],
+        amount_per_activity={
+            item["reservoir"]: item["capacity"] for item in params["components"]
+        },
+        bulk_activity={
+            item["reservoir"]: item["layer"].get(
+                "bulk_activity", item["layer"]["initial_activity"]
+            )
+            for item in params["components"]
+        },
+        exchange_s_inv={
+            item["reservoir"]: item["layer"].get("exchange_s_inv", 0.0)
+            if cfg.exchange_model == "immigration_death"
+            else 0.0
+            for item in params["components"]
+        },
+        rates_per_assignment_s_inv={
+            "adsorption_at_unit_activity": {
+                item["reservoir"]: params["rates"][item["adsorption_step"]]["forward_s_inv"]
+                for item in params["components"]
+            },
+            "desorption": {
+                item["reservoir"]: params["rates"][item["adsorption_step"]]["reverse_s_inv"]
+                for item in params["components"]
+            },
+            "product_sinks": products,
+        },
+        components=[
+            {
+                "reservoir": item["reservoir"],
+                "site_type": item["site_type"],
+                "site_count": item["site_count"],
+                "initial_count": item["initial_count"],
+                "initial_occupied_sites": item["covered"],
+                "occupied_state": item["occupied"],
+            }
+            for item in params["components"]
+        ],
+        product_steps=params["product_steps"],
+        conditional_product_ratio=_product_ratio(cfg, products, params["temperature_k"]),
+        product_selectivity=selection,
+        omitted_exchange_evidence=None,
+        thermal_flux_uncertainty="not_propagated",
+        upstream_sampling=dict(
+            status=upstream.get("status", "not_supplied"),
+            propagated_to_closed_spatial_rates=False,
+        ),
+        replicas=rows,
+        scientific_qualification="not_evaluated",
+        can_promote_to_success=False,
+    )
+
+
 def solve_finite_film(prediction, request, source):
     cfg = FiniteFilm.model_validate(request)
     if (
@@ -462,6 +865,15 @@ def solve_finite_film(prediction, request, source):
         prediction = row["prediction"]
     elif cfg.sweep_condition is not None:
         raise ValueError("finite_film_requires_matching_sweep_grid_and_condition")
+    if cfg.components is not None:
+        if cfg.product_barrier_covariance is not None and not cfg.product_steps:
+            raise ValueError("finite_film_barrier_covariance_requires_product_steps")
+        return _solve_components(
+            cfg,
+            _component_cell(prediction, cfg),
+            source,
+            prediction.get("uncertainty", {}),
+        )
     params = _closed_cell(prediction, cfg)
     ads, products, capacity, initial, covered, _, horizon = params
     upstream = prediction.get("uncertainty", {})

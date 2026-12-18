@@ -1021,6 +1021,7 @@ def test_closed_finite_film_from_recorded_mkm_across_processes(tmp_path, monkeyp
             second, call, {"task": scope | {"snapshot_page": {"finite_film_schema": True}}}, 41
         )
         assert "site_count" in schema["schema"]["properties"]
+        assert "components" in schema["schema"]["properties"]
         inspect["product_barrier_covariance"] = {
             "steps": ["left", "right"],
             "covariance_ev2": [[0.0001, 0.00005], [0.00005, 0.0001]],
@@ -1242,6 +1243,207 @@ def test_closed_finite_film_from_recorded_mkm_across_processes(tmp_path, monkeyp
         fed = call_mcp_tool(third, call, {"task": args}, 65)["finite_film"]
         assert fed["sweep_condition"]["reservoir"]["id"] == "feed"
         assert any(row["inventory_audit"]["feed_count"] > 0 for row in fed["replicas"])
+
+
+def test_multi_component_finite_film_uses_typed_site_and_reservoir_inventories():
+    from chem_compute_campaign.bridge_finite_film import solve_finite_film
+
+    prediction = {
+        "type": "open_mass_action",
+        "film_boundary": {
+            "C": {
+                "initial_activity": 1.0,
+                "exchange_s_inv": 0.0,
+                "amount_per_site_per_activity": 1.0,
+                "evidence": "constructed C reservoir",
+            },
+            "N": {
+                "initial_activity": 1.0,
+                "exchange_s_inv": 0.0,
+                "amount_per_site_per_activity": 1.0,
+                "evidence": "constructed N reservoir",
+            },
+        },
+        "rates": [
+            {
+                "ts": "ads-C",
+                "reactants": {"vacant-top": 1, "C": 1},
+                "products": {"C-top": 1},
+                "forward_s_inv": 2.0,
+                "reverse_s_inv": 1.0,
+                "reference_state": "solution-1M",
+                "temperature_k": 300.0,
+            },
+            {
+                "ts": "ads-N",
+                "reactants": {"vacant-bridge": 1, "N": 1},
+                "products": {"N-bridge": 1},
+                "forward_s_inv": 3.0,
+                "reverse_s_inv": 2.0,
+                "reference_state": "solution-1M",
+                "temperature_k": 300.0,
+            },
+        ],
+        "species": {
+            "vacant-top": {"sites": {"top": 1}},
+            "C-top": {"sites": {"top": 1}},
+            "vacant-bridge": {"sites": {"bridge": 1}},
+            "N-bridge": {"sites": {"bridge": 1}},
+            "C": {"sites": {}},
+            "N": {"sites": {}},
+        },
+        "pools": {"top": 1.0, "bridge": 1.0},
+        "reservoir_activities": {"C": 1.0, "N": 1.0},
+        "initial": {"C-top": 0.0, "N-bridge": 0.0},
+        "time_s": 2.0,
+    }
+    result = solve_finite_film(
+        prediction,
+        {
+            "reservoir": "C",
+            "adsorption_step": "ads-C",
+            "components": [
+                {"reservoir": "C", "adsorption_step": "ads-C", "site_type": "top", "site_count": 2},
+                {"reservoir": "N", "adsorption_step": "ads-N", "site_type": "bridge", "site_count": 1},
+            ],
+            "site_count": 3,
+            "seeds": [2, 7],
+            "max_omitted_exchange_probability": 0.5,
+            "site_equivalence_ref": "constructed typed site populations",
+            "trace_seeds": [2],
+            "event_budget": 256,
+        },
+        "test:multi-component",
+    )
+    assert result["status"] == "ok"
+    assert result["model"] == "closed_multi_component_finite_film_reference"
+    assert result["amount_per_activity"] == {"C": 2.0, "N": 1.0}
+    assert {row["site_type"] for row in result["components"]} == {"top", "bridge"}
+    for row in result["replicas"]:
+        assert row["inventory_audit"]["status"] == "verified"
+        assert set(row["final_inventory"]) >= {"C", "N"}
+        assert row["final_occupied_sites_by_type"]["top"] <= 2
+        assert row["final_occupied_sites_by_type"]["bridge"] <= 1
+    assert "inventory_events" in result["replicas"][0]
+
+    opened = deepcopy(prediction)
+    for layer in opened["film_boundary"].values():
+        layer.update(initial_activity=0.0, bulk_activity=1.0, exchange_s_inv=2.0)
+    open_result = solve_finite_film(
+        opened,
+        {
+            "reservoir": "C",
+            "adsorption_step": "ads-C",
+            "components": [
+                {"reservoir": "C", "adsorption_step": "ads-C", "site_type": "top", "site_count": 2},
+                {"reservoir": "N", "adsorption_step": "ads-N", "site_type": "bridge", "site_count": 1},
+            ],
+            "site_count": 3,
+            "seeds": [2, 7],
+            "max_omitted_exchange_probability": 0.5,
+            "site_equivalence_ref": "constructed typed site populations",
+            "trace_seeds": [2],
+            "exchange_model": "immigration_death",
+            "event_budget": 256,
+        },
+        "test:multi-component-open",
+    )
+    assert open_result["status"] == "ok"
+    assert open_result["exchange_s_inv"] == {"C": 2.0, "N": 2.0}
+    assert any(
+        event["rule_id"].startswith("film-bulk:C:feed")
+        for row in open_result["replicas"]
+        for event in row.get("inventory_events", [])
+    )
+
+    wrong_temperature = deepcopy(prediction)
+    wrong_temperature["rates"][1]["temperature_k"] = 310.0
+    with pytest.raises(ValueError, match="finite_film_components_require_common_temperature"):
+        solve_finite_film(
+            wrong_temperature,
+            {
+                "reservoir": "C",
+                "adsorption_step": "ads-C",
+                "components": [
+                    {"reservoir": "C", "adsorption_step": "ads-C", "site_type": "top", "site_count": 2},
+                    {"reservoir": "N", "adsorption_step": "ads-N", "site_type": "bridge", "site_count": 1},
+                ],
+                "site_count": 3,
+                "seeds": [2, 7],
+                "max_omitted_exchange_probability": 0.5,
+                "site_equivalence_ref": "constructed typed site populations",
+            },
+            "test:multi-component-invalid-temperature",
+        )
+
+
+def test_multi_component_finite_film_source_mcp_round_trip(tmp_path, monkeypatch):
+    from test_md_profile_handoff import coupled
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    call = "chem_compute_campaign_plan_followups"
+    args = kinetics_case("finite-film-reference")
+    scope = {key: val for key, val in args.items() if key not in {"since_token", "snapshot_page"}}
+    with _bridge_process() as process:
+        md = _md_receipt(process, tmp_path, aimd=True, mlp=True, mlp_segments=True)
+        net = _reduced_film_fixture(coupled(md))
+        net["species"]["vacant-bridge"] = dict(net["species"]["*"], sites={"bridge": 1})
+        net["species"]["N-bridge"] = dict(net["species"]["CO*"], sites={"bridge": 1})
+        net["species"]["Nfeed"] = dict(net["species"]["CO"], sites={}, activity=1.0)
+        net["initial"]["N-bridge"] = 0.0
+        net["initial"]["vacant-bridge"] = 1.0
+        net["pools"]["bridge"] = 1.0
+        net["film_boundary"]["Nfeed"] = {
+            "initial_activity": 1.0,
+            "exchange_s_inv": 0.0,
+            "amount_per_site_per_activity": 1.0,
+            "evidence": "constructed N reservoir",
+        }
+        net["steps"].append(
+            dict(
+                net["steps"][0],
+                ts="tsN",
+                reactants={"vacant-bridge": 1, "Nfeed": 1},
+                products={"N-bridge": 1},
+                connectivity_evidence="Nfeed.adsorption",
+            )
+        )
+        published = call_mcp_tool(
+            process,
+            call,
+            {"task": scope | {"items": [task("mean", net)], "detail_ids": ["mean"]}},
+            70,
+        )
+        assert published["status"] == "ok", published
+        args["since_token"] = published["snapshot_token"]
+        inspect = args["snapshot_page"]["inspect"]["finite_film"]
+        args["snapshot_page"]["inspect"]["task_id"] = "mean"
+        inspect.update(
+            reservoir="CO",
+            adsorption_step="tsC",
+            product_steps=[],
+            components=[
+                {"reservoir": "CO", "adsorption_step": "tsC", "site_type": "M", "site_count": 1},
+                {
+                    "reservoir": "Nfeed",
+                    "adsorption_step": "tsN",
+                    "site_type": "bridge",
+                    "site_count": 1,
+                },
+            ],
+            site_count=2,
+            seeds=[2, 7],
+            trace_seeds=[2],
+            max_omitted_exchange_probability=0.5,
+            site_equivalence_ref="constructed source-MCP typed populations",
+        )
+        result = call_mcp_tool(process, call, {"task": args}, 72)
+        assert result["status"] == "ok", result
+        model = result["finite_film"]
+        assert model["model"] == "closed_multi_component_finite_film_reference"
+        assert model["amount_per_activity"] == {"CO": 1.0, "Nfeed": 1.0}
+        assert all(row["inventory_audit"]["status"] == "verified" for row in model["replicas"])
 
 
 def _spatial_task(predictor, frame):
