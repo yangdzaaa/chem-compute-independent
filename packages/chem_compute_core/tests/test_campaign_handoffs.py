@@ -426,6 +426,7 @@ def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch)
         barrier_reference_descriptor=descriptor,
         species_names=species_names,
         coverage_species=list(model.adsorbate_names),
+        selectivity_products=["CO2_g"],
         steps=steps,
         source="CatMAP upstream CO oxidation fixture with CO2_g pressure zero",
     )
@@ -516,6 +517,9 @@ def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch)
         assert output["readback"]["non_equilibrium"]["status"] == "reservoir_driven"
         assert output["readback"]["non_equilibrium"]["positive_flux_points"] == 1
         assert output["readback"]["non_equilibrium"]["negative_flux_points"] == 2
+        selectivity = output["readback"]["non_equilibrium"]["selectivity"][0]
+        assert selectivity["status"] == "resolved"
+        assert selectivity["values"] == {"CO2_g": pytest.approx(1.0)}
         assert output["result"]["points"][0]["net_gas_flux_per_site_s"] == gas_flux
         assert output["readback"]["evaluated_points"] == 1
         compared = output["comparison"]
@@ -533,6 +537,71 @@ def test_native_catmap_nonequilibrium_co_oxidation_replay(tmp_path, monkeypatch)
         assert mismatched["required_followups"][0]["comparison"]["status"] == "condition_mismatch"
         net["species"]["CO_g"]["standard_pressure_bar"] = 1.0
         assert call_mcp_tool(process, "chem_compute_campaign_plan_followups", read, 6) == replayed
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_catmap_selectivity_requires_gas_product_and_withholds_consumed_product(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = skill_example("chem-reaction-kinetics", tool, case="catmap-data-export")
+    export = args["task"]["handoff"]["catmap_export"]
+    export["selectivity_products"] = ["A*"]
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        },
+    )
+    try:
+        initialize_mcp(process)
+        rejected = call_mcp_tool(process, tool, args, 1)
+        assert "selectivity_products_must_be_declared_gas_species" in repr(rejected["caveats"])
+        export["selectivity_products"] = []
+        export["species_names"].append("A")
+        export["gas_partial_pressures_bar"] = {"A": 1.0}
+        export["pressure_bar"] = 1.0
+        exported = call_mcp_tool(process, tool, args, 2)["required_followups"][0]
+        bound = args["task"]["handoff"]["catmap_export"]
+        read = {
+            "task": dict(
+                args["task"],
+                handoff={
+                    "catmap_readback": {
+                        "payload": exported["payload"],
+                        "payload_sha256": exported["payload_sha256"],
+                        "result": {
+                            "source_version": "fixture",
+                            "source_sha256": "0" * 64,
+                            "points": [
+                                {
+                                    "descriptor": bound["descriptor_values"][0],
+                                    "coverage": {"A*": 0.3},
+                                    "net_gas_flux_per_site_s": {"A": -1.0},
+                                }
+                            ],
+                        },
+                    }
+                },
+            )
+        }
+        # Re-export with a declared product to exercise the unresolved branch.
+        payload = dict(exported["payload"], selectivity_products=["A"])
+        import hashlib
+        import json
+
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        read["task"]["handoff"]["catmap_readback"]["payload"] = payload
+        read["task"]["handoff"]["catmap_readback"]["payload_sha256"] = digest
+        result = call_mcp_tool(process, tool, read, 3)["required_followups"][0]
+        row = result["readback"]["non_equilibrium"]["selectivity"][0]
+        assert row["status"] == "negative_net_product"
+        assert row["values"] is None
     finally:
         process.terminate()
         process.wait(timeout=10)
