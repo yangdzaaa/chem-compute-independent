@@ -320,6 +320,9 @@ def test_multi_model_candidate_ranking_skill_through_source_stdio(tmp_path, monk
         assert multi["objective_conflicts"][0]["status"] == "conflicting"
         assert len(multi["records"]) == 2
         assert multi["page"] == dict(total=4, offset=0, returned=2, next_offset=2)
+        assert multi["relative_decomposition"][0]["page"] == dict(
+            total=0, offset=0, returned=0, next_offset=None
+        )
         broken = deepcopy(request)
         broken["candidate_explanation"]["multi_model_ranking"]["models"][1][
             "expected_artifact_sha256"
@@ -329,6 +332,39 @@ def test_multi_model_candidate_ranking_skill_through_source_stdio(tmp_path, monk
         single = degraded["receipt"]["portable_replay"]["candidates"]["multi_model_ranking"]
         assert single["status"] == "single_objective_only"
         assert single["successful_models"] == ["energy"]
+        assert "energy" in single["records"][0]["objective_scores"]
+
+        # Exercise the exact two-objective path at its larger pool limit.
+        large_pool = [
+            dict(sample_id=f"large-{i:05d}", values=[0.25 * (i % 4), -0.25 * (i % 4), 0.1, 1.0])
+            for i in range(10000)
+        ]
+        large = dict(
+            request, candidate_explanation=dict(request["candidate_explanation"], candidates=large_pool),
+            candidate_limit=16, cache_scope="cross_process",
+        )
+        started = perf_counter()
+        initial = call(large)["receipt"]
+        cold = perf_counter() - started
+        started = perf_counter()
+        final = call(dict(
+            large, candidate_offset=9999, expected_analysis_sha256=initial["analysis_sha256"],
+        ))["receipt"]
+        next_seconds = perf_counter() - started
+        initial_multi = initial["portable_replay"]["candidates"]["multi_model_ranking"]
+        final_multi = final["portable_replay"]["candidates"]["multi_model_ranking"]
+        assert initial_multi["page"]["total"] == 10000
+        assert final_multi["records_sha256"] == initial_multi["records_sha256"]
+        assert final_multi["records"][0]["sample_id"] == "large-09999"
+        assert final_multi["page"]["next_offset"] is None
+        assert not final_multi["records"][0]["internal_contributions"]
+        assert initial_multi["pareto_front_count"] > 0
+        assert final["cache_status"] == "cross_process_hit"
+        assert len(json.dumps(initial).encode()) < 100_000
+        print(
+            f"10k two-objective source stdio cold={cold:.3f}s follow-up={next_seconds:.3f}s "
+            f"receipt={len(json.dumps(initial).encode())} bytes, cache={final['cache_status']}"
+        )
 
 
 def test_multi_model_matrix_artifacts_keep_electronic_contract(tmp_path, monkeypatch):
@@ -345,7 +381,9 @@ def test_multi_model_matrix_artifacts_keep_electronic_contract(tmp_path, monkeyp
     alternate["target"] = dict(name="free_energy", unit="kJ/mol", source="dft")
     for row in alternate["labels"]:
         row["label"] = -row["label"]
-    example = skill_example("chem-ml-real-compute-runbook", tool, case="tree-shap")
+    skill = "chem-ml-real-compute-runbook"
+    example = skill_example(skill, tool, case="tree-shap")
+    fit_example = skill_example(skill, tool, case="multiobjective-fit")["request"]
     example["project_root"] = str(tmp_path)
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
     with ExitStack() as stack:
@@ -364,13 +402,54 @@ def test_multi_model_matrix_artifacts_keep_electronic_contract(tmp_path, monkeyp
                 ),
                 next(ids),
             )
-            return response.get("result")
+            assert response["result"] is not None, (response.get("error") or {}).get("details")
+            return response["result"]
 
+        assert "ml-train" in call_mcp_tool(
+            server, "chem_compute_list_servers", {"compact": True}, next(ids),
+        )["servers"]
+        schema = call_mcp_tool(
+            server, "chem_compute_list_tools", dict(server="ml-train", tool=tool, detail="full"),
+            next(ids),
+        )["tools"][0]["inputSchema"]
+        assert "CandidateModelObjective" in schema["$defs"]
+        fit_example.update(targets=[reg, alternate], blind_objectives={})
+        trained = call(fit_example)
+        assert trained["status"] == "ok", trained
+        bundle = trained["receipt"]["bundle"]
+        assert digest(bundle) == trained["receipt"]["bundle_sha256"]
         first = call(reg)
-        second = call(alternate)
-        assert first["status"] == second["status"] == "ok"
+        assert first["status"] == "ok"
         receipt = first["receipt"]
-        alternate_receipt = second["receipt"]
+        assert bundle["models"][reg["target"]["name"]]["sha256"] == receipt["artifact_sha256"]
+        supported = matrix(20, 2, offset=19)
+        selection = skill_example(skill, tool, case="multiobjective-selection")["request"]
+        selection.update(
+            bundle=bundle, expected_bundle_sha256=trained["receipt"]["bundle_sha256"],
+            feature_matrix=supported,
+        )
+        selection["selection"].update(
+            rows=[
+                dict(sample_id=key, material_id=key, parent_id=key, rotation_group=key,
+                     cost=1, element="Fe", species="O")
+                for key in supported["samples"]
+            ],
+            objectives={
+                reg["target"]["name"]: dict(direction="minimize"),
+                "free_energy": dict(direction="maximize"),
+            },
+            front_verification=None, outside="exclude",
+        )
+        proposed = call(selection)
+        assert proposed["status"] == "ok", proposed.get("message")
+        plan = proposed["receipt"]["plan"]
+        models = [
+            dict(
+                name=name, artifact=item["artifact"], expected_artifact_sha256=item["sha256"],
+                direction="higher" if name == "free_energy" else "lower", degeneracy=0.01,
+            )
+            for name, item in bundle["models"].items()
+        ]
         request = dict(
             example["request"],
             regression=reg,
@@ -385,18 +464,17 @@ def test_multi_model_matrix_artifacts_keep_electronic_contract(tmp_path, monkeyp
             ablate=False,
             bootstrap_repeats=0,
             candidate_explanation=dict(
-                feature_matrices=[matrix(20, 2)],
+                feature_matrices=[supported, matrix(30, 2)],
+                pairs=[dict(left="s20", right="s21")],
+                contexts={
+                    key: dict(
+                        material_id=key, parent_id=key, composition="FeO", species="O",
+                        coverage_ml=0.25, reference="clean+O", settings_hash="pbe-450", element="Fe",
+                    )
+                    for key in supported["samples"]
+                },
                 multi_model_ranking=dict(
-                    models=[
-                        dict(
-                            name="energy", artifact=receipt["artifact"],
-                            expected_artifact_sha256=receipt["artifact_sha256"],
-                        ),
-                        dict(
-                            name="free_energy", artifact=alternate_receipt["artifact"],
-                            expected_artifact_sha256=alternate_receipt["artifact_sha256"],
-                        ),
-                    ],
+                    models=models,
                     k=1,
                     degeneracy=0.01,
                 ),
@@ -407,8 +485,37 @@ def test_multi_model_matrix_artifacts_keep_electronic_contract(tmp_path, monkeyp
         multi = result["receipt"]["portable_replay"]["candidates"]["multi_model_ranking"]
         assert multi["status"] == "descriptive"
         assert multi["feature_association"]["shared_feature_contract"] is True
-        assert multi["eligible_candidates"] == 0
+        assert multi["eligible_candidates"] == 2
         assert multi["excluded_candidates"] == 2
+        (pair,) = multi["candidate_pair_tradeoffs"]
+        assert pair["relationship"] == "left_dominates"
+        assert pair["objectives"]["free_energy"]["unit"] == "kJ/mol"
+        assert multi["objectives"]["free_energy"]["boundary"]["gap"] >= 0
+        for objective in pair["objectives"].values():
+            parts = objective["decomposition"]
+            assert parts["prediction_delta"] == pytest.approx(
+                parts["baseline_delta"] + sum(parts["contributions"].values())
+            )
+        bound = deepcopy(request)
+        candidate_options = bound["candidate_explanation"]
+        candidate_options["feature_matrices"] = [supported]
+        candidate_options["multi_model_ranking"]["selection_receipt"] = dict(
+            plan=plan, expected_sha256=plan["plan_sha256"], rows=selection["selection"]["rows"],
+        )
+        evidence = call(bound)["receipt"]["portable_replay"]["candidates"]["multi_model_ranking"]
+        assert evidence["selection_evidence"]["status"] == "scores_and_pool_checked"
+        assert evidence["pareto_front_ids"] == plan["pareto_front_ids"]
+        bound["candidate_explanation"]["multi_model_ranking"]["selection_receipt"]["rows"][0]["cost"] += 1
+        invalid = call(bound)["receipt"]["portable_replay"]["candidates"]["multi_model_ranking"]
+        assert invalid["selection_evidence"]["reason"] == "selection_pool_digest_mismatch"
+        assert invalid["records_sha256"] == evidence["records_sha256"]
+        exported = call(dict(
+            request, export_format="json", expected_page_sha256=result["receipt"]["page_sha256"],
+        ))["receipt"]
+        assert read_explanation_export(
+            exported, expected_sha256=exported["export"]["sha256"],
+            expected_page_sha256=result["receipt"]["page_sha256"],
+        )["portable_replay"]["candidates"]["multi_model_ranking"] == multi
 
 
 def test_cross_process_explanation_cache_reuses_and_recovers(tmp_path, monkeypatch):
@@ -490,19 +597,34 @@ def test_cross_process_explanation_cache_reuses_and_recovers(tmp_path, monkeypat
         assert second["receipt"]["cache_status"] == "cross_process_hit"
         cache_entries = list((tmp_path / ".chem-ml-feature-explanations").glob("*.json"))
         assert len(cache_entries) == 1
-        cache_entries[0].write_text("{broken", encoding="utf-8")
+        entry = json.loads(cache_entries[0].read_text(encoding="utf-8"))
+        entry["result"]["target"]["unit"] = "tampered"
+        cache_entries[0].write_text(json.dumps(entry), encoding="utf-8")
+        interrupted = cache_entries[0].with_name(f".{cache_entries[0].name[0]}-interrupted.tmp")
+        interrupted.write_text('{"partial":', encoding="utf-8")
     finally:
         server.terminate()
         server.wait(timeout=10)
 
-    server, call = start()
-    try:
-        recovered = call(request)["result"]
-        assert recovered["status"] == "ok", recovered
-        assert recovered["receipt"]["cache_status"] == "cross_process_miss"
-    finally:
-        server.terminate()
-        server.wait(timeout=10)
+    with ExitStack() as stack:
+        servers = [start(), start()]
+        for server, _ in servers:
+            stack.callback(server.wait, timeout=10)
+            stack.callback(server.terminate)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(call, request) for _, call in servers]
+            recovered = [future.result()["result"] for future in futures]
+        assert all(item["status"] == "ok" for item in recovered)
+        assert {item["receipt"]["cache_status"] for item in recovered} == {
+            "cross_process_miss", "cross_process_hit",
+        }
+        assert all(
+            item["receipt"]["page_sha256"] == first["receipt"]["page_sha256"] for item in recovered
+        )
+        assert not interrupted.exists()
+        discarded = servers[0][1](dict(request, cache_policy="discard"))["result"]["receipt"]
+        assert discarded["cache_status"] == "discarded"
+        assert not cache_entries[0].exists()
 
 
 @pytest.mark.parametrize("family", ["xgboost", "lightgbm", "catboost"])

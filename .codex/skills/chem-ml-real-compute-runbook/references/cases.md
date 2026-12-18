@@ -24,6 +24,14 @@ XGBoost、LightGBM 和 CatBoost 的局部解释用 `local_attribution="native_tr
 
 固定多个已导出的最终模型时，在 `candidate_explanation.multi_model_ranking.models` 中为每个目标提供唯一名称、完整 `artifact`、`expected_artifact_sha256` 和 `direction`。候选必须使用相同的有序特征列和单位定义。响应保留每个目标的 target、label reference、unit、selected features、leave-out 轴、域状态及最多 32 个 boosting 局部贡献，随机森林可对整个候选池重建路径贡献。`objective_conflicts` 给出共同候选的排名相关、次序冲突和 Top-k 重叠，`pareto_front_ids` 只在每个目标的已声明方向上做非支配排序，不进行不同物理单位的加权合成。`target_reference_conflict`、`outside_objective_support` 和 `single_objective_only` 都保留可用目标的结果及失败原因。跨金属、材料或母体的解释仍通过主请求的 `comparison_holdouts` 和各自调参回执验证，`stability.holdout_axes` 用于核对模型是否来自相同留组协议。模型内贡献属于拟合模型行为，目标间冲突需要共同参考态和独立标签解释。多目标排序的适用性上限是候选池和训练域内的模型诊断，不能代替多目标实验或 DFT 资格。
 
+先运行 `multiobjective-fit` 与 `multiobjective-selection` 示例。把经 `bundle_sha256` 核对的模型包中的 `models.<目标>.artifact` 和 `sha256` 分别填入解释请求的 `multi_model_ranking.models`。另用对应单目标训练回执绑定主分析。要核对推荐依据，在 `multi_model_ranking.selection_receipt` 提交原 `plan`、独立保留的 `expected_sha256` 和原顺序的 `rows`。解释端核对池的向量、来源和预算输入摘要、目标模型摘要与入选点预测。查看 `selection_evidence` 中实收的 Pareto 层、选择分数和成本。它未重算预算策略、区间覆盖或实验结果。回执或池变更时，以原输入重试；`blocked` 仍保留独立计算的解释。
+
+在 `candidate_explanation.pairs` 指定需要复核的候选对。对各目标检查 `candidate_pair_tradeoffs` 的右减左差值、目标量纲、参考态、基线差、分项贡献及残差。明确方向后，正的 `degradation_right_relative_to_left` 表示右侧较差。Pareto 关系按点预测的精确方向判定；`models[].degeneracy` 只记录目标单位下的近简并。一个目标失败时仍可查其余目标，缺失目标不可形成完整 Pareto 前沿。仅在同一目标定义和参考态下用 `relative_decomposition_limit` 选择至多 512 行做模型间差分。用 `relative_offset/relative_limit` 翻阅，保留分析摘要和该页摘要。秩冲突率以两目标均无并列的候选对为分母。 [SciPy Kendall tau-b](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.kendalltau.html)
+
+`training_interventional` 的默认背景仍是当前拟合训练集最多 100 行。设置 `background_rows` 与 `background_comparison_seed`，可在同一已拟合模型上重抽同样大小的背景，复核共享行数、背景摘要、基线差和贡献变化。查看 `explanation_stability` 中的共线组、测试域越界和盲组重叠，及 `local[].holdout_stability` 的跨折差异。背景扰动与训练重拟合是不同诊断。同一负载中每个候选的比较解释来自拟合模型；因果或外部预测精度需要独立证据。 [SHAP TreeExplainer](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html)
+
+两目标且无候选消融时，可检查最多 10,000 个候选。大池用 `candidate_offset/candidate_limit` 获取点预测、域和排名；用候选对指定需要贡献的行。目标单位和参考态保留在目标记录，精简回包以计数代替整池前沿 ID。对多页结果可显式使用 `cache_scope="cross_process"`，缓存完整分析每条最多 16 MiB，同锁前缀保留最近写入的两条。缓存命中会核对键、结果摘要与方法版本。缓存损坏可同请求重试，`cache_policy="discard"` 逐键移除并重新计算该次结果。过大的完整分析每页可重算，页校验仍有效。
+
 ## review:R15 · 数据泄漏与特征预处理
 
 scikit-learn 文档要求先划分数据，再用训练集拟合变换，并用该变换处理训练与测试输入。特征选择若先用全体数据拟合，同样会泄漏信息。

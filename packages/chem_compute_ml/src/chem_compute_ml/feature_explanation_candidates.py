@@ -1,6 +1,6 @@
 """Pairwise attributions and sensitivity of model-based candidate screening."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import fsum, isfinite
 from typing import Literal
 
@@ -10,7 +10,7 @@ from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.feature_explanation_statistics import paired_effect
 from chem_compute_ml.grouped_regression import _Record
 from chem_compute_ml.matrix_regression import digest
-from chem_compute_ml.regression_acquisition import _pareto_ranks
+from chem_compute_ml.regression_acquisition import AcquisitionRow, _pareto_ranks
 
 
 class CandidateContext(_Record):
@@ -82,6 +82,13 @@ class CandidateModelObjective(_Record):
     expected_artifact_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     direction: Literal["lower", "higher"] = "lower"
     objective_label: str | None = Field(default=None, max_length=160)
+    degeneracy: float | None = Field(default=None, ge=0, description="Tolerance in this target's unit.")
+
+
+class PinnedCandidateSelection(_Record):
+    plan: dict
+    expected_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    rows: list[AcquisitionRow] = Field(min_length=1, max_length=10000)
 
 
 class MultiModelRanking(_Record):
@@ -91,6 +98,8 @@ class MultiModelRanking(_Record):
     k: int = Field(ge=1, le=1000)
     degeneracy: float = Field(ge=0)
     require_shared_reference: bool = True
+    relative_decomposition_limit: int = Field(default=0, ge=0, le=512)
+    selection_receipt: PinnedCandidateSelection | None = None
 
     @model_validator(mode="after")
     def check_models(self):
@@ -398,6 +407,141 @@ def _rank_map(order):
     return {name: rank for rank, name in enumerate(order, start=1)}
 
 
+def _contribution_delta(left, right):
+    delta = right["prediction"] - left["prediction"]
+    baseline = right["baseline"] - left["baseline"]
+    terms = {
+        feature: right["contributions"][feature] - value
+        for feature, value in left["contributions"].items()
+    }
+    residual = fsum([baseline, *terms.values(), -delta])
+    tolerance = left["additivity_tolerance"] + right["additivity_tolerance"]
+    if not isfinite(residual) or abs(residual) > tolerance:
+        raise ValueError("objective_delta_additivity_failed")
+    return dict(
+        prediction_delta=delta, baseline_delta=baseline, contributions=terms,
+        additivity_residual=residual, additivity_tolerance=tolerance,
+    )
+
+
+def _pareto_pair(pair, models, contexts, primary_records, references_match):
+    left, right = pair.left, pair.right
+    anchor = [primary_records[left], primary_records[right]]
+    objectives = {}
+    signs = []
+    for name, model in models.items():
+        a, b = (model["predictions"][sample]["prediction"] for sample in (left, right))
+        details = model["contributions"]
+        scope = {"label_context": model["label_reference"], "target": model["target"]}
+        rows = [
+            dict(sample_id=sample, domain=model["domains"].get(sample, {"status": "unverified"}),
+                 element_support=item["element_support"])
+            for sample, item in zip((left, right), anchor, strict=True)
+        ]
+        reasons = comparison_reasons(rows, contexts, scope)
+        if pair.require_shared_parent and _pair_identity(
+            anchor[0]["source"], anchor[1]["source"],
+        )["status"] != "source_linked_shared_parent":
+            reasons.append("shared_parent_unverified")
+        oriented = (b - a) if model["direction"] == "lower" else (a - b)
+        signs.append((oriented > 0) - (oriented < 0))
+        decomposition = (
+            _contribution_delta(details[left], details[right])
+            if left in details and right in details else None
+        )
+        objectives[name] = dict(
+            unit=model["target"]["unit"], reference=model["label_reference"],
+            artifact_sha256=model["artifact_sha256"], direction=model["direction"],
+            prediction_delta=b - a, degradation_right_relative_to_left=oriented,
+            within_tolerance=abs(oriented) <= model["degeneracy"],
+            comparability_reasons=reasons, decomposition=decomposition,
+        )
+    relationship = "unavailable"
+    if len(models) >= 2 and references_match and not any(
+        item["comparability_reasons"] for item in objectives.values()
+    ):
+        relationship = (
+            "tradeoff" if min(signs) < 0 < max(signs) else
+            "left_dominates" if max(signs) > 0 else
+            "right_dominates" if min(signs) < 0 else "equal"
+        )
+    return dict(left=left, right=right, objectives=objectives, relationship=relationship)
+
+
+def _discordance(left, right):
+    from scipy.stats import kendalltau
+
+    def tied(values):
+        return sum(count * (count - 1) // 2 for count in Counter(values).values())
+
+    n = len(left)
+    total = n * (n - 1) // 2
+    left_ties, right_ties = tied(left), tied(right)
+    comparable = total - left_ties - right_ties + tied(zip(left, right, strict=True))
+    if not comparable:
+        return None, 0
+    tau = kendalltau(left, right).statistic
+    different = round((comparable - tau * ((total - left_ties) * (total - right_ties)) ** 0.5) / 2)
+    return different / comparable, comparable
+
+
+def _selection_evidence(selection, models, primary):
+    plan = selection.plan
+    pin = selection.expected_sha256
+    if (
+        plan.get("method") != "multiobjective_pareto_v1" or plan.get("plan_sha256") != pin
+        or digest({key: value for key, value in plan.items() if key != "plan_sha256"}) != pin
+    ):
+        return dict(status="blocked", reason="selection_plan_digest_mismatch")
+    proofs = {
+        name: {key: model[key] for key in ("artifact_sha256", "dataset_sha256", "parent_request_sha256")}
+        for name, model in models.items()
+    }
+    if plan.get("targets") != proofs:
+        return dict(status="blocked", reason="selection_objective_artifact_mismatch")
+    lookup = {row.sample_id: row for row in selection.rows}
+    if lookup.keys() != primary.keys() or len(lookup) != len(selection.rows):
+        return dict(status="blocked", reason="selection_pool_membership_mismatch")
+    linked = [
+        row.model_dump() | dict(
+            sample_id=row.sample_id, source_sha256=primary[row.sample_id]["source"].get("source_sha256"),
+            task_id=primary[row.sample_id]["source"].get("task_id"),
+            values_sha256=primary[row.sample_id]["feature_vector_sha256"],
+        )
+        for row in selection.rows
+    ]
+    if any(not row["source_sha256"] or not row["task_id"] for row in linked) or digest(linked) != plan.get("pool_sha256"):
+        return dict(status="blocked", reason="selection_pool_digest_mismatch")
+    scores = plan.get("selected_predictions")
+    choices = plan.get("selected")
+    if (
+        not isinstance(scores, dict) or not isinstance(choices, list)
+        or any(key not in plan for key in ("cost", "cost_unit", "excluded", "parameters"))
+    ):
+        return dict(status="blocked", reason="selection_plan_shape_mismatch")
+    selected = []
+    try:
+        for item in choices:
+            sample = item["sample_id"]
+            if sample not in primary or any(
+                scores[sample][name]["prediction"] != model["predictions"][sample]["prediction"]
+                for name, model in models.items()
+            ):
+                return dict(status="blocked", reason="selection_prediction_mismatch")
+            selected.append({
+                key: item[key] for key in ("sample_id", "cost", "pareto_rank", "acquisition_score")
+            })
+    except (KeyError, TypeError):
+        return dict(status="blocked", reason="selection_plan_shape_mismatch")
+    return dict(
+        status="scores_and_pool_checked",
+        plan_sha256=pin, pool_sha256=plan["pool_sha256"],
+        selected=selected, used_cost=plan["cost"], cost_unit=plan["cost_unit"],
+        excluded=plan["excluded"], parameters=plan["parameters"],
+        scope="Selection evidence from the supplied plan with point predictions replayed.",
+    )
+
+
 def multi_model_report(
     plan,
     vectors,
@@ -406,6 +550,10 @@ def multi_model_report(
     predict_fn,
     contribution_fn,
     candidate_input=None,
+    *,
+    pairs=(),
+    primary_records=None,
+    primary_prediction=None,
 ):
     """Build a fixed-pool multi-objective report from independently pinned artifacts.
 
@@ -415,6 +563,9 @@ def multi_model_report(
     from scipy.stats import spearmanr
 
     sample_ids = list(vectors)
+    local_ids = list(dict.fromkeys(
+        sample for pair in pairs for sample in (pair.left, pair.right)
+    ))
     primary_features = primary_artifact.get("features")
     failures = {}
     models = {}
@@ -424,9 +575,12 @@ def multi_model_report(
             artifact = objective.artifact
             if digest(artifact) != objective.expected_artifact_sha256:
                 raise ValueError("multi_model_artifact_digest_mismatch")
+            is_primary = artifact == primary_artifact and primary_prediction is not None
             if artifact.get("features") != primary_features:
                 raise ValueError("multi_model_feature_contract_mismatch")
             matrix_spec = artifact.get("matrix_spec")
+            if matrix_spec != primary_artifact.get("matrix_spec"):
+                raise ValueError("multi_model_matrix_contract_mismatch")
             if matrix_spec is not None:
                 if not candidate_input or candidate_input.get("matrix_spec") != matrix_spec:
                     raise ValueError("multi_model_matrix_contract_mismatch")
@@ -448,14 +602,52 @@ def multi_model_report(
                 artifact=artifact,
                 expected_sha256=objective.expected_artifact_sha256,
             )
-            predicted = predict_fn(query)
+            seen = artifact.get("seen", {})
+            for field in ("sample_id", "task_id", "source_sha256", "material_id",
+                          "parent_id", "rotation_group"):
+                known = set(seen.get(field, ()))
+                if any(
+                    (row["sample_id"] if field == "sample_id" else row["source"].get(field)) in known
+                    for row in (primary_records or {}).values()
+                ):
+                    raise ValueError("multi_model_candidate_overlaps_regression_evidence")
+            if artifact.get("model_family") in ("xgboost", "lightgbm", "catboost"):
+                query["local_sample_ids"] = (local_ids or sample_ids)[:32]
+            if is_primary:
+                predicted = primary_prediction
+            else:
+                try:
+                    predicted = predict_fn(query)
+                except ValueError:
+                    if "local_sample_ids" not in query:
+                        raise
+                    # Keep scores if the backend can recover without optional SHAP output.
+                    query.pop("local_sample_ids")
+                    predicted = predict_fn(query)
             rows = {row["sample_id"]: row for row in predicted["predictions"]}
             if set(rows) != set(sample_ids):
                 raise ValueError("multi_model_prediction_membership_mismatch")
             domains = {row["sample_id"]: row for row in predicted.get("domain", [])}
+            if artifact.get("leave_out_by") == "element":
+                held_out = set(artifact.get("held_out_categories", ()))
+                for sample, context in contexts.items():
+                    if context.element in held_out and sample in domains:
+                        domains[sample] = dict(
+                            domains[sample], status="outside", reason="protected_element",
+                        )
             contributions = {}
             if artifact.get("trees") is not None:
-                for sample_id in sample_ids:
+                forest_ids = (local_ids or sample_ids) if len(sample_ids) <= 1000 else local_ids
+                for sample_id in forest_ids:
+                    anchor = (primary_records or {}).get(sample_id, {})
+                    if is_primary and "contributions" in anchor:
+                        contributions[sample_id] = {
+                            key: anchor[key] for key in (
+                                "prediction", "baseline", "contributions", "reconstructed",
+                                "additivity_residual", "additivity_tolerance", "method",
+                            )
+                        }
+                        continue
                     row = rows[sample_id]
                     contribution = contribution_fn(
                         artifact["trees"], vectors[sample_id], row["prediction"]
@@ -469,11 +661,10 @@ def multi_model_report(
                                 strict=True,
                             )
                         )
+                    contribution["method"] = "tree_path"
                     contributions[sample_id] = contribution
-            elif len(sample_ids) <= 32:
-                local = predict_fn(query | {"local_sample_ids": sample_ids}).get(
-                    "local_attribution", []
-                )
+            else:
+                local = predicted.get("local_attribution", [])
                 contributions = {row["sample_id"]: row for row in local}
             target = artifact.get("target")
             reference = artifact.get("label_context")
@@ -483,10 +674,12 @@ def multi_model_report(
                 name=objective.name,
                 objective_label=objective.objective_label or target.get("name"),
                 direction=objective.direction,
+                degeneracy=objective.degeneracy if objective.degeneracy is not None else plan.degeneracy,
                 target=target,
                 label_reference=reference,
                 artifact_sha256=objective.expected_artifact_sha256,
                 dataset_sha256=(artifact.get("dataset_version") or {}).get("sha256"),
+                parent_request_sha256=artifact.get("request_sha256"),
                 model_family=artifact.get("model_family", "random_forest"),
                 holdout=dict(
                     leave_out_by=artifact.get("leave_out_by"),
@@ -499,19 +692,21 @@ def multi_model_report(
                 contributions=contributions,
                 contribution_status=(
                     "checked" if len(contributions) == len(sample_ids)
-                    else "limited_to_32_local_samples"
-                    if len(sample_ids) > 32 else "unavailable"
+                    else "selected_samples" if contributions else "unavailable"
                 ),
             )
             successful.append(objective.name)
         except (IndexError, KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
             failures[objective.name] = dict(status="failed", reason=str(exc)[:180])
 
-    if len(successful) < 2:
+    if not successful:
         return dict(
-            status="single_objective_only",
+            status="no_valid_objectives",
             successful_models=successful,
             failed_models=failures,
+            **({"selection_evidence": dict(
+                status="blocked", reason="selection_objective_artifact_mismatch",
+            )} if plan.selection_receipt else {}),
             scientific_qualification="not_assessed",
             applicability="At least two valid pinned objectives are required for a Pareto comparison.",
         )
@@ -546,14 +741,14 @@ def multi_model_report(
     for name in successful:
         direction = next(item.direction for item in plan.models if item.name == name)
         order = _objective_order(by_model[name], direction)
+        oriented = {key: value if direction == "lower" else -value for key, value in by_model[name].items()}
         objective_info[name] = dict(
             target=models[name]["target"],
             unit=models[name]["target"]["unit"],
             label_reference=models[name]["label_reference"],
             direction=direction,
             top_k=order[: plan.k],
-            boundary=_ranking_boundary(order, by_model[name], plan.k, plan.degeneracy),
-            rank_by_sample=rank_maps[name],
+            boundary=_ranking_boundary(order, oriented, plan.k, models[name]["degeneracy"]),
             contribution_status=models[name]["contribution_status"],
         )
     objective_conflicts = []
@@ -561,30 +756,67 @@ def multi_model_report(
     for index, left in enumerate(names):
         for right in names[index + 1:]:
             common = [sample_id for sample_id in rank_maps[left] if sample_id in rank_maps[right]]
-            left_values = [rank_maps[left][sample_id] for sample_id in common]
-            right_values = [rank_maps[right][sample_id] for sample_id in common]
+            left_values, right_values = (
+                [by_model[name][sample_id] * (1 if models[name]["direction"] == "lower" else -1)
+                 for sample_id in common]
+                for name in (left, right)
+            )
             correlation = None
             if len(set(left_values)) > 1 and len(set(right_values)) > 1:
                 correlation = float(spearmanr(left_values, right_values).statistic)
-            disagreements = sum(
-                (left_values[i] - left_values[j]) * (right_values[i] - right_values[j]) < 0
-                for i in range(len(common)) for j in range(i + 1, len(common))
-            )
-            pairs = len(common) * (len(common) - 1) // 2
+            disagreement, comparable = _discordance(left_values, right_values)
             objective_conflicts.append(dict(
                 left=left, right=right, common_candidates=len(common),
                 spearman=correlation,
-                order_disagreement_fraction=disagreements / pairs if pairs else None,
+                order_disagreement_fraction=disagreement,
+                comparable_pairs=comparable,
                 top_k_overlap=len(set(objective_info[left]["top_k"]) & set(objective_info[right]["top_k"])),
-                status="conflicting" if disagreements else "concordant",
+                status="conflicting" if disagreement else "concordant" if comparable else "insufficient_order_variation",
             ))
+
+    relative_decomposition = []
+    if len(names) >= 2:
+        for index, left in enumerate(names):
+            for right in names[index + 1:]:
+                pair = dict(
+                    left=left,
+                    right=right,
+                    unit=units[left] if units[left] == units[right] else None,
+                    status=(
+                        "checked"
+                        if units[left] == units[right]
+                        and shared_references[left] == shared_references[right]
+                        and models[left]["target"] == models[right]["target"]
+                        else "unit_or_reference_mismatch"
+                    ),
+                    records=[],
+                )
+                if pair["status"] == "checked":
+                    for sample_id in sample_ids[: plan.relative_decomposition_limit]:
+                        left_detail = models[left]["contributions"].get(sample_id)
+                        right_detail = models[right]["contributions"].get(sample_id)
+                        if not left_detail or not right_detail:
+                            continue
+                        pair["records"].append(
+                            dict(
+                                sample_id=sample_id,
+                                **_contribution_delta(right_detail, left_detail),
+                            )
+                        )
+                pair["records_sha256"] = digest(pair["records"])
+                pair["returned_records"] = len(pair["records"])
+                pair["total_candidates"] = len(sample_ids)
+                relative_decomposition.append(pair)
 
     directions = {
         name: next(item.direction for item in plan.models if item.name == name)
         for name in successful
     }
+    joint_available = len(successful) == len(plan.models) and (
+        references_match or not plan.require_shared_reference
+    )
     pareto = {}
-    if references_match or not plan.require_shared_reference:
+    if joint_available:
         pareto_values = [
             [row["scores"][name] if directions[name] == "lower" else -row["scores"][name] for name in names]
             for row in eligible
@@ -609,7 +841,11 @@ def multi_model_report(
             order = _objective_order(cohort_scores[name], directions[name])
             cohort_objectives[name] = dict(
                 top_k=order[: plan.k],
-                boundary=_ranking_boundary(order, cohort_scores[name], plan.k, plan.degeneracy),
+                boundary=_ranking_boundary(
+                    order, {sample: (1 if directions[name] == "lower" else -1) * value
+                            for sample, value in cohort_scores[name].items()},
+                    plan.k, models[name]["degeneracy"],
+                ),
                 unit=units[name],
             )
         cohort_values = [
@@ -618,7 +854,7 @@ def multi_model_report(
         ]
         cohort_pareto = _pareto_ranks(
             [row["sample_id"] for row in cohort_rows], cohort_values
-        ) if references_match or not plan.require_shared_reference else {}
+        ) if joint_available else {}
         cohorts.append(dict(
             context=list(key),
             count=len(cohort_rows),
@@ -629,10 +865,15 @@ def multi_model_report(
             eligible_ids=[row["sample_id"] for row in cohort_rows],
         ))
     for row in model_records:
+        if len(sample_ids) > 1000:
+            row["domains"] = {
+                name: {key: domain[key] for key in ("status", "reason", "outside_features") if key in domain}
+                for name, domain in row["domains"].items()
+            }
         row["objective_scores"] = {
             name: dict(
                 prediction=row["scores"][name],
-                unit=objective_info[name]["unit"],
+                **({"unit": objective_info[name]["unit"]} if len(sample_ids) <= 1000 else {}),
                 rank=rank_maps[name].get(row["sample_id"]),
                 domain=row["domains"][name],
             ) for name in names
@@ -649,7 +890,12 @@ def multi_model_report(
         row.pop("all_supported")
 
     return dict(
-        status="descriptive" if references_match else "target_reference_conflict",
+        status=(
+            "single_objective_only" if len(successful) == 1 else
+            "incomplete_objectives" if failures else
+            "target_reference_conflict" if not references_match else "descriptive"
+        ),
+        successful_models=successful,
         models={name: {
             key: value for key, value in model.items()
             if key not in {"predictions", "domains", "contributions"}
@@ -660,6 +906,13 @@ def multi_model_report(
         eligible_candidates=len(eligible),
         excluded_candidates=len(model_records) - len(eligible),
         objective_conflicts=objective_conflicts,
+        relative_decomposition=relative_decomposition,
+        **({"selection_evidence": _selection_evidence(plan.selection_receipt, models, primary_records)}
+           if plan.selection_receipt else {}),
+        candidate_pair_tradeoffs=[
+            _pareto_pair(pair, models, contexts, primary_records, joint_available and references_match)
+            for pair in pairs
+        ],
         cohorts=cohorts,
         objectives=objective_info,
         pareto_front_ids=sorted(sample_id for sample_id, rank in pareto.items() if rank == 0),
@@ -679,6 +932,21 @@ def multi_model_report(
             near_degeneracy="Per-objective boundary gaps use each target's declared units.",
             holdout_models={name: models[name]["artifact_sha256"] for name in names},
             holdout_axes={name: models[name]["holdout"] for name in names},
+            background_and_seed=dict(
+                source="analysis request and local attribution records",
+                model_seed="not_persisted_in_portable_artifact",
+                background_scope="per-record background evidence when SHAP was requested",
+                background_records="inspect local[].background or objective contribution records",
+            ),
+            distribution_drift=dict(
+                supported_candidates=len(eligible),
+                outside_candidates=len(model_records) - len(eligible),
+                outside_fraction=(
+                    (len(model_records) - len(eligible)) / len(model_records)
+                    if model_records else None
+                ),
+                criterion="all objectives report domain.status=inside",
+            ),
             interpretation="Cross-model rank conflicts are descriptive unless the artifacts use the same held-out grouping and label reference.",
         ),
         scientific_qualification="not_assessed",

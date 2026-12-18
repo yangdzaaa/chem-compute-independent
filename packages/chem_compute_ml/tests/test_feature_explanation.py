@@ -44,7 +44,25 @@ def test_ranking_agreement_reports_reversal_and_sparse_overlap():
     assert result["holdout_comparisons"]["parent_id"] == dict(shared_effects=2, spearman=None)
 
 
-def test_multi_model_ranking_keeps_units_contributions_and_pareto_conflicts():
+def test_objective_discordance_excludes_ties_and_matches_exhaustive_pairs():
+    from itertools import combinations
+
+    from chem_compute_ml.feature_explanation_candidates import _discordance
+
+    left = [0, 0, 1, 2, 1, 4, 2]
+    right = [3, 4, 4, 0, 1, 1, 1]
+    products = [
+        (left[i] - left[j]) * (right[i] - right[j])
+        for i, j in combinations(range(len(left)), 2)
+    ]
+    comparable = [value for value in products if value]
+    assert _discordance(left, right) == (sum(v < 0 for v in comparable) / len(comparable), len(comparable))
+    assert _discordance([0, 0], [1, 2]) == (None, 0)
+
+
+def test_multi_model_ranking_keeps_units_contributions_and_pareto_conflicts(monkeypatch):
+    from chem_compute_ml import feature_explanation_model as replay
+
     batch = regression()
     batch["export_model"] = True
     first = grouped_regression(batch)
@@ -53,6 +71,16 @@ def test_multi_model_ranking_keeps_units_contributions_and_pareto_conflicts():
     for row in second_batch["rows"]:
         row["label"] = -row["label"]
     second = grouped_regression(second_batch)
+    prediction_calls = []
+    original_predict = replay.predict
+
+    def observe(raw):
+        if raw["expected_sha256"] == second["artifact_sha256"]:
+            prediction_calls.append("secondary")
+        return original_predict(raw)
+
+    monkeypatch.setattr(replay, "predict", observe)
+    monkeypatch.setattr(replay, "_OBJECTIVE_PREDICTIONS", replay.RegressionCache())
     candidates = [
         dict(sample_id=f"candidate-{i}", values=[float(i) / 2, -float(i) / 2, 0.1, 1.0])
         for i in range(4)
@@ -71,29 +99,35 @@ def test_multi_model_ranking_keeps_units_contributions_and_pareto_conflicts():
             direction="lower",
         ),
     ]
-    report = explanation.explain_grouped_regression(
-        dict(
-            regression=batch,
-            regression_receipt=first,
-            expected_regression_receipt_sha256=digest(first),
-            expected_artifact_sha256=first["artifact_sha256"],
-            scope="training",
-            replay_model=True,
-            permutation_repeats=0,
-            ablate=False,
-            bootstrap_repeats=0,
-            candidate_explanation=dict(
-                candidates=candidates,
-                multi_model_ranking=dict(models=models, k=2, degeneracy=0.1),
-            ),
-        )
+    options = dict(
+        regression=batch,
+        regression_receipt=first,
+        expected_regression_receipt_sha256=digest(first),
+        expected_artifact_sha256=first["artifact_sha256"],
+        scope="training",
+        replay_model=True,
+        permutation_repeats=0,
+        ablate=False,
+        bootstrap_repeats=0,
+        candidate_explanation=dict(
+            candidates=candidates,
+            multi_model_ranking=dict(models=models, k=2, degeneracy=0.1),
+        ),
     )
+    report = explanation.explain_grouped_regression(options)
     multi = report["portable_replay"]["candidates"]["multi_model_ranking"]
     assert multi["status"] == "descriptive"
     assert multi["aggregation"] == "pareto_only_no_unit_conversion"
     assert multi["target_units"] == {"energy": "eV", "free_energy": "kJ/mol"}
     assert multi["models"]["energy"]["contribution_status"] == "checked"
+    assert prediction_calls == ["secondary"]
+    shifted_analysis = explanation.explain_grouped_regression(dict(options, include_group_errors=True))
+    assert shifted_analysis["analysis_sha256"] != report["analysis_sha256"]
+    assert shifted_analysis["portable_replay"]["candidates"]["multi_model_ranking"] == multi
+    assert prediction_calls == ["secondary"]
     assert multi["objective_conflicts"][0]["status"] == "conflicting"
+    assert multi["relative_decomposition"][0]["status"] == "unit_or_reference_mismatch"
+    assert multi["relative_decomposition"][0]["returned_records"] == 0
     assert multi["cohorts"][0]["status"] == "descriptive"
     assert all(
         row["pareto_rank"] is not None
@@ -151,6 +185,68 @@ def test_multi_model_ranking_keeps_units_contributions_and_pareto_conflicts():
     assert degraded["status"] == "single_objective_only"
     assert degraded["successful_models"] == ["energy"]
     assert "free_energy" in degraded["failed_models"]
+
+    for columns in (second["artifact"]["features"][::-1], second["artifact"]["features"][:-1]):
+        wrong_artifact = dict(second["artifact"], features=columns)
+        diagnostic = explanation.explain_grouped_regression(dict(
+            options,
+            candidate_explanation=dict(
+                candidates=candidates,
+                multi_model_ranking=dict(models=[
+                    models[0], dict(models[1], artifact=wrong_artifact,
+                                    expected_artifact_sha256=digest(wrong_artifact)),
+                ], k=2, degeneracy=0.1),
+            ),
+        ))["portable_replay"]["candidates"]["multi_model_ranking"]
+        assert diagnostic["failed_models"]["free_energy"]["reason"] == "multi_model_feature_contract_mismatch"
+        assert diagnostic["pareto_front_ids"] == []
+
+    same_models = copy.deepcopy(models)
+    seed_variant = grouped_regression(dict(batch, seed=batch["seed"] + 1))
+    same_models[1]["name"] = "alternate_seed"
+    same_models[1]["artifact"] = seed_variant["artifact"]
+    same_models[1]["expected_artifact_sha256"] = seed_variant["artifact_sha256"]
+    same = explanation.explain_grouped_regression(
+        dict(
+            dict(
+                regression=batch,
+                regression_receipt=first,
+                expected_regression_receipt_sha256=digest(first),
+                expected_artifact_sha256=first["artifact_sha256"],
+                scope="training",
+                replay_model=True,
+                permutation_repeats=0,
+                ablate=False,
+                bootstrap_repeats=0,
+            ),
+            candidate_explanation=dict(
+                candidates=candidates,
+                multi_model_ranking=dict(
+                    models=same_models, k=2, degeneracy=0.1, relative_decomposition_limit=2,
+                ),
+            ),
+        )
+    )
+    same_multi = same["portable_replay"]["candidates"]["multi_model_ranking"]
+    assert same_multi["relative_decomposition"][0]["status"] == "checked"
+    delta_rows = same_multi["relative_decomposition"][0]["records"]
+    assert len(delta_rows) == 2
+    assert any(abs(row["prediction_delta"]) > 1e-5 for row in delta_rows)
+    assert all(
+        abs(row["additivity_residual"]) <= row["additivity_tolerance"]
+        for row in delta_rows
+    )
+
+    def missing_backend(raw):
+        if raw["expected_sha256"] == second["artifact_sha256"]:
+            raise ValueError("model_family_unavailable:testing")
+        return original_predict(raw)
+
+    monkeypatch.setattr(replay, "predict", missing_backend)
+    partial = explanation.explain_grouped_regression(dict(options, cache_policy="bypass"))
+    survivor = partial["portable_replay"]["candidates"]["multi_model_ranking"]
+    assert survivor["failed_models"]["free_energy"]["reason"] == "model_family_unavailable:testing"
+    assert survivor["records"][0]["objective_scores"]["energy"] == multi["records"][0]["objective_scores"]["energy"]
 
 
 def test_metal_donor_scope_distinguishes_between_element_signal():
@@ -470,6 +566,48 @@ def test_local_contribution_pages_preserve_analysis_pin():
     assert second["local_page"] == dict(total=2, offset=1, returned=1, next_offset=None)
     assert second["local"][0]["sample_id"] == "test-01-CO"
     assert second["analysis_sha256"] == first["analysis_sha256"]
+
+
+def test_explanation_stability_binds_background_drift_and_blind_groups():
+    pytest.importorskip("shap", exc_type=ImportError)
+    batch = regression(explicit=False)
+    batch["folds"] = 4
+    options = dict(
+        regression=batch,
+        scope="out_of_fold",
+        local_sample_ids=["train-00-CO"],
+        local_attribution="tree_shap",
+        tree_shap_background="training_interventional",
+        permutation_repeats=3,
+        ablate=False,
+        bootstrap_repeats=0,
+        comparison_holdouts=["element"],
+        compact=False,
+    )
+    result = explanation.explain_grouped_regression(options)
+    summary = result["explanation_stability"]
+    assert summary["model_seed"] == batch["seed"]
+    assert summary["background"]["scopes"] == ["training_interventional"]
+    assert summary["background"]["rows"] == [24]
+    assert summary["background"]["sample_ids_sha256"]
+    assert summary["feature_diagnostics"]["basis"] == "training partition in each fit"
+    assert summary["distribution_drift"]["fold_outside_marginal_rows"]
+    assert summary["blind_group_difference"]["evaluated_groups"] >= 2
+    assert summary["blind_group_difference"]["holdout_axes"]["element"] == "descriptive"
+    assert summary["causal_interpretation"] == "not_assessed"
+    controls = dict(options, background_rows=5, background_comparison_seed=59)
+    smaller = explanation.explain_grouped_regression(controls)
+    (local,) = smaller["local"]
+    (main,) = result["local"]
+    assert local["prediction"] == main["prediction"]
+    assert local["background"]["rows"] == 5
+    revised = local["background_sensitivity"]
+    assert revised["status"] == "compared" and revised["shared_rows"] < 5
+    assert revised["max_abs_contribution_delta"] > 0
+    assert abs(revised["additivity_residual"]) < 1e-5
+    assert smaller["analysis_sha256"] != result["analysis_sha256"]
+    same = explanation.explain_grouped_regression(dict(controls, background_comparison_seed=batch["seed"]))
+    assert same["local"][0]["background_sensitivity"]["status"] == "same_membership"
 
 
 def test_leave_one_metal_out_records_disagreement_and_non_exchangeable_groups():
