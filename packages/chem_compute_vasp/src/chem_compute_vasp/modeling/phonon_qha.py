@@ -166,6 +166,24 @@ def _match_equilibrium_transport(workdir, conditions, requests, tolerance):
                 "mesh": report["mesh"], "tensor_w_m_k": report["kappa_tensors_w_m_k"][index],
                 "solver_evidence": report["solver_evidence"], "lattice_phono3py": reference,
             }
+            fixed_request = by_temperature[temperature].get("fixed_volume_phono3py")
+            if fixed_request is not None:
+                fixed = sources.setdefault(
+                    json.dumps(fixed_request, sort_keys=True),
+                    read_thermal_conductivity(workdir, fixed_request),
+                )
+                if temperature not in fixed["temperature_k"]:
+                    raise ValueError("phono3py_fixed_volume_temperature_missing")
+                fixed_index = fixed["temperature_k"].index(temperature)
+                fixed_tensor = np.asarray(fixed["kappa_tensors_w_m_k"][fixed_index], dtype=float)
+                qha_tensor = np.asarray(report["kappa_tensors_w_m_k"][index], dtype=float)
+                difference = qha_tensor - fixed_tensor
+                condition["transport"]["fixed_volume_comparison"] = {
+                    "fixed_volume_angstrom3": by_temperature[temperature].get("fixed_volume_angstrom3"),
+                    "tensor_difference_w_m_k": difference.tolist(),
+                    "spectral_difference_w_m_k": float(np.max(np.abs(np.linalg.eigvalsh(difference)))),
+                    "scope": "same_temperature_and_declared_cell_convention",
+                }
         except (ImportError, OSError, ValueError, ArithmeticError) as exc:
             condition["transport"] = {"status": "unavailable", "reason": str(exc)}
 
