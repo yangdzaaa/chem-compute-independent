@@ -58,7 +58,8 @@ _RETRY_COSTS = (
 )
 _BINARY_METRICS = ("accepted", "identity_retained")
 _OPTIONAL_MATCH = ("clean_reference_sha256", "dft_resource_profile")
-_DECISION_METRICS = (*_BINARY_METRICS, "dft_core_hours", "top_k_recall", "false_elimination_rate")
+_DECISION_METRICS = (*_BINARY_METRICS, "dft_core_hours")
+_SCREEN_METRICS = ("top_k_recall", "false_elimination_rate")
 _TIMING_FIELDS = frozenset(
     ("execution_started_s", "execution_stopped_s", "execution_skipped", "prepared_s", "accepted_s")
 )
@@ -240,6 +241,17 @@ def _per_valid_bounds(cost_bounds, result_bounds):
     ]
 
 
+def _difference_bounds(direct, alternative):
+    return [
+        alternative[0] - direct[1]
+        if alternative[0] is not None and direct[1] is not None
+        else None,
+        alternative[1] - direct[0]
+        if alternative[1] is not None and direct[0] is not None
+        else None,
+    ]
+
+
 def _active(row):
     state = row.get("scheduler_state") or row.get("state") or ""
     return str(state).strip().upper() in _OPEN_ACCOUNTING_STATES
@@ -383,7 +395,7 @@ def _allocate_bounds(bounds, mode, fractions, usage_complete):
     )
 
 
-def _dft_cost_sensitivity(sensitivity, summaries, arm, full_scope):
+def _dft_cost_sensitivity(sensitivity, summaries, arm, full_scope, population):
     """Apply campaign shares only where the comparison covers their beneficiary roster."""
     result = {}
     for mode, by_group in sensitivity.items():
@@ -406,6 +418,10 @@ def _dft_cost_sensitivity(sensitivity, summaries, arm, full_scope):
                 raise ValueError("paired_dft_cost_sum_overflow")
             result[mode][key] = dict(
                 dft_core_hours_bounds=[lower, upper],
+                roster_dft_core_hours_per_valid_bounds=_per_valid_bounds(
+                    [lower, upper if summaries[key]["acceptance"]["n"] == population else None],
+                    summaries[key]["roster_unique_valid_bounds"],
+                ),
                 dft_core_hours_per_unique_valid=(
                     upper / summaries[key]["unique_valid"]
                     if exact_per_valid is not None and upper is not None and lower == upper
@@ -413,6 +429,32 @@ def _dft_cost_sensitivity(sensitivity, summaries, arm, full_scope):
                 ),
             )
     return result
+
+
+def _workflow_differences(summaries, sensitivity, arm):
+    direct, alternative = summaries["A"], summaries[arm]
+    differences = {
+        metric: _difference_bounds(direct[metric], alternative[metric])
+        for metric in ("dft_core_hours_bounds", "roster_dft_core_hours_per_valid_bounds")
+        if metric in direct and metric in alternative
+    }
+    for field, bounds in (
+        ("execution_wall_time", "busy_union_s_bounds"),
+        ("delivery_wall_time", "cohort_makespan_s_bounds"),
+    ):
+        if field in direct and field in alternative:
+            differences[bounds] = _difference_bounds(
+                direct[field][bounds], alternative[field][bounds]
+            )
+    if sensitivity:
+        differences["allocation_modes"] = {
+            mode: {
+                metric: _difference_bounds(costs["A"][metric], costs[arm][metric])
+                for metric in ("dft_core_hours_bounds", "roster_dft_core_hours_per_valid_bounds")
+            }
+            for mode, costs in sensitivity.items()
+        }
+    return differences
 
 
 def _join_tasks(plan, tasks):
@@ -436,6 +478,12 @@ def _join_tasks(plan, tasks):
     check_distinct_allocations(attempts)
     for row in attempts:
         _screened_out_attempt(row)
+        if (
+            row.get("dft_core_hours") is None
+            and row.get("dft_core_hours_lower") is None
+            and row.get("observed_core_hours") is not None
+        ):
+            row["dft_core_hours_lower"] = row["observed_core_hours"]
         if row["system_id"] in overhead_index:
             if row.get("pair_id"):
                 raise ValueError("paired_overhead_cannot_include_arm_attempt")
@@ -668,11 +716,22 @@ def _screening_contrasts(screens, members):
     return contrasts
 
 
-def _screening_decision_blockers(pairs, screens, limits):
+def _screening_decision_evidence(pairs, screens, members, limits):
+    if not screens:
+        if any(alternative.get("screen_sha256") is not None for _, alternative in pairs):
+            return True, ["screening_pool_scope_unresolved"]
+        return False, []
+    by_screen = defaultdict(set)
+    for _, alternative in pairs:
+        by_screen[alternative.get("screen_sha256")].add(alternative["pair_id"])
+    observed = set(by_screen) - {None}
+    if not observed:
+        return False, []
+    if None in by_screen or any(by_screen[screen] != members.get(screen) for screen in observed):
+        return True, ["screening_pool_scope_unresolved"]
     if not all(key in limits for key in _RELIABILITY_LIMITS):
-        return []
-    compared_screens = {b.get("screen_sha256") for _, b in pairs} - {None}
-    for screen in compared_screens:
+        return True, []
+    for screen in observed:
         bounds = screens.get(screen, {}).get("finite_pool_bounds", {})
         recall = bounds.get("top_k_recall")
         eliminated = bounds.get("false_elimination_rate")
@@ -682,8 +741,8 @@ def _screening_decision_blockers(pairs, screens, limits):
             or recall[0] < limits["min_recall"]
             or eliminated[1] > limits["max_false_elimination"]
         ):
-            return ["screening_pool_limits_unresolved_or_exceeded"]
-    return []
+            return True, ["screening_pool_limits_unresolved_or_exceeded"]
+    return True, []
 
 
 def _comparison_groups(roster, selected, parent_unit):
@@ -709,25 +768,29 @@ def _comparison_groups(roster, selected, parent_unit):
     return groups, parent_by_pair, parent_sizes
 
 
-def _trial_decision(pairs, metrics, summaries, costs, arm, limits, blockers):
+def _trial_decision(pairs, metrics, summaries, costs, arm, limits, blockers, pool_evidence):
     if not all(key in limits for key in _RELIABILITY_LIMITS):
         blockers.append("missing_reliability_limits")
     if not all(summaries[key]["unique_valid"] for key in ("A", arm)):
         blockers.append("missing_identified_valid_results")
+    tested_metrics = _DECISION_METRICS if pool_evidence else (*_DECISION_METRICS, *_SCREEN_METRICS)
     if any(
         metrics[key]["pairs"] != len(pairs) or metrics[key]["parent_mean_t95"] is None
-        for key in _DECISION_METRICS
+        for key in tested_metrics
     ):
         blockers.append("incomplete_metrics_or_parent_interval")
     if blockers:
         return "insufficient_evidence", blockers
 
     if (
-        any(
-            b["top_k_recall"] < max(a["top_k_recall"], limits["min_recall"])
-            or b["false_elimination_rate"]
-            > min(a["false_elimination_rate"], limits["max_false_elimination"])
-            for a, b in pairs
+        (
+            not pool_evidence
+            and any(
+                b["top_k_recall"] < max(a["top_k_recall"], limits["min_recall"])
+                or b["false_elimination_rate"]
+                > min(a["false_elimination_rate"], limits["max_false_elimination"])
+                for a, b in pairs
+            )
         )
         or metrics["accepted"]["parent_mean_t95"][0] < -limits["max_acceptance_loss"]
         or metrics["identity_retained"]["parent_mean_t95"][0] < -limits["max_identity_loss"]
@@ -879,7 +942,10 @@ def evaluate_pairs(plan, tasks=()):
             "rotation_group", origin.get("rotation_group")
         ) != origin.get("rotation_group"):
             raise ValueError("unmatched_pair")
-        if run.get("state") or run.get("dft_core_hours") is not None:
+        if not joined_attempt:
+            _screened_out_attempt(run)
+        screened_out = run.get("state") == "SCREENED_OUT"
+        if not screened_out and (run.get("state") or run.get("dft_core_hours") is not None):
             for field, reason in (
                 ("hardware", "unmatched_hardware"),
                 ("dft_resource_profile", "unmatched_dft_resource_profile"),
@@ -889,8 +955,6 @@ def evaluate_pairs(plan, tasks=()):
                 if profiles.setdefault((pid, field), origin.get(field, value)) != value:
                     raise ValueError(reason)
         state = str(run.get("state") or "").strip().upper()
-        if not joined_attempt:
-            _screened_out_attempt(run)
         if not joined_attempt and state in OPEN_STATES and run.get("accepted") is not None:
             raise ValueError("unresolved_pair_outcome")
         if not joined_attempt and run.get("accepted") is True and state in FAILED_STATES:
@@ -967,7 +1031,7 @@ def evaluate_pairs(plan, tasks=()):
                         pairs, field, group_sample, dimensions, stratum_by_pair
                     )
             cost_sensitivity = _dft_cost_sensitivity(
-                overhead_sensitivity, summaries, arm, full_cost_scope
+                overhead_sensitivity, summaries, arm, full_cost_scope, population
             )
             blockers = [
                 reason
@@ -998,12 +1062,19 @@ def evaluate_pairs(plan, tasks=()):
                     (
                         "missing_hardware_receipts",
                         plan.get("from_tasks")
-                        and any(not (a.get("hardware") and b.get("hardware")) for a, b in pairs),
+                        and any(
+                            not a.get("hardware")
+                            or (b.get("state") != "SCREENED_OUT" and not b.get("hardware"))
+                            for a, b in pairs
+                        ),
                     ),
                 )
                 if applies
             ]
-            blockers.extend(_screening_decision_blockers(pairs, screening, limits))
+            pool_evidence, pool_blockers = _screening_decision_evidence(
+                pairs, screening, screen_members, limits
+            )
+            blockers.extend(pool_blockers)
             decision, reasons = _trial_decision(
                 pairs,
                 metrics,
@@ -1012,6 +1083,7 @@ def evaluate_pairs(plan, tasks=()):
                 arm,
                 limits,
                 blockers,
+                pool_evidence,
             )
             comparisons.append(
                 dict(
@@ -1024,6 +1096,9 @@ def evaluate_pairs(plan, tasks=()):
                     population=population,
                     arm_summary={key: summaries[key] for key in ("A", arm)},
                     metrics=metrics,
+                    workflow_difference_bounds=_workflow_differences(
+                        summaries, cost_sensitivity, arm
+                    ),
                     decision=decision,
                     decision_reasons=reasons,
                     **(

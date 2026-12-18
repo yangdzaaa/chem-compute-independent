@@ -144,6 +144,10 @@ Fe 样例先因 rot_matrix 设 ISYM=0，再改 ISMEAR=2、SIGMA=0.2 eV，最后�
 
 筛选策略明确淘汰的 B 或 C 候选仍计入名册。用一条 `SCREENED_OUT` 记录提供 `screening_source_ref`、`accepted=false`、`execution_skipped=true`、`dft_core_hours=0` 及实际筛选资源。这里的 `execution_skipped` 指后续 DFT。原本没有回执的候选仍为未决。若筛选失败后实际上提交了 DFT，使用作业尝试回执重放。
 
+读 `workflow_difference_bounds` 时以 B−A 或 C−A 为准。执行并集与交付跨度均以秒为单位。示例中 B 分别比 A 少 5 秒和 10 秒。按实际用量计入共享费用后，B 比 A 少 1.75 核时。每有效结果核时差以两臂各至少交付一个有效结果为条件。在途费用上界未知时，差值只报告能辨识的一端。分摊方式改变时，比较 `allocation_modes` 的各端点。
+
+从 ML 回填时使用原始筛选回执和独立 DFT 尝试。召回只对低能目标有定义，错淘只对有效参考有定义。候选级字段缺失时，完整同范围的池级回执可按用户给定的召回下限和错淘上限参与试验优先级判断。配对验收、结构身份和核时仍需独立回执。出现 `screening_pool_scope_unresolved` 时，按原名册补齐 DFT 对照或索取匹配该分层的筛选回执。
+
 ```json mcp=chem_compute_campaign_evidence_matrix case=paired-delivery-allocation
 {
   "paired": {
