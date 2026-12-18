@@ -307,9 +307,33 @@ def integrate_blue_moon(windows, *, check_source):
                 evidence_sha256=_digest([digest, options.model_dump(mode="json"), sources]),
                 source_segment_count=len(sources),
             ))
-    relative = cumulative_trapezoid([window["gradient"] for window in profile], targets, initial=0)
+    gradients = np.asarray([window["gradient"] for window in profile], dtype=float)
+    relative = cumulative_trapezoid(gradients, targets, initial=0)
     if not np.isfinite(relative).all():
         raise ValueError("integrated Blue Moon profile is nonfinite")
+    gradient_errors = [
+        window["gradient_uncertainty"]["standard_error"] for window in profile
+    ]
+    if all(error is not None and np.isfinite(error) for error in gradient_errors):
+        # Treat independent window block estimates as the available uncertainty
+        # evidence.  Trapezoid intervals then contribute in quadrature, while
+        # retaining the measured window SEM instead of inventing a correlation
+        # model between separate constrained simulations.
+        errors = np.asarray(gradient_errors, dtype=float)
+        increment_errors = np.abs(np.diff(targets)) * np.sqrt(
+            errors[:-1] ** 2 + errors[1:] ** 2
+        ) / 2
+        relative_error = np.concatenate(
+            ([0.0], np.sqrt(np.cumsum(increment_errors**2)))
+        )
+        uncertainty_status = (
+            "window_gradient_block_error_propagated_independent_intervals"
+        )
+    else:
+        relative_error = np.full(len(profile), np.nan)
+        uncertainty_status = (
+            "window_gradient_block_error_only_sampling_and_quadrature_not_estimated"
+        )
     return dict(
         schema_version="chem.compute.md.blue-moon-profile.v1",
         cv_unit=sampling[0],
@@ -323,9 +347,15 @@ def integrate_blue_moon(windows, *, check_source):
         scf_policy="converged_only" if sampling[5] else "exclude_failed",
         atom_order_sha256=atom_order,
         quadrature="piecewise_linear_trapezoid",
-        uncertainty_status="window_gradient_block_error_only_sampling_and_quadrature_not_estimated",
+        uncertainty_status=uncertainty_status,
         windows=[
-            window | dict(relative_free_energy_kj_mol=float(value))
-            for window, value in zip(profile, relative, strict=True)
+            window
+            | dict(
+                relative_free_energy_kj_mol=float(value),
+                relative_free_energy_uncertainty_kj_mol=(
+                    float(error) if np.isfinite(error) else None
+                ),
+            )
+            for window, value, error in zip(profile, relative, relative_error, strict=True)
         ],
     )
