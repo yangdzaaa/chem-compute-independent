@@ -16,6 +16,10 @@ def test_blue_moon_integration_checks_window_sources_and_units(tmp_path):
     example = skill_example("chem-md-real-compute-runbook", TOOL, case="blue-moon-integration")
     example["project_root"] = str(project)
     windows = example["request"]["windows"]
+    third = deepcopy(windows[0])
+    third.update(store_path="constraint-3.db", observation_path="constraint-3.csv")
+    third["options"]["method"]["target"] = 3.5
+    windows.append(third)
     log = project / "run.out"
     log.write_text(
         "".join(
@@ -30,9 +34,10 @@ def test_blue_moon_integration_checks_window_sources_and_units(tmp_path):
             schemas = await _discover(client)
             assert schemas[TOOL]["$defs"]["BlueMoonIntegration"]["properties"]["windows"]["minItems"] == 2
             for index, window in enumerate(windows, start=1):
+                target = window["options"]["method"]["target"]
                 xyz = project / f"constraint-{index}.xyz"
                 xyz.write_text(
-                    "".join(f"2\ni={step}, time={step}, E=-2\nO 7.5 0 0\nH {index - .5} 0 0\n" for step in range(3))
+                    "".join(f"2\ni={step}, time={step}, E=-2\nO 7.5 0 0\nH {target - .5} 0 0\n" for step in range(3))
                 )
                 segment = dict(
                     format="cp2k_xyz", path=xyz.name, log_path=log.name,
@@ -40,12 +45,12 @@ def test_blue_moon_integration_checks_window_sources_and_units(tmp_path):
                     timestep_fs=1, expected_last_step=2,
                 )
                 _ok(await _call(client, project, "ingest", execute=True, store_path=window["store_path"], segments=[segment]))
-                factor = 1 if index == 1 else units.mol / units.kJ
+                factor = units.mol / units.kJ if index == 2 else 1
                 if index == 2:
                     window["options"]["energy_unit"] = "eV"
                 # dA/dx = 2x + 1. These nonuniform metric weights cancel the symmetric noise.
                 body = "step,time_fs,cv,lambda,metric_weight,metric_correction\n" + "".join(
-                    f"{step},{step},{index},{(-2 * index + 1 - noise) / factor},{weight},{2 / factor}\n"
+                    f"{step},{step},{target},{(-2 * target + 1 - noise) / factor},{weight},{2 / factor}\n"
                     for step, (weight, noise) in enumerate([(1, -1), (2, 0), (1, 1)])
                 )
                 (project / window["observation_path"]).write_text(body)
@@ -72,14 +77,15 @@ def test_blue_moon_integration_checks_window_sources_and_units(tmp_path):
             assert profile["ordinary_mean_force_comparison"] == "not_provided"
             assert profile["windows"][0]["target"] == pytest.approx(1)
             assert profile["windows"][0]["gradient_uncertainty"]["block_count"] == 3
-            assert profile["uncertainty_status"] == (
-                "window_gradient_block_error_propagated_independent_intervals"
+            assert [item["gradient"] for item in profile["windows"]] == pytest.approx([3, 5, 8])
+            assert [item["relative_free_energy_kj_mol"] for item in profile["windows"]] == pytest.approx([0, 4, 13.75])
+            # Window SEMs are 1/sqrt(3). Full trapezoid weights are 0.5, 1.25, 0.75.
+            assert [item["relative_free_energy_uncertainty_kj_mol"] for item in profile["windows"]] == pytest.approx(
+                [0, (1 / 6)**0.5, (19 / 24)**0.5]
             )
-            assert [item["gradient"] for item in profile["windows"]] == pytest.approx([3, 5])
-            assert [item["relative_free_energy_kj_mol"] for item in profile["windows"]] == pytest.approx([0, 4])
-            assert [item["relative_free_energy_uncertainty_kj_mol"] for item in profile["windows"]] == pytest.approx([0, 1 / 6**0.5])
+            assert profile["uncertainty_status"] == "window_gradient_block_error_propagated_independent_windows"
             assert all(item["metric_weight_ess"] == pytest.approx(16 / 6) for item in profile["windows"])
-            assert len({item["evidence_sha256"] for item in profile["windows"]}) == 2
+            assert len({item["evidence_sha256"] for item in profile["windows"]}) == 3
             assert profile == _ok(await _example(client, example))
 
     asyncio.run(run())

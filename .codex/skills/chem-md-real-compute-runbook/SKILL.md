@@ -843,7 +843,7 @@ For well-tempered trajectories already recording `metad.rbias` with `CALC_RCT`, 
 
 On a mismatch check the hash, physical time origin, CV and SCF evidence. Correct the source mapping and pin the new evidence before retrying. These checks audit normalized terms. The original constraint or bias artifacts still establish how those terms were produced.
 
-Supply integration windows in increasing target order with distinct observation hashes. Replace the illustrative digests with the SHA-256 of each CSV. Check `relative_free_energy_kj_mol`, `metric_weight_ess` and `evidence_sha256` in each window. The weight ESS measures concentration of the metric weights. Estimates of sampling and quadrature uncertainty require additional evidence.
+Supply integration windows in increasing target order with distinct observation hashes. Replace the illustrative digests with the SHA-256 of each CSV. Check `relative_free_energy_kj_mol`, `metric_weight_ess` and `evidence_sha256` in each window. The weight ESS measures concentration of the metric weights. The [propagated standard error](https://www.nist.gov/pml/nist-technical-note-1297/nist-tn-1297-appendix-law-propagation-uncertainty) combines the two trapezoid weights of each interior gradient before squaring. It assumes independent windows and excludes quadrature bias. If a window lacks block errors, extend that window and reintegrate. Earlier complete prefixes remain usable. Treat errors as provisional when blocks or windows are correlated.
 
 ```json mcp=md_analysis_aimd case=blue-moon-integration
 {

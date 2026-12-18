@@ -314,26 +314,18 @@ def integrate_blue_moon(windows, *, check_source):
     gradient_errors = [
         window["gradient_uncertainty"]["standard_error"] for window in profile
     ]
-    if all(error is not None and np.isfinite(error) for error in gradient_errors):
-        # Treat independent window block estimates as the available uncertainty
-        # evidence.  Trapezoid intervals then contribute in quadrature, while
-        # retaining the measured window SEM instead of inventing a correlation
-        # model between separate constrained simulations.
-        errors = np.asarray(gradient_errors, dtype=float)
-        increment_errors = np.abs(np.diff(targets)) * np.sqrt(
-            errors[:-1] ** 2 + errors[1:] ** 2
-        ) / 2
-        relative_error = np.concatenate(
-            ([0.0], np.sqrt(np.cumsum(increment_errors**2)))
-        )
-        uncertainty_status = (
-            "window_gradient_block_error_propagated_independent_intervals"
-        )
-    else:
-        relative_error = np.full(len(profile), np.nan)
-        uncertainty_status = (
-            "window_gradient_block_error_only_sampling_and_quadrature_not_estimated"
-        )
+    # NIST TN 1297, Eq. A-3. Neighboring trapezoids share one gradient.
+    # Accumulate its full coefficient before combining independent window SEMs.
+    errors = np.asarray(gradient_errors, dtype=float)
+    half_steps = np.diff(targets) / 2
+    weights = np.r_[half_steps[0], half_steps[:-1] + half_steps[1:]]
+    completed = np.hypot.accumulate(weights * errors[:-1])
+    relative_error = np.r_[0.0, np.hypot(completed, half_steps * errors[1:])]
+    uncertainty_status = (
+        "window_gradient_block_error_propagated_independent_windows"
+        if np.isfinite(relative_error).all()
+        else "window_gradient_block_error_incomplete"
+    )
     return dict(
         schema_version="chem.compute.md.blue-moon-profile.v1",
         cv_unit=sampling[0],

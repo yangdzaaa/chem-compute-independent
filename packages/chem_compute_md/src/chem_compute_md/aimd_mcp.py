@@ -175,6 +175,8 @@ class BlueMoonWindow(Request):
 
 
 class BlueMoonIntegration(BaseModel):
+    """Integrate constrained gradients. Block SEMs assume independent windows and shared trapezoid endpoints."""
+
     model_config = Request.model_config
 
     operation: Literal["integrate_blue_moon"]
