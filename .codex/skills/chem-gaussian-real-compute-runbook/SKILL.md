@@ -270,7 +270,7 @@ QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个�
 {"server":"reaction-profile","tool":"reaction_profile_isotope_rates","arguments":{"molecular":{},"pairs":[{"numerator":"light","denominator":"heavy"}]}}
 ```
 
-默认 `rate_model="classical_eyring"`，不会隐式加入隧穿。需要低阶 Wigner 估计时显式设 `rate_model="wigner"`。该模式只接受每个 TS 恰好一个已映射的负虚频，并限制 `abs(nu_imag) <= 1000 cm^-1` 且 `h*c*abs(nu_imag)/(k*T) <= 2`。修正因子为 `1 + (h*c*abs(nu_imag)/(k*T))^2/24`，超出任一边界、缺少虚频或多 TS 构象时比较项会阻断。Wigner 结果仍是低阶近似，不能代替 IRC 后的隧道模型或实验 KIE。
+默认 `rate_model="classical_eyring"`。显式指定 `rate_model="wigner"` 时，每个 TS 构象须有完整频率、一个负虚频和独立双向 IRC。按构象的简并度和同温 Gibbs 自由能加权各自的 `1 + x²/24`，其中 `x = h*c*100*abs(nu_imag)/(k*T)`，波数用 cm⁻¹，温度用 K，`c` 用 m/s。1000 cm⁻¹ 和 `x <= 2` 是工具对该低阶估计的上限，可收紧。正逆速率使用相同的有效因子，保留热力学详细平衡。速率为 s⁻¹，KIE 和修正因子均无量纲。用 `wigner.numerator_members` 和 `denominator_members` 核对权重、波数和源段。若虚频、路径或构象缺证，按比较项的 `reason` 校对并重新生成批量报告。超出上限时可另报经典速率。低阶 Wigner 的适用范围是弱隧穿及近抛物线势垒。 [RMG-Py Wigner 模型](https://reactionmechanismgenerator.github.io/RMG-Py/reference/kinetics/wigner.html)
 
 ```json mcp=reaction_profile_isotope_rates case=irc_isotopes_wigner
 {"server":"reaction-profile","tool":"reaction_profile_isotope_rates","arguments":{"molecular":{},"rate_model":"wigner","wigner_max_imaginary_cm1":1000,"wigner_max_dimensionless_frequency":2,"pairs":[{"numerator":"light","denominator":"heavy"}]}}
@@ -364,7 +364,7 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 {"structure":"/path/to/project/methanol.xyz","project_root":"/path/to/project","workdir":"/path/to/project/xtb-prepared","charge":0,"multiplicity":1,"search":false,"dry_run":true,"timeout_seconds":30,"export_molden":true}
 ```
 
-实际构象筛选回包中的 `ensemble_source` 和 `clusters` 记录原生 XYZ 的摘要、代表帧序号和匹配到该代表的帧数。达到 `top_k` 后仍检查余下帧的组成和顺序，未分配的帧计入 `unassigned_after_limit`。`conformer_inputs` 会保留候选文件所声明的 `declared_native_frame`。集合热化学的 `degeneracy` 仍需独立提供。帧数反映这次搜索的采样与筛选，Boltzmann 权重使用精修自由能和物理简并度。[CREST 构象熵工作流](https://crest-lab.github.io/crest-docs/page/overview/workflows.html#conformational-entropy-calculations)
+实际构象筛选回包中的 `ensemble_source` 和 `clusters` 记录原生 XYZ 的摘要、代表帧序号和匹配到该代表的帧数。达到 `top_k` 后仍检查余下帧的组成和顺序，未分配的帧计入 `unassigned_after_limit`。将返回的 `output` 作为项目相对 `source_path` 交给 `conformer_inputs`，指定 `output_stem`。Gaussian 的 `parameters` 给出 `route`、`nprocshared` 和 `memory`，ORCA 给出 `keywords`、`nprocs` 和每核 `maxcore_mb`。返回的 `declared_native_frame` 随候选保留。帧数反映搜索采样。集合热化学的 `degeneracy` 用独立确认的等价势阱数，分子转动对称数核对频率输出中纳入的 RRHO 约定，避免重复计入。Boltzmann 权重使用精修自由能。 [CREST 构象熵工作流](https://crest-lab.github.io/crest-docs/page/overview/workflows.html#conformational-entropy-calculations)
 
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
 

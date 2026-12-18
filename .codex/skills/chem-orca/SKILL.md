@@ -107,7 +107,7 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 同一温度的 ORCA 同位素案例可复用 [IRC 同位素速率示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)。检查每个方向与端点输出的同位素质量。已打印 QRRHO 时保留原修正，避免重复应用熵频率下限。
 
-同位素速率工具默认使用经典 Eyring。只有在每个 ORCA TS 恰好一个已映射负虚频时才显式选择 `rate_model="wigner"`。低阶 Wigner 估计限制虚频绝对值不超过 1000 cm⁻¹，并限制 `h*c*abs(nu_imag)/(k*T) <= 2`。超出边界、端点或同位素映射缺证时保持阻断，结果中的 `wigner_boundary` 和逐通道因子用于回查。该估计不替代 IRC 后的显式隧道计算。
+默认使用经典 Eyring。显式选择 `rate_model="wigner"` 时，每个 ORCA TS 构象需要完整频率、一个负虚频和独立双向 IRC。有效因子按该同位素同温度的 TS 构象 Gibbs 自由能和简并度加权。工具上限为 1000 cm⁻¹ 和 `h*c*100*abs(nu_imag)/(k*T) <= 2`，其中 `c` 用 m/s。检查 `wigner_boundary`、每个构象的源段，以及正逆速率的共同修正因子。缺证或超界时按比较项的 `reason` 核对频率、IRC 和端点并重新生成报告。弱隧穿的低阶近似及回包字段见 [Gaussian/ORCA 共用速率说明](../chem-gaussian-real-compute-runbook/SKILL.md#本地分子轮询与恢复)。
 
 ```json mcp=reaction_profile_isotope_rates case=irc_isotopes_wigner
 {"server":"reaction-profile","tool":"reaction_profile_isotope_rates","arguments":{"molecular":{},"rate_model":"wigner","wigner_max_imaginary_cm1":1000,"wigner_max_dimensionless_frequency":2,"pairs":[{"numerator":"light","denominator":"heavy"}]}}
