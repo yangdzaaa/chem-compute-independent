@@ -135,7 +135,8 @@ def print_plan(
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run focused pytest selectors with the Chem Compute local fallback path."
+        description="Run focused pytest selectors with the Chem Compute local fallback path.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="Print the plan without running pytest."
@@ -163,7 +164,13 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Do not install missing pytest; run with the current environment only.",
     )
     parser.add_argument("pytest_args", nargs=argparse.REMAINDER)
-    return parser.parse_args(argv)
+    args, leading = parser.parse_known_args(argv)
+    # REMAINDER starts at the first positional. Keep pytest flags before it
+    # (e.g. -n 4) and consume only the wrapper's leading separator.
+    if args.pytest_args[:1] == ["--"] and not leading:
+        args.pytest_args.pop(0)
+    args.pytest_args = leading + args.pytest_args
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -63,6 +63,16 @@ def test_pytest_command_uses_selected_python_and_selectors() -> None:
     ]
 
 
+def test_parallel_options_and_separators_are_forwarded_in_order() -> None:
+    runner = load_runner()
+    selectors = ["-n", "4", "--dist=loadfile", "-k", "native or monitor", "packages", "-q"]
+    for prefix in ([], ["--"]):
+        args = runner.parse_args(["--no-install", *prefix, *selectors])
+        assert args.no_install
+        assert args.pytest_args == selectors
+    assert runner.parse_args(["packages", "--", "-example"]).pytest_args == ["packages", "--", "-example"]
+
+
 def test_dry_run_reports_plan_without_executing(monkeypatch: Any, capsys: Any) -> None:
     runner = load_runner()
     calls: list[list[str]] = []
