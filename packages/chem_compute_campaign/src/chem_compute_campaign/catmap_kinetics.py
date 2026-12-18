@@ -38,6 +38,7 @@ class CatMapExportInput(Input):
     barrier_reference_descriptor: list[float] = Field(min_length=1, max_length=32)
     species_names: list[Name] = Field(min_length=1, max_length=128)
     coverage_species: list[Name] = Field(min_length=1, max_length=128)
+    selectivity_products: list[Name] = Field(default_factory=list, max_length=32)
     steps: list[CatMapStep] = Field(min_length=1, max_length=256)
     source: Name
 
@@ -63,6 +64,11 @@ class CatMapExportInput(Input):
             set(self.coverage_species) - declared
         ):
             raise ValueError("catmap_coverage_species_must_be_distinct_and_declared")
+        gas_species = declared - set(self.coverage_species)
+        if len(set(self.selectivity_products)) != len(self.selectivity_products) or (
+            set(self.selectivity_products) - gas_species
+        ):
+            raise ValueError("catmap_selectivity_products_must_be_declared_gas_species")
         if self.gas_partial_pressures_bar and (
             self.gas_partial_pressures_bar.keys() - (declared - set(self.coverage_species))
             or not math.isclose(
@@ -93,6 +99,7 @@ def catmap_export(data):
         },
         "species_names": config.species_names,
         "coverage_species": config.coverage_species,
+        "selectivity_products": config.selectivity_products,
         "steps": [step.model_dump(mode="json") for step in config.steps],
         "source": config.source,
         "execution_policy": "data_only_no_python_or_input_execution",
@@ -163,6 +170,7 @@ def catmap_readback(data):
             "barrier_reference_descriptor": descriptors.get("barrier_reference"),
             "species_names": root.get("species_names"),
             "coverage_species": root.get("coverage_species"),
+            "selectivity_products": root.get("selectivity_products", []),
             "steps": root.get("steps"),
             "source": root.get("source"),
         }
@@ -201,12 +209,47 @@ def catmap_readback(data):
             if row.net_gas_flux_per_site_s is not None
             for value in row.net_gas_flux_per_site_s.values()
         ]
+        selectivity = []
+        if checked.selectivity_products:
+            for row in receipt.result.points:
+                flux = row.net_gas_flux_per_site_s
+                if flux is None:
+                    status = "missing_flux"
+                    denominator = None
+                    values = None
+                else:
+                    product_flux = {
+                        name: flux[name] for name in checked.selectivity_products
+                    }
+                    denominator = math.fsum(product_flux.values())
+                    status = (
+                        "negative_net_product"
+                        if any(value < 0 for value in product_flux.values())
+                        else "unresolved_denominator"
+                        if denominator <= 1e-14
+                        else "resolved"
+                    )
+                    values = (
+                        {name: value / denominator for name, value in product_flux.items()}
+                        if status == "resolved"
+                        else None
+                    )
+                selectivity.append(
+                    dict(
+                        descriptor=row.descriptor,
+                        products=list(checked.selectivity_products),
+                        status=status,
+                        denominator_per_site_s=denominator,
+                        values=values,
+                    )
+                )
         canonical["readback"]["non_equilibrium"] = {
             "status": "reservoir_driven" if any(abs(value) > 1e-14 for value in fluxes)
             else "net_flux_unresolved",
             "positive_flux_points": sum(value > 1e-14 for value in fluxes),
             "negative_flux_points": sum(value < -1e-14 for value in fluxes),
             "flux_unit": "per_reference_site_s",
+            "selectivity": selectivity if checked.selectivity_products else None,
         }
     if receipt.comparison is not None:
         point = (
