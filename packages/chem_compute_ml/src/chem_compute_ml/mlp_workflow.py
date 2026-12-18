@@ -78,6 +78,7 @@ from chem_compute_ml.mlp_neb import NebRequest, run_mlp_neb
 from chem_compute_ml.mlp_registered import (
     RegisteredMlpModel,
     registered_binding,
+    run_registered_relaxation,
     run_registered_segment,
 )
 
@@ -248,7 +249,7 @@ class NebOperation(MlpInput):
 class RelaxOperation(MlpInput):
     operation: Literal["relax"]
     settings: RelaxationSettings
-    model: ModelRef
+    model: ModelRef | RegisteredMlpModel
 
 
 class AimdEventRef(MlpInput):
@@ -816,6 +817,8 @@ def _perform(
                 )
             return score_mlp_frames(artifact, sha, operation.geometries)
         case RelaxOperation():
+            if registered is not None:
+                return run_registered_relaxation(operation, registered)
             return relax_mlp_geometry(operation.settings, *_model(operation.model, receipts))
         case DynamicsOperation():
             previous, previous_sha = None, None

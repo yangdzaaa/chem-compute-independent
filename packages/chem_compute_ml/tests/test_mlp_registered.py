@@ -102,6 +102,11 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
         assert schema["$defs"]["RegisteredMlpModel"]["properties"]["device"]["enum"] == [
             "cpu", "mps", "cuda",
         ]
+        relax_model = schema["$defs"]["RelaxOperation"]["properties"]["model"]
+        assert any(
+            option.get("$ref", "").endswith("/RegisteredMlpModel")
+            for option in relax_model.get("anyOf", [])
+        )
 
         async def run(query, *, inspect=False, output=first, compact=True, schema_error=False):
             started = perf_counter()
@@ -131,6 +136,12 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
         if stressless:
             failure, _ = await run(request)
             assert failure["code"] == "registered_mlp_stress_unavailable", failure
+            variable_relax = skill_example(
+                skill, "ml_train_mlp", case="registered_mlp_variable_relax", skills_root=skills_root,
+            )["request"]
+            variable_relax["model"] = model
+            relax_failure, _ = await run(variable_relax)
+            assert relax_failure["code"] == "registered_mlp_stress_unavailable", relax_failure
             recovered, _ = await run({
                 **request, "settings": {**request["settings"], "record_stress": False},
             })
@@ -162,6 +173,16 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
         assert replay["reused"] and replay["receipt"] == all_md["receipt"]
 
         if family == "mace":
+            variable_relax = skill_example(
+                skill, "ml_train_mlp", case="registered_mlp_variable_relax", skills_root=skills_root,
+            )["request"]
+            variable_relax["model"] = model
+            relaxed, _ = await run(variable_relax)
+            assert relaxed["status"] in {"ok", "partial"}, relaxed
+            assert relaxed["cell_mode"] == "variable"
+            assert relaxed["stress_convention"] == "tensile_positive_eV_per_angstrom3_no_kinetic_term"
+            relaxed_frames = (await detail(relaxed["receipt"], "frames"))["items"]
+            assert len(relaxed_frames[0]["stress_tensile_ev_per_angstrom3"]) == 6
             charged_settings = {**request["settings"], "electronic_state": {"charge": 1, "multiplicity": 2}}
             charged, _ = await run({**request, "settings": charged_settings})
             assert charged["code"] == "registered_mlp_cannot_condition_electronic_state"

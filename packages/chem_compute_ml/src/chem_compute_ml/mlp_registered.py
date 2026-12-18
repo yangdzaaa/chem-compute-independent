@@ -149,11 +149,186 @@ def _session(recipe, versions):
                     process.wait()
 
 
-def run_registered_segment(operation, binding, checkpoint, checkpoint_sha256):
+def _registered_calculator(call, identity, diagnostics, *, record_stress):
     import numpy as np
     from ase.calculators.calculator import Calculator, all_changes
     from ase.neighborlist import neighbor_list
 
+    class HotCalculator(Calculator):
+        implemented_properties: ClassVar[list[str]] = ["energy", "forces", "stress"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            geometry = MlpGeometry.from_ase(self.atoms)
+            clean = geometry.to_ase()
+            if (
+                clean.get_volume() / len(clean) < 3
+                or np.linalg.svd(clean.cell.array, compute_uv=False).min() < 2
+            ):
+                raise MlpError("cell_too_dense_for_backend")
+            floor = identity["min_distance_angstrom"]
+            distances = neighbor_list("d", clean, floor, self_interaction=False)
+            if distances.size:
+                raise MlpError("distance_below_support_limit", float(distances.min()))
+            start = perf_counter()
+            diagnostics["calculator_evaluations"] += 1
+            try:
+                reply = call({
+                    "geometry": geometry.model_dump(mode="json"), "stress": record_stress,
+                })
+                self.results = {
+                    name: float(value) if name == "energy" else np.asarray(value, dtype=float)
+                    for name, value in reply["properties"].items()
+                }
+            except MlpError:
+                self.reset()
+                raise
+            finally:
+                diagnostics["inference_seconds"] += perf_counter() - start
+            for operator in reply["cpu_fallback_operators"]:
+                if operator not in diagnostics["cpu_fallback_operators"]:
+                    diagnostics["cpu_fallback_operators"].append(operator)
+
+    return HotCalculator()
+
+
+def _relax_registered_calculator(operation, calculator, model_sha, versions, diagnostics, info, identity, recipe):
+    import numpy as np
+    from ase.constraints import FixAtoms
+    from ase.filters import FrechetCellFilter
+    from ase.optimize import FIRE
+
+    from chem_compute_ml.mlp_dynamics import RelaxationSettings
+    from chem_compute_ml.mlp_fitting_data import geometry_key
+
+    spec = RelaxationSettings.model_validate(operation.settings)
+    atoms = spec.geometry.to_ase()
+    n = len(atoms)
+    if len(set(spec.fixed_indices)) != len(spec.fixed_indices) or any(
+        index >= n for index in spec.fixed_indices
+    ):
+        raise MlpError("invalid_fixed_indices")
+    if len(spec.fixed_indices) == n:
+        raise MlpError("no_mobile_atoms")
+    if spec.cell_mode == "variable":
+        if not all(spec.geometry.pbc):
+            raise MlpError("variable_cell_requires_fully_periodic_geometry")
+        if spec.fixed_indices:
+            raise MlpError("variable_cell_disallows_fixed_atoms")
+    atoms.calc = calculator
+    if spec.fixed_indices:
+        atoms.set_constraint(FixAtoms(indices=spec.fixed_indices))
+    target = FrechetCellFilter(atoms) if spec.cell_mode == "variable" else atoms
+
+    def _support_check():
+        if atoms.get_volume() / n < 3 or np.linalg.svd(atoms.cell.array, compute_uv=False).min() < 2:
+            raise MlpError("cell_too_dense_for_backend")
+        distances = atoms.get_all_distances(mic=True)
+        np.fill_diagonal(distances, np.inf)
+        minimum = float(distances.min())
+        if minimum < identity["min_distance_angstrom"]:
+            raise MlpError("distance_below_support_limit", minimum)
+
+    def _snapshot(step):
+        _support_check()
+        active = atoms.get_forces()
+        row = {
+            "step": step,
+            "cell_mode": spec.cell_mode,
+            "stress_fmax_ev_per_angstrom3": spec.stress_fmax_ev_per_angstrom3,
+            "geometry": MlpGeometry.from_ase(atoms).model_dump(mode="json"),
+            "geometry_sha256": geometry_key(atoms),
+            "energy_ev": float(atoms.get_potential_energy()),
+            "raw_forces_ev_per_angstrom": atoms.get_forces(apply_constraint=False).tolist(),
+            "active_fmax_ev_per_angstrom": float(np.linalg.norm(active, axis=1).max()),
+        }
+        if spec.cell_mode == "variable":
+            stress = atoms.get_stress(voigt=True, apply_constraint=False, include_ideal_gas=False)
+            if not np.isfinite(stress).all():
+                raise MlpError("nonfinite_relaxation_stress")
+            row["stress_tensile_ev_per_angstrom3"] = stress.tolist()
+            row["stress_max_abs_ev_per_angstrom3"] = float(np.abs(stress).max())
+        return row
+
+    first = final = _snapshot(0)
+    converged = first["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
+    if spec.cell_mode == "variable":
+        converged = converged and (
+            first["stress_max_abs_ev_per_angstrom3"] < spec.stress_fmax_ev_per_angstrom3
+        )
+    stop = None
+    if not converged:
+        with FIRE(target, logfile=None, maxstep=spec.max_step_angstrom) as optimizer:
+            if spec.cell_mode == "fixed":
+                for _ in optimizer.irun(fmax=spec.fmax_ev_per_angstrom, steps=spec.steps):
+                    if optimizer.nsteps:
+                        final = _snapshot(optimizer.nsteps)
+                        converged = final["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
+                        if converged:
+                            break
+            else:
+                for step in range(1, spec.steps + 1):
+                    optimizer.step()
+                    final = _snapshot(step)
+                    converged = (
+                        final["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
+                        and final["stress_max_abs_ev_per_angstrom3"] < spec.stress_fmax_ev_per_angstrom3
+                    )
+                    if converged:
+                        break
+    return {
+        "status": "ok" if converged else "partial",
+        "stop": stop,
+        "converged": converged,
+        "completed_steps": final["step"],
+        "optimizer": "ase.FIRE",
+        "cell_mode": spec.cell_mode,
+        "stress_fmax_ev_per_angstrom3": spec.stress_fmax_ev_per_angstrom3,
+        "fixed_indices": list(spec.fixed_indices),
+        "electronic_state": spec.electronic_state.model_dump(mode="json") if spec.electronic_state else None,
+        "model_sha256": model_sha,
+        "runtime_versions": versions,
+        "initial_active_fmax_ev_per_angstrom": first["active_fmax_ev_per_angstrom"],
+        "final_active_fmax_ev_per_angstrom": final["active_fmax_ev_per_angstrom"],
+        "frames": [final],
+        "scientific_qualification": "not_assessed",
+        "model_identity": identity,
+        "device": info["device"],
+        "model_load_seconds": info["load_seconds"],
+        "runtime_resources": info["resources"],
+        "applicability": recipe["applicability"],
+        **diagnostics,
+        "stress_convention": "tensile_positive_eV_per_angstrom3_no_kinetic_term"
+        if spec.cell_mode == "variable" else None,
+    }
+
+
+def run_registered_relaxation(operation, binding):
+    settings = operation.settings
+    recipe, identity = binding
+    versions = identity["runtime_versions"]
+    started = perf_counter()
+    diagnostics = {"calculator_evaluations": 0, "inference_seconds": 0.0, "cpu_fallback_operators": []}
+    record_stress = settings.cell_mode == "variable"
+    try:
+        with _session(recipe, versions) as (call, info):
+            model_sha = digest([identity, info["device"], info["resources"]])
+            calculator = _registered_calculator(
+                call, identity, diagnostics, record_stress=record_stress,
+            )
+            result = _relax_registered_calculator(
+                operation, calculator, model_sha, versions, diagnostics,
+                info, identity, recipe,
+            )
+        result["wall_seconds"] = perf_counter() - started
+        return result
+    except (ValueError, RuntimeError, NotImplementedError, OSError) as exc:
+        from chem_compute_ml.mlp_fitting import _failure
+
+        return _failure(exc, "registered_mlp_relaxation")
+
+
+def run_registered_segment(operation, binding, checkpoint, checkpoint_sha256):
     from chem_compute_ml.mlp_dynamics import _run_segment
     from chem_compute_ml.mlp_fitting import _failure
     from chem_compute_ml.mlp_neb import _run_neb
@@ -171,43 +346,9 @@ def run_registered_segment(operation, binding, checkpoint, checkpoint_sha256):
                 for key, value in identity["integrator_versions"].items()
             }}
             record_stress = operation.operation == "dynamics" and settings.record_stress
-
-            class HotCalculator(Calculator):
-                implemented_properties: ClassVar[list[str]] = ["energy", "forces", "stress"]
-
-                def calculate(self, atoms=None, properties=None, system_changes=all_changes):
-                    super().calculate(atoms, properties, system_changes)
-                    geometry = MlpGeometry.from_ase(self.atoms)
-                    clean = geometry.to_ase()
-                    if (
-                        clean.get_volume() / len(clean) < 3
-                        or np.linalg.svd(clean.cell.array, compute_uv=False).min() < 2
-                    ):
-                        raise MlpError("cell_too_dense_for_backend")
-                    floor = identity["min_distance_angstrom"]
-                    distances = neighbor_list("d", clean, floor, self_interaction=False)
-                    if distances.size:
-                        raise MlpError("distance_below_support_limit", float(distances.min()))
-                    start = perf_counter()
-                    diagnostics["calculator_evaluations"] += 1
-                    try:
-                        reply = call({
-                            "geometry": geometry.model_dump(mode="json"), "stress": record_stress,
-                        })
-                        self.results = {
-                            name: float(value) if name == "energy" else np.asarray(value, dtype=float)
-                            for name, value in reply["properties"].items()
-                        }
-                    except MlpError:
-                        self.reset()
-                        raise
-                    finally:
-                        diagnostics["inference_seconds"] += perf_counter() - start
-                    for operator in reply["cpu_fallback_operators"]:
-                        if operator not in diagnostics["cpu_fallback_operators"]:
-                            diagnostics["cpu_fallback_operators"].append(operator)
-
-            calculator = HotCalculator()
+            calculator = _registered_calculator(
+                call, identity, diagnostics, record_stress=record_stress,
+            )
             if operation.operation == "neb":
                 result = _run_neb(
                     settings, calculator, model_sha, simulation_versions,
