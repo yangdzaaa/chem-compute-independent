@@ -471,6 +471,13 @@ def test_irc_next_skill_runs_directional_recovery_and_kinetics(native_case, engi
             assert heavy["rates"][0][direction]["rate_ratio"] == pytest.approx(1 / ref_ratio)
         assert incompatible["reason"] == "isotope_cases_require_same_engine_and_conditions"
 
+        wigner = deepcopy(isotope)
+        wigner["arguments"]["rate_model"] = "wigner"
+        wigner_result = call("chem_compute_call_tool", wigner)["result"]
+        assert wigner_result["status"] == "partial", wigner_result
+        assert wigner_result["rate_model"] == "wigner"
+        assert wigner_result["wigner_boundary"]["max_dimensionless_frequency"] == 2
+
         tampered = root / "heavy-reverse.out"
         tampered.write_text(tampered.read_text().replace("2.014", "1.008"))
         new_hash = hashlib.sha256(tampered.read_bytes()).hexdigest()

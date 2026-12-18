@@ -36,6 +36,30 @@ def tools() -> list[ToolSpec]:
             "of one complete reaction_free_energies batch.",
             object_schema({
                 "molecular": {"type": "object", "description": "The molecular.cycles.v1 report."},
+                "rate_model": {
+                    "type": "string",
+                    "enum": ["classical_eyring", "wigner"],
+                    "default": "classical_eyring",
+                    "description": (
+                        "Classical Eyring by default. Wigner applies the low-order "
+                        "1 + (h c nu_imag / kT)^2 / 24 correction only within the "
+                        "explicit frequency and dimensionless-frequency bounds."
+                    ),
+                },
+                "wigner_max_imaginary_cm1": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1000,
+                    "default": 1000,
+                    "description": "Upper bound for |imaginary TS frequency| in cm^-1.",
+                },
+                "wigner_max_dimensionless_frequency": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 2,
+                    "default": 2,
+                    "description": "Upper bound for h c |nu_imag|/(k T) in the low-order expansion.",
+                },
                 "pairs": {
                     "type": "array", "minItems": 1, "maxItems": 16,
                     "items": object_schema({
@@ -114,7 +138,22 @@ def reaction_profile_from_gaussian_gates(arguments: JsonDict) -> JsonDict:
 
 def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
     from chem_compute_campaign.molecular_kinetics import molecular_transient
-    from scipy.constants import Boltzmann, elementary_charge
+    from scipy.constants import Boltzmann, Planck, c, elementary_charge
+
+    rate_model = arguments.get("rate_model", "classical_eyring")
+    if rate_model not in {"classical_eyring", "wigner"}:
+        raise ValueError("unsupported_isotope_rate_model")
+    max_frequency = arguments.get("wigner_max_imaginary_cm1", 1000.0)
+    max_dimensionless = arguments.get("wigner_max_dimensionless_frequency", 2.0)
+    if (
+        type(max_frequency) not in (int, float)
+        or not math.isfinite(max_frequency)
+        or not 0 < max_frequency <= 1000
+        or type(max_dimensionless) not in (int, float)
+        or not math.isfinite(max_dimensionless)
+        or not 0 < max_dimensionless <= 2
+    ):
+        raise ValueError("invalid_wigner_low_order_boundary")
 
     report = arguments["molecular"]
     if report.get("schema_version") != "molecular.cycles.v1" or not report.get("analysis_id"):
@@ -139,7 +178,19 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
             result = molecular_transient({
                 "molecular": report, "case_id": case, "initial": initial, "time_s": 1e-12,
             })
-            calculated[case] = (graphs, masses, result["rates"])
+            rates = result["rates"]
+            if rate_model == "wigner":
+                rates = _apply_wigner_correction(
+                    run,
+                    rates,
+                    temperature_k=run["conditions"]["temperature_k"],
+                    max_frequency_cm1=max_frequency,
+                    max_dimensionless_frequency=max_dimensionless,
+                    planck=Planck,
+                    speed_of_light=c,
+                    boltzmann=Boltzmann,
+                )
+            calculated[case] = (graphs, masses, rates)
         return calculated[case]
 
     rows = []
@@ -167,6 +218,9 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
                 for side in ("forward", "reverse"):
                     key = side + "_barrier_ev"
                     log_ratio = (right[key] - left[key]) / kbt_ev
+                    if rate_model == "wigner":
+                        log_ratio += math.log(left[side + "_wigner_factor"])
+                        log_ratio -= math.log(right[side + "_wigner_factor"])
                     try:
                         ratio = math.exp(log_ratio) or None
                     except OverflowError:
@@ -174,6 +228,17 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
                     rate[side] = {"numerator_s_inv": left[side + "_s_inv"],
                                   "denominator_s_inv": right[side + "_s_inv"],
                                   "log_rate_ratio": log_ratio, "rate_ratio": ratio}
+                    if rate_model == "wigner":
+                        rate[side + "_wigner_factor"] = left[side + "_wigner_factor"]
+                if rate_model == "wigner":
+                    rate["wigner"] = {
+                        "numerator_imaginary_cm1": left["wigner_imaginary_cm1"],
+                        "denominator_imaginary_cm1": right["wigner_imaginary_cm1"],
+                        "numerator_dimensionless_frequency": left["wigner_dimensionless_frequency"],
+                        "denominator_dimensionless_frequency": right["wigner_dimensionless_frequency"],
+                        "numerator_factor": left["forward_wigner_factor"],
+                        "denominator_factor": right["forward_wigner_factor"],
+                    }
                 contrasts.append(rate)
             row.update(status="compared", temperature_k=a["conditions"]["temperature_k"],
                        numerator_isotope_masses_amu=masses_a, denominator_isotope_masses_amu=masses_b,
@@ -181,11 +246,64 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
         except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, StopIteration) as exc:
             row["reason"] = str(exc)
     successes = sum(row["status"] == "compared" for row in rows)
-    return boundary({
+    payload = {
         "analysis_id": report["analysis_id"], "comparisons": rows,
-        "estimated_cases": len(calculated), "rate_model": "classical_eyring",
-    }, status="ok" if successes == len(rows) else "partial" if successes else "BLOCK",
+        "estimated_cases": len(calculated), "rate_model": rate_model,
+    }
+    if rate_model == "wigner":
+        payload.update(
+            tunneling_model="wigner_low_order",
+            wigner_boundary={
+                "max_imaginary_cm1": max_frequency,
+                "max_dimensionless_frequency": max_dimensionless,
+                "formula": "1 + (h*c*abs(nu_imag)/(k*T))^2/24",
+            },
+        )
+    return boundary(payload, status="ok" if successes == len(rows) else "partial" if successes else "BLOCK",
         side_effect_level="P0_readonly")
+
+
+def _apply_wigner_correction(
+    run,
+    rates,
+    *,
+    temperature_k,
+    max_frequency_cm1,
+    max_dimensionless_frequency,
+    planck,
+    speed_of_light,
+    boltzmann,
+):
+    corrected = []
+    for rate in rates:
+        candidates = [row for row in run["conformers"] if row["species"] == rate["ts"]]
+        if len(candidates) != 1:
+            raise ValueError("wigner_requires_one_ts_conformer")
+        frequencies = candidates[0].get("imaginary_cm1")
+        if not isinstance(frequencies, list) or len(frequencies) != 1:
+            raise ValueError("wigner_requires_one_imaginary_frequency")
+        frequency = frequencies[0]
+        if (
+            type(frequency) not in (int, float)
+            or not math.isfinite(frequency)
+            or frequency >= 0
+        ):
+            raise ValueError("wigner_requires_negative_imaginary_frequency")
+        frequency = abs(frequency)
+        if frequency > max_frequency_cm1:
+            raise ValueError("wigner_imaginary_frequency_outside_low_order_boundary")
+        dimensionless = planck * speed_of_light * 100 * frequency / (boltzmann * temperature_k)
+        if dimensionless > max_dimensionless_frequency:
+            raise ValueError("wigner_dimensionless_frequency_outside_low_order_boundary")
+        factor = 1 + dimensionless**2 / 24
+        item = dict(rate)
+        for side in ("forward", "reverse"):
+            item[side + "_s_inv"] *= factor
+            item[side + "_wigner_factor"] = factor
+        item["wigner_imaginary_cm1"] = frequency
+        item["wigner_dimensionless_frequency"] = dimensionless
+        corrected.append(item)
+    return corrected
 
 
 def _isotope_case_evidence(run):
