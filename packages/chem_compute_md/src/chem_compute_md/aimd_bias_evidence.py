@@ -203,11 +203,29 @@ def _bias_statistics(connection, metadata, path, digest, options, *, colvar=None
     if isinstance(method, BlueMoon):
         data = np.asarray(rows)
         weight = data[:, 2] / data[:, 2].max()
+        weighted_gradient = float(np.average(data[:, 3], weights=weight))
+        block_count = min(4, len(data))
+        block_means = []
+        if block_count >= 2:
+            for block in np.array_split(data, block_count):
+                block_weight = block[:, 2] / data[:, 2].max()
+                block_means.append(float(np.average(block[:, 3], weights=block_weight)))
+        block_error = (
+            float(np.std(block_means, ddof=1) / np.sqrt(len(block_means)))
+            if len(block_means) >= 2
+            else None
+        )
         return result | dict(
-            weighted_gradient=float(np.average(data[:, 3], weights=weight)),
+            weighted_gradient=weighted_gradient,
             gradient_unit=f"kJ/mol/{options.cv_unit}",
             metric_weight_ess=float(weight.sum() ** 2 / (weight @ weight)),
             calculation="sum(weight*(signed_lambda+metric_correction))/sum(weight)",
+            gradient_uncertainty=dict(
+                method="contiguous_block_standard_error",
+                block_count=len(block_means),
+                standard_error=block_error,
+                status="correlation_not_estimated" if block_error is not None else "insufficient_blocks",
+            ),
         )
     if isinstance(method, Umbrella):
         return result | dict(
@@ -281,6 +299,7 @@ def integrate_blue_moon(windows, *, check_source):
             profile.append(dict(
                 target=options.method.target,
                 gradient=result["weighted_gradient"],
+                gradient_uncertainty=result["gradient_uncertainty"],
                 metric_weight_ess=result["metric_weight_ess"],
                 observations=result["observations"],
                 observed_time_fs=result["observed_time_fs"],
@@ -304,7 +323,7 @@ def integrate_blue_moon(windows, *, check_source):
         scf_policy="converged_only" if sampling[5] else "exclude_failed",
         atom_order_sha256=atom_order,
         quadrature="piecewise_linear_trapezoid",
-        uncertainty_status="sampling_and_quadrature_uncertainty_not_estimated",
+        uncertainty_status="window_gradient_block_error_only_sampling_and_quadrature_not_estimated",
         windows=[
             window | dict(relative_free_energy_kj_mol=float(value))
             for window, value in zip(profile, relative, strict=True)

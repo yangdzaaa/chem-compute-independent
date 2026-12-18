@@ -26,6 +26,8 @@
 
 ## 本机 CP2K Quickstep 与 Quantum ESPRESSO PWscf
 
+CP2K 7.1 的本机实测中，CSVR 输入可能在原生日志报告为 Nose-Hoover-Chains。实现会把请求的控温器与日志类型绑定，出现该冲突时保留输出并阻止续接。严格恒温续算使用 \`thermostat="nose_hoover"\`，并核对 restart 中的原生恒温器状态。
+
 在 `md-engine` 发现 `md_engine_aimd_run` 和完整 schema。用 `prepare` 检查结构及计算协议。素材须位于项目目录内，以 SHA-256 指定基组、CP2K 势文件或每元素的 QE UPF 文件。准备结果中的 `input_text` 可核对固定的 PBE、Γ 点、周期、闭壳层方法和打印设置。单点用 `task="single_point"`，MD 用 `"md"` 并传 `steps`、`timestep_fs` 和 `temperature_k`，固定晶胞优化用 `"optimization"` 和 `steps`。这里的温度用于 NVE 的初始速度。小体系、单线程和最多 20 步用于验收与故障诊断。基组、赝势、截断、电子态及采样适用性须按科研目标核对。
 
 ```json mcp=md_engine_aimd_run case=local-aimd-prepare
