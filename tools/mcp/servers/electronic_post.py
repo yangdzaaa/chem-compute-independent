@@ -159,12 +159,18 @@ def analysis_schema():
     sample = source_schema()
     optical_reference = source_schema()
     optical_reference["properties"]["response"] = {"type": "string"}
+    direct_gap_gw = source_schema()
+    direct_gap_gw["properties"]["gw_iteration"] = {"type": "integer", "minimum": 1}
     sample["properties"].update(
         scf=source_schema(),
         kind={
             "type": "string",
-            "enum": ["bands", "optics", "gw", "bse", "dfpt", "piezoelectric", "wannier_eig", "many_body_input", "boltzwann"],
-            "description": "Default bands. XML for bands, optics, BSE and dfpt. OUTCAR for GW and piezoelectric, .eig for Wannier, .wpout for BoltzWann and INCAR for many_body_input.",
+            "enum": ["bands", "optics", "gw", "bse", "dfpt", "piezoelectric", "wannier_eig", "many_body_input", "boltzwann", "boltztrap2"],
+            "description": "Default bands. XML for bands, optics, BSE and dfpt. OUTCAR for GW and piezoelectric, .eig for Wannier, .wpout for BoltzWann and native .btj for BoltzTraP2. INCAR is used for many_body_input.",
+        },
+        relaxation_time_fs={
+            "type": "number", "exclusiveMinimum": 0,
+            "description": "BoltzTraP2 uniform_tau only. Caller-declared constant relaxation time in fs for scaling native sigma/tau and open-circuit kappa/tau.",
         },
         response={
             "type": "string",
@@ -200,6 +206,14 @@ def analysis_schema():
             "description": "BSE only. Independently verified direct gap on the same ordered k-point and geometry convention.",
         },
         direct_gap_source={"type": "string", "minLength": 1},
+        direct_gap_gw={
+            **direct_gap_gw,
+            "description": "BSE only. Hash-bound collinear GW OUTCAR from the same declared geometry and ordered k-grid.",
+        },
+        bright_strength_min={
+            "type": "number", "minimum": 0,
+            "description": "BSE only. Identify the lowest positive transition whose stored oscillator strength exceeds this cutoff.",
+        },
         gw_iteration={
             "type": "integer", "minimum": 1,
             "description": "GW only. Select the numbered QP iteration as printed by VASP.",
@@ -222,6 +236,14 @@ def analysis_schema():
             "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
             "encoding": {"type": "string", "enum": ["json", "csv"]},
             "sort_by": {"enum": ["native", "temperature", "carrier_concentration"]},
+            "coordinate_mode": {
+                "enum": ["native", "carrier_targets"],
+                "description": "Use the native transport grid or evaluate each valid carrier reference target.",
+            },
+            "transport_mu_interpolation": {
+                "enum": ["exact", "linear"],
+                "description": "For carrier_targets only. Linear interpolation requires a bracket at the same temperature.",
+            },
             "lattice_temperature_interpolation": {"enum": ["exact", "linear"]},
             "lattice_phono3py": object_schema({
                 "source": source_schema(),
@@ -229,6 +251,17 @@ def analysis_schema():
                 "solver": {"enum": ["lbte", "rta"]},
                 "material_id": {"type": "string", "minLength": 1},
                 "electronic_source_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                "electronic_volume_angstrom3": {
+                    "type": "number", "exclusiveMinimum": 0,
+                    "description": "Electronic source cell volume for explicit pairing with a primitive_cell receipt. .btj supplies this directly.",
+                },
+                "primitive_cell": object_schema({
+                    "phono3py_yaml": {"type": "string", "minLength": 1},
+                    "yaml_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                    "kappa_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+                    "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
+                    "volume_tolerance_angstrom3": {"type": "number", "minimum": 0},
+                }, ["phono3py_yaml", "yaml_sha256", "kappa_sha256", "volume_angstrom3", "volume_tolerance_angstrom3"]),
                 "phonon_to_electronic_rotation": {
                     "type": "array", "minItems": 3, "maxItems": 3, "items": {
                         "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"},
@@ -251,7 +284,7 @@ def analysis_schema():
                 "type": "object",
                 "properties": {
                     "unit": {"const": "cm^-3"},
-                    "energy_reference": {"enum": ["wannier_native", "relative_to_fermi"]},
+                    "energy_reference": {"enum": ["backend_native", "wannier_native", "relative_to_fermi"]},
                     "offset_to_wannier_ev": {"type": "number"},
                     "interpolation": {"enum": ["exact", "linear_mu"]},
                     "source": {"type": "string", "minLength": 1},
@@ -275,12 +308,39 @@ def analysis_schema():
                 "source": source_schema(),
                 "volume_angstrom3": {"type": "number", "exclusiveMinimum": 0},
                 "fermi_ev": {"type": "number"},
+                "offset_to_wannier_ev": {
+                    "type": "number",
+                    "description": "Transport-native coordinate corresponding to the DOS Fermi level. Defaults to the .btj Fermi energy for BoltzTraP2 or zero for BoltzWann.",
+                },
                 "spin_degeneracy": {"type": "number", "enum": [1, 2]},
-                "targets": {"type": "array", "minItems": 1, "items": object_schema({
-                    "temperature_k": {"type": "number", "exclusiveMinimum": 0},
-                    "carrier_type": {"enum": ["electron", "hole", "intrinsic"]},
-                    "concentration_cm3": {"type": "number", "minimum": 0},
-                }, ["temperature_k", "carrier_type", "concentration_cm3"])},
+                "targets": {
+                    "type": "array", "minItems": 1, "maxItems": 1000,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                            "carrier_type": {"enum": ["electron", "hole", "intrinsic"]},
+                            "concentration_cm3": {"type": "number", "minimum": 0},
+                            "concentrations_cm3": {
+                                "type": "array", "minItems": 1, "maxItems": 1000,
+                                "items": {"type": "number", "minimum": 0},
+                            },
+                            "concentration_scan": object_schema({
+                                "start_cm3": {"type": "number", "minimum": 0},
+                                "stop_cm3": {"type": "number", "minimum": 0},
+                                "count": {"type": "integer", "minimum": 2, "maximum": 1000},
+                                "spacing": {"enum": ["linear", "log"]},
+                            }, ["start_cm3", "stop_cm3", "count"]),
+                        },
+                        "required": ["temperature_k", "carrier_type"],
+                        "additionalProperties": False,
+                        "oneOf": [
+                            {"required": ["concentration_cm3"]},
+                            {"required": ["concentrations_cm3"]},
+                            {"required": ["concentration_scan"]},
+                        ],
+                    },
+                },
             }, ["source", "volume_angstrom3", "targets"]),
         }),
         input_context=object_schema(

@@ -680,6 +680,19 @@ For a BSE spectrum, add a hash-bound `optical_reference` pointing to an independ
 
 Bind the BSE output XML and GW OUTCAR to their own paths and digests. The BSE record reports excitation energies, oscillator strengths as stored, nonpositive transition count and printed band-window controls. Its energy axis is excitation energy. GW detail retains the printed k-point blocks, quasiparticle energies, occupation and renormalization columns where reported. Use `gw_iteration` to select an explicitly numbered table. Check `correction_reference` before comparing energies, since the first column can be the previous QP iterate even when labeled KS. Check `spin_evidence` for incomplete collinear spin blocks or unmatched k-point grids. `convergence_status` remains `not_assessed` until independent convergence evidence is supplied. Recover the complete chosen iteration before making spin-resolved comparisons. A sampled transition and a sampled quasiparticle correction leave the optical gap and exciton binding energy undetermined. [VASP GW output](https://vasp.at/wiki/Practical_guide_to_GW_calculations)
 
+```json mcp=sumo_band_dos_render case=bse_with_gw_direct_gap
+{
+  "parse_only": true,
+  "analysis_batch": {"detail": true, "samples": [{
+    "kind": "bse", "id": "bse", "path": "bse.xml", "source_sha256": "<bse-source-sha256>",
+    "direct_gap_gw": {"id": "gw", "path": "gw.out", "source_sha256": "<gw-source-sha256>", "gw_iteration": 1},
+    "bright_strength_min": 0
+  }]}
+}
+```
+
+The optional GW reference computes the minimum same-spin direct quasiparticle gap from occupations on the matched ordered k grid. Use an explicit collinear calculation with the same geometry and screening lineage. The bright threshold uses the oscillator strengths as stored. If occupation, spin, k-point, or source evidence fails, the BSE transitions remain available on their own. The reported gap difference depends on the sampled k points, GW basis and screening. Cell and run identity remain caller-declared, and observables retain their unassessed convergence status. [VASP BSE calculations](https://vasp.at/wiki/BSE_calculations)
+
 For GW inputs, check the VASP version and whether NBANDS was explicitly set. VASP 6.3 and later offer a single-step route when the supported GW algorithm is used and NBANDS is omitted. In two-step calculations, check the basis, k-grid, spin and the matching WAVECAR and, where required, WAVEDER. Use the actual OUTCAR and the documented version-specific iteration tag to determine what ran. Conventional BSE also needs screening from the preceding GW calculation and explicit checks on the occupied/empty bands and electron-hole energy cutoff. Model BSE uses its own screening parameters. Parsed controls identify what was printed. Scientific checks still require convergence and verifiable parent artifacts. [VASP BSE inputs](https://vasp.at/wiki/BSE_calculations)
 
 ```json mcp=sumo_band_dos_render case=many_body_input_review
@@ -743,6 +756,20 @@ Read the printed piezoelectric stress tensors in C/m². The field rows are Carte
 ```
 
 Read the tables produced by `postw90` with BoltzWann. Chemical potential is in eV on the native Wannier Hamiltonian reference, temperature is in kelvin, and the constant relaxation time comes from the log in fs. Carrier concentration requires a separate DOS, electron count and volume reference. The native K tensor contributes to open-circuit electronic thermal conductivity, which also requires the Seebeck and conductivity tensors. Keep the coordinate and axis arrays when handing off table values. Check `completion_reported`, `electrons_per_state_as_reported`, `interpolated_k_grid_as_reported` and `two_dimensional_nonperiodic_axis_as_reported` against the intended run. `periodicity_mode` distinguishes a printed 2D non-periodic axis from the documented 3D default assumption. For a 2D Seebeck calculation the non-periodic axis must be declared. `same_seed_names` checks filenames, and task receipts must establish run identity. A long output grid must retain the fixed printed-coordinate tolerance at every index. `convergence_status` remains `not_assessed`, and completion text or a reported k grid alone does not verify transport convergence. Recover the complete, same-run log and tables if the printed grids or requested digests disagree. With `persistent_cache=true`, changing one table reuses the other parsed tables and log. Summary mode omits coordinate and value arrays. [Wannier90 BoltzWann](https://wannier90.readthedocs.io/en/latest/user_guide/postw90/boltzwann/)
+
+```json mcp=sumo_band_dos_render case=boltztrap2_native
+{
+  "workdir": "/path/to/transport",
+  "parse_only": true,
+  "analysis_batch": {"persistent_cache": true, "samples": [{
+    "kind": "boltztrap2", "id": "silicon", "path": "Si.btj", "source_sha256": "<source-sha256>",
+    "relaxation_time_fs": 10,
+    "transport_analysis": {"direction": [1, 0, 0], "limit": 100, "encoding": "csv"}
+  }]}
+}
+```
+
+Use a native BoltzTraP2 `.btj` from `btp2 integrate` with the uniform relaxation-time model. The reader uses the stored cell and converts the native Hartree energy axis to eV. Carrier concentrations use the difference from the native neutral electron count per cell divided by the reported cell volume. Supply `relaxation_time_fs` when a constant τ has an independent basis. If τ is missing, the as-stored σ/τ, κₑ/τ and Seebeck remain available and total ZT stays empty. BoltzTraP2 reports open-circuit electronic κₑ. For BoltzWann the open-circuit reduction uses the heat-current coefficient. Restore the complete `.btj` and update its digest for a truncated file. A table shape error leaves other tables and samples available. [BoltzTraP2 result format](https://gitlab.com/sousaw/BoltzTraP2/-/blob/public/BoltzTraP2/serialization.py) · [BoltzTraP2 Onsager coefficients](https://gitlab.com/sousaw/BoltzTraP2/-/blob/public/BoltzTraP2/bandlib.py)
 
 Use `observation_page` to inspect a bounded page of feature observations. Optional `samples` and `features` narrow the page in batch and matrix order. Use the returned `next_offset` and `manifest_sha256` as `offset` and `expected_manifest_sha256` for continuation. If the manifest changes, restart at the first page after checking the paths and missing columns in `dataset_summary.recovery`. For a failed pair, `dataset_summary.pairs.recovery` locates its clean and adsorbed XML inputs. With `paired_groups=true`, the summary also lists eligible columns within each group. Missing values stay empty and carry their reason. Omit `observation_page` and set `detail=true` to retrieve the strict feature matrix for training.
 

@@ -120,7 +120,7 @@ def observations(record, source, dos, quality):
             quality["optical_constants"] = "some_optical_modes_unavailable"
         if not constants:
             base_columns["absorption"] = (optics["absorption_cm_inverse"], "cm^-1")
-        if constants and len(constants.get("energy_ev", ())) != len(optics["photon_ev"]):
+        if constants and constants.get("energy_ev", ()) != optics["photon_ev"]:
             quality["optical_constants_grid"] = "derived_quantities_use_interpolated_window_grid"
 
         def emit(columns, energies):

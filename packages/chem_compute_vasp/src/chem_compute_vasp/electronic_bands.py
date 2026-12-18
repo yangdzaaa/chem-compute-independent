@@ -686,16 +686,19 @@ def parsed(path, digest, recipe, stamps):
     from chem_compute_vasp.electronic_response import piezoelectric, static_response
     from chem_compute_vasp.electronic_spectra import bse, gw, optics, wannier
     from chem_compute_vasp.electronic_transport import transport
-
     item = json.loads(recipe)
-    reader = {
-        "bands": bands, "optics": optics, "gw": gw, "bse": bse, "dfpt": static_response,
-        "wannier_eig": wannier, "many_body_input": many_body_input, "piezoelectric": piezoelectric,
-        "boltzwann": transport,
-    }[
-        item.get("kind", "bands")
-    ]
-    data = reader(path, item)
+    kind = item.get("kind", "bands")
+    if kind == "boltztrap2":
+        from chem_compute_vasp.electronic_boltztrap2 import transport as boltztrap2_transport
+
+        data = boltztrap2_transport(path, item, digest=digest.lower())
+    else:
+        reader = {
+            "bands": bands, "optics": optics, "gw": gw, "bse": bse, "dfpt": static_response,
+            "wannier_eig": wannier, "many_body_input": many_body_input, "piezoelectric": piezoelectric,
+            "boltzwann": transport,
+        }[kind]
+        data = reader(path, item)
     unchanged(stamps)
     return json.dumps(data, allow_nan=False, separators=(",", ":"))
 
@@ -718,14 +721,18 @@ def batch(root, options, *, cache=None):
                 raise ValueError("photon_grid_controls_require_optics")
             if "gw_iteration" in item and item.get("kind") != "gw":
                 raise ValueError("gw_iteration_requires_gw")
-            if ({"direct_gap_ev", "direct_gap_source"} & item.keys()) and item.get("kind") != "bse":
+            if ({"direct_gap_ev", "direct_gap_source", "direct_gap_gw", "bright_strength_min"} & item.keys()) and kind != "bse":
                 raise ValueError("direct_gap_controls_require_bse")
+            if "direct_gap_gw" in item and ({"direct_gap_ev", "direct_gap_source"} & item.keys()):
+                raise ValueError("select_one_bse_direct_gap_reference")
             if ("input_context" in item) != (kind == "many_body_input"):
                 raise ValueError("input_context_requires_many_body_input")
             if ("transport_tables" in item) != (kind == "boltzwann"):
                 raise ValueError("transport_tables_require_boltzwann")
-            if "transport_analysis" in item and kind != "boltzwann":
-                raise ValueError("transport_analysis_requires_boltzwann")
+            if "transport_analysis" in item and kind not in {"boltzwann", "boltztrap2"}:
+                raise ValueError("transport_analysis_requires_transport_backend")
+            if "relaxation_time_fs" in item and kind != "boltztrap2":
+                raise ValueError("caller_relaxation_time_requires_boltztrap2")
             stamps = (
                 verified_file(
                     root, item, 1_000_000 if kind == "many_body_input" else 512_000_000,
@@ -734,6 +741,17 @@ def batch(root, options, *, cache=None):
             )
             path = stamps[0][0]
             transport_source_issues = {}
+            direct_gap_source_issue = None
+            requested_direct_gap_gw = item.get("direct_gap_gw")
+            if requested_direct_gap_gw is not None:
+                try:
+                    companion = verified_file(root, requested_direct_gap_gw, 512_000_000, incremental=cache is not None)
+                except (OSError, ValueError) as exc:
+                    direct_gap_source_issue = str(exc)[:160]
+                    item = {name: value for name, value in item.items() if name != "direct_gap_gw"}
+                else:
+                    stamps += (companion,)
+                    item = {**item, "direct_gap_gw": {**requested_direct_gap_gw, "path": str(companion[0])}}
             if "optical_reference" in item:
                 reference = item["optical_reference"]
                 companion = verified_file(root, reference, 512_000_000, incremental=cache is not None)
@@ -790,15 +808,25 @@ def batch(root, options, *, cache=None):
                     data = transport(path, item, cache=cache)
                     unchanged(stamps)
                     return json.dumps(data, allow_nan=False, separators=(",", ":"))
+                if cache is not None and kind == "boltztrap2":
+                    from chem_compute_vasp.electronic_boltztrap2 import (
+                        transport as boltztrap2_transport,
+                    )
+
+                    data = boltztrap2_transport(path, item, digest=item["source_sha256"].lower(), cache=cache)
+                    unchanged(stamps)
+                    return json.dumps(data, allow_nan=False, separators=(",", ":"))
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:
-                version = "analysis_many_body.v5"
+                version = "analysis_many_body.v6"
             elif kind == "boltzwann":
                 version = "analysis_boltzwann.v6"
+            elif kind == "boltztrap2":
+                version = "analysis_boltztrap2.v2"
             cache_key = [version, item["source_sha256"], recipe]
             if kind == "boltzwann":
                 cache_key.append(path.name)
@@ -810,6 +838,12 @@ def batch(root, options, *, cache=None):
             unchanged(stamps)
             hits += int(parsed.cache_info().hits > before)
             data = json.loads(raw)
+            native_carrier = data.pop("_native_carrier_reference", None)
+            if requested_direct_gap_gw is not None:
+                item = {**item, "direct_gap_gw": requested_direct_gap_gw}
+            if direct_gap_source_issue:
+                data.setdefault("issues", {})["direct_gap_gw"] = direct_gap_source_issue
+                data["response_status"] = "partial"
             if transport_source_issues:
                 data["issues"].update(transport_source_issues)
                 data["response_status"] = "partial"
@@ -819,21 +853,31 @@ def batch(root, options, *, cache=None):
                 from chem_compute_vasp.electronic_transport_tensors import transport_page
 
                 analysis = item["transport_analysis"]
+                transport_volume = data.get("volume_angstrom3_as_reported")
                 if "carrier_dos" in analysis:
                     from chem_compute_vasp.electronic_carrier_dos import carrier_reference_from_dos
 
                     try:
                         if "carrier_reference" in analysis:
                             raise ValueError("carrier_dos_and_carrier_reference_are_exclusive")
+                        dos_recipe = analysis["carrier_dos"]
+                        if transport_volume is not None:
+                            if not math.isclose(dos_recipe["volume_angstrom3"], transport_volume, rel_tol=1e-6):
+                                raise ValueError("carrier_dos_transport_cell_volume_mismatch")
+                            dos_recipe = {"offset_to_wannier_ev": data["fermi_ev_as_reported"], **dos_recipe}
+                        carrier_reference = carrier_reference_from_dos(root, dos_recipe, cache=cache)
+                        if carrier_reference["target_issues"]:
+                            data["issues"]["carrier_dos_targets"] = carrier_reference["target_issues"]
+                            data["response_status"] = "partial"
                         analysis = {
                             **analysis,
-                            "carrier_reference": carrier_reference_from_dos(
-                                root, analysis["carrier_dos"], cache=cache,
-                            ),
+                            "carrier_reference": carrier_reference,
                         }
                     except (OSError, ValueError) as exc:
                         data["issues"]["carrier_dos"] = str(exc)[:160]
                         data["response_status"] = "partial"
+                elif native_carrier is not None:
+                    analysis = {"carrier_reference": native_carrier, **analysis}
                 lattice = lattice_issue = None
                 if "lattice_phono3py" in analysis:
                     try:
@@ -841,13 +885,33 @@ def batch(root, options, *, cache=None):
                         if lattice_recipe["electronic_source_sha256"].lower() != item["source_sha256"].lower():
                             raise ValueError("lattice_pair_electronic_source_mismatch")
                         lattice = lattice_artifact(root, lattice_recipe, cache=cache)
+                        declared_volume = lattice_recipe.get("electronic_volume_angstrom3")
+                        if declared_volume is not None and transport_volume is not None and not math.isclose(
+                            declared_volume, transport_volume, rel_tol=1e-6,
+                        ):
+                            raise ValueError("lattice_pair_electronic_source_volume_mismatch")
+                        volume = transport_volume if transport_volume is not None else declared_volume
+                        primitive_volume = lattice.get("primitive_volume_angstrom3")
+                        if volume is not None:
+                            if primitive_volume is None:
+                                raise ValueError("lattice_pair_primitive_cell_receipt_required")
+                            tolerance = lattice_recipe["primitive_cell"]["volume_tolerance_angstrom3"]
+                            if not math.isclose(volume, primitive_volume, abs_tol=tolerance, rel_tol=1e-12):
+                                raise ValueError("lattice_pair_primitive_cell_volume_mismatch")
+                            lattice["volume_pairing"] = {
+                                "electronic_angstrom3": volume, "phonon_primitive_angstrom3": primitive_volume,
+                                "source": "electronic_output" if transport_volume is not None else "caller_declared",
+                                "tolerance_angstrom3": tolerance,
+                            }
                     except (OSError, ValueError) as exc:
+                        lattice = None
                         lattice_issue = str(exc)[:160]
                         data["issues"]["lattice_phono3py"] = lattice_issue
                         data["response_status"] = "partial"
                 page = transport_page(
                     data["transport"], data["coordinates"], data["two_dimensional_nonperiodic_axis_as_reported"],
                     analysis, artifact=lattice, artifact_issue=lattice_issue,
+                    zt_issue=data["relaxation_time_reason"],
                 )
                 data["transport_analysis"] = page
                 data["open_circuit_thermal_conductivity_computed"] = bool(page["rows_with_open_circuit_kappa"])
@@ -878,6 +942,8 @@ def batch(root, options, *, cache=None):
                 if data.get("born_effective_charges"):
                     data["born_effective_charges"].pop("atoms")
                 for table in data.get("transport", {}).values():
+                    table.pop("values")
+                for table in data.get("transport_per_relaxation_time", {}).values():
                     table.pop("values")
                 if "optical_constants" in data:
                     data["optical_constants"].pop("values")

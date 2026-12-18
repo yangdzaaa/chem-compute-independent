@@ -17,7 +17,7 @@ _SPIN_CONTROLS = {"ISPIN", "LSORBIT", "LNONCOLLINEAR"}
 class ResponseTarget:
     """Retain only ALGO and a single requested dielectric tensor, even in large projected runs."""
 
-    def __init__(self, response, *, transitions=False):
+    def __init__(self, response, *, transitions=False, capture_kpoints=False):
         self.response = response
         self.transitions = transitions
         self.algorithm = None
@@ -27,6 +27,8 @@ class ResponseTarget:
         self.settings_by_scope = {}
         self.tensor = None
         self.geometry = {}
+        self.capture_kpoints = capture_kpoints
+        self.kpoints = []
         self.builder = None
         self.depth = 0
         self.rows = 0
@@ -47,6 +49,9 @@ class ResponseTarget:
                 (self.scope == ["modeling", "atominfo", "array"] and name == "atoms")
                 or (self.scope == ["modeling", "structure"] and name == "finalpos")
             )
+            kpoint_section = (
+                self.capture_kpoints and name == "kpointlist" and self.scope == ["modeling", "kpoints", "varray"]
+            )
             requested = (
                 tag == "varray" and attrs.get("name") == "opticaltransitions"
                 if self.transitions
@@ -60,7 +65,7 @@ class ResponseTarget:
                         if self.transitions
                         else "select_one_dielectric_response_by_comment"
                     )
-            elif not geometry_section and (tag != "i" or (name not in {"ALGO", "LOPTICS", "LEPSILON", "LCALCEPS"} and not (
+            elif not geometry_section and not kpoint_section and (tag != "i" or (name not in {"ALGO", "LOPTICS", "LEPSILON", "LCALCEPS"} and not (
                 (self.scope == ["modeling", "generator", "i"] and name == "version")
                 or (self.scope[1:2] == ["parameters"] and name in (
                     _SPIN_CONTROLS | (_BSE_CONTROLS if self.transitions else _OPTICS_CONTROLS)
@@ -119,6 +124,10 @@ class ResponseTarget:
                         self.controls[flag] = enabled
                 elif tag == "array":
                     self.geometry["species"] = [(row.findtext("c") or "").strip() for row in node.findall("set/rc")]
+                elif self.capture_kpoints and node.get("name") == "kpointlist":
+                    if self.kpoints:
+                        raise ValueError("multiple_bse_kpoint_tables")
+                    self.kpoints = [[float(value) for value in row.text.split()] for row in node.findall("v")]
                 elif tag == "structure":
                     for key, xpath in (
                         ("cell", "crystal/varray[@name='basis']/v"), ("positions", "varray[@name='positions']/v"),
@@ -375,9 +384,76 @@ def optics(path, item, *, cache=None):
     }
 
 
+def _same_grid_qp_gap(target, reference):
+    from collections import defaultdict
+    from pathlib import Path
+
+    import numpy as np
+
+    if target.algorithm.casefold() != "bse":
+        raise ValueError("direct_gap_gw_requires_bse_method")
+    if any(target.settings.get(name, "").casefold().strip(".") not in {"f", "false"}
+           for name in ("LSORBIT", "LNONCOLLINEAR")):
+        raise ValueError("bse_gw_pair_requires_explicit_collinear_spin")
+    spin = target.settings.get("ISPIN")
+    if spin not in {"1", "2"}:
+        raise ValueError("bse_gw_pair_spin_unverified")
+    qp = gw(Path(reference["path"]), {"gw_iteration": reference.get("gw_iteration")})
+    method = qp["method_evidence"]
+    if method["family"] != "gw" or qp["spin_evidence"]["issues"] or qp["reported_controls"].get("ISPIN") != int(spin):
+        raise ValueError("bse_gw_pair_method_or_spin_mismatch")
+    if any(qp["reported_controls"].get(name) is not False for name in ("LSORBIT", "LNONCOLLINEAR")):
+        raise ValueError("bse_gw_pair_requires_explicit_collinear_spin")
+    kpoints = np.asarray(target.kpoints)
+    if kpoints.ndim != 2 or kpoints.shape[1] != 3 or not len(kpoints) or not np.isfinite(kpoints).all():
+        raise ValueError("bse_gw_pair_kpoint_grid_missing")
+    if qp["reported_controls"].get("NKPTS") != len(kpoints):
+        raise ValueError("bse_gw_pair_kpoint_count_mismatch")
+    expected_spin = {1, 2} if spin == "2" else {None}
+    actual_spin = {block["spin"] for block in qp["kpoint_blocks"]}
+    if spin == "1" and actual_spin == {1}:
+        expected_spin = {1}
+    if len(qp["kpoint_blocks"]) != len(kpoints) * len(expected_spin) or actual_spin != expected_spin:
+        raise ValueError("bse_gw_pair_kpoint_coverage_incomplete")
+    for block in qp["kpoint_blocks"]:
+        index = block["kpoint"] - 1
+        observed = block["coordinate_as_stored"]
+        if not 0 <= index < len(kpoints) or observed is None:
+            raise ValueError("bse_gw_pair_kpoint_unverified")
+        delta = np.asarray(observed) - kpoints[index]
+        if not np.allclose(delta, np.rint(delta), rtol=0, atol=1e-5):
+            raise ValueError("bse_gw_pair_kpoint_mismatch")
+    states = defaultdict(lambda: ([], []))
+    full = 2 if spin == "1" else 1
+    for row in qp["quasiparticles"]:
+        occupied, empty = states[row["spin"], row["kpoint"]]
+        occupation = row.get("occupation_as_stored")
+        if occupation is None:
+            raise ValueError("bse_gw_pair_qp_occupations_missing")
+        if math.isclose(occupation, full, abs_tol=1e-4):
+            occupied.append(row["qp_ev"])
+        elif abs(occupation) <= 1e-4:
+            empty.append(row["qp_ev"])
+        else:
+            raise ValueError("bse_gw_pair_partial_occupations")
+    if any(not occupied or not empty for occupied, empty in states.values()):
+        raise ValueError("bse_gw_pair_qp_edges_incomplete")
+    gap, (channel, index) = min(
+        ((min(empty) - max(occupied), key) for key, (occupied, empty) in states.items()), key=lambda row: row[0],
+    )
+    if not math.isfinite(gap) or gap <= 0:
+        raise ValueError("bse_gw_pair_positive_direct_gap_required")
+    return {
+        "kind": "sampled_same_spin_gw_direct_gap", "direct_gap_ev": gap, "source_sha256": reference["source_sha256"],
+        "matched_kpoints": len(kpoints), "spin": channel, "kpoint_1based": index,
+        "gw_iteration": method["iteration"], "geometry_pairing": "caller_declared",
+        "convergence_status": "not_assessed",
+    }
+
+
 def bse(path, item):
     """Read explicitly method-bound discrete excitations as printed by VASP."""
-    target = ResponseTarget(None, transitions=True)
+    target = ResponseTarget(None, transitions=True, capture_kpoints="direct_gap_gw" in item)
     read_response(path, target)
     if target.algorithm is None or target.algorithm.lower() not in {"bse", "tddft", "tdhf"}:
         raise ValueError("bse_or_time_dependent_algorithm_not_verified")
@@ -394,14 +470,41 @@ def bse(path, item):
     if not transitions:
         raise ValueError("discrete_optical_transitions_missing")
     direct_gap = item.get("direct_gap_ev")
+    evidence = None
+    issues = {}
+    if reference := item.get("direct_gap_gw"):
+        if direct_gap is not None or "direct_gap_source" in item:
+            raise ValueError("select_one_bse_direct_gap_reference")
+        try:
+            evidence = _same_grid_qp_gap(target, reference)
+            direct_gap = evidence["direct_gap_ev"]
+        except (OSError, ValueError) as exc:
+            issues["direct_gap_gw"] = str(exc)[:160]
+    lowest = min(v["energy_ev"] for v in transitions)
+    binding_energy = None
     if direct_gap is not None:
-        if "direct_gap_source" not in item:
+        if evidence is None and "direct_gap_source" not in item:
             raise ValueError("direct_gap_source_required")
-        if direct_gap < min(v["energy_ev"] for v in transitions):
-            raise ValueError("bse_transition_above_direct_gap_required")
-        binding_energy = direct_gap - min(v["energy_ev"] for v in transitions)
-    else:
-        binding_energy = None
+        if evidence is not None and lowest <= 0:
+            issues["binding_energy"] = "nonpositive_reported_bse_transition"
+        elif direct_gap < lowest:
+            if evidence is None:
+                raise ValueError("bse_transition_above_direct_gap_required")
+            issues["binding_energy"] = "no_reported_transition_below_sampled_direct_gap"
+        else:
+            binding_energy = direct_gap - lowest
+    bright = {}
+    if "bright_strength_min" in item:
+        threshold = item["bright_strength_min"]
+        bright_energy = min((row["energy_ev"] for row in transitions
+                             if row["oscillator_strength_as_stored"] > threshold and row["energy_ev"] > 0), default=None)
+        bright = {
+            "bright_strength_min_as_stored": threshold, "lowest_bright_transition_ev": bright_energy,
+            "bright_binding_energy_ev": (
+                direct_gap - bright_energy if binding_energy is not None and bright_energy is not None
+                and bright_energy <= direct_gap else None
+            ),
+        }
     return {
         "algorithm": target.algorithm,
         "vasp_version": target.version,
@@ -414,11 +517,18 @@ def bse(path, item):
         "energy_reference": "excitation_energy",
         "points": len(transitions),
         "transitions": transitions,
-        "lowest_reported_transition_ev": min(v["energy_ev"] for v in transitions),
+        "lowest_reported_transition_ev": lowest,
         "nonpositive_transition_count": sum(v["energy_ev"] <= 0 for v in transitions),
         "optical_gap_ev": direct_gap,
         "binding_energy_ev": binding_energy,
         "direct_gap_source": item.get("direct_gap_source"),
+        "direct_gap_evidence": evidence,
+        "binding_energy_status": (
+            "unavailable" if binding_energy is None else
+            "sampled_qp_gap_difference" if evidence else "caller_declared_gap_difference"
+        ),
+        **({"response_status": "partial", "issues": issues} if issues else {}),
+        **bright,
     }
 
 
@@ -453,6 +563,11 @@ def gw(path, item):
             ):
                 value = numbers([raw_value])[0]
                 if controls.setdefault(name, value) != value:
+                    raise ValueError("conflicting_gw_parameter:" + name)
+            for name, logical in re.findall(r"\b(LSORBIT|LNONCOLLINEAR)\s*=\s*(\.?TRUE\.?|\.?FALSE\.?|[TF])\b", line, re.I):
+                name = name.upper()
+                enabled = logical.lstrip(".").casefold().startswith("t")
+                if controls.setdefault(name, enabled) != enabled:
                     raise ValueError("conflicting_gw_parameter:" + name)
             if match := re.match(r"\s*QP shifts .*?\biteration\s+(\d+)\b", line, re.I):
                 iteration = int(match[1])
