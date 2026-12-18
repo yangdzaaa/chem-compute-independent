@@ -432,6 +432,7 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 ```
 
 `method=mbar` 使用同温的无量纲约化势。前 K 行为采样态，列按 `sample_counts` 的状态顺序分组。可追加零自采样目标态，例如无偏态。可指定各态的 `equilibration_start_indices`，也可传与原始列一一对应的 `decorrelation_observables`。查询 `selected_input_column_indices` 时设置 `include_sample_indices=true`。权重有效量用于检查目标态的样本权重是否集中，时间序列有效量用于诊断相关性。PyMBAR 的协方差误差以保留样本近似独立为前提。若采样态在指定重叠阈值下失联，检查相邻态证据、补采样再计算。返回的 `identifiability` 诊断区分显式 `minimum_sampled_overlap` 失联、浮点数值底失联和数值不稳定，并给出最弱相邻窗及补窗建议。诊断阻断应保留为科学状态，不把零区间或零误差当作精确结果。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/4.0.3/mbar.html)
+`method=bar` 或同时给出正反向样本时，输出 `hysteresis_kj_mol` 和 `cycle_closure_kj_mol`。它们是正向 FEP 与反向 FEP 的差值，用来检查双向采样一致性，不能替代区间估计。只有在平衡、重叠和独立重复均已核对后才可解释为迟滞诊断。
 用 PyMBAR 重叠矩阵检查采样窗口能否通过中间窗口连通。每条边取两个方向概率的较小值，必须高于 `minimum_sampled_overlap` 和浮点数值底。零采样目标态不参与连通判断。下面的对称双势阱算例中，首尾没有显著直接重叠，中间态覆盖两端，首尾自由能差为零。
 
 ```json mcp=md_analysis_free_energy case=mbar_bridge
@@ -464,7 +465,7 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 }
 ```
 
-OpenMM 的 lambda 窗口可把每个窗口的平衡坐标在所有 lambda 势函数上回评为无量纲 `u_kn=U_k/(RT)`，按窗口顺序拼接列并传 `sample_counts`。同一组坐标可同时形成相邻 BAR 的正反向功和每个窗口的 `dudlambda`，再分别调用 MBAR、BAR 与 TI。下面的参数只定义接口形状，实际调用须用 OpenMM 版本、温度、积分步长和源哈希交接的真实样本替换。
+OpenMM 的 lambda 窗口可把每个窗口的平衡坐标在所有 lambda 势函数上回评为无量纲 `u_kn=U_k/(RT)`，按窗口顺序拼接列并传 `sample_counts`。同一组坐标可同时形成相邻 BAR 的正反向功和每个窗口的 `dudlambda`，再分别调用 MBAR、BAR 与 TI。合并独立重复时只池化同态的约化势列；时间块 TI 必须保留各重复自身连续的时间轴，不能在重复边界拼接出伪连续序列。下面的参数只定义接口形状，实际调用须用 OpenMM 版本、温度、积分步长和源哈希交接的真实样本替换。
 
 ```json mcp=md_analysis_free_energy case=openmm_lambda_windows
 {
