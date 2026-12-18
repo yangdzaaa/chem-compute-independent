@@ -438,13 +438,15 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
             if history.get(key) != receipt:
                 history[key] = deepcopy(receipt)
                 meaningful = True
-    if action in {"status", "reconcile"}:
+    if action in {"status", "monitor", "reconcile"}:
         record["last_queried_at_ns"] = time.time_ns()
         fields = {"status", "scheduler", "scheduler_states", "scheduler_resources", "job_ids",
                   "scheduler_terminal_confirmed", "scheduler_identity_verified", "submission_uncertain",
                   "observed_at", "logs", "progress", "blockers", "warnings", "failure_diagnosis",
                   "local_run_id", "local_process_status", "local_terminal_confirmed", "exit_code",
-                  "scientific_qualification_passed", "parser_contract", "analysis_id"}
+                  "scientific_qualification_passed", "parser_contract", "analysis_id", "monitor",
+                  "monitor_snapshot", "checkpoint", "receipt_sha256", "task", "next_action",
+                  "recovery", "task_engine", "task_site", "monitor_attempt"}
         observation = {key: deepcopy(value) for key, value in result.items() if key in fields}
         failed = result.get("status") in {"unknown", "blocked", "error"}
         record["last_observation_attempt"] = {"observed_at": result.get("observed_at"),

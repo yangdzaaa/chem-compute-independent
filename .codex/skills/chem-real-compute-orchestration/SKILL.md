@@ -177,6 +177,13 @@ If the card is absent, inspect the checkpoint diagnostic and the process state.
 QE thermostat state cannot be resumed here. A stopped segment is partial.
 Normal termination alone leaves numerical convergence unknown.
 
+Classical local MD receipts already saved by the project task are observed from
+their persisted segment and checkpoint metadata. The monitor reports the last
+verified step and checkpoint-chain state without rerunning GROMACS, LAMMPS or
+OpenMM. An unindexed AIMD or local-MD attempt may be observed once with its
+explicit run ID and then becomes bound to that task. Reusing the same run ID
+under another task is rejected before the engine reader is called.
+
 ```json mcp=chem_compute_project_monitor case=one_shot_non_vasp_monitor
 {
   "project_root": "/path/to/project",
