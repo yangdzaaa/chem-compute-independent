@@ -1524,11 +1524,13 @@ def test_multiobjective_bayesian_skill_batches_and_restarts(tmp_path, monkeypatc
     query = skill_example("chem-ml-real-compute-runbook", tool, case="multiobjective-bayesian")["request"]
     pool = matrix(10, 5, offset=10)
     query.update(feature_matrix=pool, cache_policy="use", compact=False)
-    query["selection"]["rows"] = [
+    rows = query["selection"]["rows"]
+    assert [row["sample_id"] for row in rows] == pool["samples"][:2]
+    rows.extend(
         dict(sample_id=key, material_id=key, parent_id=key, rotation_group=key,
-             cost=2 if i == 0 else 1, element="Cu" if i == 4 else "Fe", species="O")
-        for i, key in enumerate(pool["samples"])
-    ]
+             cost=1, element="Cu" if i == 4 else "Fe", species="O")
+        for i, key in enumerate(pool["samples"][2:], start=2)
+    )
 
     for attempt in range(2):
         server = start_mcp_server("compute", env_overrides=options)

@@ -852,7 +852,7 @@ Check the live schema for each operation. A source checkout can support options 
         "operation": "matrix_regression_v1",
         "feature_matrix": {"samples":["s1","s2"],"columns":[{"name":"x","unit":"1","source":"fixture"}],"values":[[0.0],[1.0]],"provenance":[{"id":"s1","source_sha256":"e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc","task_id":"t-s1"},{"id":"s2","source_sha256":"ad328846aa18b32a335816374511cac1063c704b8c57999e51da9f908290a7a4","task_id":"t-s2"}],"missing_reasons":[[null],[null]],"reference":"E-E_F per sample","normalization":"cell or sum of selected atoms","width":"weighted standard deviation","window_ev":[-1.0,1.0],"near_fermi_ev":[-0.25,0.25],"imputed":false,"method_compatibility_verified":false,"selections":[]},
         "labels":[{"sample_id":"s1","source_sha256":"e8bc163c82eee18733288c7d4ac636db3a6deb013ef2d37b68322be20edc45cc","task_id":"t-s1","label":1.0,"material_id":"s1","parent_id":"s1","rotation_group":"s1","split":"train","reference":"fixture","settings_hash":"fixture","element":"Fe","species":"O"},{"sample_id":"s2","source_sha256":"ad328846aa18b32a335816374511cac1063c704b8c57999e51da9f908290a7a4","task_id":"t-s2","label":2.0,"material_id":"s2","parent_id":"s2","rotation_group":"s2","split":"train","reference":"fixture","settings_hash":"fixture","element":"Fe","species":"O"}],
-        "target":{"name":"charge_transfer","unit":"eV","source":"fixture"},"seed":1,"trees":2
+        "target":{"name":"charge_transfer","unit":"1","source":"fixture population in elementary charges"},"seed":1,"trees":2
       }
     ],
     "blind_objectives": {"energy": "minimize", "charge_transfer": "maximize"}
@@ -889,6 +889,8 @@ Check the live schema for each operation. A source checkout can support options 
 
 - For a cost-aware Bayesian batch, export a training-only Bayesian reference for every target with `export_bayesian_reference=true`. The selection needs an explicit hypervolume reference point in each target's native unit, with at least one joint training observation strictly better in all directions. With BoTorch, fixed independent RBF GPs and seeded Sobol draws compute incremental log noisy expected hypervolume improvement. Each added candidate enters the pending set, and the selector divides the next candidate's expected improvement by its declared cost. Thresholds and supported intervals prefilter the pool using the portable models. The GP scores are exploratory and have no empirical coverage interpretation. If shared training representatives are insufficient, use the Pareto selection on the same bundle or reconsider the target panel. [BoTorch multi-objective tutorial](https://botorch.org/docs/tutorials/multi_objective_bo/)
 
+Replace the bundle, its retained digest and the descriptor matrix together. Replace the two example rows with one row per matrix sample in the same order. Use the actual parent and rotation groups and positive costs in the declared unit. Here energy is in eV and charge transfer is a signed count of elementary charges.
+
 ```json mcp=ml_train_evaluate_predictions case=multiobjective-bayesian
 {
   "project_root": "<project_root>",
@@ -898,7 +900,10 @@ Check the live schema for each operation. A source checkout can support options 
     "expected_bundle_sha256": "<retained bundle SHA-256>",
     "feature_matrix": {},
     "selection": {
-      "rows": [],
+      "rows": [
+        {"sample_id":"s10","material_id":"s10","parent_id":"s10","rotation_group":"s10","cost":2,"element":"Fe","species":"O"},
+        {"sample_id":"s11","material_id":"s11","parent_id":"s11","rotation_group":"s11","cost":1,"element":"Fe","species":"O"}
+      ],
       "count": 2,
       "budget": 3,
       "cost_unit": "core-hour",

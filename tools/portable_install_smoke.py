@@ -227,7 +227,8 @@ def bind_regression_template(request):
         regression["rows"] = regression_fixture_rows(regression)
 
     if request.get("feature_matrix") == {}:
-        samples = list(request.get("interval_contexts") or ["left", "right"])
+        candidates = [row["sample_id"] for row in request.get("selection", {}).get("rows", [])]
+        samples = list(request.get("interval_contexts") or candidates or ["left", "right"])
         request["feature_matrix"] = descriptor_fixture_matrix(samples)
     acquisition = request.get("acquisition", {})
     if acquisition.get("rows") == []:
@@ -487,7 +488,8 @@ async def exercise_aimd_monitor(session, helpers, skill_root, snapshot, project,
     observed = await call(session, tool, args, metrics=metrics)
     assert observed["state"] == "exit_unconfirmed", observed
     monitor = observed["monitor"]
-    assert monitor["lifecycle"] == "running" and monitor["convergence"]["status"] == "unknown"
+    assert monitor["lifecycle"] == "unknown", monitor
+    assert monitor["convergence"]["status"] == "unknown", monitor
     assert not monitor["process"]["terminal_confirmed"] and observed["next_action"] == "monitor"
     assert "continuation" not in observed["recovery"]
     step = monitor["latest_valid_step"]
