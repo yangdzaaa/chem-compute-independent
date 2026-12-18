@@ -465,6 +465,142 @@ async def exercise_kinetics(session, helpers, skill_root, snapshot):
     return result["windows"]
 
 
+async def exercise_aimd_monitor(session, helpers, skill_root, snapshot, project, evidence, metrics=None):
+    from jsonschema import validate
+
+    tool = "chem_compute_project_monitor"
+    args = helpers.skill_example(
+        "chem-real-compute-orchestration", tool, case="local_cp2k_snapshot", skills_root=skill_root,
+    )
+    args["project_root"] = str(project)
+    validate(args, snapshot["public"][tool]["inputSchema"])
+    namespace = "aimd-" + hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:24]
+    folder = evidence / namespace / args["aimd_run_id"] / f'attempt-{args["aimd_attempt"]}'
+    marker = folder / "started.json"
+    if marker.is_file():
+        marker.unlink()
+        folder.rmdir()
+    missing = await call(session, tool, args, metrics=metrics)
+    assert missing["monitor"]["lifecycle"] == "blocked", missing
+    folder.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"engine": "cp2k", "input_sha256": "a" * 64}), encoding="utf-8")
+    observed = await call(session, tool, args, metrics=metrics)
+    assert observed["state"] == "exit_unconfirmed", observed
+    monitor = observed["monitor"]
+    assert monitor["lifecycle"] == "running" and monitor["convergence"]["status"] == "unknown"
+    assert not monitor["process"]["terminal_confirmed"] and observed["next_action"] == "monitor"
+    assert "continuation" not in observed["recovery"]
+    return {"missing": missing["blockers"], "state": observed["state"],
+            "convergence": monitor["convergence"], "recovery": observed["recovery"]}
+
+
+async def exercise_qha_transport(session, helpers, skill_root, snapshot, project, metrics):
+    from math import isclose
+
+    from jsonschema import validate
+
+    tool = "vasp_parse_phonon"
+    request = helpers.skill_example(
+        "chem-vasp-real-compute-runbook", tool, case="phonon_qha", skills_root=skill_root,
+    )
+    args = request["arguments"]
+    args["workdir"] = str(project)
+    qha = args["qha"]
+    for point in qha["volume_points"]:
+        volume = point["volume_angstrom3"]
+        point.update(
+            structure_sha256=hashlib.sha256(str(volume).encode()).hexdigest(),
+            static_energy_ev=-10 + 0.0005 * (volume - 105) ** 2,
+        )
+    qha.update(reference_ref="fixture:single-cell", energy_reference="same_unit_cell_total")
+    qha["transport_handoff"] = {
+        "volume_source_ref": "vol-105", "volume_angstrom3": 105,
+        "temperature_k": [300], "comparison_tolerance_w_m_k": 0.1,
+        "mesh_results": [
+            {"source_ref": f"fixture:mesh:{mesh}", "mesh": [mesh] * 3,
+             "kappa_tensors_w_m_k": [[[10 + shift, 0, 0], [0, 11, 0], [0, 0, 12]]]}
+            for mesh, shift in ((2, 0.0), (4, 0.01))
+        ],
+    }
+    validate(args, snapshot["rows"]["vasp"][tool]["inputSchema"])
+    transport = qha["transport_handoff"]
+    transport["volume_angstrom3"] = 100
+    blocked = (await call(session, "chem_compute_call_tool", request, metrics=metrics))["result"]
+    assert blocked["reason"] == "phonon_qha_transport_volume_source_mismatch", blocked
+    transport["volume_angstrom3"] = 105
+    recovered = (await call(session, "chem_compute_call_tool", request, metrics=metrics))["result"]
+    assert recovered["status"] == "review", recovered
+    assert recovered["unit_cell_atoms"] == 2
+    assert recovered["reference_ref"] == qha["reference_ref"]
+    assert isclose(recovered["equilibrium_volume_angstrom3"][0], 105, abs_tol=1e-3)
+    assert isclose(recovered["bulk_modulus_gpa"][0], 105 * 0.001 * 160.21766208, rel_tol=2e-3)
+    handoff = recovered["transport_handoff"]
+    assert handoff["status"] == "review" and handoff["reference_mesh"] == [4, 4, 4]
+    assert handoff["volume_source_ref"] == "vol-105" and handoff["temperature_k"] == [300.0]
+    assert isclose(handoff["rows"][0]["max_tensor_spectral_difference_w_m_k"], 0.01)
+    assert all(row["within_tolerance"] for row in handoff["rows"])
+    return {"equilibrium_volume_angstrom3": recovered["equilibrium_volume_angstrom3"],
+            "bulk_modulus_gpa": recovered["bulk_modulus_gpa"], "transport": handoff,
+            "blocked": blocked["reason"]}
+
+
+async def exercise_mkm_lattice(session, helpers, skill_root, snapshot, metrics):
+    from math import exp, isclose
+
+    from jsonschema import validate
+
+    tool = "chem_compute_campaign_plan_followups"
+    args = helpers.skill_example(
+        "chem-reaction-kinetics", tool, case="spatial_fixed_potential", skills_root=skill_root,
+    )
+    validate(args, snapshot["public"][tool]["inputSchema"])
+    network = args["task"]["handoff"]["document"]["network"]
+    response = network["potential_response"]
+    requested = response["potential_v"]
+    response["potential_v"] = 0.3
+    blocked = await call(session, tool, args, metrics=metrics)
+    assert blocked["status"] == "BLOCK", blocked
+    assert "potential_outside_sampled_grid_or_reference_missing" in blocked["caveats"]
+    response["potential_v"] = requested
+    recovered = await call(session, tool, args, metrics=metrics)
+    assert recovered["status"] == "ok", recovered
+    lattice = recovered["required_followups"][0]
+    assert lattice["scientific_qualification"] == "not_evaluated"
+    (rate,) = lattice["rates"]
+    # The supplied energies are eV at 300 K. Apply the gas activity once.
+    rt = 8.617333262145e-5 * 300
+    prefactor = 1.380649e-23 * 300 / 6.62607015e-34
+    assert isclose(rate["forward_s_inv"], 0.35 * prefactor * exp(-0.74 / rt), rel_tol=1e-10)
+    assert isclose(rate["reverse_s_inv"], prefactor * exp(-0.77 / rt), rel_tol=1e-10)
+    inventory = helpers.skill_example(
+        "chem-reaction-kinetics", tool, case="spatial_inventory", skills_root=skill_root,
+    )
+    validate(inventory, snapshot["public"][tool]["inputSchema"])
+    options = inventory["task"]["handoff"]["options"]
+    options["backend"] = "kmos"
+    disabled = await call(session, tool, inventory, metrics=metrics)
+    assert disabled["status"] == "BLOCK"
+    assert "lattice_native_inventory_feedback_requires_internal_backend" in str(disabled["caveats"])
+    options.update(backend="internal", event_budget=1000)
+    fallback = await call(session, tool, inventory, metrics=metrics)
+    assert fallback["status"] == "ok", fallback
+    return {"rates": lattice["rates"], "windows": lattice["windows"], "caveats": blocked["caveats"],
+            "disabled_native": disabled["caveats"], "inventory_status": fallback["status"]}
+
+
+async def exercise_release_workflows(session, helpers, skill_root, snapshot, project, evidence):
+    start = perf_counter()
+    metrics = {"calls": 0, "response_bytes": 0}
+    results = {
+        "aimd_monitor": await exercise_aimd_monitor(
+            session, helpers, skill_root, snapshot, project, evidence, metrics,
+        ),
+        "qha_transport": await exercise_qha_transport(session, helpers, skill_root, snapshot, project, metrics),
+        "mkm_lattice": await exercise_mkm_lattice(session, helpers, skill_root, snapshot, metrics),
+    }
+    return results, {**metrics, "seconds": perf_counter() - start}
+
+
 async def exercise_recent_examples(session, helpers, skill_root, snapshot, project, model_config):
     from math import isclose
 
@@ -586,6 +722,8 @@ async def smoke(base: Path):
     if base.exists() or base.is_symlink():
         raise ValueError("smoke_destination_must_be_new")
     base = base.resolve()
+    if base.is_relative_to(ROOT):
+        raise ValueError("smoke_destination_must_be_outside_source_repository")
     base.mkdir(parents=True)
     installer = load("portable_installer_smoke", ROOT / "tools/mcp/install_portable_mcp.py")
     manager = load("portable_manager_smoke", ROOT / "tools/mcp/manage_portable_mcp.py")
@@ -669,6 +807,9 @@ async def smoke(base: Path):
         source_examples = await exercise_recent_examples(
             session, helpers, source_skills, source_catalog, project, model_config,
         )
+        source_workflows, source_workflow_metrics = await exercise_release_workflows(
+            session, helpers, source_skills, source_catalog, project, evidence,
+        )
     params = StdioServerParameters(
         command=sys.executable,
         args=["-I", str(moved / "launch.py")],
@@ -696,6 +837,10 @@ async def smoke(base: Path):
         installed_examples = await exercise_recent_examples(
             session, helpers, installed_skills, installed_catalog, project, model_config,
         )
+        installed_workflows, installed_workflow_metrics = await exercise_release_workflows(
+            session, helpers, installed_skills, installed_catalog, project, evidence,
+        )
+        assert source_workflows == installed_workflows
         assert {k: v for k, v in installed_examples.items() if k != "response_bytes"} == {
             k: v for k, v in source_examples.items() if k != "response_bytes"
         }
@@ -721,13 +866,11 @@ async def smoke(base: Path):
         assert cached["not_modified"] and not cached["tools"]
         if hasattr(os, "geteuid") and hasattr(os, "O_NOFOLLOW"):
             assert cached.get("schema_cache_hits") == 2
-        async with stdio_client(params) as reader_streams, ClientSession(*reader_streams) as reader:
-            await reader.initialize()
-            failed_overwrite = await asyncio.to_thread(
-                codex_install.install_project, moved, overwrite=True
-            )
-            assert failed_overwrite["error_code"] == "install_managed_release_requires_manager", failed_overwrite
-            assert await reader.send_ping()
+        failed_overwrite = await asyncio.to_thread(
+            codex_install.install_project, moved, overwrite=True
+        )
+        assert failed_overwrite["error_code"] == "install_managed_release_requires_manager", failed_overwrite
+        assert await session.send_ping()
         make_test_revision(second)
         pointer = runtime / "active-release.json"
         old_state = pointer.read_bytes()
@@ -796,7 +939,15 @@ async def smoke(base: Path):
                 async with stdio_client(active) as rolled_streams, ClientSession(*rolled_streams) as rolled:
                     restored = await rolled.initialize()
                     assert restored.serverInfo.version == init.serverInfo.version
-                    assert await rolled.send_ping()
+                    expired = await call(rolled, DISCOVER, {
+                        **schema_input, "if_schema_version": refreshed["schema_version"],
+                    }, metrics=switch_metrics)
+                    assert not expired["not_modified"] and expired["schema_version"] == installed_version
+                    after_rollback = await exercise_aimd_monitor(
+                        rolled, helpers, installed_skills, installed_catalog, project, evidence,
+                        switch_metrics,
+                    )
+                    assert after_rollback == installed_workflows["aimd_monitor"]
                     assert not in_flight.done()
             finally:
                 (barrier / "continue").touch()
@@ -907,6 +1058,10 @@ async def smoke(base: Path):
         "source_catalog": source_metrics,
         "installed_catalog": installed_metrics,
         "skill_examples_checked": examples,
+        "release_workflows": {
+            "source": source_workflow_metrics, "installed": installed_workflow_metrics,
+            "results": installed_workflows,
+        },
         "executed_recent_examples": {
             "source": source_examples, "installed": installed_examples,
             "fixture_kind": "constructed_local_inputs_and_synthetic_accounting",

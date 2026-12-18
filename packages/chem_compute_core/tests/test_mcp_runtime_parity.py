@@ -144,3 +144,16 @@ def test_probe_preserves_dependency_diagnostic_from_launcher(tmp_path, monkeypat
     assert result["error_code"] == "runtime_dependency_missing"
     assert result["missing_dependency"] == "psycopg_pool"
     assert result["installed_integrity_verified"] is True
+
+
+def test_smoke_refuses_checkout_output_before_creating_it(tmp_path, monkeypatch):
+    import asyncio
+
+    import pytest
+    from tools import portable_install_smoke
+
+    monkeypatch.setattr(portable_install_smoke, "ROOT", tmp_path)
+    output = tmp_path / "new output"
+    with pytest.raises(ValueError, match="smoke_destination_must_be_outside_source_repository"):
+        asyncio.run(portable_install_smoke.smoke(output))
+    assert not output.exists()

@@ -325,10 +325,11 @@ class MissingPool(MetaPathFinder):
             raise ModuleNotFoundError("fixture missing psycopg_pool", name=fullname)
 
 sys.meta_path.insert(0, MissingPool())
-sys.argv = [sys.argv[1], "--verify-install"]
+sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """,
                 str(launcher),
+                "--runtime-probe",
             ],
             capture_output=True,
             text=True,
@@ -339,6 +340,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         assert pool_reply["error_code"] == "runtime_dependency_missing"
         assert pool_reply["missing_dependency"] == "psycopg_pool"
         assert pool_reply["installed_integrity_verified"] is True
+        assert Path(pool_reply["python"]) == Path(sys.executable)
         restored = subprocess.run(
             [sys.executable, "-I", str(launcher), "--verify-install"],
             capture_output=True, text=True, timeout=15, check=True,
