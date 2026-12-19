@@ -3438,6 +3438,7 @@ def test_remote_cluster_publishes_strict_vasp_monitor_snapshot_contract() -> Non
             "include_parser_files",
             "include_structure_files",
             "include_convergence_evidence",
+            "inspection_terminal_workdirs",
             "walltime_minimum_loops",
         }
         assert tool["inputSchema"]["properties"]["status_only"]["default"] is False
@@ -3447,6 +3448,8 @@ def test_remote_cluster_publishes_strict_vasp_monitor_snapshot_contract() -> Non
         assert tool["inputSchema"]["properties"]["workdirs"]["uniqueItems"] is True
         assert tool["inputSchema"]["properties"]["workdirs"]["items"]["minLength"] == 1
         assert tool["inputSchema"]["properties"]["workdirs"]["maxItems"] == 32
+        subset = tool["inputSchema"]["properties"]["inspection_terminal_workdirs"]
+        assert subset["maxItems"] == 32 and subset["uniqueItems"]
         assert tool["inputSchema"]["properties"]["lines"]["default"] == 32
         assert tool["outputSchema"]["properties"]["contract_version"]["default"] == (
             "chem_compute_core.monitor_snapshot.v1"

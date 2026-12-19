@@ -450,7 +450,11 @@ VASP 可显式设置 `resources.mem`，例如 `2G`，检查值会实际写入调
 
 同一服务有多个工具要查时，用 `chem_compute_list_tools(server="remote-cluster", tools=["remote_slurm_queue", "remote_vasp_monitor_snapshot"])` 一次取完整 schema。重复查询可带原来的 `if_schema_version`。
 
-日常先调一次 `chem_compute_project_status`。单任务用 `project_root` 和 `task_id`，看 `job_summary` 中的作业身份、资源、时间、近期能量和受力、告警及建议。日志尾部只能证明近期进度。完整回收解析后再看 `diagnostic_summary`，分别判断运行结束、数值收敛和科学验收。
+已有 VASP 的 Slurm 回执时，直接调用一次 `chem_compute_real_run_status`，传 `engine="vasp"`、`target`、`remote_root` 和按顺序配对的 `job_ids`、绝对路径 `workdirs`，每次最多 32 个目录。仅有作业号时只能查调度。项目内用 `chem_compute_project_status`，单任务看 `job_summary.inspection`，批量看 `classification_counts` 和 `jobs`。项目的 `counts` 仍统计调度状态。
+
+- `inspection_level="auto"` 默认对最多 8 个任务返回分层结果。超过上限时按摘要检查，优先深查 `detail_job_ids` 点名项和异常项。`max_detail_tasks` 可调为 1–32。`summary` 跳过深查，`detailed` 也遵守预算。排队项无需读文件。大项目中只查到记账记录的结束项可单独点名。进度默认以 1800 秒为陈旧阈值，长电子步可调整 `stale_seconds`。
+- 先看 `transport_status`、`inspection_status`，再看 `classification.state` 或摘要行的 `classification_state`。连接中断时保留已观测结果，只补查未知或延后的作业。回包超限时用返回的 `result_ref` 按 `result_path` 取行，避免重新访问集群。
+- 运行中只读有限窗口。最近完整活动力、全原子力、优化器报告值分开，正 EDIFFG 使用相邻离子步能差。力平台、输出陈旧、接近 NELM 都是排查线索。只有已确认结束、电子与适用的离子判据通过、输出完整、结构核验通过时才报告 `converged`。默认核验元素顺序、晶胞和约束；需要判断特定化学键或氢归属时，按作业号传 `structure_checks`，原子从 1 编号，距离用 Å。未指定的键和吸附位点不作推断。完整回收后再依据科研目标解读 `diagnostic_summary`。
 
 同一目标的 VASP 批次从下列方式中选一种，查询不会接管或重提作业。
 

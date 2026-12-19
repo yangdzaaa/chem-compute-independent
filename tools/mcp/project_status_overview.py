@@ -51,6 +51,7 @@ from project_status_overview_evidence import (
 from project_status_overview_logs import LOG_ENGINES, read_engine_logs
 from project_status_overview_records import record_context
 from quantum_job_status import _PENDING, _RUNNING
+from vasp_run_inspection import DetailBudget, attach_inspections, inspection_options
 
 
 def _project_records(args):
@@ -303,6 +304,7 @@ _SITE_READS = set()
 
 
 def _multi_site_live(args, sites, *, resume=None, previous_jobs=None):
+    budget = DetailBudget(args, sum(len(site[1][2]) for site in sites if site[0] == "vasp"))
     stamp = resume["observed_at"] if resume else datetime.now(UTC).isoformat()
     deadline = time.monotonic() + args.get("timeout_seconds", 60)
     prior = {}
@@ -352,6 +354,7 @@ def _multi_site_live(args, sites, *, resume=None, previous_jobs=None):
                 engine=engine,
                 timeout_seconds=remaining,
                 _overview_output_arguments=site[1][-1],
+                _inspection_budget=budget,
             )
             try:
                 with snapshot_connection_scope(target) if len(paths) > 32 else nullcontext():
@@ -747,6 +750,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
         deadline = time.monotonic() + args.get("timeout_seconds", 60)
     engine = args.get("engine", "vasp")
     progress = args.get("include_progress", True) and engine == "vasp"
+    budget = args.get("_inspection_budget") or DetailBudget(args, len(paths))
     want_logs = args.get("include_intermediate") and engine in LOG_ENGINES
     issues = []
     timings = Counter()
@@ -926,6 +930,18 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                 absent.append(job)
     else:
         active = list(paths)
+    pinned = set(args.get("detail_job_ids", [])) | set(args.get("structure_checks", {}))
+    if progress and args.get("inspection_level") != "summary" and not resume and len(paths) > 32:
+        # A large queue can resolve completed allocations without a progress probe.
+        # Only bring a bounded subset back into the exact, directory-bound probe.
+        ordered = [j for j in paths if j in pinned and (rows.get(j) or {}).get("status") != "pending"]
+        ordered.extend(j for j, row in rows.items()
+                       if j not in pinned and row.get("detail_source") == "sacct")
+        front = ordered[:budget.remaining]
+        chosen = set(front)
+        active = front + [j for j in active if j not in chosen]
+        absent = [j for j in absent if j not in chosen]
+    legacy_native = args.get("include_intermediate") and not any(k in args for k in inspection_options())
     pending_active = []
     pending_absent = []
     rechecked = set()
@@ -998,6 +1014,16 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                 job in selected_ids and item.get("progress_status") == "unavailable"
             ):
                 (pending_active if job in selected_ids else pending_absent).append(job)
+        if progress and not snapshot.get("deadline_exceeded") and not any(map(_permission_gap, issues)):
+            def fetch_detail(directories, finals):
+                return fetch(
+                    "remote_vasp_monitor_snapshot", remote_root=root,
+                    workdirs=directories, inspection_terminal_workdirs=finals,
+                )
+
+            # Explicit intermediate reads already have a separate native evidence pass.
+            options = dict(args, inspection_level="summary") if legacy_native else args
+            attach_inspections(snapshot, [rows[j] for j in jobs], options, fetch_detail, budget)
         if snapshot.get("deadline_exceeded"):
             issues.append("overview_deadline_exceeded")
             pending_active.extend(active[active_start:])
@@ -1005,7 +1031,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             break
     evidence_reads = {}
     pending_native = []
-    if args.get("include_intermediate") and progress and not any(map(_permission_gap, issues)):
+    if legacy_native and progress and not any(map(_permission_gap, issues)):
         if resume and not resume["pending_batches"].get("queue"):
             exact = set(resume["pending_batches"].get("native", [])) | rechecked
             native_rows = {job: rows[job] for job in exact if job in rows}
@@ -1046,6 +1072,20 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             issues.append("engine_log_permission_denied")
         if pending_logs:
             issues.append("engine_log_recheck_pending")
+    if progress:
+        for job, path in paths.items():
+            if job not in rows:
+                rows[job] = _unknown(job, path, "unresolved_job")
+            row = rows[job]
+            if "classification_state" not in row:
+                row["classification_state"] = {
+                    "completed": "completed_unverified", "pending": "pending",
+                    "failed": "runtime_failed", "cancelled": "runtime_failed", "running": "running",
+                }.get(row["status"], "unknown")
+                row["evidence_level"] = "summary"
+                row["inspection_status"] = {
+                    "pending": "observed", "unknown": "unknown",
+                }.get(row["status"], "partial")
     return dict(
         source="resumed" if resume else "live",
         observed_at=stamp,
@@ -1189,6 +1229,8 @@ def _changed_fields(row):
     runtime = row.get("runtime_evidence") or {}
     return (
         progress or None,
+        tuple(row.get(k) for k in ("classification_state", "inspection_status", "active_fmax",
+                                   "ediffg", "scf_status", "output_freshness", "inspection_blockers")),
         evidence or None,
         (monitor.get("status"), monitor.get("worker_status")),
         row.get("recorded_evidence"),
@@ -1311,6 +1353,7 @@ def _overview_slot(args):
                 args["execution_mode"],
                 args.get("include_progress", True),
                 args.get("include_intermediate", False),
+                {k: args[k] for k in inspection_options() if k in args},
             ]
         )
         return directory / (key + ".json")
@@ -1321,6 +1364,7 @@ _PAGE_CURSOR = re.compile(r"([a-f0-9]{64})\.([a-f0-9]{64})\.([1-9][0-9]{0,9})")
 _SINCE_CURSOR = re.compile(r"([a-f0-9]{64})\.([a-f0-9]{64})")
 _BINDING_FIELDS = ("expected_jobs", "task_ids", "status_scope", "manifest_path", "target", "remote_root")
 _PAGE_FIELDS = (
+    *inspection_options(),
     "engine",
     "receipt_detail",
     "include_progress",
@@ -1999,6 +2043,7 @@ def project_status_overview(args):
         ):
             result["issues"] = [*result["issues"], "engine_progress_requires_single_task_status"]
         counts = Counter()
+        classifications = Counter()
         failure_types = Counter()
         pending_reasons = Counter()
         dependency_counts = Counter()
@@ -2010,6 +2055,8 @@ def project_status_overview(args):
         for row in rows:
             status = row["status"]
             counts[status] += 1
+            if row.get("classification_state"):
+                classifications[row["classification_state"]] += 1
             progress = row.get("progress_status") or "unknown"
             progress_counts[progress] += 1
             if status == "pending":
@@ -2105,6 +2152,7 @@ def project_status_overview(args):
             **next_cursor,
             status="partial" if partial else "ok",
             progress_unavailable=missing_progress,
+            **({"classification_counts": dict(classifications)} if classifications else {}),
             anomalies=dict(raw_anomalies),
             anomaly_reason_counts=dict(reasons_count),
             **({"failure_types": dict(failure_types)} if failure_types else {}),

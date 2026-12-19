@@ -24,6 +24,25 @@ MONITOR_PROGRESS_MAX_ITEM_BYTES = 256 * 1024
 _NON_TRANSACTIONAL_LIMITATION = "scheduler_sources_not_transactionally_atomic"
 
 
+class VaspRunInspection(BaseModel):
+    """Read-only projection across probes. It never changes a snapshot or task state."""
+
+    inspection_schema: Literal["vasp.run-inspection.v1"] = "vasp.run-inspection.v1"
+    inspection_level: Literal["summary", "detailed"]
+    transport_status: Literal["completed", "partial", "failed"]
+    task_count: int
+    counts: dict[str, int]
+    escalated_task_ids: list[str]
+    deferred_detail_job_ids: list[str]
+    tasks: list[dict[str, Any]]
+
+    @model_validator(mode="after")
+    def check_coverage(self) -> VaspRunInspection:
+        if len(self.tasks) != self.task_count or sum(self.counts.values()) != self.task_count:
+            raise ValueError("inspection_count_mismatch")
+        return self
+
+
 class _FrozenDict(dict[str, Any]):
     def _immutable(self, *_args: Any, **_kwargs: Any) -> None:
         raise TypeError("monitor observation mappings are immutable")

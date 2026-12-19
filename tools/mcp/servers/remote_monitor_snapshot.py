@@ -300,6 +300,7 @@ def _monitor_request_batches(
     include_convergence_evidence: bool = False,
     adaptive_sampling: bool = False,
     status_only: bool = False,
+    inspection_terminal_workdirs: list[str] | None = None,
 ) -> list[tuple[list[str], list[str]]]:
     """Pack monitor inputs into command-size-bounded remote batches."""
     items = [("job_id", value) for value in job_ids] + [("workdir", value) for value in workdirs]
@@ -318,6 +319,7 @@ def _monitor_request_batches(
             include_convergence_evidence=include_convergence_evidence,
             adaptive_sampling=adaptive_sampling,
             status_only=status_only,
+            inspection_terminal_workdirs=inspection_terminal_workdirs,
         )
         return len(quote_linux(script).encode("utf-8")) + 128
 
@@ -457,6 +459,13 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         include_parser_files = False
     include_structure_files = bool(arguments.get("include_structure_files", False))
     include_convergence_evidence = bool(arguments.get("include_convergence_evidence", False))
+    inspection_dirs = arguments.get("inspection_terminal_workdirs")
+    if inspection_dirs is not None:
+        inspection_dirs = _validated_unique_strings(arguments, "inspection_terminal_workdirs")
+        if (not workdirs or job_ids or not set(inspection_dirs) <= set(workdirs)
+                or include_parser_files or include_structure_files):
+            raise ValueError("inspection_requires_exact_workdirs_only")
+        include_convergence_evidence = True
     status_only = arguments.get("status_only", False)
     if type(status_only) is not bool:
         raise ValueError("monitor_status_only_boolean_required")
@@ -493,6 +502,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             include_convergence_evidence=include_convergence_evidence,
             adaptive_sampling=arguments.get("_adaptive_sampling") is True,
             status_only=status_only,
+            inspection_terminal_workdirs=inspection_dirs,
         )):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -513,6 +523,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                         include_shared_sources=batch_index == 0,
                         adaptive_sampling=arguments.get("_adaptive_sampling") is True,
                         status_only=status_only,
+                        inspection_terminal_workdirs=inspection_dirs,
                         source_timeout_seconds=min(5, remaining),
                         convergence_timeout_seconds=min(25, remaining),
                     )
@@ -916,6 +927,21 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
         fatal_markers=fatals,
     )
     result = snapshot.model_dump(mode="json")
+    from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
+    from chem_compute_vasp.run_inspection import progress_metadata
+
+    for task in result["progress"]:
+        if task.get("path_status") == "observed":
+            try:
+                trends = bounded_progress_trends(task)
+                trends.update(progress_metadata(task, result["observed_at"]))
+                task["trends"] = trends
+            except (ValueError, ArithmeticError, IndexError):
+                task["trends"] = {"status": "invalid_progress_tail"}
+            # The model validated the tails before enrichment. Keep the same
+            # wire limit when adding derived fields to a nearly full row.
+            if _json_size_bytes(task) > MONITOR_PROGRESS_MAX_ITEM_BYTES:
+                task.update(_bounded_progress_task(task, transport_capped=False))
     if include_convergence_evidence:
         evidence = {}
         for frame in frames:
@@ -951,12 +977,32 @@ def build_remote_vasp_monitor_snapshot_script(
     include_shared_sources: bool = True,
     adaptive_sampling: bool = False,
     status_only: bool = False,
+    inspection_terminal_workdirs: list[str] | None = None,
     source_timeout_seconds: float = 5,
     convergence_timeout_seconds: float = 25,
 ) -> str:
     from servers import remote_cluster as cluster
 
     lines = max(1, min(lines, 500))
+    if inspection_terminal_workdirs is not None:
+        # A single parser payload per batch. No second scheduler, progress or NEB probe.
+        commands = ["emit_monitor_skip " + key + " ''" for key in ("queue", "nodes", "partitions")]
+        commands.append("reader=" + quote_linux(
+            'root=$(readlink -f -- "$1") || exit 45\n'
+            'case "$2" in "$root"/*) ;; *) exit 45 ;; esac\n'
+            '[ "$(readlink -f -- "$2")" = "$2" ] || exit 45\n'
+            + _convergence_reader() + ' "$2" "$3"'
+        ))
+        for directory in workdirs:
+            path = quote_linux(directory)
+            mode = "final" if directory in inspection_terminal_workdirs else "live"
+            commands.extend([
+                f"emit_monitor_skip progress {path}",
+                f"emit_monitor_skip images {path}",
+                f'emit_monitor_frame convergence {path} inspection_failed bash -c "$reader" _ '
+                f'{quote_linux(_MONITOR_ROOT.get())} {path} {mode}',
+            ])
+        return _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds)
     if status_only:
         commands = _status_commands(cluster, job_ids, workdirs, lines, include_shared_sources)
         return _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds)
@@ -1769,7 +1815,7 @@ def _bounded_progress_task(task: JsonDict, *, transport_capped: bool) -> JsonDic
         raw_tail = str(task.get(field) or "")
         tail, truncated = _truncate_utf8_tail(raw_tail, MONITOR_TAIL_MAX_BYTES)
         bounded[field] = tail
-        bounded[f"{field}_truncated"] = truncated or (
+        bounded[f"{field}_truncated"] = bool(task.get(f"{field}_truncated")) or truncated or (
             transport_capped and len(raw_tail.encode("utf-8")) >= MONITOR_TAIL_MAX_BYTES
         )
         tails[field] = tail
@@ -1822,7 +1868,7 @@ def _exclude_unverified_outputs(progress, lookup):
     """Do not attribute a previous allocation's tails or fatal markers to a reused path."""
     fields = {
         "OUTCAR": ("outcar_tail", "latest_outcar_iteration", "latest_outcar_loop",
-                   "outcar_nelm", "recent_outcar_forces"),
+                   "outcar_nelm", "recent_outcar_forces", "outcar_settings"),
         "OSZICAR": ("oszicar_tail", "recent_oszicar_ionic"),
         "vasp.err": ("vasp_err_tail",),
         "CONTCAR": (),

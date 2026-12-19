@@ -24,7 +24,36 @@ from chem_compute_vasp.text_output import (
 EVIDENCE_SCHEMA = "chem.compute.vasp.monitor-convergence.v1"
 
 
-def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
+def _live_window(handle: Any, size: int) -> str:
+    """Keep complete lines from a bounded suffix, excluding large band tables."""
+    offset = max(0, size - 2_097_152)
+    handle.seek(offset)
+    data = handle.read(size - offset)
+    lines = data.split(b"\n")[int(offset > 0):-1]
+    selected = []
+    table = False
+    keep = re.compile(
+        rb"Iteration\s+\d+\(|EDIFF|NELM|TOTAL-FORCE|free  energy|BRMIX|EDDDAV|ZBRENT|VERY BAD NEWS|^\s*vasp\.",
+        re.I,
+    )
+    for line in lines:
+        if b"TOTAL-FORCE" in line.upper():
+            table = True
+            separators = 0
+        if table or keep.search(line):
+            selected.append(line)
+        if table and line.strip().startswith(b"---"):
+            separators += 1
+            if separators == 2:
+                table = False
+    # Preserve a partial last block as partial. Never synthesize a closing separator.
+    window = b"\n".join(selected) + b"\n"
+    if len(window) > 131072:
+        window = window[-131072:].partition(b"\n")[2]
+    return window.decode("utf-8", errors="replace")
+
+
+def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> dict[str, Any]:
     """Also runs remotely with stdlib only; source parsers are embedded unchanged."""
     root = Path(workdir)
     result: dict[str, Any] = {"schema": "chem.compute.vasp.monitor-convergence.v1", "workdir": workdir, "status": "unknown"}
@@ -46,7 +75,7 @@ def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
             handle.seek(max(0, before[2] - 8192))
             tail = handle.read().decode("utf-8", errors="replace")
         # Ordinary polling never scans the large output. Scan on a native end/convergence marker.
-        if not any(marker in tail for marker in ("reached required accuracy", "General timing and accounting", "Voluntary context switches")):
+        if not live and not any(marker in tail for marker in ("reached required accuracy", "General timing and accounting", "Voluntary context switches")):
             return {**result, "status": "not_ready"}
         texts, identities = {}, {}
         for name in ("INCAR", "POSCAR", "CONTCAR"):
@@ -57,6 +86,17 @@ def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
                 raise ValueError("convergence_structure_or_input_too_large")
             identities[name] = identity(path)
             texts[name] = path.read_text(encoding="utf-8")
+        result["file_mtime"] = {name: stamp[3] / 1e9 for name, stamp in identities.items()}
+        if live:
+            with outcar.open("rb") as handle:
+                window = _live_window(handle, before[2])
+            after = identity(outcar)
+            if (before[:2] != after[:2] or after[2] < before[2]
+                    or (after[2] == before[2] and after != before)
+                    or any(identity(regular(name)) != value for name, value in identities.items())):
+                raise ValueError("progress_changed_during_read")
+            return dict(result, status="window", input_texts=texts, window=window,
+                        outcar_size=before[2], outcar_mtime=before[3] / 1e9)
         mask = poscar_mask_text(texts["POSCAR"])
         forces = ForceMetrics(mask)
         cycles = ElectronicCycleTracker()
@@ -65,6 +105,8 @@ def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
         compiled = [(name, re.compile(pattern, flags)) for name, pattern, flags in patterns]
         errors: set[str] = set()
         accuracy, completed = False, False
+        headers = 0
+        unconfirmed = 0
         started = time.monotonic()
         with outcar.open("rb") as handle:
             for raw in iter(lambda: handle.readline(1_048_577), b""):
@@ -76,18 +118,30 @@ def _read_convergence(workdir: str, patterns: list[Any]) -> dict[str, Any]:
                 if forces.rows is None and not raw.strip(b" \t\r\n0123456789.+-EeDd"):
                     continue
                 line = raw.decode("utf-8", errors="replace")
+                if line.lstrip().lower().startswith("vasp."):
+                    headers += 1
+                if completed and cycles.ITERATION.search(line):
+                    raise ValueError("new_cycle_after_termination")
+                previous_cycle = cycles.cycles
+                previous_confirmed = cycles.converged
                 cycles.consume_line(line)
+                if previous_cycle and previous_cycle != cycles.cycles and not previous_confirmed:
+                    unconfirmed += 1
                 forces.consume_line(line)
                 ionic_stop.consume_line(line, forces)
-                # Monitoring needs the final force block, not an unbounded history.
-                forces.history[:] = forces.history[-1:]
+                # Keep the latest complete steps for the same trend as a live poll.
+                if len(forces.history) > 5:
+                    del forces.history[:-5]
                 accuracy |= "reached required accuracy" in line
                 completed |= "General timing and accounting" in line or "Voluntary context switches" in line
                 errors.update(name for name, pattern in compiled if pattern.search(line))
         if identity(outcar) != before or any(identity(regular(name)) != value for name, value in identities.items()):
             raise ValueError("convergence_evidence_changed_during_read")
+        electronic = cycles.result()
+        if cycles.cycles:
+            electronic["unconfirmed_cycles"] = unconfirmed + int(not cycles.converged)
         result.update(
-            status="observed", electronic=cycles.result(), forces=forces.result(),
+            status="observed", electronic=electronic, forces=forces.result(), run_headers=headers,
             ionic_stop=ionic_stop.result(),
             timezone_offset_seconds=time.localtime().tm_gmtoff,
             reached_required_accuracy=accuracy, normal_termination=completed, error_markers=sorted(errors),
@@ -128,7 +182,7 @@ def remote_convergence_program() -> str:
             return node
 
     source = "\n".join(inspect.getsource(parser) for parser in (
-        ElectronicCycleTracker, IonicStopTracker, ForceMetrics, poscar_mask_text, _read_convergence,
+        ElectronicCycleTracker, IonicStopTracker, ForceMetrics, poscar_mask_text, _live_window, _read_convergence,
     ))
     source = ast.unparse(ast.fix_missing_locations(ClusterSource().visit(ast.parse(source))))
     patterns = [(name, pattern.pattern, pattern.flags) for name, pattern in OUTCAR_ERROR_PATTERNS]
@@ -154,7 +208,7 @@ def remote_convergence_program() -> str:
             return norm
         """),
         source,
-        f"print(json.dumps(_read_convergence(sys.argv[1], {patterns!r}), separators=(',', ':')))",
+        f"print(json.dumps(_read_convergence(sys.argv[1], {patterns!r}, sys.argv[2:]==['live']), separators=(',', ':')))",
     ])
 
 

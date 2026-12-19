@@ -1486,7 +1486,9 @@ def local_vasp_progress(workdir: Path, *, lines: int) -> JsonDict:
 
 _STATUS_ITERATIONS = r"""
 if [ "$f" = OUTCAR ]; then
-  head -c 65536 -- "$resolved_file" | awk '/NELM[[:space:]]*=[[:space:]]*[0-9]+/{print "__CHEM_NELM__|" substr($0,1,256);exit}'
+  head -c 65536 -- "$resolved_file" | awk '
+    /NELM[[:space:]]*=[[:space:]]*[0-9]+/ && !seen++ {print "__CHEM_NELM__|" substr($0,1,256)}
+    /(EDIFFG|NSW|IBRION)[[:space:]]*=/ {print "__CHEM_SETTINGS__|" substr($0,1,256)}'
   tail -c 1048576 -- "$resolved_file" | awk '
     /^[[:space:]]*LOOP:[[:space:]]+cpu time/ {loop=substr($0,1,256)}
     /Iteration[[:space:]]+[0-9]+\([[:space:]]*[0-9]+[[:space:]]*\)/ {iteration=substr($0,1,256)}
@@ -1772,6 +1774,11 @@ def parse_remote_vasp_progress(stdout: str) -> list[JsonDict]:
             continue
         if line.startswith("__CHEM_LATEST_ITERATION__|"):
             current["latest_outcar_iteration"] = line.split("|", 1)[1][:256]
+            continue
+        if line.startswith("__CHEM_SETTINGS__|"):
+            current["outcar_settings"] = (
+                current.get("outcar_settings", "") + line.split("|", 1)[1][:256] + "\n"
+            )[:2048]
             continue
         if line.startswith("__CHEM_NELM__|"):
             current["outcar_nelm"] = line.split("|", 1)[1][:256]

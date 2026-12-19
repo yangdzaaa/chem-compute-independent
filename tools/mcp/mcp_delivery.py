@@ -183,6 +183,8 @@ _CRITICAL = (
     "execution_mode", "execution_allowed", "submission_performed", "submission_reused", "persistence_status",
     "files_written", "input_hash", "event_id", "calculation_id", "monitor_id", "selection",
     "quality_status", "parent_task_id", "new_task_id",
+    "task_count", "transport_status", "inspection_level", "escalated_task_ids", "deferred_detail_job_ids",
+    "inspection_schema", "classification_counts",
     "can_submit", "check_passed", "submission_state", "recovery_action", "recovery_status",
     "catalog_version", "match_count", "offset", "unavailable_servers", "catalog_changed",
 )
@@ -194,6 +196,9 @@ _ROW = (
     "updated", "reason", "elapsed", "stage", "next_action", "next_step", "anomalies", "monitor_health",
     "warnings", "errors", "blockers", "path_status", "timed_out", "progress_status", "scientific_status",
     "evidence_status", "result_version", "result_reused", "submission_state", "missing_fields",
+    "inspection_status", "evidence_level", "classification_state", "ionic_step",
+    "inspection_blockers", "detail_deferred",
+    "last_electronic_step", "energy_ev", "active_fmax", "ediffg", "scf_status", "output_freshness",
 )
 _PROGRESS = (
     "ionic_steps", "ionic_steps_source", "electronic_steps", "last_scf_solver", "scf_cap_reached",
@@ -213,6 +218,13 @@ def _pick(data: dict, keys: tuple, limit: int) -> dict:
 
 
 def _row(row: dict, *, snapshot: bool) -> dict:
+    inspection = row.get("inspection") or row
+    if (isinstance(inspection, dict) and inspection.get("evidence_level")
+            and all(isinstance(inspection.get(k), dict) for k in ("classification", "ionic", "scheduler", "scf", "execution"))):
+        from vasp_run_inspection import compact
+
+        with suppress(KeyError, TypeError):
+            row = {**row, **compact(inspection)}
     result = _pick(row, _ROW, 384)
     progress = row.get("progress")
     if snapshot and row.get("path_status") == "observed" and row.get("workdir") == row.get("resolved_workdir"):
@@ -246,7 +258,8 @@ def _preview(data: dict, *, snapshot=False) -> dict:
             if isinstance(jobs.get("lookup_by_job"), dict):
                 groups["lookup_by_job"] = jobs["lookup_by_job"]
     for name, rows in groups.items():
-        budget = 9600 // len(groups)
+        inspection_rows = name == "tasks" and data.get("inspection_schema") == "vasp.run-inspection.v1"
+        budget = (17_000 if inspection_rows else 9600) // len(groups)
         shown = []
         for row in (rows.values() if isinstance(rows, dict) else rows):
             if not isinstance(row, dict) or len(shown) == 40:

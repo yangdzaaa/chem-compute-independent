@@ -11,6 +11,11 @@ ANOMALY_REASONS = (
     "progress_unavailable",
     "electronic_convergence_unconfirmed",
     "force_criterion_not_met",
+    "scf_unhealthy",
+    "ionic_stalled",
+    "structure_review",
+    "output_stale",
+    "walltime_risk",
     "monitor_unhealthy",
     "evidence_stale",
     "evidence_conflict",
@@ -27,6 +32,11 @@ def anomaly_reasons(row):
     ):
         return ()
     reasons = []
+    if row.get("classification_state") in {"scf_unhealthy", "ionic_stalled", "structure_review"}:
+        reasons.append(row["classification_state"])
+    for signal in ("output_stale", "walltime_risk"):
+        if signal in (row.get("inspection_blockers") or ()):
+            reasons.append(signal)
     if status in {"failed", "cancelled"}:
         reasons.append("scheduler_failure")
     if status == "unknown":
@@ -76,6 +86,11 @@ def reason_unconfirmed(reason, row):
     status = row["status"]
     if status == "unknown" or row.get("identity") != "matched":
         return True
+    if reason in {"scf_unhealthy", "ionic_stalled", "structure_review", "output_stale", "walltime_risk"}:
+        return row.get("inspection_status") != "observed" or (
+            reason == "structure_review" and
+            ((row.get("inspection") or {}).get("structure") or {}).get("status") != "intact"
+        )
     if reason == "engine_error":
         if row.get("engine_evidence"):
             return (row.get("progress") or {}).get("termination_observed") is not True

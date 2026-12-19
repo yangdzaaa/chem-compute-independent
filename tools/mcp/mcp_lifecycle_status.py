@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import posixpath
+import re
+import time
 from pathlib import Path
 
 from chem_mcp_shared import REMOTE_PROJECT_ROOT, JsonDict, remote_project_root_for_target
@@ -145,6 +147,7 @@ def job_progress_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonD
             )
         return _project_advice(summary)
     task = dict(tasks[0])
+    cached_trends = task.get("trends")
     for name, exclusion in (task.get("excluded_outputs") or {}).items():
         summary["warnings"].append(f"{exclusion.get('failure_class', 'excluded')}:{name}")
     if task.get("resolved_workdir") != workdir:
@@ -171,10 +174,14 @@ def job_progress_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonD
         ):
             if name != "vasp.err" or meta.get("path_status") != "missing":
                 summary["warnings"].append(f"unavailable:{name}")
+            cached_trends = None
             for key in fields:
                 task.pop(key, None)
     row = _vasp_progress_row(job_id, job, task, {})
-    progress = bounded_progress_trends(task)
+    progress = dict(cached_trends) if cached_trends else bounded_progress_trends(task)
+    # Age and the configured stale threshold belong to the inspection projection.
+    for field in ("output_age_seconds", "output_freshness", "nsw", "ibrion", "ediffg"):
+        progress.pop(field, None)
     if row.get("electronic_step") is not None:
         progress["electronic_steps"] = row["electronic_step"]
     if any(
@@ -546,6 +553,7 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
     scheduler: JsonDict
     progress: JsonDict
     monitor_snapshot: JsonDict | None = None
+    inspection = {}
     if engine == "vasp":
         scheduler_args = merge_lifecycle_arguments(
             {"target": target, "job_ids": job_ids},
@@ -590,6 +598,14 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
             snapshot_args["job_ids"] = []
         if not include_progress:
             snapshot_args["workdirs"] = []
+        paired = bool(
+            job_ids and len(job_ids) == len(workdirs)
+            and snapshot_args.get("job_ids") == job_ids and snapshot_args.get("workdirs") == workdirs
+            and all(re.fullmatch(r"[0-9]+(?:_[0-9]+)?", j) for j in job_ids)
+            and not any(snapshot_args.get(k) for k in ("include_parser_files", "include_structure_files", "include_convergence_evidence"))
+        )
+        if paired:
+            snapshot_args["status_only"] = True
         if arguments.get("status_only") is True and snapshot_args.get("job_ids"):
             snapshot_args["status_only"] = True
         snapshot_target_tool = lifecycle_target_tool(
@@ -650,6 +666,7 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
             )
             if authorization_block is not None:
                 return authorization_block
+        deadline = time.monotonic() + (snapshot_args.get("timeout_seconds") or 60)
         monitor_snapshot = (
             lifecycle_delegate_tool(
                 server="remote-cluster",
@@ -663,6 +680,11 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
                 tool="remote_vasp_monitor_snapshot",
             )
         )
+        if paired:
+            from vasp_run_inspection import inspect_snapshot
+
+            inspection = inspect_snapshot(monitor_snapshot, job_ids, workdirs, arguments,
+                                          snapshot_args, deadline, lifecycle_delegate_tool)
         scheduler = lifecycle_vasp_scheduler_projection(
             monitor_snapshot,
             enabled=include_scheduler,
@@ -784,7 +806,7 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
                     if blocker != "engine_progress_evidence_missing"
                 ]
     diagnosis = None
-    if arguments.get("include_failure_diagnosis", True):
+    if arguments.get("include_failure_diagnosis", not inspection):
         diagnosis = quantum_failure_diagnosis(
             engine=engine,
             observation=observation,
@@ -799,6 +821,7 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
     return {
         "status": monitoring["status"],
         "schema_version": "chem_compute_real_run_status.v1",
+        **inspection,
         "engine": engine,
         "action": "status",
         "scheduler": scheduler,

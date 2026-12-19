@@ -29,6 +29,7 @@ from project_background import background_monitor_tools, submission_monitor_opti
 from project_tasks import TASK_INTENT_SCHEMA
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 from servers.authorization import execution_source_schema
+from vasp_run_inspection import inspection_options
 
 
 def _vasp_parse_options():
@@ -630,7 +631,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                 "for a saved observation and worker health. Use execute=false for preview. "
                 "Use next_observation for a fresh delta and next_page_cursor to page the same snapshot. "
                 "Use anomalies_only or anomaly_reasons to filter an overview. "
-                "Use include_intermediate=true and an explicit timeout for native VASP evidence or "
+                "VASP live rows use the real-run inspection levels. Read classification_counts separately from scheduler counts. "
+                "Use include_intermediate=true without inspection options for the additional native evidence pass or "
                 "bounded Gaussian, ORCA and GROMACS log observations in an overview."
             ),
             input_schema=object_schema(
@@ -656,6 +658,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "job_ids": {"type": "array", "items": {"type": "string"}},
                     "include_scheduler": {"type": "boolean"},
                     "include_progress": {"type": "boolean", "default": True},
+                    **inspection_options(),
                     "status_scope": {"type": "string", "enum": ["project"],
                         "description": "Recorded jobs in project_root for the selected engine or engine=all. For one engine, a project-local TSV may supply job_id and workdir."},
                     "task_ids": {"type":"array", "minItems":1, "uniqueItems":True,
@@ -1102,7 +1105,9 @@ def real_run_tools(_handlers, native_output_definitions, native_output_schema, s
             name="chem_compute_real_run_status",
             description=(
                 "Read scheduler and engine progress for a VASP or Gaussian run through existing "
-                "MCP tools without treating scheduler completion as scientific success."
+                "MCP tools without treating scheduler completion as scientific success. For VASP pair "
+                "job_ids and absolute workdirs in order for one inspection. Read tasks, counts and "
+                "transport_status. Only classification.state=converged confirms monitoring convergence."
             ),
             input_schema=object_schema(
                 {
@@ -1113,6 +1118,8 @@ def real_run_tools(_handlers, native_output_definitions, native_output_schema, s
                     "job_ids": {"type": "array", "items": {"type": "string"}},
                     "workdir": {"type": "string"},
                     "workdirs": {"type": "array", "items": {"type": "string"}},
+                    **inspection_options(),
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
                     "include_scheduler": {"type": "boolean"},
                     "include_progress": {"type": "boolean"},
                     "authorization_ticket": {"type": "string"},

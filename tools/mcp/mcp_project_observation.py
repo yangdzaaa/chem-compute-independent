@@ -201,6 +201,10 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
         "include_failure_diagnosis": arguments.get("include_progress") is True,
         "execute": observe,
     }
+    if engine == "vasp":
+        from vasp_run_inspection import inspection_options
+
+        status_arguments.update({k: arguments[k] for k in inspection_options() if k in arguments})
     if arguments.get("manifest_path") is not None:
         status_arguments["manifest_path"] = arguments["manifest_path"]
     delegated = chem_compute_real_run_status(status_arguments)
@@ -209,6 +213,8 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
     if observe and isinstance(observation, dict):
         if delegated.get("job_summary"):
             status_extra["job_summary"] = delegated["job_summary"]
+            if delegated.get("inspection_schema") and len(delegated["tasks"]) == 1:
+                status_extra["job_summary"]["inspection"] = delegated["tasks"][0]
             status_extra["next_step"] = delegated["job_summary"]["next_step"]
         if engine == "vasp":
             from quantum_failure_diagnosis import vasp_launch_evidence

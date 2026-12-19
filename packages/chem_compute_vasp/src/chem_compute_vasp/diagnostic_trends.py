@@ -64,7 +64,7 @@ def bounded_progress_trends(item: dict[str, Any]) -> dict[str, Any]:
     # The optimizer's reported norm can exclude frozen atoms. Never splice it
     # into the raw TOTAL-FORCE series or project constraints from an unknown mask.
     summaries = re.findall(
-        rf"(?im)^\s*FORCES:\s+max atom,\s*RMS\s+({NUMBER_PATTERN})\s+{NUMBER_PATTERN}\s*$",
+        rf"(?im)^\s*FORCES:\s+max atom,\s*RMS\s*=?\s+({NUMBER_PATTERN})\s+{NUMBER_PATTERN}\s*$",
         item.get("recent_outcar_forces") or outcar,
     )
     if summaries and all(math.isfinite(float(v)) for v in summaries):

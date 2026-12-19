@@ -242,6 +242,11 @@ def _full_project_receipt(payload: JsonDict) -> JsonDict:
 
 
 def _compact_project_receipt(payload: JsonDict) -> JsonDict:
+    if payload.get("inspection_schema") and payload.get("schema_version") == "chem_compute_real_run_status.v1":
+        # Full transport projections remain available to internal consumers and full receipts.
+        return {k: v for k, v in payload.items() if k not in {
+            "scheduler", "progress", "monitor_snapshot", "scheduler_observation",
+        }}
     if payload.get("contract_version") != PROJECT_FACADE_CONTRACT_VERSION or payload.get(
         "execution_mode"
     ) not in {"assist", "reproducible"}:

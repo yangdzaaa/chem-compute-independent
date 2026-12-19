@@ -1,0 +1,337 @@
+"""Exercise both generated probes with a local scheduler and real VASP parsers."""
+
+import os
+import shlex
+import subprocess
+
+import pytest
+from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
+
+POSCAR = """H2
+1
+10 0 0
+0 10 0
+0 0 10
+H
+2
+Selective dynamics
+Cartesian
+0 0 0 F F F
+0 0 1 T T T
+"""
+
+
+def make_run(path, forces, *, step=4, footer=False):
+    path.mkdir()
+    settings = "NELM = 60\nNSW = 5\nIBRION = 2\nEDIFFG = -0.03\nEDIFF = 1E-5\n"
+    (path / "INCAR").write_text(settings)
+    for name in ["POSCAR", "CONTCAR"]:
+        (path / name).write_text(POSCAR)
+    text = settings
+    energies = ""
+    for i, force in enumerate(forces, 1):
+        text += f""" Iteration {i}( 1)
+ Iteration {i}( {step})
+ aborting loop because EDIFF is reached
+ POSITION                                       TOTAL-FORCE (eV/Angst)
+ --------------------------------------------------------------
+ 0 0 0 3 0 0
+ 0 0 1 {force} 0 0
+ --------------------------------------------------------------
+ FORCES: max atom, RMS = {force} 0.001
+"""
+        energies += f" {i} F= -{i}.0 E0= -{i}.0\n"
+    if footer:
+        if force < 0.03:
+            text += "reached required accuracy - stopping structural energy minimisation\n"
+        text += "General timing and accounting informations for this job:\n"
+    (path / "OUTCAR").write_text(text)
+    (path / "OSZICAR").write_text(energies)
+
+
+@pytest.fixture
+def probe(tmp_path, monkeypatch):
+    server = load_chem_mcp_server()
+    cluster = load_mcp_module("servers.remote_cluster")
+    calls = []
+    root = tmp_path.resolve()
+    shell = r"""
+squeue() {
+  for n in $IDS; do
+    case "$n" in
+      4|5|8) continue ;;
+      7) state=PENDING ;;
+      *) state=RUNNING ;;
+    esac
+    echo "$n|compute|vasp|user|$state|00:05|1|cn1|$ROOT/$n|(null)"
+  done
+}
+scontrol() {
+  case "$3" in
+    4|5|8) state=COMPLETED ;;
+    7) state=PENDING ;;
+    *) state=RUNNING ;;
+  esac
+  echo "JobId=$3 JobState=$state ExitCode=0:0 NodeList=cn1 WorkDir=$ROOT/$3 TimeLimit=01:00:00 StartTime=2023-11-14T22:13:19"
+}
+sacct() { return 0; }
+stat() {
+  if [[ "$(uname)" == Darwin ]]; then command stat -f '%z %m' "$4"
+  else command stat "$@"; fi
+}
+export -f squeue scontrol sacct stat
+"""
+    for i in range(1, 33):
+        forces = [0.2] * 5 if i in {3, 5} else [0.4, 0.3, 0.2, 0.1, 0.01]
+        make_run(root / str(i), forces, step=60 if i == 2 else 4, footer=i in {4, 5, 8})
+    (root / "6" / "OUTCAR").unlink()
+    (root / "8" / "CONTCAR").write_text(POSCAR.replace("\nH\n", "\nO\n"))
+    jobs = []
+
+    def execute(**kwargs):
+        command = kwargs["remote_command"]
+        calls.append(command)
+        run = subprocess.run(
+            ["bash", "-c", shell + shlex.split(command)[2]],
+            env={**os.environ, "ROOT": str(root), "IDS": " ".join(jobs)},
+            capture_output=True,
+            check=True,
+            timeout=25,
+        )
+        assert not run.stderr, run.stderr
+        return {"status": "completed", "_stdout_bytes": run.stdout}
+
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", execute)
+
+    def inspect(ids, *, project=False, **options):
+        calls.clear()
+        jobs[:] = list(map(str, ids))
+        if project:
+            monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(root / "cache"))
+            return server.chem_compute_project_status(
+                dict(
+                    target="default",
+                    remote_root=str(root),
+                    engine="vasp",
+                    project_root=str(root),
+                    expected_jobs={i: str(root / i) for i in jobs},
+                    **options,
+                )
+            )
+        return server.chem_compute_real_run_status(
+            dict(
+                target="default",
+                remote_root=str(root),
+                engine="vasp",
+                job_ids=jobs,
+                workdirs=[str(root / i) for i in jobs],
+                **options,
+            )
+        )
+
+    return inspect, calls
+
+
+def test_enriched_progress_stays_bounded_and_preserves_truncation():
+    monitor = load_mcp_module("servers.remote_monitor_snapshot")
+    fields = monitor.MONITOR_PROGRESS_TAIL_FIELDS
+    row = monitor._bounded_progress_task(
+        {key: '"' * 65536 for key in fields}, transport_capped=True
+    )
+    row["trends"] = {"recent": list(range(32))}
+    row[fields[0]] = "short"
+    result = monitor._bounded_progress_task(row, transport_capped=False)
+    assert result[fields[0] + "_truncated"]
+    assert monitor._json_size_bytes(result) <= monitor.MONITOR_PROGRESS_MAX_ITEM_BYTES
+    assert result["trends"] == row["trends"]
+
+
+def test_live_and_final(probe):
+    inspect, calls = probe
+    result = inspect(range(1, 9))
+    rows = result["tasks"]
+    assert len(calls) == 2
+    assert rows[0]["ionic"]["active_fmax_ev_per_angstrom"] == 0.01, str(rows[0])
+    assert rows[0]["ionic"]["raw_fmax_ev_per_angstrom"] == 3
+    assert rows[0]["ionic"]["max_force_atom"] == 2
+    assert rows[0]["ionic"]["recent_energies_ev"] == [-1, -2, -3, -4, -5]
+    assert rows[0]["ionic"]["status"] == "improving"
+    assert rows[1]["scf"]["nelm_contact"] is True
+    assert [r["classification"]["state"] for r in rows] == [
+        "running",
+        "scf_unhealthy",
+        "ionic_stalled",
+        "converged",
+        "completed_unverified",
+        "running",
+        "pending",
+        "structure_review",
+    ]
+    assert "outcar_unavailable" in rows[5]["classification"]["blockers"]
+    assert result["transport_status"] == "completed"
+
+
+def test_selective_upgrade(probe):
+    inspect, calls = probe
+    result = inspect(range(1, 33), max_detail_tasks=3, detail_job_ids=["32"])
+    assert len(calls) == 2
+    assert result["escalated_task_ids"] == ["32", "2", "3"], str(result["tasks"][2])
+    assert result["tasks"][0]["classification_state"] == "running"
+    assert result["tasks"][31]["evidence_level"] == "detailed"
+    assert sum(result["counts"].values()) == 32
+    result = inspect([4], inspection_level="summary")
+    assert len(calls) == 1
+    assert result["tasks"][0]["classification_state"] == "completed_unverified"
+
+
+def test_project_uses_same_observation_and_cache_identity(probe):
+    inspect, calls = probe
+    result = inspect([1, 4], project=True, inspection_level="detailed", max_age_seconds=60)
+    assert len(calls) == 2
+    assert result["classification_counts"] == {"running": 1, "converged": 1}
+    assert result["counts"] == {"running": 1, "completed": 1}
+    assert result["jobs"][0]["numerical_evidence"]["active_max_force_ev_per_ang"] == 0.01
+    assert result["jobs"][0]["inspection"]["ionic"]["raw_fmax_ev_per_angstrom"] == 3
+    summary = inspect([1, 4], project=True, inspection_level="summary", max_age_seconds=60)
+    assert len(calls) == 1
+    assert summary["classification_counts"] == {"running": 1, "completed_unverified": 1}
+
+
+def test_integrity_and_explicit_structure_checks(probe, tmp_path):
+    inspect, _ = probe
+    check = {"bonds": [{"i_1based": 1, "j_1based": 2, "min_ang": 0.5, "max_ang": 0.8}]}
+    row = inspect([4], structure_checks={"4": check})["tasks"][0]
+    assert row["classification"]["state"] == "structure_review"
+    assert row["structure"]["adsorbate_issues"] == ["chemical_bond_changed:1:2"]
+    output = tmp_path / "4" / "OUTCAR"
+    output.write_text(output.read_text().split("General timing")[0])
+    row = inspect([4])["tasks"][0]
+    assert "normal_termination_missing" in row["classification"]["blockers"]
+    assert row["classification"]["state"] == "completed_unverified"
+    (tmp_path / "1" / "vasp.err").write_text("BRMIX: very serious problems\n")
+    (tmp_path / "3" / "CONTCAR").unlink()
+    for name in ("OSZICAR", "OUTCAR"):
+        os.utime(tmp_path / "9" / name, (1700000000, 1700000000))
+    rows = inspect([1, 3, 9])["tasks"]
+    assert rows[0]["scf"]["error_markers"] == ["BRMIX"]
+    assert rows[0]["classification"]["state"] == "scf_unhealthy"
+    assert rows[1]["structure"]["status"] == "unavailable"
+    assert rows[1]["ionic"]["active_fmax_ev_per_angstrom"] == 0.2
+    assert "output_stale" in rows[2]["classification"]["blockers"]
+
+
+def test_partial_transport_preserves_individual_observations(probe):
+    inspect, _ = probe
+    batch = load_mcp_module("vasp_run_inspection")
+    source = inspect([1, 2], inspection_level="summary")["monitor_snapshot"]
+    snapshot = source["result"]
+    snapshot["status"] = "partial"
+    snapshot["jobs"]["lookup_by_job"].pop("2")
+    seen = []
+
+    def timeout(**kwargs):
+        seen.append(kwargs["arguments"]["workdirs"])
+        raise TimeoutError
+
+    result = batch.inspect_snapshot(
+        source,
+        ["1", "2"],
+        [r["workdir"] for r in snapshot["progress"]],
+        {},
+        {},
+        float(10**10),
+        timeout,
+    )
+    first, second = result["tasks"]
+    assert seen == [[first["workdir"]]]
+    assert result["transport_status"] == "partial"
+    assert first["inspection_status"] == "partial"
+    assert first["ionic"]["energy_ev"] == -5.0
+    assert second["inspection_status"] == second["classification"]["state"] == "unknown"
+    assert second["ionic"]["energy_ev"] is None
+
+
+def test_final_checks_do_not_promote_scheduler_or_old_cycles(probe, tmp_path):
+    inspect, _ = probe
+    output = tmp_path / "4" / "OUTCAR"
+    output.write_text(output.read_text().replace("EDIFF is reached", "EDIFF was not reached", 1))
+    terminal = inspect([4])["tasks"][0]
+    assert terminal["classification"]["state"] == "completed_unverified"
+    assert terminal["scf"]["unconfirmed_cycles"] == 1
+    assert not terminal["final_evidence"]["all_electronic_cycles_converged"]
+    # A marker in a still-live allocation cannot be a terminal observation.
+    live = tmp_path / "1" / "OUTCAR"
+    live.write_text(output.read_text().replace("EDIFF was not reached", "EDIFF is reached"))
+    running = inspect([1])["tasks"][0]
+    assert running["classification"]["state"] == "running"
+    assert "final_evidence" not in running
+    live.write_text(
+        live.read_text() + " Iteration 6( 1)\n POSITION TOTAL-FORCE\n ---\n 0 0 0 9 9 9\n"
+    )
+    ionic = inspect([1])["tasks"][0]["ionic"]
+    assert ionic["active_fmax_ev_per_angstrom"] == 0.01 and ionic["newer_force_block_incomplete"]
+
+
+def test_detail_cap_spans_sites_and_pages():
+    mod = load_mcp_module("vasp_run_inspection")
+    budget = mod.DetailBudget({"max_detail_tasks": 3}, 64)
+    assert [budget.reserve(count) for count in [2, 8, 5]] == [2, 1, 0]
+
+
+def test_project_anomaly_filter_includes_force_and_scf(probe):
+    inspect, _ = probe
+    result = inspect([1, 2, 3], project=True, anomalies_only=True)
+    assert set(row["job_id"] for row in result["jobs"]) == {"2", "3"}
+    assert result["anomaly_reason_counts"]["ionic_stalled"] == 1
+    assert result["anomaly_reason_counts"]["scf_unhealthy"] == 1
+
+
+def test_bounded_delivery_keeps_anomalies_and_detail_reference(probe):
+    inspect, _ = probe
+    results = load_mcp_module("mcp_results")
+    delivery = load_mcp_module("mcp_delivery")
+    raw = inspect(range(1, 33), inspection_level="detailed")
+    reply = delivery.bounded_reply(results.mcp_success_call_result(raw))
+    assert (
+        len(reply.model_dump_json(by_alias=True, exclude_none=True).encode()) <= delivery.WIRE_LIMIT
+    )
+    data = reply.structuredContent
+    assert "monitor_snapshot" not in data and "TOTAL-FORCE" not in str(data)
+    assert data["task_count"] == 32 and data["counts"]["scf_unhealthy"] == 1
+    assert len(data["escalated_task_ids"]) == 8
+    if "delivery" in data:
+        assert data["delivery"]["retrievable"]
+        assert not data["row_previews"]["tasks"]["omitted"]
+        assert data["row_previews"]["tasks"]["rows"][1]["classification_state"] == "scf_unhealthy"
+        request = data["delivery"]["next_call"]["arguments"]
+        detail = delivery.read_result(dict(request, result_path=["tasks", 1]))
+        assert detail["value"]["scf"]["nelm_contact"]
+        assert len(probe[1]) == 2
+
+
+def test_inspection_skill_stdio(tmp_path):
+    from _mcp_router_helpers import router_vasp_snapshot_fixture
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    tool = "chem_compute_real_run_status"
+    args = skill_example("chem-vasp-real-compute-runbook", tool, case="vasp_inspection")
+    args["snapshot_arguments"] = dict(
+        fixture_stdout=router_vasp_snapshot_fixture(
+            job_id=args["job_ids"][0],
+            workdir=args["workdirs"][0],
+            state="RUNNING",
+        )
+    )
+    process = start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    )
+    try:
+        initialize_mcp(process)
+        result = call_mcp_tool(process, tool, args, 2)
+        assert result["monitoring_evidence_status"] == "PASS"
+        assert not result["can_promote_to_success"]
+        assert result["tasks"][0]["classification"]["state"] == "running"
+        assert not (result.keys() & {"scheduler", "progress", "monitor_snapshot"})
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

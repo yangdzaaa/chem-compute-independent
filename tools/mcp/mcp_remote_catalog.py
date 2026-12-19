@@ -327,6 +327,11 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
                     },
                     "include_parser_files": {"type": "boolean", "default": False},
                     "include_structure_files": {"type": "boolean", "default": False},
+                    "inspection_terminal_workdirs": {
+                        "type": "array", "items": {"type": "string", "minLength": 1},
+                        "maxItems": MONITOR_MAX_WORKDIRS, "uniqueItems": True,
+                        "description": "Evidence only. Final scans for this subset of workdirs and bounded windows for the rest. Omit for regular snapshots.",
+                    },
                     "include_convergence_evidence": {
                         "type": "boolean", "default": False,
                         "description": "Read compact full-cycle VASP evidence after a native convergence/end marker. Terminal OUTCAR scans have up to 20 s plus 5 s startup within the shared deadline. Requires remote stdlib python3. Missing evidence remains unknown.",
