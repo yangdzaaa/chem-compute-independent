@@ -43,12 +43,18 @@ from servers.authorization import project_authorization_call
 
 def chem_compute_project_status(arguments: JsonDict) -> JsonDict:
     """Observe a project task, recording the observation by default."""
-    if any(
-        k in arguments
-        for k in ("expected_jobs", "task_ids", "monitor_id", "status_scope", "page_cursor")
-    ) or (arguments.get("anomalies_only") or arguments.get("anomaly_reasons")):
+    overview = any(k in arguments for k in (
+        "expected_jobs", "task_ids", "monitor_id", "status_scope", "page_cursor", "since_cursor",
+    ))
+    filtered = any(arguments.get(k) for k in (
+        "anomalies_only", "anomaly_reasons", "changes_only", "since_token", "page_token",
+    ))
+    if overview or filtered:
         from project_status_overview import project_status_overview
 
+        if not overview and "task_id" in arguments:
+            arguments = dict(arguments)
+            arguments["task_ids"] = [arguments.pop("task_id")]
         return project_status_overview(arguments)
     return _tracked_project_status({"execute": True, **arguments})
 

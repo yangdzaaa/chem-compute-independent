@@ -628,6 +628,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                 "for scheduler only. One overview call accepts task_ids, expected_jobs, "
                 "status_scope=project (recorded jobs or TSV manifest_path), or monitor_id "
                 "for a saved observation and worker health. Use execute=false for preview. "
+                "Use next_observation for a fresh delta and next_page_cursor to page the same snapshot. "
                 "Use anomalies_only or anomaly_reasons to filter an overview. "
                 "Use include_intermediate=true and an explicit timeout for native VASP evidence or "
                 "bounded Gaussian, ORCA and GROMACS log observations in an overview."
@@ -666,10 +667,12 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "max_age_seconds": {"type":"integer","minimum":0,"default":0,
                         "description":"Allow a cached batch observation no older than this. Zero requests a live read."},
                     "since_token": {"type":"string","pattern":"^[a-f0-9]{64}$",
-                        "description":"With changes_only, use an overview page_token as the exact baseline. A positive max_age_seconds also permits replay of the latest complete delta from this baseline when bindings match."},
+                        "description":"Use the last page_token with the original selection. Implies changes_only=true. A task_id selects a one-task overview."},
+                    "since_cursor": {"type":"string","pattern":r"^[a-f0-9]{64}\.[a-f0-9]{64}$",
+                        "description":"Run next_observation with project_root and the same execution_mode. Restores the selection, rechecks bindings, returns changes. Do not supply task selectors or page tokens."},
                     "stale_if_error_seconds": {"type":"integer","minimum":0,"default":0,
                         "description":"On failure or busy refresh, permit a prior complete batch up to this age. Stale results are partial historical evidence."},
-                    "changes_only": {"type":"boolean","default":False,
+                    "changes_only": {"type":"boolean",
                         "description":"Only show changed jobs since the last matching batch read, always return counts."},
                     "anomalies_only": {"type":"boolean",
                         "description":"Show only anomalous jobs in the overview. Counts and total still cover the full cohort. A change query also returns newly cleared anomalies."},

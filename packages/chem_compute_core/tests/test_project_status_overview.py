@@ -387,6 +387,56 @@ def _pending(count=33):
     )
 
 
+def test_short_observation_cursor_checks_scope_and_reuses_only_the_selector(overview, monkeypatch):
+    import json
+
+    mod, args = overview
+    queue = _pending(1079)
+    calls = []
+
+    def fetch(**kw):
+        calls.append(kw["tool"])
+        return dict(result=queue)
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", fetch)
+    query = dict(args, expected_jobs={str(i): str(i) for i in range(1079)}, include_progress=False)
+    first = mod.project_status_overview(query)
+    request = first["next_observation"]["arguments"]
+    assert len(json.dumps(request)) < 512 and "expected_jobs" not in request
+    calls.clear()
+    for override in ({"project_root": args["project_root"] + "x"}, {"expected_jobs": {"1": "1"}},
+                     {"target": "different"}, {"execution_mode": "controlled"},
+                     {"since_cursor": "1" * 64 + "." + first["page_token"]}):
+        assert mod.project_status_overview(dict(request, **override))["status"] == "blocked"
+    assert mod.project_status_overview(dict(request, execute=False))["status"] == "planned"
+    assert not calls
+    queue["jobs"][1078].update(state="RUNNING", reason="node")
+    changed = mod.project_status_overview(request)
+    assert changed["changes"] == {"pending->running": 1}
+    assert [row["job_id"] for row in changed["jobs"]] == ["1078"]
+    assert calls == ["remote_slurm_queue"]
+    assert mod.project_status_overview(request)["status"] == "blocked"
+    unchanged = mod.project_status_overview(dict(query, since_token=changed["page_token"], max_age_seconds=90))
+    assert unchanged["jobs"] == [] and unchanged["reads"] == 0
+    explicit = dict(query, since_token=changed["page_token"], changes_only=False)
+    assert mod.project_status_overview(explicit)["status"] == "blocked"
+
+
+def test_single_task_incremental_status_uses_overview_only_when_requested(overview, monkeypatch):
+    mod, args = overview
+    facade = load_mcp_module("mcp_project_observation")
+    monkeypatch.setattr(mod, "project_status_overview", lambda call: {"overview": call})
+    monkeypatch.setattr(facade, "_tracked_project_status", lambda call: {"tracked": call})
+    query = dict(args, task_id="A")
+    assert facade.chem_compute_project_status(query)["tracked"]["task_id"] == "A"
+    params = dict(query, since_token="a" * 64)
+    subset = facade.chem_compute_project_status(params)["overview"]
+    assert subset["task_ids"] == ["A"] and "task_id" not in subset
+    assert "task_id" in params and "task_ids" not in params
+    mixed = dict(params, task_ids=["B"])
+    assert facade.chem_compute_project_status(mixed)["overview"] == mixed
+
+
 def test_token_check_and_delta_pagination_are_bound_to_observation(overview, monkeypatch):
     mod, args = overview
     queue = _pending(1079)
@@ -1806,6 +1856,10 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
         assert cold["status"] == "ok", cold.get("blockers")
         assert cold["reads"] == 3 and cold["counts"] == {"running": 34, "pending": size - 34}
         report_metrics("cold", cold)
+        next_read = cold["next_observation"]
+        assert next_read["tool"] == tool and "manifest_path" not in next_read["arguments"]
+        narrow = call_mcp_tool(second, tool, dict(next_read["arguments"], max_age_seconds=90), 31)
+        assert narrow["source"] == "cached" and narrow["reads"] == 0 and narrow["jobs"] == []
         warm = call_mcp_tool(second, tool, dict(args, max_age_seconds=90), 1)
         assert warm["source"] == "cached" and warm["reads"] == 0
         assert warm["jobs"] == cold["jobs"] and warm["counts"] == cold["counts"]

@@ -1318,6 +1318,8 @@ def _overview_slot(args):
 
 
 _PAGE_CURSOR = re.compile(r"([a-f0-9]{64})\.([a-f0-9]{64})\.([1-9][0-9]{0,9})")
+_SINCE_CURSOR = re.compile(r"([a-f0-9]{64})\.([a-f0-9]{64})")
+_BINDING_FIELDS = ("expected_jobs", "task_ids", "status_scope", "manifest_path", "target", "remote_root")
 _PAGE_FIELDS = (
     "engine",
     "receipt_detail",
@@ -1335,8 +1337,41 @@ def _page_context(args):
         return dict(
             scope=_cursor_scope(args),
             view={key: args[key] for key in _PAGE_FIELDS if key in args},
+            selection={k: args[k] for k in _BINDING_FIELDS if k in args},
+            timeout_seconds=args.get("timeout_seconds"),
         )
     return None
+
+
+def _refresh_from_cursor(args):
+    """Restore a query, never the old job bindings or authorization, for a new observation."""
+    allowed = {"project_root", "since_cursor", "execution_mode", "execute", "max_age_seconds",
+               "timeout_seconds", "stale_if_error_seconds", "limit", "receipt_detail"}
+    if not args.get("project_root") or args.keys() - allowed:
+        raise ValueError("overview_refresh_requires_project_and_original_mode")
+    cursor = _SINCE_CURSOR.fullmatch(args["since_cursor"])
+    directory = _overview_directory()
+    if not cursor or not directory:
+        raise ValueError("overview_cursor_invalid")
+    key, token = cursor.groups()
+    slot = directory / (key + ".json")
+    saved = _read_saved(slot, token=token)
+    if not saved:
+        raise ValueError("overview_baseline_changed")
+    context = saved.get("_page_context") or {}
+    if context.get("scope") != _cursor_scope(args):
+        raise ValueError("overview_cursor_scope_mismatch")
+    selection = context.get("selection") or {}
+    view = context.get("view") or {}
+    if not selection or selection.keys() - set(_BINDING_FIELDS) or view.keys() - set(_PAGE_FIELDS):
+        raise ValueError("overview_cursor_selection_invalid")
+    query = {**selection, **view, **args, "changes_only": True, "since_token": token}
+    query.pop("since_cursor")
+    if context.get("timeout_seconds") is not None:
+        query.setdefault("timeout_seconds", context["timeout_seconds"])
+    if _overview_slot(query) != slot:
+        raise ValueError("overview_cursor_selection_mismatch")
+    return query
 
 
 def _cursor_page(args):
@@ -1835,7 +1870,13 @@ def project_status_overview(args):
             args.get("execution_mode"),
             default=active_execution_mode() or configured_execution_mode(),
         )
-        args = dict(args, execution_mode=mode.value, engine=base["engine"])
+        args = dict(args, execution_mode=mode.value)
+        if "since_cursor" in args:
+            args = _refresh_from_cursor(args)
+            base["engine"] = args["engine"]
+        args["engine"] = base["engine"]
+        if "since_token" in args:
+            args.setdefault("changes_only", True)
         base["execution_mode"] = mode.value
         slot = None
         cursor_page = "page_cursor" in args
@@ -1850,6 +1891,8 @@ def project_status_overview(args):
         if reason_filter.difference(ANOMALY_REASONS):
             raise ValueError("unknown_anomaly_reason")
         if base["backend"] == "local":
+            if args.get("changes_only"):
+                raise ValueError("change_filter_requires_remote_overview")
             if anomaly_view:
                 raise ValueError("anomaly_filter_requires_remote_overview")
             return local_vasp_status(
@@ -2031,6 +2074,17 @@ def project_status_overview(args):
         page = heapq.nsmallest(end, shown, key=order)[start:end]
         next_offset = end if end < len(shown) else None
         next_cursor = {}
+        if (
+            slot and context and context.get("selection") and result.get("page_token")
+            and result["source"] in {"live", "resumed", "cached"}
+        ):
+            next_cursor["next_observation"] = {
+                "tool": "chem_compute_project_status",
+                "arguments": {
+                    "project_root": args["project_root"], "execution_mode": mode.value,
+                    "since_cursor": f"{slot.stem}.{result['page_token']}",
+                },
+            }
         if (
             next_offset is not None
             and slot
