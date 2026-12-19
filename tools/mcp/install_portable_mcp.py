@@ -418,6 +418,18 @@ def _copy_source(path: Path, destination: Path, copy: Callable) -> None:
     copy(path, destination)
 
 
+def _clone_large_asset(source: Path, target: Path) -> bool:
+    """Use independent copy-on-write files for large macOS snapshot assets."""
+    if sys.platform != "darwin" or source.stat().st_size < 8 * 1024 * 1024:
+        return False
+    import ctypes
+
+    clone = getattr(ctypes.CDLL(None), "clonefile", None)
+    # clonefile never replaces a destination. On unsupported volumes or
+    # cross-device copies the existing exclusive-create path still applies.
+    return clone is not None and clone(os.fsencode(source), os.fsencode(target), 0) == 0
+
+
 def _write_snapshot(root: Path, launch_root: Path) -> None:
     workbench_assets = _workbench_assets(SOURCE_ROOT, verify_hashes=False)
     root.mkdir()
@@ -427,6 +439,10 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
     buffer = memoryview(bytearray(256 * 1024))
 
     def copy(path, destination):
+        relative = Path(destination).relative_to(root).as_posix()
+        if _clone_large_asset(Path(path), Path(destination)):
+            inventory[relative] = _file_record(Path(path))
+            return
         # Record the source bytes during copying. The staged launcher checks the destination.
         digest = hashlib.sha256()
         size = 0
@@ -436,7 +452,7 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
                 digest.update(data)
                 size += target.write(data)
         shutil.copystat(path, destination)
-        inventory[Path(destination).relative_to(root).as_posix()] = {
+        inventory[relative] = {
             "sha256": digest.hexdigest(), "bytes": size,
         }
 

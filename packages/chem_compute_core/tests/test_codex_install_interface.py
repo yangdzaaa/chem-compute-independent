@@ -23,6 +23,27 @@ def _load_interface():
     return module
 
 
+def test_large_snapshot_clone_is_independent_and_never_overwrites(tmp_path):
+    from tools.mcp.install_portable_mcp import _clone_large_asset
+
+    source, target = tmp_path / "库", tmp_path / "copy"
+    source.write_bytes(b"small")
+    assert not _clone_large_asset(source, target)
+    with source.open("ab") as stream:
+        stream.truncate(8 * 1024 * 1024)
+    if not _clone_large_asset(source, target):
+        assert not target.exists()
+        if sys.platform == "darwin":
+            pytest.skip("temporary volume does not support cloning")
+        return
+    assert source.stat().st_ino != target.stat().st_ino
+    assert source.read_bytes() == target.read_bytes()
+    target.write_bytes(b"changed")
+    assert not _clone_large_asset(source, target)
+    assert target.read_bytes() == b"changed"
+    assert source.read_bytes().startswith(b"small")
+
+
 def test_check_report_is_codex_machine_readable_and_scope_limited() -> None:
     interface = _load_interface()
 
