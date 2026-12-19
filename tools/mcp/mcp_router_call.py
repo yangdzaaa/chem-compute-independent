@@ -9,6 +9,7 @@ from chem_compute_core.execution_mode import (
     configured_execution_mode,
     normalize_execution_mode,
 )
+from chem_compute_core.result_fields import select_result_fields
 from chem_mcp_shared import JsonDict
 from execution_authority import (
     active_decision_authority_receipt,
@@ -64,46 +65,7 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
     }
     if response["status"] == "partial":
         keep.update({"failed_by_job", "execution"})
-    missing = []
-    missing_count = 0
-    tree = {}
-    for path in fields:
-        branch = tree
-        for part in path.split("."):
-            branch = branch.setdefault(part, {})
-        branch[None] = True
-
-    def unavailable(branch, prefix):
-        nonlocal missing_count
-        if None in branch:
-            missing_count += 1
-            if len(missing) < 32:
-                missing.append(prefix)
-            return
-        for name, nested in branch.items():
-            unavailable(nested, f"{prefix}.{name}")
-
-    def project(value, branch, prefix):
-        if None in branch:
-            return value
-        if isinstance(value, (list, tuple)):
-            return [project(item, branch, f"{prefix}[{idx}]") for idx, item in enumerate(value)]
-        if not isinstance(value, dict):
-            unavailable(branch, prefix)
-            return None
-        row = {k: v for k, v in value.items() if k in keep}
-        for name, nested in branch.items():
-            path = f"{prefix}.{name}" if prefix else name
-            if name not in value:
-                unavailable(nested, path)
-            elif name not in keep:
-                row[name] = project(value[name], nested, path)
-        return row
-
-    response["result"] = project(result, tree, "")
-    response["selection"] = {"fields": fields, "missing": missing}
-    if missing_count > len(missing):
-        response["selection"]["missing_count"] = missing_count
+    response["result"], response["selection"] = select_result_fields(result, fields, keep)
 
 
 def _local_batch(arguments: JsonDict) -> JsonDict:

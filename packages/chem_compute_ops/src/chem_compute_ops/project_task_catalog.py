@@ -55,7 +55,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_tasks",
-            "Resume an existing calculation by reading its task card. Use next_call when present. Use view=results to read saved metrics and assessment separately for a task, task_ids or a project page without re-parsing files.",
+            "Read a task card, compact project page or ordered task_ids. Use next_call when present. "
+            "Use results for stored metrics, full with fields for precise recorded inputs. Reuse task_version.",
             object_schema(
                 {
                     "project_root": {"type": "string"},
@@ -64,7 +65,17 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "view": {"type": "string", "enum": ["summary", "results", "full", "history", "compact", "annotate", "export", "layout", "organize"]},
                     "task_ids": {"type":"array", "minItems":1, "maxItems":100, "uniqueItems":True,
                                  "items":{"type":"string","minLength":1},
-                                 "description":"Ordered subset for view=results. Missing records remain explicit."},
+                                 "description":"Ordered subset for summary, results or full. Missing records remain explicit. Omit limit/cursor."},
+                    "fields": {
+                        "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                        "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
+                        "description": "Paths in each selected task, e.g. context.remote_workdir in full. "
+                                       "Retains status and identity. Check missing_fields. Skips related documents.",
+                    },
+                    "if_task_version": {
+                        "type": "string", "pattern": "^[a-f0-9]{64}$",
+                        "description": "Send a retained task_version with the same query. not_modified omits rows.",
+                    },
                     "execute": {"type": "boolean", "default": False},
                     "layout_moves": {"type": "array", "items": {"type": "object", "properties": {
                         "source": {"type": "string"}, "destination": {"type": "string"},

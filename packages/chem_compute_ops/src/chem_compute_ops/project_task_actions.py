@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from chem_compute_core.file_output import publish_new_bytes, write_new_bytes
+from chem_compute_core.result_fields import select_result_fields
 from chem_compute_core.runtime_support import quote_linux
 
 from chem_compute_ops import project_task_store as _store
@@ -51,6 +52,16 @@ from chem_compute_ops.task_record_storage import (
     task_record_receipt,
     task_record_ref,
 )
+
+_TASK_LIST_KEYS = (
+    "task_id", "engine", "job_ids", "stage", "next_action", "submission_state", "check_stale",
+    "local_run_id", "local_process_status", "local_terminal_confirmed", "failure_domain", "failure_codes",
+)
+_TASK_FIELD_GUARDS = {
+    "task_id", "job_ids", "stage", "next_action", "status", "blockers", "warnings",
+    "failure_codes", "submission_uncertain", "scientific_warnings", "scientific_qualification_passed",
+    "assessment_status", "source_rechecked", "unit", "units", "can_promote_to_success",
+}
 
 SLURM_ACCOUNTING_IDENTITY = (
     "Cluster", "Restarts", "SLUID", "OriginalSLUID", "HetJobID", "HetJobOffset",
@@ -340,12 +351,56 @@ class _ProjectTaskActions:
                 and int(new_restarts) > int(old_restarts))
 
     def listing(self, arguments: dict[str, Any]) -> Any:
+        view = arguments.get("view", "summary")
+        read_view = view in {"summary", "results", "full"}
+        if not read_view and ("fields" in arguments or "if_task_version" in arguments):
+            return self.blocked("task_projection_requires_read_view")
+        revisions = []
+
+        def project_record(record, *, single=False):
+            revisions.append(record.get("event_id"))
+            if view == "results":
+                row = recorded_result_card(record)
+            elif view == "full":
+                row = record
+            else:
+                row = task_recovery_card(record)
+                row["engine"] = (record.get("context") or {}).get("engine")
+                if not single and "fields" not in arguments:
+                    row = {k: row[k] for k in _TASK_LIST_KEYS if k in row}
+            if fields := arguments.get("fields"):
+                row, selection = select_result_fields(row, fields, _TASK_FIELD_GUARDS)
+                if selection["missing"]:
+                    row["missing_fields"] = selection["missing"]
+                if "missing_count" in selection:
+                    row["missing_field_count"] = selection["missing_count"]
+            return row
+
+        result = self._list_records(arguments, project_record)
+        if not read_view or result.get("status") not in {"ok", "partial"}:
+            return result
+        scope = {k: arguments[k] for k in (
+            "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields"
+        ) if k in arguments}
+        version = hashlib.sha256(json.dumps(
+            [scope, view, revisions, result], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
+        if version == arguments.get("if_task_version"):
+            if "tasks" in result:
+                result["tasks"] = []
+            for key in ("task", "related_records"):
+                result.pop(key, None)
+            result["not_modified"] = True
+        result["task_version"] = version
+        return result
+
+    def _list_records(self, arguments, project_record):
         results = arguments.get("view") == "results"
         if "task_ids" in arguments:
-            if not results or not arguments["task_ids"] or any(
+            if arguments.get("view", "summary") not in {"summary", "full", "results"} or not arguments["task_ids"] or any(
                 k in arguments for k in ("task_id", "record_ref", "limit", "cursor")
             ):
-                return self.blocked("task_ids_require_results_without_other_selectors")
+                return self.blocked("task_ids_require_read_view_without_other_selectors")
             selected = []
             missing = []
             records = selected_latest_tasks(arguments)
@@ -354,7 +409,7 @@ class _ProjectTaskActions:
                         (record.get("context") or {}).get("engine") != arguments["engine"]):
                     missing.append(task_id)
                 else:
-                    selected.append(recorded_result_card(record))
+                    selected.append(project_record(record))
             return {"status":"partial" if missing else "ok", "tasks":selected,
                     "total":len(selected), "missing_task_ids":missing, "history_is_authorization":False}
         if results and arguments.get("record_ref") and not arguments["record_ref"].startswith("chem-task://"):
@@ -394,10 +449,6 @@ class _ProjectTaskActions:
             project = str(Path(configured_authorization_context(arguments)["project_root"]).resolve())
             task_id, _ = parse_task_record_ref(arguments["record_ref"], project)
             arguments = {**arguments, "task_id": task_id}
-        def project_record(record):
-            if results:
-                return recorded_result_card(record)
-            return task_recovery_card(record) if arguments.get("view", "summary") == "summary" else record
         if arguments.get("task_id"):
             record = (
                 read_task_record(arguments["record_ref"], arguments)
@@ -441,9 +492,9 @@ class _ProjectTaskActions:
                 "status": "ok",
                 "task_id": record["task_id"],
                 "task_record_ref": task_record_ref(record, current=True),
-                "task": project_record(record),
+                "task": project_record(record, single=True),
                 **({"related_records": related_documents(arguments)}
-                   if arguments.get("view") == "full" else {}),
+                   if arguments.get("view") == "full" and "fields" not in arguments else {}),
                 "history_is_authorization": False,
             }
         context = configured_authorization_context(arguments)

@@ -5,6 +5,7 @@ from shutil import copyfile
 
 import pytest
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
 
 @pytest.fixture
@@ -96,6 +97,87 @@ def test_result_selection_uses_one_filtered_read(project, monkeypatch):
     assert result["missing_task_ids"] == ["x"]
     assert [r["task_id"] for r in result["tasks"]] == ["b", "a"]
     assert len(pages) == 1 and len(pages[0]) == 3
+
+
+@pytest.mark.parametrize("view", ["summary", "full", "results"])
+def test_task_cards_selected_fields_and_conditional_read(project, view):
+    server, args = project
+    analysis = dict(args, local_outputs={"a": "a", "b": "b"}, task_family="relax", execute=True)
+    assert server.chem_compute_project_analyze(analysis)["status"] == "ok"
+    tasks = server.build_tools("compute")["chem_compute_project_tasks"].handler
+    query = dict(project_root=args["project_root"], task_ids=["b", "missing", "a"], view=view)
+    page = tasks(query)
+    assert page["status"] == "partial" and page["missing_task_ids"] == ["missing"]
+    assert [row["task_id"] for row in page["tasks"]] == ["b", "a"]
+    if view == "summary":
+        assert "input_identity" not in page["tasks"][0]
+        assert page["tasks"][0]["next_action"] == "review"
+    fields = {"full": "context.engine", "results": "analysis_status", "summary": "stage"}
+    selection = dict(query, fields=[fields[view], "absent.field"])
+    selected = tasks(selection)
+    item = selected["tasks"][0]
+    assert item["missing_fields"] == ["absent.field"]
+    assert item["task_id"] == "b"
+    assert "operation_results" not in item
+    if view == "full":
+        assert item["context"] == {"engine": "vasp"}
+    else:
+        assert item[fields[view]] == page["tasks"][0][fields[view]]
+    repeated = tasks(dict(selection, if_task_version=selected["task_version"]))
+    assert repeated["not_modified"] and repeated["tasks"] == []
+    assert repeated["missing_task_ids"] == ["missing"]
+    changed = tasks(dict(query, if_task_version=selected["task_version"]))
+    assert changed["tasks"] == page["tasks"]
+
+
+def test_task_selection_is_read_only_and_keeps_receipt_identity(project):
+    server, args = project
+    tasks = server.build_tools("compute")["chem_compute_project_tasks"].handler
+    query = dict(project_root=args["project_root"], task_id="a")
+    assert server.chem_compute_project_analyze(dict(
+        args, task_id="a", vasp_output_dir=str(Path(args["project_root"]) / "a"),
+        task_family="relax", execute=True,
+    ))["status"] == "ok"
+    first = tasks(dict(query, view="full", fields=["context.engine"]))
+    assert "related_records" not in first
+    assert first["task"]["context"] == {"engine": "vasp"}
+    assert first["task_record_ref"].startswith("chem-task://")
+    assert tasks(dict(query, view="annotate", note="no", fields=["task_id"]))["status"] == "blocked"
+    assert tasks(dict(query, task_ids=["a"]))["status"] == "blocked"
+    assert tasks(dict(query, if_task_version=first["task_version"]))["task"]
+    again = dict(query, view="full", fields=["context.engine"], if_task_version=first["task_version"])
+    assert tasks(again)["not_modified"]
+    assert tasks(dict(query, view="annotate", note="new event"))["status"] == "recorded"
+    assert tasks(again)["task"]["task_id"] == "a"
+
+
+def test_task_columns_skill_stdio(project, monkeypatch):
+    server, args = project
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    analysis = dict(args, local_outputs={"a": "a", "b": "b"}, task_family="relax", execute=True)
+    assert server.chem_compute_project_analyze(analysis)["status"] == "ok"
+    name = "chem_compute_project_tasks"
+    query = skill_example("chem-real-compute-orchestration", name, case="task_columns")
+    query["project_root"] = args["project_root"]
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert servers["status"] == "ok"
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "chem-compute", "tool": name, "detail": "input",
+        }, 3)
+        assert "if_task_version" in catalog["tools"][0]["inputSchema"]["properties"]
+        result = call_mcp_tool(process, name, query, 4)
+        assert result["missing_task_ids"] == ["missing"]
+        assert [row["task_id"] for row in result["tasks"]] == ["b", "a"]
+        assert result["tasks"][0]["context"] == {"engine": "vasp"}
+        assert "operation_results" not in result["tasks"][0]
+        query["if_task_version"] = result["task_version"]
+        assert call_mcp_tool(process, name, query, 5)["not_modified"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
 
 
 def test_result_view_does_not_reread_or_accept_unverified_data(project):

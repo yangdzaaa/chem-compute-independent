@@ -41,6 +41,7 @@ MCP 接管的本机项目使用 `00_项目概览.md`、`01_资料`、`02_模型`
 
 项目整理复用 `chem_compute_project_tasks`：
 
+- 指定多个任务时传入 `task_ids`，默认按请求顺序给出简短进展，缺项单列在 `missing_task_ids`。单个 `task_id` 可取下一步调用。`view="results"` 查保存的分析，`view="full"` 配合 `fields=["context.remote_workdir"]` 可按需取原始字段。核对 `missing_fields`。重复查询传入上次 `task_version` 作为 `if_task_version`，仅 `not_modified=true` 时沿用旧页。记录未变化不表示远端作业没有进展。
 - `view="layout"` 只读盘点文件数量、字节数、超深目录和未归属材料。
 - `view="organize"` 默认预览。`layout_moves` 每项提供 `source`、`destination`、`reason`，
   `execute=true` 执行。路径可相对项目根目录；同名目标自动分配简短序号，不覆盖。

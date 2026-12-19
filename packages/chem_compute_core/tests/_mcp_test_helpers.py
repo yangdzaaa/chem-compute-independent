@@ -62,6 +62,13 @@ def router_stdio_parameters(project: Path, **overrides: str):
     return StdioServerParameters(command=sys.executable, args=args, env=env, cwd=project)
 
 
+def _skill_sources(skill_dir: Path):
+    yield skill_dir / "SKILL.md"
+    workflows = skill_dir / "references" / "workflows.md"
+    if workflows.is_file():
+        yield workflows
+
+
 def skill_example(
     skill: str,
     example: str,
@@ -73,11 +80,12 @@ def skill_example(
     if skills_root is None:
         binding = portable_test_binding()
         skills_root = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
-    path = skills_root / skill / "SKILL.md"
+    path = skills_root / skill
     marker = f"```json mcp={example}"
     if case is not None:
         marker += f" case={case}"
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = [line for source in _skill_sources(path)
+             for line in source.read_text(encoding="utf-8").splitlines()]
     assert lines.count(marker) == 1, f"{path} needs exactly one {marker} example"
     start = lines.index(marker) + 1
     arguments = json.loads("\n".join(lines[start:lines.index("```", start)]))
@@ -92,7 +100,8 @@ def skill_example_keys(skills_root: Path) -> list[tuple[str, str, str | None]]:
     pattern = re.compile(r"```json mcp=([a-zA-Z0-9_-]+)(?: case=([a-zA-Z0-9_-]+))?")
     markers = []
     for path in sorted(skills_root.glob("*/SKILL.md")):
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in (line for source in _skill_sources(path.parent)
+                     for line in source.read_text(encoding="utf-8").splitlines()):
             if line.startswith("```json mcp="):
                 match = pattern.fullmatch(line)
                 assert match is not None, f"{path}: malformed MCP example marker {line}"
