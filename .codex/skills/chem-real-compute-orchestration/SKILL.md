@@ -76,6 +76,20 @@ This skill applies before any real:
 
 ## 任务查询与按需读取
 
+先用 `chem_compute_list_servers` 确定域。Codex 下目录默认每页 16 项，沿 `next_call` 继续。已知名称就直接读输入定义，需要输出结构和示例再指定 `detail=full`。保留 `schema_version`，同一查询带 `if_schema_version` 后仅在 `not_modified=true` 且自己保有原定义时复用。已缓存的定义无需每步重复查。
+
+```json mcp=chem_compute_list_tools case=reuse_definition
+{"server":"vasp","tools":["vasp_kpoints_plan"]}
+```
+
+优先读取一次 `structuredContent`。遇到 `delivery.inline=false`，先看状态、缺项和 `row_previews`。其中 `omitted` 是本页未展示的行数，已展示的行也只含部分字段。需要原文时，按 `delivery.next_call` 调用 `chem_compute_call_tool`，用它的 `arguments.result_ref` 替换占位符。下面读取多工具发现结果中的首个工具名。域调用的路径通常从 `"result"` 开始。
+
+```json mcp=chem_compute_call_tool case=read_cached_field
+{"result_ref":"<result_ref_sha256>","result_path":["tools",0,"name"]}
+```
+
+小字段在 `result.value`。长字段按 `result.next_call` 续读并顺序拼接 `json_chunk`，再解码一次 JSON。引用只读，缓存过期或损坏时回查原任务记录，提交不确定先对账。不得为了取全文重复提交、重启或回收。用 `exec` 编排时只输出判断所需字段，图片通过图像接口展示，避免回传 base64 或整个嵌套对象。跨阶段只保留项目、任务 ID、最近观测时间和版本、异常及下一步。
+
 通过 `chem_compute_project_tasks` 查指定任务时传入有序的 `task_ids`。默认多项返回简短状态卡。单项 `task_id` 提供后续调用，`view=results` 读取已记录的分析结果。需要原始设置时，直接选择 `view=full` 中的路径。根据 `missing_task_ids` 和每行的 `missing_fields` 只补查缺项。未采集的数值保持未知。以下示例读取已保存的任务上下文，无需拉取整份提交记录。
 
 ```json mcp=chem_compute_project_tasks case=task_columns

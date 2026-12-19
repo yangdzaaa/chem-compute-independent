@@ -6,6 +6,7 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 from _mcp_test_helpers import (
     call_mcp_tool,
     initialize_mcp,
+    mcp_request,
     skill_example,
     start_mcp_server,
     write_minimal_vasp_input_set,
@@ -42,6 +43,187 @@ def test_skill_gamma_mesh_through_stdio(tmp_path):
         verified = call_mcp_tool(process, "chem_compute_call_tool", request, 6)
         assert verified["result_status"] == "ok"
         assert verified["result"]["input_settings"]["kpoints"] == expected
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_bounded_reply_keeps_structure_and_removes_duplicate_text(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    payload = {"status": "ok", "tasks": [{"task_id": str(i)} for i in range(400)]}
+    raw = results.mcp_success_call_result(payload)
+    result = delivery.bounded_reply(raw)
+    assert result.structuredContent == payload
+    assert len(result.content[0].text) < 600
+    assert json.loads(result.content[0].text)["full_result"] == "structuredContent"
+    assert len(result.model_dump_json().encode()) < len(raw.model_dump_json().encode()) * 0.6
+
+
+def test_overflow_preserves_uncertainty_and_recovers_by_path(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    payload = {"status": "partial", "task_id": "a", "job_id": "42",
+               "submission_uncertain": True, "retry_permitted": False,
+               "blockers": ["receipt_missing"], "logs": ["中文 🧪" * 15000],
+               "values": [{"force": None, "unit": "eV/Å"}]}
+    raw = results.mcp_success_call_result(payload)
+    result = delivery.bounded_reply(raw)
+    assert len(result.model_dump_json().encode()) <= delivery.WIRE_LIMIT
+    preview = result.structuredContent
+    assert preview["submission_uncertain"] and not preview["retry_permitted"]
+    assert preview["blockers"] == payload["blockers"]
+    request = preview["delivery"]["next_call"]["arguments"]
+    value = delivery.read_result(dict(request, result_path=["values", 0]))
+    assert value["value"] == payload["values"][0]
+    bad = delivery.read_result(dict(request, result_path=["values", 3]))
+    assert bad["status"] == "blocked"
+    chunks = []
+    while request:
+        page = delivery.read_result(request)
+        chunks.append(page["json_chunk"])
+        request = page.get("next_call", {}).get("arguments")
+    assert json.loads("".join(chunks)) == raw.structuredContent
+
+
+def test_monitor_delivery_preserves_identity_uncertainty_and_queue_scope(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    row = {
+        "job_id": "1", "task_id": "x", "scheduler_state": "RUNNING",
+        "progress": {"ionic_steps": 358, "max_force_ev_per_ang": 0.044315,
+                     "force_source": "outcar_optimizer_summary", "force_trend": {"label": "flat"}},
+        "numerical_evidence": {"active_max_force_ev_per_ang": None, "force_threshold_ev_per_ang": None,
+                               "electronic_status": "unknown", "newer_force_block_incomplete": True},
+        "monitor_health": {"status": "stale"}, "raw": "z" * 1024,
+    }
+    payload = {"status": "partial", "jobs": [dict(row, job_id=str(i)) for i in range(80)],
+               "total": 102, "next_offset": 80, "issues": ["incomplete"], "page_token": "q"}
+    result = delivery.bounded_reply(results.mcp_success_call_result(payload))
+    assert len(result.model_dump_json().encode()) <= delivery.WIRE_LIMIT
+    data = result.structuredContent
+    assert "jobs" not in data and data["next_offset"] == 80
+    preview = data["row_previews"]["jobs"]
+    assert preview["omitted"] + len(preview["rows"]) == 80 and preview["omitted"] > 0
+    assert data["issues"] == ["incomplete"] and data["total"] == 102
+    first = preview["rows"][0]
+    assert first["job_id"] == "0" and first["monitor_health"] == row["monitor_health"]
+    assert first["numerical_evidence"] == row["numerical_evidence"]
+    assert first["progress"] == row["progress"]
+    snapshot = {
+        "status": "partial", "deadline_exceeded": True, "queue": {"completeness": "partial"},
+        "jobs": {"lookup_by_job": {"22": {"JobId": "22", "JobState": "NODE_FAIL"}}},
+        "progress": [{"workdir": "/run/a", "path_status": "observed", "resolved_workdir": "/run/a",
+                      "latest_outcar_iteration": "Iteration 74(   7)", "outcar_tail": "-" * 6000}],
+    }
+    raw = results.mcp_success_call_result({"canonical_tool": "remote_vasp_monitor_snapshot",
+                                            "status": "ok", "result": snapshot})
+    short = delivery.bounded_reply(raw).structuredContent["result"]
+    assert short["deadline_exceeded"] and short["queue_completeness"] == "partial"
+    assert short["row_previews"]["lookup_by_job"]["rows"][0]["JobState"] == "NODE_FAIL"
+    progress = short["row_previews"]["progress"]["rows"][0]
+    assert progress["workdir"] == "/run/a" and progress["progress"]["outcar_ionic_step"] == 74
+    assert "job_id" not in progress
+    assert raw.structuredContent["result"] == snapshot
+
+
+def test_task_receipt_preview_keeps_the_next_action_and_does_not_mask_uncertainty(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    for action in ("prepare", "collect", "recover", "submit"):
+        raw = results.mcp_success_call_result({
+            "contract_version": "chem.mcp.project-facade.v1", "action": action, "status": "partial",
+            "task_card": {"task_id": "sample", "stage": action, "next_action": "reconcile"},
+            "submission_uncertain": True, "retry_permitted": False, "task_id": "sample",
+            "task_record_ref": {"task_id": "sample"}, "details": {"tail": "z" * 8200},
+        })
+        data = delivery.bounded_reply(raw).structuredContent
+        assert data["next_action"] == "reconcile" and data["retry_permitted"] is False
+        assert data["submission_uncertain"] and data["task_record_ref"] == {"task_id": "sample"}
+        assert "details" not in data and data["delivery"]["retrievable"]
+        assert delivery.bounded_reply(raw, full_receipt=True).structuredContent == raw.structuredContent
+
+
+def test_delivery_bound_extreme_fields_and_cache_boundaries(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    raw = results.mcp_success_call_result({"status": "x" * 30000, "logs": "🧪" * 5000})
+    reply = delivery.bounded_reply(raw)
+    assert len(reply.model_dump_json().encode()) <= delivery.WIRE_LIMIT
+    args = reply.structuredContent["delivery"]["next_call"]["arguments"]
+    bad = delivery.read_result(dict(args, result_path=["🧪" * 95] * 24))
+    assert bad["blockers"] == ["invalid_result_selection"]
+    for mode in ("different", ""):
+        monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / mode))
+        assert delivery.read_result(args)["status"] == ("ok" if not mode else "blocked")
+    monkeypatch.setattr(delivery, "_MAX_DOCUMENT", 300)
+    unavailable = delivery.bounded_reply(raw).structuredContent["delivery"]
+    assert unavailable["storage"] == "document_too_large"
+    assert unavailable["retrievable"] is False and "next_call" not in unavailable
+
+
+def test_codex_budget_and_cache_read_through_two_stdio_sessions(tmp_path):
+    options = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
+    query = {"server": "chem-compute", "detail": "input", "tools": [
+        "chem_compute_project_" + action for action in ("status", "tasks", "prepare", "submit", "adopt")
+    ]}
+
+    def invoke(name, args):
+        raw = mcp_request(process, {"jsonrpc": "2.0", "method": "tools/call", "id": 4,
+                                    "params": {"name": name, "arguments": args}})
+        reply = raw["result"]
+        assert len(json.dumps(reply, separators=(",", ":"), ensure_ascii=False).encode()) <= 24576
+        return reply
+
+    process = start_mcp_server("compute", env_overrides=options)
+    try:
+        initialize_mcp(process, client_name="codex-mcp-client")
+        catalog = mcp_request(process, {"jsonrpc": "2.0", "method": "tools/list", "id": 2})
+        schemas = {row["name"]: row for row in catalog["result"]["tools"]}
+        assert invoke("chem_compute_list_servers", {"compact": True})["structuredContent"]["status"] == "ok"
+        listing = "chem_compute_list_tools"
+        first = invoke(listing, {"server": "vasp"})["structuredContent"]
+        assert len(first["tools"]) == 16 and first["detail"] == "index"
+        second = invoke(listing, first["next_call"]["arguments"])["structuredContent"]
+        assert second["offset"] == 16 and first["catalog_version"] == second["catalog_version"]
+        selected = skill_example("chem-real-compute-orchestration", listing, case="reuse_definition")
+        loaded = invoke(listing, selected)["structuredContent"]
+        assert loaded["detail"] == "input" and "inputSchema" in loaded["tools"][0]
+        retained = invoke(listing, dict(selected, if_schema_version=loaded["schema_version"]))
+        assert retained["structuredContent"]["not_modified"]
+        assert invoke(listing, dict(selected, detail="full"))["structuredContent"]["detail"] == "full"
+        wire = invoke(listing, query)
+        preview = wire["structuredContent"]
+        validate(preview, schemas[listing]["outputSchema"])
+        assert preview["tool_count"] == 5
+        assert [r["name"] for r in preview["row_previews"]["tools"]["rows"]] == query["tools"]
+        follow = preview["delivery"]["next_call"]
+        assert preview["delivery"]["storage"] == "local_cache"
+        same = invoke(listing, dict(query, if_schema_version=preview["schema_version"]))
+        assert same["structuredContent"]["not_modified"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+    process = start_mcp_server("compute", env_overrides=options)
+    try:
+        initialize_mcp(process, client_name="codex")
+        args = skill_example("chem-real-compute-orchestration", follow["tool"], case="read_cached_field")
+        args.update(follow["arguments"], execution_mode="assist")
+        validate(args, schemas[follow["tool"]]["inputSchema"])
+        loaded = invoke(follow["tool"], args)["structuredContent"]
+        validate(loaded, schemas[follow["tool"]]["outputSchema"])
+        assert loaded["result"]["value"] == query["tools"][0]
+        invalid = invoke(follow["tool"], dict(args, server="vasp", tool="vasp_kpoints_plan"))
+        assert invalid["isError"]
+        path = tmp_path / "mcp-replies" / (args["result_ref"] + ".json.gz")
+        path.write_bytes(b"invalid")
+        blocked = invoke(follow["tool"], args)["structuredContent"]
+        assert blocked["result"]["status"] == "blocked"
     finally:
         process.terminate()
         process.wait(timeout=10)

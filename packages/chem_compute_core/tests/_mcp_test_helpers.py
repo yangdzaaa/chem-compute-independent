@@ -265,7 +265,7 @@ def mcp_notification(process: subprocess.Popen[bytes], notification: dict[str, A
     process.stdin.flush()
 
 
-def initialize_mcp(process: subprocess.Popen[bytes]) -> dict[str, Any]:
+def initialize_mcp(process: subprocess.Popen[bytes], *, client_name="chem-compute-test") -> dict[str, Any]:
     response = mcp_request(
         process,
         {
@@ -275,7 +275,7 @@ def initialize_mcp(process: subprocess.Popen[bytes]) -> dict[str, Any]:
             "params": {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "chem-compute-test", "version": "0.1.0"},
+                "clientInfo": {"name": client_name, "version": "0.1.0"},
             },
         },
     )

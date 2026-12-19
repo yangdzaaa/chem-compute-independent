@@ -183,7 +183,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="chem_compute_list_servers",
-            description="List Chem Compute routes. Use compact=true to share identical metadata.",
+            description="List Chem Compute routes. compact=true shares common metadata (Codex default).",
             input_schema=object_schema({"compact": {"type": "boolean"}}),
             handler=_handlers['chem_compute_list_servers'],
         ),
@@ -209,7 +209,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Use server with optional query or stage to find tools. Use selections for exact "
                 "input schemas across servers in one call. Project tools use server=chem-compute. "
-                "Reuse schemas during the workflow."
+                "Codex defaults to pages of 16 or named input schemas. Reuse via if_schema_version."
             ),
             input_schema=object_schema(
                 {
@@ -226,10 +226,10 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "catalog_version": {"type": "string", "pattern": "^[a-f0-9]{64}$",
                                         "description": "Pin ordered search membership across pages."},
                     "text_mode": {
-                        "type": "string", "enum": ["full", "summary"], "default": "full",
+                        "type": "string", "enum": ["full", "summary"],
                         "description": (
-                            "Use summary only with clients that read structuredContent. The complete result stays "
-                            "there and the text block reports status and how to retrieve the full text."
+                            "Use summary for structured clients. Codex avoids duplicated text by default. "
+                            "For large Codex results, use delivery.next_call to read exact fields."
                         ),
                     },
                     "query": {
@@ -246,12 +246,12 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "tool": {
                         "type": "string",
-                        "description": "One canonical tool name. Defaults to full.",
+                        "description": "One canonical tool name. Set detail=full for examples and outputs.",
                     },
                     "tools": {
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Ordered tool names on one server. Defaults to full schemas. Omit tool.",
+                        "description": "Ordered tool names on one server. Omit tool.",
                     },
                     "allow_partial": {
                         "type": "boolean", "default": False,
@@ -309,7 +309,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_call_tool",
             description=(
-                "Call a domain tool or a batch of explicitly supported local reads. "
+                "Read a large cached response with result_ref only, or call a domain tool or batch of local reads. "
                 "The target tool keeps its original side-effect and authorization behavior. "
                 "This router is for domain-server tools. For project tools, call the exposed "
                 "chem_compute_project_* tool directly; for dedicated remote-cluster operations, "
@@ -330,6 +330,14 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "server": {"type": "string"},
                     "tool": {"type": "string"},
                     "arguments": {"type": "object"},
+                    "result_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                   "description": "Read delivery.next_call without repeating the original operation."},
+                    "result_path": {"type": "array", "maxItems": 24,
+                                    "items": {"oneOf": [{"type": "string", "maxLength": 96},
+                                                        {"type": "integer", "minimum": 0}]},
+                                    "description": "Exact keys and zero-based array indices, e.g. [\"jobs\",0,\"progress\"]."},
+                    "result_offset": {"type": "integer", "minimum": 0,
+                                      "description": "Continue the same JSON value using next_call."},
                     "fields": {
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
@@ -338,8 +346,8 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "max_workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1,
                                     "description": "Concurrent local batch reads. Results stay in request order."},
                     "text_mode": {
-                        "type": "string", "enum": ["full", "summary"], "default": "full",
-                        "description": "Use summary with structuredContent clients for eligible local reads. Mixed batches retain full text for failed items.",
+                        "type": "string", "enum": ["full", "summary"],
+                        "description": "Use summary for structured clients. Codex enforces a response budget even for full text.",
                     },
                     "result_versions": {
                         "type": "boolean", "default": False,
@@ -425,7 +433,12 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                 },
             ) | {"oneOf": [
                 {
+                    "required": ["result_ref"],
+                    "propertyNames": {"enum": ["result_ref", "result_path", "result_offset", "execution_mode"]},
+                },
+                {
                     "required": ["server", "tool"],
+                    "not": {"anyOf": [{"required": [key]} for key in ("result_ref", "result_path", "result_offset")]},
                     "properties": {"batch": {"items": {
                         "not": {"anyOf": [{"required": ["server"]}, {"required": ["tool"]}]},
                     }}},
@@ -434,7 +447,8 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "required": ["batch"],
                     "not": {"anyOf": [
                         {"required": [key]} for key in (
-                            "server", "tool", "arguments", "execution_binding", "decision_context"
+                            "server", "tool", "arguments", "execution_binding", "decision_context",
+                            "result_ref", "result_path", "result_offset"
                         )
                     ]},
                     "properties": {"batch": {"items": {"required": ["server", "tool"]}}},

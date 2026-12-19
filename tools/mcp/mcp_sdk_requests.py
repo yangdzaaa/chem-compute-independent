@@ -72,6 +72,7 @@ def _local_read_requests(
         or payload.get("execution_mode") not in {"assist", "reproducible"}
         or execution_binding is not None
         or "decision_context" in arguments
+        or "result_ref" in arguments
         or payload.get("call_status") != "ok"
     ):
         return None

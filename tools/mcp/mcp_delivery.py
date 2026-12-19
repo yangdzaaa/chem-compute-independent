@@ -1,0 +1,318 @@
+"""Bound agent-visible MCP results after execution. References are read-only, never replay tokens."""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+import zlib
+from collections import OrderedDict
+from contextlib import suppress
+from pathlib import Path
+from threading import Lock
+
+import mcp.types as types
+
+# The host truncated ~40 kB text outputs in long monitoring sessions. Leave space
+# for SDK envelopes, JSON escaping and combining a couple of short observations.
+WIRE_LIMIT = 24 * 1024
+_MAX_DOCUMENT = 64 * 1024 * 1024
+_MAX_DISK = 128 * 1024 * 1024
+_MAX_CHARS = 3072
+_MEMORY: OrderedDict[str, bytes] = OrderedDict()
+_LOCK = Lock()
+_REF = re.compile(r"[0-9a-f]{64}")
+_READ = "chem_compute_call_tool"
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _key(data: bytes) -> str:
+    from mcp_discovery import _schema_scope
+
+    digest = hashlib.sha256(_schema_scope().encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def _directory() -> Path | None:
+    root = Path(os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT") or ".")
+    if not root.is_absolute() or os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        return None
+    directory = root / "mcp-replies"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return None
+    return directory
+
+
+def _prune(directory: Path, current: str) -> None:
+    entries = []
+    used = 0
+    for path in directory.glob("*.json.gz"):
+        if not _REF.fullmatch(path.name[:-8]):
+            continue
+        with suppress(OSError):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                used += info.st_size
+                if path.name != current:
+                    entries.append((info.st_mtime_ns, path, info.st_size))
+    count = len(entries) + 1
+    for _, path, size in sorted(entries):
+        if count <= 256 and used <= _MAX_DISK:
+            break
+        with suppress(OSError):
+            path.unlink()
+            count -= 1
+            used -= size
+
+
+def _save(body: bytes) -> tuple[str | None, str]:
+    if len(body) > _MAX_DOCUMENT:
+        return None, "document_too_large"
+    key = _key(body)
+    compressed = gzip.compress(body, compresslevel=1, mtime=0)
+    with suppress(OSError):
+        directory = _directory()
+        if directory:
+            target = directory / (key + ".json.gz")
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
+                temp = Path(stream.name)
+                try:
+                    stream.write(compressed)
+                    stream.close()
+                    temp.replace(target)
+                finally:
+                    temp.unlink(missing_ok=True)
+            with suppress(OSError):
+                _prune(directory, target.name)
+            return key, "local_cache"
+    with _LOCK:
+        _MEMORY[key] = compressed
+        _MEMORY.move_to_end(key)
+        while len(_MEMORY) > 32 or (len(_MEMORY) > 1 and sum(map(len, _MEMORY.values())) > 16 << 20):
+            _MEMORY.popitem(last=False)
+    return key, "process_only"
+
+
+def _load(key: str) -> bytes:
+    if not isinstance(key, str) or not _REF.fullmatch(key):
+        raise ValueError("result_ref_invalid")
+    with _LOCK:
+        compressed = _MEMORY.get(key)
+    if compressed is None:
+        from mcp_read_cache import _open_owned
+
+        directory = _directory()
+        if not directory:
+            raise FileNotFoundError
+        with (
+            os.fdopen(_open_owned(directory / (key + ".json.gz"), os.O_RDONLY), "rb") as stream,
+            gzip.GzipFile(fileobj=stream) as zipped,
+        ):
+            data = zipped.read(_MAX_DOCUMENT + 1)
+    else:
+        data = gzip.decompress(compressed)
+    if len(data) > _MAX_DOCUMENT or _key(data) != key:
+        raise ValueError("result_ref_integrity_failed")
+    return data
+
+
+def read_result(arguments: dict) -> dict:
+    """Select one path or return consecutive JSON text chunks, in Unicode code points."""
+    try:
+        key = arguments["result_ref"]
+        path = arguments.get("result_path", [])
+        offset = arguments.get("result_offset", 0)
+        if (type(offset) is not int or offset < 0 or not isinstance(path, list)
+                or len(path) > 24 or len(_json(path).encode()) > 1024):
+            raise ValueError("invalid_result_selection")
+        body = _load(key)
+        document = json.loads(body)
+        value = document
+        for part in path:
+            if not (
+                (isinstance(part, str) and isinstance(value, dict) and part in value)
+                or (type(part) is int and isinstance(value, list) and 0 <= part < len(value))
+            ):
+                raise ValueError("result_path_missing")
+            value = value[part]
+        raw = _json(value) if path else body.decode()
+        if offset >= len(raw):
+            raise ValueError("result_offset_out_of_range")
+        status = document.get("status")
+        result = dict(status="ok", result_ref=key, result_path=path, can_promote_to_success=False)
+        if isinstance(status, str) and len(status) <= 128:
+            result["source_status"] = status
+        encoded = raw.encode() if path else body
+        if not offset and len(encoded) <= 8192:
+            return dict(result, value=value)
+        chunk = raw[offset:offset + _MAX_CHARS]
+        result.update(json_chunk=chunk, result_offset=offset, total_chars=len(raw),
+                      value_sha256=hashlib.sha256(encoded).hexdigest())
+        if offset + len(chunk) < len(raw):
+            result["next_call"] = dict(tool=_READ, arguments=dict(
+                result_ref=key, result_path=path, result_offset=offset + len(chunk)))
+        return result
+    except ValueError as exc:
+        return dict(status="blocked", blockers=[str(exc)[:100]])
+    except (OSError, EOFError, KeyError, zlib.error):
+        return dict(status="blocked", blockers=["result_ref_unavailable"])
+
+
+_CRITICAL = (
+    "contract_version", "status", "call_status", "result_status", "handler_executed", "server",
+    "canonical_tool", "action", "task_id", "engine", "job_id", "job_ids", "run_id", "task_record_ref",
+    "submission_uncertain", "submission_attempted", "execution_performed", "scheduler_request_sent",
+    "scheduler_accepted", "retry_permitted", "recording_error", "blockers", "error", "warnings",
+    "scientific_warnings", "scientific_qualification_passed", "observed_at", "source", "units", "unit",
+    "next_action", "next_step", "next_call", "counts", "changes", "changes_unavailable", "page_token",
+    "next_page_cursor", "next_cursor", "next_offset", "task_version", "tool_count", "schema_version", "not_modified",
+    "total", "selected_count", "stage_response", "job_summary", "failed_ids", "unsuccessful_ids",
+    "missing_task_ids", "has_more", "previous_token", "issues", "pending_recheck_count", "resume_token",
+    "next_observation", "anomaly_jobs", "progress_unavailable", "anomaly_reason_counts", "freshness",
+    "deadline_exceeded", "warning_classes", "fatal_markers", "terminal_state", "freshness_status",
+    "limitations", "can_unlock_dependencies", "detail", "available_tool_count", "empty_reason",
+    "execution_mode", "execution_allowed", "submission_performed", "submission_reused", "persistence_status",
+    "files_written", "input_hash", "event_id", "calculation_id", "monitor_id", "selection",
+    "quality_status", "parent_task_id", "new_task_id",
+    "can_submit", "check_passed", "submission_state", "recovery_action", "recovery_status",
+    "catalog_version", "match_count", "offset", "unavailable_servers", "catalog_changed",
+)
+
+_ROW = (
+    "id", "name", "server", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
+    "JobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",
+    "scheduler_terminal_confirmed", "status", "result_status", "previous_status", "binding_change",
+    "updated", "reason", "elapsed", "stage", "next_action", "next_step", "anomalies", "monitor_health",
+    "warnings", "errors", "blockers", "path_status", "timed_out", "progress_status", "scientific_status",
+    "evidence_status", "result_version", "result_reused", "submission_state", "missing_fields",
+)
+_PROGRESS = (
+    "ionic_steps", "ionic_steps_source", "electronic_steps", "last_scf_solver", "scf_cap_reached",
+    "outcar_ionic_step", "outcar_electronic_step", "energy_ev", "energy_source", "max_force_ev_per_ang",
+    "force_source", "force_trend", "recent_max_forces_ev_per_ang", "walltime_risk", "checkpoint_present",
+    "step", "time_ps", "temperature_k", "percent",
+)
+_EVIDENCE = (
+    "active_max_force_ev_per_ang", "force_threshold_ev_per_ang", "force_to_threshold_ratio",
+    "force_criterion_status", "force_source", "threshold_source", "newer_force_block_incomplete",
+    "electronic_status", "observed_at", "missing",
+)
+
+
+def _pick(data: dict, keys: tuple, limit: int) -> dict:
+    return {k: data[k] for k in keys if k in data and len(_json(data[k]).encode()) <= limit}
+
+
+def _row(row: dict, *, snapshot: bool) -> dict:
+    result = _pick(row, _ROW, 384)
+    progress = row.get("progress")
+    if snapshot and row.get("path_status") == "observed" and row.get("workdir") == row.get("resolved_workdir"):
+        # Raw snapshot rows are per-directory observations. Do not attribute them to
+        # an allocation by position, or treat an optimizer maximum as an active force.
+        from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
+
+        with suppress(TypeError, ValueError, OverflowError):
+            progress = bounded_progress_trends(row)
+    if isinstance(progress, dict):
+        result["progress"] = _pick(progress, _PROGRESS, 384)
+    if isinstance(row.get("numerical_evidence"), dict):
+        result["numerical_evidence"] = _pick(row["numerical_evidence"], _EVIDENCE, 512)
+    return result
+
+
+def _preview(data: dict, *, snapshot=False) -> dict:
+    preview = _pick(data, _CRITICAL, 1536)
+    if isinstance(card := data.get("task_card"), dict):
+        for k, v in _pick(card, ("stage", "next_action", "submission_state", "check_stale",
+                                 "history_is_authorization"), 128).items():
+            preview.setdefault(k, v)
+    groups = {k: data[k] for k in ("jobs", "progress", "tools", "tasks", "items")
+              if isinstance(data.get(k), list)}
+    if snapshot:
+        if isinstance(data.get("queue"), dict):
+            preview["queue_completeness"] = data["queue"].get("completeness")
+        jobs = data.get("jobs")
+        if isinstance(jobs, dict):
+            preview.update(_pick(jobs, ("requested_job_ids", "errors_by_job"), 512))
+            if isinstance(jobs.get("lookup_by_job"), dict):
+                groups["lookup_by_job"] = jobs["lookup_by_job"]
+    for name, rows in groups.items():
+        budget = 9600 // len(groups)
+        shown = []
+        for row in (rows.values() if isinstance(rows, dict) else rows):
+            if not isinstance(row, dict) or len(shown) == 40:
+                break
+            item = _row(row, snapshot=snapshot and name == "progress")
+            budget -= len(_json(item).encode()) + 1
+            if not item or budget < 0:
+                break
+            shown.append(item)
+        preview.setdefault("row_previews", {})[name] = dict(rows=shown, omitted=len(rows) - len(shown))
+    return preview
+
+
+def _short_reply(message: dict, data: dict, error: bool) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=_json(message))],
+        structuredContent=data, isError=error,
+    )
+
+
+def bounded_reply(reply: types.CallToolResult, *, full_text=False, full_receipt=False) -> types.CallToolResult:
+    """Use a single large structured copy. Never mutate a cached domain result."""
+    data = reply.structuredContent
+    if not isinstance(data, dict):
+        return reply
+    body = _json(data).encode()
+    text = getattr(reply.content[0], "text", "") if reply.content else ""
+    if len(body) > 1024 and not full_text and len(text.encode()) >= len(body):
+        summary = _pick(data, ("status", "result_status", "action", "task_id", "job_id"), 128)
+        summary["full_result"] = "structuredContent"
+        reply = reply.model_copy(update={"content": [
+            types.TextContent(type="text", text=_json(summary)), *reply.content[1:],
+        ]})
+    snapshot = data.get("canonical_tool") == "remote_vasp_monitor_snapshot"
+    task_receipt = (
+        data.get("contract_version") == "chem.mcp.project-facade.v1"
+        and data.get("action") in ("prepare", "collect", "recover", "submit")
+        and data.get("task_record_ref")
+    )
+    summarize = not (full_text or full_receipt) and (
+        (snapshot and len(body) > 4096) or (task_receipt and len(body) > 6144)
+    )
+    if not summarize and len(body) <= WIRE_LIMIT and (
+        len(reply.model_dump_json(by_alias=True, exclude_none=True).encode()) <= WIRE_LIMIT
+    ):
+        return reply
+    rich = [part.model_dump(mode="json", by_alias=True) for part in reply.content[1:]]
+    if rich:
+        body = _json({**data, "__mcp_content__": rich}).encode()
+    key, storage = _save(body)
+    delivery = dict(inline=False, storage=storage, bytes=len(body), sha256=hashlib.sha256(body).hexdigest(),
+                    retrievable=bool(key))
+    if key:
+        delivery["next_call"] = dict(tool=_READ, arguments=dict(result_ref=key))
+    else:
+        delivery["warning"] = "Full result unavailable. Reconcile side effects before retrying."
+    preview = _preview(data)
+    if isinstance(data.get("result"), dict):
+        preview["result"] = _preview(data["result"], snapshot=snapshot)
+    preview.update(delivery=delivery, can_promote_to_success=False)
+    message = dict(**_pick(data, ("status", "result_status"), 128), delivery=delivery)
+    compact = _short_reply(message, preview, reply.isError)
+    if len(compact.model_dump_json(by_alias=True).encode()) > WIRE_LIMIT:
+        essential = _pick(data, _CRITICAL, 64)
+        if isinstance(data.get("result"), dict):
+            essential["result"] = _pick(data["result"], _CRITICAL, 64)
+        essential.update(delivery=delivery, can_promote_to_success=False)
+        compact = _short_reply(message, essential, reply.isError)
+    return compact

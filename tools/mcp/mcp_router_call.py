@@ -210,7 +210,16 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
 
 def chem_compute_call_tool(arguments: JsonDict) -> JsonDict:
     started = monotonic()
-    if "batch" in arguments:
+    if "result_ref" in arguments:
+        from mcp_delivery import read_result
+
+        result = read_result(arguments)
+        response = mcp_invocation_envelope({
+            "call_status": "ok", "result_status": result["status"], "payload": result,
+            "requested_tool": "chem_compute_call_tool", "canonical_tool": "chem_compute_call_tool",
+            "compatibility_alias_used": False, "handler_executed": True, "error": None,
+        }, server="compute", requested_server="compute")
+    elif "batch" in arguments:
         response = _local_batch(arguments)
     else:
         response = _dispatch_domain_call(arguments)

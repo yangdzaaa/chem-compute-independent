@@ -10,6 +10,16 @@ Codex 注册一个 `chem-compute` 入口。安装与更新见[安装说明](../.
 
 ## 检查工具说明
 
+### Codex 回包预算与只读引用
+
+目录查询默认返回 16 项和下一页调用。按名称查工具默认返回输入定义，`detail=full` 可展开说明。重复读取前保留 `schema_version` 和实际定义，条件查询使用 `if_schema_version`。已记录的准备、提交、回收和恢复回执超过 6 KiB 时优先显示任务状态和后续操作。适用时可传 `receipt_detail=full` 展开至总预算。
+
+统一入口按 MCP 握手的客户端名识别 Codex。每个 `tools/call` 的 SDK 结果按紧凑 UTF-8 JSON 限制为 24 KiB，不计 JSON-RPC 外层和宿主追加的内容。超过 1 KiB 的重复文本默认缩为指向 `structuredContent` 的摘要。VASP 远端监控原始快照超过 4 KiB 时优先显示进度与队列范围。原始监控数据、任务记录、域内计算和数值判据保持原样。需要文本的其他客户端默认沿用完整响应。可通过服务端 `CHEM_COMPUTE_RESPONSE_MODE` 选择 `auto`、`bounded` 或 `full`。请求中的 `text_mode=full` 仍受 bounded 总预算约束。
+
+出现 `delivery.inline=false` 时，按 `delivery.next_call` 读取对应版本，绝不重做写操作。可加 `result_path` 选键和零起始数组下标，例如 `["result","progress",0]`。长值连续拼接 `result.json_chunk`，偏移按 Unicode 码点，由 `result.next_call` 提供。用 `value_sha256` 校验所选值的 UTF-8 JSON，整份结果用 `delivery.sha256`。引用和内容摘要用途不同。
+
+大结果在当前用户及配置作用域下保存至 `CHEM_COMPUTE_EVIDENCE_ROOT/mcp-replies`，仅限私有目录和文件，按写入时间保留至多 256 份、共 128 MiB 压缩数据。无安全目录时仅进程内短暂保留。原文超过 64 MiB 时 `retrievable=false`，应查原始证据或缩小只读查询。引用失效只说明无法取回该快照。
+
 `python tools/mcp/generate_runbook_contract_refs.py` 从源码重新生成 [VASP 和 Gaussian 工具参考](../../docs/mcp/VASP_GAUSSIAN_TOOL_CONTRACTS.md)。该文件只覆盖这两个域。核对活动安装副本时使用会话返回的 schema。
 
 ## 计算项目的统一目录
