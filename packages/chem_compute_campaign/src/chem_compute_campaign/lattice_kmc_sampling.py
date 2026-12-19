@@ -80,9 +80,26 @@ def _series_error(values):
 def _combine_block_errors(series):
     errors, lags = zip(*(_series_error(row) for row in series), strict=True)
     available = [lag for lag in lags if lag is not None]
+    effective_blocks = 0.0
+    for row, lag in zip(series, lags, strict=True):
+        count = len(row)
+        if not count:
+            continue
+        if lag is None:
+            effective_blocks += count
+            continue
+        # The lag-1 adjustment is a diagnostic for the reported block series.
+        # It does not alter the standard error above, which is combined across
+        # independent replicas and remains the established receipt quantity.
+        effective_blocks += max(1.0, min(float(count), count * (1 - lag) / (1 + lag)))
     return {
         "batch_mean_standard_error": math.hypot(*(error / len(errors) for error in errors)),
         "max_abs_lag1": max(map(abs, available), default=None),
+        "block_count": sum(len(row) for row in series),
+        "effective_block_count": effective_blocks,
+        "effective_block_fraction": (
+            effective_blocks / sum(len(row) for row in series) if any(series) else None
+        ),
     }
 
 

@@ -10,7 +10,11 @@ from chem_compute_campaign.lattice_kmc import _prepare, lattice_kmc_schema, run_
 from chem_compute_campaign.lattice_kmc_backends import input_receipt, probe_backends
 from chem_compute_campaign.lattice_kmc_model import Model, compile_model, digest
 from chem_compute_campaign.lattice_kmc_products import _fractions, paired_ratio_evidence
-from chem_compute_campaign.lattice_kmc_sampling import ReviewTolerance, compare_windows
+from chem_compute_campaign.lattice_kmc_sampling import (
+    ReviewTolerance,
+    _combine_block_errors,
+    compare_windows,
+)
 from chem_compute_campaign.open_kinetics import open_transient
 from scipy.constants import Boltzmann, elementary_charge
 from scipy.linalg import expm
@@ -89,6 +93,19 @@ def test_backend_probe_and_input_receipt_are_local_and_serializable():
         {k: v for k, v in receipt.items() if k != "receipt_sha256"}
     )
     json.dumps(receipt, allow_nan=False)
+
+
+def test_block_error_receipt_reports_effective_blocks_for_lagged_series():
+    independent = _combine_block_errors([[1.0, 2.0, 3.0, 4.0], [2.0, 3.0, 4.0, 5.0]])
+    assert independent["block_count"] == 8
+    assert 0 < independent["effective_block_count"] <= 8
+    assert 0 < independent["effective_block_fraction"] <= 1
+
+    lagged = _combine_block_errors([[1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0]])
+    assert lagged["block_count"] == 8
+    assert lagged["max_abs_lag1"] == pytest.approx(0.25)
+    assert lagged["effective_block_count"] == pytest.approx(6.4)
+    assert 0 < lagged["effective_block_fraction"] < 1
 
 
 def test_backend_probe_is_exposed_in_schema_and_run_receipt():
