@@ -75,7 +75,7 @@
 - Python 环境用 `~/Python/environments/main-py312`，不新建重复环境；`compat-py312`、`mace-py312` 用于依赖冲突的场景。
 - 开发仓库已迁到本机内置盘 `/Users/yangz/Chem_Compute/chem_compute_codex_workspace`，后续开发和验证使用此目录。SSD 上的旧副本仅保留备份，不再用于开发。pypi.org 不通时用 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`。
 - 测试：`CHEM_COMPUTE_TEST_PYTHON=~/Python/environments/main-py312/bin/python python tools/run_focused_tests.py <测试>`。
-- 安装与注册 Codex 见 README 的 macOS 一节。
+- 首次安装见[快速开始](docs/GETTING_STARTED.md)，Codex 注册与版本切换见[跨平台安装](docs/MCP_PORTABLE_INSTALL.md)。
 
 ## 汇报语言
 

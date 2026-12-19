@@ -1,6 +1,10 @@
 # 参与 Chem Compute 开发
 
-先读[根目录工作约定](AGENTS.md)和涉及包的 `AGENTS.md`。从[交接说明](docs/ASTRA_HANDOFF.md)了解近期变更，用[架构地图](docs/ARCHITECTURE_MAP.md)定位责任包。科学功能扩展与日常故障修复均从可复现的用户操作出发。
+[文档导航](docs/README.md) · [架构地图](docs/ARCHITECTURE_MAP.md) · [近期变更](CHANGELOG.md)
+
+遇到使用问题，可先[提交可复现的故障或科学需求](https://github.com/yangdzaaa-afk/chem-compute-independent/issues/new/choose)。优先提供小型公开算例和预期结果，敏感问题按[安全说明](SECURITY.md)私下反馈。
+
+开发前读[根目录工作约定](AGENTS.md)和涉及包的 `AGENTS.md`。科学功能扩展与日常故障修复均从可复现的用户操作出发。
 
 ## 复现与修改
 

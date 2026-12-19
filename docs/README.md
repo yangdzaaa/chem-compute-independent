@@ -1,14 +1,31 @@
-# Chem Compute 文档导航
+# Chem Compute 文档
 
-第一次使用可从安装或日常计算开始。接手开发先读[根目录工作约定](../AGENTS.md)，再看 [Astra 优化交接](ASTRA_HANDOFF.md)和涉及包的 `AGENTS.md`。
+[中文首页](../README.md) · [English overview](../README.en.md) · [更新记录](../CHANGELOG.md)
 
-## 按操作查找
+## 开始使用
 
-- **安装与升级**　[本机示例](../README.md) · [跨电脑安装、验证与版本切换](MCP_PORTABLE_INSTALL.md)
-- **开始计算**　[日常调用](MCP_USAGE.md#日常调用) · [分子初始结构](MCP_USAGE.md#分子初始结构) · [ORCA](MCP_USAGE.md#orca) · [Gaussian 输入](MCP_USAGE.md#从分子直接准备-gaussian-输入) · [MD 输入](MCP_USAGE.md#从科研问题推进已准备的-md-输入)
-- **VASP**　[项目流程与阶段推进](usage/VASP_PROJECT_WORKFLOW.md) · [INCAR 标签](usage/VASP_INCAR_TAG_REFERENCE.md) · [方法配置](method_profiles/)
-- **跟踪已有作业**　[中途查看与保存结果](MCP_USAGE.md#中途查看与保存结果) · [找回、中止和恢复任务](MCP_USAGE.md#找回中止和恢复任务) · [失败处理](MCP_USAGE.md#失败处理与边界)
-- **查看与分析**　[本地工作台](local-project-workbench.md) · [结构工作台](weas-structure-workbench.md) · [Gaussian / ORCA 高级分析](advanced-molecular-analysis.md) · [MD 辅助统计](MCP_USAGE.md#md-辅助统计)
+- [Getting Started · 首次安装](GETTING_STARTED.md)　从下载到打开第一份三维结构。
+- [User Guide · 工作台](local-project-workbench.md)　管理项目、编辑文件、查看任务。另见[结构编辑](weas-structure-workbench.md)和[命令行](13_CLI_CONTRACT.md)。
+- [Computational Engines · 引擎支持矩阵](ENGINES.md)　按领域查询能执行的计算、外部依赖和适用范围。
+- [Scientific Workflows · 科研工作流](WORKFLOWS.md)　从研究问题选择输入、方法和结果检查。
+- [HPC & Remote Computing · 远程计算](MCP_PORTABLE_INSTALL.md#项目和远程配置)　配置站点，了解[提交](MCP_USAGE.md#集群-jobsub-提交)、[监控与回收](MCP_USAGE.md#中途查看与保存结果)和[恢复](MCP_USAGE.md#找回中止和恢复任务)。
+- [AI Agent & MCP · 智能体协作](MCP_USAGE.md)　注册服务、发现工具、接续已有计算。
+
+## 按问题查找
+
+- **安装失败或版本不一致**　[依赖与版本切换](MCP_PORTABLE_INSTALL.md#诊断升级与回滚) · [凭据](17_SECURITY_AND_SECRETS.md)
+- **准备 VASP 任务**　[阶段推进](usage/VASP_PROJECT_WORKFLOW.md) · [INCAR 标签](usage/VASP_INCAR_TAG_REFERENCE.md) · [方法配置](method_profiles/)
+- **分析分子输出**　[初始结构](MCP_USAGE.md#分子初始结构) · [Gaussian](MCP_USAGE.md#从分子直接准备-gaussian-输入) · [ORCA](MCP_USAGE.md#orca) · [光谱、轨道与场](advanced-molecular-analysis.md)
+- **分析已有轨迹**　[MD 统计](MCP_USAGE.md#md-辅助统计) · [采样诊断](MCP_USAGE.md#能量时间序列的采样诊断) · [均方位移](MCP_USAGE.md#已有轨迹的均方位移)
+
+## 项目与开发
+
+- [Architecture · 架构地图](ARCHITECTURE_MAP.md)　从用户操作定位入口、实现和测试。
+- [Developer Guide · 贡献指南](../CONTRIBUTING.md)　复现问题、验证修改和提交贡献。
+- [Changelog · 更新记录](../CHANGELOG.md)　查看主线对使用方式的影响。
+
+<details>
+<summary>维护者参考、开发约定与历史资料</summary>
 
 ## 修改项目时
 
@@ -32,4 +49,8 @@
 
 ## 查设计沿革时
 
+[历史交接](ASTRA_HANDOFF.md) · [Windows 分析交接](advanced-analysis-windows-handoff.md)
+
 [决策记录](adr/)用于解释设计取舍。[模板](templates/)按需使用。[科研目标场景](SCIENTIFIC_GOAL_CONTINUITY_PLAN.md)是回归测试输入。旧任务计划、逐任务日志和曾用安装方式可用 `git log -- <路径>` 追踪，整理前的快照为 `4739ae73`。
+
+</details>

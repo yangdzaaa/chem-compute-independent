@@ -1,123 +1,56 @@
-# Chem Compute
+<p align="center"><img src="docs/assets/mark.svg" width="84" alt=""></p>
+<h1 align="center">Chem Compute</h1>
+<p align="center">面向计算化学的科研工作台，在同一项目里建模、运行计算、分析结果。</p>
+<p align="center">
+  <a href="README.en.md">English</a> ·
+  <a href="docs/GETTING_STARTED.md">快速开始</a> ·
+  <a href="docs/ENGINES.md">引擎支持</a> ·
+  <a href="docs/README.md">文档导航</a>
+</p>
 
-Chem Compute 供 Codex 准备和检查计算输入、提交任务、跟踪进度、回收并解释结果。真实项目和运行记录保存在开发仓库之外。
+[![本地工作台展示单层 MoS₂ 球棍模型和结构编辑控件](docs/assets/workbench.png)](docs/assets/workbench.png)
 
-- **使用**　[文档导航](docs/README.md) · [日常计算](docs/MCP_USAGE.md) · [跨电脑安装](docs/MCP_PORTABLE_INSTALL.md) · [INCAR 标签参考](docs/usage/VASP_INCAR_TAG_REFERENCE.md)
-- **开发**　[Astra 优化交接](docs/ASTRA_HANDOFF.md) · [贡献指南](CONTRIBUTING.md) · [架构地图](docs/ARCHITECTURE_MAP.md)
+*[本地浏览器工作台](docs/local-project-workbench.md)实拍，打开的是 [90 原子 MoS₂ 示例](docs/assets/MoS2.xyz)。结构仅供演示，未经弛豫。*
 
-## 运行环境与入口
+## 从科研问题出发
 
-面向 Codex 的安装入口是 `python tools/codex_install.py`，支持 `check`、`install` 和 `verify` 三个动作。`verify` 核对安装清单、文件哈希和运行依赖导入，不表示 MCP `initialize`/`list_tools` 握手已完成；便携安装 smoke 单独执行该握手。它只安装当前项目程序，缺失 Python 库只提示用户处理，不安装集群软件、不修改 Codex 全局配置。
+- **材料与表面**　构建表面模型，检查 VASP 输入，跟踪可动原子受力。有投影态密度时，可进一步分析吸附位点附近的电子态。
+- **分子与反应路径**　用 xTB 和 CREST 搜索构象，准备量化输入，再从 Gaussian 或 ORCA 输出检查振动频率与反应路径。
+- **动力学与界面**　比较不同轨迹的密度分布和驻留时间。用相容的采样窗口估计自由能，检查窗口重叠。
+- **机器学习**　用原子间势筛选候选结构。将描述符与标签配对训练模型，按材料类别留组检验外推表现。
+- **反应网络**　在给定活度和位点约束下，对比平均场微观动力学与空间晶格 kMC。
 
-完整 workspace 和科学 extras 的依赖锁定与主 CI 使用 Python 3.12（`>=3.12,<3.13`）。MatGL 1.x 与当前 Qdrant 客户端在 Python 3.13 及以上的 NumPy 要求互不兼容。便携 MCP 核心使用独立的 `portable-requirements.lock`，其 Python 3.13/3.14 安装验收不代表完整 workspace 或所有科学 extras 支持这些版本；模型专用环境继续按各自登记使用。
+[引擎支持矩阵](docs/ENGINES.md)涵盖 VASP 与 Phonopy、GROMACS 与 OpenMM、CP2K 与 Quantum ESPRESSO，以及 MACE、SevenNet 等机器学习势。可先[按场景选工作流](docs/WORKFLOWS.md)，再确认哪些环节需要外部软件。
 
-安装后可以通过 MCP 项目入口完成日常操作；命令行的 `chem-compute project <action> --request /absolute/path/request.json` 调用同一独立运行环境，manager 路径按 `--manager-root`、`CHEM_COMPUTE_MANAGER_ROOT`、平台默认路径的顺序解析。便携副本可用 `python -I /absolute/path/manager/launch_active.py --cli project tasks --request /absolute/path/request.json`。旧 `chem-compute run` 是开发用模拟运行器，帮助信息已明确标示。项目参数、写入许可和预算检查在两种入口中相同。
+## 一个项目，三种操作方式
 
-本地网页工作台使用 `chem-compute workbench open` 打开，服务自动独立常驻，汇总同一任务库中多个 Agent 会话使用的项目和任务；网页内进入或添加项目，无需按项目重新启动。工作台直接读写真实项目文件并使用同一任务历史，无需 Codex、MCP 或模型在线。文件编辑、结构、参数、检查准备、提交监控及结果入口见 [本地工作台说明](docs/local-project-workbench.md)。
+在浏览器中查看和编辑结构，用 CLI 重复执行项目操作，或让 AI Agent 通过模型上下文协议（MCP）调用工具。连接同一项目和任务库后，可以换入口继续跟进作业。工作台可独立运行，无需 AI 服务。
 
-## 本机模型与构象准备
+![工作台、命令行及通过 MCP 接入的 Agent 共享项目文件、任务和结果，按需使用本机或 SSH 连接的 Slurm 集群](docs/assets/architecture.svg)
 
-本机已安装模型通过 `~/.config/chem-compute/local-models.json` 登记；可用 `CHEM_LOCAL_MODELS_CONFIG` 指定其他配置，安装目录的 `config/local-models.json` 优先于用户默认路径。配置的 `handoff_path` 指向安装事实 JSON，`models` 保存原有模型的本地路径、哈希和环境映射，`config_sha256` 保存 AIMNet2 配置哈希。`chem_compute_ml.local_catalog.configuration_from_handoff` 可从交接清单生成此配置；权重和环境保留在原位置，安装器不复制模型或改动 Codex 配置。
+输入准备和小型计算可在本机完成。远端引擎配置好后，可以[跟踪 Slurm 作业](docs/MCP_USAGE.md#中途查看与保存结果)并回收结果。解读结果前，从引擎输出核对数值收敛情况。
 
-通过 `chem_compute_call_tool(server="mlip", tool="mlip_runtime_profile", arguments={"execution_site":"local"})` 查看本机目录，不加载模型。`mlip_score_structure`、`mlip_relax_short` 和 `mlip_select_model_weight` 同样支持 `execution_site="local"`；省略时保留原有远端语义。评分和短优化接受项目内的绝对 `structure` 路径，分子显式给出 `charge`、`multiplicity`；`weight_ref` 绑定精确权重，MACE 的 `head` 仅允许本地 checkpoint 实际包含的头。`all_frames=true` 对同组成构象逐帧评分，复用一次模型加载，返回相对能量和从零开始的帧排序。调用默认预览，`dry_run=false` 执行，真实执行须设置仓库外的 `CHEM_COMPUTE_EVIDENCE_ROOT`。
+## 快速开始
 
-本机自动分流使用 `chem.local-model-routing.v1`：普通分子选择 AIMNet2，开壳层选择 NSE，超出元素覆盖转到 OrbMol；Pd 模型需要 `solvent_reference="cpcm_thf"`，RXN 仅接受中性 H/C/N/O。材料按 `reference_level="pbe"|"r2scan"` 选择 MATPES，相应表面/界面候选可用 `purpose="surface"|"interface"` 选择 PET-MAD。所有新本机路径使用已验收的 CPU 参数和独立环境，单个请求只加载所选权重。
+在源码根目录使用已具备便携依赖的 Python 3.12，选择仓库外的全新安装目录。首次配置请看[安装与示例](docs/GETTING_STARTED.md)。以下命令适用于 macOS 和 Linux 的 POSIX shell。
 
-日常项目入口也可调用本机评分：`chem_compute_project_submit` 保留必填的 `task_id` 和项目路径，使用 `engine="ml"`、`backend="local"`，在 `parameters` 中传入 `structure`、可选 `weight_ref`、电荷和自旋；`operation="relax_short"` 另需新的 `output` 路径。`execute=true` 执行，短优化最多 50 步并返回是否收敛。现有 `chem_compute_project_structure_screen` 的 `local_mlip` 增加 Orb、UPET 及 MACE `variant="mp"`、`head`、`dtype`；原有未指定参数的默认值保留。
-
-`gaussian_prepare_conformers`（`server="gaussian"`）使用已安装 xTB/CREST，在项目下新的 `workdir` 中执行有界优化/构象搜索。必须给出 `structure`、`project_root`、`workdir`、`charge`、`multiplicity`；默认预览，`dry_run=false` 执行。输出 `candidates.extxyz` 可直接交给本机 `mlip_score_structure(all_frames=true)` 重排；可选 `gaussian_route` 导出候选 `.gjf`。保存各阶段命令、退出码、收敛/正常终止检查和日志哈希；这些结果用于构象准备和预筛。
-
-## macOS 快速上手
-
-用已有的科学环境运行安装器，不新建虚拟环境：
-
-```bash
-~/Python/environments/main-py312/bin/python tools/codex_install.py install --install-root ~/Chem_Compute/mcp
+```sh
+RT="$HOME/ChemCompute/runtime"
+python tools/codex_install.py check
+python tools/codex_install.py install --install-root "$RT"
+python tools/codex_install.py verify --install-root "$RT"
+export CHEM_COMPUTE_EVIDENCE_ROOT="$HOME/ChemCompute/evidence"
+python -I "$RT/launch.py" --cli workbench open
 ```
 
-以下 `~/.codex/config.toml` 示例对应上面的新安装目录。已有安装保留当前绑定路径，manager 布局见[版本切换说明](docs/MCP_PORTABLE_INSTALL.md)。
+把 [MoS2.xyz](docs/assets/MoS2.xyz) 复制到仓库外的新研究目录，在工作台添加该目录并打开文件。浏览示例无需集群账号。外部求解器和模型权重按需另行配置。
 
-```toml
-[mcp_servers.chem-compute]
-command = "/Users/yangz/Python/environments/main-py312/bin/python"
-args = ["-I", "/Users/yangz/Chem_Compute/mcp/launch.py"]
-startup_timeout_sec = 120
-tool_timeout_sec = 300
-env_vars = [
-  "CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY",
-  "CHEM_COMPUTE_NOMAD_ACCESS_TOKEN",
-]
+## 文档与贡献
 
-[mcp_servers.chem-compute.env]
-CHEM_COMPUTE_EVIDENCE_ROOT = "/Users/yangz/Chem_Compute/evidence"
-CHEM_COMPUTE_EXECUTION_MODE = "assist"
-```
+[文档导航](docs/README.md) · [Agent 与 MCP](docs/MCP_USAGE.md) · [系统架构](docs/ARCHITECTURE_MAP.md) · [更新记录](CHANGELOG.md)
 
-结构来源的密钥只通过 MCP 进程环境变量读取，不会从聊天内容、项目文件或
-`.env.example` 自动加载。需要在启动 Codex 的 shell 中设置值，并在 MCP 配置中
-把变量列入白名单；下面只使用占位符，不要把真实值写入仓库或提交记录：
+遇到故障或需要新方法，请带可分享的小算例[提交问题](https://github.com/yangdzaaa-afk/chem-compute-independent/issues/new/choose)。参与开发请先看[复现与测试说明](CONTRIBUTING.md)。
 
-```bash
-export CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY="<your-materials-project-key>"
-export CHEM_COMPUTE_NOMAD_ACCESS_TOKEN="<optional-nomad-token>"
-```
+## 授权与引用
 
-```toml
-env_vars = [
-  "CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY",
-  "CHEM_COMPUTE_NOMAD_ACCESS_TOKEN",
-]
-```
-
-也可以在 `[mcp_servers.chem-compute.env]` 中为本机 MCP 进程直接配置变量，
-但该值会成为本机 Codex 配置的一部分；不要将包含真实密钥的配置文件复制到仓库。
-Materials Project 查询没有配置 `CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY` 时会结构化阻断；
-COD 公开 CIF 和 JARVIS-DFT 的公开 `JVASP-*` CIF 不需要密钥；NOMAD 公共记录通常可不配置 token，需要授权的记录才使用
-`CHEM_COMPUTE_NOMAD_ACCESS_TOKEN`。修改配置后重启 Codex。
-
-## 工具发现与结果分析
-
-客户端只需注册一个 `chem-compute` MCP 入口。通过 `chem_compute_list_servers` 或 `chem_compute_list_tools` 在该会话内按引擎、阶段发现内部路由，选中工具后取得 schema，再通过 `chem_compute_call_tool` 或项目入口调用。不需要配置多个引擎 MCP，也不再提供工具集档位。
-
-科学图通过 `visualization` 域的 `visualization_scientific_plot` 使用共享文档：`from_result` 复用已分析的 Gaussian/ORCA IR，`from_figure` 复用已有工作台图表；`load/save` 编辑数据、样式、标注与叠加，保存已有文件时传 `base_sha256`；`process` 调用同一 IR 展宽实现；`preview/export` 无界面生成预览或 600 DPI PNG、矢量 PDF。文档采用项目现有文件版本机制，可从工作台文件编辑器修改，也可由 Agent 经 MCP 接续。页面、字体与线宽使用物理单位，不依赖应用壳。项目分析的默认回执省略长数组；完整结果通过回执的 `details_call` 或 `receipt_detail=full` 取得。
-
-远端调用按项目传入 `remote_root`，并核对目标、任务目录和授权范围。首次操作见[一次配置](docs/MCP_USAGE.md#一次配置)。已有作业先[找回任务](docs/MCP_USAGE.md#找回中止和恢复任务)。
-
-源码位于 exFAT 外置盘时，`uv sync` 需加 `--link-mode=copy`；pypi.org 不通时使用 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`。修改源码后可对当前已绑定的 Chem Compute 副本使用 `--overwrite` 直接覆盖安装；它只接受带 `install-manifest.json` 的既有副本，并在失败时恢复原目录。
-
-Gaussian/ORCA 高级分析通过同一 MCP 的 `visualization_molecular_analysis` 调用共享底层：完整结果、UV-Vis/Raman、轨道、振动动画、轨迹、CUBE 切片/积分/等值面与场景导出；Multiwfn 在目标 Windows 电脑通过 `CHEM_COMPUTE_MULTIWFN_EXECUTABLE` 配置。[操作与单位说明](docs/advanced-molecular-analysis.md)。
-
-## 当前维护范围
-
-项目持续扩展科研能力、修复实际计算问题并优化操作效率。开发遵循[科研经验调研与复用](docs/23_OPEN_SOURCE_REUSE_POLICY.md)，公开命令行统一为 `chem-compute`。
-
-- 日常计算默认使用 `assist`，不要求先建立完整科研决策和审批系统；远端写入复用项目范围，按当前授权核对操作并记录执行。路径、资源、输入、防覆盖和防重复提交保护继续生效。
-- `controlled` 用于需要完整科研治理的工作；计算成功与科学结论通过验证是不同的判断。
-- 开发记录与验证按实际修改范围维护。
-
-## 技术基线
-
-- Python: `>=3.12,<3.13`（完整 workspace）。
-- Package manager: `uv` workspace。
-- CLI: Typer。
-- Schema/model: Pydantic v2。
-- 日常 MCP 调用不要求先部署数据库、对象存储、向量库或消息系统。大型科研平台的部署选项仍保留在相关架构文档中。
-- 本机开发环境和日常运行环境应放在源码仓库外；目录规划见 [安装说明](docs/MCP_PORTABLE_INSTALL.md)和[本机工作约定](AGENTS.md)。
-
-## 开发与本地验证
-
-按[贡献指南](CONTRIBUTING.md)选择聚焦测试、PostgreSQL 集成回归或仓库契约检查。
-
-`chem-compute-vasp` 的 `modeling` 与 `ml-relax` extras 依赖互斥，不能装在同一环境；ML relaxation 使用独立环境（本机为 `mace-py312`）。
-
-## 文件层级
-
-```text
-AGENTS.md          # Codex 开发规则
-docs/              # 使用说明、架构与契约文档
-schemas/           # JSON Schema 契约
-packages/          # uv workspace packages
-tools/             # MCP 服务、安装器、仓库契约校验
-prompts/           # 给 Codex 的提示词
-examples/          # 示例 campaign、plugin、授权文件
-```
+本项目为[内部专有科研软件](SECURITY.md)，使用和分发须在授权范围内。为便于复现，请记录 Chem Compute 提交号，并按各自要求引用实际使用的引擎、模型和数据集。

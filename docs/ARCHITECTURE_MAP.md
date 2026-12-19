@@ -1,6 +1,10 @@
 # Chem Compute 架构地图
 
-[文档导航](README.md) · [开发流程](../CONTRIBUTING.md) · [近期变更](ASTRA_HANDOFF.md)
+[文档导航](README.md) · [开发流程](../CONTRIBUTING.md) · [近期变更](../CHANGELOG.md)
+
+![工作台、CLI 和 MCP 共享项目数据，连接本地资源与远程集群](assets/architecture.svg)
+
+工作台在本机浏览器中提供交互界面，CLI 提供脚本入口，MCP 将项目操作和各领域工具提供给 Agent。项目目录保存输入输出，任务库记录执行状态及来源。Ops 处理提交、观察与回收，具体计算能力由各引擎实现。只分析已有文件时可直接调用解析与可视化能力。
 
 先按用户遇到的操作定位入口，再查涉及包的 `AGENTS.md`。下列路径按职责分组，实际调用关系以当前实现和测试为准。
 

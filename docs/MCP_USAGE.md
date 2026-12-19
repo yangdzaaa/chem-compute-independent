@@ -1,6 +1,8 @@
 # Codex 日常计算
 
-目标是让 Codex 根据实际任务选择工具，准备输入、检查、提交、观察、回收和解释。默认 `assist`；`reproducible` 也不要求完整科研决策证明。只有明确选择 `controlled` 或正式发布科研结论时才进入完整治理流程。
+[文档导航](README.md) · [首次安装](GETTING_STARTED.md) · [引擎支持](ENGINES.md)
+
+从准备输入到回收结果，按实际任务选择工具。默认使用 `assist`，也可按项目需要选择 `reproducible` 或 `controlled`。检查深度取决于科研目标和误差影响。
 
 每个计算操作先调用适用的 Chem Compute MCP 工具，包括只读查询。发生真实工具缺口时，
 只在当前用户授权内对同一目标、动作、目录或作业使用直连。先修正参数错误，提交状态不明时先核对作业。
@@ -15,6 +17,38 @@
 - 新项目先看[一次配置](#一次配置)和[日常调用](#日常调用)。已有任务先看[恢复任务](#找回中止和恢复任务)。
 - 分子计算见 [Gaussian](#从分子直接准备-gaussian-输入)、[ORCA](#orca) 和[高级分析](advanced-molecular-analysis.md)。轨迹见 [MD 统计](#md-辅助统计)。
 - 只使用默认本地文件时可跳过可选服务配置。
+
+## 工具发现与结果分析
+
+客户端只需注册一个 `chem-compute` MCP 入口。通过 `chem_compute_list_servers` 或 `chem_compute_list_tools` 在该会话内按引擎、阶段发现内部路由，选中工具后取得 schema，再通过 `chem_compute_call_tool` 或项目入口调用。不需要配置多个引擎 MCP，也不再提供工具集档位。
+
+科学图通过 `visualization` 域的 `visualization_scientific_plot` 使用共享文档，`from_result` 复用已分析的 Gaussian/ORCA IR，`from_figure` 复用已有工作台图表。`load/save` 编辑数据、样式、标注与叠加，保存已有文件时传 `base_sha256`。`process` 调用同一 IR 展宽实现。`preview/export` 无界面生成预览或 600 DPI PNG、矢量 PDF。文档采用项目现有文件版本机制，可从工作台文件编辑器修改，也可由 Agent 经 MCP 接续。页面、字体与线宽使用物理单位，不依赖应用壳。项目分析的默认回执省略长数组。完整结果通过回执的 `details_call` 或 `receipt_detail=full` 取得。
+
+查进度优先调用 `chem_compute_project_status`。已有 `next_observation` 时按回执续查变化，同一快照翻页用 `next_page_cursor`。长结果按需读取，不要为了取回详情重新提交任务。更多调用示例见[跨引擎操作指南](../.codex/skills/chem-real-compute-orchestration/SKILL.md)。
+
+### 结构数据库访问
+
+结构来源的密钥只通过 MCP 进程环境变量读取，不会从聊天内容、项目文件或
+`.env.example` 自动加载。需要在启动 Codex 的 shell 中设置值，并在 MCP 配置中
+把变量列入白名单。下面只使用占位符，不要把真实值写入仓库或提交记录。
+
+```bash
+export CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY="<your-materials-project-key>"
+export CHEM_COMPUTE_NOMAD_ACCESS_TOKEN="<optional-nomad-token>"
+```
+
+```toml
+env_vars = [
+  "CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY",
+  "CHEM_COMPUTE_NOMAD_ACCESS_TOKEN",
+]
+```
+
+也可以在 `[mcp_servers.chem-compute.env]` 中为本机 MCP 进程直接配置变量，
+但该值会成为本机 Codex 配置的一部分。不要将包含真实密钥的配置文件复制到仓库。
+Materials Project 查询没有配置 `CHEM_COMPUTE_MATERIALS_PROJECT_API_KEY` 时会结构化阻断。
+COD 公开 CIF 和 JARVIS-DFT 的公开 `JVASP-*` CIF 不需要密钥。NOMAD 公共记录通常可不配置 token，需要授权的记录才使用
+`CHEM_COMPUTE_NOMAD_ACCESS_TOKEN`。修改配置后重启 Codex。
 
 ## 可选的文件存储、检索与缓存
 

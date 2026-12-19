@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="184" viewBox="0 0 760 184" role="img" aria-labelledby="title">
+  <title id="title">Prepare inputs, run, inspect, then analyse. On failure, revise inputs and retry.</title>
+  <rect width="760" height="184" rx="16" fill="#0d243d"/>
+  <g font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="600" text-anchor="middle" fill="#eaf5ff">
+    <g stroke="#38d7cd" stroke-width="3" fill="none" stroke-linejoin="round">
+      <path d="M100 53H660M480 69v76H100v-24m-8 9 8-9 8 9"/>
+      <path d="m185 45 9 8-9 8m186-16 9 8-9 8m186-16 9 8-9 8"/>
+    </g>
+    <g fill="#193b57">
+      <circle cx="100" cy="53" r="31"/>
+      <circle cx="287" cy="53" r="31"/>
+      <circle cx="480" cy="53" r="31"/>
+      <circle cx="660" cy="53" r="31"/>
+    </g>
+    <g stroke="#94eee8" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m100 36 15 9v17l-15 9-15-9V45zM85 45l15 9 15-9m-15 9v17"/>
+      <path d="M277 37v32l25-16z"/>
+      <circle cx="476" cy="49" r="12"/>
+      <path d="m485 58 11 11m-25-20 4 4 7-8"/>
+      <path d="M645 37v31h32m-26-9 8-10 6 4 10-14"/>
+    </g>
+    <text x="100" y="111">Prepare</text>
+    <text x="287" y="111">Run</text>
+    <rect x="410" y="87" width="140" height="32" fill="#0d243d"/>
+    <text x="480" y="111">Inspect</text>
+    <text x="660" y="111">Analyse</text>
+    <rect x="184" y="131" width="211" height="28" fill="#0d243d"/>
+    <text x="290" y="152" font-size="21" fill="#94eee8">Revise and retry</text>
+  </g>
+</svg>

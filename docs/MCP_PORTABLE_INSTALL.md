@@ -120,6 +120,10 @@ SQLite 锁用于本机文件系统，运行中的发行目录及其同级锁文�
 
 ### 安装副本中的科研工作台
 
+日常打开[可编辑的本地项目工作台](local-project-workbench.md)请使用 `python -I /absolute/install/launch.py --cli workbench open`，首次安装见[结构浏览示例](GETTING_STARTED.md)。下面的只读投影视图用于单独展示已有结果。
+
+#### 只读投影视图
+
 新副本包含工作台的 HTML、CSS 和 JavaScript，文件纳入同一份哈希清单；开发测试、
 临时投影和真实项目结果不随程序打包。工作台复用已有只读服务，启动时明确选择项目
 生成的投影文件：

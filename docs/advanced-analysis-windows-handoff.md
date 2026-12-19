@@ -1,5 +1,7 @@
 # Windows 高级分析接续
 
+> 历史开发交接。当前操作见[分子分析](advanced-molecular-analysis.md)和[本地工作台](local-project-workbench.md)。
+
 本批集中在底层分析、场景、绘图及共享项目接口。当前简易网页只是共用服务的
 验收入口，后续不需要围绕它继续开发。保留唯一 `chem-compute` MCP。
 

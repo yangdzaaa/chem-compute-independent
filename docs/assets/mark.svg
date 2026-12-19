@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 112 112" role="img" aria-labelledby="title">
+  <title id="title">Chem Compute</title>
+  <rect width="112" height="112" rx="24" fill="#0d243d"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M85 37 56 20 25 38v36l31 18 29-17" stroke="#e9f6ff" stroke-width="8"/>
+    <path d="m71 47-15-9-15 9v18l15 9 15-9" stroke="#38d7cd" stroke-width="6"/>
+    <path d="M25 38 41 47M56 74v18M71 47l14-10" stroke="#38d7cd" stroke-width="4"/>
+  </g>
+  <circle cx="25" cy="38" r="8" fill="#38d7cd"/>
+  <circle cx="56" cy="92" r="8" fill="#38d7cd"/>
+  <circle cx="85" cy="37" r="8" fill="#38d7cd"/>
+</svg>
