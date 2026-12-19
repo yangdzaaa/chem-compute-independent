@@ -672,10 +672,13 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
     "barostat_interval": 2,
     "production_steps": 16,
     "segment_steps": 8,
-    "output_stride": 2
+    "output_stride": 2,
+    "platform": "CPU"
   }
 }
 ```
+
+`platform` 可选 `Reference`、`CPU`、`CUDA` 或 `OpenCL`，默认是 `Reference`。选择 `CPU`、`CUDA` 或 `OpenCL` 前通过 `md_engine_profile` 或本机探测确认平台可用。平台名称会写入运行身份和检查点链，续算时改变平台会被视为不同输入。CPU 运行使用最多 8 个线程，GPU 运行的数值差异需按同一平台的续算链解释。
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 

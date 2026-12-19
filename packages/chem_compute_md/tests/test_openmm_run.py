@@ -44,6 +44,7 @@ def test_openmm_engine_stdio(tmp_path):
     for key in ("coordinate", "topology", "output_dir"):
         arguments[key] = str(tmp_path / arguments[key])
     run = Path(arguments["output_dir"])
+    arguments["protocol"]["platform"] = "CPU"
 
     async def invoke():
         server = router_stdio_parameters(tmp_path)
@@ -88,6 +89,7 @@ def test_openmm_engine_stdio(tmp_path):
             result = await engine(dict(arguments, execute=True))
             assert result["status"] == "ok", str(result)
             assert result["topology_sources"] == preview["topology"]["topology_sources"]
+            assert all(row["input_identity"]["platform"] == "CPU" for row in result["replicas"])
             for row in result["replicas"]:
                 assert row["last_step"] == 24
                 assert row["new_segments"] == row["reused_segments"] == 1

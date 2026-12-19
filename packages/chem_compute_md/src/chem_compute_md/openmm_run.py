@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -27,6 +28,7 @@ class OpenMMProtocol(BaseModel):
     production_steps: int = Field(ge=2, le=200000)
     segment_steps: int = Field(ge=1, le=20000)
     output_stride: int = Field(ge=1)
+    platform: Literal["Reference", "CPU", "CUDA", "OpenCL"] = "Reference"
 
     @model_validator(mode="after")
     def check_sampling(self):
@@ -97,9 +99,14 @@ def _build(prepared, protocol, seed):
         protocol.temperature_k, protocol.friction_per_ps, protocol.dt_ps
     )
     integrator.setRandomNumberSeed(seed)
-    sim = app.Simulation(
-        top.topology, system, integrator, mm.Platform.getPlatformByName("Reference")
-    )
+    try:
+        platform = mm.Platform.getPlatformByName(protocol.platform)
+    except Exception as exc:
+        raise ValueError(f"OpenMM platform {protocol.platform} is unavailable") from exc
+    properties = {}
+    if protocol.platform == "CPU":
+        properties["Threads"] = str(min(8, os.cpu_count() or 1))
+    sim = app.Simulation(top.topology, system, integrator, platform, properties)
     xml = mm.XmlSerializer.serialize(system)
     return sim, barostat, gro.positions, hashlib.sha256(xml.encode()).hexdigest()
 
@@ -239,7 +246,7 @@ def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, see
     identity = {
         "version": 1,
         "openmm": mm.__version__,
-        "platform": "Reference",
+        "platform": protocol.platform,
         "seed": seed,
         "coordinate_sha256": topology_info["coordinate_sha256"],
         "topology_sha256": topology_info["topology_sha256"],
