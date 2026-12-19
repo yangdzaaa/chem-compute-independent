@@ -1,18 +1,21 @@
-"""Verify and activate immutable local releases, preserving a rollback pointer."""
+"""Verify and activate immutable releases with portable or shared local storage."""
 
 from __future__ import annotations
 
 import argparse
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+import time
+from contextlib import closing, contextmanager
 from functools import cache, wraps
 from pathlib import Path
 from typing import Any
@@ -628,6 +631,7 @@ def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict
                 )
             _replace_text(launcher, source, prefix=".launcher-")
 
+    manifest = {}
     if "source_commit" in verification:
         with _transition_lock(release_root.with_name(f".{release_root.name}.install-lock")):
             manifest_path = release_root / "install-manifest.json"
@@ -641,6 +645,24 @@ def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict
                     "发行目录在验证期间变化。核对路径后重新执行 activate。",
                 )
             pin_release(release_root)
+    if shared := manifest.get("shared_skills_root"):
+        if (path.parent.name != "manager" or release_root.parent != path.parent.parent / "releases"
+                or not Path(shared).is_absolute() or not (Path(shared) / "chem-knowledge/SKILL.md").is_file()):
+            raise ValueError("invalid_managed_layout")
+        if previous.get("shared_skills_root", shared) != shared:
+            raise ValueError("managed_shared_skills_root_changed")
+        candidates = [*previous.get("retiring", []), previous.get("previous"), current_before]
+        pending = {item["release"]: item for item in candidates
+                   if item and item["release"] != current["release"]}
+        state = {"version": "chem.compute.active-release.v1", "current": current,
+                 "shared_skills_root": shared, "retiring": list(pending.values())}
+        if state != previous:
+            _replace_text(path, json.dumps(state, indent=2), prefix=".activate-")
+        if pending:
+            _start_retirement(path, current)
+        return _success_state(state)
+    if previous.get("shared_skills_root"):
+        raise ValueError("managed_install_requires_shared_skills")
     if previous.get("current") == current:
         return _success_state(previous)
     state = {
@@ -771,6 +793,186 @@ if "manifest_sha256" in state:
     return current_source, {legacy_source, legacy_windows, posix_source, windows_source, *prior}
 
 
+def _start_retirement(path: Path, current: dict) -> None:
+    # Never inherit a server's stdio, working directory or session locks.
+    subprocess.Popen(
+        [current["python"], "-I", str(Path(current["release"]) / "manage.py"),
+         "_retire", str(path.parent)],
+        cwd=path.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+
+
+def _holders(releases: list[Path]) -> dict[Path, set[int]]:
+    """Also catch processes such as SSH clients with an old release as their cwd."""
+    executable = next((p for p in ("/usr/sbin/lsof", "/usr/bin/lsof") if Path(p).is_file()), None)
+    if not executable:
+        raise OSError("lsof unavailable")
+    output = subprocess.check_output(
+        [executable, "-nP", "-u", str(os.getuid()), "-Fpn"], timeout=15,
+        stderr=subprocess.DEVNULL, text=True, errors="replace",
+    )
+    owners = {r: set() for r in releases}
+    locks = {r.with_name(f".{r.name}.runtime-lock.sqlite3"): r for r in releases}
+    pid = None
+    for line in output.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n/") and pid and pid != os.getpid():
+            file = Path(line[1:])
+            if file in locks:
+                owners[locks[file]].add(pid)
+            for release in releases:
+                if file.is_relative_to(release):
+                    owners[release].add(pid)
+    return owners
+
+
+def _generated_bytecode(item: Path, root: Path, files: dict) -> bool:
+    if item.parent.name != "__pycache__" or item.suffix != ".pyc":
+        return False
+    source = Path(importlib.util.source_from_cache(str(item)))
+    if source.relative_to(root).as_posix() not in files:
+        return False
+    with item.open("rb") as stream:
+        header = stream.read(16)
+    info = source.stat()
+    return (header[:8] == importlib.util.MAGIC_NUMBER + bytes(4)
+            and int.from_bytes(header[8:12], "little") == int(info.st_mtime)
+            and int.from_bytes(header[12:16], "little") == info.st_size)
+
+
+def _verify_retiring_release(root: Path, binding: dict) -> dict[Path, tuple[int, int]]:
+    manifest, digest = _load_manifest(root / "install-manifest.json", root.name)
+    if (digest != binding["manifest_sha256"] or manifest["release_id"] != binding["release_id"]
+            or manifest.get("runtime_guard") != "sqlite-shared-v1"):
+        raise ValueError("release_identity_changed")
+    files = manifest["files"]
+    allowed = set(files) | {MANAGED_RELEASE_MARKER, "install-manifest.json", "mcp-config.json"}
+    found = set()
+    checked = {}
+    for item in root.rglob("*"):
+        info = item.lstat()
+        checked[item] = (info.st_ino, info.st_ctime_ns)
+        if stat.S_ISLNK(info.st_mode) or item.is_mount():
+            raise ValueError("unsafe_release_entry")
+        if item.is_dir():
+            continue
+        name = item.relative_to(root).as_posix()
+        if name not in allowed and item.is_file() and _generated_bytecode(item, root, files):
+            continue
+        if name not in allowed or not item.is_file():
+            raise ValueError("unmanaged_release_entry")
+        found.add(name)
+        if name in files:
+            with item.open("rb") as stream:
+                if (os.fstat(stream.fileno()).st_size != files[name]["bytes"]
+                        or hashlib.file_digest(stream, "sha256").hexdigest() != files[name]["sha256"]):
+                    raise ValueError("modified_release_file")
+    if found != allowed or (root / MANAGED_RELEASE_MARKER).read_bytes() != b"chem.compute.managed-release.v1\n":
+        raise ValueError("release_inventory_changed")
+    config = {"mcpServers": {"chem-compute": {
+        "command": binding["python"], "args": ["-I", str(root / "launch.py")]}}}
+    if (root / "mcp-config.json").read_text() != json.dumps(config, indent=2) + "\n":
+        raise ValueError("modified_release_config")
+    return checked
+
+
+@serialized_activation
+def _retire_one(manager: Path, binding: dict) -> None:
+    path = state_path(manager)
+    state = _read_state(path)
+    root = Path(binding["release"])
+    active = Path(state["current"]["release"])
+    if (manager.name != "manager" or not state.get("shared_skills_root")
+            or binding not in state["retiring"] or not active.is_dir()
+            or (root.exists() and root.samefile(active))
+            or root.parent != path.parent.parent / "releases" or root.resolve() != root
+            or root.is_symlink() or root.is_mount()):
+        raise ValueError("unsafe_retirement_target")
+    with _transition_lock(root.with_name(f".{root.name}.install-lock")):
+        if root.exists():
+            guard = root.with_name(f".{root.name}.runtime-lock.sqlite3")
+            if guard.is_symlink() or not guard.is_file():
+                raise ValueError("runtime_guard_missing")
+            with closing(sqlite3.connect(guard.as_uri() + "?mode=rw", uri=True, timeout=0)) as db:
+                if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                    raise ValueError("runtime_guard_invalid")
+                db.execute("BEGIN EXCLUSIVE")
+                db.execute("SELECT id FROM release_guard").fetchone()
+                checked = _verify_retiring_release(root, binding)
+                if _holders([root])[root]:
+                    raise BlockingIOError("release in use")
+                # Detect edits during hashing. Never recursively remove unlisted data.
+                if set(root.rglob("*")) != checked.keys():
+                    raise ValueError("release_inventory_changed")
+                for item, identity in checked.items():
+                    info = item.lstat()
+                    if (info.st_ino, info.st_ctime_ns) != identity:
+                        raise ValueError("release_changed_during_retirement")
+                for item in reversed(checked):
+                    if item.is_dir():
+                        item.rmdir()
+                    else:
+                        item.unlink()
+                root.rmdir()
+        state["retiring"].remove(binding)
+        _replace_text(path, json.dumps(state, indent=2), prefix=".retire-")
+
+
+def _wait_for_exit(pids: set[int]) -> None:
+    if sys.platform == "darwin" and pids:
+        import select
+
+        with closing(select.kqueue()) as queue:
+            try:
+                queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                               flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+                               for pid in pids], 1, 60)
+            except OSError:
+                time.sleep(1)
+    else:
+        time.sleep(3 if pids else 1)
+
+
+def _retire_pending(manager: Path) -> None:
+    path = state_path(manager)
+    while True:
+        try:
+            with _transition_lock(manager / ".retirement.lock"):
+                state = _read_state(path)
+                pending = state.get("retiring", [])
+                if not pending or not state.get("shared_skills_root"):
+                    return
+                owners = _holders([Path(row["release"]) for row in pending])
+                holders_seen = set()
+                busy = False
+                for binding in pending:
+                    if holders := owners[Path(binding["release"])]:
+                        holders_seen.update(holders)
+                        continue
+                    try:
+                        _retire_one(manager, binding)
+                    except ManagerFailure as exc:
+                        busy |= exc.error_code == "activation_in_progress"
+                    except BlockingIOError:
+                        busy = True
+                    except sqlite3.OperationalError as exc:
+                        busy |= exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                        # Unknown or edited content stays on disk and in the pointer.
+                        continue
+                if busy or holders_seen:
+                    _wait_for_exit(set() if busy else holders_seen)
+                    continue
+            # A concurrent activation may have enqueued work while we held the
+            # waiter lock. After release, later activations can start a new waiter.
+            if _read_state(path)["current"] == state["current"]:
+                return
+        except ManagerFailure:
+            return  # Another activation already started a waiter.
+
+
 def pin_release(release: Path) -> None:
     marker = release / MANAGED_RELEASE_MARKER
     if marker.is_symlink() or marker.is_junction() or (marker.exists() and not marker.is_file()):
@@ -787,6 +989,8 @@ def rollback(root: Path) -> dict:
     if not previous:
         raise _manager_failure(
             "previous_release_missing",
+            "共享安装不留回滚副本。需要旧版时重新安装到新目录再 activate。"
+            if state.get("shared_skills_root") else
             "先 activate 另一个有效 release, 或检查 active-release.json 的 previous 指针.",
         )
     if not isinstance(previous, dict) or any(
@@ -818,6 +1022,9 @@ def _unexpected_os_failure(operation: str, exc: OSError) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None and sys.argv[1:2] == ["_retire"] and len(sys.argv) == 3:
+        _retire_pending(Path(sys.argv[2]))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["diagnose", "activate", "rollback"])
     parser.add_argument("--manager-root", type=Path)

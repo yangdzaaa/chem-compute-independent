@@ -280,6 +280,7 @@ def install_project(
     source_root: Path = ROOT,
     *,
     overwrite: bool = False,
+    managed: bool = False,
 ) -> dict[str, Any]:
     source_root = source_root.expanduser().resolve()
     install_root = install_root.expanduser().absolute()
@@ -302,7 +303,9 @@ def install_project(
     try:
         installer = _load_installer(source_root)
         install_function = installer.install_overwrite if overwrite else installer.install
-        installed = Path(install_function(install_root))
+        if managed and overwrite:
+            raise ValueError("managed_install_requires_new_release")
+        installed = Path(install_function(install_root, **({"managed": True} if managed else {})))
     except Exception as exc:  # pragma: no cover - exact installer errors vary by platform
         result = {
             **report,
@@ -346,6 +349,13 @@ def install_project(
         str(installed_requirements),
     ]
     result = report.copy()
+    manifest = installed / "install-manifest.json"
+    if manifest.is_file() and (shared := json.loads(manifest.read_bytes()).get("shared_skills_root")):
+        result["shared_skills_root"] = shared
+        result["managed_scope"] = [
+            "schemas and installation metadata" if item.startswith("schemas,") else item
+            for item in result["managed_scope"]
+        ]
     result["next_actions"] = [
         action
         for action in _next_actions(
@@ -688,6 +698,7 @@ def main(argv: list[str] | None = None) -> int:
     install = subparsers.add_parser("install", help="安装当前项目的独立运行副本")
     install.add_argument("--install-root", type=Path, required=True)
     install.add_argument("--source-root", type=Path, default=ROOT)
+    install.add_argument("--managed", action="store_true", help="本机 releases/<版本> 共用项目 Skill, 切换后清理空闲旧版")
     install.add_argument(
         "--overwrite",
         action="store_true",
@@ -718,6 +729,7 @@ def main(argv: list[str] | None = None) -> int:
             arguments.install_root,
             arguments.source_root,
             overwrite=arguments.overwrite,
+            managed=arguments.managed,
         )
     elif arguments.operation == "recover":
         payload = recover_install(arguments.install_root, arguments.backup)

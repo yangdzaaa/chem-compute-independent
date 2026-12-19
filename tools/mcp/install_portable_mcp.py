@@ -141,6 +141,12 @@ if not verify_mode or (not files_only and lock_path.exists()):
         ) from None
 
 runtime_files = {}
+os.environ.pop("CHEM_COMPUTE_SHARED_SKILLS_ROOT", None)
+if manifest.get("shared_skills_root"):
+    shared = Path(manifest["shared_skills_root"])
+    if not shared.is_absolute() or (verify_mode and not (shared / "chem-knowledge/SKILL.md").is_file()):
+        fail("shared_skills_unavailable", manifest_verified=True)
+    os.environ["CHEM_COMPUTE_SHARED_SKILLS_ROOT"] = str(shared)
 known_src = set()
 hash_buffer = memoryview(bytearray(256 * 1024))
 verified_bytes = 0
@@ -286,6 +292,23 @@ if verify_mode:
     raise SystemExit(0)
 
 os.environ["CHEM_COMPUTE_INSTALL_ROOT"] = str(root)
+if manifest.get("shared_skills_root") and not probe_mode:
+    # Resume unfinished retirements after a reboot, without polling on normal starts.
+    import fcntl
+    import subprocess
+    manager = root.parent.parent / "manager"
+    try:
+        state = json.loads((manager / "active-release.json").read_bytes())
+        if state.get("retiring") and state["current"]["manifest_sha256"] == manifest_digest:
+            with (manager / ".retirement.lock").open("a") as gate:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            subprocess.Popen(
+                [sys.executable, "-I", str(root / "manage.py"), "_retire", str(manager)],
+                cwd=manager, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
 os.environ["CHEM_COMPUTE_REPO_ROOT"] = str(root)
 # Checkout provenance is supplied by the manifest. An inherited developer override
 # must not mask this installed runtime's actual content version.
@@ -401,6 +424,12 @@ def _copy_ignore(directory: str, names: list[str]) -> set[str]:
     ignored = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".*", "*.egg-info")(
         directory, names
     )
+    # Private ChemExpert records and indexes are local data even for portable builds.
+    knowledge = SOURCE_ROOT / ".codex/skills/chem-knowledge/assets/chemexpert-73"
+    if Path(directory) == knowledge:
+        ignored.update(shutil.ignore_patterns("*.json", "handbook.html")(directory, names))
+    elif Path(directory) == knowledge / "integration":
+        ignored.update(shutil.ignore_patterns("*.sqlite3*")(directory, names))
     for name in set(names) - ignored:
         path = Path(directory) / name
         metadata = path.lstat()
@@ -430,7 +459,7 @@ def _clone_large_asset(source: Path, target: Path) -> bool:
     return clone is not None and clone(os.fsencode(source), os.fsencode(target), 0) == 0
 
 
-def _write_snapshot(root: Path, launch_root: Path) -> None:
+def _write_snapshot(root: Path, launch_root: Path, *, managed: bool = False) -> None:
     workbench_assets = _workbench_assets(SOURCE_ROOT, verify_hashes=False)
     root.mkdir()
     requirements = {"mcp>=1.28.0,<2", "PyYAML>=6.0", "jsonschema>=4.23"}
@@ -474,6 +503,8 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
             if not item.startswith("chem-compute-")
         )
         for name, dependencies in metadata["project"].get("optional-dependencies", {}).items():
+            if managed:
+                continue
             extras = root / "requirements-extras"
             extras.mkdir(exist_ok=True)
             lock_root = SOURCE_ROOT / "tools" / "mcp" / "portable-extras"
@@ -492,7 +523,19 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
     }
     if difference := expected.symmetric_difference(versions):
         raise ValueError("portable_package_selection_mismatch:" + ",".join(sorted(difference)))
-    _copy_tree(SOURCE_ROOT / "tools" / "mcp", root / "tools" / "mcp", copy)
+    mcp = SOURCE_ROOT / "tools" / "mcp"
+    if managed:
+        def runtime_ignore(directory, names):
+            ignored = _copy_ignore(directory, names)
+            if Path(directory) == mcp:
+                ignored.update({"portable-extras", "portable-requirements.in", "portable-requirements.lock",
+                                "manage_portable_mcp.py", "install_portable_mcp.py",
+                                "install_local_codex_mcp.ps1", "README.md"})
+            return ignored
+
+        shutil.copytree(mcp, root / "tools" / "mcp", ignore=runtime_ignore, copy_function=copy)
+    else:
+        _copy_tree(mcp, root / "tools" / "mcp", copy)
     _copy_source(SOURCE_ROOT / "tools" / "design_kb.py", root / "tools" / "design_kb.py", copy)
     _copy_workbench(SOURCE_ROOT, root, workbench_assets, copy)
     assets_root = "apps/research_workbench"
@@ -512,16 +555,22 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
                 and inventory[f"{assets_root}/{relative}"]["sha256"] != expected_digest
             ):
                 raise ValueError(f"workbench_asset_hash_mismatch:{relative}")
-    for directory in ("schemas", "fixtures"):
-        if (SOURCE_ROOT / directory).is_dir():
-            _copy_tree(SOURCE_ROOT / directory, root / directory, copy)
+    if (SOURCE_ROOT / "schemas").is_dir():
+        _copy_tree(SOURCE_ROOT / "schemas", root / "schemas", copy)
     (root / "docs").mkdir()
-    for name in ("MCP_USAGE.md", "MCP_PORTABLE_INSTALL.md", "advanced-molecular-analysis.md", "advanced-analysis-windows-handoff.md"):
-        _copy_source(SOURCE_ROOT / "docs" / name, root / "docs" / name, copy)
     reference = Path("docs/usage/VASP_INCAR_TAG_REFERENCE.md")
     (root / reference.parent).mkdir()
     _copy_source(SOURCE_ROOT / reference, root / reference, copy)
-    _copy_tree(SOURCE_ROOT / ".codex" / "skills", root / "skills", copy)
+    skills = SOURCE_ROOT / ".codex" / "skills"
+    if not managed:
+        if (SOURCE_ROOT / "fixtures").is_dir():
+            _copy_tree(SOURCE_ROOT / "fixtures", root / "fixtures", copy)
+        for name in ("MCP_USAGE.md", "MCP_PORTABLE_INSTALL.md", "advanced-molecular-analysis.md",
+                     "advanced-analysis-windows-handoff.md"):
+            _copy_source(SOURCE_ROOT / "docs" / name, root / "docs" / name, copy)
+        _copy_tree(skills, root / "skills", copy)
+    elif not (skills / "chem-knowledge" / "SKILL.md").is_file():
+        raise ValueError("shared_skills_unavailable")
     release_id = uuid4().hex
     (root / "launch.py").write_text(
         LAUNCHER.replace("@RELEASE_ID@", release_id), encoding="utf-8"
@@ -543,7 +592,7 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
     _copy_source(
         SOURCE_ROOT / "tools" / "mcp" / "manage_portable_mcp.py", root / "manage.py", copy
     )
-    for stem in ("gaussian-analysis", "visualization"):
+    for stem in (() if managed else ("gaussian-analysis", "visualization")):
         _copy_source(
             SOURCE_ROOT / "tools" / "mcp" / "portable-extras" / f"{stem}.lock",
             root / "requirements-extras" / f"{stem}.txt",
@@ -573,6 +622,7 @@ def _write_snapshot(root: Path, launch_root: Path) -> None:
         commit, dirty = None, None
     manifest = {
         "schema_version": "chem.compute.portable-install.v1",
+        **({"shared_skills_root": str(skills)} if managed else {}),
         "created_at": datetime.now(UTC).isoformat(),
         "source_commit": commit,
         "source_tree_dirty": dirty,
@@ -887,7 +937,7 @@ def _session_guard(root: Path):
         raise ValueError("install_runtime_lock_unavailable") from exc
 
 
-def _publish_new(root: Path, launch_root: Path) -> Path:
+def _publish_new(root: Path, launch_root: Path, *, managed: bool = False) -> Path:
     if root.exists():
         raise ValueError("install_root_must_be_new: existing installations are never overwritten")
     backups = recovery_candidates(root)
@@ -895,7 +945,7 @@ def _publish_new(root: Path, launch_root: Path) -> Path:
         raise ValueError(f"install_recovery_required:{backups[0]}")
     with tempfile.TemporaryDirectory(prefix=f".{root.name}.stage-", dir=root.parent) as directory:
         staged = Path(directory) / "install"
-        _write_snapshot(staged, launch_root)
+        _write_snapshot(staged, launch_root, managed=managed)
         _verify_candidate(staged)
         if root.exists() or root.is_symlink():
             raise ValueError("install_root_must_be_new: install destination appeared during copy")
@@ -904,11 +954,20 @@ def _publish_new(root: Path, launch_root: Path) -> Path:
     return root
 
 
-def install(install_root: Path) -> Path:
+def _shares_skills(root: Path) -> bool:
+    state = root.parent.parent / "manager" / "active-release.json"
+    return (root.parent.name == "releases" and state.is_file() and not state.is_symlink()
+            and bool(json.loads(state.read_bytes()).get("shared_skills_root")))
+
+
+def install(install_root: Path, *, managed: bool = False) -> Path:
     root = _destination(install_root)
+    managed = managed or _shares_skills(root)
+    if managed and (os.name != "posix" or root.parent.name != "releases"):
+        raise ValueError("managed_install_requires_posix_releases_directory")
     root.parent.mkdir(parents=True, exist_ok=True)
     with _install_lock(root):
-        return _publish_new(root, root)
+        return _publish_new(root, root, managed=managed)
 
 
 def _preserve_existing_resources(root: Path, staged: Path) -> None:
@@ -948,6 +1007,8 @@ def install_overwrite(install_root: Path) -> Path:
     """Replace an existing managed Chem Compute install safely."""
 
     root = _destination(install_root)
+    if _shares_skills(root):
+        raise ValueError("install_managed_release_requires_manager")
     root.parent.mkdir(parents=True, exist_ok=True)
     with _install_lock(root):
         return _replace_managed_install(root)

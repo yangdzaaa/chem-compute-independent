@@ -1,10 +1,30 @@
 # MCP 跨电脑独立安装
 
-本机同时用于项目开发和 Chem Compute 日常使用。源码仓库仅用于开发；日常运行应使用仓库外的独立安装副本和运行环境。本文记录安装布局与操作方式；仅检查或规划不代表已经安装依赖、创建运行副本或注册 MCP 客户端。
+日常运行从仓库外的发行目录加载程序。长期在同一台电脑上使用时可以共享解释器和科研资料。需要搬迁到另一台电脑时使用独立安装。
 
 开发仓库只用于修改代码。安装目录保存程序，实际项目目录保存任务，外部证据目录保存授权和执行证据。这三个目录应分开；程序会拒绝把源码或安装目录及其子目录当作实际项目。
 
-### 本机 macOS 目录规划
+## 本机托管安装
+
+本机 macOS 使用现有共享 Python，不为每次升级创建环境。在主工作区执行以下命令，每次使用新的发行目录。
+
+```sh
+PY="$HOME/Python/environments/main-py312/bin/python"
+BASE="$HOME/Chem_Compute"
+R="$BASE/releases/$(git rev-parse --short=8 HEAD)"
+"$PY" tools/codex_install.py install --managed --install-root "$R" &&
+"$PY" tools/codex_install.py verify --install-root "$R" &&
+"$PY" "$R/manage.py" activate --manager-root "$BASE/manager" --release "$R" --python "$PY" &&
+"$PY" tools/codex_install.py verify --install-root "$BASE/mcp-session-safe-20261118"
+```
+
+保留已注册的入口。新会话加载当前发行，已有进程继续使用各自的版本。发行目录包含程序、工作台资源、运行参考和校验清单。清单的 `shared_skills_root` 指向主工作区的 `.codex/skills`，各版共用其下的 ChemExpert 和 VASP 资料。保持该路径稳定，切勿指向临时工作树。资料单独维护，不随程序冻结。复现检索时记录资料快照。
+
+托管模式不设回滚指针。切版后 `active-release.json` 的 `retiring` 仅记录待清理的旧发行。清理进程等待运行锁和本机进程占用解除，再核对发行身份、文件清单及内容。重启后下次启动可接续。若占用无法确认、文件被改动或多出非缓存文件，保留目录供核查。需要切回某份源码时从对应提交重新安装并启用。不要对活动目录使用 `--overwrite`。
+
+下文的独立安装和回滚操作适用于未启用 `--managed` 的独立环境。跨机副本带有技能指南，也排除个人索引、手册和原始记录，数据准备见[知识库说明](../.codex/skills/chem-knowledge/SKILL.md)。
+
+### 独立安装的 macOS 目录示例
 
 在本机使用默认账户目录变量 `$HOME`，建议按以下职责放置文件，所有 Chem Compute 文件均位于源码仓库之外：
 
@@ -245,7 +265,7 @@ python /absolute/path/release/manage.py activate --manager-root /absolute/path/m
 如果 `dependency` 指出核心依赖缺失或导入失败，用该解释器核对锁定依赖，再执行诊断。可选科学库由实际域工具报告。
 恢复命令遇到 `install_recovery_backup_integrity_failed`、`install_recovery_backup_not_a_candidate`
 或 `install_recovery_root_occupied` 时，先按错误字段核对备份和原路径，不要改名或覆盖未知目录。
-启用时记录当前与上一发行的路径、解释器和清单 SHA-256，并以独占锁保护原子指针切换。
+独立安装启用时记录当前与上一发行的路径、解释器和清单 SHA-256，并以独占锁保护原子指针切换。本机托管安装仅记录当前版本与待清理项。
 较早绑定位可能缺少清单摘要。用新版 manager 重新启用并核验该发行后，后续启动会核对清单和启动器字节。
 重复启用同一发行保留回滚目标。若启动报 `manager_release_manifest_mismatch`，或回滚报
 `rollback_release_identity_mismatch`，用 `verify` 核对生效入口，再对照原发行的清单和回执。

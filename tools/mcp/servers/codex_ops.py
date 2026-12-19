@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
@@ -12,6 +13,8 @@ SKILL_ROOTS = [
     Path.home() / ".agents" / "skills",
     Path.home() / ".cc-switch" / "skills",
 ]
+if (shared_skills := os.environ.get("CHEM_COMPUTE_SHARED_SKILLS_ROOT")) and Path(shared_skills).is_absolute():
+    SKILL_ROOTS.insert(0, Path(shared_skills))
 
 
 def tools() -> list[ToolSpec]:
@@ -30,7 +33,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="codex_ops_list_skills",
-            description="List installed Codex skills from audited local skill roots.",
+            description="List Codex skills, searching the managed installation's shared skills first.",
             input_schema=object_schema(
                 {
                     "filter": {"type": "string"},

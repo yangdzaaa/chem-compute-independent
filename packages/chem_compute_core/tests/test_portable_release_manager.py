@@ -18,6 +18,91 @@ ROOT = Path(__file__).resolve().parents[3]
 MANAGER_SCRIPT = ROOT / "tools" / "mcp" / "manage_portable_mcp.py"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="local managed release")
+def test_managed_releases_share_skills_and_retire_only_when_idle(tmp_path):
+    import time
+
+    from tools.mcp import install_portable_mcp as installer
+    from tools.mcp import manage_portable_mcp as manager
+
+    home = tmp_path.resolve()
+    root = home / "manager"
+    python = Path(sys.executable)
+    first = installer.install(home / "releases/first", managed=True)
+    result = manager.activate(root, first, python)
+    second = installer.install(home / "releases/second")
+    for release in (first, second):
+        manifest = json.loads((release / "install-manifest.json").read_bytes())
+        assert Path(manifest["shared_skills_root"]) == ROOT / ".codex/skills"
+        assert not (release / "skills").exists()
+        assert not (release / "fixtures").exists()
+        assert not (release / "requirements-extras").exists()
+        assert not any(k.startswith("skills/") for k in manifest["files"])
+    assert result["current"]["python"] == str(python)
+    assert result["shared_skills_root"] == str(ROOT / ".codex/skills")
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=first, stdin=subprocess.PIPE
+    )
+    try:
+        result = manager.activate(root, second, python)
+        assert not result.get("previous")
+        assert first.exists() and second.exists()
+        assert manager.activate(root, second, python)["current"] == result["current"]
+        with pytest.raises(manager.ManagerFailure, match="previous_release_missing"):
+            manager.rollback(root)
+    finally:
+        child.communicate(timeout=10)
+    for _ in range(150):
+        state = json.loads((root / "active-release.json").read_bytes())
+        if not first.exists() and not state.get("retiring"):
+            break
+        time.sleep(0.1)
+    assert not first.exists() and second.exists()
+    assert not state.get("retiring")
+    with pytest.raises(ValueError, match="requires_manager"):
+        installer.install_overwrite(second)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local managed release")
+def test_retirement_checks_identity_runtime_and_user_edits(tmp_path, monkeypatch):
+    import py_compile
+    import sqlite3
+    from contextlib import closing
+
+    from tools.mcp import install_portable_mcp as installer
+    from tools.mcp import manage_portable_mcp as manager
+
+    monkeypatch.setattr(manager, "_start_retirement", lambda *_: None)
+    home = tmp_path.resolve()
+    root = home / "manager"
+    first = installer.install(home / "releases/first", managed=True)
+    binding = manager.activate(root, first, Path(sys.executable))["current"]
+    second = installer.install(home / "releases/second")
+    manager.activate(root, second, Path(sys.executable))
+    with pytest.raises(ValueError, match="identity_changed"):
+        manager._verify_retiring_release(first, {**binding, "release_id": "different"})
+    with closing(sqlite3.connect(first.parent / ".first.runtime-lock.sqlite3")) as db:
+        db.execute("BEGIN")
+        db.execute("SELECT id FROM release_guard").fetchone()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            manager._retire_one(root, binding)
+    note = first / "results.txt"
+    note.write_text("keep")
+    with pytest.raises(ValueError, match="unmanaged_release_entry"):
+        manager._retire_one(root, binding)
+    assert note.read_text() == "keep"
+    note.unlink()
+    program = first / "launch.py"
+    data = program.read_bytes()
+    program.write_bytes(b"!" + data[1:])
+    with pytest.raises(ValueError, match="modified_release_file"):
+        manager._retire_one(root, binding)
+    program.write_bytes(data)
+    py_compile.compile(str(program), doraise=True)
+    manager._retire_one(root, binding)
+    assert not first.exists() and second.exists()
+
+
 def _manager_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(MANAGER_SCRIPT), *args],
@@ -33,6 +118,11 @@ def test_immutable_activation_and_rollback_reverify_each_release(tmp_path):
     installer = importlib.import_module("install_portable_mcp")
     manager = importlib.import_module("manage_portable_mcp")
     first = installer.install(tmp_path / "first")
+    knowledge = first / "skills/chem-knowledge/assets/chemexpert-73"
+    assert (knowledge / "search.py").is_file()
+    assert not list(knowledge.glob("*.json"))
+    assert not list((knowledge / "integration").glob("*.sqlite3*"))
+    assert not (knowledge / "handbook.html").exists()
     second = installer.install(tmp_path / "second")
     root = tmp_path / "manager"
     manager.activate(root, first, Path(sys.executable))
