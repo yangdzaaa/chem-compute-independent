@@ -369,7 +369,7 @@ def mcp_success_call_result(
     if (
         not full_receipt
         and structured_content.get("contract_version") == PROJECT_FACADE_CONTRACT_VERSION
-        and payload.get("engine") == "vasp"
+        and payload.get("engine") in {"vasp", "gaussian", "orca", "md", "gromacs", "ml"}
         and payload.get("execution_mode") in {"assist", "reproducible"}
     ):
         details = structured_content.get("details") or {}

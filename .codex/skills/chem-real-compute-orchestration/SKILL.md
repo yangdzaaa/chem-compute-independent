@@ -78,6 +78,8 @@ This skill applies before any real:
 
 实时监控时首次用 `chem_compute_project_status` 传 `task_ids` 或 `status_scope="project"`。后续直接用返回的 `next_observation` 查询变化，保留原项目与执行模式，无需再发整批映射。当前快照翻页用 `next_page_cursor` 作为 `page_cursor`。也可带原筛选条件和上次的 `page_token` 值作为 `since_token`。单个 `task_id` 带增量条件时走单项概览。基线失效时按原选择重查，先核对 `source`、`issues`、计数和变化是否可判定。空变化列表不表示作业结束。
 
+项目状态回执在 assist/reproducible 下会压缩 VASP、Gaussian、ORCA、MD、GROMACS 和 ML 的监控细节，保留调度状态、进度、错误和下一步。需要原始监控快照时显式传 `receipt_detail="full"`。
+
 先用 `chem_compute_list_servers` 确定域。Codex 下目录默认每页 16 项，沿 `next_call` 继续。已知名称就直接读输入定义，需要输出结构和示例再指定 `detail=full`。保留 `schema_version`，同一查询带 `if_schema_version` 后仅在 `not_modified=true` 且自己保有原定义时复用。已缓存的定义无需每步重复查。
 
 ```json mcp=chem_compute_list_tools case=reuse_definition

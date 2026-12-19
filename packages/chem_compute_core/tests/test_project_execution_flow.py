@@ -130,6 +130,27 @@ def test_engine_submit_mcp_receipt_only_exposes_job_and_monitor(project, engine,
     assert full == payload
 
 
+@pytest.mark.parametrize("engine", ["gaussian", "orca", "md", "gromacs", "ml"])
+def test_engine_status_mcp_receipt_compacts_monitor_details(engine, project):
+    server, _, _ = project
+    scheduler = {"status": "running", "job_id": "123"}
+    payload = {
+        "contract_version": server.PROJECT_FACADE_CONTRACT_VERSION,
+        "action": "status", "engine": engine, "execution_mode": "assist",
+        "status": "running", "task_id": "status_case-1", "job_id": "123",
+        "details": {
+            "scheduler_observation": scheduler,
+            "monitor_snapshot": {"raw": "large snapshot"},
+            "progress": {"result": {"tasks": [{"workdir": "/scratch/task", "raw": "tail"}]}},
+        },
+    }
+    result = server.mcp_success_call_result(payload).structuredContent
+    assert result["details"]["scheduler_observation"] == scheduler
+    assert result["details"]["progress"]["tasks"] == [{"workdir": "/scratch/task"}]
+    assert "monitor_snapshot" not in result["details"]
+    assert server.mcp_success_call_result(payload, full_receipt=True).structuredContent == payload
+
+
 @pytest.mark.parametrize("status,reused", [("ok", False), ("completed", False), ("completed", True)])
 def test_ml_batch_mcp_receipt_without_scheduler_job(project, status, reused):
     server, _, _ = project
