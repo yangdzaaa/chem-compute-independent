@@ -51,6 +51,11 @@ def test_openmm_engine_stdio(tmp_path):
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             await session.call_tool("chem_compute_list_servers", {})
+            profile = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-engine", tool="md_engine_profile", arguments={}),
+            )
+            assert "CPU" in profile.structuredContent["result"]["local"]["openmm_platforms"]
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-engine", tool="md_engine_openmm_run", detail="full"),

@@ -353,10 +353,21 @@ def remote_schema(_module: str, _executable: str) -> JsonDict:
 
 def md_engine_profile(_arguments: JsonDict) -> JsonDict:
     audit_text = read_audit_text("cluster-yzw-audit.txt")
+    local = {"python": MAIN_PYTHON, "openmm": "unavailable", "openmm_platforms": []}
+    try:
+        import openmm
+
+        local["openmm"] = getattr(openmm, "__version__", "unknown")
+        local["openmm_platforms"] = [
+            openmm.Platform.getPlatform(index).getName()
+            for index in range(openmm.Platform.getNumPlatforms())
+        ]
+    except (ImportError, OSError, RuntimeError) as exc:
+        local["openmm_error"] = type(exc).__name__
     return md_engine_boundary_payload(
         {
             "status": "ok",
-            "local": {"python": MAIN_PYTHON, "openmm": "main-python audit"},
+            "local": local,
             "remote": {
                 "target": "yzw-cluster",
                 "module_hints": [
