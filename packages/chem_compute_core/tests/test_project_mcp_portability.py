@@ -119,7 +119,7 @@ def test_install_retries_after_disk_full_without_publishing_partial_copy(tmp_pat
     root = tmp_path / "试验 install"
     real_write = installer._write_snapshot
 
-    def interrupted_copy(staged, _launch_root):
+    def interrupted_copy(staged, _launch_root, *, managed=False):
         staged.mkdir()
         (staged / "partial").touch()
         raise OSError(errno.ENOSPC, "simulated disk full")
