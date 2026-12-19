@@ -56,6 +56,9 @@ def test_openmm_engine_stdio(tmp_path):
                 dict(server="md-engine", tool="md_engine_profile", arguments={}),
             )
             assert "CPU" in profile.structuredContent["result"]["local"]["openmm_platforms"]
+            assert set(profile.structuredContent["result"]["local"]["executables"]) == {
+                "gromacs", "lammps", "cp2k", "qe", "plumed"
+            }
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-engine", tool="md_engine_openmm_run", detail="full"),

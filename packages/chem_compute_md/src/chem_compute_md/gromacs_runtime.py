@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shutil
 import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
@@ -353,6 +354,20 @@ def remote_schema(_module: str, _executable: str) -> JsonDict:
 
 def md_engine_profile(_arguments: JsonDict) -> JsonDict:
     audit_text = read_audit_text("cluster-yzw-audit.txt")
+    executable_names = {
+        "gromacs": ("gmx", "gmx_mpi"),
+        "lammps": ("lmp", "lmp_mpi", "lammps"),
+        "cp2k": ("cp2k.psmp", "cp2k.ssmp", "cp2k"),
+        "qe": ("pw.x",),
+        "plumed": ("plumed",),
+    }
+    local_executables = {
+        engine: next(
+            (str(Path(path).resolve()) for name in names if (path := shutil.which(name))),
+            None,
+        )
+        for engine, names in executable_names.items()
+    }
     local = {"python": MAIN_PYTHON, "openmm": "unavailable", "openmm_platforms": []}
     try:
         import openmm
@@ -367,7 +382,7 @@ def md_engine_profile(_arguments: JsonDict) -> JsonDict:
     return md_engine_boundary_payload(
         {
             "status": "ok",
-            "local": local,
+            "local": {**local, "executables": local_executables},
             "remote": {
                 "target": "yzw-cluster",
                 "module_hints": [
