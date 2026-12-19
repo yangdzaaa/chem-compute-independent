@@ -79,7 +79,12 @@ def skill_example(
     """Read only the named JSON arguments. The test chooses the allowed MCP operation."""
     if skills_root is None:
         binding = portable_test_binding()
-        skills_root = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
+        if binding:
+            release = binding[1]
+            manifest = json.loads((release / "install-manifest.json").read_bytes())
+            skills_root = Path(manifest.get("shared_skills_root") or release / "skills")
+        else:
+            skills_root = ROOT / ".codex" / "skills"
     path = skills_root / skill
     marker = f"```json mcp={example}"
     if case is not None:

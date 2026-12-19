@@ -559,10 +559,14 @@ raise SystemExit(chem_mcp_server.main([]))
 def test_independent_batch_preserves_engine_target_without_dependencies_through_stdio(project):
     from _mcp_test_helpers import start_mcp_server
 
-    _, args, _ = project
+    _, args, evidence = project
     name = "chem_compute_project_batch"
     example = skill_example("chem-real-compute-orchestration", name, case="independent_mixed_preview")
-    process = start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": args["project_root"]})
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": args["project_root"],
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_EXECUTION_MODE": "assist",
+    })
     try:
         initialize_mcp(process)
         assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
@@ -573,7 +577,7 @@ def test_independent_batch_preserves_engine_target_without_dependencies_through_
         preview = call_mcp_tool(process, name, example, 4)
         assert [row["task_id"] for row in preview["tasks"]] == ["vasp-relax", "orca-relax"]
         for row, task in zip(preview["tasks"], example["tasks"], strict=True):
-            assert row["preparation"]["engine"] == task["engine"]
+            assert row.get("preparation", {}).get("engine") == task["engine"], row
             assert row["preparation"].get("execution_performed") is not True
         rejected = call_mcp_tool(process, name, {**example, "submission_mode": "array"}, 5)
         assert rejected["blockers"] == ["native_batch_array_requires_vasp"]
