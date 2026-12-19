@@ -35,6 +35,8 @@ When the submit route supports a background monitor, the Agent selects its notif
 
 ## Ordinary Work: assist and reproducible
 
+各个输入已就绪的计算独立排队，不按提交顺序设置 Slurm 依赖。依赖上游检查点时先核对文件与来源。项目提交返回 `project_concurrency_limit_reached` 且明确未提交时，等额度释放后只重试该项。提交结果不明时先对账。
+
 Use `assist` for ordinary calculations; `reproducible` also does not require the full research approval chain. Do not request `ResearchDecisionPackage`, `TaskCenter`, `StateCenter`, or signed scientific review for routine preparation, execution, or analysis.
 
 - Read-only status, log reading, and local parsing need no write ticket. `chem_compute_project_collect` defaults to a preview; `execute=true` performs collection under the applicable project authorization scope.

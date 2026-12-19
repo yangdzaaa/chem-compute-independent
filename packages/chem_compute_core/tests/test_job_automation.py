@@ -153,7 +153,7 @@ def test_worker_advances_completed_branch_and_never_repeats_after_crash(project,
     from project_worker import tick
 
     _, args, _ = project
-    args = initial_task(args)
+    args = initial_task({**args, "scheduler_dependency": "afterany:42"})
     args["scheduler_workdir"] = args["remote_root"] + "/array-control"
     state = worker_state(args)
     calls = []
@@ -182,6 +182,7 @@ def test_worker_advances_completed_branch_and_never_repeats_after_crash(project,
     )
     assert updated["branches"][0]["index"] == 1
     assert len(calls) == 1
+    assert "scheduler_dependency" not in calls[0]
     state["branches"][0].update(index=0, status="advancing")
     tick(tmp_path, state, {}, {})
     assert state["branches"][0]["index"] == 1
@@ -546,11 +547,12 @@ def test_job_automation_never_downgrades_controlled_mode(project):
         )
 
 
-@pytest.mark.parametrize(
-    "submit_state", ["submitted", "blocked", "uncertain", "creation_blocked", "start_blocked"]
-)
+@pytest.mark.parametrize(("submit_state", "cap"), [
+    ("submitted", 1), ("submitted", None), ("blocked", 1), ("uncertain", 1),
+    ("creation_blocked", 1), ("start_blocked", 1),
+])
 def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
-    project, monkeypatch, submit_state
+    project, monkeypatch, submit_state, cap
 ):
     import project_array
     import project_background
@@ -564,7 +566,7 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
             "engines": ["vasp"],
             "allowed_operations": ["prepare", "submit"],
             "resource_budget": "nodes<=1; ntasks<=2",
-            "max_concurrent_nodes": 1,
+            **({"max_concurrent_nodes": cap} if cap is not None else {}),
             "walltime_budget": "00:02:00",
             "ttl_seconds": 600,
             "expected_artifacts": ["OUTCAR", "OSZICAR", "vasprun.xml", "CONTCAR"],
@@ -672,6 +674,9 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
         return
 
     assert result["submission_performed"], result
+    assert "--array=0-1%1" in scheduler_calls[0]
+    assert "--dependency" not in scheduler_calls[0]
+    assert ("reserved_nodes=" in scheduler_calls[0]) == (cap is not None)
     assert [row["job_id"] for row in result["tasks"]] == ["999_0", "999_1"]
     assert terminal_events == [
         ("completed", "submitted", "999_0"),

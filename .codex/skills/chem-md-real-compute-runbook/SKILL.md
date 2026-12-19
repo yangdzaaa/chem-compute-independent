@@ -23,6 +23,8 @@ Use `chem_compute_project_*` or the applicable domain tool first for every MD op
 
 ## Ordinary Work: assist and reproducible
 
+独立轨迹和各个已就绪的采样窗口直接排队，不按提交顺序设置 Slurm 依赖。需要上一阶段输出时先核对实际检查点和输入。提交进程会清除登录环境遗留的作业依赖。
+
 For multiple saved MD analyses use `chem_compute_project_tasks` with `view=results` and `task_ids`. Review available sampling and MSD fit diagnostics, units and limitations. A stored candidate diffusion coefficient requires separate scientific review. Reanalyze changed trajectories before comparing them.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from MD statistical qualification. `controlled` gates still apply.

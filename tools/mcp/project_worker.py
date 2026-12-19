@@ -563,6 +563,9 @@ def tick(directory, state, facade, task_tools):
             if (directory / "stop").exists() or time.time() >= state["deadline"]:
                 branch["status"] = "waiting"
                 continue
+            # Hydration restores the current job's submission settings. They
+            # must not impose its Slurm dependency on the next stage.
+            args.pop("scheduler_dependency", None)
             result = task_tools["advance"](
                 {
                     **args,

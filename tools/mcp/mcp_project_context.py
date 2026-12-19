@@ -727,6 +727,16 @@ def _project_facade_projection(
                     submission_uncertain=True, next_action="reconcile", retry_permitted=False,
                     scheduler_accepted=False, submit_executed=False,
                 )
+            elif ("project_concurrency_limit_reached" in blockers
+                  and job_context.get("submission_attempted") is False
+                  and job_context.get("retry_permitted") is True
+                  and not job_context.get("recording_error")):
+                status = "blocked"
+                extra_payload.update(
+                    submission_attempted=False, submission_performed=False,
+                    scheduler_accepted=False, submit_executed=False, retry_permitted=True,
+                    next_action="retry_when_project_capacity_available",
+                )
             elif status == "ok" and engine == "ml":
                 if job_context.get("execution_site") == "local":
                     for key in ("source_mode", "execution_completed", "process_started",
@@ -809,6 +819,8 @@ def _project_facade_projection(
         "next_step": (
             "提交结果尚未确认, 先查询远端锁和队列, 不要重复提交。"
             if status == "uncertain"
+            else "项目并发额度已满, 本次未提交。额度释放后仅重试未提交的任务。"
+            if extra_payload.get("next_action") == "retry_when_project_capacity_available"
             else "作业已提交, 使用返回的作业编号查看进度, 完成后收回结果。"
             if status == "submitted"
             else "结果文件已收回并核对哈希, 可以继续解析和检查计算质量。"

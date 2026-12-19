@@ -556,7 +556,7 @@ raise SystemExit(chem_mcp_server.main([]))
         process.wait(timeout=10)
 
 
-def test_independent_batch_preserves_engine_target_and_explicit_dependencies_through_stdio(project):
+def test_independent_batch_preserves_engine_target_without_dependencies_through_stdio(project):
     from _mcp_test_helpers import start_mcp_server
 
     _, args, _ = project
@@ -588,7 +588,7 @@ def test_independent_batch_preserves_engine_target_and_explicit_dependencies_thr
     result = batch({**args, **example, "execute": True})
     assert result["status"] == "completed"
     assert [(row["engine"], row["target"], row.get("scheduler_dependency")) for row in submits] == [
-        ("vasp", "site-a", None), ("orca", "site-b", "afterok:123"),
+        ("vasp", "site-a", None), ("orca", "site-b", None),
     ]
 
 

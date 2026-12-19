@@ -149,9 +149,12 @@ def evaluate_resource_scope(ticket: JsonDict, resources: JsonDict) -> JsonDict:
         return min(present) if present else None
 
     limits: JsonDict = {
-        "max_concurrent_nodes": positive_int(ticket.get("max_concurrent_nodes"))
-        or parse_int_limit(budget_text, ["max_concurrent_nodes", "max_project_nodes"])
-        or tighter_limit(structured_nodes, text_nodes),
+        # A per-job node request does not constrain unrelated jobs in the project.
+        "max_concurrent_nodes": tighter_limit(
+            positive_int(ticket.get("max_concurrent_nodes")),
+            positive_int(structured.get("max_concurrent_nodes")),
+            parse_int_limit(budget_text, ["max_concurrent_nodes", "max_project_nodes"]),
+        ),
         "nodes": tighter_limit(structured_nodes, text_nodes),
         "ntasks": tighter_limit(structured_cpus, text_tasks),
         "gpus": tighter_limit(structured_gpus, text_gpus),

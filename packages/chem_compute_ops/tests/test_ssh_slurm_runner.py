@@ -787,7 +787,10 @@ def test_openssh_executor_uses_bound_argument_list_and_blocks_scope_escape(
     ]
     assert command[11:13] == ["-o", "ConnectTimeout=15"]
     assert command[-2] == "yzw-cluster"
-    assert command[-1] == ("cd -- '/home/gengzi/yzw/task with space' && sbatch 'submit file.sh'")
+    assert command[-1] == (
+        "cd -- '/home/gengzi/yzw/task with space' && "
+        "unset SBATCH_DEPENDENCY SBATCH_KILL_INV_DEP && sbatch 'submit file.sh'"
+    )
     assert kwargs["shell"] is False
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["timeout"] == 60

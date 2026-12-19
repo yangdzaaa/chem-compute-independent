@@ -7,6 +7,7 @@ import shutil
 import sys
 from importlib.util import find_spec
 
+from chem_compute_core.slurm_queue import CLEAR_SLURM_DEPENDENCY_ENV
 from chem_mcp_shared import (
     JsonDict,
     gaussian_module_probe_command,
@@ -161,6 +162,7 @@ def gaussian_remote_slurm_smoke(arguments: JsonDict) -> JsonDict:
             "test -w /tmp && echo TMP_WRITE=ok || echo TMP_WRITE=fail",
             f"{executable} < smoke.gjf > smoke.log",
             "SBATCH",
+            CLEAR_SLURM_DEPENDENCY_ENV,
             'jid=$(sbatch --parsable --chdir="$workdir" gaussian_mcp_smoke.sbatch)',
             'echo "JOB_ID=$jid"',
             f"deadline=$((SECONDS + {poll_seconds}))",

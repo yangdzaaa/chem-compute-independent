@@ -162,6 +162,7 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
             "submission_attempted",
             "submission_performed",
             "retry_permitted",
+            "next_action",
             "recording_error",
             "reviewed_slurm_script_sha256",
             "script_sha256",
@@ -283,6 +284,7 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
                 "recording_error",
                 "persistence_status",
                 "retry_permitted",
+                "next_action",
                 "launch_evidence",
             )
             if k in payload

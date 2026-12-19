@@ -256,6 +256,7 @@ def test_gromacs_controlled_submit_uses_engine_command_and_cluster_module(
     assert "module load" in command and "GROMACS/2022" in command
     assert "gmx_mpi" in command and "mdrun" in command
     assert "sbatch --parsable" in command
+    assert command.index("unset SBATCH_DEPENDENCY SBATCH_KILL_INV_DEP") < command.index("sbatch --parsable")
     assert "resolved_root=$(readlink -f -- '/home/gengzi/yzw')" in command
     assert "#SBATCH --chdir=" not in command
     assert calls[0]["side_effect_level"] == "P5_remote_scheduler_write"

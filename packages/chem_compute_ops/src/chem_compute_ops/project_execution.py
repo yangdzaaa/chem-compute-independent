@@ -379,6 +379,7 @@ class ProjectExecutionRuntime:
             script=script, input_hashes={name: item["sha256"] for name, item in record["input_identity"].items()},
             protected_outputs=protected_outputs,
             timeout_seconds=int(arguments.get("timeout_seconds") or 120), executor=self.executor,
+            maximum_project_nodes=(authorization.get("resource_limits") or {}).get("max_concurrent_nodes"),
             requested_nodes=int((arguments.get("resources") or {}).get("nodes", 1)),
             scheduler_dependency=str(arguments.get("scheduler_dependency") or ""),
             pre_submit_guard=active_queue_guard(workdir, str(arguments.get("logical_task_id") or "")),

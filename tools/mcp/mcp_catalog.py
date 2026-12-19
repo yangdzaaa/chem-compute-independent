@@ -773,7 +773,10 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "mpi_library": {"type": "string"},
                     "mpi_type": {"type": "string"},
                     "launcher": {"type": "string", "enum": ["srun", "mpirun"]},
-                    "scheduler_dependency": {"type": "string"},
+                    "scheduler_dependency": {
+                        "type": "string",
+                        "description": "Omit for independent jobs. Only supply an explicitly requested Slurm dependency. Never use it to enforce order or node limits.",
+                    },
                     "authorized_nodes": {"type": "array", "items": {"type": "string"}},
                     "scientific_spec": {"type": "object"},
                     "tpr_path": {"type": "string"},

@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 
 from chem_compute_core.runtime_support import REMOTE_PROJECT_ROOT, JsonDict, quote_linux
+from chem_compute_core.slurm_queue import CLEAR_SLURM_DEPENDENCY_ENV
 
 from chem_compute_md.rdf_profile import GromacsRdfParameters
 
@@ -91,6 +92,7 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
             script,
             "SBATCH_SCRIPT",
             'sed -i "s/CHEM_TPR_SHA256_PLACEHOLDER/$expected_tpr_sha256/g" "$script_path"',
+            CLEAR_SLURM_DEPENDENCY_ENV,
             f'job_id=$(sbatch{immediate} --parsable --chdir={quote_linux(workdir)} "$script_path")',
             'printf "%s\\n" "$job_id" > .chem-compute-gromacs-submit.lock/job-id',
             'printf "JOB_ID=%s\\n" "$job_id"',
@@ -191,6 +193,7 @@ def _pipeline_submit_command(plan: JsonDict) -> str:
             f"script_path=$(mktemp --tmpdir=. .chem-compute-{engine}.XXXXXX.sbatch)",
             "trap 'rm -f -- \"$script_path\"' EXIT",
             f"printf '%s\\n' {quote_linux(chr(10).join(script))} > \"$script_path\"",
+            CLEAR_SLURM_DEPENDENCY_ENV,
             f'job_id=$(sbatch{immediate} --parsable --chdir={workdir} "$script_path")',
             f'printf "%s\\n" "$job_id" > {lock}/job-id',
             'printf "JOB_ID=%s\\n" "$job_id"',

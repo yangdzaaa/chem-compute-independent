@@ -44,7 +44,7 @@ DerivedExitCode 初始反映作业步骤的最高退出码，可在事后修订�
 
 算例请求下标 {2,4,6,8}。2、8 各有一份可验输出，4 留下两次相同输入的副本，6 没有回收。文件数也是四，唯一覆盖率最多 3/4。先比较 4 的两个输出哈希、不同尝试与终态，保留有据的父记录。6 先查是否已算完但未回收。对 NEB 或声子，缺一项可能使整条路径或部分力常数无法判定。
 
-需要一一对应的后处理时，aftercorr 是按相应下标成功；整个数组成功才汇总用 afterok；afterany 可收故障报告。见 `manual:slurm_array@3` 和 [数组依赖](https://slurm.schedmd.com/job_array.html)。调度条件只检查过程，后处理仍要读取输入身份与科学判据。
+默认不设置作业依赖。读取现有队列时，aftercorr 表示相应下标成功，afterok 要求成功退出，afterany 只要求结束。见 `manual:slurm_array@3` 和 [数组依赖](https://slurm.schedmd.com/job_array.html)。调度条件只检查过程，后处理仍要读取输入身份与科学判据。
 
 ## JOB05 · 被杀、超时还是内存耗尽，MaxRSS 应怎样读？
 

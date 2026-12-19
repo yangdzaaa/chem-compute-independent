@@ -7,6 +7,7 @@ import re
 import tempfile
 from pathlib import Path
 
+from chem_compute_core.slurm_queue import CLEAR_SLURM_DEPENDENCY_ENV
 from chem_compute_core.text_hygiene import write_text_lf
 from chem_compute_gaussian.input_validation import (
     render_gaussian_batch_sbatch as render_gaussian_batch_sbatch,
@@ -481,7 +482,7 @@ def stage_and_submit_gaussian_manifest_task(
         submit_result = run_remote_process(
             target=target,
             remote_command=(
-                f"sbatch --parsable --chdir={quote_linux(remote_dir)} "
+                f"{CLEAR_SLURM_DEPENDENCY_ENV} && sbatch --parsable --chdir={quote_linux(remote_dir)} "
                 "chem_compute_gaussian_submit.sbatch"
             ),
             timeout_seconds=timeout_seconds,

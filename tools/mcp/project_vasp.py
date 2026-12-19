@@ -1170,8 +1170,6 @@ class _ProjectVaspActions:
                 next_values["expected_remote_hashes"] = {"POTCAR": potential_digest}
         if arguments.get("scheduler_dependency") is not None:
             next_values["scheduler_dependency"] = arguments["scheduler_dependency"]
-        elif record.get("job_ids") and not record.get("scheduler_terminal_confirmed"):
-            next_values["scheduler_dependency"] = "afterok:" + ":".join(record["job_ids"])
         revalidate_science_source(
             values,
             record,
@@ -1337,6 +1335,8 @@ class _ProjectVaspActions:
             except (OSError, TypeError, ValueError) as exc:
                 outcome.update(status="blocked", blockers=[str(exc) or "batch_item_failed"])
             reply = outcome.get("submission") or outcome
+            if reply.get("next_action") == "retry_when_project_capacity_available":
+                outcome["next_action"] = reply["next_action"]
             diagnosis = reply.get("failure_diagnosis") or (record or {}).get("failure_diagnosis") or {}
             if (diagnosis.get("failure_domain") == "cluster_environment" and diagnosis.get("job_id")
                     and diagnosis.get("job_id") in ((record or {}).get("job_ids") or [reply.get("job_id")])
@@ -1444,11 +1444,14 @@ def _project_vasp_action_tools(actions):
             "executable",
             "mpi_type",
             "mpi_library",
-            "scheduler_dependency",
         )
     }
     common.update(
         {
+            "scheduler_dependency": {
+                "type": "string",
+                "description": "Omit for independent jobs. Only supply an explicitly requested Slurm dependency. Parent IDs and node limits never add one.",
+            },
             "execute": {"type": "boolean"},
             "remote_input_sources": {"type": "object"},
             "scientific_spec": {"type": "object", "description":

@@ -61,12 +61,12 @@ def test_scheduler_options_cannot_be_silently_ignored(submission_case, changes, 
     assert blocker in module.submit_vasp_job({**args, **changes})["blockers"]
 
 
-def queue_dependency(tmp_path, rows, cap=2, requested=1):
+def queue_admission(tmp_path, rows, cap=2, requested=1):
     from chem_compute_core.slurm_queue import project_queue_guard
 
     guard = project_queue_guard(str(tmp_path), cap, requested)
     # Execute the exact cluster-compatible Python program embedded in the guard.
-    command = shlex.split(guard[-1].split(" | ", 1)[1].removesuffix(")"))
+    command = shlex.split(next(line for line in guard if "python3 -c" in line).split(" | ", 1)[1].removesuffix(")"))
     result = subprocess.run(
         [sys.executable, *command[1:]], input=rows, text=True, capture_output=True
     )
@@ -75,22 +75,90 @@ def queue_dependency(tmp_path, rows, cap=2, requested=1):
 
 def test_project_queue_limits_total_nodes_and_includes_legacy_jobs(tmp_path):
     rows = "\n".join(f"{i}|{tmp_path}/legacy-{i}|1" for i in range(1, 5)) + "\n"
-    result = queue_dependency(tmp_path, rows)
+    result = queue_admission(tmp_path, rows)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "afterany:1:2:3"
-    assert queue_dependency(tmp_path, rows, requested=2).stdout.strip() == "afterany:1:2:3:4"
-    assert queue_dependency(tmp_path, f"1|{tmp_path}-other/task|99\n").stdout.strip() == ""
+    assert result.stdout.strip() == "4"
+    assert queue_admission(tmp_path, rows, requested=2).stdout.strip() == "4"
+    assert queue_admission(tmp_path, f"1|{tmp_path}-other/task|99\n").stdout.strip() == "0"
 
 
 def test_project_queue_rejects_incomplete_own_queue_evidence(tmp_path):
-    assert queue_dependency(tmp_path, f"1_[1-3]|{tmp_path}/task|1\n").returncode != 0
-    assert queue_dependency(tmp_path, f"1|{tmp_path}/task|unknown\n").returncode != 0
+    assert queue_admission(tmp_path, f"1_[1-3]|{tmp_path}/task|1\n").returncode != 0
+    assert queue_admission(tmp_path, f"1|{tmp_path}/task|unknown\n").returncode != 0
 
 
 def test_project_queue_counts_jobs_running_at_project_root(tmp_path):
-    result = queue_dependency(tmp_path, f"1|{tmp_path}|1\n", cap=1)
+    result = queue_admission(tmp_path, f"1|{tmp_path}|1\n", cap=1)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "afterany:1"
+    assert result.stdout.strip() == "1"
+
+
+def test_per_job_nodes_do_not_create_a_project_limit():
+    from chem_compute_ops.project_authorization_scope import evaluate_resource_scope
+
+    ticket = {"resource_budget": "nodes<=1; ntasks<=32"}
+    assert evaluate_resource_scope(ticket, {"nodes": 1})["limits"]["max_concurrent_nodes"] is None
+    assert "authorization_resource_budget_exceeded" in evaluate_resource_scope(ticket, {"nodes": 2})["blockers"]
+    ticket["resource_budget"] += "; max_project_nodes=8"
+    assert evaluate_resource_scope(ticket, {"nodes": 1})["limits"]["max_concurrent_nodes"] == 8
+
+
+def test_independent_submit_never_injects_dependencies_and_can_retry_full_budget(tmp_path):
+    from chem_compute_ops.job_execution import SUBMIT_LOCK, active_queue_guard, submit_job_script
+
+    root = tmp_path.resolve()
+    work = root / "run"
+    work.mkdir()
+    count = 8
+
+    def execute(remote_command, **_):
+        shell = shlex.split(remote_command)[-1]
+        stubs = f"""
+flock() {{ :; }}
+squeue() {{ for ((i=1; i<={count}; ++i)); do echo "$i|{root}/job$i|1|old|$(id -un)"; done; }}
+sbatch() {{ printf '%s' "${{SBATCH_DEPENDENCY-}}${{SBATCH_KILL_INV_DEP-}}" > submitted-env; printf '%s\\n' "$@" > args; cat > submitted; echo 123; }}
+export SBATCH_DEPENDENCY=afterany:987 SBATCH_KILL_INV_DEP=yes
+"""
+        run = subprocess.run(["bash", "-c", stubs + shell], text=True, capture_output=True)
+        return {"status": "completed" if run.returncode == 0 else "failed", "exit_code": run.returncode,
+                "stdout": run.stdout, "stderr": run.stderr}
+
+    def submit(cap=8, dependency="", **options):
+        return submit_job_script(
+            target="local-test", workdir=str(work), remote_root=str(root), script="#!/bin/bash\nset -euo pipefail\ntrue",
+            input_hashes={}, protected_outputs=[], timeout_seconds=10, executor=execute,
+            maximum_project_nodes=cap, pre_submit_guard=active_queue_guard(str(work)),
+            scheduler_dependency=dependency, **options,
+        )
+
+    result = submit()
+    assert result["blockers"] == ["project_concurrency_limit_reached"], result
+    assert not result["submission_attempted"] and result["retry_permitted"]
+    assert work.is_dir() and not (work / SUBMIT_LOCK).exists() and not (work / "args").exists()
+    count = 7
+    assert submit()["job_id"] == "123"
+    assert "--dependency" not in (work / "args").read_text()
+    assert "--dependency" not in (work / "submitted").read_text()
+    assert (work / "submitted-env").read_text() == ""
+
+    count = 9
+    work = root / "independent"
+    work.mkdir()
+    assert submit(cap=None)["job_id"] == "123"
+    assert "--dependency" not in (work / "args").read_text()
+    work = root / "explicit"
+    work.mkdir()
+    assert submit(cap=None, dependency="afterok:42")["job_id"] == "123"
+    assert "--dependency=afterok:42" in (work / "args").read_text().splitlines()
+
+    work = root / "array-control"
+    work.mkdir()
+    assert submit(new_array_control=True)["retry_permitted"]
+    assert not work.exists()
+    count = 7
+    work.mkdir()
+    assert submit(new_array_control=True)["job_id"] == "123"
+    assert work.is_dir()
 
 
 def test_one_locked_queue_source_keeps_cross_owner_workdir_conflicts(tmp_path):
@@ -1012,7 +1080,7 @@ def test_advance_prepares_and_submits_only_after_independent_science_gate(projec
     result = tool("advance", None, facade)(values)
     assert result["submission_performed"], result
     assert [action for action, _ in calls] == ["prepare", "submit"]
-    assert calls[-1][1]["scheduler_dependency"] == "afterok:123"
+    assert "scheduler_dependency" not in calls[-1][1]
     assert calls[-1][1]["scientific_spec"] == args["scientific_spec"]
     assert Path(result["next_task"]["workdir"]).relative_to(args["project_root"]).parts[0] == "03_计算"
     assert (Path(result["next_task"]["workdir"]) / "POSCAR").read_text() == (
@@ -1375,20 +1443,26 @@ def test_final_geometry_recovery_executes_remote_script_and_records_receipt(proj
     assert not list((Path(source["project_root"]) / "03_计算").glob("*geometry*"))
 
 
-def test_project_concurrency_limit_comes_from_lease_not_call(project):
+@pytest.mark.parametrize(("extra", "budget", "expected"), [
+    ({"max_concurrent_nodes": 1}, "", 1),
+    ({}, "; max_project_nodes=8", 8),
+    ({}, "", None),
+])
+def test_project_concurrency_limit_comes_from_lease_not_call(project, extra, budget, expected):
     from servers.authorization import (
         authorization_create_project_lease,
         issue_project_operation_ticket,
         validate_authorization_ticket_scope,
+        validate_project_lease_scope,
     )
 
     _, args, _ = project
     lease = authorization_create_project_lease(
         {
             **args,
-            "resource_budget": "nodes<=2; ntasks<=104",
+            "resource_budget": "nodes<=2; ntasks<=104" + budget,
             "walltime_budget": "01:00:00",
-            "max_concurrent_nodes": 1,
+            **extra,
             "ttl_seconds": 600,
         }
     )
@@ -1403,6 +1477,13 @@ def test_project_concurrency_limit_comes_from_lease_not_call(project):
     from servers.authorization import project_authorization_scope
 
     with project_authorization_scope(args["project_root"]):
+        direct = validate_project_lease_scope(
+            {**args, "project_lease_path": lease["lease_path"], "max_concurrent_nodes": 99},
+            target=args["target"], engine="vasp", operation="submit",
+            remote_paths=[args["remote_workdir"]], resources=args["resources"],
+        )
+        assert direct["status"] == "authorized", direct
+        assert direct["resource_limits"]["max_concurrent_nodes"] == expected
         checked = validate_authorization_ticket_scope(
             ticket_path=derived["ticket_path"],
             command_candidates=["submit_canonical_vasp_task"],
@@ -1411,4 +1492,4 @@ def test_project_concurrency_limit_comes_from_lease_not_call(project):
             resources=args["resources"],
         )
     assert checked["status"] == "authorized", checked
-    assert checked["resource_limits"]["max_concurrent_nodes"] == 1
+    assert checked["resource_limits"]["max_concurrent_nodes"] == expected

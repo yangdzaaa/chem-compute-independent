@@ -53,6 +53,7 @@ from chem_compute_core.runner_dispatcher import (
     validate_runner_artifact_collection_result,
     validate_runner_submit_result,
 )
+from chem_compute_core.slurm_queue import CLEAR_SLURM_DEPENDENCY_ENV
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_ops.remote_artifact_bytes import artifact_bytes_command, parse_artifact_bytes
@@ -195,7 +196,8 @@ class OpenSshRemoteCommandExecutor:
         ):
             raise ValueError("Remote command contains an invalid argument")
 
-        remote_command = f"cd -- {shlex.quote(str(checked_workdir))} && {shlex.join(command)}"
+        clean_env = f"{CLEAR_SLURM_DEPENDENCY_ENV} && " if command[0] == "sbatch" else ""
+        remote_command = f"cd -- {shlex.quote(str(checked_workdir))} && {clean_env}{shlex.join(command)}"
         local_command = [
             profile.ssh_executable,
             "-n",

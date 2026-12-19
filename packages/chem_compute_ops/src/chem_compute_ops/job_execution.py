@@ -419,6 +419,7 @@ def submit_job_script(
     scheduler_options: tuple[str, ...] = (),
     script_arguments: tuple[str, ...] = (),
     prepare_only: bool = False,
+    new_array_control: bool = False,
 ) -> JsonDict:
     """Atomically reserve a fresh workdir and submit without replacing any output."""
     workdir_guard = [
@@ -470,13 +471,17 @@ def submit_job_script(
             # Slurm environment variables can override the validated script directives.
             'for name in "${!SBATCH_@}" SLURM_CLUSTERS; do unset "$name"; done',
         ]
-    from chem_compute_core.slurm_queue import project_queue_guard, validate_dependency
+    from chem_compute_core.slurm_queue import (
+        CLEAR_SLURM_DEPENDENCY_ENV,
+        project_queue_guard,
+        validate_dependency,
+    )
 
     validate_dependency(scheduler_dependency)
     queue_guard = (
         project_queue_guard(remote_root, maximum_project_nodes, requested_nodes)
         if maximum_project_nodes is not None
-        else ["project_dependency=''"]
+        else []
     )
     if submission_script_file is not None:
         script_args = " ".join(quote_linux(value) for value in script_arguments)
@@ -488,6 +493,7 @@ def submit_job_script(
     options = " ".join(quote_linux(option) for option in scheduler_options)
     guard = [
         f"submit_lock_name={quote_linux(SUBMIT_LOCK)}",
+        f"new_array_control={int(new_array_control)}",
         r"""set -euo pipefail
 submission_blocker=remote_submit_workdir_invalid
 submission_started=0
@@ -513,6 +519,12 @@ finish_submit() {
     for lock in ${acquired_locks[@]+"${acquired_locks[@]}"}; do
         rmdir -- "$lock" || return
     done
+    # Array preparation uses exclusive mkdir. Only undo that empty directory
+    # on capacity deferral, while still in the original locked directory.
+    if (( new_array_control )) && [[ "$submission_blocker" == project_concurrency_limit_reached ]]; then
+        [[ ! -L "$guarded_workdir" && . -ef "$guarded_workdir" ]] || return
+        rmdir -- "$guarded_workdir" || return
+    fi
     if (( ! previous_submission )); then
         printf 'CHEM_COMPUTE_SUBMIT_BLOCKED:%s\n' "$submission_blocker" >&2
         exit 69
@@ -533,9 +545,10 @@ trap finish_submit EXIT""",
         "submission_blocker=submit_input_or_output_guard_failed",
         *output_guard.values(),
         *input_guard,
-        f"dependency={quote_linux(scheduler_dependency)}",
-        'if test -n "$project_dependency"; then dependency="${dependency:+$dependency,}$project_dependency"; fi',
-        'sbatch_args=(--parsable --chdir="$path"); if test -n "$dependency"; then sbatch_args+=("--dependency=$dependency" "--kill-on-invalid-dep=yes"); fi',
+        CLEAR_SLURM_DEPENDENCY_ENV,
+        'sbatch_args=(--parsable --chdir="$path")',
+        *([f'sbatch_args+=(--dependency={quote_linux(scheduler_dependency)} --kill-on-invalid-dep=yes)']
+          if scheduler_dependency else []),
         f"sbatch_args+=({options})",
         "submission_blocker=submit_script_guard_failed",
         *transport_guard,
@@ -591,4 +604,6 @@ trap finish_submit EXIT""",
     }
     if status == "uncertain":
         result.update(retry_permitted=False, next_action="reconcile")
+    elif blockers == ["project_concurrency_limit_reached"]:
+        result.update(retry_permitted=True, next_action="retry_when_project_capacity_available")
     return result

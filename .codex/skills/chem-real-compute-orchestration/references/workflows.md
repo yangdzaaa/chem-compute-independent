@@ -258,8 +258,9 @@ Continue only the independent items permitted by the batch failure policy.
 For `submission_mode="independent"`, set the engine and site on each task
 when a batch spans several engines or targets. Each row follows its own
 engine preparation and submission contract. Input order controls dispatch.
-Supply a scheduler dependency only where the scientific workflow explicitly
-requires one. Native project arrays use VASP.
+Leave `scheduler_dependency` unset unless the user explicitly requests a scheduler dependency.
+Check parent outputs before preparing a downstream calculation. Do not chain jobs
+to enforce submission order or a node budget. Native project arrays use VASP.
 
 ```json mcp=chem_compute_project_batch case=independent_mixed_preview
 {
@@ -269,8 +270,7 @@ requires one. Native project arrays use VASP.
     {"task_id": "vasp-relax", "engine": "vasp", "target": "site-a",
      "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/vasp-relax"},
     {"task_id": "orca-relax", "engine": "orca", "target": "site-b",
-     "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/orca-relax",
-     "scheduler_dependency": "afterok:123"}
+     "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/orca-relax"}
   ]
 }
 ```

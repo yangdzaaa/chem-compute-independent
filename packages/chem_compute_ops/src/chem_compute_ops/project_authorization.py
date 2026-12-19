@@ -280,7 +280,10 @@ def project_lease_schema() -> dict[str, object]:
             "uniqueItems": True,
             "items": {"type": "string", "minLength": 1},
         },
-        "max_concurrent_nodes": {"type": "integer", "minimum": 1},
+        "max_concurrent_nodes": {
+            "type": "integer", "minimum": 1,
+            "description": "Optional project-wide hard cap. Pending and active reservations count. When full, defer before sbatch without attaching dependencies. Separate from per-job nodes.",
+        },
         "walltime_budget": {"type": "string", "description": "Use UNLIMITED for no job time cap and omit resource_limits.max_walltime_minutes."},
         "allowed_operations": {"type": "array", "items": {"type": "string"}},
         "expected_artifacts": {"type": "array", "items": {"type": "string"}},
@@ -687,6 +690,7 @@ def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
         else:
             artifact_scope = evaluate_artifact_scope(lease, expected_artifacts)
         blockers.extend(artifact_scope["blockers"])
+    cap = resource_scope["limits"].get("max_concurrent_nodes", lease.get("max_concurrent_nodes"))
     return {
         "status": "authorized" if not blockers else "denied",
         "lease_id": lease.get("authorization_id"),
@@ -698,9 +702,9 @@ def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
         "engines": lease.get("engines") or [],
         "resource_limits": {
             **(lease.get("resource_limits") or {}),
-            "max_concurrent_nodes": lease.get("max_concurrent_nodes"),
+            "max_concurrent_nodes": cap,
         },
-        "max_concurrent_nodes": lease.get("max_concurrent_nodes"),
+        "max_concurrent_nodes": cap,
         "allowed_operations": lease.get("allowed_operations") or [],
         "expired": expired,
         "revoked": revoked,

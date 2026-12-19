@@ -201,7 +201,7 @@ def _submit_project_array(arguments, executor, facade):
         "max_concurrent_nodes"
     )
     nodes = prepared[0]["resources"]["nodes"]
-    if execute and (not cap or concurrency * nodes > cap):
+    if execute and cap is not None and concurrency * nodes > cap:
         raise ValueError("array_exceeds_project_concurrency_budget")
     script, guards = render_array(entries, concurrency)
     if not execute:
@@ -256,6 +256,7 @@ def _submit_project_array(arguments, executor, facade):
             result = submit_job_script(
                 target=prepared[0]["target"],
                 workdir=control,
+                new_array_control=True,
                 remote_root=prepared[0]["remote_root"],
                 script=script,
                 input_hashes={},
@@ -366,7 +367,9 @@ def _submit_project_array(arguments, executor, facade):
         **result,
         "tasks": children,
         "batch_is_native_slurm_array": True,
-        "retry_permitted": False,
+        "retry_permitted": (result.get("retry_permitted") is True
+                            and result.get("submission_attempted") is False
+                            and not result.get("recording_error")),
         "background_monitor": background_monitor,
         "task_record_refs": task_record_paths,
     }

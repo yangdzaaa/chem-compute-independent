@@ -21,6 +21,8 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+独立作业不填 `scheduler_dependency` 或 `dependency`。提交先后、同一课题和节点额度都不构成依赖。只有用户明确指定调度依赖时才传入。单作业节点数与项目并发上限分开。显式项目上限已满时，`project_concurrency_limit_reached` 表示未调用 sbatch。等额度释放后仅重试未提交项，不要为排队添加依赖。若已提交但回执不明，先对账。
+
 For several local outputs from one engine, call `chem_compute_project_analyze` with `project_root`, `engine`, and `local_outputs` mapping 1–100 task IDs to VASP directories or Gaussian logs. Preview first when needed, then use `execute=true`. Inspect `recorded_count`, per-task `analysis_recorded` and `retry_task_ids`. For cross-engine comparisons use `chem_compute_project_tasks` with `view=results` and `task_ids`. It reads saved analyses only. Check `missing_task_ids`, `assessment_status` and `source_rechecked` before interpreting the results.
 
 Use Chem Compute MCP first for every calculation operation, including reads and developer validation. Call the applicable project or domain tool for the exact target and task. Inspect the live schema and correct request mistakes before treating a failure as a tool gap.

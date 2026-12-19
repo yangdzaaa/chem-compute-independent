@@ -271,6 +271,8 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
                 input_hashes={name: hashlib.sha256(raw).hexdigest()},
                 protected_outputs=[log_name, *checkpoints, "stdout", "stderr"],
                 protected_symlink_paths=(".scratch",),
+                maximum_project_nodes=(authorization.get("resource_limits") or {}).get("max_concurrent_nodes"),
+                requested_nodes=int(resources.get("nodes", 1)),
                 timeout_seconds=int(arguments.get("timeout_seconds") or 120),
                 executor=run_remote_process,
             )

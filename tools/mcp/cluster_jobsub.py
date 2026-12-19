@@ -59,7 +59,10 @@ JOBSUB_TOOL_PROPERTIES = {
     "input_hashes": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "description": "Relative input file names and SHA-256 values. Required for submit."},
     "protected_outputs": {"type": "array", "items": {"type": "string"}},
     "script_arguments": {"type": "array", "items": {"type": "string"}, "description": "Positional arguments passed after the generated script, for example a CP2K input filename."},
-    "scheduler_dependency": {"type": "string"},
+    "scheduler_dependency": {
+        "type": "string",
+        "description": "Omit for independent jobs. Only supply an explicitly requested Slurm dependency.",
+    },
     "expected_script_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "force": {"type": "boolean", "default": False, "description": "Pass --force to jobsub to replace its generated script and do.pbs inside this task directory."},
     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},

@@ -7,6 +7,8 @@ description: Use for periodic DFT preparation, VASP job execution, monitoring, r
 
 ## 科学判断与证据
 
+独立弛豫、静态和频率任务按要求的先后顺序提交，默认不设置 Slurm 依赖。转阶段先核对上游结果、结构和输入身份，不自动继承父作业号。只有用户明确指定时才填写调度依赖。若返回 `project_concurrency_limit_reached`，保留已准备输入，额度释放后重试该未提交项。
+
 结合[本机 MCP 工作流](references/vasp-mcp-workflows.md)核对磁态、频率、NEB 与电荷分析。弛豫时负 EDIFFG 用活动方向力阈值，正值比较相邻完整离子步的汇总能量，零值按步数停止。同一步重复打印的 TOTEN 不能算作两步。吸附能比较还要核对物种、参照和数值设置。
 
 先按问题查[判断与复算](references/decisions.md)。VR01–07 排查 VASP 停止、力、网格与系综，VR08–11 核对电荷、态密度和并行，VR12–15 分别处理 QE 与 CP2K。VR16–17 区分 CP2K 的迭代上限、精度、裸关键词与示例。[审阅笔记索引](references/expert.md)另列入门示例。

@@ -714,6 +714,26 @@ def test_controlled_md_submission_reuses_project_lease(project, monkeypatch):
     assert result["status"] == "submitted", result
 
 
+def test_project_capacity_deferral_does_not_require_reconciliation(project, monkeypatch):
+    server, args, _ = project
+    from servers import vasp_submission
+
+    def defer(_):
+        return {
+            "status": "blocked", "blockers": ["project_concurrency_limit_reached"],
+            "submission_attempted": False, "submission_performed": False,
+            "retry_permitted": True, "next_action": "retry_when_project_capacity_available",
+        }
+
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", defer)
+    for _ in range(2):
+        result = server.chem_compute_project_submit(args)
+        assert result["status"] == "blocked", result
+        assert result["next_action"] == "retry_when_project_capacity_available"
+        assert result["retry_permitted"] and not result.get("job_id")
+        assert not result["scheduler_accepted"] and not result["execution_performed"]
+
+
 def test_project_unknown_submission_explains_retry_risk(project, monkeypatch):
     server, args, _ = project
     from servers import vasp_submission
