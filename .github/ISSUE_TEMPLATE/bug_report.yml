@@ -1,0 +1,25 @@
+name: 故障反馈 · Bug report
+description: 复现计算、工作台、安装或工具调用中的问题。
+body:
+  - type: markdown
+    attributes:
+      value: 请使用脱敏的小算例。不要上传私有数据、原始 POTCAR、服务器地址、账号或凭据。安全问题请私下联系维护者。
+  - type: textarea
+    id: goal
+    attributes:
+      label: 出现问题的操作和预期结果
+      description: 说明使用的入口、操作步骤和希望看到的结果。
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: 实际结果与最小复现示例
+      description: 提供最小输入或命令和关键报错。数值异常请附单位与参考态。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 版本和运行环境
+      placeholder: 提交号、操作系统、Python 版本、计算软件版本及本地或集群

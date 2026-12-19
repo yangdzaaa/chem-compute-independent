@@ -1,0 +1,23 @@
+name: 科研需求 · Scientific request
+description: 说明研究目标、现有方法和可用于验证的算例。
+body:
+  - type: markdown
+    attributes:
+      value: 请使用脱敏的小算例。不要上传私有数据、原始 POTCAR、服务器地址、账号或凭据。安全问题请私下联系维护者。
+  - type: textarea
+    id: goal
+    attributes:
+      label: 研究问题和预期得到的物理量
+      description: 说明体系、方法、适用条件和目前哪一步受限。
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: 参考方法与验证算例
+      description: 可以提供论文、官方文档、公开输入、预期单位或对照值。
+  - type: input
+    id: environment
+    attributes:
+      label: 目标引擎和使用入口
+      placeholder: 例如 Gaussian 或 ORCA 输出，通过 MCP 和工作台分析

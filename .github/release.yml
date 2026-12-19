@@ -1,0 +1,14 @@
+changelog:
+  categories:
+    - title: 科学计算与工作流
+      labels:
+        - enhancement
+    - title: 修复与稳定性
+      labels:
+        - bug
+    - title: 文档与示例
+      labels:
+        - documentation
+    - title: 其他变更
+      labels:
+        - "*"
