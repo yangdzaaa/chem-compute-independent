@@ -421,6 +421,22 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 }
 ```
 
+原生 TI 和 BAR 都报告末态减初态的自由能差。以下反向窗口按 1 → 0.5 → 0 积分，核对 `result_state_indices`、`uncertainty.lambda_values` 和导数列 `derivative_column`。带状态标记的 XVG 需按原生方式读取，以免误把势能列当成导数。若导数标签与窗身份不符，检查原始 MDP 和文件来源，必要时重新导出。无状态索引的均值、`ti_windows` 和纯数值 TI 仍从最小 λ 积分到最大 λ。分块区间不涵盖 λ 网格误差，短轨迹只用于流程验证。[GROMACS 自由能积分公式](https://manual.gromacs.org/2022.2/reference-manual/algorithms/free-energy-calculations.html#equation-eqdela)
+
+```json mcp=md_analysis_free_energy case=gromacs_dhdl_reverse_ti
+{
+  "method": "ti",
+  "temperature_k": 300,
+  "blocks": 5,
+  "gromacs_lambda_states": [[1], [0.5], [0]],
+  "gromacs_dhdl_windows": [
+    {"path": "r3300_production.dhdl.xvg", "state_index": 0, "time_range_ps": [5.09, 30.08]},
+    {"path": "r3301_production.dhdl.xvg", "state_index": 1, "time_range_ps": [5.09, 30.08]},
+    {"path": "r3302_production.dhdl.xvg", "state_index": 2, "time_range_ps": [5.09, 30.08]}
+  ]
+}
+```
+
 ```json mcp=md_analysis_free_energy case=ti_timed_windows
 {
   "method": "ti",
@@ -715,7 +731,9 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
   }
 }
 ```
-- `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
+- `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。重用已完成阶段会检查通过标记，并从 EDR 重新核对本次指定的平衡条件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
+
+长任务可在 `md_system_preflight` 的 `parameters.gromacs_pipeline` 或 `md_engine_gromacs_run` 的 `pipeline` 设置 `production_max_hours`。此值传入每个种子的生产段 [mdrun -maxh](https://manual.gromacs.org/2022.2/onlinehelp/gmx-mdrun.html)，默认省略。为平衡段、其他副本和检查点写出预留 Slurm 时间。若提前写出检查点，流水线会报告 `INCOMPLETE_STAGE` 和副本退出码 69。核对作业已停止、阶段日志、末步及 CPT、TPR 和原始输出，保留同目录和原 MDP，换用新 `deffnm`，设置 `resume="production"`，按需增加或移除小时上限。核对追加后末步、时间及轨迹连续性。退出码 69 也可能来自时间不符，须先排除此项。
 
 GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt`。全拓扑分析用全体系 XTC 或 TRR。将 `interface_inputs` 的 `step_clock`、`step_interval`、`expected_last_step` 一起传给 `md_analysis_interface`，核对首帧、每帧时间、保存间隔和末帧。完整分析选择能整除保留帧数的块长。密度模式允许不完整的尾块。增长轨迹首段只有一帧时，跨段间隔也参与检查。若确实变频，在核实时间轴后显式给出 `sampling_tick_ps` 和 `max_interval_ps`。
 
@@ -751,6 +769,7 @@ OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个�
     "gromacs_pipeline": {
       "seeds": [17],
       "require_contiguous_time": true,
+      "production_max_hours": 0.5,
       "mdp": {
         "em": "integrator=steep\nnsteps=30\nemtol=100",
         "nvt": "integrator=md\nnsteps=100\ndt=0.002\ntcoupl=v-rescale\ngen-vel=yes",
@@ -1545,6 +1564,8 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 ## Reading short runs
 
 For an uncertain GROMACS submission, discover `md_engine_gromacs_run` on `md-engine` and use `operation="reconcile"` with the existing run identity and work directory. Check the returned job identity before resuming status checks. Do not submit again while identity remains uncertain.
+
+Standalone TPR submissions record `deffnm` in the workspace lock and set the OpenMP thread count from `resources.cpus_per_task`. Use the original prefix for reconciliation. Truncated, malformed, conflicting or wrong-prefix receipts leave the launch uncertain. Match the Slurm user, work directory and job name before acting. Older standalone receipts may lack the prefix record.
 
 For XVG energy data give `md_analysis_energy_table` the file path and explicit column. Inspect `sampling_diagnostics`, the time span, unit labels, gaps and correlation. A 21-sample readback establishes readability only. For `md_analysis_diffusion_from_msd` supply dimensions, time and MSD units and the explicit lag interval. Verify unwrapping, drift and stability across fit windows before using an estimate. Keep thermodynamic and transport conclusions pending when uncertainty or equilibration is unresolved.
 

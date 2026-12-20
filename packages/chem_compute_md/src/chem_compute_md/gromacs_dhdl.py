@@ -193,6 +193,17 @@ def read_dhdl_window(window, states, temperature, *, width_budget=_MAX_MATRIX_CE
             raise ValueError("dudlambda_column must identify a derivative legend in native XVG")
         if column is None and len(derivatives) == 1:
             column = next(iter(derivatives))
+        if column is not None and len(components) == 1:
+            name, equals, value = labels[column].partition("=")
+            component = re.search(r"\b[a-z][a-z0-9-]*-lambda\b", name)
+            if (component and component[0] != components[0]) or (
+                equals and _lambda_vector(value) != states[state]
+            ):
+                # A mismatched derivative cannot be used for TI or for thinning.
+                # Foreign Delta H columns remain usable for BAR and MBAR.
+                if "dudlambda_column" in window:
+                    raise ValueError("requested derivative legend differs from XVG subtitle")
+                column = None
         return DhdlWindow(
             state, components, times, diffs, None if column is None else data[:, column],
             dict(
@@ -201,6 +212,7 @@ def read_dhdl_window(window, states, temperature, *, width_budget=_MAX_MATRIX_CE
                 sample_count=len(origin_rows), first_xvg_row=int(left + origin_rows[0]),
                 last_xvg_row=int(left + origin_rows[-1]),
                 lambda_vector=list(states[state]),
+                derivative_column=column,
                 foreign_state_indices=sorted(diffs),
                 shared_energy_columns=[
                     label for label in labels.values()

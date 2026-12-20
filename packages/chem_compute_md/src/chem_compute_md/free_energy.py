@@ -130,11 +130,9 @@ def _uncertainty(forward, reverse, beta, method, blocks):
     )
 
 
-def _ti(lambdas, derivatives, blocks):
-    order = np.argsort(lambdas)
-    x, y = lambdas[order], derivatives[order]
-    if np.any(np.diff(x) <= 0):
-        raise ValueError("TI lambda values must be strictly increasing")
+def _ti(x, y, blocks):
+    if len(np.unique(x)) != len(x):
+        raise ValueError("TI lambda values must be distinct")
     from scipy.integrate import trapezoid
 
     delta = float(trapezoid(y, x))
@@ -203,10 +201,12 @@ def _ti_window(window, blocks):
     )
 
 
-def _timed_ti(windows, blocks):
+def _timed_ti(windows, blocks, *, native_order=False):
     from scipy.stats import t
 
-    ordered = sorted(windows, key=lambda window: window["lambda"])
+    # GROMACS defines the direction via state indices. SciPy integrates signed
+    # intervals in that order, including a decreasing lambda schedule.
+    ordered = windows if native_order else sorted(windows, key=lambda window: window["lambda"])
     x = _array([window["lambda"] for window in ordered], "TI window lambda")
     details = [_ti_window(window, blocks) for window in ordered]
     means = np.array([window["mean_kj_mol"] for window in details])
@@ -230,6 +230,18 @@ def _timed_ti(windows, blocks):
     return delta, result
 
 
+def _ti_result(temperature, delta, details):
+    return dict(
+        method="ti",
+        delta_kj_mol=delta,
+        temperature_k=temperature,
+        uncertainty=details,
+        units="kJ/mol",
+        scientific_qualification_passed=False,
+        limitations="Trapezoidal TI uses lambda means. Time blocks assume independent windows and sufficiently long independent blocks. The interval excludes lambda quadrature error.",
+    )
+
+
 def _read_gromacs_dhdl_windows(windows):
     if not 2 <= len(windows) <= 128:
         raise ValueError("gromacs_dhdl_windows requires 2-128 lambda windows")
@@ -245,11 +257,17 @@ def _read_gromacs_dhdl_windows(windows):
         time_unit = window.get("time_unit", "ps")
         if type(column) is not int or type(time_column) is not int or time_unit not in {"ps", "fs"}:
             raise ValueError("GROMACS dhdl columns must be integers and time_unit must be ps or fs")
+        if min(column, time_column) < 0 or column == time_column:
+            raise ValueError("GROMACS dhdl time and derivative require distinct nonnegative columns")
         times, derivatives = [], []
         try:
             with open(path, encoding="utf-8") as stream:
                 for line in stream:
                     line = line.strip()
+                    if line.startswith("@") and line[1:].lstrip().startswith("subtitle") and (
+                        "lambda" in line or "state " in line
+                    ):
+                        raise ValueError("Use gromacs_lambda_states and state_index for native XVG")
                     if not line or line[0] in "#@":
                         continue
                     fields = line.split()
@@ -449,9 +467,8 @@ def estimate_gromacs_dhdl(spec):
     if method == "ti":
         if len(states[0]) != 1 or any(window.derivative_kj_mol is None for window in windows):
             raise ValueError("Native DHDL TI requires a scalar lambda and an identified derivative column")
-        result = estimate(dict(
-            method="ti", temperature_k=temperature, blocks=blocks,
-            ti_windows=[
+        delta, details = _timed_ti(
+            [
                 {
                     "lambda": states[window.state][0],
                     "time_ps": window.time_ps,
@@ -460,8 +477,11 @@ def estimate_gromacs_dhdl(spec):
                 }
                 for window in windows
             ],
-        ))
-        row_order = None
+            blocks,
+            native_order=True,
+        )
+        result = _ti_result(temperature, delta, details)
+        row_order = sampled
     else:
         row_order = sampled + sorted(target_states)
         indices = {}
@@ -508,7 +528,11 @@ def estimate_gromacs_dhdl(spec):
         lambda_components=list(windows[0].components),
         lambda_states=[list(state) for state in states], result_state_indices=row_order,
         energy_unit="kJ/mol",
-        reference="Foreign-state Delta H relative to each sample's native state under a common ensemble",
+        reference=(
+            "Integrated dH/dlambda from first to last native state"
+            if method == "ti"
+            else "Foreign-state Delta H relative to each sample's native state under a common ensemble"
+        ),
         windows=[window.source for window in windows],
     )
     return result
@@ -557,16 +581,9 @@ def estimate(spec):
             derivatives = _array(spec["dudlambda_kj_mol"], "dudlambda_kj_mol")
             if len(lambdas) != len(derivatives):
                 raise ValueError("TI lambda and derivative arrays must have equal length")
-            delta, details = _ti(lambdas, derivatives, blocks)
-        return dict(
-            method="ti",
-            delta_kj_mol=delta,
-            temperature_k=temperature,
-            uncertainty=details,
-            units="kJ/mol",
-            scientific_qualification_passed=False,
-            limitations="Trapezoidal TI uses lambda means. Time blocks assume independent windows and sufficiently long independent blocks. The interval excludes lambda quadrature error.",
-        )
+            order = np.argsort(lambdas)
+            delta, details = _ti(lambdas[order], derivatives[order], blocks)
+        return _ti_result(temperature, delta, details)
     if {"ti_windows", "lambda", "dudlambda_kj_mol"}.intersection(spec):
         raise ValueError("Lambda input and derivative windows apply to TI")
     forward_values = spec.get("forward_delta_u_kj_mol")

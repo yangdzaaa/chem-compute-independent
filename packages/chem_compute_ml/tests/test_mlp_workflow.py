@@ -2095,6 +2095,17 @@ async def _sevennet_workflow(project, evidence, import_request):
         ase_labels = _ase_partitions(project, label_page["value"]["items"])
         fit = {**example["arguments"]["request"], "frames": {"imports": [imported["receipt"]]}}
         from_ase = {**fit, "frames": {"ase_labels": ase_labels}}
+        wrong = deepcopy(ase_labels)
+        source = Path(wrong[0]["path"])
+        invalid = project / "pressure-sign.extxyz"
+        invalid.write_text(source.read_text().replace("stress=", "stress_sign=pressure_positive stress=", 1))
+        checksum = hashlib.sha256(invalid.read_bytes()).hexdigest()
+        wrong[0].update(path=str(invalid), sha256=checksum)
+        for binding in wrong[0]["bindings"]:
+            binding["source"].update(source_sha256=checksum)
+        invalid_fit = await call({**fit, "frames": {"ase_labels": wrong}})
+        assert invalid_fit["code"] == "extxyz_label_convention_mismatch"
+        assert invalid_fit["detail"] == "stress_sign"
         assert (await call({
             **from_ase, "frames": {"ase_labels": [{**ase_labels[0], "sha256": "a" * 64}, *ase_labels[1:]]},
         }))["code"] == "mlp_source_digest_mismatch"
@@ -2755,6 +2766,24 @@ def test_dataset_revision_large_single_label_change_and_leakage(tmp_path):
         )
 
 
+def test_repartition_keeps_unchanged_neighbors_of_withdrawn_labels():
+    from chem_compute_ml.mlp_dataset import _prepare_dataset_shards, dataset_bucket
+
+    entries = {f"f{i}": {"frame": {"split": "train"}} for i in range(1024)}
+    document = {"entries": entries, "retired": {}}
+    refs, _ = _prepare_dataset_shards(document, None, entries)
+    same_bucket = [key for key in entries if dataset_bucket(key) == dataset_bucket("f0")]
+    assert len(same_bucket) > 1
+    document["retired"]["f0"] = entries.pop("f0")
+    revised, pending = _prepare_dataset_shards(document, {"shards": refs}, ["f0"])
+    assert len(pending) == 1
+    shard = json.loads(next(iter(pending.values())))
+    assert set(shard["entries"]) == set(same_bucket) - {"f0"}
+    assert set(shard["retired"]) == {"f0"}
+    rebuilt, _ = _prepare_dataset_shards(document, None, entries.keys() | {"f0"})
+    assert revised == rebuilt
+
+
 def test_indexed_revision_at_100000_frames(tmp_path):
     from chem_compute_ml.mlp_dataset import read_dataset_shards, revise_published_dataset
 
@@ -3034,6 +3063,48 @@ def test_generation_comparison_keeps_trajectory_regression_and_support_loss():
     }
     assert short["error_changes"]["stress_rmse_ev_per_angstrom3"]["pairs"] == 0
     assert result["frames"][2]["absolute_error_delta"] == {}
+
+    partial = [{**base, "stress_rmse_ev_per_angstrom3": 0.01}, second]
+    prior = {**previous, "records": partial}
+    mixed = _compare_generations(partial, prior, GenerationTolerance(stress_ev_per_angstrom3=0))
+    assert mixed["diagnosis"] == "incomplete_comparison"
+    assert mixed["paired_frames"] == {
+        "stress_ev_per_angstrom3": 1, "energy_ev_per_atom": 2, "force_ev_per_angstrom": 2
+    }
+    energy = _compare_generations(partial, prior, GenerationTolerance(energy_ev_per_atom=0))
+    assert energy["diagnosis"] == "within_declared_tolerances"
+
+
+def test_independent_receipts_in_same_directory_can_run_together(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    request = _import(tmp_path, _manifest([2.59]), ["train"], filename="labels.json")
+    evidence = tmp_path / "results"
+    evidence.mkdir()
+    barrier = Barrier(2, timeout=2)
+    perform = mlp_workflow._perform
+
+    def overlap(*args, **kwargs):
+        barrier.wait()
+        return perform(*args, **kwargs)
+
+    monkeypatch.setattr(mlp_workflow, "_perform", overlap)
+
+    def run(reference):
+        return mlp_workflow.run_mlp_workflow({
+            "project_root": str(tmp_path),
+            "output_dir": str(evidence),
+            "request": {**request, "energy_reference": reference},
+        }, project=tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = pool.map(run, ["first", "second"])
+    assert a["status"] == b["status"] == "ok", (a, b)
+    assert a["receipt"] != b["receipt"]
+    assert {path.name for path in evidence.iterdir()} == {
+        Path(row["receipt"]["path"]).name for row in (a, b)
+    }
 
 
 def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):

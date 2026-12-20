@@ -156,7 +156,12 @@ def _production_dhdl(mdp):
     )
 
 
-def _checks(base, checks):
+def _checks(base, checks, *, replay=False):
+    if replay and checks:
+        # A stricter check on a completed stage must not overwrite its original XVG.
+        yield "("
+        yield 'check_dir=$(mktemp -d .md-check.XXXXXXXX)'
+        yield """trap 'rm -f -- "$check_dir"/*.xvg; rmdir -- "$check_dir"' EXIT"""
     for term, bounds in checks.items():
         if (
             term not in ("Density", "Pressure", "Temperature")
@@ -176,7 +181,7 @@ def _checks(base, checks):
             or count % 2
         ):
             raise ValueError("invalid equilibrium bounds or even tail count required")
-        output = f"{base}.{term}.xvg"
+        output = ('"$check_dir"/' if replay else "") + f"{base}.{term}.xvg"
         yield f"printf '{term}\\n0\\n' | gmx energy -f {base}.edr -xvg none -o {output}"
         yield (
             f"tail -n {count} {output} | awk -v n={count} -v lo={low} -v hi={high} -v tol={drift} "
@@ -186,6 +191,8 @@ def _checks(base, checks):
             exit (bad || NR!=n || m<lo || m>hi || d>tol || d< -tol)}' """
             + f"|| {{ echo {base}_{term}_UNSTABLE >&2; exit 70; }}"
         )
+    if replay and checks:
+        yield ")"
 
 
 def stage_plan(options, coordinate, topology):
@@ -195,12 +202,18 @@ def stage_plan(options, coordinate, topology):
         "seeds",
         "equilibration",
         "plumed",
+        "production_max_hours",
         "require_contiguous_time",
     }:
         raise ValueError("expected mdp, seeds and optional resume")
     mdp = options.get("mdp")
     seeds = options.get("seeds")
     resume = options.get("resume")
+    max_hours = options.get("production_max_hours")
+    if "production_max_hours" in options and (
+        type(max_hours) not in (float, int) or not 0 < max_hours < math.inf
+    ):
+        raise ValueError("production_max_hours must be a finite positive number")
     checks = options.get("equilibration", {})
     if (
         not isinstance(checks, dict)
@@ -281,6 +294,8 @@ def stage_plan(options, coordinate, topology):
         for i, name in enumerate(STAGES):
             base = prefix + name
             run = f"gmx mdrun -s {base}.tpr -deffnm {base}"
+            if name == "production" and max_hours is not None:
+                run += f" -maxh {max_hours}"
             if name == "production" and dhdl_path:
                 run += f" -dhdl {dhdl_path}"
             production_plumed = plumed_file if name == "production" else None
@@ -294,6 +309,8 @@ def stage_plan(options, coordinate, topology):
                 lines.append(f"sha256sum -c {base}.sha256")
                 if i:
                     lines.append(f"sha256sum -c {base}.restart.sha256")
+                lines.append(f"grep -qx '{name}:checks_passed' {prefix}stages.log")
+                lines.extend(_checks(base, checks.get(name, {}), replay=True))
                 continue
             if name == restart:
                 lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
@@ -336,11 +353,10 @@ def stage_plan(options, coordinate, topology):
                     f"echo {name}:running >> {prefix}stages.log",
                     run,
                     *(
-                        [f"sha256sum {base}.cpt {base}.log {base}.tpr > {base}.restart.sha256"]
+                        [f"sha256sum {base}.cpt {base}.log {base}.tpr {base}.edr > {base}.restart.sha256"]
                         if i
                         else []
                     ),
-                    f"test -s {base}.gro",
                     f"grep -q 'Finished mdrun' {base}.log",
                     f"if grep -Ei 'LINCS WARNING|Fatal error|constraint error|non-finite' {base}.log; then exit 68; fi",
                 ]
@@ -371,10 +387,12 @@ def stage_plan(options, coordinate, topology):
                     + ".log || { echo INCOMPLETE_STAGE >&2; exit 69; }"
                 )
                 lines.extend(_checks(base, checks.get(name, {})))
+            # mdrun -maxh may save a clean checkpoint without a final GRO.
+            # Report the short stage (69) before testing the final structure.
+            lines.append(f"test -s {base}.gro")
             lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
             previous = base
         if restart == "complete":
-            lines.append(f"grep -qx 'production:checks_passed' {prefix}stages.log")
             lines.append(f"sha256sum -c {production_base}.trajectory.sha256")
         else:
             lines.append(f"test -s {production_base}.{suffix}")
@@ -406,6 +424,7 @@ def stage_plan(options, coordinate, topology):
         requested_contiguous_time=continuous,
         replicas=replicas,
         resume=resume,
+        **({"production_max_hours": max_hours} if max_hours is not None else {}),
         equilibration_checks=checks,
         **({"plumed": plumed} if plumed else {}),
         **({"alchemical_output": dhdl} if dhdl else {}),

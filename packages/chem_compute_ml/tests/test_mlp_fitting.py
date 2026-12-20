@@ -31,6 +31,7 @@ from chem_compute_ml.mlp_fitting_data import (
     canonical_labels,
     digest,
     mace_label_extxyz,
+    split_geometry_key,
 )
 
 
@@ -269,6 +270,18 @@ def test_reordered_periodic_duplicate_is_rejected(spec, translation, angle):
     assert fit_mlp(request)["code"] == "cross_split_duplicate_geometry"
 
 
+def test_single_element_split_identity_matches_persisted_key():
+    from ase import Atoms
+
+    atoms = Atoms(
+        "Cu128", positions=np.random.default_rng(128).normal(size=(128, 3)),
+        cell=[9, 9, 9], pbc=True,
+    )
+    key = split_geometry_key(atoms)
+    assert key == "bbf1e7a9050711dbff06ec5eff23a39ca9d6a2c88d533e41a83c6576cd3a068a"
+    assert split_geometry_key(atoms[::-1]) == key
+
+
 def test_force_energy_and_stress_finite_differences(fitted):
     row = MlpLabeledFrame.model_validate(frame(15, 2.51))
     atoms = row.geometry.to_ase()
@@ -453,6 +466,28 @@ def test_vasp_parser_same_step_free_energy_and_raw_force(tmp_path):
     health["segments"][0]["frames"][0]["free_energy_ev"] = None
     with pytest.raises(MlpError, match="same_frame_vasp_energy_or_forces_missing"):
         frame_from_vasp_ionic_health(health, **args)
+
+
+@pytest.mark.parametrize(("extra", "reason"), [
+    ('stress="1 7 0 0 1 0 0 0 1"', "nonsymmetric_extxyz_stress"),
+    ('stress="1 0 0 0 1 0 0 0 1" stress_sign=pressure_positive', "stress_sign"),
+    ('stress="1 0 0 0 1 0 0 0 1" stress_unit=GPa', "stress_unit"),
+    ("energy_unit=Ha", "energy_unit"),
+    ("force_unit=Ha/bohr", "force_unit"),
+    ("force_basis=constrained", "force_basis"),
+])
+def test_ase_label_metadata_must_match_training_conventions(extra, reason):
+    text = (
+        "2\n"
+        'Lattice="9 0 0 0 9 0 0 0 9" Properties=species:S:1:pos:R:3:forces:R:3 '
+        f"energy=-3 {extra}\nNa 0 0 0 0 0 0\nCl 2.6 0 0 0 0 0\n"
+    )
+    checksum = sha256(text.encode()).hexdigest()
+    row = frame(3, 2.6)
+    binding = {key: row[key] for key in ("frame_id", "source", "split", "trajectory_id", "parent_id")}
+    binding["source"]["source_sha256"] = checksum
+    with pytest.raises(MlpError, match=reason):
+        labeled_frames_from_extxyz(text, checksum, [binding])
 
 
 def test_labeled_extxyz_roundtrip_and_fail_closed():

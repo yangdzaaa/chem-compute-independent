@@ -31,6 +31,14 @@ For MCP-managed project files, follow the shared layout: local run files in `03_
 
 When the submit route supports a background monitor, the Agent selects its notification profile (normally `auto`) without asking the user. Ordinary progress stays quiet; wake messages lead with readable Chinese status and next steps, with IDs and hash-checked snapshot references below.
 
+The queue filters by the requested campaign, engine and task IDs before applying the result limit. When a claimed task has an uncertain submission receipt, reconcile the existing launch with the scheduler and task directory before considering any retry.
+
+Independent local `ml_train_mlp` requests may share an output directory across sessions. Different fit seeds can run concurrently. Identical requests coordinate by request hash and reuse the published receipt. Dataset revisions and scoring page publications still need exclusive access to the directory. On `mlp_output_busy`, let the active writer finish and retry the same request in place. Keep the original labels and optimizer settings for checkpoint recovery.
+
+For `frames.ase_labels` use ASE ExtXYZ in eV, raw eV/Å forces and symmetric tensile-positive eV/Å³ stress. If the tool reports `extxyz_label_convention_mismatch` or `nonsymmetric_extxyz_stress`, check the source tensor, units and signs before re-exporting the affected split and rebinding its digest. Re-import older files with explicit unit overrides before relying on their cached models.
+
+For electrochemical rows, VASP harmonic corrections already include ZPE. Keep each frequency source at its declared temperature and avoid adding the same spectrum to a state and again to the reaction edge. Recompute the label before retrying a rejected import.
+
 Use default `assist` mode for project work. Neither `assist` nor `reproducible` requires a research decision package, task-center admission, state-center snapshot, or signed scientific review merely to score structures, perform a bounded relaxation, train, or analyze an ordinary task.
 
 - Discover current `ml-data`, `ml-train`, and `mlip` schemas through `chem_compute_list_tools`.
@@ -575,6 +583,8 @@ Variable-cell relaxation is available only when the fitted artifact was trained 
   }
 }
 ```
+
+For each declared tolerance, compare `generation_comparison.paired_frames` with the intended holdout size. A missing stress label can leave the stress comparison incomplete even when both models successfully predicted every frame. Inspect the paired frames and trajectory summaries for regressions. Retain the usable energy and force comparisons. If stress is required, restore its labels and re-evaluate both models on that same holdout.
 
 ```json mcp=ml_train_mlp case=generation_regression
 {
