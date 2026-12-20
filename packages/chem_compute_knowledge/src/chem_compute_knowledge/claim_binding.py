@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from typing import Final
 
 from chem_compute_core.contracts import ELIGIBILITY_RANK, ClaimEligibility, ClaimReleaseState
@@ -44,9 +45,7 @@ class ClaimEvidenceBindingCreate(BaseModel):
     @model_validator(mode="after")
     def validate_claim_evidence_binding(self) -> ClaimEvidenceBindingCreate:
         record_ids = [record.evidence_record_id for record in self.evidence_records]
-        duplicate_record_ids = sorted(
-            record_id for record_id in set(record_ids) if record_ids.count(record_id) > 1
-        )
+        duplicate_record_ids = sorted(key for key, count in Counter(record_ids).items() if count > 1)
         if duplicate_record_ids:
             raise ValueError(
                 "duplicate evidence record refs: " + ", ".join(duplicate_record_ids)
@@ -70,7 +69,7 @@ class ClaimEvidenceBindingCreate(BaseModel):
 
 
 class ClaimEvidenceBindingModel(ClaimEvidenceBindingCreate):
-    positive_evidence_record_refs: list[str] = Field(min_length=1)
+    positive_evidence_record_refs: list[str]
     max_claim_eligibility: ClaimEligibility
     release_eligible: bool
     release_blockers: list[str]
@@ -82,9 +81,11 @@ class ClaimEvidenceBindingModel(ClaimEvidenceBindingCreate):
 def build_claim_evidence_binding(
     request: ClaimEvidenceBindingCreate,
 ) -> ClaimEvidenceBindingModel:
-    negative_refs = set(request.negative_evidence_record_refs)
+    cited = set(request.claim.evidence_record_refs) - set(request.negative_evidence_record_refs)
+    rejected = set(request.rejected_source_refs)
     positive_records = [
-        record for record in request.evidence_records if record.evidence_record_id not in negative_refs
+        record for record in request.evidence_records
+        if record.evidence_record_id in cited and record.source_ref not in rejected
     ]
     positive_refs = [record.evidence_record_id for record in positive_records]
     max_claim_eligibility = _bounded_max_claim_eligibility(

@@ -102,23 +102,25 @@ def build_dry_run_claim_evidence_projection(
             edge_type="has_evidence",
             evidence_ref=evidence_record.ref(),
         ),
-        KnowledgeProjectionEdge(
+    ]
+    if claim_support_gate.status == GateStatus.PASS:
+        edges.append(KnowledgeProjectionEdge(
             source_node_id=evidence_node_id,
             target_node_id=claim_node_id,
             edge_type="supports_draft_claim",
             evidence_ref=evidence_record.ref(),
-        ),
-        KnowledgeProjectionEdge(
+        ))
+    if claim.release_policy_ref == policy.ref():
+        edges.append(KnowledgeProjectionEdge(
             source_node_id=claim_node_id,
             target_node_id=policy_node_id,
             edge_type="governed_by",
-        ),
-        KnowledgeProjectionEdge(
-            source_node_id=policy_node_id,
-            target_node_id=gate_node_id,
-            edge_type="evaluates_claim_support",
-        ),
-    ]
+        ))
+    edges.append(KnowledgeProjectionEdge(
+        source_node_id=policy_node_id,
+        target_node_id=gate_node_id,
+        edge_type="evaluates_claim_support",
+    ))
     return DryRunClaimEvidenceProjection(
         projection_id=(
             f"knowledge.dry_run_projection.{_slug(hypothesis_ref.ref_id)}.{_slug(claim.claim_id)}"

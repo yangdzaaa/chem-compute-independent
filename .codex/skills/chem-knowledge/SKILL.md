@@ -13,6 +13,10 @@ description: Use for Chem Compute method and workflow research, local literature
 
 把适用条件、必要步骤、可省操作和反例交给[科学审阅](../chem-scientific-review/SKILL.md)或对应引擎。开发时依项目的 `docs/23_OPEN_SOURCE_REUSE_POLICY.md` 选择复用方式，用现有测试验证取舍。单次查证无需入库或另建报告。
 
+## 核对主张与证据
+
+用 `chem-compute claim review --binding` 核对历史结果与当前主张。只有主张明确引用、未标为反证且来源未被拒绝的记录可以计入 `positive_evidence_record_refs`。仅有反证时该列表为空，仍保留全部原始记录供追溯。核对 `max_claim_eligibility` 和 `release_blockers` 后再判断支持范围。批次中最强证据的等级不能代表每条主张的支持等级，草稿也不会因存在强证据自动升级。
+
 ## 项目内只读检索
 
 本机托管安装的各个版本共用一份资料。需要定位时，用 `chem_compute_call_tool` 调用 `codex-ops` 的 `codex_ops_list_skills`，参数为 `{"filter":"chem-knowledge","limit":1}`。从返回的 `skills[0].path` 所在目录进入 `assets/chemexpert-73`，用共享 Python 运行下方查询。若未命中，核对当前发行清单的 `shared_skills_root` 和项目技能路径。安装目录本身不存放个人索引，无需向各版本复制资料。
