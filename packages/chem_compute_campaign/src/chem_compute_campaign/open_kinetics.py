@@ -960,6 +960,29 @@ def _profile_transient(data):
     return result
 
 
+def _activity_product(powers):
+    """Compile the constant species indices once per direction, outside the BDF loop."""
+    if powers.max() == 1:
+        counts = powers.sum(axis=1)
+        if counts.min() >= 1 and counts.max() <= 2:
+            first = powers.argmax(axis=1)
+            if counts.max() == 1:
+                return lambda activities: activities[first]
+            last = powers.shape[1] - 1 - powers[:, ::-1].argmax(axis=1)
+            if counts.min() == 2:
+                return lambda activities: activities[first] * activities[last]
+            pairs = np.flatnonzero(counts == 2)
+            second = last[pairs]
+
+            def mixed(activities):
+                products = activities[first]
+                products[pairs] *= activities[second]
+                return products
+
+            return mixed
+    return lambda activities: np.prod(activities**powers, axis=1)
+
+
 def open_transient(data, *, integrate_flux=False, linearize=False):
     if "condition_sweep" in data:
         from .kinetic_sweep import condition_sweep
@@ -1124,12 +1147,13 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             values[film_cols] = state[inventory] / film_capacity
         return values
 
+    forward_product = _activity_product(left)
+    reverse_product = _activity_product(right)
+
     def directional(state):
         activities = activities_at(state)
         forward, reverse = rate_constants(state[:size])
-        return forward * np.prod(activities**left, axis=1), reverse * np.prod(
-            activities**right, axis=1
-        )
+        return forward * forward_product(activities), reverse * reverse_product(activities)
 
     def flux_gradient(state):
         x = state[:size]
@@ -1144,8 +1168,8 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
                 sign * constants[rows] * coefficients * np.prod(activities**exponents, axis=1)
             )
         if dynamic_barriers:
-            forward = directional_rates[0] * np.prod(activities**left, axis=1)
-            reverse = directional_rates[1] * np.prod(activities**right, axis=1)
+            forward = directional_rates[0] * forward_product(activities)
+            reverse = directional_rates[1] * reverse_product(activities)
             gradient[:, :size] -= (
                 (forward[:, None] * barrier_slopes[0] - reverse[:, None] * barrier_slopes[1])
                 * (x >= 0)

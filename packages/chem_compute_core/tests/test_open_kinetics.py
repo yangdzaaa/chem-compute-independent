@@ -57,6 +57,24 @@ def run(data):
     return out["required_followups"][0]
 
 
+def test_activity_products_match_dense_law_without_mutating_state():
+    from chem_compute_campaign.open_kinetics import _activity_product
+
+    rng = np.random.default_rng(19)
+    for orders in ([1], [2], [1, 2, 1, 2], [1, 3], [2, 4]):
+        powers = np.zeros((len(orders), 9), dtype=int)
+        for row, order in zip(powers, orders, strict=True):
+            row[rng.choice(row.size, size=order, replace=False)] = 1
+        for matrix in (powers, 2 * powers):
+            product = _activity_product(matrix)
+            for _ in range(10):
+                activities = rng.uniform(0, 3, size=9)
+                activities[:2] = [0, -1e-16]
+                activities.flags.writeable = False
+                expected = np.prod(activities**matrix, axis=1)
+                np.testing.assert_array_equal(product(activities), expected)
+
+
 def test_competition(competition):
     result = run(competition)
     assert result["coverage"] == pytest.approx({"*": 0.25, "CO*": 0.5, "N2*": 0.25})
