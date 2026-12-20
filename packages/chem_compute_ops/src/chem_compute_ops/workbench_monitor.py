@@ -9,11 +9,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
+from chem_compute_core.durable_state import (
+    DurableStateKey,
+    DurableStateWriteRequest,
+    DurableStateWriteStatus,
+)
 from chem_compute_core.local_process import process_is_alive
 
 from ._file_lock import project_file_lock
-from .workbench_service import list_project_tasks, utc_now
+from .workbench_service import list_project_tasks, monitor_run, utc_now
 
 if TYPE_CHECKING:
     from .workbench_service import WorkbenchService
@@ -75,9 +79,9 @@ def observe_projects(service: WorkbenchService) -> None:
                     continue
                 legacy = task.get("background_monitor") or {}
                 if legacy.get("monitor_id") and _legacy_worker_is_live(project, legacy["monitor_id"]):
-                    _defer_legacy_monitor(service, project, str(task_id), legacy["monitor_id"])
+                    _defer_legacy_monitor(service, project, str(task_id), legacy["monitor_id"], monitor_run(task))
                     continue
-                candidates.append((project, str(task_id)))
+                candidates.append((project, str(task_id), monitor_run(task)))
         except Exception as exc:
             service.emit(
                 "monitor.error",
@@ -97,11 +101,11 @@ def observe_projects(service: WorkbenchService) -> None:
     ordered = candidates[offset:] + candidates[:offset]
     selected = ordered[:16]
     service._monitor_offset = (offset + len(selected)) % len(candidates)
-    for project, task_id in selected:
+    for project, task_id, run in selected:
         if service._stop.is_set():
             break
         try:
-            _observe(service, project, task_id)
+            _observe(service, project, task_id, run)
         except Exception as exc:
             service.emit(
                 "monitor.error",
@@ -138,13 +142,14 @@ def _legacy_worker_is_live(project: Any, monitor_id: str) -> bool:
         return False
 
 
-def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: str) -> None:
+def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: str, run: dict[str, Any]) -> None:
     # An active worker is left alone. Dead/missing workers are observed by the
     # ordinary service sampler, without restarting or stopping the old worker.
     store = service.operations[project.id].store
     key = DurableStateKey(scope="workbench_monitor", entity_id=project.id + ":" + task_id)
     current = store.read(key)
-    if current and current.payload.get("legacy_monitor_id") == monitor_id and current.payload.get("status") == "external_worker_active":
+    if (current and current.payload.get("run") == run and current.payload.get("legacy_monitor_id") == monitor_id
+            and current.payload.get("status") == "external_worker_active"):
         return
     store.compare_and_set(
         DurableStateWriteRequest(
@@ -155,6 +160,7 @@ def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: 
                 "status": "external_worker_active",
                 "stale": True,
                 "legacy_monitor_id": monitor_id,
+                "run": run,
                 "task_id": task_id,
                 "error": None,
             },
@@ -163,7 +169,7 @@ def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: 
     )
 
 
-def _observe(service: WorkbenchService, project: Any, task_id: str) -> None:
+def _observe(service: WorkbenchService, project: Any, task_id: str, run: dict[str, Any]) -> None:
     store = service.operations[project.id].store
     digest = hashlib.sha256((project.id + ":" + task_id).encode()).hexdigest()
     evidence = getattr(project.application, "authority_context", {}).get("evidence_root")
@@ -171,7 +177,7 @@ def _observe(service: WorkbenchService, project: Any, task_id: str) -> None:
     key = DurableStateKey(scope="workbench_monitor", entity_id=project.id + ":" + task_id)
     with project_file_lock(lock_path):
         current = store.read(key)
-        previous = current.payload if current else {}
+        previous = current.payload if current and current.payload.get("run") == run else {}
         now = datetime.now(UTC)
         started_at = previous.get("started_at") or now.isoformat()
         deadline = (
@@ -184,6 +190,8 @@ def _observe(service: WorkbenchService, project: Any, task_id: str) -> None:
         failures = int(previous.get("failures", 0))
         payload = {
             **previous,
+            "run": run,
+            "status": "observing",
             "owner": service.instance_id,
             "heartbeat_at": utc_now(),
             "last_attempt_at": utc_now(),
@@ -218,20 +226,22 @@ def _observe(service: WorkbenchService, project: Any, task_id: str) -> None:
                 if result.get("local_terminal_confirmed") or result.get("scheduler_terminal_confirmed"):
                     payload["status"] = "terminal_observed"
                 payload["last_success_at"] = utc_now()
-                service.emit("task.updated", {"project_id": project.id, "task_id": task_id})
         except Exception as exc:
             payload.update({"failures": failures + 1, "error": str(exc)[:500]})
         interval = min(300, service.monitor_seconds * 2 ** min(payload["failures"], 4))
         payload["next_poll_at"] = (datetime.now(UTC) + timedelta(seconds=interval)).isoformat()
-        latest = store.read(key)
-        store.compare_and_set(
+        receipt = store.compare_and_set(
             DurableStateWriteRequest(
                 key=key,
                 schema_ref="chem_compute.workbench.monitor.v1",
-                expected_revision=latest.revision if latest else 0,
+                expected_revision=current.revision if current else 0,
                 payload=payload,
                 recorded_at=datetime.now(UTC),
             )
         )
+        if receipt.status == DurableStateWriteStatus.CONFLICT:
+            return
         if payload["stale"]:
             service.emit("monitor.error", {"project_id": project.id, **payload})
+        else:
+            service.emit("task.updated", {"project_id": project.id, "task_id": task_id})

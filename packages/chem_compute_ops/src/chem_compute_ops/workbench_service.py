@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -49,6 +50,14 @@ TASK_ACTIONS = frozenset(
         "adopt",
     }
 )
+
+
+def monitor_run(task: dict[str, Any]) -> dict[str, Any]:
+    """Bind observations to a solver run, independent of display names and list order."""
+    if task.get("backend") == "local":
+        return {"local_run_id": task.get("local_run_id")}
+    jobs = task.get("job_ids") or ([task["job_id"]] if task.get("job_id") else [])
+    return {"job_ids": sorted(map(str, jobs)), "target": task.get("target")}
 
 
 def list_project_tasks(service: WorkbenchService, project: WorkbenchProject) -> dict[str, Any]:
@@ -227,7 +236,7 @@ class OperationStore:
                 recorded_at=datetime.now(UTC), payload={
                     **payload, "updated_at": utc_now(),
                     "status": "uncertain" if action in {"submit", "cancel"} else "failed",
-                    "error": {"code": "service_interrupted", "reconcile_required": action == "submit"},
+                    "error": {"code": "service_interrupted", "reconcile_required": action in {"submit", "cancel"}},
                 },
             ))
 
@@ -487,7 +496,9 @@ class WorkbenchService:
             try:
                 monitors = operations.monitor_records([row["task_id"] for row in project_rows])
                 for row in project_rows:
-                    if (monitor := monitors.get(row["task_id"])) is not None:
+                    if (monitor := monitors.get(row["task_id"])) is not None and (
+                        "run" not in monitor.payload or monitor.payload["run"] == monitor_run(row)
+                    ):
                         row["monitor"] = dict(monitor.payload)
             except Exception as exc:
                 for row in project_rows:
@@ -520,7 +531,14 @@ class WorkbenchService:
                 sequence = -1
             if sequence > self._sequence or sequence < self._sequence - len(self.events):
                 return [{"id": current, "event": "snapshot", "data": self.health()}]
-            return [event for event in self.events if int(event["id"].rsplit(":", 1)[1]) > sequence]
+            remaining = self._sequence - sequence
+            if not remaining:
+                return []
+            # IDs are consecutive within this instance. Walk the requested
+            # suffix only, even after the ring has been full for days.
+            tail = list(islice(reversed(self.events), remaining))
+            tail.reverse()
+            return tail
 
     def health(self) -> dict[str, Any]:
         return {
@@ -662,7 +680,11 @@ class WorkbenchService:
             store.update(operation_id, status="running", started_at=utc_now())
             self.emit("operation.updated", {"project_id": project.id, "operation_id": operation_id})
             result = project.application.call(action, arguments)
-            uncertain = result.get("status") in {"uncertain", "submission_unknown"}
+            uncertain = (
+                result.get("status") in {"uncertain", "submission_unknown"}
+                or result.get("submission_uncertain") is True
+                or (action in {"submit", "cancel"} and result.get("persistence_status") == "failed")
+            )
             store.update(
                 operation_id,
                 status="uncertain" if uncertain else "completed",
@@ -674,8 +696,9 @@ class WorkbenchService:
         except Exception as exc:
             store.update(
                 operation_id,
-                status="uncertain" if action == "submit" else "failed",
-                error={"code": type(exc).__name__, "message": str(exc)[:1000]},
+                status="uncertain" if action in {"submit", "cancel"} else "failed",
+                error={"code": type(exc).__name__, "message": str(exc)[:1000],
+                       "reconcile_required": action in {"submit", "cancel"}},
                 completed_at=utc_now(),
             )
         finally:

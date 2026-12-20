@@ -218,6 +218,58 @@ def test_operations_outlive_request_and_survive_store_reopen(setup):
         )
 
 
+@pytest.mark.parametrize("action", ["submit", "cancel"])
+def test_lost_mutation_receipt_remains_uncertain(setup, action):
+    service, project, application = setup
+    store = service.operations[project.id]
+
+    def uncertain(*args):
+        if action == "cancel":
+            raise ConnectionError("missing cancel reply")
+        return {"status": "submitted", "submission_uncertain": True}
+
+    application.call = uncertain
+    receipt = service.enqueue(project, "lost", action, {})
+    service.close()
+    assert store.get(receipt["operation_id"])["status"] == "uncertain"
+    store.update("f" * 32, action=action, status="running")
+    store.recover()
+    assert store.get("f" * 32)["error"]["reconcile_required"]
+
+
+def test_monitor_rebinds_new_run_and_notifies_after_persisting(setup):
+    from chem_compute_ops.workbench_monitor import observe_projects
+
+    service, project, application = setup
+    store = service.operations[project.id]
+    events = []
+    task = {"backend": "local", "local_run_id": "run1", "task_id": "same", "status": "running"}
+
+    def call(action, args):
+        if action == "tasks":
+            return {"tasks": [task]}
+        if task["local_run_id"] == "run2":
+            raise OSError("status unavailable")
+        return {"status": "ok"}
+
+    def emit(kind, data):
+        current = store.monitor_records(["same"]).get("same")
+        events.append((kind, current.payload if current else None))
+
+    application.call = call
+    service.emit = emit
+    observe_projects(service)
+    assert events[0][0] == "task.updated"
+    assert events[0][1] and events[0][1]["last_success_at"]
+    task["local_run_id"] = "run2"
+    observe_projects(service)
+    assert len(events) == 2
+    assert events[-1][0] == "monitor.error"
+    assert "last_success_at" not in events[-1][1]
+    assert events[-1][1]["error"] == "status unavailable"
+    service.close()
+
+
 def test_restart_marks_unknown_submit_and_does_not_resubmit(setup):
     service, project, application = setup
     operation_id = "a" * 32
@@ -317,6 +369,11 @@ def test_sse_cursor_gap_requests_snapshot_and_keeps_project_identity(setup):
     event = service.event_snapshot(initial["id"])[0]
     assert event["data"]["project_id"] == project.id
     assert event["event"] == "file.changed"
+    assert service.event_snapshot(event["id"]) == []
+    service.emit("task.updated", {"project_id": project.id})
+    assert [item["event"] for item in service.event_snapshot(initial["id"])] == [
+        "file.changed", "task.updated",
+    ]
     for _ in range(513):
         service.emit("task.updated", {"project_id": project.id})
     assert service.event_snapshot(initial["id"])[0]["event"] == "snapshot"
